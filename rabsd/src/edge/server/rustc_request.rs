@@ -58,16 +58,23 @@ use crate::coord::live_dependency::{
 };
 use crate::edge::live_facts::{FactsMiss, GENERATED_ROOT, LiveFacts};
 use rabs_cas::metadata_store::digest_key;
+use rabs_cas::rollout_config::FleetRolloutStore;
 use rabs_key::build_script_directives::bind_rustc_environment;
 use rabs_key::live_dependency::workspace_dependency_cache::{self, CommittedDependencyPolicy};
 use rabs_key::live_dependency::{
     ExternFact, LiveRustcRequest, PlannedExtern, constructed_environment,
 };
+use rabs_protocol::descriptor::ActionClass;
 use rabs_protocol::input_evidence::{
     ActionInputManifest, INPUT_EVIDENCE_SCHEMA_VERSION, InputFileType, PositiveInput,
 };
 use rabs_protocol::raw_bytes::RawBytes;
 use rabs_protocol::result_identity::ObjectId;
+use rabs_protocol::rolling_upgrade::{
+    DaemonDecisionAction, DaemonRoutingContext, evaluate_daemon_routing, parse_action_class_token,
+    parse_trust_tier_token,
+};
+use rabs_protocol::serving::TrustEvidenceTier;
 use rabs_sandbox::generated_source::GeneratedSource;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -98,6 +105,7 @@ pub struct LiveEdge {
     shared_executions: Option<Arc<SharedRemoteExecutions>>,
     canonical: Option<Arc<CanonicalPaths>>,
     native_preparer: NativePreparer,
+    rollout: Option<Arc<FleetRolloutStore>>,
     #[cfg(test)]
     pub(super) publication_pause: Option<PublicationPause>,
 }
@@ -136,9 +144,17 @@ impl LiveEdge {
             shared_executions: None,
             canonical: None,
             native_preparer: NativePreparer::default(),
+            rollout: None,
             #[cfg(test)]
             publication_pause: None,
         }
+    }
+
+    /// Attach a persisted [`FleetRolloutStore`] governing all 14 R012 feature modes.
+    #[must_use]
+    pub fn with_rollout_store(mut self, store: Arc<FleetRolloutStore>) -> Self {
+        self.rollout = Some(store);
+        self
     }
 
     /// Only the prepared canonical driver may bind this capability. The
@@ -152,6 +168,7 @@ impl LiveEdge {
             shared_executions: None,
             canonical: Some(paths),
             native_preparer: NativePreparer::default(),
+            rollout: None,
             #[cfg(test)]
             publication_pause: None,
         }
@@ -194,7 +211,9 @@ impl LiveEdge {
     ) -> Result<Self, String> {
         let remote = RemoteDependencies::from_canonical_environment(state)
             .map_err(|error| error.to_string())?;
-        Ok(Self::canonical_shared(lane, paths, remote, None))
+        let mut live = Self::canonical_shared(lane, paths, remote, None);
+        live.rollout = Some(Arc::new(FleetRolloutStore::new(state)));
+        Ok(live)
     }
 }
 
@@ -229,6 +248,7 @@ impl LiveEdge {
             let _ = pool.sync_speculation_pressure(live.lane.coord());
         }
         live.remote = remote;
+        live.rollout = Some(Arc::new(FleetRolloutStore::new(state)));
         Ok(live)
     }
 }
@@ -531,6 +551,155 @@ pub(super) fn shadow_observation(value: &Value) -> Option<crate::edge::shadow::C
     parse_request(value).map(|parsed| observation(&parsed))
 }
 
+fn rollout_pass_through(
+    reason: &str,
+    mode: &str,
+    revision: u64,
+    quarantined: bool,
+    remote_required_refused: bool,
+) -> String {
+    json!({
+        "kind": "rustc-decision",
+        "decision": "pass-through",
+        "reason": reason,
+        "compiler_skip_authorized": false,
+        "rollout_mode": mode,
+        "rollout_revision": revision,
+        "quarantined": quarantined,
+        "remote_required_refused": remote_required_refused,
+    })
+    .to_string()
+}
+
+fn infer_rollout_repo(request: &Value, parsed: &Parsed) -> String {
+    if let Some(repo) = request
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return repo.to_owned();
+    }
+    if let Some((_, val)) = parsed
+        .env
+        .iter()
+        .find(|(k, v)| k == "RABS_ROLLOUT_REPO" && !v.trim().is_empty())
+    {
+        return val.clone();
+    }
+    Path::new(&parsed.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned()
+}
+
+fn enforce_rollout_policy(
+    live: &LiveEdge,
+    request: &Value,
+    parsed: &Parsed,
+    default_class: ActionClass,
+    unit: &str,
+    remote_available: bool,
+) -> Option<Decided> {
+    let store = live.rollout.as_ref()?;
+    let cfg = match store.load_optional() {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => return None,
+        Err(err) => {
+            log(
+                "rollout-config-malformed",
+                &[("crate", unit), ("detail", &err.to_string())],
+            );
+            return Some(Decided::Reply(rollout_pass_through(
+                "rollout-config-malformed",
+                "malformed",
+                0,
+                true,
+                false,
+            )));
+        }
+    };
+    let repo = infer_rollout_repo(request, parsed);
+    let worker_id = request
+        .get("worker_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let trust_tier = request
+        .get("trust_tier")
+        .and_then(Value::as_str)
+        .and_then(parse_trust_tier_token)
+        .unwrap_or(TrustEvidenceTier::ReproducibleCrossWorker);
+    let action_class = request
+        .get("action_class")
+        .and_then(Value::as_str)
+        .and_then(parse_action_class_token)
+        .unwrap_or(default_class);
+    let crate_opt = (unit != "?").then_some(unit);
+    let decision = evaluate_daemon_routing(
+        &cfg,
+        &DaemonRoutingContext {
+            repo: &repo,
+            action_class,
+            worker_id,
+            trust_tier,
+            crate_name: crate_opt,
+            remote_worker_available: remote_available,
+        },
+    );
+    let rev_str = decision.config_revision.to_string();
+    match decision.decision_action {
+        DaemonDecisionAction::ServeOrExecute => None,
+        DaemonDecisionAction::PassThroughStock => {
+            log(
+                "rollout-pass-through",
+                &[
+                    ("crate", unit),
+                    ("mode", decision.effective_mode.as_str()),
+                    ("revision", &rev_str),
+                    ("reason", &decision.reason),
+                ],
+            );
+            Some(Decided::Reply(rollout_pass_through(
+                &decision.reason,
+                decision.effective_mode.as_str(),
+                decision.config_revision,
+                decision.quarantined,
+                false,
+            )))
+        }
+        DaemonDecisionAction::RecordOnly | DaemonDecisionAction::ShadowOnly => {
+            log(
+                "rollout-shadow",
+                &[
+                    ("crate", unit),
+                    ("mode", decision.effective_mode.as_str()),
+                    ("revision", &rev_str),
+                    ("reason", &decision.reason),
+                ],
+            );
+            Some(Decided::Shadow(observation(parsed)))
+        }
+        DaemonDecisionAction::RefuseRemoteRequired => {
+            log(
+                "rollout-require-remote-refused",
+                &[
+                    ("crate", unit),
+                    ("mode", decision.effective_mode.as_str()),
+                    ("revision", &rev_str),
+                ],
+            );
+            Some(Decided::Reply(rollout_pass_through(
+                &decision.reason,
+                decision.effective_mode.as_str(),
+                decision.config_revision,
+                false,
+                true,
+            )))
+        }
+    }
+}
+
 /// Decide one request (blocking: observation, hashing, coordinator SQL).
 pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
     if request.get("kind").and_then(Value::as_str) == Some("native-request") {
@@ -563,6 +732,21 @@ pub(super) fn decide(live: &LiveEdge, request: &Value) -> Decided {
             .canonical
             .as_ref()
             .is_some_and(|paths| paths.workspace_request(candidate));
+    let default_class = if workspace_requested {
+        ActionClass::RustcWorkspaceCompile
+    } else {
+        ActionClass::RustcDependencyCompile
+    };
+    if let Some(gated) = enforce_rollout_policy(
+        live,
+        request,
+        &parsed,
+        default_class,
+        unit,
+        remote_requested || live.remote_worker_count() > 0,
+    ) {
+        return gated;
+    }
     // Project executors can connect to this operation-visible endpoint. Their
     // local completion claims cannot populate or serve the cache. A configured
     // worker protocol may proceed toward independent closed execution; without
@@ -1142,6 +1326,23 @@ fn decide_native(live: &LiveEdge, request: &Value) -> Decided {
     let Some(parsed) = parse_request(request) else {
         return refuse("malformed native request");
     };
+    let native_class = match tool {
+        Some("ar") => ActionClass::NativeArchive,
+        Some("cc") => ActionClass::NativeCompileC,
+        Some("cxx") => ActionClass::NativeCompileCxx,
+        Some("link") => ActionClass::Link,
+        _ => return refuse("unsupported native tool"),
+    };
+    if let Some(gated) = enforce_rollout_policy(
+        live,
+        request,
+        &parsed,
+        native_class,
+        unit,
+        live.remote_worker_count() > 0,
+    ) {
+        return gated;
+    }
     let may_wait = request.get("wait_for_inflight").and_then(Value::as_bool) == Some(true);
     if tool == Some("link") {
         let prepared = match PreparedNativeLink::prepare(NativeLinkRequest {

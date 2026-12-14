@@ -138,6 +138,7 @@ fn running_connection_retries_after_saturation_without_starving_status() {
         incidents: Arc::new(std::sync::Mutex::new(
             crate::edge::incident::IncidentStore::open(temporary.path(), "rabsd-test").unwrap(),
         )),
+        rollout: None,
         coord: coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::new(LiveEdge::new(LiveDependencyLane::new(

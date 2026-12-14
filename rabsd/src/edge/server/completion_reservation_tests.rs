@@ -435,6 +435,7 @@ fn run_connection(
             crate::edge::incident::IncidentStore::open(&fixture.root.join("shadow"), "rabsd-test")
                 .unwrap(),
         )),
+        rollout: None,
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::clone(&fixture.live)),
@@ -697,6 +698,7 @@ fn canonical_drain_waits_for_acknowledged_publication_after_wrapper_exit() {
             )
             .unwrap(),
         )),
+        rollout: None,
         coord: fixture.coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::clone(&fixture.live)),

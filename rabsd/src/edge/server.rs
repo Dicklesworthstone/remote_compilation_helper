@@ -112,6 +112,7 @@ impl EdgeLimits {
 struct EdgeServices {
     shadow: std::sync::Arc<std::sync::Mutex<crate::edge::shadow::ShadowPlane>>,
     incidents: std::sync::Arc<std::sync::Mutex<crate::edge::incident::IncidentStore>>,
+    rollout: Option<std::sync::Arc<rabs_cas::rollout_config::FleetRolloutStore>>,
     coord: crate::coord::live::EdgeSubscriber,
     prepared_operations:
         Option<std::sync::Arc<crate::coord::prepared_operation::PreparedOperationStore>>,
@@ -460,6 +461,10 @@ async fn serve(
         crate::edge::incident::IncidentStore::open(&config.state_dir, "rabsd")
             .map_err(|e| format!("incident store open: {e}"))?,
     ));
+    // Persisted versioned fleet rollout configuration store (R012).
+    let rollout = Some(std::sync::Arc::new(
+        rabs_cas::rollout_config::FleetRolloutStore::new(&config.state_dir),
+    ));
 
     // Acceptor and connections remain region-owned. Each admitted blocking
     // operation also owns a join guard; abort cannot leave a detached writer.
@@ -468,6 +473,7 @@ async fn serve(
     let services = EdgeServices {
         shadow,
         incidents,
+        rollout,
         coord: config.coord.clone(),
         prepared_operations: config.prepared_operations.clone(),
         live: config
@@ -652,6 +658,7 @@ async fn handle_connection(
     let EdgeServices {
         shadow,
         incidents,
+        rollout,
         coord,
         prepared_operations,
         live,
@@ -789,6 +796,14 @@ async fn handle_connection(
                 rabs_protocol::compat_doctor::compat_info_json_for_tool("rabsd")
                     .unwrap_or_else(|| refusal("compat-unavailable", "compat metadata unavailable"))
             }
+            Ok(value)
+                if matches!(
+                    value.get("kind").and_then(|k| k.as_str()),
+                    Some("rollout-status" | "rollout-decision-probe")
+                ) =>
+            {
+                rollout_on_lane(&limits.control, rollout.clone(), value).await
+            }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
                 let remote = live
                     .as_ref()
@@ -884,16 +899,22 @@ async fn handle_connection(
             Ok(value)
                 if speculation::is_speculation_kind(value.get("kind").and_then(|k| k.as_str())) =>
             {
-                speculation::handle_on_lane(
-                    &limits.control,
-                    &limits.shadow,
-                    std::sync::Arc::clone(&speculation),
-                    coord.clone(),
-                    live.clone(),
-                    ci_prewarm.clone(),
-                    value,
-                )
-                .await
+                if let Some(refused) =
+                    check_speculation_rollout_gate(&limits.control, rollout.clone(), &value).await
+                {
+                    refused
+                } else {
+                    speculation::handle_on_lane(
+                        &limits.control,
+                        &limits.shadow,
+                        std::sync::Arc::clone(&speculation),
+                        coord.clone(),
+                        live.clone(),
+                        ci_prewarm.clone(),
+                        value,
+                    )
+                    .await
+                }
             }
             Ok(value)
                 if matches!(
@@ -1199,6 +1220,219 @@ async fn record_daemon_signal_on_lane(
     }) {
         let _ = work.wait().await;
     }
+}
+
+async fn rollout_on_lane(
+    lane: &Limit,
+    rollout: Option<std::sync::Arc<rabs_cas::rollout_config::FleetRolloutStore>>,
+    request: serde_json::Value,
+) -> String {
+    let result = match lane.spawn(move || {
+        use rabs_protocol::rolling_upgrade::{
+            DaemonRoutingContext, action_class_token, evaluate_daemon_routing,
+            parse_action_class_token, parse_trust_tier_token,
+        };
+
+        let kind = request
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let Some(store) = rollout else {
+            return serde_json::json!({
+                "kind": kind,
+                "configured": false,
+                "malformed_error": serde_json::Value::Null,
+            })
+            .to_string();
+        };
+        match store.load_optional() {
+            Ok(None) => serde_json::json!({
+                "kind": kind,
+                "configured": false,
+                "malformed_error": serde_json::Value::Null,
+            })
+            .to_string(),
+            Err(err) => serde_json::json!({
+                "kind": kind,
+                "configured": true,
+                "malformed": true,
+                "malformed_error": err.to_string(),
+            })
+            .to_string(),
+            Ok(Some(cfg)) if kind == "rollout-status" => {
+                let q_classes: Vec<serde_json::Value> = cfg
+                    .active
+                    .quarantined_action_classes
+                    .iter()
+                    .map(|q| {
+                        serde_json::json!({
+                            "action_class": action_class_token(q.action_class),
+                            "reason": q.reason,
+                            "incident_revision": q.incident_revision,
+                            "affected_workload": q.affected_workload,
+                        })
+                    })
+                    .collect();
+                let summary = cfg.partial_rollout_summary();
+                serde_json::json!({
+                    "kind": "rollout-status",
+                    "configured": true,
+                    "malformed": false,
+                    "schema_version": cfg.schema_version,
+                    "revision": cfg.revision,
+                    "default_mode": cfg.active.mode_matrix.default_mode.as_str(),
+                    "prior_default_mode": cfg.prior.as_deref().map(|p| p.mode_matrix.default_mode.as_str()),
+                    "overrides_count": cfg.active.mode_matrix.overrides.len(),
+                    "canary_coordinator_id": cfg.active.canary_coordinator_id,
+                    "canary_worker_ids": cfg.active.canary_worker_ids,
+                    "quarantined_worker_ids": cfg.active.quarantined_worker_ids,
+                    "quarantined_action_classes": q_classes,
+                    "selected_workspace_crates": cfg.active.selected_workspace_crates,
+                    "last_rollback_reason": cfg.last_rollback_reason,
+                    "partial_rollout": {
+                        "target_revision": summary.target_revision,
+                        "fully_converged": summary.fully_converged(),
+                        "applied_peers": summary.applied_peers,
+                        "pending_peers": summary.pending_peers,
+                        "lost_peers": summary.lost_peers,
+                    },
+                })
+                .to_string()
+            }
+            Ok(Some(cfg)) => {
+                let repo = request
+                    .get("repo")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("default");
+                let class_tok = request
+                    .get("action_class")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("rustc-dependency-compile");
+                let Some(action_class) = parse_action_class_token(class_tok) else {
+                    return refusal("bad-action-class", class_tok);
+                };
+                let worker_id = request
+                    .get("worker_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let tier_tok = request
+                    .get("trust_tier")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("reproducible-cross-worker");
+                let Some(trust_tier) = parse_trust_tier_token(tier_tok) else {
+                    return refusal("bad-trust-tier", tier_tok);
+                };
+                let crate_name = request.get("crate_name").and_then(serde_json::Value::as_str);
+                let remote_worker_available = request
+                    .get("remote_worker_available")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let dec = evaluate_daemon_routing(
+                    &cfg,
+                    &DaemonRoutingContext {
+                        repo,
+                        action_class,
+                        worker_id,
+                        trust_tier,
+                        crate_name,
+                        remote_worker_available,
+                    },
+                );
+                serde_json::json!({
+                    "kind": "rollout-decision-probe",
+                    "configured": true,
+                    "malformed": false,
+                    "config_revision": dec.config_revision,
+                    "effective_mode": dec.effective_mode.as_str(),
+                    "decision_action": dec.decision_action.as_str(),
+                    "quarantined": dec.quarantined,
+                    "reason": dec.reason,
+                    "record_corpus": dec.record_corpus,
+                    "compute_shadow_key": dec.compute_shadow_key,
+                    "execute_shadow": dec.execute_shadow,
+                    "serve_cache": dec.serve_cache,
+                    "route_canary_lane": dec.route_canary_lane,
+                    "remote_control_shadow": dec.remote_control_shadow,
+                    "native_atp_control_enabled": dec.native_atp_control_enabled,
+                    "native_atp_data_enabled": dec.native_atp_data_enabled,
+                    "speculation_allowed": dec.speculation_allowed,
+                    "tests_cache_allowed": dec.tests_cache_allowed,
+                    "incremental_snapshots_allowed": dec.incremental_snapshots_allowed,
+                    "require_remote_execution": dec.require_remote_execution,
+                })
+                .to_string()
+            }
+        }
+    }) {
+        Ok(mut work) => work.wait().await,
+        Err(error) => Err(error),
+    };
+    result.unwrap_or_else(|_| refusal("rollout-busy", "control lane saturated"))
+}
+
+async fn check_speculation_rollout_gate(
+    lane: &Limit,
+    rollout: Option<std::sync::Arc<rabs_cas::rollout_config::FleetRolloutStore>>,
+    request: &serde_json::Value,
+) -> Option<String> {
+    // Only gate speculative work admission; allow status, pressure, and foreground join.
+    let kind = request.get("kind").and_then(serde_json::Value::as_str)?;
+    if !matches!(
+        kind,
+        "speculation-edit" | "git-prewarm" | "ci-prewarm-promote"
+    ) {
+        return None;
+    }
+    let store = rollout?;
+    let repo = request
+        .get("repo")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default")
+        .to_owned();
+    let worker_id = request
+        .get("worker_id")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let result = match lane.spawn(move || {
+        use rabs_protocol::descriptor::ActionClass;
+        use rabs_protocol::rolling_upgrade::{DaemonRoutingContext, evaluate_daemon_routing};
+        use rabs_protocol::serving::TrustEvidenceTier;
+
+        match store.load_optional() {
+            Ok(None) => None,
+            Err(err) => Some(refusal("rollout-config-malformed", &err.to_string())),
+            Ok(Some(cfg)) => {
+                let dec = evaluate_daemon_routing(
+                    &cfg,
+                    &DaemonRoutingContext {
+                        repo: &repo,
+                        action_class: ActionClass::RustcDependencyCompile,
+                        worker_id,
+                        trust_tier: TrustEvidenceTier::ReproducibleCrossWorker,
+                        crate_name: None,
+                        remote_worker_available: true,
+                    },
+                );
+                if dec.speculation_allowed {
+                    None
+                } else {
+                    Some(refusal(
+                        "speculation-disabled-by-rollout-mode",
+                        &format!(
+                            "mode={} revision={} reason={}",
+                            dec.effective_mode.as_str(),
+                            dec.config_revision,
+                            dec.reason
+                        ),
+                    ))
+                }
+            }
+        }
+    }) {
+        Ok(mut work) => work.wait().await.ok().flatten(),
+        Err(_) => None,
+    };
+    result
 }
 
 async fn incident_on_lane(
