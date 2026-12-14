@@ -1393,7 +1393,7 @@ async fn check_speculation_rollout_gate(
         .get("worker_id")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let result = match lane.spawn(move || {
+    match lane.spawn(move || {
         use rabs_protocol::descriptor::ActionClass;
         use rabs_protocol::rolling_upgrade::{DaemonRoutingContext, evaluate_daemon_routing};
         use rabs_protocol::serving::TrustEvidenceTier;
@@ -1431,8 +1431,7 @@ async fn check_speculation_rollout_gate(
     }) {
         Ok(mut work) => work.wait().await.ok().flatten(),
         Err(_) => None,
-    };
-    result
+    }
 }
 
 async fn incident_on_lane(

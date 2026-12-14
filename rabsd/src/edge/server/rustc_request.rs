@@ -150,13 +150,6 @@ impl LiveEdge {
         }
     }
 
-    /// Attach a persisted [`FleetRolloutStore`] governing all 14 R012 feature modes.
-    #[must_use]
-    pub fn with_rollout_store(mut self, store: Arc<FleetRolloutStore>) -> Self {
-        self.rollout = Some(store);
-        self
-    }
-
     /// Only the prepared canonical driver may bind this capability. The
     /// ordinary serving socket never derives it from client-supplied fields.
     pub(crate) fn canonical(lane: LiveDependencyLane, paths: Arc<CanonicalPaths>) -> Self {
