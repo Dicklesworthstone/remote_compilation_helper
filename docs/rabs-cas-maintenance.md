@@ -8,7 +8,7 @@ in this default mode.
 
 ## Inspecting a store and running offline maintenance
 
-`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `object verify`,
+`rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `object stat`, `object verify`,
 `release-verdict show`, `quarantine list` and `quarantine inspect` read a single
 SQLite snapshot per command. Planning leaves the run history untouched. An
 active writer's committed WAL data is visible to a new inspection. A closed
@@ -85,6 +85,26 @@ files without rewriting stored locators. Orphan reports contain unregistered
 payload files under `blobs/`, excluding SQLite files, locks and operator records.
 The command does not remove payload files. Successful metadata repairs, worker
 incarnation release and the offline maintenance receipt commit together.
+
+## Inspect recorded object metadata
+
+Use the complete object key to inspect its recorded logical size, replica
+locations, durability flags, verification sequences and quarantine holds:
+
+```bash
+rch --json rabs object stat "$object_key" --cas-root "$cas"
+rch --json rabs object stat "$object_key" --cas-root "$cas" --max-replicas 0
+```
+
+The command reads one metadata snapshot and never opens payload files. A
+recorded replica may have disappeared or changed since its last verification.
+`known_object: false` means the selected index has no object metadata; an empty
+object instead has `logical_size: 0`. Recorded replica totals include every
+location even when `--max-replicas` limits the details. Zero returns counts
+without details, and `replicas_truncated` makes that omission explicit. Location
+quarantine counts include both legacy flags and scoped incident holds; the
+logical-object quarantine is reported separately. Use `object verify` for a
+current content observation.
 
 ## Verify one object while the owner is running
 

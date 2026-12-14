@@ -104,6 +104,31 @@ pub struct VerifyReport {
     pub replicas: Vec<ReplicaVerification>,
 }
 
+/// A recorded replica, without opening or hashing its payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaStat {
+    pub store_path: String,
+    pub encoding_profile: String,
+    pub verified_seq: Option<u64>,
+    pub durable: bool,
+    pub quarantined: bool,
+}
+
+/// Object metadata from one inspection snapshot. Counts include every recorded
+/// replica even when the caller requests no replica details. These are stored
+/// observations, not proof that a payload still exists or may be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectStatReport {
+    pub object_key: String,
+    pub logical_size: Option<u64>,
+    pub logical_quarantined: bool,
+    pub replicas_total: u64,
+    pub replicas_durable: u64,
+    pub replicas_quarantined: u64,
+    pub replicas_truncated: bool,
+    pub replicas: Vec<ReplicaStat>,
+}
+
 #[derive(Debug)]
 pub enum VerifyError {
     InvalidObjectKey,
@@ -165,6 +190,154 @@ fn canonical_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Inspect recorded object size, replica state and verification sequence
+/// without touching payloads. The caller must hold a pinned read snapshot,
+/// such as `SqlMetadataStore::open_inspection`.
+pub fn stat_object(
+    store: &mut dyn RabsMetadataStore,
+    object_key: &str,
+    max_replicas: usize,
+) -> Result<ObjectStatReport, VerifyError> {
+    validate_object_key(object_key)?;
+    VerifyLimits {
+        max_replicas,
+        max_read_bytes: 0,
+    }
+    .validate()?;
+    let key = SqlValue::Text(object_key.to_owned());
+    let objects = store.query(
+        "SELECT substr(algo, 1, 129), substr(domain, 1, 129), \
+         substr(bytes, 1, 33), logical_size FROM objects WHERE key = ?1",
+        std::slice::from_ref(&key),
+    )?;
+    let logical_size = match objects.as_slice() {
+        [] => None,
+        [row] => {
+            let [
+                SqlValue::Text(algorithm),
+                SqlValue::Text(domain),
+                SqlValue::Blob(bytes),
+                SqlValue::Int(size),
+            ] = row.as_slice()
+            else {
+                return Err(VerifyError::InvalidMetadata("object row shape"));
+            };
+            let digest = rabs_protocol::result_identity::TypedDigest {
+                algorithm: rabs_protocol::result_identity::DigestAlgorithm::Sha256V1,
+                domain: ATP_OBJECT_CONTENT_DOMAIN,
+                bytes: bytes.as_slice().try_into().map_err(|_| {
+                    VerifyError::InvalidMetadata("object digest must contain 32 bytes")
+                })?,
+            };
+            if algorithm != "sha256-v1"
+                || domain != ATP_OBJECT_CONTENT_DOMAIN
+                || crate::metadata_store::digest_key(&digest) != object_key
+            {
+                return Err(VerifyError::InvalidMetadata(
+                    "object identity does not match its key",
+                ));
+            }
+            Some(
+                u64::try_from(*size)
+                    .map_err(|_| VerifyError::InvalidMetadata("negative logical object size"))?,
+            )
+        }
+        _ => return Err(VerifyError::InvalidMetadata("duplicate object identity")),
+    };
+    let logical_quarantined = !store
+        .query(
+            "SELECT 1 FROM quarantines WHERE scope = 'logical-object' AND subject = ?1 LIMIT 1",
+            std::slice::from_ref(&key),
+        )?
+        .is_empty();
+    let counts = store.query(
+        "SELECT COUNT(*), COALESCE(SUM(l.durable = 1), 0), \
+         COALESCE(SUM(l.quarantined = 1 OR EXISTS(SELECT 1 FROM quarantines q \
+             WHERE q.scope = 'location' AND q.subject = l.store_path)), 0), \
+         COALESCE(SUM(typeof(l.durable) != 'integer' OR l.durable NOT IN (0, 1) \
+             OR typeof(l.quarantined) != 'integer' OR l.quarantined NOT IN (0, 1) \
+             OR (l.verified_seq IS NOT NULL AND \
+                 (typeof(l.verified_seq) != 'integer' OR l.verified_seq < 0))), 0) \
+         FROM object_locations l WHERE l.object_key = ?1",
+        std::slice::from_ref(&key),
+    )?;
+    let Some(
+        [
+            SqlValue::Int(total),
+            SqlValue::Int(durable),
+            SqlValue::Int(quarantined),
+            SqlValue::Int(invalid),
+        ],
+    ) = counts.first().map(Vec::as_slice)
+    else {
+        return Err(VerifyError::InvalidMetadata("replica count row shape"));
+    };
+    if counts.len() != 1
+        || *invalid != 0
+        || *total < 0
+        || *durable < 0
+        || *quarantined < 0
+        || durable > total
+        || quarantined > total
+    {
+        return Err(VerifyError::InvalidMetadata(
+            "invalid replica state or counts",
+        ));
+    }
+    let rows = store.query(
+        "SELECT substr(l.store_path, 1, 4097), substr(l.encoding, 1, 129), \
+         l.verified_seq, l.durable, l.quarantined, EXISTS(SELECT 1 FROM quarantines q \
+             WHERE q.scope = 'location' AND q.subject = l.store_path) \
+         FROM object_locations l WHERE l.object_key = ?1 ORDER BY l.store_path LIMIT ?2",
+        &[key, SqlValue::Int(max_replicas as i64)],
+    )?;
+    let mut replicas = Vec::with_capacity(rows.len());
+    for row in rows {
+        let [
+            SqlValue::Text(path),
+            SqlValue::Text(encoding),
+            verified,
+            SqlValue::Int(durable),
+            SqlValue::Int(flag),
+            SqlValue::Int(hold),
+        ] = row.as_slice()
+        else {
+            return Err(VerifyError::InvalidMetadata("replica stat row shape"));
+        };
+        if path.len() > MAX_PATH_BYTES || encoding.len() > MAX_PROFILE_BYTES {
+            return Err(VerifyError::InvalidMetadata(
+                "replica path or profile exceeds its bound",
+            ));
+        }
+        let verified_seq = match verified {
+            SqlValue::Null => None,
+            SqlValue::Int(seq) if *seq >= 0 => Some(*seq as u64),
+            _ => {
+                return Err(VerifyError::InvalidMetadata(
+                    "invalid verification sequence",
+                ));
+            }
+        };
+        replicas.push(ReplicaStat {
+            store_path: path.clone(),
+            encoding_profile: encoding.clone(),
+            verified_seq,
+            durable: *durable == 1,
+            quarantined: *flag == 1 || *hold == 1,
+        });
+    }
+    Ok(ObjectStatReport {
+        object_key: object_key.to_owned(),
+        logical_size,
+        logical_quarantined,
+        replicas_total: *total as u64,
+        replicas_durable: *durable as u64,
+        replicas_quarantined: *quarantined as u64,
+        replicas_truncated: (*total as u64) > replicas.len() as u64,
+        replicas,
+    })
 }
 
 /// Inspect the bounded recorded replica set without changing any store state.
@@ -851,6 +1024,117 @@ mod tests {
             )
             .unwrap();
         path
+    }
+
+    #[test]
+    fn object_stat_reports_full_counts_from_one_snapshot_without_reading_payloads() {
+        let (_directory, root, mut writer) = store();
+        let object = id_for(b"logical bytes whose replicas need not exist for stat");
+        let key = digest_key(&object);
+        writer.record_object(&object, 55).unwrap();
+        for (path, verified, durable) in [
+            ("blobs/a", Some(10), true),
+            ("blobs/b", Some(11), false),
+            ("blobs/c", None, true),
+        ] {
+            writer
+                .add_location(&object, path, verified, "raw-v1", durable)
+                .unwrap();
+        }
+        writer
+            .engine_mut()
+            .execute(
+                "UPDATE object_locations SET quarantined = 1 WHERE store_path = 'blobs/a'",
+                &[],
+            )
+            .unwrap();
+        writer
+            .add_quarantine(QuarantineScope::Location, "blobs/b", "incident")
+            .unwrap();
+        writer
+            .engine_mut()
+            .execute(
+                "UPDATE object_locations SET quarantined = 0 WHERE store_path = 'blobs/b'",
+                &[],
+            )
+            .unwrap();
+        writer
+            .add_quarantine(QuarantineScope::LogicalObject, &key, "review")
+            .unwrap();
+        let _owner = MountLock::acquire(&root).unwrap();
+        let mut reader = SqlMetadataStore::open_inspection(&root.join("meta.sqlite")).unwrap();
+        writer
+            .add_location(&object, "blobs/late", Some(12), "raw-v1", true)
+            .unwrap();
+        let before = writer.differential_snapshot().unwrap();
+
+        let report = stat_object(&mut reader, &key, 2).unwrap();
+        assert_eq!(report.logical_size, Some(55));
+        assert!(report.logical_quarantined);
+        assert_eq!(report.replicas_total, 3);
+        assert_eq!(report.replicas_durable, 2);
+        assert_eq!(report.replicas_quarantined, 2);
+        assert!(report.replicas_truncated);
+        assert_eq!(report.replicas.len(), 2);
+        assert!(report.replicas.iter().all(|replica| replica.quarantined));
+        assert_eq!(report.replicas[0].verified_seq, Some(10));
+        assert!(!report.replicas[1].durable);
+        let counts_only = stat_object(&mut reader, &key, 0).unwrap();
+        assert_eq!(counts_only.replicas_total, 3);
+        assert_eq!(counts_only.replicas_quarantined, 2);
+        assert!(counts_only.replicas.is_empty());
+        assert!(counts_only.replicas_truncated);
+        assert!(root.join("blobs").read_dir().unwrap().next().is_none());
+        assert_eq!(writer.differential_snapshot().unwrap(), before);
+    }
+
+    #[test]
+    fn object_stat_distinguishes_unknown_empty_and_invalid_metadata() {
+        let (_directory, _root, mut writer) = store();
+        let object = id_for(b"");
+        let key = digest_key(&object);
+        let unknown = stat_object(&mut writer, &key, 0).unwrap();
+        assert_eq!(unknown.logical_size, None);
+        assert_eq!(unknown.replicas_total, 0);
+        assert!(!unknown.replicas_truncated);
+        writer.record_object(&object, 0).unwrap();
+        assert_eq!(
+            stat_object(&mut writer, &key, 0).unwrap().logical_size,
+            Some(0)
+        );
+        assert!(stat_object(&mut writer, &key, MAX_REPLICAS + 1).is_err());
+        assert!(stat_object(&mut writer, "invalid", 0).is_err());
+
+        writer
+            .engine_mut()
+            .execute("UPDATE objects SET logical_size = -1", &[])
+            .unwrap();
+        assert!(matches!(
+            stat_object(&mut writer, &key, 0),
+            Err(VerifyError::InvalidMetadata(_))
+        ));
+        writer.record_object(&object, 0).unwrap();
+        writer
+            .engine_mut()
+            .execute("UPDATE objects SET bytes = zeroblob(32)", &[])
+            .unwrap();
+        assert!(matches!(
+            stat_object(&mut writer, &key, 0),
+            Err(VerifyError::InvalidMetadata(_))
+        ));
+        writer.record_object(&object, 0).unwrap();
+        writer
+            .add_location(&object, "blobs/missing", Some(1), "raw-v1", true)
+            .unwrap();
+        writer
+            .engine_mut()
+            .execute("UPDATE object_locations SET durable = 2", &[])
+            .unwrap();
+        // A zero presentation limit cannot hide invalid state in the totals.
+        assert!(matches!(
+            stat_object(&mut writer, &key, 0),
+            Err(VerifyError::InvalidMetadata(_))
+        ));
     }
 
     #[test]
