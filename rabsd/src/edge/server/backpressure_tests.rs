@@ -139,6 +139,7 @@ fn running_connection_retries_after_saturation_without_starving_status() {
             crate::edge::incident::IncidentStore::open(temporary.path(), "rabsd-test").unwrap(),
         )),
         rollout: None,
+        replay_telemetry: crate::edge::server::replay_telemetry::EdgeReplayTelemetry::new(),
         coord: coord.edge_subscriber(),
         prepared_operations: None,
         live: Some(Arc::new(LiveEdge::new(LiveDependencyLane::new(

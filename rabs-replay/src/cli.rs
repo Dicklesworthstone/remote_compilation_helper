@@ -13,12 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rabs_protocol::dashboards::{
+    TerminalActionDisposition, TerminalActionOutcome, terminal_served_telemetry_from_outcomes,
+};
 use rabs_protocol::invocation_record::NormalizedOutcome;
 use rabs_protocol::redaction::{REDACTED, correlation_hash};
+use rabs_protocol::rolling_upgrade::parse_action_class_token;
 
 use crate::benchmark_report::{
-    BenchmarkReport, BenchmarkTelemetry, CpuMemoryMetrics, MetricGroup, Percentiles,
-    SpeculationMetrics, StorageGrowthMetrics, ToolSecondsMetrics, TransferMetrics, percentiles,
+    BenchmarkReport, BenchmarkTelemetry, ComparisonArmKind, CpuMemoryMetrics, MetricGroup,
+    PairRatioSummary, Percentiles, SpeculationMetrics, StorageGrowthMetrics, ToolSecondsMetrics,
+    TransferMetrics, WorkloadHostCohort, percentiles,
 };
 use crate::intent_to_green::{self, IntentToGreenReport};
 use crate::scenario_labels::{ClockBounds, StormEvidence, parse_session_record, storm_evidence};
@@ -83,6 +88,12 @@ pub enum ReplayCliCommand {
         iterations: usize,
         /// Run stock on both arms to measure the A/A noise floor.
         aa_check: bool,
+        /// Explicit baseline comparison arm population (`aa`, `stock`, `incumbent`).
+        arm_kind: Option<ComparisonArmKind>,
+        /// Optional workload cohort label for W2 pairing.
+        workload: Option<String>,
+        /// Optional host cohort label for W2 pairing.
+        host: Option<String>,
         /// Emit machine-readable JSON instead of human text.
         json: bool,
         /// Target-relative regular files to compare after every pair.
@@ -213,6 +224,12 @@ pub struct PairBenchmarkReport {
     pub command: String,
     /// Whether this was an A/A noise-floor check (stock vs stock).
     pub aa_mode: bool,
+    /// Baseline comparison arm population (`aa`, `stock`, or `live-incumbent-rch`).
+    pub arm_kind: ComparisonArmKind,
+    /// True when this run is a self-comparison (never eligible as a release win).
+    pub self_comparison_not_win: bool,
+    /// Optional `(workload, host)` cohort tag for W2 cohort pairing.
+    pub cohort: Option<WorkloadHostCohort>,
     /// Wrapper binary used for candidate arm, if any.
     pub rabs_wrap: Option<String>,
     /// Socket path passed to candidate arm, if any.
@@ -233,6 +250,8 @@ pub struct PairBenchmarkReport {
     pub median_delta_ms: i64,
     /// Ratio `baseline_p50_ms * 1000 / candidate_p50_ms` (>1000 = faster, <1000 = slower).
     pub speedup_permille: Option<u64>,
+    /// Paired speedup summary distinguishing ratio-of-per-arm-p90s from p90-of-per-pair-ratios.
+    pub pair_ratio_summary: PairRatioSummary,
     /// Total iterations with any outcome/stdout/stderr divergence.
     pub divergences: usize,
     /// Declared target artifacts verified byte-for-byte in every iteration.
@@ -246,7 +265,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -381,6 +400,9 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut rabs_socket: Option<PathBuf> = None;
     let mut iterations: usize = 3;
     let mut aa_check = false;
+    let mut arm_kind: Option<ComparisonArmKind> = None;
+    let mut workload: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut json = false;
     let mut command: Vec<String> = Vec::new();
     let mut artifacts = Vec::new();
@@ -411,6 +433,30 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
                     Some(PathBuf::from(args.get(i).ok_or_else(|| {
                         "--rabs-socket requires a socket path".to_owned()
                     })?));
+            }
+            "--arm-kind" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--arm-kind requires aa|stock|incumbent".to_owned())?;
+                arm_kind = Some(
+                    ComparisonArmKind::parse_str(value)
+                        .ok_or_else(|| format!("invalid --arm-kind `{value}`"))?,
+                );
+            }
+            "--workload" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--workload requires a name".to_owned())?;
+                workload = Some(value.clone());
+            }
+            "--host" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--host requires a name".to_owned())?;
+                host = Some(value.clone());
             }
             "--artifact" => {
                 i += 1;
@@ -449,6 +495,9 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
         rabs_socket,
         iterations,
         aa_check,
+        arm_kind,
+        workload,
+        host,
         json,
         artifacts,
         command,
@@ -1090,11 +1139,35 @@ struct ProcChildCpuTicks {
 }
 
 #[derive(Debug, Clone)]
+struct DaemonTelemetrySnapshot {
+    daemon_instance_id: String,
+    seq: u64,
+    probe_latency_ms: u64,
+    events_truncated: bool,
+    action_outcomes: Vec<TerminalActionOutcome>,
+    scheduler_wait_us: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArmTelemetryStatus {
+    NoSocket,
+    SocketUnreachable,
+    StaleCounter,
+    DaemonRestartedOrReset,
+    TruncatedRing,
+    Observed,
+}
+
+#[derive(Debug, Clone)]
 struct ArmExecutionObservation {
     observation: PathObservation,
     first_diagnostic_ms: Option<u64>,
     first_metadata_ready_ms: Option<u64>,
-    queue_delay_ms: u64,
+    spawn_overhead_ms: u64,
+    daemon_probe_latency_ms: Option<u64>,
+    scheduler_wait_us: Vec<u64>,
+    nested_action_outcomes: Vec<TerminalActionOutcome>,
+    telemetry_status: ArmTelemetryStatus,
     stream_bytes: u64,
     target_bytes: u64,
     target_files: u64,
@@ -1359,6 +1432,144 @@ fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
     }
 }
 
+/// Probe `rabsd`'s read-only `"replay-telemetry"` frame to obtain real monotonic
+/// scheduler-wait intervals and terminal-only action dispositions since `since_seq`
+/// without advancing the daemon's monotonic telemetry sequence counter.
+fn probe_daemon_replay_telemetry(socket: &Path, since_seq: u64) -> Option<DaemonTelemetrySnapshot> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        const HELLO_LINE: &str = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
+        const MAX_HELLO_BYTES: usize = 64 * 1024;
+        const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+        let started = Instant::now();
+        let stream = UnixStream::connect(socket).ok()?;
+        let timeout = Some(Duration::from_secs(2));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut writer = stream;
+
+        writer.write_all(HELLO_LINE.as_bytes()).ok()?;
+        writer.flush().ok()?;
+        let hello_line = read_bounded_line(&mut reader, MAX_HELLO_BYTES)?;
+        let hello_reply: serde_json::Value = serde_json::from_str(&hello_line).ok()?;
+        if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok") {
+            return None;
+        }
+
+        let req = format!("{{\"kind\":\"replay-telemetry\",\"since_seq\":{since_seq}}}\n");
+        writer.write_all(req.as_bytes()).ok()?;
+        writer.flush().ok()?;
+        let line = read_bounded_line(&mut reader, MAX_REPLY_BYTES)?;
+        let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
+        if value.get("kind").and_then(serde_json::Value::as_str) != Some("replay-telemetry") {
+            return None;
+        }
+
+        let daemon_instance_id = value
+            .get("daemon_instance_id")
+            .and_then(serde_json::Value::as_str)?
+            .to_owned();
+        let seq = value.get("seq").and_then(serde_json::Value::as_u64)?;
+        let events_truncated = value
+            .get("events_truncated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        let mut action_outcomes = Vec::new();
+        if let Some(items) = value
+            .get("action_events")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in items {
+                let Some(class_str) = item.get("action_class").and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(action_class) = parse_action_class_token(class_str) else {
+                    continue;
+                };
+                let disposition = item
+                    .get("disposition")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(TerminalActionDisposition::parse_str)
+                    .unwrap_or(TerminalActionDisposition::Unknown);
+                let preliminary_hit = item
+                    .get("preliminary_hit")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let materialization_failed = item
+                    .get("materialization_failed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let compiler_skip_authorized = item
+                    .get("compiler_skip_authorized")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let publication_committed = item
+                    .get("publication_committed")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let scheduler_wait_us = item
+                    .get("scheduler_wait_us")
+                    .and_then(serde_json::Value::as_u64);
+                action_outcomes.push(TerminalActionOutcome {
+                    action_class,
+                    disposition,
+                    preliminary_hit,
+                    materialization_failed,
+                    compiler_skip_authorized,
+                    publication_committed,
+                    scheduler_wait_us,
+                });
+            }
+        }
+
+        let mut scheduler_wait_us = Vec::new();
+        if let Some(items) = value
+            .get("scheduler_wait_events")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in items {
+                if let Some(wait_us) = item.get("wait_us").and_then(serde_json::Value::as_u64) {
+                    scheduler_wait_us.push(wait_us);
+                }
+            }
+        }
+
+        Some(DaemonTelemetrySnapshot {
+            daemon_instance_id,
+            seq,
+            probe_latency_ms,
+            events_truncated,
+            action_outcomes,
+            scheduler_wait_us,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (socket, since_seq);
+        None
+    }
+}
+
+fn is_direct_compiler_command(command: &[String]) -> bool {
+    let Some(first) = command.first() else {
+        return false;
+    };
+    let name = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    matches!(
+        name,
+        "rustc" | "rabs-wrap" | "rabs-cc" | "rabs-cxx" | "rabs-ar" | "rabs-ld"
+    )
+}
+
 fn collect_rmeta_paths(root: &Path) -> HashSet<PathBuf> {
     let mut found = HashSet::new();
     let mut stack = vec![root.to_path_buf()];
@@ -1537,6 +1748,8 @@ fn run_one_arm(
 ) -> Result<ArmExecutionObservation, String> {
     let preexisting_rmeta = collect_rmeta_paths(target_dir);
     let initial_daemon_status = rabs_socket.and_then(probe_daemon_status);
+    let before_telemetry =
+        rabs_socket.and_then(|sock| probe_daemon_replay_telemetry(sock, u64::MAX));
     let cpu_before = read_self_child_cpu_ticks();
 
     let mut cmd = Command::new(&command[0]);
@@ -1748,8 +1961,84 @@ fn run_one_arm(
         None
     };
 
-    let queue_delay_ms =
-        spawn_ms.saturating_add(daemon_status.map_or(0, |sample| sample.probe_latency_ms));
+    let after_telemetry = match (rabs_socket, &before_telemetry) {
+        (Some(sock), Some(before)) => probe_daemon_replay_telemetry(sock, before.seq),
+        (Some(sock), None) => probe_daemon_replay_telemetry(sock, u64::MAX),
+        (None, _) => None,
+    };
+
+    let mut daemon_probe_latency_ms = daemon_status.map(|sample| sample.probe_latency_ms);
+    if let Some(ref b) = before_telemetry {
+        daemon_probe_latency_ms = Some(
+            daemon_probe_latency_ms.map_or(b.probe_latency_ms, |prev| prev.max(b.probe_latency_ms)),
+        );
+    }
+    if let Some(ref a) = after_telemetry {
+        daemon_probe_latency_ms = Some(
+            daemon_probe_latency_ms.map_or(a.probe_latency_ms, |prev| prev.max(a.probe_latency_ms)),
+        );
+    }
+
+    let (telemetry_status, scheduler_wait_us, nested_action_outcomes) =
+        match (rabs_socket, &before_telemetry, after_telemetry) {
+            (None, _, _) => (ArmTelemetryStatus::NoSocket, Vec::new(), Vec::new()),
+            (Some(_), None, _) | (Some(_), _, None) => (
+                ArmTelemetryStatus::SocketUnreachable,
+                Vec::new(),
+                Vec::new(),
+            ),
+            (Some(_), Some(before), Some(after)) => {
+                if before.daemon_instance_id != after.daemon_instance_id || after.seq < before.seq {
+                    (
+                        ArmTelemetryStatus::DaemonRestartedOrReset,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                } else if after.seq == before.seq {
+                    (ArmTelemetryStatus::StaleCounter, Vec::new(), Vec::new())
+                } else if after.events_truncated {
+                    (ArmTelemetryStatus::TruncatedRing, Vec::new(), Vec::new())
+                } else {
+                    // Collect ONLY real monotonic scheduler wait events from the delta window.
+                    let mut waits = after.scheduler_wait_us;
+                    if waits.is_empty() {
+                        for outcome in &after.action_outcomes {
+                            if let Some(us) = outcome.scheduler_wait_us {
+                                waits.push(us);
+                            }
+                        }
+                    }
+                    (ArmTelemetryStatus::Observed, waits, after.action_outcomes)
+                }
+            }
+        };
+
+    // Split outer subprocess execution from nested dependency reuse:
+    // A `cargo` invocation itself executes as a subprocess even when nested
+    // dependencies hit cache; only a direct compiler command whose single
+    // terminally verified action was served with `compiler_skip_authorized`
+    // is marked `Availability::CacheHit` at the outer subprocess level.
+    let outer_availability = if is_direct_compiler_command(command)
+        && telemetry_status == ArmTelemetryStatus::Observed
+        && !nested_action_outcomes.is_empty()
+    {
+        let summary = terminal_served_telemetry_from_outcomes(&nested_action_outcomes);
+        if summary.eligible_total > 0
+            && summary.served == summary.eligible_total
+            && summary.executed == 0
+            && summary.refused == 0
+            && summary.unknown == 0
+            && summary.preliminary_hits_failed_materialization == 0
+            && summary.compiler_skips_proven == summary.eligible_total
+        {
+            Availability::CacheHit
+        } else {
+            Availability::Executed
+        }
+    } else {
+        Availability::Executed
+    };
+
     let stream_bytes = u64::try_from(stdout.len().saturating_add(stderr.len())).unwrap_or(u64::MAX);
 
     #[cfg(unix)]
@@ -1766,7 +2055,7 @@ fn run_one_arm(
     Ok(ArmExecutionObservation {
         observation: PathObservation {
             path_name: path_name.to_owned(),
-            availability: Availability::Executed,
+            availability: outer_availability,
             outcome: Some(outcome),
             stdout_digest: correlation_hash(&stdout),
             stderr_digest: correlation_hash(&stderr),
@@ -1774,7 +2063,11 @@ fn run_one_arm(
         },
         first_diagnostic_ms,
         first_metadata_ready_ms,
-        queue_delay_ms,
+        spawn_overhead_ms: spawn_ms,
+        daemon_probe_latency_ms,
+        scheduler_wait_us,
+        nested_action_outcomes,
+        telemetry_status,
         stream_bytes,
         target_bytes,
         target_files,
@@ -1862,23 +2155,59 @@ pub fn run_pair_benchmark(
     aa_check: bool,
     command: &[String],
 ) -> Result<PairBenchmarkReport, String> {
+    run_pair_with_options(
+        workdir,
+        rabs_wrap,
+        rabs_socket,
+        iterations,
+        aa_check,
+        None,
+        None,
+        command,
+        &[],
+    )
+}
+
+/// Run interleaved paired iterations with declared target-relative artifact parity
+/// verification and optional explicit arm-kind / `(workload, host)` cohort metadata (`bd-qyobv`).
+///
+/// # Errors
+/// Invalid arguments, scratch directory creation failures, artifact parity mismatch,
+/// or a command that cannot execute.
+#[allow(clippy::too_many_arguments)]
+pub fn run_pair_with_options(
+    workdir: &Path,
+    rabs_wrap: Option<&Path>,
+    rabs_socket: Option<&Path>,
+    iterations: usize,
+    aa_check: bool,
+    arm_kind: Option<ComparisonArmKind>,
+    cohort: Option<WorkloadHostCohort>,
+    command: &[String],
+    artifacts: &[PathBuf],
+) -> Result<PairBenchmarkReport, String> {
     run_pair_with_artifacts(
         workdir,
         rabs_wrap,
         rabs_socket,
         iterations,
         aa_check,
+        arm_kind,
+        cohort,
         command,
-        &[],
+        artifacts,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_pair_with_artifacts(
     workdir: &Path,
     rabs_wrap: Option<&Path>,
     rabs_socket: Option<&Path>,
     iterations: usize,
     aa_check: bool,
+    arm_kind_override: Option<ComparisonArmKind>,
+    cohort: Option<WorkloadHostCohort>,
     command: &[String],
     artifacts: &[PathBuf],
 ) -> Result<PairBenchmarkReport, String> {
@@ -1907,6 +2236,11 @@ fn run_pair_with_artifacts(
         return Err("--rabs-socket requires --rabs-wrap".to_owned());
     }
     let effective_aa = aa_check || rabs_wrap.is_none();
+    let effective_arm_kind = if effective_aa {
+        ComparisonArmKind::AaSelfNoiseFloor
+    } else {
+        arm_kind_override.unwrap_or(ComparisonArmKind::StockBaseline)
+    };
     let cand_wrap = if effective_aa { None } else { rabs_wrap };
     let cand_socket = if effective_aa { None } else { rabs_socket };
     let cand_name = if effective_aa {
@@ -1920,9 +2254,19 @@ fn run_pair_with_artifacts(
     let mut rows = Vec::with_capacity(iterations);
     let mut baseline_durations = Vec::with_capacity(iterations);
     let mut candidate_durations = Vec::with_capacity(iterations);
+    let mut paired_durations = Vec::with_capacity(iterations);
     let mut first_diag_samples = Vec::with_capacity(iterations);
     let mut first_meta_samples = Vec::with_capacity(iterations);
-    let mut queue_delay_samples = Vec::with_capacity(iterations);
+    let mut spawn_overhead_samples = Vec::with_capacity(iterations);
+    let mut daemon_probe_samples = Vec::with_capacity(iterations);
+    let mut scheduler_wait_us_samples: Vec<u64> = Vec::new();
+    let mut scheduler_wait_ms_samples: Vec<u64> = Vec::new();
+    let mut nested_action_outcomes: Vec<TerminalActionOutcome> = Vec::new();
+    let mut saw_stale_counter = false;
+    let mut saw_daemon_reset = false;
+    let mut saw_truncated_ring = false;
+    let mut saw_socket_unreachable = false;
+    let mut saw_no_socket = false;
     let mut baseline_stream_bytes = 0_u64;
     let mut candidate_stream_bytes = 0_u64;
     let mut baseline_artifact_bytes = 0_u64;
@@ -1998,7 +2342,24 @@ fn run_pair_with_artifacts(
         if let Some(ms) = cand_arm.first_metadata_ready_ms {
             first_meta_samples.push(ms);
         }
-        queue_delay_samples.push(cand_arm.queue_delay_ms);
+        spawn_overhead_samples.push(cand_arm.spawn_overhead_ms);
+        if let Some(ms) = cand_arm.daemon_probe_latency_ms {
+            daemon_probe_samples.push(ms);
+        }
+        match cand_arm.telemetry_status {
+            ArmTelemetryStatus::Observed => {
+                for &wait_us in &cand_arm.scheduler_wait_us {
+                    scheduler_wait_us_samples.push(wait_us);
+                    scheduler_wait_ms_samples.push(wait_us / 1_000);
+                }
+                nested_action_outcomes.extend(cand_arm.nested_action_outcomes);
+            }
+            ArmTelemetryStatus::NoSocket => saw_no_socket = true,
+            ArmTelemetryStatus::SocketUnreachable => saw_socket_unreachable = true,
+            ArmTelemetryStatus::StaleCounter => saw_stale_counter = true,
+            ArmTelemetryStatus::DaemonRestartedOrReset => saw_daemon_reset = true,
+            ArmTelemetryStatus::TruncatedRing => saw_truncated_ring = true,
+        }
         baseline_stream_bytes = baseline_stream_bytes.saturating_add(base_arm.stream_bytes);
         candidate_stream_bytes = candidate_stream_bytes.saturating_add(cand_arm.stream_bytes);
         baseline_artifact_bytes = baseline_artifact_bytes.saturating_add(base_arm.target_bytes);
@@ -2048,6 +2409,7 @@ fn run_pair_with_artifacts(
         let diverged = diff.diverged();
         baseline_durations.push(base_obs.duration_ms);
         candidate_durations.push(cand_obs.duration_ms);
+        paired_durations.push((base_obs.duration_ms, cand_obs.duration_ms));
         rows.push(PairIterationRow {
             iteration: idx + 1,
             order: if stock_first {
@@ -2087,6 +2449,55 @@ fn run_pair_with_artifacts(
         0
     };
 
+    let missing_telemetry_reason = if saw_daemon_reset {
+        "rabsd daemon instance restarted or telemetry counter reset mid-arm"
+    } else if saw_truncated_ring {
+        "rabsd replay-telemetry event ring truncated before post-arm collection"
+    } else if saw_stale_counter {
+        "rabsd replay-telemetry counter did not advance during candidate arm (stale-counter control)"
+    } else if saw_socket_unreachable {
+        "rabsd Unix socket did not respond to replay-telemetry frame"
+    } else if saw_no_socket {
+        "no live rabsd Unix socket (--rabs-socket) provided for scheduler/disposition correlation"
+    } else {
+        "no scheduler enqueue-to-admit events observed on live rabsd socket"
+    };
+
+    let telemetry_clean = !saw_daemon_reset && !saw_truncated_ring;
+    let queue_delay_group = if telemetry_clean {
+        percentiles(&scheduler_wait_ms_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: missing_telemetry_reason,
+            },
+            MetricGroup::Measured,
+        )
+    } else {
+        MetricGroup::NotInstrumented {
+            needs: missing_telemetry_reason,
+        }
+    };
+    let scheduler_wait_us_group = if telemetry_clean {
+        percentiles(&scheduler_wait_us_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: missing_telemetry_reason,
+            },
+            MetricGroup::Measured,
+        )
+    } else {
+        MetricGroup::NotInstrumented {
+            needs: missing_telemetry_reason,
+        }
+    };
+    let nested_disposition_group = if telemetry_clean && !nested_action_outcomes.is_empty() {
+        MetricGroup::Measured(terminal_served_telemetry_from_outcomes(
+            &nested_action_outcomes,
+        ))
+    } else {
+        MetricGroup::NotInstrumented {
+            needs: missing_telemetry_reason,
+        }
+    };
+
     let telemetry = BenchmarkTelemetry {
         first_diagnostic_latency: percentiles(&first_diag_samples).map_or(
             MetricGroup::NotInstrumented {
@@ -2108,12 +2519,21 @@ fn run_pair_with_artifacts(
             invocations_observed: iterations.saturating_mul(2),
             candidate_executed_invocations,
         }),
-        queue_delay: percentiles(&queue_delay_samples).map_or(
+        queue_delay: queue_delay_group,
+        scheduler_wait_us: scheduler_wait_us_group,
+        spawn_overhead: percentiles(&spawn_overhead_samples).map_or(
             MetricGroup::NotInstrumented {
-                needs: "no candidate invocations executed",
+                needs: "no candidate subprocess spawns recorded",
             },
             MetricGroup::Measured,
         ),
+        daemon_probe_latency: percentiles(&daemon_probe_samples).map_or(
+            MetricGroup::NotInstrumented {
+                needs: "no live rabsd Unix socket probe RTT observed",
+            },
+            MetricGroup::Measured,
+        ),
+        nested_action_disposition: nested_disposition_group,
         transfer: MetricGroup::Measured(TransferMetrics {
             baseline_stream_bytes,
             candidate_stream_bytes,
@@ -2167,6 +2587,7 @@ fn run_pair_with_artifacts(
     let candidate_spread_pct = spread_pct(&candidate_durations);
     let noise_floor_invalidated =
         iterations >= 2 && (baseline_spread_pct > 30 || candidate_spread_pct > 30);
+    let pair_ratio_summary = PairRatioSummary::compute(effective_arm_kind, &paired_durations);
 
     let (median_delta_ms, speedup_permille) =
         match (&b008.baseline_latency, &b008.candidate_latency) {
@@ -2184,6 +2605,9 @@ fn run_pair_with_artifacts(
         workdir: workdir.display().to_string(),
         command: command_joined,
         aa_mode: effective_aa,
+        arm_kind: effective_arm_kind,
+        self_comparison_not_win: effective_arm_kind.is_self_comparison_not_win(),
+        cohort,
         rabs_wrap: cand_wrap.map(|p| p.display().to_string()),
         rabs_socket: cand_socket.map(|p| p.display().to_string()),
         iterations: rows,
@@ -2194,6 +2618,7 @@ fn run_pair_with_artifacts(
         noise_floor_invalidated,
         median_delta_ms,
         speedup_permille,
+        pair_ratio_summary,
         divergences: session.divergences(),
         verified_artifacts: artifacts.to_vec(),
         instrumented_groups,
@@ -2235,6 +2660,12 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         "workdir": report.workdir,
         "command": report.command,
         "aa_mode": report.aa_mode,
+        "arm_kind": report.arm_kind.as_str(),
+        "self_comparison_not_win": report.self_comparison_not_win,
+        "cohort": report.cohort.as_ref().map(|c| serde_json::json!({
+            "workload": c.workload,
+            "host": c.host,
+        })),
         "rabs_wrap": report.rabs_wrap,
         "rabs_socket": report.rabs_socket,
         "iterations": iterations,
@@ -2245,6 +2676,17 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         "noise_floor_invalidated": report.noise_floor_invalidated,
         "median_delta_ms": report.median_delta_ms,
         "speedup_permille": report.speedup_permille,
+        "pair_ratio_summary": {
+            "pair_count": report.pair_ratio_summary.pair_count,
+            "arm_kind": report.pair_ratio_summary.arm_kind.as_str(),
+            "self_comparison_not_win": report.pair_ratio_summary.self_comparison_not_win,
+            "ratio_of_per_arm_p50_permille": report.pair_ratio_summary.ratio_of_per_arm_p50_permille,
+            "ratio_of_per_arm_p90_permille": report.pair_ratio_summary.ratio_of_per_arm_p90_permille,
+            "p50_of_per_pair_ratios_permille": report.pair_ratio_summary.p50_of_per_pair_ratios_permille,
+            "p90_of_per_pair_ratios_permille": report.pair_ratio_summary.p90_of_per_pair_ratios_permille,
+            "p95_of_per_pair_ratios_permille": report.pair_ratio_summary.p95_of_per_pair_ratios_permille,
+            "undefined_ratio_pairs": report.pair_ratio_summary.undefined_ratio_pairs,
+        },
         "divergences": report.divergences,
         "instrumented_groups": report.instrumented_groups,
         "b008_report": b008,
@@ -2358,16 +2800,40 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
             rabs_socket,
             iterations,
             aa_check,
+            arm_kind,
+            workload,
+            host,
             json,
             artifacts,
             command,
         } => {
+            let cohort = match (workload, host) {
+                (Some(w), Some(h)) => Some(WorkloadHostCohort {
+                    workload: w,
+                    host: h,
+                }),
+                (Some(w), None) => Some(WorkloadHostCohort {
+                    workload: w,
+                    host: "local".to_owned(),
+                }),
+                (None, Some(h)) => Some(WorkloadHostCohort {
+                    workload: workdir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("workspace")
+                        .to_owned(),
+                    host: h,
+                }),
+                (None, None) => None,
+            };
             let report = run_pair_with_artifacts(
                 &workdir,
                 rabs_wrap.as_deref(),
                 rabs_socket.as_deref(),
                 iterations,
                 aa_check,
+                arm_kind,
+                cohort,
                 &command,
                 &artifacts,
             )?;
@@ -2542,21 +3008,24 @@ mod tests {
         assert_eq!(report.iterations[0].order, "stock-first");
         assert_eq!(report.iterations[1].order, "candidate-first");
         assert_eq!(report.divergences, 0);
-        // Trivial command emits no diagnostics, no .rmeta, and has no --rabs-socket:
-        // B008 honesty requires those 3 groups to remain NotInstrumented (9/12 on Linux).
+        // Trivial socketless command emits no diagnostics, no .rmeta, and has no
+        // --rabs-socket: B008 honesty requires those 4 groups (incl. queue_delay,
+        // never fabricated from spawn+probe!) to remain NotInstrumented (8/12 on Linux).
         #[cfg(target_os = "linux")]
         assert_eq!(
-            report.instrumented_groups, 9,
-            "expected 9/12 measured groups for a non-diagnostic, non-rmeta, socketless A/A command"
+            report.instrumented_groups, 8,
+            "expected 8/12 measured groups for a non-diagnostic, non-rmeta, socketless A/A command"
         );
+        assert!(report.self_comparison_not_win);
         let json = pair_to_json(&report);
         assert_eq!(json["schema"], PAIR_SCHEMA);
         assert_eq!(json["divergences"], 0);
+        assert_eq!(json["self_comparison_not_win"], true);
         assert!(format_pair(&report).contains("divergences: 0"));
         let b008 = &json["b008_report"];
         for key in [
             "tool_seconds",
-            "queue_delay",
+            "spawn_overhead",
             "transfer",
             "cpu_memory",
             "storage_growth",
@@ -2571,14 +3040,27 @@ mod tests {
         for key in [
             "first_diagnostic_latency",
             "first_metadata_ready_latency",
+            "queue_delay",
+            "scheduler_wait_us",
+            "daemon_probe_latency",
+            "nested_action_disposition",
             "speculation",
         ] {
             assert!(
                 b008[key]["not_instrumented"].is_string(),
-                "group `{key}` with zero observations must report not_instrumented, got: {}",
+                "group `{key}` without live daemon telemetry must report not_instrumented, got: {}",
                 b008[key]
             );
         }
+        assert_eq!(b008["denominators"]["paired_rows"], 2);
+        assert_eq!(b008["denominators"]["nested_eligible_actions"], 0);
+        assert!(
+            b008["missing_groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["group"] == "queue_delay")
+        );
         assert_eq!(b008["tool_seconds"]["tool"], "sh");
         assert_eq!(b008["tool_seconds"]["invocations_observed"], 4);
         assert_eq!(b008["transfer"]["baseline_stream_bytes"], 18);
@@ -2600,6 +3082,8 @@ mod tests {
             None,
             2,
             true,
+            None,
+            None,
             &["sh".to_owned(), "-c".to_owned(), script.to_owned()],
             &[PathBuf::from("debug/demo.bin")],
         )
@@ -2607,14 +3091,16 @@ mod tests {
         assert_eq!(report.divergences, 0);
         #[cfg(target_os = "linux")]
         assert_eq!(
-            report.instrumented_groups, 11,
-            "diagnostics + .rmeta without daemon socket must yield 11/12 measured groups on Linux"
+            report.instrumented_groups, 10,
+            "diagnostics + .rmeta without live daemon socket must yield 10/12 measured groups on Linux (queue_delay and speculation stay NotInstrumented)"
         );
         let json = pair_to_json(&report);
         let b008 = &json["b008_report"];
         assert_eq!(b008["first_diagnostic_latency"]["samples"], 2);
         assert_eq!(b008["first_metadata_ready_latency"]["samples"], 2);
-        assert_eq!(b008["queue_delay"]["samples"], 2);
+        assert_eq!(b008["spawn_overhead"]["samples"], 2);
+        assert!(b008["queue_delay"]["not_instrumented"].is_string());
+        assert!(b008["nested_action_disposition"]["not_instrumented"].is_string());
         assert_eq!(b008["transfer"]["verified_artifact_checks"], 2);
         assert_eq!(b008["transfer"]["verified_artifact_bytes"], 54);
         assert!(
@@ -2626,6 +3112,102 @@ mod tests {
         assert_eq!(b008["transfer"]["candidate_artifact_files"], 4);
         assert_eq!(b008["storage_growth"]["growth_permille"], 0);
         assert!(b008["speculation"]["not_instrumented"].is_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pair_benchmark_stale_counter_control_refuses_to_fabricate_queue_or_hits() {
+        use std::os::unix::net::UnixListener;
+        let pid = std::process::id();
+        let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sock_dir = PathBuf::from(format!("/tmp/rabs-stale-{pid}-{seq}"));
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("stale.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let _ = listener.set_nonblocking(true);
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let req: serde_json::Value =
+                        serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+                    let reply = match req.get("kind").and_then(serde_json::Value::as_str) {
+                        Some("hello") => {
+                            "{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n"
+                        }
+                        Some("status") => {
+                            "{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":0}\n"
+                        }
+                        Some("speculation-status") => {
+                            "{\"kind\":\"speculation-status\",\"runs_count\":0,\"watched_workspaces\":0}\n"
+                        }
+                        // Stale counter: seq stays stuck at 99 before and after the arm!
+                        Some("replay-telemetry") => {
+                            "{\"v\":1,\"kind\":\"replay-telemetry\",\"daemon_instance_id\":\"stale-1\",\"seq\":99,\"events_truncated\":false,\"action_events\":[],\"scheduler_wait_events\":[]}\n"
+                        }
+                        _ => "{\"kind\":\"refusal\",\"reason\":\"unknown\",\"detail\":\"\"}\n",
+                    };
+                    let _ = writer.write_all(reply.as_bytes());
+                    let _ = writer.flush();
+                    line.clear();
+                }
+            }
+        });
+
+        let scratch = ScratchDir::create("stale-control").unwrap();
+        let report = run_pair_with_options(
+            &scratch.path,
+            Some(Path::new("/fake/rabs-wrap")),
+            Some(&sock_path),
+            1,
+            false,
+            Some(ComparisonArmKind::StockBaseline),
+            Some(WorkloadHostCohort {
+                workload: "stale-ctrl".to_owned(),
+                host: "local".to_owned(),
+            }),
+            &[
+                "sh".to_owned(),
+                "-c".to_owned(),
+                "printf stale-ok".to_owned(),
+            ],
+            &[],
+        )
+        .unwrap();
+        stop.store(true, Ordering::Release);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&sock_dir);
+
+        let json = pair_to_json(&report);
+        let b008 = &json["b008_report"];
+        assert!(
+            b008["queue_delay"]["not_instrumented"]
+                .as_str()
+                .unwrap()
+                .contains("stale-counter"),
+            "stale counter must refuse queue_delay: {}",
+            b008["queue_delay"]
+        );
+        assert!(
+            b008["nested_action_disposition"]["not_instrumented"]
+                .as_str()
+                .unwrap()
+                .contains("stale-counter"),
+            "stale counter must refuse nested_action_disposition: {}",
+            b008["nested_action_disposition"]
+        );
+        // Probe RTT and spawn overhead ARE still measured separately!
+        assert_eq!(b008["spawn_overhead"]["samples"], 1);
+        assert_eq!(b008["daemon_probe_latency"]["samples"], 1);
     }
 
     #[test]

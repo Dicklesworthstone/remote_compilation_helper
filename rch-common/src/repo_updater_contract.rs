@@ -1618,15 +1618,14 @@ impl RepoConvergenceObservationRequest {
         const MAX_VERSION_LEN: usize = 128;
 
         let check_token = |name: &str, value: &str, max_len: usize| -> Result<(), String> {
-            let trimmed = value.trim();
-            if trimmed.is_empty() {
-                return Err(format!("{name} cannot be empty"));
-            }
-            if trimmed.len() > max_len {
+            if value.len() > max_len {
                 return Err(format!("{name} exceeds maximum length of {max_len}"));
             }
-            if trimmed.chars().any(char::is_control) {
+            if value.chars().any(char::is_control) {
                 return Err(format!("{name} cannot contain control characters"));
+            }
+            if value.trim().is_empty() {
+                return Err(format!("{name} cannot be empty"));
             }
             Ok(())
         };

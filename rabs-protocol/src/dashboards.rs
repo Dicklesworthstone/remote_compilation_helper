@@ -188,6 +188,418 @@ pub fn served_fraction_from_receipts(receipts: &[DecisionReceipt]) -> ServedFrac
     }
 }
 
+/// Terminal disposition of one eligible compiler/build action (`bd-qyobv`).
+///
+/// Strictly separates a preliminary cache lookup hit from a terminally
+/// delivered result: an action is [`Self::Served`] ONLY when materialization
+/// succeeded and compiler skip was authorized without fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalActionDisposition {
+    /// Terminal delivered cache hit with proven compiler skip (`H`).
+    Served,
+    /// Compiler actually executed (cache miss or fallback after failed materialization) (`E`).
+    Executed,
+    /// Explicit refusal / ineligible / capacity refusal (`R`).
+    Refused,
+    /// Missing, disconnected, cancelled, or ambiguous terminal observation (`U`).
+    Unknown,
+}
+
+impl TerminalActionDisposition {
+    /// Canonical lowercase wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Served => "served",
+            Self::Executed => "executed",
+            Self::Refused => "refused",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse canonical lowercase wire token.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "served" => Some(Self::Served),
+            "executed" => Some(Self::Executed),
+            "refused" => Some(Self::Refused),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+}
+
+/// One eligible action's correlated terminal observation (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalActionOutcome {
+    /// Semantic action class.
+    pub action_class: ActionClass,
+    /// Terminal disposition (counted once per eligible action).
+    pub disposition: TerminalActionDisposition,
+    /// Whether the action initially saw a preliminary cache lookup hit.
+    pub preliminary_hit: bool,
+    /// Whether materialization/installation failed after a preliminary hit.
+    pub materialization_failed: bool,
+    /// Whether `compiler_skip_authorized == true` was terminally confirmed.
+    pub compiler_skip_authorized: bool,
+    /// Whether an executed attempt committed a terminal publication.
+    pub publication_committed: bool,
+    /// Observed scheduler enqueue-to-admit wait interval in microseconds, if measured.
+    pub scheduler_wait_us: Option<u64>,
+}
+
+impl TerminalActionOutcome {
+    /// Construct a terminal outcome while enforcing the terminal-only hit invariant:
+    /// a preliminary hit whose materialization failed or lacked confirmed
+    /// `compiler_skip_authorized` can NEVER be recorded as [`TerminalActionDisposition::Served`].
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn from_delivery(
+        action_class: ActionClass,
+        preliminary_hit: bool,
+        materialization_failed: bool,
+        compiler_skip_authorized: bool,
+        compiler_executed: bool,
+        explicit_refusal: bool,
+        publication_committed: bool,
+        scheduler_wait_us: Option<u64>,
+    ) -> Self {
+        let disposition =
+            if compiler_skip_authorized && !materialization_failed && !compiler_executed {
+                TerminalActionDisposition::Served
+            } else if compiler_executed {
+                TerminalActionDisposition::Executed
+            } else if explicit_refusal || materialization_failed {
+                TerminalActionDisposition::Refused
+            } else {
+                TerminalActionDisposition::Unknown
+            };
+        Self {
+            action_class,
+            disposition,
+            preliminary_hit,
+            materialization_failed,
+            compiler_skip_authorized: matches!(disposition, TerminalActionDisposition::Served),
+            publication_committed,
+            scheduler_wait_us,
+        }
+    }
+}
+
+/// Exact integer uncertainty interval `[H/N, (H+U)/N]` for served fraction (`bd-qyobv`).
+///
+/// `N == 0` is undefined and yields `None` from [`Self::compute`]. Uncertainty
+/// crossing the `> 90%` (`900` permille) descriptive goal CANNOT establish it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServedFractionBounds {
+    /// Proven terminal served hits (`H`).
+    pub proven_served: u64,
+    /// Unknown terminal dispositions (`U`).
+    pub unknown: u64,
+    /// Total eligible actions (`N = H + E + R + U`, always `>= 1`).
+    pub eligible_total: u64,
+    /// Lower bound `H * 1000 / N` in permille (`0..=1000`).
+    pub lower_permille: u32,
+    /// Upper bound `(H + U) * 1000 / N` in permille (`0..=1000`).
+    pub upper_permille: u32,
+    /// True ONLY when the lower bound strictly exceeds `90%` (`H * 10 > N * 9`).
+    pub certainly_meets_long_run_goal: bool,
+    /// True when the lower bound does NOT exceed `90%` yet the upper bound does
+    /// (`H * 10 <= N * 9 && (H + U) * 10 > N * 9`), so uncertainty crosses the goal.
+    pub uncertainty_crosses_goal: bool,
+}
+
+impl ServedFractionBounds {
+    /// Compute `[H/N, (H+U)/N]` in permille. Returns `None` when `eligible_total == 0`.
+    #[must_use]
+    pub fn compute(proven_served: u64, unknown: u64, eligible_total: u64) -> Option<Self> {
+        if eligible_total == 0 {
+            return None;
+        }
+        let n = u128::from(eligible_total);
+        let h = u128::from(proven_served.min(eligible_total));
+        let u = u128::from(unknown.min(eligible_total.saturating_sub(proven_served)));
+        let lower_permille = u32::try_from((h * 1_000) / n).unwrap_or(1_000);
+        let upper_permille = u32::try_from(((h + u) * 1_000) / n).unwrap_or(1_000);
+        let certainly_meets_long_run_goal = h * 10 > n * 9;
+        let upper_exceeds_goal = (h + u) * 10 > n * 9;
+        let uncertainty_crosses_goal = !certainly_meets_long_run_goal && upper_exceeds_goal;
+        Some(Self {
+            proven_served,
+            unknown,
+            eligible_total,
+            lower_permille,
+            upper_permille,
+            certainly_meets_long_run_goal,
+            uncertainty_crosses_goal,
+        })
+    }
+}
+
+/// Per-action-class terminal disposition counts and uncertainty bounds (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassTerminalDisposition {
+    /// Semantic action class.
+    pub action_class: ActionClass,
+    /// Proven terminal served hits (`H`).
+    pub served: u64,
+    /// Executed invocations (`E`).
+    pub executed: u64,
+    /// Refused invocations (`R`).
+    pub refused: u64,
+    /// Unknown dispositions (`U`).
+    pub unknown: u64,
+    /// Total eligible actions in this class (`N = H + E + R + U`).
+    pub eligible_total: u64,
+    /// Preliminary hits that failed during materialization/install.
+    pub preliminary_hits_failed_materialization: u64,
+    /// Exact `[H/N, (H+U)/N]` bounds (`None` when `N == 0`).
+    pub bounds: Option<ServedFractionBounds>,
+}
+
+/// Terminal-only served-fraction telemetry separating served, executed, refused,
+/// and unknown dispositions with `[H/N, (H+U)/N]` uncertainty bounds (`bd-qyobv`).
+///
+/// The `> 90%` served fraction remains descriptive ([`ServedFractionStanding::ReportedNotGated`])
+/// until the Phase 5 / M16 frontier review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalServedTelemetry {
+    /// Total eligible actions inspected across all classes (`N = H + E + R + U`).
+    pub eligible_total: u64,
+    /// Proven terminal served actions (`H`).
+    pub served: u64,
+    /// Executed actions (`E`).
+    pub executed: u64,
+    /// Refused actions (`R`).
+    pub refused: u64,
+    /// Unknown dispositions (`U`).
+    pub unknown: u64,
+    /// Preliminary cache hits offered prior to materialization.
+    pub preliminary_hits_offered: u64,
+    /// Preliminary cache hits that failed during materialization (never counted in `served`).
+    pub preliminary_hits_failed_materialization: u64,
+    /// Actions with proven `compiler_skip_authorized == true`.
+    pub compiler_skips_proven: u64,
+    /// Executed attempts with terminal publication committed.
+    pub publications_committed: u64,
+    /// All-action uncertainty bounds `[H/N, (H+U)/N]` (`None` when `N == 0`).
+    pub bounds: Option<ServedFractionBounds>,
+    /// Cacheable `rustc` compile eligible total (`N_rustc`).
+    pub rustc_eligible_total: u64,
+    /// Cacheable `rustc` compile proven served (`H_rustc`).
+    pub rustc_served: u64,
+    /// Cacheable `rustc` compile executed (`E_rustc`).
+    pub rustc_executed: u64,
+    /// Cacheable `rustc` compile refused (`R_rustc`).
+    pub rustc_refused: u64,
+    /// Cacheable `rustc` compile unknown (`U_rustc`).
+    pub rustc_unknown: u64,
+    /// Cacheable `rustc` compile bounds `[H_rustc/N_rustc, (H_rustc+U_rustc)/N_rustc]`.
+    pub rustc_bounds: Option<ServedFractionBounds>,
+    /// Descriptive long-run §6 target in permille (`900` = 90%).
+    pub goal_permille: u32,
+    /// True ONLY when `rustc` lower bound strictly exceeds `90%` (`N_rustc > 0 && H * 10 > N * 9`).
+    pub certainly_meets_long_run_goal: bool,
+    /// True when `rustc` uncertainty interval crosses `90%` (cannot establish goal).
+    pub uncertainty_crosses_goal: bool,
+    /// Governance standing (`ReportedNotGated` until M16).
+    pub standing: ServedFractionStanding,
+    /// Per-class terminal counts sorted deterministically by [`ActionClass`].
+    pub by_class: Vec<ClassTerminalDisposition>,
+}
+
+impl Default for TerminalServedTelemetry {
+    fn default() -> Self {
+        Self {
+            eligible_total: 0,
+            served: 0,
+            executed: 0,
+            refused: 0,
+            unknown: 0,
+            preliminary_hits_offered: 0,
+            preliminary_hits_failed_materialization: 0,
+            compiler_skips_proven: 0,
+            publications_committed: 0,
+            bounds: None,
+            rustc_eligible_total: 0,
+            rustc_served: 0,
+            rustc_executed: 0,
+            rustc_refused: 0,
+            rustc_unknown: 0,
+            rustc_bounds: None,
+            goal_permille: LONG_RUN_SERVED_GOAL_PERMILLE,
+            certainly_meets_long_run_goal: false,
+            uncertainty_crosses_goal: false,
+            standing: ServedFractionStanding::ReportedNotGated,
+            by_class: Vec::new(),
+        }
+    }
+}
+
+/// Compute [`TerminalServedTelemetry`] from correlated terminal action outcomes (`bd-qyobv`).
+///
+/// Every outcome is counted exactly once under its terminal disposition (`H`, `E`,
+/// `R`, or `U`). Any outcome marked `Served` without `compiler_skip_authorized` or
+/// with `materialization_failed` is conservatively downgraded to `Refused`/`Unknown`
+/// so a preliminary lookup hit can never be laundered into a proven delivered hit.
+#[must_use]
+pub fn terminal_served_telemetry_from_outcomes(
+    outcomes: &[TerminalActionOutcome],
+) -> TerminalServedTelemetry {
+    let mut served = 0_u64;
+    let mut executed = 0_u64;
+    let mut refused = 0_u64;
+    let mut unknown = 0_u64;
+    let mut preliminary_hits_offered = 0_u64;
+    let mut preliminary_hits_failed_materialization = 0_u64;
+    let mut compiler_skips_proven = 0_u64;
+    let mut publications_committed = 0_u64;
+
+    let mut rustc_served = 0_u64;
+    let mut rustc_executed = 0_u64;
+    let mut rustc_refused = 0_u64;
+    let mut rustc_unknown = 0_u64;
+
+    // (class, H, E, R, U, failed_mat)
+    let mut per_class: Vec<(ActionClass, u64, u64, u64, u64, u64)> = Vec::new();
+
+    for outcome in outcomes {
+        if outcome.preliminary_hit {
+            preliminary_hits_offered = preliminary_hits_offered.saturating_add(1);
+        }
+        if outcome.materialization_failed {
+            preliminary_hits_failed_materialization =
+                preliminary_hits_failed_materialization.saturating_add(1);
+        }
+        if outcome.publication_committed {
+            publications_committed = publications_committed.saturating_add(1);
+        }
+
+        // Enforce terminal-only hit honesty even if a caller populated fields directly.
+        let effective = match outcome.disposition {
+            TerminalActionDisposition::Served
+                if outcome.compiler_skip_authorized && !outcome.materialization_failed =>
+            {
+                TerminalActionDisposition::Served
+            }
+            TerminalActionDisposition::Served if outcome.materialization_failed => {
+                TerminalActionDisposition::Refused
+            }
+            TerminalActionDisposition::Served => TerminalActionDisposition::Unknown,
+            other => other,
+        };
+
+        let is_rustc = outcome.action_class.is_rustc_compile();
+        match effective {
+            TerminalActionDisposition::Served => {
+                served = served.saturating_add(1);
+                compiler_skips_proven = compiler_skips_proven.saturating_add(1);
+                if is_rustc {
+                    rustc_served = rustc_served.saturating_add(1);
+                }
+            }
+            TerminalActionDisposition::Executed => {
+                executed = executed.saturating_add(1);
+                if is_rustc {
+                    rustc_executed = rustc_executed.saturating_add(1);
+                }
+            }
+            TerminalActionDisposition::Refused => {
+                refused = refused.saturating_add(1);
+                if is_rustc {
+                    rustc_refused = rustc_refused.saturating_add(1);
+                }
+            }
+            TerminalActionDisposition::Unknown => {
+                unknown = unknown.saturating_add(1);
+                if is_rustc {
+                    rustc_unknown = rustc_unknown.saturating_add(1);
+                }
+            }
+        }
+
+        let failed_inc = u64::from(outcome.materialization_failed);
+        if let Some(entry) = per_class
+            .iter_mut()
+            .find(|(class, ..)| *class == outcome.action_class)
+        {
+            match effective {
+                TerminalActionDisposition::Served => entry.1 = entry.1.saturating_add(1),
+                TerminalActionDisposition::Executed => entry.2 = entry.2.saturating_add(1),
+                TerminalActionDisposition::Refused => entry.3 = entry.3.saturating_add(1),
+                TerminalActionDisposition::Unknown => entry.4 = entry.4.saturating_add(1),
+            }
+            entry.5 = entry.5.saturating_add(failed_inc);
+        } else {
+            let (h, e, r, u) = match effective {
+                TerminalActionDisposition::Served => (1, 0, 0, 0),
+                TerminalActionDisposition::Executed => (0, 1, 0, 0),
+                TerminalActionDisposition::Refused => (0, 0, 1, 0),
+                TerminalActionDisposition::Unknown => (0, 0, 0, 1),
+            };
+            per_class.push((outcome.action_class, h, e, r, u, failed_inc));
+        }
+    }
+
+    per_class.sort_by_key(|(class, ..)| *class);
+    let by_class = per_class
+        .into_iter()
+        .map(|(action_class, h, e, r, u, failed_mat)| {
+            let total = h.saturating_add(e).saturating_add(r).saturating_add(u);
+            ClassTerminalDisposition {
+                action_class,
+                served: h,
+                executed: e,
+                refused: r,
+                unknown: u,
+                eligible_total: total,
+                preliminary_hits_failed_materialization: failed_mat,
+                bounds: ServedFractionBounds::compute(h, u, total),
+            }
+        })
+        .collect();
+
+    let eligible_total = served
+        .saturating_add(executed)
+        .saturating_add(refused)
+        .saturating_add(unknown);
+    let rustc_eligible_total = rustc_served
+        .saturating_add(rustc_executed)
+        .saturating_add(rustc_refused)
+        .saturating_add(rustc_unknown);
+    let bounds = ServedFractionBounds::compute(served, unknown, eligible_total);
+    let rustc_bounds =
+        ServedFractionBounds::compute(rustc_served, rustc_unknown, rustc_eligible_total);
+    let certainly_meets_long_run_goal =
+        rustc_bounds.is_some_and(|b| b.certainly_meets_long_run_goal);
+    let uncertainty_crosses_goal = rustc_bounds.is_some_and(|b| b.uncertainty_crosses_goal);
+
+    TerminalServedTelemetry {
+        eligible_total,
+        served,
+        executed,
+        refused,
+        unknown,
+        preliminary_hits_offered,
+        preliminary_hits_failed_materialization,
+        compiler_skips_proven,
+        publications_committed,
+        bounds,
+        rustc_eligible_total,
+        rustc_served,
+        rustc_executed,
+        rustc_refused,
+        rustc_unknown,
+        rustc_bounds,
+        goal_permille: LONG_RUN_SERVED_GOAL_PERMILLE,
+        certainly_meets_long_run_goal,
+        uncertainty_crosses_goal,
+        standing: ServedFractionStanding::ReportedNotGated,
+        by_class,
+    }
+}
+
 /// Worker posture states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -1420,6 +1832,180 @@ mod tests {
             pressure_regressed
                 .reason_summary()
                 .contains("pressure_regression_detected")
+        );
+    }
+
+    #[test]
+    fn bd_qyobv_terminal_disposition_bounds_and_materialization_failure_honesty() {
+        // N = 0 is undefined.
+        let empty = terminal_served_telemetry_from_outcomes(&[]);
+        assert_eq!(empty.eligible_total, 0);
+        assert!(empty.bounds.is_none());
+        assert!(empty.rustc_bounds.is_none());
+        assert!(!empty.certainly_meets_long_run_goal);
+        assert!(!empty.uncertainty_crosses_goal);
+        assert_eq!(empty.standing, ServedFractionStanding::ReportedNotGated);
+
+        // Preliminary hit that failed materialization MUST NOT count as served!
+        let failed_mat = TerminalActionOutcome::from_delivery(
+            ActionClass::RustcDependencyCompile,
+            true,
+            true,
+            false,
+            true,
+            false,
+            true,
+            Some(120),
+        );
+        assert_eq!(failed_mat.disposition, TerminalActionDisposition::Executed);
+        assert!(!failed_mat.compiler_skip_authorized);
+
+        // Even a caller directly constructing Served without compiler_skip_authorized is downgraded.
+        let forged_served = TerminalActionOutcome {
+            action_class: ActionClass::RustcDependencyCompile,
+            disposition: TerminalActionDisposition::Served,
+            preliminary_hit: true,
+            materialization_failed: true,
+            compiler_skip_authorized: false,
+            publication_committed: false,
+            scheduler_wait_us: Some(50),
+        };
+
+        let mut mixed = vec![failed_mat, forged_served];
+        // Add 8 proven served, 1 refused, 1 unknown => total N=12 (H=8, E=1, R=2, U=1).
+        for _ in 0..8 {
+            mixed.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(25),
+            ));
+        }
+        mixed.push(TerminalActionOutcome::from_delivery(
+            ActionClass::RustcWorkspaceCompile,
+            false,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Some(40),
+        ));
+        mixed.push(TerminalActionOutcome::from_delivery(
+            ActionClass::RustcDependencyCompile,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+        ));
+
+        let report = terminal_served_telemetry_from_outcomes(&mixed);
+        assert_eq!(report.eligible_total, 12);
+        assert_eq!(report.served, 8);
+        assert_eq!(report.executed, 1);
+        assert_eq!(report.refused, 2);
+        assert_eq!(report.unknown, 1);
+        assert_eq!(report.preliminary_hits_offered, 10);
+        assert_eq!(report.preliminary_hits_failed_materialization, 2);
+        assert_eq!(report.compiler_skips_proven, 8);
+        assert_eq!(report.publications_committed, 1);
+        let bounds = report.bounds.expect("non-empty bounds");
+        assert_eq!(bounds.lower_permille, 666); // 8 * 1000 / 12
+        assert_eq!(bounds.upper_permille, 750); // 9 * 1000 / 12
+        assert!(!report.certainly_meets_long_run_goal);
+        assert!(!report.uncertainty_crosses_goal);
+
+        // Uncertainty crossing 90%: H=85, E=5, R=0, U=10 (N=100) => [850, 950] CANNOT establish goal!
+        let mut crossing = Vec::new();
+        for _ in 0..85 {
+            crossing.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(10),
+            ));
+        }
+        for _ in 0..5 {
+            crossing.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(10),
+            ));
+        }
+        for _ in 0..10 {
+            crossing.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                None,
+            ));
+        }
+        let cross_report = terminal_served_telemetry_from_outcomes(&crossing);
+        let cb = cross_report.rustc_bounds.expect("bounds");
+        assert_eq!(cb.lower_permille, 850);
+        assert_eq!(cb.upper_permille, 950);
+        assert!(!cross_report.certainly_meets_long_run_goal);
+        assert!(cross_report.uncertainty_crosses_goal);
+        assert_eq!(
+            cross_report.standing,
+            ServedFractionStanding::ReportedNotGated
+        );
+
+        // Certain > 90%: H=91, E=9, U=0 => [910, 910], descriptive ReportedNotGated.
+        let mut certain = Vec::new();
+        for _ in 0..91 {
+            certain.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some(5),
+            ));
+        }
+        for _ in 0..9 {
+            certain.push(TerminalActionOutcome::from_delivery(
+                ActionClass::RustcDependencyCompile,
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+                Some(5),
+            ));
+        }
+        let cert_report = terminal_served_telemetry_from_outcomes(&certain);
+        let cert_b = cert_report.rustc_bounds.expect("bounds");
+        assert_eq!(cert_b.lower_permille, 910);
+        assert_eq!(cert_b.upper_permille, 910);
+        assert!(cert_report.certainly_meets_long_run_goal);
+        assert!(!cert_report.uncertainty_crosses_goal);
+        assert_eq!(
+            cert_report.standing,
+            ServedFractionStanding::ReportedNotGated
         );
     }
 }

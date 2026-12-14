@@ -22,6 +22,9 @@
 //! are pinned by test.
 
 use crate::{Availability, SessionReport};
+use rabs_protocol::dashboards::{ServedFractionStanding, TerminalServedTelemetry};
+use rabs_protocol::rolling_upgrade::action_class_token;
+use std::collections::BTreeMap;
 
 /// Exact nearest-rank percentiles over whole-command durations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,17 +73,23 @@ pub enum MetricGroup<T> {
     },
 }
 
-/// Availability + miss taxonomy across the candidate path.
+/// Availability + miss taxonomy across the candidate path (outer subprocess level).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AvailabilityMetrics {
-    /// Invocations the candidate served from cache.
+    /// Invocations the candidate terminally served from cache (`H`).
     pub cache_hits: usize,
-    /// Invocations the candidate executed.
+    /// Invocations the candidate executed (`E`).
     pub executed: usize,
-    /// Typed refusals (the miss taxonomy's unavailable arm).
+    /// Typed refusals (the miss taxonomy's unavailable arm) (`R`).
     pub unavailable: usize,
-    /// Hits per thousand candidate observations.
+    /// Unknown / incomplete candidate dispositions (`U`).
+    pub unknown: usize,
+    /// Total eligible candidate rows (`N = H + E + R + U`).
+    pub eligible_total: usize,
+    /// Hits per thousand candidate observations (`H * 1000 / N`, 0 when `N == 0`).
     pub hit_rate_permille: u64,
+    /// Uncertainty bounds `[H/N, (H+U)/N]` in permille (`None` when `N == 0`).
+    pub served_bounds_permille: Option<(u32, u32)>,
 }
 
 /// Divergence result per compared dimension.
@@ -201,8 +210,16 @@ pub struct BenchmarkTelemetry {
     pub first_metadata_ready_latency: MetricGroup<Percentiles>,
     /// Per-tool executed vs saved wall time.
     pub tool_seconds: MetricGroup<ToolSecondsMetrics>,
-    /// Spawn / daemon control-plane queue delay distribution.
+    /// Real scheduler enqueue-to-admit queue delay distribution (ms; NEVER spawn+probe).
     pub queue_delay: MetricGroup<Percentiles>,
+    /// Real scheduler enqueue-to-admit wait intervals at microsecond precision.
+    pub scheduler_wait_us: MetricGroup<Percentiles>,
+    /// Actual subprocess `Command::spawn` overhead kept strictly separate from `queue_delay`.
+    pub spawn_overhead: MetricGroup<Percentiles>,
+    /// Actual daemon Unix-socket probe RTT kept strictly separate from `queue_delay`.
+    pub daemon_probe_latency: MetricGroup<Percentiles>,
+    /// Terminal disposition of nested compiler/build actions strictly separate from outer subprocess execution.
+    pub nested_action_disposition: MetricGroup<TerminalServedTelemetry>,
     /// Stream and materialized artifact byte transfer accounting.
     pub transfer: MetricGroup<TransferMetrics>,
     /// Child-tree CPU and peak RSS resource envelopes.
@@ -226,7 +243,19 @@ impl Default for BenchmarkTelemetry {
                 needs: "B003 per-tool context capture",
             },
             queue_delay: MetricGroup::NotInstrumented {
-                needs: "G-series scheduler queue counters",
+                needs: "G-series live rabsd scheduler enqueue-to-admit events",
+            },
+            scheduler_wait_us: MetricGroup::NotInstrumented {
+                needs: "G-series live rabsd scheduler enqueue-to-admit events (us)",
+            },
+            spawn_overhead: MetricGroup::NotInstrumented {
+                needs: "subprocess Command::spawn timing tap",
+            },
+            daemon_probe_latency: MetricGroup::NotInstrumented {
+                needs: "live rabsd Unix-socket probe RTT tap",
+            },
+            nested_action_disposition: MetricGroup::NotInstrumented {
+                needs: "live rabsd replay-telemetry terminal action outcomes",
             },
             transfer: MetricGroup::NotInstrumented {
                 needs: "H-series store transfer/dedup counters",
@@ -244,6 +273,15 @@ impl Default for BenchmarkTelemetry {
     }
 }
 
+/// One unmeasured metric group with its explicit reason (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingGroupRecord {
+    /// Stable metric group name.
+    pub group: &'static str,
+    /// Why this group was not measured on this run.
+    pub reason: &'static str,
+}
+
 /// The one report format (B008). Field-for-field, the full metric set;
 /// unmeasurable groups carry their missing source by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +290,7 @@ pub struct BenchmarkReport {
     pub baseline_latency: Option<Percentiles>,
     /// Candidate whole-command latency.
     pub candidate_latency: Option<Percentiles>,
-    /// Availability + miss taxonomy.
+    /// Availability + miss taxonomy (outer subprocess level).
     pub availability: AvailabilityMetrics,
     /// Correctness/divergence result.
     pub divergence: DivergenceMetrics,
@@ -262,8 +300,16 @@ pub struct BenchmarkReport {
     pub first_metadata_ready_latency: MetricGroup<Percentiles>,
     /// Compiler/linker/test seconds executed vs saved (per-tool context capture).
     pub tool_seconds: MetricGroup<ToolSecondsMetrics>,
-    /// Queue / dispatch delay (daemon socket + spawn enqueue latency).
+    /// Real scheduler enqueue-to-admit delay (ms; strictly separate from spawn and probe).
     pub queue_delay: MetricGroup<Percentiles>,
+    /// Real scheduler enqueue-to-admit delay in microseconds.
+    pub scheduler_wait_us: MetricGroup<Percentiles>,
+    /// Actual subprocess spawn cost (ms; strictly separate from scheduler queue delay).
+    pub spawn_overhead: MetricGroup<Percentiles>,
+    /// Actual daemon Unix-socket probe RTT (ms; strictly separate from scheduler queue delay).
+    pub daemon_probe_latency: MetricGroup<Percentiles>,
+    /// Terminal disposition of nested compiler actions (separate from outer subprocess execution).
+    pub nested_action_disposition: MetricGroup<TerminalServedTelemetry>,
     /// Transfer bytes/files/parity-verified artifact accounting.
     pub transfer: MetricGroup<TransferMetrics>,
     /// CPU + memory local/remote resource accounting.
@@ -316,6 +362,12 @@ impl BenchmarkReport {
         } else {
             (cache_hits as u64 * 1000) / total as u64
         };
+        let served_bounds_permille = if total == 0 {
+            None
+        } else {
+            let pm = u32::try_from(hit_rate_permille).unwrap_or(1_000);
+            Some((pm, pm))
+        };
         Self {
             baseline_latency: percentiles(&baseline),
             candidate_latency: percentiles(&candidate),
@@ -323,7 +375,10 @@ impl BenchmarkReport {
                 cache_hits,
                 executed,
                 unavailable,
+                unknown: 0,
+                eligible_total: total,
                 hit_rate_permille,
+                served_bounds_permille,
             },
             divergence: DivergenceMetrics {
                 rows: session.rows.len(),
@@ -337,11 +392,146 @@ impl BenchmarkReport {
             first_metadata_ready_latency: telemetry.first_metadata_ready_latency,
             tool_seconds: telemetry.tool_seconds,
             queue_delay: telemetry.queue_delay,
+            scheduler_wait_us: telemetry.scheduler_wait_us,
+            spawn_overhead: telemetry.spawn_overhead,
+            daemon_probe_latency: telemetry.daemon_probe_latency,
+            nested_action_disposition: telemetry.nested_action_disposition,
             transfer: telemetry.transfer,
             cpu_memory: telemetry.cpu_memory,
             storage_growth: telemetry.storage_growth,
             speculation: telemetry.speculation,
         }
+    }
+
+    /// List every unmeasured metric group with its explicit missing-source reason (`bd-qyobv`).
+    #[must_use]
+    pub fn missing_groups(&self) -> Vec<MissingGroupRecord> {
+        let mut out = Vec::new();
+        if self.baseline_latency.is_none() {
+            out.push(MissingGroupRecord {
+                group: "baseline_latency",
+                reason: "no baseline samples recorded",
+            });
+        }
+        if self.candidate_latency.is_none() {
+            out.push(MissingGroupRecord {
+                group: "candidate_latency",
+                reason: "no candidate samples recorded",
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.first_diagnostic_latency {
+            out.push(MissingGroupRecord {
+                group: "first_diagnostic_latency",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.first_metadata_ready_latency {
+            out.push(MissingGroupRecord {
+                group: "first_metadata_ready_latency",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.tool_seconds {
+            out.push(MissingGroupRecord {
+                group: "tool_seconds",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.queue_delay {
+            out.push(MissingGroupRecord {
+                group: "queue_delay",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.scheduler_wait_us {
+            out.push(MissingGroupRecord {
+                group: "scheduler_wait_us",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.spawn_overhead {
+            out.push(MissingGroupRecord {
+                group: "spawn_overhead",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = self.daemon_probe_latency {
+            out.push(MissingGroupRecord {
+                group: "daemon_probe_latency",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.nested_action_disposition {
+            out.push(MissingGroupRecord {
+                group: "nested_action_disposition",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.transfer {
+            out.push(MissingGroupRecord {
+                group: "transfer",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.cpu_memory {
+            out.push(MissingGroupRecord {
+                group: "cpu_memory",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.storage_growth {
+            out.push(MissingGroupRecord {
+                group: "storage_growth",
+                reason: needs,
+            });
+        }
+        if let MetricGroup::NotInstrumented { needs } = &self.speculation {
+            out.push(MissingGroupRecord {
+                group: "speculation",
+                reason: needs,
+            });
+        }
+        out
+    }
+
+    /// Explicit denominators backing every rate/percentile in this report (`bd-qyobv`).
+    #[must_use]
+    pub fn denominators_json(&self) -> serde_json::Value {
+        let nested_eligible = match &self.nested_action_disposition {
+            MetricGroup::Measured(m) => m.eligible_total,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        let nested_rustc = match &self.nested_action_disposition {
+            MetricGroup::Measured(m) => m.rustc_eligible_total,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        let scheduler_wait_samples = match self.scheduler_wait_us {
+            MetricGroup::Measured(p) => p.samples,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        let spawn_samples = match self.spawn_overhead {
+            MetricGroup::Measured(p) => p.samples,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        let daemon_probe_samples = match self.daemon_probe_latency {
+            MetricGroup::Measured(p) => p.samples,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        let artifact_checks = match &self.transfer {
+            MetricGroup::Measured(m) => m.verified_artifact_checks,
+            MetricGroup::NotInstrumented { .. } => 0,
+        };
+        serde_json::json!({
+            "paired_rows": self.divergence.rows,
+            "skipped_rows": self.divergence.skipped,
+            "eligible_subprocess_rows": self.availability.eligible_total,
+            "nested_eligible_actions": nested_eligible,
+            "nested_rustc_actions": nested_rustc,
+            "scheduler_wait_samples": scheduler_wait_samples,
+            "spawn_samples": spawn_samples,
+            "daemon_probe_samples": daemon_probe_samples,
+            "artifact_checks": artifact_checks,
+        })
     }
 
     /// Count how many of the 12 B008 metric groups carry measured telemetry
@@ -468,6 +658,33 @@ impl BenchmarkReport {
                 serde_json::json!({ "not_instrumented": needs })
             }
         };
+        let pct_us_group = |g: &MetricGroup<Percentiles>| match g {
+            MetricGroup::Measured(p) => serde_json::json!({
+                "p50_us": p.p50_ms,
+                "p90_us": p.p90_ms,
+                "p95_us": p.p95_ms,
+                "samples": p.samples,
+            }),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let nested_disposition_json = match &self.nested_action_disposition {
+            MetricGroup::Measured(m) => terminal_served_telemetry_to_json(m),
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        };
+        let missing_groups: Vec<serde_json::Value> = self
+            .missing_groups()
+            .into_iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "group": entry.group,
+                    "reason": entry.reason,
+                })
+            })
+            .collect();
         serde_json::json!({
             "schema": "rabs.benchmark-report",
             "schema_version": 1,
@@ -477,7 +694,13 @@ impl BenchmarkReport {
                 "cache_hits": self.availability.cache_hits,
                 "executed": self.availability.executed,
                 "unavailable": self.availability.unavailable,
+                "refused": self.availability.unavailable,
+                "unknown": self.availability.unknown,
+                "eligible_total": self.availability.eligible_total,
                 "hit_rate_permille": self.availability.hit_rate_permille,
+                "served_bounds_permille": self.availability.served_bounds_permille.map(|(lo, hi)| {
+                    serde_json::json!([lo, hi])
+                }),
             },
             "divergence": {
                 "rows": self.divergence.rows,
@@ -491,13 +714,335 @@ impl BenchmarkReport {
             "first_metadata_ready_latency": pct_group(&self.first_metadata_ready_latency),
             "tool_seconds": tool_seconds_json,
             "queue_delay": pct_group(&self.queue_delay),
+            "scheduler_wait_us": pct_us_group(&self.scheduler_wait_us),
+            "spawn_overhead": pct_group(&self.spawn_overhead),
+            "daemon_probe_latency": pct_group(&self.daemon_probe_latency),
+            "nested_action_disposition": nested_disposition_json,
             "transfer": transfer_json,
             "cpu_memory": cpu_memory_json,
             "storage_growth": storage_growth_json,
             "speculation": speculation_json,
+            "denominators": self.denominators_json(),
+            "missing_groups": missing_groups,
         })
         .to_string()
     }
+}
+
+/// Serialize [`TerminalServedTelemetry`] to deterministic JSON (`bd-qyobv`).
+#[must_use]
+pub fn terminal_served_telemetry_to_json(m: &TerminalServedTelemetry) -> serde_json::Value {
+    let bounds_json = |b: Option<rabs_protocol::dashboards::ServedFractionBounds>| {
+        b.map(|b| {
+            serde_json::json!({
+                "proven_served": b.proven_served,
+                "unknown": b.unknown,
+                "eligible_total": b.eligible_total,
+                "lower_permille": b.lower_permille,
+                "upper_permille": b.upper_permille,
+                "certainly_meets_long_run_goal": b.certainly_meets_long_run_goal,
+                "uncertainty_crosses_goal": b.uncertainty_crosses_goal,
+            })
+        })
+    };
+    let by_class: Vec<serde_json::Value> = m
+        .by_class
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "action_class": action_class_token(row.action_class),
+                "served": row.served,
+                "executed": row.executed,
+                "refused": row.refused,
+                "unknown": row.unknown,
+                "eligible_total": row.eligible_total,
+                "preliminary_hits_failed_materialization": row.preliminary_hits_failed_materialization,
+                "bounds": bounds_json(row.bounds),
+            })
+        })
+        .collect();
+    let standing = match m.standing {
+        ServedFractionStanding::ReportedNotGated => "reported-not-gated",
+    };
+    serde_json::json!({
+        "eligible_total": m.eligible_total,
+        "served": m.served,
+        "executed": m.executed,
+        "refused": m.refused,
+        "unknown": m.unknown,
+        "preliminary_hits_offered": m.preliminary_hits_offered,
+        "preliminary_hits_failed_materialization": m.preliminary_hits_failed_materialization,
+        "compiler_skips_proven": m.compiler_skips_proven,
+        "publications_committed": m.publications_committed,
+        "bounds": bounds_json(m.bounds),
+        "rustc_eligible_total": m.rustc_eligible_total,
+        "rustc_served": m.rustc_served,
+        "rustc_executed": m.rustc_executed,
+        "rustc_refused": m.rustc_refused,
+        "rustc_unknown": m.rustc_unknown,
+        "rustc_bounds": bounds_json(m.rustc_bounds),
+        "goal_permille": m.goal_permille,
+        "certainly_meets_long_run_goal": m.certainly_meets_long_run_goal,
+        "uncertainty_crosses_goal": m.uncertainty_crosses_goal,
+        "standing": standing,
+        "by_class": by_class,
+    })
+}
+
+/// Which baseline arm a paired run compared against (`bd-qyobv`).
+///
+/// Preserves A/A noise-floor samples, stock baselines, and live RCH incumbent
+/// baselines as distinct populations so a self-comparison is never laundered
+/// into a performance win.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComparisonArmKind {
+    /// Stock vs stock (or self vs self) A/A noise floor — NEVER a release win.
+    AaSelfNoiseFloor,
+    /// Stock local Cargo vs RABS candidate.
+    StockBaseline,
+    /// Live current-RCH incumbent vs RABS candidate in the SAME invocation.
+    LiveIncumbentRch,
+}
+
+impl ComparisonArmKind {
+    /// Canonical lowercase wire token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AaSelfNoiseFloor => "aa-self-noise-floor",
+            Self::StockBaseline => "stock-baseline",
+            Self::LiveIncumbentRch => "live-incumbent-rch",
+        }
+    }
+
+    /// Parse from CLI or JSON token.
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw {
+            "aa" | "aa-self-noise-floor" => Some(Self::AaSelfNoiseFloor),
+            "stock" | "stock-baseline" => Some(Self::StockBaseline),
+            "incumbent" | "live-incumbent" | "live-incumbent-rch" | "current-rch" => {
+                Some(Self::LiveIncumbentRch)
+            }
+            _ => None,
+        }
+    }
+
+    /// True when this comparison is self-vs-self maintenance / noise floor (never a win).
+    #[must_use]
+    pub const fn is_self_comparison_not_win(self) -> bool {
+        matches!(self, Self::AaSelfNoiseFloor)
+    }
+}
+
+/// Pairing cohort key `(workload, host)` for W2 paired comparisons and resampling (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkloadHostCohort {
+    /// Workload / repository / scenario identifier.
+    pub workload: String,
+    /// Host / worker cohort identifier.
+    pub host: String,
+}
+
+/// Paired speedup summary distinguishing ratio-of-per-arm-p90s from p90-of-per-pair-ratios (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairRatioSummary {
+    /// Number of paired `(baseline_ms, candidate_ms)` samples.
+    pub pair_count: usize,
+    /// Comparison arm population (A/A vs stock vs live incumbent).
+    pub arm_kind: ComparisonArmKind,
+    /// True for A/A self-comparison (never eligible to claim a release win).
+    pub self_comparison_not_win: bool,
+    /// Ratio of per-arm medians `baseline_p50 * 1000 / candidate_p50`.
+    pub ratio_of_per_arm_p50_permille: Option<u64>,
+    /// Ratio of per-arm p90s `baseline_p90 * 1000 / candidate_p90`.
+    pub ratio_of_per_arm_p90_permille: Option<u64>,
+    /// Exact nearest-rank p50 of per-pair ratios `(base_i * 1000 / cand_i)`.
+    pub p50_of_per_pair_ratios_permille: Option<u64>,
+    /// Exact nearest-rank p90 of per-pair ratios `(base_i * 1000 / cand_i)`.
+    pub p90_of_per_pair_ratios_permille: Option<u64>,
+    /// Exact nearest-rank p95 of per-pair ratios `(base_i * 1000 / cand_i)`.
+    pub p95_of_per_pair_ratios_permille: Option<u64>,
+    /// Pairs dropped from per-pair ratio calculation due to `candidate_ms == 0`.
+    pub undefined_ratio_pairs: usize,
+}
+
+impl PairRatioSummary {
+    /// Compute both ratio-of-per-arm percentiles and percentiles-of-per-pair ratios.
+    #[must_use]
+    pub fn compute(arm_kind: ComparisonArmKind, pairs: &[(u64, u64)]) -> Self {
+        let base: Vec<u64> = pairs.iter().map(|(b, _)| *b).collect();
+        let cand: Vec<u64> = pairs.iter().map(|(_, c)| *c).collect();
+        let base_p = percentiles(&base);
+        let cand_p = percentiles(&cand);
+        let ratio_of_per_arm_p50_permille = match (base_p, cand_p) {
+            (Some(b), Some(c)) if c.p50_ms > 0 => Some(b.p50_ms.saturating_mul(1_000) / c.p50_ms),
+            _ => None,
+        };
+        let ratio_of_per_arm_p90_permille = match (base_p, cand_p) {
+            (Some(b), Some(c)) if c.p90_ms > 0 => Some(b.p90_ms.saturating_mul(1_000) / c.p90_ms),
+            _ => None,
+        };
+        let mut per_pair_ratios = Vec::with_capacity(pairs.len());
+        let mut undefined_ratio_pairs = 0_usize;
+        for &(b, c) in pairs {
+            if let Some(ratio) = b.saturating_mul(1_000).checked_div(c) {
+                per_pair_ratios.push(ratio);
+            } else {
+                undefined_ratio_pairs += 1;
+            }
+        }
+        let ratio_p = percentiles(&per_pair_ratios);
+        Self {
+            pair_count: pairs.len(),
+            arm_kind,
+            self_comparison_not_win: arm_kind.is_self_comparison_not_win(),
+            ratio_of_per_arm_p50_permille,
+            ratio_of_per_arm_p90_permille,
+            p50_of_per_pair_ratios_permille: ratio_p.map(|p| p.p50_ms),
+            p90_of_per_pair_ratios_permille: ratio_p.map(|p| p.p90_ms),
+            p95_of_per_pair_ratios_permille: ratio_p.map(|p| p.p95_ms),
+            undefined_ratio_pairs,
+        }
+    }
+}
+
+/// One complete paired session belonging to a `(workload, host)` cohort and arm kind (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CohortSessionSample {
+    /// Stable session identifier.
+    pub session_id: String,
+    /// Cohort key `(workload, host)`.
+    pub cohort: WorkloadHostCohort,
+    /// Baseline comparison arm kind (A/A, stock, or live incumbent).
+    pub arm_kind: ComparisonArmKind,
+    /// All `(baseline_ms, candidate_ms)` pairs collected within this complete session.
+    pub pairs: Vec<(u64, u64)>,
+}
+
+/// Deterministic complete-session bootstrap resampling summary for one `(cohort, arm_kind)` (`bd-qyobv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResampledCohortSummary {
+    /// Cohort key `(workload, host)`.
+    pub cohort: WorkloadHostCohort,
+    /// Baseline comparison arm kind (never mixed across A/A, stock, and incumbent).
+    pub arm_kind: ComparisonArmKind,
+    /// True for A/A self-comparison (never a release win).
+    pub self_comparison_not_win: bool,
+    /// Number of complete sessions in this cohort.
+    pub session_count: usize,
+    /// Total paired observations across those sessions.
+    pub pair_count: usize,
+    /// Number of bootstrap resamples drawn.
+    pub resamples: usize,
+    /// Direct point summary over the observed sessions.
+    pub observed: PairRatioSummary,
+    /// 5th/50th/95th percentile of resampled `ratio_of_per_arm_p90_permille`.
+    pub resampled_ratio_of_p90_permille: Option<(u64, u64, u64)>,
+    /// 5th/50th/95th percentile of resampled `p90_of_per_pair_ratios_permille`.
+    pub resampled_p90_of_ratios_permille: Option<(u64, u64, u64)>,
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn exact_quantile(sorted: &[u64], percent: u64) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let n = sorted.len() as u64;
+    let position = (percent * n).div_ceil(100).max(1);
+    sorted
+        .get(usize::try_from(position - 1).unwrap_or(0))
+        .copied()
+}
+
+/// Pair sessions by `(workload, host)` cohort and `ComparisonArmKind`, then
+/// resample COMPLETE sessions deterministically (never breaking session or
+/// pair boundaries, and never mixing A/A, stock, and incumbent arms) (`bd-qyobv`).
+#[must_use]
+pub fn resample_cohort_paired_sessions(
+    sessions: &[CohortSessionSample],
+    resamples: usize,
+    seed: u64,
+) -> Vec<ResampledCohortSummary> {
+    let mut grouped: BTreeMap<(WorkloadHostCohort, ComparisonArmKind), Vec<&CohortSessionSample>> =
+        BTreeMap::new();
+    for session in sessions {
+        grouped
+            .entry((session.cohort.clone(), session.arm_kind))
+            .or_default()
+            .push(session);
+    }
+
+    let mut rng_state = seed;
+    let mut out = Vec::with_capacity(grouped.len());
+    for ((cohort, arm_kind), group_sessions) in grouped {
+        let mut all_pairs = Vec::new();
+        for s in &group_sessions {
+            all_pairs.extend_from_slice(&s.pairs);
+        }
+        let observed = PairRatioSummary::compute(arm_kind, &all_pairs);
+        let session_count = group_sessions.len();
+
+        let mut ratio_of_p90_dist = Vec::with_capacity(resamples);
+        let mut p90_of_ratios_dist = Vec::with_capacity(resamples);
+        if session_count > 0 && resamples > 0 {
+            let mut draw_pairs = Vec::with_capacity(all_pairs.len());
+            for _ in 0..resamples {
+                draw_pairs.clear();
+                for _ in 0..session_count {
+                    let pick = usize::try_from(splitmix64_next(&mut rng_state)).unwrap_or(0)
+                        % session_count;
+                    draw_pairs.extend_from_slice(&group_sessions[pick].pairs);
+                }
+                let draw_summary = PairRatioSummary::compute(arm_kind, &draw_pairs);
+                if let Some(v) = draw_summary.ratio_of_per_arm_p90_permille {
+                    ratio_of_p90_dist.push(v);
+                }
+                if let Some(v) = draw_summary.p90_of_per_pair_ratios_permille {
+                    p90_of_ratios_dist.push(v);
+                }
+            }
+        }
+        ratio_of_p90_dist.sort_unstable();
+        p90_of_ratios_dist.sort_unstable();
+
+        let resampled_ratio_of_p90_permille = match (
+            exact_quantile(&ratio_of_p90_dist, 5),
+            exact_quantile(&ratio_of_p90_dist, 50),
+            exact_quantile(&ratio_of_p90_dist, 95),
+        ) {
+            (Some(lo), Some(mid), Some(hi)) => Some((lo, mid, hi)),
+            _ => None,
+        };
+        let resampled_p90_of_ratios_permille = match (
+            exact_quantile(&p90_of_ratios_dist, 5),
+            exact_quantile(&p90_of_ratios_dist, 50),
+            exact_quantile(&p90_of_ratios_dist, 95),
+        ) {
+            (Some(lo), Some(mid), Some(hi)) => Some((lo, mid, hi)),
+            _ => None,
+        };
+
+        out.push(ResampledCohortSummary {
+            cohort,
+            arm_kind,
+            self_comparison_not_win: arm_kind.is_self_comparison_not_win(),
+            session_count,
+            pair_count: all_pairs.len(),
+            resamples,
+            observed,
+            resampled_ratio_of_p90_permille,
+            resampled_p90_of_ratios_permille,
+        });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,7 +1782,10 @@ mod tests {
                 cache_hits: 82,
                 executed: 15,
                 unavailable: 3,
+                unknown: 0,
+                eligible_total: 100,
                 hit_rate_permille: 820,
+                served_bounds_permille: Some((820, 820)),
             },
             divergence: DivergenceMetrics {
                 rows: 100,
@@ -1251,6 +1799,10 @@ mod tests {
             first_metadata_ready_latency: MetricGroup::NotInstrumented { needs: "K-series" },
             tool_seconds: MetricGroup::NotInstrumented { needs: "B003" },
             queue_delay: MetricGroup::NotInstrumented { needs: "G-series" },
+            scheduler_wait_us: MetricGroup::NotInstrumented { needs: "G-series" },
+            spawn_overhead: MetricGroup::NotInstrumented { needs: "spawn tap" },
+            daemon_probe_latency: MetricGroup::NotInstrumented { needs: "probe tap" },
+            nested_action_disposition: MetricGroup::NotInstrumented { needs: "rabsd" },
             transfer: MetricGroup::NotInstrumented { needs: "H-series" },
             cpu_memory: MetricGroup::NotInstrumented { needs: "E004" },
             storage_growth: MetricGroup::NotInstrumented { needs: "H014" },
@@ -1378,5 +1930,90 @@ mod tests {
         assert_eq!(rch_cold_build.layer0_p50_ms, Some(137_293));
         assert_eq!(rch_cold_build.sccache_p50_ms, Some(216_686));
         assert_eq!(rch_cold_build.current_rch_p50_ms, Some(184_910));
+    }
+
+    #[test]
+    fn bd_qyobv_ratio_of_p90s_differs_from_p90_of_ratios_and_resamples_complete_sessions() {
+        // Construct a paired sample where ratio_of_per_arm_p90 != p90_of_per_pair_ratios:
+        // Pairs: (100, 100)=1.0x, (100, 100)=1.0x, (100, 100)=1.0x, (100, 100)=1.0x,
+        //        (100, 100)=1.0x, (100, 100)=1.0x, (100, 100)=1.0x, (100, 100)=1.0x,
+        //        (400, 100)=4.0x, (1000, 500)=2.0x.
+        // Baseline sorted: 8x100, 400, 1000 -> p90 = 400 (rank 9).
+        // Candidate sorted: 9x100, 500 -> p90 = 100 (rank 9).
+        // ratio_of_per_arm_p90 = 400 * 1000 / 100 = 4000 (4.0x).
+        // Per-pair ratios sorted: 8x1000, 2000, 4000 -> p90 = 2000 (rank 9, 2.0x)!
+        let skewed_pairs = vec![
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (100, 100),
+            (400, 100),
+            (1000, 500),
+        ];
+        let summary = PairRatioSummary::compute(ComparisonArmKind::LiveIncumbentRch, &skewed_pairs);
+        assert!(!summary.self_comparison_not_win);
+        assert_eq!(summary.ratio_of_per_arm_p90_permille, Some(4_000));
+        assert_eq!(summary.p90_of_per_pair_ratios_permille, Some(2_000));
+        assert_ne!(
+            summary.ratio_of_per_arm_p90_permille,
+            summary.p90_of_per_pair_ratios_permille
+        );
+
+        let aa_summary =
+            PairRatioSummary::compute(ComparisonArmKind::AaSelfNoiseFloor, &skewed_pairs);
+        assert!(aa_summary.self_comparison_not_win);
+
+        // Preserve A/A, stock, and incumbent as separate resampled cohort populations.
+        let cohort = WorkloadHostCohort {
+            workload: "rch-workspace".to_owned(),
+            host: "hz4".to_owned(),
+        };
+        let sessions = vec![
+            CohortSessionSample {
+                session_id: "s-aa-1".to_owned(),
+                cohort: cohort.clone(),
+                arm_kind: ComparisonArmKind::AaSelfNoiseFloor,
+                pairs: vec![(100, 102), (105, 101)],
+            },
+            CohortSessionSample {
+                session_id: "s-stock-1".to_owned(),
+                cohort: cohort.clone(),
+                arm_kind: ComparisonArmKind::StockBaseline,
+                pairs: vec![(500, 100), (600, 120)],
+            },
+            CohortSessionSample {
+                session_id: "s-inc-1".to_owned(),
+                cohort: cohort.clone(),
+                arm_kind: ComparisonArmKind::LiveIncumbentRch,
+                pairs: skewed_pairs.clone(),
+            },
+            CohortSessionSample {
+                session_id: "s-inc-2".to_owned(),
+                cohort,
+                arm_kind: ComparisonArmKind::LiveIncumbentRch,
+                pairs: vec![(300, 100), (400, 200)],
+            },
+        ];
+        let resampled_a = resample_cohort_paired_sessions(&sessions, 64, 0xBEEF);
+        let resampled_b = resample_cohort_paired_sessions(&sessions, 64, 0xBEEF);
+        assert_eq!(
+            resampled_a, resampled_b,
+            "deterministic seed reproducibility"
+        );
+        assert_eq!(
+            resampled_a.len(),
+            3,
+            "A/A, stock, and incumbent kept distinct"
+        );
+        assert!(resampled_a[0].self_comparison_not_win);
+        assert!(!resampled_a[1].self_comparison_not_win);
+        assert!(!resampled_a[2].self_comparison_not_win);
+        assert_eq!(resampled_a[2].session_count, 2);
+        assert!(resampled_a[2].resampled_ratio_of_p90_permille.is_some());
+        assert!(resampled_a[2].resampled_p90_of_ratios_permille.is_some());
     }
 }
