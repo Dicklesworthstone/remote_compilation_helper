@@ -1465,89 +1465,7 @@ fn probe_daemon_replay_telemetry(socket: &Path, since_seq: u64) -> Option<Daemon
         let line = read_bounded_line(&mut reader, MAX_REPLY_BYTES)?;
         let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let value: serde_json::Value = serde_json::from_str(&line).ok()?;
-        if value.get("kind").and_then(serde_json::Value::as_str) != Some("replay-telemetry") {
-            return None;
-        }
-
-        let daemon_instance_id = value
-            .get("daemon_instance_id")
-            .and_then(serde_json::Value::as_str)?
-            .to_owned();
-        let seq = value.get("seq").and_then(serde_json::Value::as_u64)?;
-        let events_truncated = value
-            .get("events_truncated")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-
-        let mut action_outcomes = Vec::new();
-        if let Some(items) = value
-            .get("action_events")
-            .and_then(serde_json::Value::as_array)
-        {
-            for item in items {
-                let Some(class_str) = item.get("action_class").and_then(serde_json::Value::as_str)
-                else {
-                    continue;
-                };
-                let Some(action_class) = parse_action_class_token(class_str) else {
-                    continue;
-                };
-                let disposition = item
-                    .get("disposition")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(TerminalActionDisposition::parse_str)
-                    .unwrap_or(TerminalActionDisposition::Unknown);
-                let preliminary_hit = item
-                    .get("preliminary_hit")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let materialization_failed = item
-                    .get("materialization_failed")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let compiler_skip_authorized = item
-                    .get("compiler_skip_authorized")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let publication_committed = item
-                    .get("publication_committed")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let scheduler_wait_us = item
-                    .get("scheduler_wait_us")
-                    .and_then(serde_json::Value::as_u64);
-                action_outcomes.push(TerminalActionOutcome {
-                    action_class,
-                    disposition,
-                    preliminary_hit,
-                    materialization_failed,
-                    compiler_skip_authorized,
-                    publication_committed,
-                    scheduler_wait_us,
-                });
-            }
-        }
-
-        let mut scheduler_wait_us = Vec::new();
-        if let Some(items) = value
-            .get("scheduler_wait_events")
-            .and_then(serde_json::Value::as_array)
-        {
-            for item in items {
-                if let Some(wait_us) = item.get("wait_us").and_then(serde_json::Value::as_u64) {
-                    scheduler_wait_us.push(wait_us);
-                }
-            }
-        }
-
-        Some(DaemonTelemetrySnapshot {
-            daemon_instance_id,
-            seq,
-            probe_latency_ms,
-            events_truncated,
-            action_outcomes,
-            scheduler_wait_us,
-        })
+        parse_telemetry_window(&value, since_seq, probe_latency_ms)
     }
     #[cfg(not(unix))]
     {
@@ -1556,18 +1474,73 @@ fn probe_daemon_replay_telemetry(socket: &Path, since_seq: u64) -> Option<Daemon
     }
 }
 
-fn is_direct_compiler_command(command: &[String]) -> bool {
-    let Some(first) = command.first() else {
-        return false;
-    };
-    let name = Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    matches!(
-        name,
-        "rustc" | "rabs-wrap" | "rabs-cc" | "rabs-cxx" | "rabs-ar" | "rabs-ld"
-    )
+/// Both rings draw from the same sequence. Dropping even one unfamiliar
+/// action can inflate the served fraction, so accept only complete deltas.
+#[cfg(any(unix, test))]
+fn parse_telemetry_window(
+    value: &serde_json::Value,
+    since_seq: u64,
+    probe_latency_ms: u64,
+) -> Option<DaemonTelemetrySnapshot> {
+    let daemon_instance_id = value["daemon_instance_id"].as_str()?;
+    if value["kind"] != "replay-telemetry"
+        || value["v"] != 1
+        || value["since_seq"].as_u64()? != since_seq
+        || daemon_instance_id.is_empty()
+    {
+        return None;
+    }
+    let seq = value["seq"].as_u64()?;
+    let events_truncated = value["events_truncated"].as_bool()?;
+    let actions = value["action_events"].as_array()?;
+    let waits = value["scheduler_wait_events"].as_array()?;
+    // The first probe uses u64::MAX for a cursor-only read. A reset can
+    // also return a smaller sequence. Both must have an empty delta.
+    let mut seen = HashSet::new();
+    for event in actions.iter().chain(waits) {
+        let id = event["seq"].as_u64()?;
+        if id <= since_seq || id > seq || !seen.insert(id) {
+            return None;
+        }
+    }
+    if !events_truncated && seen.len() as u64 != seq.saturating_sub(since_seq) {
+        return None;
+    }
+    let mut action_outcomes = Vec::with_capacity(actions.len());
+    for item in actions {
+        let disposition = TerminalActionDisposition::parse_str(item["disposition"].as_str()?)?;
+        let compiler_skip_authorized = item["compiler_skip_authorized"].as_bool()?;
+        let materialization_failed = item["materialization_failed"].as_bool()?;
+        if compiler_skip_authorized != (disposition == TerminalActionDisposition::Served)
+            || (compiler_skip_authorized && materialization_failed)
+        {
+            return None;
+        }
+        action_outcomes.push(TerminalActionOutcome {
+            action_class: parse_action_class_token(item["action_class"].as_str()?)?,
+            disposition,
+            preliminary_hit: item["preliminary_hit"].as_bool()?,
+            materialization_failed,
+            compiler_skip_authorized,
+            publication_committed: item["publication_committed"].as_bool()?,
+            scheduler_wait_us: match item.get("scheduler_wait_us")? {
+                serde_json::Value::Null => None,
+                wait => Some(wait.as_u64()?),
+            },
+        });
+    }
+    let scheduler_wait_us = waits
+        .iter()
+        .map(|event| event["wait_us"].as_u64())
+        .collect::<Option<Vec<_>>>()?;
+    Some(DaemonTelemetrySnapshot {
+        daemon_instance_id: daemon_instance_id.to_owned(),
+        seq,
+        probe_latency_ms,
+        events_truncated,
+        action_outcomes,
+        scheduler_wait_us,
+    })
 }
 
 fn collect_rmeta_paths(root: &Path) -> HashSet<PathBuf> {
@@ -2010,32 +1983,6 @@ fn run_one_arm(
             }
         };
 
-    // Split outer subprocess execution from nested dependency reuse:
-    // A `cargo` invocation itself executes as a subprocess even when nested
-    // dependencies hit cache; only a direct compiler command whose single
-    // terminally verified action was served with `compiler_skip_authorized`
-    // is marked `Availability::CacheHit` at the outer subprocess level.
-    let outer_availability = if is_direct_compiler_command(command)
-        && telemetry_status == ArmTelemetryStatus::Observed
-        && !nested_action_outcomes.is_empty()
-    {
-        let summary = terminal_served_telemetry_from_outcomes(&nested_action_outcomes);
-        if summary.eligible_total > 0
-            && summary.served == summary.eligible_total
-            && summary.executed == 0
-            && summary.refused == 0
-            && summary.unknown == 0
-            && summary.preliminary_hits_failed_materialization == 0
-            && summary.compiler_skips_proven == summary.eligible_total
-        {
-            Availability::CacheHit
-        } else {
-            Availability::Executed
-        }
-    } else {
-        Availability::Executed
-    };
-
     let stream_bytes = u64::try_from(stdout.len().saturating_add(stderr.len())).unwrap_or(u64::MAX);
 
     #[cfg(unix)]
@@ -2052,7 +1999,9 @@ fn run_one_arm(
     Ok(ArmExecutionObservation {
         observation: PathObservation {
             path_name: path_name.to_owned(),
-            availability: outer_availability,
+            // We spawned this process. A daemon-wide window can include
+            // other clients and cannot prove that this command was skipped.
+            availability: Availability::Executed,
             outcome: Some(outcome),
             stdout_digest: correlation_hash(&stdout),
             stderr_digest: correlation_hash(&stderr),
@@ -2453,7 +2402,7 @@ fn run_pair_with_artifacts(
     } else if saw_stale_counter {
         "rabsd replay-telemetry counter did not advance during candidate arm (stale-counter control)"
     } else if saw_socket_unreachable {
-        "rabsd Unix socket did not respond to replay-telemetry frame"
+        "rabsd replay-telemetry response missing or invalid for the requested window"
     } else if saw_no_socket {
         "no live rabsd Unix socket (--rabs-socket) provided for scheduler/disposition correlation"
     } else {
@@ -3115,6 +3064,64 @@ mod tests {
         assert!(b008["speculation"]["not_instrumented"].is_string());
     }
 
+    #[test]
+    fn telemetry_requires_both_rings_to_cover_the_requested_window() {
+        use serde_json::json;
+        let window = json!({
+            "kind":"replay-telemetry", "v":1, "daemon_instance_id":"test",
+            "since_seq":10, "seq":13, "events_truncated":false,
+            "scheduler_wait_events":[{"seq":11,"wait_us":0}],
+            "action_events":[
+                {"seq":12, "action_class":"rustc-dependency-compile", "disposition":"served",
+                 "preliminary_hit":true, "materialization_failed":false,
+                 "compiler_skip_authorized":true, "publication_committed":false,
+                 "scheduler_wait_us":0},
+                {"seq":13, "action_class":"rustc-dependency-compile", "disposition":"refused",
+                 "preliminary_hit":false, "materialization_failed":false,
+                 "compiler_skip_authorized":false, "publication_committed":false,
+                 "scheduler_wait_us":null}
+            ]
+        });
+        let snapshot = parse_telemetry_window(&window, 10, 3).unwrap();
+        assert_eq!(snapshot.scheduler_wait_us, [0]);
+        assert_eq!(snapshot.action_outcomes[0].scheduler_wait_us, Some(0));
+        assert_eq!(snapshot.action_outcomes[1].scheduler_wait_us, None);
+        let summary = terminal_served_telemetry_from_outcomes(&snapshot.action_outcomes);
+        assert_eq!(
+            (summary.served, summary.refused, summary.eligible_total),
+            (1, 1, 2)
+        );
+        assert!(parse_telemetry_window(&window, 9, 3).is_none());
+        for (field, invalid) in [
+            ("/v", json!(2)),
+            ("/daemon_instance_id", json!("")),
+            ("/seq", json!(u64::MAX)),
+            ("/events_truncated", json!(null)),
+            ("/scheduler_wait_events/0/seq", json!(12)),
+            ("/scheduler_wait_events/0/wait_us", json!(-1)),
+            ("/action_events/0/materialization_failed", json!(true)),
+            ("/action_events/0/compiler_skip_authorized", json!(false)),
+            ("/action_events/1/seq", json!(10)),
+            ("/action_events/1/seq", json!(14)),
+            ("/action_events/1/action_class", json!("unrecognized")),
+            ("/action_events/1/disposition", json!("not-terminal")),
+            ("/action_events/1/scheduler_wait_us", json!("unknown")),
+        ] {
+            let mut changed = window.clone();
+            *changed.pointer_mut(field).unwrap() = invalid;
+            assert!(parse_telemetry_window(&changed, 10, 3).is_none(), "{field}");
+        }
+        let mut partial = window;
+        partial["action_events"].as_array_mut().unwrap().pop();
+        assert!(parse_telemetry_window(&partial, 10, 3).is_none());
+        partial["events_truncated"] = json!(true);
+        assert!(
+            parse_telemetry_window(&partial, 10, 3)
+                .unwrap()
+                .events_truncated
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn pair_benchmark_stale_counter_control_refuses_to_fabricate_queue_or_hits() {
@@ -3141,6 +3148,7 @@ mod tests {
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     let req: serde_json::Value =
                         serde_json::from_str(&line).unwrap_or(serde_json::Value::Null);
+                    let telemetry;
                     let reply = match req.get("kind").and_then(serde_json::Value::as_str) {
                         Some("hello") => {
                             "{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n"
@@ -3153,7 +3161,15 @@ mod tests {
                         }
                         // Stale counter: seq stays stuck at 99 before and after the arm!
                         Some("replay-telemetry") => {
-                            "{\"v\":1,\"kind\":\"replay-telemetry\",\"daemon_instance_id\":\"stale-1\",\"seq\":99,\"events_truncated\":false,\"action_events\":[],\"scheduler_wait_events\":[]}\n"
+                            telemetry = format!(
+                                "{}\n",
+                                serde_json::json!({
+                                    "v":1, "kind":"replay-telemetry", "daemon_instance_id":"stale-1",
+                                    "since_seq":req["since_seq"], "seq":99, "events_truncated":false,
+                                    "action_events":[], "scheduler_wait_events":[]
+                                })
+                            );
+                            &telemetry
                         }
                         _ => "{\"kind\":\"refusal\",\"reason\":\"unknown\",\"detail\":\"\"}\n",
                     };

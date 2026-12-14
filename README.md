@@ -966,6 +966,30 @@ took 27.98 seconds against ordinary RCH at 22.75 and 22.80 seconds. That
 experiment used fresh Cargo targets. It leaves the speed of a warm edit
 loop and the separate canonical whole-command path open to measurement.
 
+#### Reading a paired run
+
+`rabs-replay pair` alternates which command runs first and gives each
+invocation its own Cargo target. That makes it useful for studying how
+much work a second checkout can reuse. For a developer editing files in
+one checkout, also time a loop that retains the target. Cargo can satisfy
+an unchanged check there without starting a compiler.
+
+The report counts the processes it launches separately from the work
+those processes request. For example, two candidate invocations can
+produce two entries in `tool_seconds.candidate_executed_invocations` and
+eight compiler skips in `nested_action_disposition.compiler_skips_proven`.
+The former counts command launches. The latter counts terminal decisions
+that authorized skipping a compiler after successful delivery.
+
+Use an isolated daemon for this comparison. The
+[telemetry window](docs/rabs-rch-worker-cache.md#reading-a-warm-run)
+includes every client of that daemon. A missing event can hide a refusal
+and overstate the hit rate. The reader checks that the two event lists
+together cover the requested sequence interval exactly once. If a probe
+fails, a record is malformed, the daemon restarts or the window loses
+events, treat the elapsed time as an observation without reliable cache
+attribution.
+
 ### Worker-local Rust dependency caching
 
 RABS is the optional Asupersync-native Accelerated Build Sidecar. It is

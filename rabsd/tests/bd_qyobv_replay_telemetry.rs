@@ -969,7 +969,9 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     //        on baseline vs live `rabsd` cached serve on candidate + byte-for-byte `.rmeta` parity!
     let driver = compile_pair_driver(&rustc, &root);
     let starts_file = root.join("driver_starts.log");
-    let wrapper_sh = root.join("invoke_driver.sh");
+    // Give the launcher a compiler-wrapper basename. It still runs on
+    // every arm, even when the daemon serves the nested dependency.
+    let wrapper_sh = root.join("rabs-wrap");
     std::fs::write(
         &wrapper_sh,
         format!(
@@ -1023,6 +1025,7 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     let live_json = pair_to_json(&live_pair);
     let b008 = &live_json["b008_report"];
     assert_eq!(b008["denominators"]["paired_rows"], 2);
+    assert_eq!(b008["tool_seconds"]["candidate_executed_invocations"], 2);
     assert_eq!(b008["denominators"]["nested_eligible_actions"], 2);
     assert_eq!(b008["denominators"]["nested_rustc_actions"], 2);
     assert_eq!(b008["denominators"]["artifact_checks"], 2);

@@ -210,6 +210,15 @@ restart breaks sequence continuity, and a busy daemon can evict events
 from its bounded history. A shared daemon's window can include unrelated
 commands. Use an isolated instance when attributing a window to one build.
 
+The daemon numbers scheduler admissions and terminal actions from a
+single counter. For example, a probe after sequence 40 may return waits
+41 and 43 and actions 42 and 44. If the response ends at 44, the four
+records cover the whole interval. Repeating 42 in place of 43 loses a
+wait even though the count still matches. The replay reader checks the
+echoed cursor, sequence bounds, uniqueness and complete coverage across
+both lists. It rejects an unrecognized action class or an inconsistent
+compiler skip instead of silently excluding the action from the total.
+
 | Field | How to read it |
 |---|---|
 | `action_events[].scheduler_wait_us` | Time from dispatch of that admitted decision to the start of its worker closure. A capacity refusal before admission has no measurement. A measured zero is possible at microsecond resolution. |
