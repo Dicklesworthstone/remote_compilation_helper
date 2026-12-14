@@ -5,7 +5,7 @@ Compilation Helper): the PreToolUse hook + CLI (`rch`), the local daemon (`rchd`
 worker agent (`rch-wkr`), the RABS build sidecar (`rabs-*`, `rabsd`), and the fleet
 dashboard (`dashboard/`).
 
-Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.43` (2026-12-11).
+Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.44` (2026-12-14).
 
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
@@ -29,6 +29,159 @@ history. They are kept as-is because the descriptions were verified against the 
 but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
+
+## 2.1.44 — 2026-12-14
+
+This release stops rch from losing builds that were running fine, and gives a refused build a better second try. The
+largest cause was the worker's own disk monitor: on four workers it stopped 149 running builds in 14 days because one
+of its samples was late, with hundreds of GB free. Builds also start preferring workers that already hold a project's
+sibling repositories, and remote test runs default to the CPU slots the daemon actually granted.
+
+- **A late disk sample does not stop a running build** (`bd-q2po3`). A build that has started now gets up to 30 s for a
+  late free-space sample and up to 300 s for a late directory scan, as long as the last known free space could absorb
+  the fastest plausible writes in that time. The checks made before a build starts are unchanged
+  ([`fd315f81`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/fd315f81a52278d904df38b9b59de0b1faef5c42)).
+- **The retry fits the next worker** (`bd-qtz55`, `bd-1tash`). After a remote fault, rch asked every other worker for
+  the build's full core estimate, which small workers must refuse. It now asks each one for what it has. When a worker
+  refuses the source and the others are briefly full, the build waits once instead of failing
+  ([`083ef4ea`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/083ef4eac63127480490a3ee88e1655d585d9917)). `rch diagnose` no
+  longer proposes a worker that holds a live checkout of the project: it probes up to six candidate roots read-only over
+  SSH and counts a refusal only on exit 73 with `RCH_SYNC_LIVE_CHECKOUT_REFUSED`
+  ([`1c354a88`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/1c354a88a6afd65ced73b0e0ea23b9bf224154bc),
+  [`1245d111`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/1245d111bb54e08157812705566be6250eabd0fb)).
+- **A disk refusal before launch moves the build to a worker with room** instead of ending it
+  ([`ffc66148`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ffc66148c36675a992054bfe80e71b7eab86f37d)). A pinned build waits
+  for the disk check already running on its worker (`bd-wn7n0`,
+  [`bd434fe6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/bd434fe6c0c3a2a19a7c681b34ca1cd6d05d2fa4)), and disk capacity is
+  refreshed in the background after each build (`bd-yeb9u`,
+  [`c8afe4fc`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c8afe4fcbe0d992cdbbdb089b2ea8b2a49b76142)).
+- **Permanent refusals are reported as permanent.** OS, tool and preflight denials, and pins that no worker could ever
+  satisfy (`insufficient_capacity`), are no longer reported as a busy fleet; capacity, telemetry and project-lane waits
+  stay retryable. Diagnostics report a worker's configured slot ceiling separately from its effective capacity
+  ([`5d20099e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/5d20099ec12b59fce39d023a7d011f33434c7e78)).
+- **A process that exits at the wrong moment does not stop a build** (`bd-3cgr2`, `bd-f4vf9`). Both process censuses on
+  the worker read a rejected `/proc` record again first
+  ([`57a8e419`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/57a8e4195f774ab5b1d3bec9c700c9c5b9f3a572),
+  [`480f1bd6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/480f1bd65370d015a268939d18da14b8f7b5a454)). When a source step is
+  refused with `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED`, the message now says which check failed, and on Linux the
+  refusal records the worker's I/O pressure (`bd-satto`,
+  [`c48c25ab`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c48c25ab5145a7a9b51ad8c08ab05a115b6e683b)).
+- **A busy worker does not refuse Cargo after cache setup** (`bd-yeumf`). The check that setup left nothing running had
+  250 ms; it now has 5 s, and the line that says why Cargo was refused no longer gets lost
+  ([`480f1bd6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/480f1bd65370d015a268939d18da14b8f7b5a454)). This only affects the
+  opt-in worker cache (`RCH_RABS_WORKER_CACHE`).
+- **A worker whose default Rust toolchain is broken still takes builds pinned to another toolchain** (#171), such as
+  `cargo +nightly` or a `rust-toolchain.toml`. rchd checks the toolchain the build asks for, and `rch-wkr` finds linked
+  custom toolchains that rustup cannot list
+  ([`3a261a2b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/3a261a2bfcdeb35915a9296eb4aa290d5528f421),
+  [`9f039c9a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/9f039c9aa649081f6cf5ca2eb24998aa3f07d530)).
+- **Remote test runs use the CPU slots the daemon granted.** libtest and nextest concurrency now default to the
+  attempt's admitted slots. `compilation.remote_test_threads` (or `RCH_REMOTE_TEST_THREADS`) takes `"slots"` (the
+  default), `"off"`, or a positive count capped by the grant; explicit runner settings are kept
+  ([`73fd3bc3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/73fd3bc35b78f737d8ad889af05a7f7931bec5bb)).
+- **Builds prefer workers that already have the project's sibling repositories** (`bd-vvmd.3`). After each build, rch
+  tells rchd which path-dependency repositories it synced to the worker; when one is known to be missing there, rchd
+  sends that project's next build to an idle worker that has them, if there is one, and otherwise still uses this
+  worker. Every 30 s rchd re-checks those repositories on idle workers with a read-only probe (at most 8 per pass) and
+  raises a `repo_convergence_drift` alert when one stays missing. This never stops a worker from taking builds
+  ([`211f0b53`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/211f0b5311c855147e88f97d6ccca42dfbebc4cf),
+  [`f7ad1272`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/f7ad1272ca066551b21e3b268f19fbd109094eb4),
+  [`d0bf20b1`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d0bf20b166e7c5de85254ec190c65ca081832346),
+  [`dd89ef78`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/dd89ef78109426f6e860ba0b56be7d1968edd743)). New
+  `rch convergence status [--worker <id>]` shows what rchd knows; `rch convergence dry-run <worker>` previews a repair
+  without changing anything; `rch convergence repair <worker>` clears rchd's record for that worker and re-probes it.
+  Repair changes nothing on the worker itself and refuses a disabled worker, one with a build running, or a path
+  outside the configured roots
+  ([`e4af9213`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/e4af9213872eaecf0e8e30654ad6fdfb7519086a),
+  [`2419d6b2`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2419d6b259f9a5a480fdfe93182704bcbbd9d85b),
+  [`b2bbd46e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b2bbd46e986d6aea19597f6ac7e867b69cc4ab19)).
+- **Sockets, FIFOs and device nodes are not retrieved** (`bd-8o6e7`). One socket left by a test made a whole
+  `--result-dir` undeliverable
+  ([`80018ce8`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/80018ce8261c7e959b267308965016db423b7d47)). A failed output
+  delivery is now kept apart from the program's own exit: the build ends with status 102, its receipt carries the
+  program's exit and the collection error, and retries and success history no longer confuse the two (`bd-eh0nw.7`,
+  [`614e7159`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/614e7159bd26d2dcc06951d3d2244c5b00713c38)); `rch exec` also reports
+  the measured admission, pipeline and transfer costs
+  ([`4ec165c6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/4ec165c60aed66933c24b90c787d748e3fc2ebec)).
+- **Hooks:** a daemon run from a Cargo build directory no longer edits `~/.claude/settings.json` (`bd-znqyc`). Running
+  rchd's tests could point the real hook at a debug binary; when that was cleaned up, the hook stopped working
+  ([`230d4a7e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/230d4a7e0361159afb2fe589ed468d8a8a6dffba)). `rch-hook` is smaller
+  and skips work for commands that are not builds (`bd-ejgqv`,
+  [`444af809`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/444af80900953354a8b4b9817353234e5deb765c),
+  [`c69abc6c`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c69abc6cd80aab79db6ff7e3ab98ccacaff1f55f),
+  [`08e34f5b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/08e34f5b2f1d7555ef966c58bdd2205177b1f371)).
+- **Jobs and cancellation:** a job remembers which daemon admitted it (#172); `attach`, `cancel`, `recover` and `forget`
+  go to that daemon even when the shell points at another
+  ([`50ba8595`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/50ba8595a04aa68136922d8bbcf0543eaec7485e),
+  [`a6dd7577`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a6dd7577570f998eaac1ed1e460e0b3723d6bd32)), and `recover` follows a
+  job that moves while it is asking (`bd-9yenl`,
+  [`8e8b3a47`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/8e8b3a4750f7b5796c07a639723f839341719fc8)). Cancelling a running
+  build reports a cancellation, not RCH-E330 (`bd-9upyh`,
+  [`b8dc9479`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b8dc9479103bf7be6ae65584d61da63665ef8b40)). Cancelling on a worker
+  with 0 bytes free no longer needs temporary files there, and an unconfirmed cancel says
+  `cancel blocked: worker 0 bytes free` (`bd-fwc2h`,
+  [`0b8b08d3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/0b8b08d3a9de13042c21c79e78a60a666a3cb98f)). Looking up one job
+  reads its own journal without scanning the others, and numeric build IDs resolve in one scan (`bd-rqyhi`,
+  [`52ca2815`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/52ca281587ce626cd0c6bad9f56fd2a661ea20c8),
+  [`d2ff3ce4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d2ff3ce4c3ed59d802cdfb10ac409cf6db7ae1d6)). Output and journal
+  locks are released when their owner finishes
+  ([`603d0902`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/603d0902890e0e9f3d0cb8dca099f6747d432eca)).
+- **Changed output:** `rch jobs --json` and its subcommands now use the standard response envelope. Scripts must read
+  `.data.jobs` and `.data.status` instead of `.jobs` and `.status`
+  ([`bf317b05`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/bf317b057f630aafe98157eada9d1dc3f015f291)).
+- **Worker disk:** mirrors kept only by a marker in the project's own source now expire like any other (`bd-zi8zr`); a
+  marker placed on the worker, at the mirror's root or above it, still keeps the mirror
+  ([`c1df2b6b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c1df2b6b8a3c6d7ea617f8f26303e71990e02bd7)). Cleanup takes its list
+  of open files from the installed census reader where there is one, and refuses if that fails (`bd-2cdie`,
+  [`c8085027`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c808502757ddbbccd4d61f1ec65f5726350e0d1d)). Retained source trees,
+  including the staging base, are counted in batches
+  ([`ff81d1df`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ff81d1df957eea31f86805eb12d1bb2ba547f2d6)), and SBH is told which
+  staging trees rch actually removed (`bd-yr2cx`,
+  [`77e04d14`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/77e04d14caf6a318bfaa0f0108f91b509f6065bf)). Garbage collection on
+  Windows workers keeps completed scans when a later one fails and explains helper refusals (`bd-n9ffd`,
+  [`866f1494`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/866f1494d19a6096aaa7975291f30db05f2343b6),
+  [`cb13d27f`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/cb13d27fe4c5a8e5435eb9c87f58db093ae985cc)).
+- **macOS dispatchers:** permission for external volumes sticks (`bd-646my`); the SSH guardian shared a file with the
+  running daemon, so macOS saw the daemon under a changing name
+  ([`ce3b2781`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ce3b27816fc023dd3192972ba4230c36990f6691)). The installer gives
+  rchd a normal CPU share; without it, a busy Mac starved the daemon and healthy workers looked unreachable
+  ([`60aa07ef`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/60aa07efa742561aadb2b85d9aab9e8615ff4476)). `rch daemon restart`
+  waits up to 30 s for launchd's answer instead of 5 s
+  ([`c03644f6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c03644f6256f6a7bf62bf8b007ab882f94aeae0f)).
+- **Daemon:** rchd's admission lease census runs in parallel and batches its cache updates (`bd-sqlbn`,
+  [`cc2570eb`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/cc2570eb9c1091fbd897431aeb5dbcd961dea536)). Where rchd runs as a
+  root system service, the daemon that `rch update` starts hands the socket to that service instead of keeping it
+  ([`b4cba712`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b4cba712029e4731629eb93757b2f45a8289c618)).
+- **Also:** a build command with its own `--capabilities` or `--help-json` argument, such as
+  `cargo test -- --capabilities`, now runs instead of printing rch's discovery output
+  ([`fc6b7795`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/fc6b77959e58f167c2c848eb95a6bf91df03702e)). `rch status --json`
+  (schema 1.3.0) gives each worker's last probe time and last successful probe time
+  ([`85db8fd9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/85db8fd9f0f9a12d25643cad5743bb4d352dde13)). `rch status` and
+  readiness checks read free capacity and the daemon's admission barrier together, so an old "ready" result cannot hide
+  a maintenance hold; `rch doctor --reliability --json` is now schema 1.2.0
+  ([`77df70fc`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/77df70fc3d57bd1b9278eb65639460e31defe230)). `rch diagnose` splits
+  readiness by command, names the deciding blocker and replays the project's recent incident chain
+  ([`62dbb980`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/62dbb980541a3de444923d8b83f6e84898c2b813)). Also new: daemon
+  remediation metrics (`bd-vkjgg`), reliability metrics in `rch doctor --watch` (`bd-jmxrp`), TUI log scrolling and
+  copy, load self-tests backed by the daemon (`bd-tx1bf`), and minisign verification in the installer (`bd-i8l1s`).
+- **RABS (opt-in):** `rch doctor --fleet` checks, read-only, that the RABS schema and protocol versions of the client,
+  the configured `rabsd` socket and each worker are compatible, with a per-peer deadline (`--fleet-timeout-ms`,
+  default 3000) ([`b48d1066`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b48d10660c0a601eccc3a7963b237c2d9cdcc66b)).
+  `rch rabs object verify <OBJECT_KEY>` checks one CAS object's copies within byte and replica bounds without changing
+  them ([`517223c2`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/517223c26db2eb8a5d30990e62d4390a1e30f7a1)), and the RABS mode,
+  canary and rollback operator commands are dispatched through `rch`
+  ([`523fb001`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/523fb001c1ea9e78e2be45ef7bf9b2fac2c24424)).
+
+**Upgrade:** upgrade `rch-wkr` on every worker before or together with `rch` and `rchd`; the disk-monitor fix is in
+`rch-wkr`. Remote `cargo test` and nextest runs now default to the admitted CPU slots; set
+`compilation.remote_test_threads = "off"` to keep the previous behavior. Scripts reading `rch jobs --json` must read
+the `.data` envelope. On macOS, existing installs keep their launchd job file: add `ProcessType` = `Interactive` and
+reload it. macOS may ask once more for access to an external volume after the upgrade.
+
+**Known issues:** Windows workers still refuse every build (`bd-wlkkr`). Listing jobs with `rch jobs` is slow on a
+machine with tens of thousands of old failed jobs, because finished failed-exit journals are still kept (`bd-rqyhi`).
+
+Scope window: `v2.1.43..v2.1.44`.
 
 ## 2.1.43 — 2026-12-11
 
