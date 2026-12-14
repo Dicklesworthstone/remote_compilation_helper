@@ -6,10 +6,10 @@
 mod load;
 
 use crate::hook::{
-    cargo_job_count_for_command, estimate_cores_for_command, extract_project_name_with_policy,
-    job_estimate_is_default, preferred_workers, probe_worker_live_checkout,
-    query_admission_preview, query_daemon_dry_run_excluding, required_runtime_for_job,
-    required_runtime_for_kind, resolve_command_toolchain,
+    cargo_job_count_for_command, estimate_cores_for_command, extract_project_name,
+    extract_project_name_with_policy, job_estimate_is_default, preferred_workers,
+    probe_worker_live_checkout, query_admission_preview, query_daemon_dry_run_excluding,
+    required_runtime_for_job, required_runtime_for_kind, resolve_command_toolchain,
 };
 use crate::status_types::{
     DaemonFullStatusResponse, IssueFromApi, SelfTestHistoryResponseFromApi,
@@ -36,9 +36,9 @@ use self::load::run_load_storm;
 use super::config::collect_value_sources;
 use super::helpers::{humanize_duration, runtime_label, urlencoding_encode};
 use super::types::{
-    ConfiguredJobRule, DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseResponse, DiagnoseThreshold,
-    DiagnoseWorkerInventoryEntry, DiagnoseWorkerOutcome, DiagnoseWorkerSelection,
-    DryRunPipelineStep, DryRunSummary,
+    ConfiguredJobRule, DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseReadinessEvidence,
+    DiagnoseResponse, DiagnoseThreshold, DiagnoseWorkerInventoryEntry, DiagnoseWorkerOutcome,
+    DiagnoseWorkerSelection, DryRunPipelineStep, DryRunSummary,
 };
 use super::workers::{
     collect_local_capability_warnings, has_any_capabilities, probe_local_capabilities,
@@ -859,6 +859,689 @@ fn print_worker_inventory(style: &Theme, selection: &DiagnoseWorkerSelection) {
     }
 }
 
+/// Maximum number of matching historical incidents retained in `rch diagnose`
+/// readiness replay (`bd-session-history-remediation-ocv9i.4.3`). Keeps output
+/// bounded under ledger rollover while preserving the newest incident chain in
+/// oldest-first order.
+const MAX_DIAGNOSE_INCIDENT_CHAIN: usize = 16;
+
+#[derive(Debug, Clone, Default)]
+struct ReplayedIncidentChain {
+    entries: Vec<rch_common::readiness::IncidentChainEntry>,
+    total_matched: usize,
+    truncated: bool,
+    ambiguous_skipped: usize,
+    skipped_lines: usize,
+}
+
+fn is_ambiguous_identity(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown")
+}
+
+/// Replay bounded recent incident history matching THIS project and command
+/// (`bd-session-history-remediation-ocv9i.4.3`). Never misattributes foreign
+/// projects, different commands, or records with empty/ambiguous identity.
+fn replay_diagnose_incident_chain(
+    events: &[rch_common::IncidentEvent],
+    skipped_lines: usize,
+    project_ids: &[String],
+    command_fingerprints: &[String],
+) -> ReplayedIncidentChain {
+    let valid_projects: Vec<&str> = project_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !is_ambiguous_identity(id))
+        .collect();
+    let valid_commands: Vec<&str> = command_fingerprints
+        .iter()
+        .map(String::as_str)
+        .filter(|fp| !fp.trim().is_empty())
+        .collect();
+
+    if valid_projects.is_empty() || valid_commands.is_empty() {
+        return ReplayedIncidentChain {
+            entries: Vec::new(),
+            total_matched: 0,
+            truncated: false,
+            ambiguous_skipped: events.len(),
+            skipped_lines,
+        };
+    }
+
+    let mut ambiguous_skipped = 0usize;
+    let mut matched: Vec<(usize, &rch_common::IncidentEvent)> = Vec::new();
+    for (idx, event) in events.iter().enumerate() {
+        if is_ambiguous_identity(&event.project_id) || event.command_fingerprint.trim().is_empty() {
+            ambiguous_skipped += 1;
+            continue;
+        }
+        if valid_projects
+            .iter()
+            .any(|project| *project == event.project_id)
+            && valid_commands
+                .iter()
+                .any(|fp| *fp == event.command_fingerprint)
+        {
+            matched.push((idx, event));
+        }
+    }
+
+    matched.sort_by_key(|(idx, event)| (event.occurred_at_unix_ms, *idx));
+    let total_matched = matched.len();
+    let truncated = total_matched > MAX_DIAGNOSE_INCIDENT_CHAIN;
+    let start = total_matched.saturating_sub(MAX_DIAGNOSE_INCIDENT_CHAIN);
+    let entries = matched[start..]
+        .iter()
+        .map(|(_, event)| rch_common::readiness::IncidentChainEntry::from(*event))
+        .collect();
+
+    ReplayedIncidentChain {
+        entries,
+        total_matched,
+        truncated,
+        ambiguous_skipped,
+        skipped_lines,
+    }
+}
+
+fn rejection_category_from_diagnostic(
+    worker: &rch_common::WorkerSelectionDiagnostic,
+) -> Option<rch_common::admission_rejection::AdmissionRejectionCategory> {
+    use rch_common::admission_rejection::AdmissionRejectionCategory as C;
+
+    if worker.pressure_state.eq_ignore_ascii_case("critical")
+        || worker.reason_codes.iter().any(|code| {
+            matches!(
+                code.as_str(),
+                "pressure.critical"
+                    | "critical_pressure"
+                    | "disk.admission_floor"
+                    | "admission_disk_floor"
+                    | "disk.headroom"
+                    | "disk.insufficient"
+            )
+        })
+    {
+        return Some(C::CriticalPressure);
+    }
+    for code in &worker.reason_codes {
+        let mapped = match code.as_str() {
+            "circuit.open" | "circuit_open" | "quarantined" | "worker.unreachable" => {
+                Some(C::CircuitOpen)
+            }
+            "telemetry.stale" | "telemetry_stale" | "pressure.telemetry_gap" => {
+                Some(C::TelemetryStale)
+            }
+            "slots.insufficient" | "insufficient_slots" | "insufficient_total_slots" => {
+                Some(C::InsufficientSlots)
+            }
+            "runtime.missing" | "missing_runtime" => Some(C::MissingRuntime),
+            "toolchain.missing" | "missing_toolchain" => Some(C::MissingToolchain),
+            "target.missing" | "missing_rust_target" => Some(C::MissingRustTarget),
+            "os.mismatch" | "arch.mismatch" | "os_arch_mismatch" => Some(C::OsArchMismatch),
+            "active_project_exclusion"
+            | "project.live_checkout_refused"
+            | "project.live_checkout_fenced"
+            | "project.source_busy"
+            | "convergence.failed"
+            | "convergence_failed" => Some(C::ActiveProjectExclusion),
+            "project.excluded" | "project_excluded" | "worker.excluded" => Some(C::ProjectExcluded),
+            c if c.starts_with("preflight.")
+                || c.starts_with("source_topology.")
+                || c == "hard_preflight"
+                || c == "preflight_blocked" =>
+            {
+                Some(C::HardPreflight)
+            }
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+    if worker.active_project_excluded {
+        return Some(C::ActiveProjectExclusion);
+    }
+    if !worker.runtime_available {
+        return Some(C::MissingRuntime);
+    }
+    if worker.circuit_state.eq_ignore_ascii_case("open") {
+        return Some(C::CircuitOpen);
+    }
+    None
+}
+
+fn dominant_category_from_summary(
+    summary: &rch_common::admission_rejection::AdmissionRejectionSummary,
+) -> Option<rch_common::admission_rejection::AdmissionRejectionCategory> {
+    use rch_common::admission_rejection::AdmissionRejectionCategory as C;
+
+    let mut best: Option<(C, usize)> = None;
+    for &category in C::ALL {
+        let count = summary
+            .by_category
+            .get(category.as_str())
+            .copied()
+            .unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        if best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((category, count));
+        }
+    }
+    best.map(|(category, _)| category)
+}
+
+fn dominant_rejection_from_selection(
+    selection: &DiagnoseWorkerSelection,
+) -> Option<rch_common::admission_rejection::AdmissionRejectionCategory> {
+    use rch_common::SelectionReason as R;
+    use rch_common::admission_rejection::{
+        AdmissionRejectionCategory as C, CandidateRejection, aggregate_rejections,
+    };
+
+    if let R::NoAdmissibleWorkers(encoded) = &selection.reason
+        && let Some(summary) = no_admissible_rejection_summary(encoded)
+        && let Some(dominant) = dominant_category_from_summary(&summary)
+    {
+        return Some(dominant);
+    }
+
+    if let Some(diag) = selection.diagnostics.as_ref() {
+        let rejections: Vec<CandidateRejection> = diag
+            .workers
+            .iter()
+            .filter(|w| w.final_decision == rch_common::WorkerSelectionDiagnosticDecision::Deny)
+            .filter_map(|w| {
+                rejection_category_from_diagnostic(w).map(|category| CandidateRejection {
+                    worker_id: w.worker_id.0.clone(),
+                    category,
+                })
+            })
+            .collect();
+        if !rejections.is_empty() {
+            let summary = aggregate_rejections(diag.workers.len(), &rejections);
+            if let Some(dominant) = dominant_category_from_summary(&summary) {
+                return Some(dominant);
+            }
+        }
+    }
+
+    match &selection.reason {
+        R::AllWorkersBusy => Some(C::InsufficientSlots),
+        R::AllWorkersUnreachable | R::AllCircuitsOpen | R::NoWorkersPassedHealth => {
+            Some(C::CircuitOpen)
+        }
+        R::AllWorkersFailedPreflight | R::SourceTopologyIncompatible => Some(C::HardPreflight),
+        R::AllWorkersFailedConvergence => Some(C::ActiveProjectExclusion),
+        R::NoWorkersWithRuntime(_) => Some(C::MissingRuntime),
+        R::NoMatchingWorkers | R::NoWorkersConfigured => Some(C::ProjectExcluded),
+        R::NoAdmissibleWorkers(_)
+        | R::SelectionError(_)
+        | R::Success
+        | R::AffinityPinned
+        | R::AffinityFallback => None,
+    }
+}
+
+#[cfg(unix)]
+async fn query_daemon_full_status_best_effort(
+    socket_path: &str,
+) -> Option<DaemonFullStatusResponse> {
+    let raw = super::send_daemon_command_to_socket(Path::new(socket_path), "GET /status\n")
+        .await
+        .ok()?;
+    let body = extract_json_body(&raw)?;
+    serde_json::from_str::<DaemonFullStatusResponse>(body).ok()
+}
+
+#[cfg(not(unix))]
+async fn query_daemon_full_status_best_effort(
+    _socket_path: &str,
+) -> Option<DaemonFullStatusResponse> {
+    None
+}
+
+struct DiagnoseReadinessContext<'a> {
+    would_intercept: bool,
+    refused: bool,
+    decision_reason: &'a str,
+    strict_remote: bool,
+    daemon_status: &'a DiagnoseDaemonStatus,
+    daemon_full_status: Option<&'a DaemonFullStatusResponse>,
+    configured_workers_count: usize,
+    worker_selection: Option<&'a DiagnoseWorkerSelection>,
+    placement: &'a PlacementPlan,
+    replayed_chain: ReplayedIncidentChain,
+    now_unix_ms: u64,
+}
+
+fn historical_status_label(entries: &[rch_common::readiness::IncidentChainEntry]) -> String {
+    match entries.last() {
+        None => "none".to_string(),
+        Some(last) if last.reason_code == rch_common::IncidentReasonCode::ArtifactMiss => {
+            "latest_artifact_miss".to_string()
+        }
+        Some(_) => "recent_incidents".to_string(),
+    }
+}
+
+/// Compute the command-level readiness split, decisive blocker, replayed
+/// incident chain, and observation provenance for `rch diagnose`
+/// (`bd-session-history-remediation-ocv9i.4.3`).
+fn build_diagnose_readiness(
+    ctx: DiagnoseReadinessContext<'_>,
+) -> (
+    rch_common::readiness::ReadinessReport,
+    DiagnoseReadinessEvidence,
+) {
+    use rch_common::WorkerSelectionDiagnosticDecision as Decision;
+    use rch_common::readiness::{
+        DecisiveBlocker, ReadinessInputs, ReadinessReport, ReadinessSplit, assess_readiness,
+    };
+
+    let desired_from_config = u32::try_from(ctx.configured_workers_count).unwrap_or(u32::MAX);
+    let historical_status = historical_status_label(&ctx.replayed_chain.entries);
+    let chain_total = ctx.replayed_chain.total_matched;
+    let chain_truncated = ctx.replayed_chain.truncated;
+    let ambiguous_skipped = ctx.replayed_chain.ambiguous_skipped;
+    let skipped_lines = ctx.replayed_chain.skipped_lines;
+
+    // 1. Pre-admission local/policy decisions intentionally never contact the
+    //    daemon socket (`bd-eh0nw.2`). Keep daemon observation explicitly
+    //    `not_queried` so pre-admission refusals report `proof_refused` rather
+    //    than falsely blaming `daemon_down`.
+    if !ctx.would_intercept {
+        let split = ReadinessSplit {
+            daemon_reachable: false,
+            desired_fleet_workers: desired_from_config,
+            live_healthy_workers: 0,
+            command_admissible_workers: 0,
+        };
+        let (blocker, detail, current_status) = if ctx.refused {
+            (
+                DecisiveBlocker::ProofRefused,
+                ctx.decision_reason.to_string(),
+                "not_ready:proof_refused".to_string(),
+            )
+        } else {
+            (
+                DecisiveBlocker::NoCommandCapability,
+                format!(
+                    "not offloaded (local policy/classification): {}",
+                    ctx.decision_reason
+                ),
+                "local_policy".to_string(),
+            )
+        };
+        let report = ReadinessReport {
+            split,
+            remote_ready: false,
+            blocker,
+            incident_chain: ctx.replayed_chain.entries,
+            detail,
+        };
+        debug_assert!(report.invariant_holds());
+        let evidence = DiagnoseReadinessEvidence {
+            daemon_observation: "not_queried".to_string(),
+            health_observation: "not_queried".to_string(),
+            admission_observation: "not_queried".to_string(),
+            pool_readiness_status: None,
+            pool_readiness_reason: None,
+            incident_chain_total_matched: chain_total,
+            incident_chain_truncated: chain_truncated,
+            incident_ambiguous_skipped: ambiguous_skipped,
+            incident_ledger_skipped_lines: skipped_lines,
+            current_status,
+            historical_status,
+        };
+        return (report, evidence);
+    }
+
+    // 2. Offload-eligible command, daemon unreachable.
+    if !ctx.daemon_status.reachable {
+        let report = assess_readiness(&ReadinessInputs {
+            split: ReadinessSplit {
+                daemon_reachable: false,
+                desired_fleet_workers: desired_from_config,
+                live_healthy_workers: 0,
+                command_admissible_workers: 0,
+            },
+            proof_refused: false,
+            dominant_rejection: None,
+            recent_incidents: ctx.replayed_chain.entries,
+        });
+        debug_assert!(report.invariant_holds());
+        let evidence = DiagnoseReadinessEvidence {
+            daemon_observation: "unreachable".to_string(),
+            health_observation: "not_queried".to_string(),
+            admission_observation: "not_queried".to_string(),
+            pool_readiness_status: None,
+            pool_readiness_reason: None,
+            incident_chain_total_matched: chain_total,
+            incident_chain_truncated: chain_truncated,
+            incident_ambiguous_skipped: ambiguous_skipped,
+            incident_ledger_skipped_lines: skipped_lines,
+            current_status: format!("not_ready:{}", report.blocker.as_str()),
+            historical_status,
+        };
+        return (report, evidence);
+    }
+
+    // 3. Offload-eligible command, daemon reachable.
+    //    Combine daemon status/readiness (`bd-eh0nw.11`) with simulated
+    //    selection diagnostics (`bd-eh0nw.2`) while keeping unverified health
+    //    and stale pool observations fail-closed.
+    let mut pool_readiness_status = None;
+    let mut pool_readiness_reason = None;
+    let mut pool_barrier_blocks_admission = false;
+    let mut health_detail_note: Option<String> = None;
+    let mut unverified_worker_ids: std::collections::HashSet<&str> =
+        std::collections::HashSet::new();
+
+    let diag_workers_len = ctx
+        .worker_selection
+        .and_then(|sel| sel.diagnostics.as_ref())
+        .map_or(0, |d| d.workers.len());
+
+    let (desired_usize, live_healthy_usize, health_observation) =
+        if let Some(full) = ctx.daemon_full_status {
+            let desired = full
+                .daemon
+                .workers_total
+                .max(full.workers.len())
+                .max(diag_workers_len);
+            let admission_barrier_closed = full.admission.as_ref().is_some_and(|gate| {
+                gate.shutdown_committed
+                    || gate.ownership_failed
+                    || gate.maintenance_closed
+                    || gate.maintenance_owner.is_some()
+                    || gate.admission_closed
+                    || !gate.success
+                    || gate.status != "open"
+            });
+            let pool_stale = match (full.readiness.as_ref(), full.admission.as_ref()) {
+                (Some(pool), Some(gate)) => !pool.is_current(gate, ctx.now_unix_ms),
+                (Some(pool), None) => {
+                    pool.observed_unix_ms == 0
+                        || pool.observed_unix_ms.abs_diff(ctx.now_unix_ms) > 30_000
+                        || pool.daemon_incarnation.is_empty()
+                }
+                _ => false,
+            };
+            let pool_closed = full
+                .readiness
+                .as_ref()
+                .is_some_and(|pool| !pool.workers_available);
+            pool_readiness_status = full.readiness.as_ref().map(|pool| pool.status.clone());
+            pool_readiness_reason = full
+                .readiness
+                .as_ref()
+                .and_then(|pool| pool.reason.clone())
+                .or_else(|| {
+                    full.admission.as_ref().and_then(|gate| {
+                        if gate.shutdown_committed {
+                            Some("shutdown_committed".to_string())
+                        } else if gate.ownership_failed {
+                            Some("durable_ownership_uncertain".to_string())
+                        } else if gate.maintenance_closed || gate.maintenance_owner.is_some() {
+                            Some("restart_admission_barrier_active".to_string())
+                        } else if admission_barrier_closed {
+                            Some("admission_closed".to_string())
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+            let mut verified_healthy = 0usize;
+            let mut unverified_healthy = 0usize;
+            for worker in &full.workers {
+                let is_healthy = worker.status == "healthy"
+                    && !worker.circuit_state.eq_ignore_ascii_case("open");
+                if !is_healthy {
+                    continue;
+                }
+                let is_verified = match worker.probe_times {
+                    Some(times) => times.last_success_unix_ms.is_some(),
+                    None => true,
+                };
+                if is_verified {
+                    verified_healthy += 1;
+                } else {
+                    unverified_healthy += 1;
+                    unverified_worker_ids.insert(worker.id.as_str());
+                }
+            }
+
+            if pool_stale {
+                pool_barrier_blocks_admission = true;
+                health_detail_note = Some("pool readiness observation is stale".to_string());
+                (desired, 0, "stale")
+            } else if admission_barrier_closed || pool_closed {
+                pool_barrier_blocks_admission = true;
+                let reason = pool_readiness_reason
+                    .as_deref()
+                    .unwrap_or("admission_closed");
+                health_detail_note = Some(format!("pool barrier: {reason}"));
+                let obs = if unverified_healthy > 0 && verified_healthy == 0 {
+                    "unverified"
+                } else {
+                    "verified"
+                };
+                let healthy = if full.workers.is_empty() {
+                    full.daemon.workers_healthy
+                } else {
+                    verified_healthy
+                };
+                (desired, healthy, obs)
+            } else if unverified_healthy > 0 && verified_healthy == 0 {
+                health_detail_note = Some("worker health has not been probe-verified".to_string());
+                (desired, 0, "unverified")
+            } else if full.workers.is_empty() && full.daemon.workers_total > 0 {
+                health_detail_note =
+                    Some("daemon reported workers without per-worker health details".to_string());
+                (desired, 0, "unverified")
+            } else {
+                let healthy = if full.workers.is_empty() {
+                    full.daemon.workers_healthy
+                } else {
+                    verified_healthy
+                };
+                (desired, healthy, "verified")
+            }
+        } else if let Some(diag) = ctx
+            .worker_selection
+            .and_then(|sel| sel.diagnostics.as_ref())
+        {
+            let desired = diag.workers.len().max(ctx.configured_workers_count);
+            let healthy = diag
+                .workers
+                .iter()
+                .filter(|w| w.status == "healthy" && !w.circuit_state.eq_ignore_ascii_case("open"))
+                .count();
+            (desired, healthy, "selection_only")
+        } else {
+            let healthy = usize::from(ctx.worker_selection.is_some_and(|sel| sel.worker.is_some()));
+            let obs = if healthy > 0 {
+                "selection_only"
+            } else {
+                "unverified"
+            };
+            (ctx.configured_workers_count, healthy, obs)
+        };
+
+    let (admission_observation, dominant_rejection, admissible_raw) =
+        if let Some(sel) = ctx.worker_selection {
+            let obs = if matches!(sel.reason, SelectionReason::SelectionError(_)) {
+                "error"
+            } else {
+                "observed"
+            };
+            let dominant = dominant_rejection_from_selection(sel);
+            let selected_is_unverified = sel
+                .worker
+                .as_ref()
+                .is_some_and(|w| unverified_worker_ids.contains(w.id.as_str()));
+            let count = if let Some(diag) = sel.diagnostics.as_ref() {
+                let allowed = diag
+                    .workers
+                    .iter()
+                    .filter(|w| {
+                        matches!(
+                            w.final_decision,
+                            Decision::Allow | Decision::FallbackCandidate
+                        ) && !unverified_worker_ids.contains(w.worker_id.as_str())
+                    })
+                    .count();
+                if sel.worker.is_some() && !selected_is_unverified && allowed == 0 {
+                    1
+                } else {
+                    allowed
+                }
+            } else if sel.worker.is_some() && !selected_is_unverified {
+                1
+            } else {
+                0
+            };
+            (obs, dominant, count)
+        } else {
+            ("error", None, 0)
+        };
+
+    let placement_refused = ctx.placement.requested_worker_outcome.status.is_refusal();
+    let health_untrusted = matches!(health_observation, "unverified" | "stale");
+    let proof_refuses_pin = ctx.strict_remote && placement_refused;
+    let admissible_usize = if pool_barrier_blocks_admission
+        || health_untrusted
+        || (ctx.worker_selection.is_none_or(|sel| sel.worker.is_none()) && !proof_refuses_pin)
+        || (placement_refused && !ctx.strict_remote)
+    {
+        0
+    } else if ctx.daemon_full_status.is_some() {
+        admissible_raw.min(live_healthy_usize)
+    } else {
+        admissible_raw
+    };
+
+    let proof_refused = ctx.strict_remote && (placement_refused || admissible_usize == 0);
+    let split = ReadinessSplit {
+        daemon_reachable: true,
+        desired_fleet_workers: u32::try_from(desired_usize).unwrap_or(u32::MAX),
+        live_healthy_workers: u32::try_from(live_healthy_usize).unwrap_or(u32::MAX),
+        command_admissible_workers: u32::try_from(admissible_usize).unwrap_or(u32::MAX),
+    };
+
+    let mut report = assess_readiness(&ReadinessInputs {
+        split,
+        proof_refused,
+        dominant_rejection,
+        recent_incidents: ctx.replayed_chain.entries,
+    });
+    if !report.remote_ready
+        && let Some(note) = health_detail_note
+    {
+        report.detail = format!("{} ({note})", report.detail);
+    }
+    debug_assert!(report.invariant_holds());
+
+    let current_status = if report.remote_ready {
+        "ready".to_string()
+    } else {
+        format!("not_ready:{}", report.blocker.as_str())
+    };
+    let evidence = DiagnoseReadinessEvidence {
+        daemon_observation: "observed".to_string(),
+        health_observation: health_observation.to_string(),
+        admission_observation: admission_observation.to_string(),
+        pool_readiness_status,
+        pool_readiness_reason,
+        incident_chain_total_matched: chain_total,
+        incident_chain_truncated: chain_truncated,
+        incident_ambiguous_skipped: ambiguous_skipped,
+        incident_ledger_skipped_lines: skipped_lines,
+        current_status,
+        historical_status,
+    };
+
+    (report, evidence)
+}
+
+fn print_diagnose_readiness(
+    style: &Theme,
+    report: &rch_common::readiness::ReadinessReport,
+    evidence: &DiagnoseReadinessEvidence,
+) {
+    println!();
+    println!("{}", style.highlight("Readiness"));
+    let ready_label = if report.remote_ready {
+        style.format_success("YES")
+    } else {
+        style.format_warning("NO")
+    };
+    println!(
+        "  {} {} {}",
+        style.key("Remote ready:"),
+        ready_label,
+        style.muted(&format!(
+            "(blocker: {}; {})",
+            report.blocker.as_str(),
+            report.detail
+        ))
+    );
+    println!(
+        "  {} daemon={} desired={} healthy={} admissible={}",
+        style.key("Fleet split:"),
+        style.value(&report.split.daemon_reachable.to_string()),
+        style.value(&report.split.desired_fleet_workers.to_string()),
+        style.value(&report.split.live_healthy_workers.to_string()),
+        style.value(&report.split.command_admissible_workers.to_string()),
+    );
+    println!(
+        "  {} daemon={} health={} admission={}",
+        style.key("Evidence:"),
+        style.value(&evidence.daemon_observation),
+        style.value(&evidence.health_observation),
+        style.value(&evidence.admission_observation),
+    );
+    if report.incident_chain.is_empty() {
+        println!(
+            "  {} {}",
+            style.key("Recent incidents:"),
+            style.value("none")
+        );
+    } else {
+        let items: Vec<String> = report
+            .incident_chain
+            .iter()
+            .map(|entry| format!("{}@{}", entry.reason_code.code(), entry.occurred_at_unix_ms))
+            .collect();
+        let suffix = if evidence.incident_chain_truncated {
+            format!(
+                " (showing newest {} of {})",
+                report.incident_chain.len(),
+                evidence.incident_chain_total_matched
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "  {} {}{}",
+            style.key("Recent incidents:"),
+            style.value(&items.join(" -> ")),
+            style.muted(&suffix),
+        );
+        println!(
+            "  {} current={} historical={}",
+            style.key("Status history:"),
+            style.value(&evidence.current_status),
+            style.value(&evidence.historical_status),
+        );
+    }
+}
+
 pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
     let loaded = crate::config::load_config_with_sources()?;
@@ -924,6 +1607,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         };
     }
     let would_intercept = decision.would_intercept;
+    let project_name = extract_project_name_with_policy(&topology_policy);
 
     debug!(
         "Diagnose input='{}' normalized='{}'",
@@ -1000,7 +1684,9 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     }
 
     let mut worker_selection = None;
+    let mut daemon_full_status = None;
     if would_intercept && daemon_status.reachable {
+        daemon_full_status = query_daemon_full_status_best_effort(&socket_path).await;
         let (estimated_cores, cargo_jobs) =
             build_diagnose_slot_estimate(details.classification.kind, command, &config.compilation);
         let project_root = std::env::current_dir().ok();
@@ -1009,7 +1695,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                 .map(|normalized| normalized.canonical_path().to_path_buf())
                 .ok()
         });
-        let project = extract_project_name_with_policy(&topology_policy);
+        let project = project_name.clone();
         let toolchain = resolve_command_toolchain(
             command,
             required_runtime,
@@ -1083,7 +1769,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         let selection = query_preview(&[]).await;
         match selection {
             Ok(mut response) => {
-                if !topology_policy.is_off_root()
+                if !dry_run
+                    && !topology_policy.is_off_root()
                     && let Some(remote_dest) = normalized_project_root
                         .as_deref()
                         .and_then(|path| path.to_str())
@@ -1233,12 +1920,50 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // bd-2spi4: what the speed gate would decide for this project and kind,
     // before its local-slot and free-memory checks.
     let speed_gate = (would_intercept && job_rule.is_none()).then(|| {
-        crate::hook::diagnose_speed_gate(
-            &config,
-            &extract_project_name_with_policy(&topology_policy),
-            details.classification.kind,
-        )
+        crate::hook::diagnose_speed_gate(&config, &project_name, details.classification.kind)
     });
+
+    // bd-session-history-remediation-ocv9i.4.3: command-level readiness split,
+    // decisive blocker, and bounded recent incident-chain replay.
+    let mut project_ids = vec![project_name.clone()];
+    let default_project_name = extract_project_name();
+    if !is_ambiguous_identity(&default_project_name) && default_project_name != project_name {
+        project_ids.push(default_project_name);
+    }
+    let mut command_fingerprints = Vec::new();
+    for candidate in [details.original.trim(), details.normalized.trim()] {
+        let fp = rch_common::redaction::redact_secrets(candidate);
+        if !fp.trim().is_empty() && !command_fingerprints.contains(&fp) {
+            command_fingerprints.push(fp);
+        }
+    }
+    let ledger_config = rch_common::IncidentLedgerConfig::from(&config.remediation.incident_ledger);
+    let (ledger_events, ledger_stats) =
+        rch_common::IncidentLedger::new(ledger_config).read_all_with_stats();
+    let replayed_chain = replay_diagnose_incident_chain(
+        &ledger_events,
+        ledger_stats.skipped,
+        &project_ids,
+        &command_fingerprints,
+    );
+    let configured_workers_count = load_workers_from_config().map_or(0, |workers| workers.len());
+    let strict_remote = strict
+        || inline_strict
+        || placement.strict_remote_policy == rch_common::StrictRemotePolicy::RequireRemote;
+    let (readiness_report, readiness_evidence) =
+        build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept,
+            refused,
+            decision_reason: &decision.reason,
+            strict_remote,
+            daemon_status: &daemon_status,
+            daemon_full_status: daemon_full_status.as_ref(),
+            configured_workers_count,
+            worker_selection: worker_selection.as_ref(),
+            placement: &placement,
+            replayed_chain,
+            now_unix_ms: now_unix_ms_for_status(),
+        });
 
     if ctx.is_json() {
         let response = DiagnoseResponse {
@@ -1263,6 +1988,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             placement: placement.clone(),
             speed_gate: speed_gate.clone(),
             dry_run: dry_run_summary.clone(),
+            readiness: Some(readiness_report),
+            readiness_evidence: Some(readiness_evidence),
         };
         ctx.json(&ApiResponse::ok("diagnose", response))?;
         return Ok(());
@@ -1341,6 +2068,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             println!("{}", style.highlight("Worker Selection (simulated)"));
             print_worker_inventory(style, selection);
         }
+        print_diagnose_readiness(style, &readiness_report, &readiness_evidence);
         println!();
         println!(
             "  {} This is a read-only preview. No job was reserved or executed.",
@@ -1680,6 +2408,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             style.warning(&diag.message)
         );
     }
+
+    print_diagnose_readiness(style, &readiness_report, &readiness_evidence);
 
     Ok(())
 }
@@ -6626,6 +7356,642 @@ output_flag = "--output"
                 "echo 'RCH_SYNC_LIVE_CHECKOUT_REFUSED: quoted'"
             ),
             None
+        );
+    }
+
+    fn test_diagnose_daemon_status(reachable: bool) -> DiagnoseDaemonStatus {
+        DiagnoseDaemonStatus {
+            socket_path: "/tmp/test-rch.sock".to_string(),
+            socket_exists: reachable,
+            reachable,
+            status: reachable.then(|| "healthy".to_string()),
+            version: reachable.then(|| "2.1.43".to_string()),
+            uptime_seconds: reachable.then_some(42),
+            error: (!reachable).then(|| "daemon socket not found".to_string()),
+        }
+    }
+
+    fn test_worker_diag(
+        id: &str,
+        status: &str,
+        decision: rch_common::WorkerSelectionDiagnosticDecision,
+        pressure_state: &str,
+        reason_codes: &[&str],
+    ) -> rch_common::WorkerSelectionDiagnostic {
+        rch_common::WorkerSelectionDiagnostic {
+            worker_id: rch_common::WorkerId::new(id),
+            status: status.to_string(),
+            circuit_state: "closed".to_string(),
+            pressure_state: pressure_state.to_string(),
+            pressure_reason_code: format!("pressure.{pressure_state}"),
+            success_rate: Some(1.0),
+            min_success_rate: 0.7,
+            fallback_min_success_rate: 0.5,
+            required_runtime: RequiredRuntime::Rust,
+            runtime_available: !reason_codes.contains(&"runtime.missing"),
+            available_slots: 4,
+            total_slots: 4,
+            configured_total_slots: Some(4),
+            estimated_cores: 2,
+            active_project_excluded: false,
+            final_decision: decision,
+            final_reason: "test".to_string(),
+            reason_codes: reason_codes.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    fn test_selection_with_diags(
+        selected: Option<&str>,
+        reason: SelectionReason,
+        workers: Vec<rch_common::WorkerSelectionDiagnostic>,
+    ) -> DiagnoseWorkerSelection {
+        let selected_worker = selected.map(|id| rch_common::SelectedWorker {
+            id: rch_common::WorkerId::new(id),
+            host: format!("{id}.internal"),
+            user: "ubuntu".to_string(),
+            identity_file: "~/.ssh/id_rsa".to_string(),
+            slots_available: 2,
+            reserved_slots: None,
+            speed_score: 75.0,
+            declared_os: None,
+            remote_base: None,
+            project_lane: 0,
+            disk_budget: None,
+        });
+        let diagnostics = rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::Rust,
+            estimated_cores: 2,
+            min_success_rate: 0.7,
+            fallback_min_success_rate: 0.5,
+            active_project_exclusion_count: 0,
+            workers,
+        };
+        let inventory = build_worker_inventory(
+            selected_worker.as_ref().map(|w| &w.id),
+            &reason,
+            Some(&diagnostics),
+        );
+        DiagnoseWorkerSelection {
+            estimated_cores: 2,
+            cargo_jobs: None,
+            worker: selected_worker,
+            reason,
+            diagnostics: Some(diagnostics),
+            inventory,
+        }
+    }
+
+    fn test_incident(
+        reason_code: rch_common::IncidentReasonCode,
+        project_id: &str,
+        command_fp: &str,
+        ts: u64,
+    ) -> rch_common::IncidentEvent {
+        rch_common::IncidentEvent::new(
+            rch_common::IncidentEventType::Fallback,
+            reason_code,
+            rch_common::IncidentSource::Hook,
+            project_id,
+            command_fp,
+            rch_common::SelectedMode::Remote,
+            true,
+            ts,
+        )
+    }
+
+    #[test]
+    fn diagnose_readiness_covers_all_six_golden_scenarios_and_invariants() {
+        use rch_common::WorkerSelectionDiagnosticDecision as D;
+        use rch_common::readiness::DecisiveBlocker;
+
+        let default_plan = rch_common::placement::resolve_placement_with_role(
+            |_| None,
+            rch_common::BoxRole::Dispatcher,
+        );
+
+        // 1. Healthy
+        let healthy_sel = test_selection_with_diags(
+            Some("w1"),
+            SelectionReason::Success,
+            vec![
+                test_worker_diag("w1", "healthy", D::Allow, "healthy", &[]),
+                test_worker_diag("w2", "healthy", D::Allow, "healthy", &[]),
+                test_worker_diag("w3", "healthy", D::Deny, "healthy", &["target.missing"]),
+            ],
+        );
+        let (healthy, healthy_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(healthy.remote_ready);
+        assert!(healthy.invariant_holds());
+        assert_eq!(healthy.blocker, DecisiveBlocker::None);
+        assert_eq!(healthy.split.desired_fleet_workers, 3);
+        assert_eq!(healthy.split.live_healthy_workers, 3);
+        assert_eq!(healthy.split.command_admissible_workers, 2);
+        assert_eq!(healthy_ev.current_status, "ready");
+
+        // 2. Daemon down
+        let (down, down_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(false),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: None,
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(!down.remote_ready);
+        assert!(down.invariant_holds());
+        assert_eq!(down.blocker, DecisiveBlocker::DaemonDown);
+        assert_eq!(down.split.desired_fleet_workers, 3);
+        assert_eq!(down_ev.daemon_observation, "unreachable");
+
+        // 3. Healthy fleet, zero command capability
+        let no_cap_sel = test_selection_with_diags(
+            None,
+            SelectionReason::NoAdmissibleWorkers("missing_rust_target=3".to_string()),
+            vec![
+                test_worker_diag("w1", "healthy", D::Deny, "healthy", &["target.missing"]),
+                test_worker_diag("w2", "healthy", D::Deny, "healthy", &["target.missing"]),
+                test_worker_diag("w3", "healthy", D::Deny, "healthy", &["target.missing"]),
+            ],
+        );
+        let (no_cap, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&no_cap_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(!no_cap.remote_ready);
+        assert!(no_cap.invariant_holds());
+        assert_eq!(no_cap.blocker, DecisiveBlocker::NoCommandCapability);
+        assert_eq!(no_cap.split.live_healthy_workers, 3);
+        assert_eq!(no_cap.split.command_admissible_workers, 0);
+
+        // 4. Pressure blocked
+        let pressure_sel = test_selection_with_diags(
+            None,
+            SelectionReason::NoAdmissibleWorkers("critical_pressure=3".to_string()),
+            vec![
+                test_worker_diag("w1", "healthy", D::Deny, "critical", &["pressure.critical"]),
+                test_worker_diag("w2", "healthy", D::Deny, "critical", &["pressure.critical"]),
+                test_worker_diag("w3", "healthy", D::Deny, "critical", &["pressure.critical"]),
+            ],
+        );
+        let (pressure, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&pressure_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(!pressure.remote_ready);
+        assert!(pressure.invariant_holds());
+        assert_eq!(pressure.blocker, DecisiveBlocker::PressureBlocked);
+        assert_eq!(pressure.split.command_admissible_workers, 0);
+
+        // 5a. Proof refused with admissible pool when pinned worker is refused under strict mode
+        let pinned_plan = refine_diagnose_placement(
+            rch_common::placement::resolve_placement_with_role(
+                |key| match key {
+                    "RCH_WORKER" => Some("w3".to_string()),
+                    "RCH_REQUIRE_REMOTE" => Some("1".to_string()),
+                    _ => None,
+                },
+                rch_common::BoxRole::Dispatcher,
+            ),
+            &Some(healthy_sel.clone()),
+        );
+        let (proof_refused, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: true,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&healthy_sel),
+            placement: &pinned_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(!proof_refused.remote_ready);
+        assert_eq!(proof_refused.blocker, DecisiveBlocker::ProofRefused);
+        assert_eq!(proof_refused.split.command_admissible_workers, 2);
+
+        // 5b. Pre-admission strict refusal never falsely blames daemon_down
+        let (pre_refused, pre_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: false,
+            refused: true,
+            decision_reason: "Would refuse before admission: non-compilation [RCH-E301]",
+            strict_remote: true,
+            daemon_status: &test_diagnose_daemon_status(false),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: None,
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: 1_700_000_000_000,
+        });
+        assert!(!pre_refused.remote_ready);
+        assert_eq!(pre_refused.blocker, DecisiveBlocker::ProofRefused);
+        assert_eq!(pre_ev.daemon_observation, "not_queried");
+
+        // 6. Artifact missed (latest incident = RCH-I014) + older artifact miss cleared
+        let events = vec![
+            test_incident(
+                rch_common::IncidentReasonCode::LocalFallback,
+                "proj-a",
+                "cargo build",
+                1_700_000_000_000,
+            ),
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "proj-a",
+                "cargo build",
+                1_700_000_001_000,
+            ),
+        ];
+        let chain = replay_diagnose_incident_chain(
+            &events,
+            0,
+            &["proj-a".to_string()],
+            &["cargo build".to_string()],
+        );
+        let (artifact_missed, artifact_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: chain,
+            now_unix_ms: 1_700_000_002_000,
+        });
+        assert!(!artifact_missed.remote_ready);
+        assert_eq!(artifact_missed.blocker, DecisiveBlocker::ArtifactMissed);
+        assert_eq!(artifact_missed.incident_chain.len(), 2);
+        assert_eq!(
+            artifact_missed.incident_chain[0].reason_code,
+            rch_common::IncidentReasonCode::LocalFallback
+        );
+        assert_eq!(
+            artifact_missed.incident_chain[1].reason_code,
+            rch_common::IncidentReasonCode::ArtifactMiss
+        );
+        assert_eq!(artifact_ev.historical_status, "latest_artifact_miss");
+
+        // Older artifact miss followed by newer non-artifact-miss event stays ready while preserving history
+        let recovered_events = vec![
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "proj-a",
+                "cargo build",
+                1_700_000_000_000,
+            ),
+            test_incident(
+                rch_common::IncidentReasonCode::LocalFallback,
+                "proj-a",
+                "cargo build",
+                1_700_000_001_000,
+            ),
+        ];
+        let recovered_chain = replay_diagnose_incident_chain(
+            &recovered_events,
+            0,
+            &["proj-a".to_string()],
+            &["cargo build".to_string()],
+        );
+        let (recovered, recovered_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 3,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: recovered_chain,
+            now_unix_ms: 1_700_000_002_000,
+        });
+        assert!(recovered.remote_ready);
+        assert_eq!(recovered.blocker, DecisiveBlocker::None);
+        assert_eq!(recovered.incident_chain.len(), 2);
+        assert_eq!(recovered_ev.current_status, "ready");
+        assert_eq!(recovered_ev.historical_status, "recent_incidents");
+    }
+
+    #[test]
+    fn diagnose_readiness_rejects_unverified_health_stale_pool_and_closed_barrier() {
+        use rch_common::WorkerSelectionDiagnosticDecision as D;
+        use rch_common::readiness::{DecisiveBlocker, PoolReadiness, WorkerProbeTimes};
+
+        let default_plan = rch_common::placement::resolve_placement_with_role(
+            |_| None,
+            rch_common::BoxRole::Dispatcher,
+        );
+        let healthy_sel = test_selection_with_diags(
+            Some("w1"),
+            SelectionReason::Success,
+            vec![test_worker_diag("w1", "healthy", D::Allow, "healthy", &[])],
+        );
+
+        let now_ms = 1_700_000_050_000u64;
+        let mut gate = crate::status_types::admission_test_snapshot(false);
+        gate.status = "open".into();
+
+        // 1. Unverified worker health (explicit probe_times with no successful probe)
+        let mut unverified_worker = mk_worker_status("w1", "healthy", "closed", 4, 1.0);
+        unverified_worker.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: None,
+            last_success_unix_ms: None,
+        });
+        let mut full = DaemonFullStatusResponse {
+            daemon: crate::status_types::DaemonInfoFromApi {
+                pid: 42,
+                uptime_secs: 10,
+                version: "2.1.43".into(),
+                socket_path: "/tmp/test-rch.sock".into(),
+                started_at: "2026-12-14T00:00:00Z".into(),
+                workers_total: 1,
+                workers_healthy: 1,
+                slots_total: 4,
+                slots_available: 4,
+            },
+            admission: Some(gate.clone()),
+            readiness: Some(PoolReadiness::observe(&gate, 1, 4, now_ms)),
+            workers: vec![unverified_worker],
+            active_builds: Vec::new(),
+            queued_builds: Vec::new(),
+            recent_builds: Vec::new(),
+            issues: Vec::new(),
+            alerts: Vec::new(),
+            stats: crate::status_types::BuildStatsFromApi {
+                total_builds: 0,
+                success_count: 0,
+                failure_count: 0,
+                remote_count: 0,
+                local_count: 0,
+                avg_duration_ms: 0,
+            },
+            test_stats: None,
+            saved_time: None,
+            remediation: None,
+        };
+
+        let (unverified, unverified_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: Some(&full),
+            configured_workers_count: 1,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: now_ms,
+        });
+        assert!(!unverified.remote_ready);
+        assert!(unverified.invariant_holds());
+        assert_eq!(unverified.split.live_healthy_workers, 0);
+        assert_eq!(unverified.split.command_admissible_workers, 0);
+        assert_eq!(unverified_ev.health_observation, "unverified");
+
+        // 2. Stale pool readiness observation (>30s old)
+        full.workers[0].probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(1_700_000_000_000),
+            last_success_unix_ms: Some(1_700_000_000_000),
+        });
+        full.readiness = Some(PoolReadiness::observe(&gate, 1, 4, now_ms - 60_000));
+        let (stale, stale_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: Some(&full),
+            configured_workers_count: 1,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: now_ms,
+        });
+        assert!(!stale.remote_ready);
+        assert!(stale.invariant_holds());
+        assert_eq!(stale.split.command_admissible_workers, 0);
+        assert_eq!(stale_ev.health_observation, "stale");
+
+        // 3. Maintenance admission barrier closed
+        let closed_gate = crate::status_types::admission_test_snapshot(true);
+        full.readiness = Some(PoolReadiness::observe(&closed_gate, 1, 4, now_ms));
+        full.admission = Some(closed_gate);
+        let (closed, closed_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: Some(&full),
+            configured_workers_count: 1,
+            worker_selection: Some(&healthy_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: now_ms,
+        });
+        assert!(!closed.remote_ready);
+        assert!(closed.invariant_holds());
+        assert_eq!(closed.split.command_admissible_workers, 0);
+        assert_eq!(closed.blocker, DecisiveBlocker::NoCommandCapability);
+        assert_eq!(
+            closed_ev.pool_readiness_reason.as_deref(),
+            Some("restart_admission_barrier_active")
+        );
+
+        // 4. Non-strict pinned worker refusal must NEVER report remote_ready=true
+        //    even when other workers in diagnostics are Allow.
+        let non_strict_pin_sel = test_selection_with_diags(
+            None,
+            SelectionReason::NoMatchingWorkers,
+            vec![
+                test_worker_diag("w1", "healthy", D::Allow, "healthy", &[]),
+                test_worker_diag("w3", "healthy", D::Deny, "healthy", &["target.missing"]),
+            ],
+        );
+        let non_strict_pin_plan = refine_diagnose_placement(
+            rch_common::placement::resolve_placement_with_role(
+                |key| (key == "RCH_WORKER").then(|| "w3".to_string()),
+                rch_common::BoxRole::Dispatcher,
+            ),
+            &Some(non_strict_pin_sel.clone()),
+        );
+        let (non_strict_pin, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: None,
+            configured_workers_count: 2,
+            worker_selection: Some(&non_strict_pin_sel),
+            placement: &non_strict_pin_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: now_ms,
+        });
+        assert!(!non_strict_pin.remote_ready);
+        assert!(non_strict_pin.invariant_holds());
+        assert_eq!(non_strict_pin.split.command_admissible_workers, 0);
+        assert_eq!(non_strict_pin.blocker, DecisiveBlocker::NoCommandCapability);
+
+        // 5. Mixed verified + unverified pool excludes unverified workers from
+        //    both live_healthy_workers and command_admissible_workers.
+        let now_ms_i64 = i64::try_from(now_ms).unwrap();
+        let mut verified_w1 = mk_worker_status("w1", "healthy", "closed", 4, 1.0);
+        verified_w1.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(now_ms_i64),
+            last_success_unix_ms: Some(now_ms_i64),
+        });
+        let mut unverified_w2 = mk_worker_status("w2", "healthy", "closed", 4, 1.0);
+        unverified_w2.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: None,
+            last_success_unix_ms: None,
+        });
+        full.daemon.workers_total = 2;
+        full.daemon.workers_healthy = 2;
+        full.admission = Some(gate.clone());
+        full.readiness = Some(PoolReadiness::observe(&gate, 2, 8, now_ms));
+        full.workers = vec![verified_w1, unverified_w2];
+        let mixed_sel = test_selection_with_diags(
+            Some("w1"),
+            SelectionReason::Success,
+            vec![
+                test_worker_diag("w1", "healthy", D::Allow, "healthy", &[]),
+                test_worker_diag("w2", "healthy", D::Allow, "healthy", &[]),
+            ],
+        );
+        let (mixed, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+            would_intercept: true,
+            refused: false,
+            decision_reason: "compilation command",
+            strict_remote: false,
+            daemon_status: &test_diagnose_daemon_status(true),
+            daemon_full_status: Some(&full),
+            configured_workers_count: 2,
+            worker_selection: Some(&mixed_sel),
+            placement: &default_plan,
+            replayed_chain: ReplayedIncidentChain::default(),
+            now_unix_ms: now_ms,
+        });
+        assert!(mixed.remote_ready);
+        assert_eq!(mixed.split.live_healthy_workers, 1);
+        assert_eq!(mixed.split.command_admissible_workers, 1);
+    }
+
+    #[test]
+    fn diagnose_incident_chain_filters_ambiguous_foreign_and_bounds_rollover() {
+        let mut events = vec![
+            // Ambiguous identities must be excluded and counted
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "",
+                "cargo build",
+                9_999_999_999,
+            ),
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "unknown",
+                "cargo build",
+                9_999_999_998,
+            ),
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "proj-a",
+                "",
+                9_999_999_997,
+            ),
+            // Foreign project / different command must never be misattributed
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "proj-b",
+                "cargo build",
+                9_999_999_996,
+            ),
+            test_incident(
+                rch_common::IncidentReasonCode::ArtifactMiss,
+                "proj-a",
+                "cargo test",
+                9_999_999_995,
+            ),
+        ];
+        // Add 20 matching events out of order to verify sorting + bounded rollover
+        for i in (0u64..20).rev() {
+            let code = if i == 19 {
+                rch_common::IncidentReasonCode::ArtifactMiss
+            } else {
+                rch_common::IncidentReasonCode::LocalFallback
+            };
+            events.push(test_incident(
+                code,
+                "proj-a",
+                "cargo build",
+                1_700_000_000_000 + i * 1_000,
+            ));
+        }
+
+        let chain = replay_diagnose_incident_chain(
+            &events,
+            2,
+            &["proj-a".to_string()],
+            &["cargo build".to_string()],
+        );
+        assert_eq!(chain.ambiguous_skipped, 3);
+        assert_eq!(chain.skipped_lines, 2);
+        assert_eq!(chain.total_matched, 20);
+        assert!(chain.truncated);
+        assert_eq!(chain.entries.len(), MAX_DIAGNOSE_INCIDENT_CHAIN);
+        // Oldest-first within the newest 16 entries (indices 4..=19)
+        assert_eq!(
+            chain.entries.first().unwrap().occurred_at_unix_ms,
+            1_700_000_004_000
+        );
+        assert_eq!(
+            chain.entries.last().unwrap().occurred_at_unix_ms,
+            1_700_000_019_000
+        );
+        assert_eq!(
+            chain.entries.last().unwrap().reason_code,
+            rch_common::IncidentReasonCode::ArtifactMiss
         );
     }
 }

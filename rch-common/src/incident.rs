@@ -205,6 +205,24 @@ impl<'de> Deserialize<'de> for IncidentReasonCode {
     }
 }
 
+#[cfg(feature = "schema")]
+impl schemars::JsonSchema for IncidentReasonCode {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "IncidentReasonCode".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let codes: Vec<serde_json::Value> = Self::ALL
+            .iter()
+            .map(|r| serde_json::Value::String(r.code().to_string()))
+            .collect();
+        schemars::json_schema!({
+            "type": "string",
+            "enum": codes,
+        })
+    }
+}
+
 /// The subsystem that produced an incident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

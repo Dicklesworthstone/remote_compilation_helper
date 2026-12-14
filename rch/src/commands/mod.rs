@@ -939,6 +939,8 @@ mod tests {
             placement: rch_common::resolve_placement(|_| None),
             speed_gate: None,
             dry_run: None,
+            readiness: None,
+            readiness_evidence: None,
         };
 
         let json = serde_json::to_value(&response).unwrap();
@@ -1432,6 +1434,8 @@ mod tests {
             placement: rch_common::resolve_placement(|_| None),
             speed_gate: None,
             dry_run: Some(dry_run),
+            readiness: None,
+            readiness_evidence: None,
         };
 
         let fixture_path = "../../../tests/goldens/ft_4tp7g/diagnose_dry_run_no_worker.json";

@@ -111,6 +111,7 @@ impl PoolReadiness {
 
 /// The four real readiness dimensions, never collapsed into one boolean.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReadinessSplit {
     /// The daemon Unix socket answered.
     pub daemon_reachable: bool,
@@ -124,6 +125,7 @@ pub struct ReadinessSplit {
 
 /// The single decisive reason remote execution is (not) ready.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DecisiveBlocker {
     /// Ready — at least one worker is admissible and nothing blocks.
@@ -163,6 +165,7 @@ impl DecisiveBlocker {
 
 /// One compact entry in the replayed incident chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IncidentChainEntry {
     /// Stable reason code (`RCH-Innn`).
     pub reason_code: IncidentReasonCode,
@@ -194,6 +197,7 @@ pub struct ReadinessInputs {
 
 /// The readiness report `rch diagnose --json` surfaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReadinessReport {
     pub split: ReadinessSplit,
     /// True iff there is no decisive blocker. By construction this is impossible

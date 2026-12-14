@@ -568,6 +568,57 @@ pub struct DiagnoseResponse {
     /// Dry-run summary showing the full pipeline (only present when --dry-run is used).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<DryRunSummary>,
+    /// Command-level readiness split, decisive blocker, and bounded recent
+    /// incident-chain replay (`bd-session-history-remediation-ocv9i.4.3`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<rch_common::readiness::ReadinessReport>,
+    /// Observation provenance and historical-vs-current evidence accompanying
+    /// `readiness` (`bd-session-history-remediation-ocv9i.4.3`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness_evidence: Option<DiagnoseReadinessEvidence>,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
+/// Observation provenance and historical-vs-current evidence accompanying
+/// [`DiagnoseResponse::readiness`] (`bd-session-history-remediation-ocv9i.4.3`).
+///
+/// Keeps unobserved evidence (for example when local policy decided before
+/// contacting the daemon, when a worker's health probe has not yet succeeded,
+/// or when a pool readiness sample is stale) distinct from confirmed zeros or
+/// failures, and surfaces incident-chain truncation/ambiguity transparently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DiagnoseReadinessEvidence {
+    /// How the daemon was observed: `observed`, `unreachable`, `not_queried`, or `error`.
+    pub daemon_observation: String,
+    /// How worker health was observed: `verified`, `unverified`, `stale`, `selection_only`, or `not_queried`.
+    pub health_observation: String,
+    /// How command admission was observed: `observed`, `not_queried`, or `error`.
+    pub admission_observation: String,
+    /// Pool readiness status from `GET /status` (`bd-eh0nw.11`), when observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_readiness_status: Option<String>,
+    /// Pool readiness blocker reason from `GET /status`, when not ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_readiness_reason: Option<String>,
+    /// Total matching historical incidents found before bounding the chain.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incident_chain_total_matched: usize,
+    /// Whether the replayed incident chain was bounded to the newest window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incident_chain_truncated: bool,
+    /// Ledger events skipped because project/command identity was missing or ambiguous.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incident_ambiguous_skipped: usize,
+    /// Corrupt/unparseable JSONL lines skipped when reading the incident ledger.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incident_ledger_skipped_lines: usize,
+    /// Current live readiness summary (`ready`, `not_ready:<blocker>`, `local_policy`, `unobserved`).
+    pub current_status: String,
+    /// Historical incident summary (`none`, `latest_artifact_miss`, `recent_incidents`).
+    pub historical_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

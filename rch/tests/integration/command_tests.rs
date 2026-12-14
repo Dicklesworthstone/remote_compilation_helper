@@ -5020,3 +5020,738 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         "expected DOC-E030 for transfer.remote_base, got: {diags}"
     );
 }
+
+/// Real-CLI verification for `bd-session-history-remediation-ocv9i.4.3`:
+/// exercises all 6 readiness scenarios (healthy, daemon_down,
+/// healthy-but-no-command-capability, pressure_blocked, proof_refused,
+/// artifact_missed) plus JSON/TOON/human parity, unverified health, stale pool
+/// readiness, ambiguous identity, foreign-project isolation, and incident
+/// rollover over an isolated Unix socket fixture with independently seeded
+/// incident history and zero slot reservations (`dry_run=1`).
+#[cfg(unix)]
+#[test]
+fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
+    use rch_common::{
+        IncidentEvent, IncidentEventType, IncidentReasonCode, IncidentSource, SelectedMode,
+    };
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[derive(Clone, Copy)]
+    enum Scenario {
+        Healthy,
+        NoCommandCapability,
+        PressureBlocked,
+        UnverifiedHealth,
+        StalePoolReadiness,
+    }
+
+    struct MockDaemon {
+        stop: Arc<AtomicBool>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+    impl Drop for MockDaemon {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let root = rch_common::testing::short_socket_dir();
+    let base = root.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let bin_dir = base.join("bin");
+    let config_dir = base.join("config");
+    let state_dir = base.join("state");
+    let cache_dir = base.join("cache");
+    let projects_root = base.join("projects");
+    let project_dir = projects_root.join("app");
+    for dir in [
+        &home,
+        &bin_dir,
+        &config_dir,
+        &state_dir,
+        &cache_dir,
+        &projects_root,
+        &project_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, script) in [
+            (
+                "rustup",
+                "#!/bin/sh\nif [ \"$*\" = show ]; then printf 'active toolchain\\n----------------\\nname: 1.85.0-x86_64-unknown-linux-gnu\\nactive because: default toolchain\\n'; exit 0; fi\nexit 1\n",
+            ),
+            (
+                "rustc",
+                "#!/bin/sh\nprintf 'rustc 1.85.0 (fixture 2025-02-20)\\n'\n",
+            ),
+        ] {
+            let path = bin_dir.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    let test_path = format!("{}:/usr/bin:/bin", bin_dir.display());
+    let socket = base.join("rch.sock");
+    let ledger_path = state_dir.join("incidents.jsonl");
+
+    std::fs::write(
+        config_dir.join("config.toml"),
+        format!(
+            "[general]\nenabled = true\nsocket_path = {:?}\n\
+             [self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n\
+             [remediation.incident_ledger]\npath = {:?}\n",
+            socket.to_str().unwrap(),
+            projects_root.to_str().unwrap(),
+            projects_root.to_str().unwrap(),
+            ledger_path.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        config_dir.join("workers.toml"),
+        "[[workers]]\nid = \"w1\"\nhost = \"127.0.0.1\"\nuser = \"u\"\ntotal_slots = 4\n\
+         [[workers]]\nid = \"w2\"\nhost = \"127.0.0.2\"\nuser = \"u\"\ntotal_slots = 4\n\
+         [[workers]]\nid = \"w3\"\nhost = \"127.0.0.3\"\nuser = \"u\"\ntotal_slots = 4\n",
+    )
+    .unwrap();
+
+    // Compute exact project identity matching `rch diagnose` in `project_dir`.
+    let topology_policy = rch_common::path_topology::PathTopologyPolicy::new(
+        projects_root.clone(),
+        projects_root.clone(),
+    );
+    let normalized_project =
+        rch_common::normalize_project_path_with_policy(&project_dir, &topology_policy)
+            .unwrap()
+            .canonical_path()
+            .to_path_buf();
+    let project_hash_hex = blake3::hash(normalized_project.to_string_lossy().as_bytes()).to_hex();
+    let project_id = format!("app-{}", &project_hash_hex.as_str()[..8]);
+
+    let run_cli = |args: &[&str], extra_env: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", &home)
+            .env("PATH", &test_path)
+            .env("RCH_CONFIG_DIR", &config_dir)
+            .env("XDG_CONFIG_HOME", &home)
+            .env("RCH_STATE_HOME", &state_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_MOCK_SSH", "1")
+            .env("NO_COLOR", "1")
+            .current_dir(&project_dir)
+            .args(["--no-self-healing"]);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.args(args);
+        cmd.output().unwrap()
+    };
+
+    let parse_json = |out: &std::process::Output| -> Value {
+        assert!(
+            out.status.success(),
+            "rch failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    fn normalize_toon_integral_floats(value: &mut Value) {
+        match value {
+            Value::Number(num) => {
+                if let Some(f) = num.as_f64()
+                    && f.is_finite()
+                    && f >= 0.0
+                    && f.fract() == 0.0
+                    && f <= u64::MAX as f64
+                {
+                    *value = Value::from(f as u64);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    normalize_toon_integral_floats(item);
+                }
+            }
+            Value::Object(map) => {
+                for val in map.values_mut() {
+                    normalize_toon_integral_floats(val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let parse_toon = |out: &std::process::Output| -> Value {
+        assert!(
+            out.status.success(),
+            "rch toon failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let raw = String::from_utf8(out.stdout.clone()).unwrap();
+        assert!(!raw.trim_start().starts_with('{'), "expected TOON: {raw}");
+        let json_str = toon_rust::toon_to_json(&raw).unwrap();
+        let mut parsed: Value = serde_json::from_str(&json_str).unwrap();
+        normalize_toon_integral_floats(&mut parsed);
+        parsed
+    };
+
+    // 1. Daemon down: JSON, TOON, and human output all agree.
+    let down_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    let down_toon = parse_toon(&run_cli(
+        &[
+            "--json", "--format", "toon", "diagnose", "--", "cargo", "build",
+        ],
+        &[],
+    ));
+    let down_human = run_cli(&["diagnose", "--", "cargo", "build"], &[]);
+    assert!(down_human.status.success());
+    let down_human_out = String::from_utf8_lossy(&down_human.stdout);
+    assert_eq!(
+        down_json["data"]["readiness"],
+        json!({
+            "split": {
+                "daemon_reachable": false,
+                "desired_fleet_workers": 3,
+                "live_healthy_workers": 0,
+                "command_admissible_workers": 0,
+            },
+            "remote_ready": false,
+            "blocker": "daemon_down",
+            "incident_chain": [],
+            "detail": "daemon socket unreachable",
+        })
+    );
+    assert_eq!(
+        down_toon["data"]["readiness"],
+        down_json["data"]["readiness"]
+    );
+    assert_eq!(
+        down_json["data"]["readiness_evidence"]["daemon_observation"],
+        "unreachable"
+    );
+    assert!(down_human_out.contains("Readiness"));
+    assert!(down_human_out.contains("daemon_down"));
+
+    // Start isolated mock daemon supporting scenario switches.
+    let scenario = Arc::new(Mutex::new(Scenario::Healthy));
+    let seen_routes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let server_scenario = Arc::clone(&scenario);
+    let server_routes = Arc::clone(&seen_routes);
+    let server_stop = Arc::clone(&stop);
+    let _daemon = MockDaemon {
+        stop,
+        thread: Some(thread::spawn(move || {
+            let now_ms = || {
+                u64::try_from(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis(),
+                )
+                .unwrap()
+            };
+            while !server_stop.load(Ordering::Acquire) {
+                let (stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(err) => panic!("accept failed: {err}"),
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    continue;
+                }
+                let route = line.trim_end().to_string();
+                server_routes.lock().unwrap().push(route.clone());
+                let mode = *server_scenario.lock().unwrap();
+                let current_ms = now_ms();
+
+                let body = if route == "GET /health" {
+                    json!({
+                        "status": "healthy",
+                        "version": "2.1.43",
+                        "uptime_seconds": 120
+                    })
+                } else if route == "GET /status" {
+                    let probe_times = match mode {
+                        Scenario::UnverifiedHealth => json!({
+                            "last_probe_unix_ms": null,
+                            "last_success_unix_ms": null
+                        }),
+                        _ => json!({
+                            "last_probe_unix_ms": current_ms,
+                            "last_success_unix_ms": current_ms
+                        }),
+                    };
+                    let observed_ms = match mode {
+                        Scenario::StalePoolReadiness => current_ms.saturating_sub(120_000),
+                        _ => current_ms,
+                    };
+                    let workers_json: Vec<Value> = ["w1", "w2", "w3"]
+                        .iter()
+                        .map(|id| {
+                            json!({
+                                "id": id,
+                                "host": "127.0.0.1",
+                                "user": "u",
+                                "status": "healthy",
+                                "circuit_state": "closed",
+                                "used_slots": 0,
+                                "total_slots": 4,
+                                "speed_score": 80.0,
+                                "probe_times": probe_times,
+                                "last_error": null
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "daemon": {
+                            "pid": 1234,
+                            "uptime_secs": 120,
+                            "version": "2.1.43",
+                            "socket_path": "/tmp/mock.sock",
+                            "started_at": "2026-12-14T00:00:00Z",
+                            "workers_total": 3,
+                            "workers_healthy": 3,
+                            "slots_total": 12,
+                            "slots_available": 12
+                        },
+                        "admission": serde_json::to_value(rch_common::RestartAdmissionResponse {
+                            success: true,
+                            status: "open".to_string(),
+                            daemon_incarnation: "inc-1".to_string(),
+                            restart_permitted: true,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                        "readiness": {
+                            "schema_version": 1,
+                            "observed_unix_ms": observed_ms,
+                            "daemon_incarnation": "inc-1",
+                            "maintenance_generation": 0,
+                            "status": "ready",
+                            "workers_available": true,
+                            "available_workers": 3,
+                            "total_available_slots": 12
+                        },
+                        "workers": workers_json,
+                        "active_builds": [],
+                        "queued_builds": [],
+                        "recent_builds": [],
+                        "issues": [],
+                        "alerts": [],
+                        "stats": {
+                            "total_builds": 0,
+                            "success_count": 0,
+                            "failure_count": 0,
+                            "remote_count": 0,
+                            "local_count": 0,
+                            "avg_duration_ms": 0
+                        }
+                    })
+                } else if route.starts_with("GET /select-worker") {
+                    assert!(
+                        route.contains("dry_run=1"),
+                        "diagnose must NEVER open a real build reservation: {route}"
+                    );
+                    let mk_diag = |id: &str, decision: &str, pressure: &str, codes: &[&str]| {
+                        json!({
+                            "worker_id": id,
+                            "status": "healthy",
+                            "circuit_state": "closed",
+                            "pressure_state": pressure,
+                            "pressure_reason_code": format!("pressure.{pressure}"),
+                            "success_rate": 1.0,
+                            "min_success_rate": 0.7,
+                            "fallback_min_success_rate": 0.5,
+                            "required_runtime": "rust",
+                            "runtime_available": true,
+                            "available_slots": 4,
+                            "total_slots": 4,
+                            "configured_total_slots": 4,
+                            "estimated_cores": 2,
+                            "active_project_excluded": false,
+                            "final_decision": decision,
+                            "final_reason": decision,
+                            "reason_codes": codes
+                        })
+                    };
+                    match mode {
+                        Scenario::Healthy
+                        | Scenario::UnverifiedHealth
+                        | Scenario::StalePoolReadiness => json!({
+                            "worker": {
+                                "id": "w1",
+                                "host": "127.0.0.1",
+                                "user": "u",
+                                "identity_file": "~/.ssh/id_rsa",
+                                "slots_available": 4,
+                                "speed_score": 80.0
+                            },
+                            "reason": "success",
+                            "diagnostics": {
+                                "required_runtime": "rust",
+                                "estimated_cores": 2,
+                                "min_success_rate": 0.7,
+                                "fallback_min_success_rate": 0.5,
+                                "active_project_exclusion_count": 0,
+                                "workers": [
+                                    mk_diag("w1", "allow", "healthy", &[]),
+                                    mk_diag("w2", "allow", "healthy", &[]),
+                                    mk_diag("w3", "deny", "healthy", &["target.missing"]),
+                                ]
+                            }
+                        }),
+                        Scenario::NoCommandCapability => json!({
+                            "worker": null,
+                            "reason": { "no_admissible_workers": "missing_rust_target=3" },
+                            "diagnostics": {
+                                "required_runtime": "rust",
+                                "estimated_cores": 2,
+                                "min_success_rate": 0.7,
+                                "fallback_min_success_rate": 0.5,
+                                "active_project_exclusion_count": 0,
+                                "workers": [
+                                    mk_diag("w1", "deny", "healthy", &["target.missing"]),
+                                    mk_diag("w2", "deny", "healthy", &["target.missing"]),
+                                    mk_diag("w3", "deny", "healthy", &["target.missing"]),
+                                ]
+                            }
+                        }),
+                        Scenario::PressureBlocked => json!({
+                            "worker": null,
+                            "reason": { "no_admissible_workers": "critical_pressure=3" },
+                            "diagnostics": {
+                                "required_runtime": "rust",
+                                "estimated_cores": 2,
+                                "min_success_rate": 0.7,
+                                "fallback_min_success_rate": 0.5,
+                                "active_project_exclusion_count": 0,
+                                "workers": [
+                                    mk_diag("w1", "deny", "critical", &["pressure.critical"]),
+                                    mk_diag("w2", "deny", "critical", &["pressure.critical"]),
+                                    mk_diag("w3", "deny", "critical", &["pressure.critical"]),
+                                ]
+                            }
+                        }),
+                    }
+                } else {
+                    json!({ "workers": [] })
+                };
+                let payload = body.to_string();
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+        })),
+    };
+
+    // 2. Healthy: JSON, TOON, and human agree.
+    let healthy_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--dry-run", "--", "cargo", "build"],
+        &[],
+    ));
+    let healthy_toon = parse_toon(&run_cli(
+        &[
+            "--json",
+            "--format",
+            "toon",
+            "diagnose",
+            "--dry-run",
+            "--",
+            "cargo",
+            "build",
+        ],
+        &[],
+    ));
+    assert_eq!(
+        healthy_json["data"]["readiness"],
+        json!({
+            "split": {
+                "daemon_reachable": true,
+                "desired_fleet_workers": 3,
+                "live_healthy_workers": 3,
+                "command_admissible_workers": 2,
+            },
+            "remote_ready": true,
+            "blocker": "none",
+            "incident_chain": [],
+            "detail": "remote execution ready",
+        }),
+        "healthy diagnose payload: {healthy_json}"
+    );
+    assert!(
+        seen_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|route| route.starts_with("GET /select-worker") && route.contains("dry_run=1")),
+        "expected dry_run=1 selection preview route, saw: {:?}",
+        seen_routes.lock().unwrap()
+    );
+    assert_eq!(
+        healthy_toon["data"]["readiness"],
+        healthy_json["data"]["readiness"]
+    );
+
+    // 3. Healthy fleet, zero command capability (classifier accepts while admission refuses).
+    *scenario.lock().unwrap() = Scenario::NoCommandCapability;
+    let nocap_json = parse_json(&run_cli(
+        &[
+            "--json",
+            "diagnose",
+            "--",
+            "cargo",
+            "build",
+            "--target",
+            "wasm32-unknown-unknown",
+        ],
+        &[],
+    ));
+    assert_eq!(nocap_json["data"]["decision"]["would_intercept"], true);
+    assert_eq!(
+        nocap_json["data"]["readiness"],
+        json!({
+            "split": {
+                "daemon_reachable": true,
+                "desired_fleet_workers": 3,
+                "live_healthy_workers": 3,
+                "command_admissible_workers": 0,
+            },
+            "remote_ready": false,
+            "blocker": "no_command_capability",
+            "incident_chain": [],
+            "detail": "3 healthy worker(s) but none admissible for this command",
+        })
+    );
+
+    // 4. Pressure blocked.
+    *scenario.lock().unwrap() = Scenario::PressureBlocked;
+    let pressure_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    assert_eq!(
+        pressure_json["data"]["readiness"],
+        json!({
+            "split": {
+                "daemon_reachable": true,
+                "desired_fleet_workers": 3,
+                "live_healthy_workers": 3,
+                "command_admissible_workers": 0,
+            },
+            "remote_ready": false,
+            "blocker": "pressure_blocked",
+            "incident_chain": [],
+            "detail": "admissibility blocked by critical resource pressure",
+        })
+    );
+
+    // 5. Proof refused (strict remote + pinned excluded worker `w3` against healthy pool).
+    *scenario.lock().unwrap() = Scenario::Healthy;
+    let proof_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[("RCH_REQUIRE_REMOTE", "1"), ("RCH_WORKER", "w3")],
+    ));
+    assert_eq!(
+        proof_json["data"]["readiness"],
+        json!({
+            "split": {
+                "daemon_reachable": true,
+                "desired_fleet_workers": 3,
+                "live_healthy_workers": 3,
+                "command_admissible_workers": 2,
+            },
+            "remote_ready": false,
+            "blocker": "proof_refused",
+            "incident_chain": [],
+            "detail": "proof mode refused before execution",
+        })
+    );
+
+    // 6. Artifact missed + ambiguous identity + foreign isolation + rollover truncation.
+    let mut lines = Vec::new();
+    lines.push("{corrupt-line-not-json".to_string());
+    for ev in [
+        IncidentEvent::new(
+            IncidentEventType::ArtifactRetrieval,
+            IncidentReasonCode::ArtifactMiss,
+            IncidentSource::Hook,
+            "",
+            "cargo build",
+            SelectedMode::Remote,
+            true,
+            9_999_999_999,
+        ),
+        IncidentEvent::new(
+            IncidentEventType::ArtifactRetrieval,
+            IncidentReasonCode::ArtifactMiss,
+            IncidentSource::Hook,
+            "unknown",
+            "cargo build",
+            SelectedMode::Remote,
+            true,
+            9_999_999_998,
+        ),
+        IncidentEvent::new(
+            IncidentEventType::ArtifactRetrieval,
+            IncidentReasonCode::ArtifactMiss,
+            IncidentSource::Hook,
+            "foreign-project-deadbeef",
+            "cargo build",
+            SelectedMode::Remote,
+            true,
+            9_999_999_997,
+        ),
+        IncidentEvent::new(
+            IncidentEventType::ArtifactRetrieval,
+            IncidentReasonCode::ArtifactMiss,
+            IncidentSource::Hook,
+            &project_id,
+            "cargo test",
+            SelectedMode::Remote,
+            true,
+            9_999_999_996,
+        ),
+    ] {
+        lines.push(serde_json::to_string(&ev).unwrap());
+    }
+    for i in (0u64..18).rev() {
+        let code = if i == 17 {
+            IncidentReasonCode::ArtifactMiss
+        } else {
+            IncidentReasonCode::LocalFallback
+        };
+        let ev = IncidentEvent::new(
+            IncidentEventType::Fallback,
+            code,
+            IncidentSource::Hook,
+            &project_id,
+            "cargo build",
+            SelectedMode::Remote,
+            true,
+            1_700_000_000_000 + i * 1_000,
+        );
+        lines.push(serde_json::to_string(&ev).unwrap());
+    }
+    std::fs::write(&ledger_path, format!("{}\n", lines.join("\n"))).unwrap();
+
+    let miss_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    let miss_toon = parse_toon(&run_cli(
+        &[
+            "--json", "--format", "toon", "diagnose", "--", "cargo", "build",
+        ],
+        &[],
+    ));
+    let miss_human = run_cli(&["diagnose", "--", "cargo", "build"], &[]);
+    assert!(miss_human.status.success());
+    let miss_human_out = String::from_utf8_lossy(&miss_human.stdout);
+    assert_eq!(miss_json["data"]["readiness"]["remote_ready"], false);
+    assert_eq!(miss_json["data"]["readiness"]["blocker"], "artifact_missed");
+    let chain = miss_json["data"]["readiness"]["incident_chain"]
+        .as_array()
+        .unwrap();
+    assert_eq!(chain.len(), 16);
+    assert_eq!(chain[0]["reason_code"], "RCH-I011");
+    assert_eq!(chain[0]["occurred_at_unix_ms"], 1_700_000_002_000u64);
+    assert_eq!(chain[15]["reason_code"], "RCH-I014");
+    assert_eq!(chain[15]["occurred_at_unix_ms"], 1_700_000_017_000u64);
+    assert_eq!(
+        miss_json["data"]["readiness_evidence"]["incident_chain_total_matched"],
+        18
+    );
+    assert_eq!(
+        miss_json["data"]["readiness_evidence"]["incident_chain_truncated"],
+        true
+    );
+    assert_eq!(
+        miss_json["data"]["readiness_evidence"]["incident_ambiguous_skipped"],
+        2
+    );
+    assert_eq!(
+        miss_json["data"]["readiness_evidence"]["incident_ledger_skipped_lines"],
+        1
+    );
+    assert_eq!(
+        miss_toon["data"]["readiness"],
+        miss_json["data"]["readiness"]
+    );
+    assert!(miss_human_out.contains("artifact_missed"));
+    assert!(miss_human_out.contains("RCH-I014"));
+    assert!(miss_human_out.contains("showing newest 16 of 18"));
+
+    // 7. Unverified health must never report remote_ready=true.
+    std::fs::write(&ledger_path, "").unwrap();
+    *scenario.lock().unwrap() = Scenario::UnverifiedHealth;
+    let unverified_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    assert_eq!(unverified_json["data"]["readiness"]["remote_ready"], false);
+    assert_eq!(
+        unverified_json["data"]["readiness"]["split"]["live_healthy_workers"],
+        0
+    );
+    assert_eq!(
+        unverified_json["data"]["readiness"]["split"]["command_admissible_workers"],
+        0
+    );
+    assert_eq!(
+        unverified_json["data"]["readiness_evidence"]["health_observation"],
+        "unverified"
+    );
+
+    // 8. Stale pool readiness must never report remote_ready=true.
+    *scenario.lock().unwrap() = Scenario::StalePoolReadiness;
+    let stale_json = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    assert_eq!(stale_json["data"]["readiness"]["remote_ready"], false);
+    assert_eq!(
+        stale_json["data"]["readiness"]["split"]["command_admissible_workers"],
+        0
+    );
+    assert_eq!(
+        stale_json["data"]["readiness_evidence"]["health_observation"],
+        "stale"
+    );
+}
