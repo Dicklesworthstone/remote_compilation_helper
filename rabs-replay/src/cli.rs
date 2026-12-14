@@ -1999,16 +1999,13 @@ fn run_one_arm(
                 } else if after.events_truncated {
                     (ArmTelemetryStatus::TruncatedRing, Vec::new(), Vec::new())
                 } else {
-                    // Collect ONLY real monotonic scheduler wait events from the delta window.
-                    let mut waits = after.scheduler_wait_us;
-                    if waits.is_empty() {
-                        for outcome in &after.action_outcomes {
-                            if let Some(us) = outcome.scheduler_wait_us {
-                                waits.push(us);
-                            }
-                        }
-                    }
-                    (ArmTelemetryStatus::Observed, waits, after.action_outcomes)
+                    // Collect ONLY real monotonic action-lane scheduler wait events
+                    // emitted by `Limit::with_wait_observer` inside the delta window.
+                    (
+                        ArmTelemetryStatus::Observed,
+                        after.scheduler_wait_us,
+                        after.action_outcomes,
+                    )
                 }
             }
         };
@@ -2463,7 +2460,11 @@ fn run_pair_with_artifacts(
         "no scheduler enqueue-to-admit events observed on live rabsd socket"
     };
 
-    let telemetry_clean = !saw_daemon_reset && !saw_truncated_ring;
+    let telemetry_clean = !saw_daemon_reset
+        && !saw_truncated_ring
+        && !saw_stale_counter
+        && !saw_socket_unreachable
+        && !saw_no_socket;
     let queue_delay_group = if telemetry_clean {
         percentiles(&scheduler_wait_ms_samples).map_or(
             MetricGroup::NotInstrumented {

@@ -969,7 +969,7 @@ async fn handle_connection(
                 ) =>
             {
                 let action_class = replay_telemetry::infer_request_action_class(&value);
-                let req_enqueued_at = std::time::Instant::now();
+                let seq_before_decision = replay_telemetry.current_seq();
                 let consult_id = parse_consult_id(&value);
                 let may_wait = value
                     .get("wait_for_inflight")
@@ -1016,8 +1016,7 @@ async fn handle_connection(
                         }
                     }
                 };
-                let decision_wait_us =
-                    u64::try_from(req_enqueued_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let decision_wait_us = replay_telemetry.latest_wait_us_since(seq_before_decision);
                 match decided {
                     Ok(rustc_request::Decided::Reply(reply)) => {
                         let parsed = serde_json::from_str::<serde_json::Value>(&reply).ok();
@@ -1043,7 +1042,7 @@ async fn handle_connection(
                                     false,
                                     true,
                                     false,
-                                    Some(decision_wait_us),
+                                    decision_wait_us,
                                 ),
                             );
                         }
@@ -1074,7 +1073,7 @@ async fn handle_connection(
                                 false,
                                 true,
                                 false,
-                                Some(decision_wait_us),
+                                decision_wait_us,
                             ),
                         );
                         match result {
@@ -1161,7 +1160,7 @@ async fn handle_connection(
                                     false,
                                     true,
                                     false,
-                                    Some(decision_wait_us),
+                                    decision_wait_us,
                                 ),
                             );
                             if !write_frame(
@@ -1209,7 +1208,7 @@ async fn handle_connection(
                                 materialization_failed: false,
                                 compiler_skip_authorized: false,
                                 publication_committed: false,
-                                scheduler_wait_us: Some(decision_wait_us),
+                                scheduler_wait_us: decision_wait_us,
                             });
                             break;
                         }
@@ -1301,7 +1300,7 @@ async fn handle_connection(
                                 false,
                                 true,
                                 false,
-                                Some(decision_wait_us),
+                                decision_wait_us,
                             ),
                         );
                         log_line(

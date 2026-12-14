@@ -114,6 +114,28 @@ impl EdgeReplayTelemetry {
         u64::try_from(self.started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
 
+    /// Current monotonic telemetry sequence number (read-only; never advances `seq`).
+    pub(super) fn current_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .seq
+    }
+
+    /// Return the most recent genuine action-lane scheduler wait interval recorded
+    /// strictly after `since_seq`, or `None` if no action-lane scheduler wait ran.
+    pub(super) fn latest_wait_us_since(&self, since_seq: u64) -> Option<u64> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .scheduler_waits
+            .back()
+            .filter(|event| event.seq > since_seq)
+            .map(|event| event.wait_us)
+    }
+
     /// Record one real scheduler enqueue-to-admit wait interval on an action lane.
     ///
     /// Control-plane lanes (`control`, `sessions`) must NOT call this so read-only
@@ -389,7 +411,7 @@ pub(super) fn infer_request_action_class(request: &Value) -> ActionClass {
 pub(super) fn classify_hit_install_outcome(
     action_class: ActionClass,
     reply: Option<&str>,
-    scheduler_wait_us: u64,
+    scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
     let Some(text) = reply else {
         return TerminalActionOutcome {
@@ -399,7 +421,7 @@ pub(super) fn classify_hit_install_outcome(
             materialization_failed: true,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         };
     };
     let parsed = serde_json::from_str::<Value>(text).ok();
@@ -421,7 +443,7 @@ pub(super) fn classify_hit_install_outcome(
             false,
             false,
             false,
-            Some(scheduler_wait_us),
+            scheduler_wait_us,
         ),
         Some("serve-failed" | "remote-failed") => TerminalActionOutcome::from_delivery(
             action_class,
@@ -431,7 +453,7 @@ pub(super) fn classify_hit_install_outcome(
             false,
             true,
             false,
-            Some(scheduler_wait_us),
+            scheduler_wait_us,
         ),
         _ => TerminalActionOutcome {
             action_class,
@@ -440,7 +462,7 @@ pub(super) fn classify_hit_install_outcome(
             materialization_failed: true,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         },
     }
 }
@@ -449,7 +471,7 @@ pub(super) fn classify_hit_install_outcome(
 pub(super) fn classify_execute_completion_outcome(
     action_class: ActionClass,
     reply: Option<&str>,
-    scheduler_wait_us: u64,
+    scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
     let Some(text) = reply else {
         return TerminalActionOutcome {
@@ -459,7 +481,7 @@ pub(super) fn classify_execute_completion_outcome(
             materialization_failed: false,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         };
     };
     let parsed = serde_json::from_str::<Value>(text).ok();
@@ -476,7 +498,7 @@ pub(super) fn classify_execute_completion_outcome(
             materialization_failed: false,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         };
     }
     TerminalActionOutcome::from_delivery(
@@ -487,7 +509,7 @@ pub(super) fn classify_execute_completion_outcome(
         true,
         false,
         committed,
-        Some(scheduler_wait_us),
+        scheduler_wait_us,
     )
 }
 
@@ -495,7 +517,7 @@ pub(super) fn classify_execute_completion_outcome(
 pub(super) fn classify_remote_execution_outcome(
     action_class: ActionClass,
     reply: Option<&str>,
-    scheduler_wait_us: u64,
+    scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
     let Some(text) = reply else {
         return TerminalActionOutcome {
@@ -505,7 +527,7 @@ pub(super) fn classify_remote_execution_outcome(
             materialization_failed: false,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         };
     };
     let parsed = serde_json::from_str::<Value>(text).ok();
@@ -522,7 +544,7 @@ pub(super) fn classify_remote_execution_outcome(
             true,
             false,
             true,
-            Some(scheduler_wait_us),
+            scheduler_wait_us,
         ),
         Some("remote-failed" | "serve-failed") => TerminalActionOutcome::from_delivery(
             action_class,
@@ -532,7 +554,7 @@ pub(super) fn classify_remote_execution_outcome(
             true,
             false,
             false,
-            Some(scheduler_wait_us),
+            scheduler_wait_us,
         ),
         _ => TerminalActionOutcome {
             action_class,
@@ -541,7 +563,7 @@ pub(super) fn classify_remote_execution_outcome(
             materialization_failed: false,
             compiler_skip_authorized: false,
             publication_committed: false,
-            scheduler_wait_us: Some(scheduler_wait_us),
+            scheduler_wait_us,
         },
     }
 }

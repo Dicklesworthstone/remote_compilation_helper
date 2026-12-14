@@ -360,6 +360,7 @@ fn main() {
     let target_dir = PathBuf::from(env::var("CARGO_TARGET_DIR").expect("CARGO_TARGET_DIR"));
     let out_dir = target_dir.join("debug/deps");
     fs::create_dir_all(&out_dir).unwrap();
+    let out_dir = fs::canonicalize(&out_dir).unwrap_or(out_dir);
 
     // Emit a deterministic compiler warning line so first_diagnostic_latency is measured on both arms.
     eprintln!("warning: driver diagnostic parity check");
@@ -588,27 +589,56 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
         500
     );
 
-    // 3. Forced materialization failure: make destination dir read-only (`0o500`)
-    //    so `rabsd` offers a preliminary `hit`, client accepts, and install FAILS (`serve-failed`).
-    //    MUST NOT count as a terminal served hit!
+    // 3. Forced materialization failure: `rabsd` offers a preliminary `hit` for a
+    //    valid destination dir; before accepting, replace `fail_out` with a regular
+    //    file so materialization fails with ENOTDIR even when tests run as `root`
+    //    (`serve-failed`). MUST NOT count as a terminal served hit!
     let seq_before_fail = tel_changed["seq"].as_u64().unwrap();
     let fail_out = root.join("readonly-fail/debug/deps");
     std::fs::create_dir_all(&fail_out).unwrap();
-    std::fs::set_permissions(&fail_out, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let (dec_fail, skip_fail) = drive_live_unit(
-        &socket,
-        &rustc,
-        &cargo_home,
-        &pkg_stable,
-        "dep_stable",
-        &fail_out,
-        &mut compiler_starts,
-    );
-    // Restore permissions so tempdir cleanup succeeds cleanly.
-    std::fs::set_permissions(&fail_out, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (dec_fail, skip_fail) = {
+        let req = dep_request_frame(
+            &rustc,
+            &cargo_home,
+            &pkg_stable,
+            "dep_stable",
+            &fail_out,
+            false,
+        );
+        let (mut reader, mut writer) = open_session(&socket);
+        writeln!(writer, "{req}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(
+            n > 0,
+            "expected preliminary hit before forced install failure"
+        );
+        let reply: Value = serde_json::from_str(&line).expect("hit reply json");
+        assert_eq!(
+            reply["decision"], "hit",
+            "expected preliminary hit: {reply}"
+        );
+        // Replace destination dir with a regular file so install fails even as root!
+        std::fs::remove_dir(&fail_out).unwrap();
+        std::fs::write(&fail_out, b"not-a-directory").unwrap();
+        writeln!(writer, "{}", json!({"kind": "rustc-accept"})).unwrap();
+        writer.flush().unwrap();
+        line.clear();
+        let m = reader.read_line(&mut line).unwrap();
+        assert!(m > 0, "expected terminal serve-failed reply");
+        let terminal: Value = serde_json::from_str(&line).expect("serve-failed reply json");
+        (
+            terminal["decision"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned(),
+            terminal["compiler_skip_authorized"].as_bool() == Some(true),
+        )
+    };
     assert_eq!(
         dec_fail, "serve-failed",
-        "read-only destination must fail materialization"
+        "obstructed destination must fail materialization"
     );
     assert!(
         !skip_fail,
