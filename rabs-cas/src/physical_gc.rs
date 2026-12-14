@@ -25,7 +25,8 @@ use crate::blob_store::{
 use crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN;
 use crate::gc::{GcMode, GcPlan, GcWorld, LocationRef, mark_plan, plan_gc};
 use crate::metadata_store::{
-    GcReceiptRow, PhysicalGcReceiptRow, RabsMetadataStore, RusqliteEngine, SqlMetadataStore, SqlValue,
+    GcReceiptRow, PhysicalGcReceiptRow, RabsMetadataStore, RusqliteEngine, SqlMetadataStore,
+    SqlValue,
 };
 use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
 use std::collections::{BTreeMap, BTreeSet};
@@ -263,8 +264,11 @@ impl Reclaimer {
             report.state = "unresolved-protected-pack";
             return Ok(());
         }
-        plan.reclaim
-            .retain(|location| !pack_inventory.protected_objects.contains(&location.object_key));
+        plan.reclaim.retain(|location| {
+            !pack_inventory
+                .protected_objects
+                .contains(&location.object_key)
+        });
         let packed_locations = pack_inventory.members;
         plan.reclaim.sort_by(|a, b| {
             (!self.observed.contains_key(a), a).cmp(&(!self.observed.contains_key(b), b))
@@ -355,8 +359,7 @@ impl Reclaimer {
                 continue;
             };
             let ready = self.observed.get(location).is_some_and(|old| {
-                old.stamp == *stamp
-                    && clock().saturating_duration_since(old.since) >= options.grace
+                old.stamp == *stamp && clock().saturating_duration_since(old.since) >= options.grace
             }) && due.contains(location);
             if !ready {
                 if self
@@ -507,8 +510,11 @@ fn pack_inventory(
     let mut locations: BTreeMap<String, Vec<LocationRef>> = BTreeMap::new();
     let mut raw_backings: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in rows {
-        let [SqlValue::Text(object_key), SqlValue::Text(store_path), SqlValue::Text(encoding)] =
-            row.as_slice()
+        let [
+            SqlValue::Text(object_key),
+            SqlValue::Text(store_path),
+            SqlValue::Text(encoding),
+        ] = row.as_slice()
         else {
             return Err("invalid pack inventory row".into());
         };
@@ -526,20 +532,20 @@ fn pack_inventory(
                 )
                 .is_some()
             {
-                raw_backings.entry(path).or_default().push(object_key.clone());
+                raw_backings
+                    .entry(path)
+                    .or_default()
+                    .push(object_key.clone());
             }
             continue;
         }
         let (backing, _) =
             crate::pack::parse_member_location(store_path).ok_or("invalid pack member locator")?;
         let backing = normalized_storage_path(root, backing)?;
-        locations
-            .entry(backing)
-            .or_default()
-            .push(LocationRef {
-                object_key: object_key.clone(),
-                store_path: store_path.clone(),
-            });
+        locations.entry(backing).or_default().push(LocationRef {
+            object_key: object_key.clone(),
+            store_path: store_path.clone(),
+        });
     }
     let mut protected_objects: BTreeSet<_> = plan
         .protected
@@ -557,8 +563,7 @@ fn pack_inventory(
     let mut unresolved_members = BTreeSet::new();
     for (backing_path, members) in &locations {
         let ordinary_backing = raw_backings.contains_key(backing_path)
-            && inspect(layout, Path::new(backing_path), uid)
-                .is_ok_and(|stamp| stamp.is_some());
+            && inspect(layout, Path::new(backing_path), uid).is_ok_and(|stamp| stamp.is_some());
         for member in members {
             if let Some(backings) = raw_backings.get(backing_path).filter(|_| ordinary_backing) {
                 children
@@ -579,7 +584,10 @@ fn pack_inventory(
         let [SqlValue::Text(parent), SqlValue::Text(child)] = row.as_slice() else {
             return Err("invalid object edge during physical GC".into());
         };
-        children.entry(parent.clone()).or_default().push(child.clone());
+        children
+            .entry(parent.clone())
+            .or_default()
+            .push(child.clone());
     }
     let mut frontier: Vec<_> = protected_objects.iter().cloned().collect();
     let mut unresolved_protected = false;

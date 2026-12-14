@@ -351,24 +351,17 @@ pub fn record_pack_member_locations(
     member_digests: &[TypedDigest],
     pack_durable: bool,
 ) -> Result<(), StoreError> {
+    let mut members = Vec::with_capacity(index.members.len().min(member_digests.len()));
     for digest in member_digests {
         let key = digest_key(digest);
         if let Ok(i) = index
             .members
             .binary_search_by(|m| m.key.as_str().cmp(key.as_str()))
         {
-            let member = &index.members[i];
-            store.record_object_location(
-                digest,
-                member.length,
-                &format!("{pack_path}#{}", member.offset),
-                None,
-                PACK_PROFILE_V1,
-                pack_durable,
-            )?;
+            members.push((digest, &index.members[i]));
         }
     }
-    Ok(())
+    store.record_pack_locations(pack_path, &members, pack_durable)
 }
 
 #[cfg(test)]

@@ -865,8 +865,7 @@ mod tests {
     fn authoritative_preflight_preserves_interrupted_gc_in_a_read_only_reopened_store() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("meta.sqlite");
-        let mut writer =
-            SqlMetadataStore::open(RusqliteEngine::open(&database).unwrap()).unwrap();
+        let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&database).unwrap()).unwrap();
         healthy(&mut writer);
         let action_key = digest_key(&digest("rabs.action-key.sha256.v1", 7));
         let object_key = digest_key(&object(50));

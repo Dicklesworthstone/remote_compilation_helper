@@ -345,7 +345,12 @@ fn encoded_reclamation_admits_only_its_exact_supported_canonical_path() {
     assert_eq!(receipt.retired_locations, 1);
     assert!(!path.exists());
     assert!(candidates.iter().all(|candidate| candidate.is_file()));
-    let remaining = cas.store().lock().unwrap().object_locations(&object).unwrap();
+    let remaining = cas
+        .store()
+        .lock()
+        .unwrap()
+        .object_locations(&object)
+        .unwrap();
     assert_eq!(remaining.len(), candidates.len());
     assert!(candidates.iter().all(|candidate| {
         remaining

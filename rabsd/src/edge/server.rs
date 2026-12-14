@@ -969,15 +969,20 @@ async fn handle_connection(
                 ) =>
             {
                 let action_class = replay_telemetry::infer_request_action_class(&value);
-                let seq_before_decision = replay_telemetry.current_seq();
                 let consult_id = parse_consult_id(&value);
                 let may_wait = value
                     .get("wait_for_inflight")
                     .and_then(serde_json::Value::as_bool)
                     == Some(true);
+                let mut decision_wait_us = None;
                 let decided = match &live {
                     Some(live) => {
-                        backpressure::decide(&limits.live, std::sync::Arc::clone(live), value).await
+                        backpressure::decide(&limits.live, std::sync::Arc::clone(live), value)
+                            .await
+                            .map(|(decision, measured)| {
+                                decision_wait_us = measured;
+                                decision
+                            })
                     }
                     None => {
                         let rollout_override = if let Some(store) = rollout.clone() {
@@ -1016,7 +1021,6 @@ async fn handle_connection(
                         }
                     }
                 };
-                let decision_wait_us = replay_telemetry.latest_wait_us_since(seq_before_decision);
                 match decided {
                     Ok(rustc_request::Decided::Reply(reply)) => {
                         let parsed = serde_json::from_str::<serde_json::Value>(&reply).ok();

@@ -703,13 +703,15 @@ impl IncrementalSnapshotCoordinator {
             .map_err(|err| {
                 IncrementalSnapshotError::Cas(format!("store snapshot manifest: {err:?}"))
             })?;
-            for chunk_id in &chunk_digests {
-                store
-                    .add_object_edge(&manifest_digest, chunk_id, INCREMENTAL_CHUNK_EDGE_KIND)
-                    .map_err(|err| {
-                        IncrementalSnapshotError::Cas(format!("add chunk edge: {err:?}"))
-                    })?;
-            }
+            store
+                .add_object_edges(
+                    &manifest_digest,
+                    &chunk_digests,
+                    INCREMENTAL_CHUNK_EDGE_KIND,
+                )
+                .map_err(|err| {
+                    IncrementalSnapshotError::Cas(format!("add chunk edges: {err:?}"))
+                })?;
             store
                 .create_pin(
                     pin_id,

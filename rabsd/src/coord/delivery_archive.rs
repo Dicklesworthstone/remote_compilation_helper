@@ -373,11 +373,9 @@ pub fn archive_delivery(
             DurabilityPolicy::FULL,
         )
         .map_err(failure)?;
-        for child in &children {
-            store
-                .add_object_edge(&root, child, "delivery-file")
-                .map_err(failure)?;
-        }
+        store
+            .add_object_edges(&root, &children, "delivery-file")
+            .map_err(failure)?;
         store
             .record_manifest(&root, KIND, plan.len() as u64)
             .map_err(failure)?;

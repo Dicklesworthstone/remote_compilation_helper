@@ -22,7 +22,7 @@
 //!   verifies every referenced blob before serving a cache hit.
 
 use super::{CoordLive, TARGET, create_private, private_directory};
-use crate::coord::live::read_live_object;
+use crate::coord::live::{read_live_object, store_small_blobs_packed};
 use crate::coord::live_dependency::canonical::WholeCommandProducers;
 use crate::janitor::store::LiveCas;
 use rabs_action::cargo_command_eligibility::{
@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -64,6 +64,10 @@ const MAX_WHOLE_COMMAND_ENTRIES: usize = 256;
 pub(super) const MAX_WHOLE_COMMAND_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 const MAX_WHOLE_COMMAND_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_WHOLE_COMMAND_INDEX_BYTES: u64 = 8 * 1024;
+// Cargo fingerprints and dep-info occur in groups of small files. Limit each
+// pack to 512 KiB of payload independently of the per-command output budget.
+const PACK_MEMBER_BYTES: usize = 16 * 1024;
+const PACK_MEMBERS: usize = 32;
 
 fn default_max_output_bytes() -> u64 {
     256 * 1024 * 1024
@@ -922,8 +926,11 @@ pub(super) fn publish_verified_result(
             .lock()
             .map_err(|_| "CAS store lock poisoned".to_owned())?;
         store_blob_durable(cas.layout(), &mut *store, &stdout_digest, stdout_bytes)?;
-        store_blob_durable(cas.layout(), &mut *store, &stderr_digest, stderr_bytes)?;
+        if stderr_digest != stdout_digest {
+            store_blob_durable(cas.layout(), &mut *store, &stderr_digest, stderr_bytes)?;
+        }
 
+        let mut pending = Vec::new();
         for (rel_path, full_path) in collected {
             let (mode, bytes) =
                 read_bounded_regular_file(&full_path, MAX_WHOLE_COMMAND_SINGLE_FILE_BYTES)
@@ -937,16 +944,34 @@ pub(super) fn publish_verified_result(
                 ));
             }
             let digest = cas_object_id(&bytes)?;
-            store_blob_durable(cas.layout(), &mut *store, &digest, &bytes)?;
             let hex = encode_hex(&digest.bytes);
-            edge_targets.entry(hex.clone()).or_insert(digest);
+            let size = bytes.len() as u64;
+            // Count every path against the logical budget, but publish each
+            // distinct object once. Empty files need a raw representation.
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                edge_targets.entry(hex.clone())
+            {
+                if !(1..=PACK_MEMBER_BYTES).contains(&bytes.len()) {
+                    store_blob_durable(cas.layout(), &mut *store, &digest, &bytes)?;
+                } else if !store
+                    .object_durably_located(&digest)
+                    .map_err(|err| format!("check packed CAS member: {err:?}"))?
+                {
+                    pending.push((digest.clone(), bytes));
+                    if pending.len() == PACK_MEMBERS {
+                        flush_output_pack(cas.layout(), &mut *store, &mut pending)?;
+                    }
+                }
+                slot.insert(digest);
+            }
             output_files.push(WholeCommandOutputFile {
                 rel_path,
                 mode,
-                size: bytes.len() as u64,
+                size,
                 object_hex: hex,
             });
         }
+        flush_output_pack(cas.layout(), &mut *store, &mut pending)?;
     }
 
     producers.verify(coord)?;
@@ -978,11 +1003,10 @@ pub(super) fn publish_verified_result(
             .lock()
             .map_err(|_| "CAS store lock poisoned".to_owned())?;
         store_blob_durable(cas.layout(), &mut *store, &manifest_digest, &manifest_bytes)?;
-        for target in edge_targets.values() {
-            store
-                .add_object_edge(&manifest_digest, target, WHOLE_COMMAND_EDGE_KIND)
-                .map_err(|err| format!("add whole-command edge: {err:?}"))?;
-        }
+        let children: Vec<_> = edge_targets.into_values().collect();
+        store
+            .add_object_edges(&manifest_digest, &children, WHOLE_COMMAND_EDGE_KIND)
+            .map_err(|err| format!("add whole-command edges: {err:?}"))?;
         store
             .create_pin(
                 pin_id,
@@ -1207,12 +1231,15 @@ fn materialize_private_outputs(
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .mode((entry.mode & 0o777) | 0o600)
+            .mode(0o600)
             .open(&out_path)?;
         file.write_all(bytes)?;
+        // Creation is subject to umask. Restore the verified mode only once
+        // the complete private file exists, including read-only outputs.
+        file.set_permissions(fs::Permissions::from_mode(entry.mode & 0o777))?;
         drop(file);
         let meta = fs::symlink_metadata(&out_path)?;
-        if !meta.is_file() || meta.nlink() != 1 {
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != entry.mode {
             return Err(io::Error::other(
                 "I33 violation: materialized output must be private nlink=1 file",
             ));
@@ -1246,34 +1273,38 @@ fn materialize_private_outputs(
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> io::Result<(u32, Vec<u8>)> {
-    let flags = i32::try_from((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits())
-        .map_err(io::Error::other)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)?;
-    let before = file.metadata()?;
-    if !before.is_file() {
-        return Err(invalid("expected regular file"));
-    }
-    let lstat_now = fs::symlink_metadata(path)?;
-    if lstat_now.file_type().is_symlink()
-        || lstat_now.dev() != before.dev()
-        || lstat_now.ino() != before.ino()
+    // The shared bounded reader checks both the descriptor and its name
+    // before and after the read. Bind the mode to that same generation.
+    let (generation, bytes) = super::read_stable(path, max_bytes)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o7000 != 0
+        || super::FileSig::of(&metadata) != generation
     {
-        return Err(invalid("file replaced during bounded read"));
+        return Err(invalid("output mode or generation changed during capture"));
     }
-    if before.len() > max_bytes {
-        return Err(invalid("file exceeds bounded limit"));
+    Ok((metadata.mode() & 0o777, bytes))
+}
+
+fn flush_output_pack(
+    layout: &BlobStoreLayout,
+    store: &mut dyn RabsMetadataStore,
+    pending: &mut Vec<(TypedDigest, Vec<u8>)>,
+) -> Result<(), String> {
+    match pending.as_slice() {
+        [] => return Ok(()),
+        [(digest, bytes)] => store_blob_durable(layout, store, digest, bytes)?,
+        members => {
+            let inputs: Vec<_> = members
+                .iter()
+                .map(|(digest, bytes)| (digest.clone(), bytes.as_slice()))
+                .collect();
+            store_small_blobs_packed(layout, store, &inputs, DurabilityPolicy::FULL)
+                .map_err(|err| format!("pack whole-command outputs: {err:?}"))?;
+        }
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(before.len()).unwrap_or(0));
-    Read::by_ref(&mut file)
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes || bytes.len() as u64 != before.len() {
-        return Err(invalid("file changed size during bounded read"));
-    }
-    Ok((before.mode() & 0o777, bytes))
+    pending.clear();
+    Ok(())
 }
 
 fn store_blob_durable(
@@ -2112,6 +2143,94 @@ mod tests {
             b"previous metadata"
         );
         assert!(!destination.join("fresh.rmeta").exists());
+    }
+
+    #[test]
+    fn packed_target_replays_modes_duplicates_and_bounds_then_refuses_a_revoked_member() {
+        let state = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(&state.path().join("cas")).unwrap());
+        let coord = CoordLive::with_cas(Arc::clone(&cas));
+        coord.acquire_boot_authority("wcc-pack").unwrap();
+        coord.mark_up();
+        let target = crate::test_util::private_tempdir();
+        let home = crate::test_util::private_tempdir();
+        let baseline = snapshot_cargo_home_entries(home.path()).unwrap();
+        let key = "a".repeat(64);
+        let mut files = BTreeMap::new();
+        for i in 0..=PACK_MEMBERS {
+            files.insert(format!("dep-{i:02}"), (vec![i as u8; 100], 0o400));
+        }
+        files.insert("duplicate".into(), (vec![0; 100], 0o750));
+        files.insert("empty".into(), (Vec::new(), 0o600));
+        files.insert("large".into(), (vec![42; PACK_MEMBER_BYTES + 1], 0o640));
+        let mut total = 0;
+        for (name, (bytes, mode)) in &files {
+            let path = target.path().join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+            total += bytes.len() as u64;
+        }
+        let published = publish_verified_result(
+            state.path(),
+            &coord,
+            &key,
+            total,
+            1,
+            target.path(),
+            home.path(),
+            &baseline,
+            WholeCommandProducers::default(),
+            b"",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(published.total_output_bytes, total);
+        assert_eq!(published.output_file_count, files.len());
+        let destination = state.path().join("restored");
+        let lookup = |budget| {
+            lookup_verified_hit(
+                state.path(),
+                &coord,
+                &key,
+                budget,
+                Some(&destination),
+                &|| false,
+            )
+            .unwrap()
+        };
+        assert!(lookup(total - 1).is_none());
+        assert!(!destination.exists());
+        assert!(lookup(total).is_some());
+        for (name, (bytes, mode)) in &files {
+            let path = destination.join(name);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(meta.nlink(), 1);
+            assert_eq!(meta.mode() & 0o7777, *mode);
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        let mut store = cas.store().lock().unwrap();
+        let mut packs = BTreeSet::new();
+        for (name, (bytes, _)) in &files {
+            let digest = cas_object_id(bytes).unwrap();
+            let locations = store.object_locations(&digest).unwrap();
+            assert_eq!(locations.len(), 1);
+            let (path, encoding, durable) = &locations[0];
+            assert!(*durable);
+            if matches!(name.as_str(), "dep-32" | "large" | "empty") {
+                assert_eq!(encoding, rabs_cas::blob_store::RAW_PROFILE_V1);
+            } else {
+                assert_eq!(encoding, rabs_cas::pack::PACK_PROFILE_V1);
+                let (pack, _) = rabs_cas::pack::parse_member_location(path).unwrap();
+                packs.insert(pack.to_owned());
+            }
+            if name == "dep-01" {
+                store.set_location_quarantined(&digest, path, true).unwrap();
+            }
+        }
+        assert_eq!(packs.len(), 1);
+        drop(store);
+        assert!(lookup(total).is_none());
+        assert_eq!(fs::read(destination.join("dep-01")).unwrap(), vec![1; 100]);
     }
 
     #[test]

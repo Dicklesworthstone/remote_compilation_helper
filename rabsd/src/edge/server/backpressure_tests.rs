@@ -4,10 +4,11 @@ use rabs_asupersync::daemon_runtime::block_on_top_level;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn reply(result: Result<Decided, WorkError>) -> Value {
-    let Decided::Reply(text) = result.unwrap() else {
+fn reply(result: Result<(Decided, Option<u64>), WorkError>) -> Value {
+    let (Decided::Reply(text), wait) = result.unwrap() else {
         panic!("capacity cannot return an execution, hit, or shadow observation");
     };
+    assert_eq!(wait, None, "no observed admission for this decision");
     serde_json::from_str(&text).unwrap()
 }
 
@@ -59,6 +60,34 @@ fn saturated_decisions_do_not_run_and_release_no_other_callers_permit() {
     assert_eq!(reply(answer), json!({"actual_decision":true}));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(lane.acquire().is_some());
+}
+
+#[test]
+fn decision_keeps_its_own_wait_when_a_later_installation_is_recorded() {
+    use super::super::{EdgeLimits, replay_telemetry::EdgeReplayTelemetry};
+
+    let telemetry = EdgeReplayTelemetry::new();
+    let limits = EdgeLimits::with_telemetry(0, Some(Arc::clone(&telemetry)));
+    let runtime = RuntimeBuilder::current_thread().build().unwrap();
+    let other = Arc::clone(&telemetry);
+    let (decision, measured) = block_on_top_level(
+        &runtime,
+        on_lane(&limits.live, true, move || {
+            // Interleave a different lane between admission and the result.
+            // Use an unmistakable duration without depending on sleep timing.
+            other.record_scheduler_wait("materialization", u64::MAX, true);
+            Decided::Reply("done".into())
+        }),
+    )
+    .unwrap();
+    assert!(matches!(decision, Decided::Reply(text) if text == "done"));
+    let snapshot = telemetry.snapshot_json(0);
+    let waits = snapshot["scheduler_wait_events"].as_array().unwrap();
+    assert_eq!(waits.len(), 2);
+    assert_eq!(waits[0]["lane"], "live-decision");
+    assert_eq!(measured.unwrap(), waits[0]["wait_us"].as_u64().unwrap());
+    assert_eq!(waits[1]["lane"], "materialization");
+    assert_ne!(measured, waits[1]["wait_us"].as_u64());
 }
 
 #[test]
@@ -152,7 +181,8 @@ fn running_connection_retries_after_saturation_without_starving_status() {
         canonical_only: false,
         canonical_activity: None,
     };
-    let limits = EdgeLimits::new(0);
+    let telemetry = Arc::clone(&services.replay_telemetry);
+    let limits = EdgeLimits::with_telemetry(0, Some(Arc::clone(&telemetry)));
     let occupied: Vec<_> = (0..LIVE_DECISION_WORKERS)
         .map(|_| limits.live.acquire().unwrap())
         .collect();
@@ -229,4 +259,13 @@ fn running_connection_retries_after_saturation_without_starving_status() {
     });
     let status: Value = serde_json::from_str(&coord.edge_subscriber().status_json()).unwrap();
     assert_eq!(status["open_flights"], 0);
+    let snapshot = telemetry.snapshot_json(0);
+    let actions = snapshot["action_events"].as_array().unwrap();
+    let waits = snapshot["scheduler_wait_events"].as_array().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(waits.len(), 1);
+    assert_eq!(actions[0]["scheduler_wait_us"], Value::Null);
+    assert_eq!(waits[0]["lane"], "live-decision");
+    assert!(waits[0]["wait_us"].is_u64());
+    assert_eq!(actions[1]["scheduler_wait_us"], waits[0]["wait_us"]);
 }

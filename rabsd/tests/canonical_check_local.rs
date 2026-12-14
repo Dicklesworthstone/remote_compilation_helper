@@ -13172,10 +13172,9 @@ pub fn configured_lint(project_marker: u32) -> u32 { project_marker }
     assert_lint_run(&events, "cold");
 }
 
-/// Narrowly admitted `CargoWholeCommandBounded` result caching (Plan §159 / M9):
-/// proves positive cross-worktree hit (zero Cargo/rustc execution + exact
-/// replayed diagnostics), source-edit invalidation miss + refresh, and strict
-/// execution-only refusal for unclosed build scripts and binary builds.
+/// A cross-worktree hit still plans the graph and replays exact diagnostics.
+/// An edit invalidates the result. Unclosed build scripts and linked binary
+/// builds must execute even with `CargoWholeCommandBounded` enabled.
 #[test]
 #[ignore = "requires real bubblewrap namespaces, native toolchain and RABS_CANONICAL_TEST_WRAPPER"]
 fn canonical_whole_command_bounded_cache_hit_source_edit_miss_and_unclosed_refusal() {
@@ -13219,6 +13218,50 @@ fn canonical_frontends_deliver_whole_command_cache_hits_and_refuse_unclosed_acti
     }
 }
 
+/// Use the same toolchain and vendored sources without a wrapper. Stock keeps
+/// its own target for the edit loop. Compare rustc diagnostics, since Cargo's
+/// package IDs and artifact paths name different physical roots by design.
+fn stock_whole_command_check(root: &Path, number: u32, profile: &Value) -> String {
+    let bin = Path::new(profile["toolchain_root"].as_str().unwrap()).join("bin");
+    let mut cargo = Command::new("cargo");
+    cargo
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HOME", root)
+        .env("CARGO_HOME", root.join("stock-home"))
+        .env("CARGO_TARGET_DIR", root.join("stock-target"))
+        .current_dir(profile["source_root"].as_str().unwrap())
+        .args([
+            "check",
+            "--lib",
+            "--offline",
+            "--locked",
+            "--manifest-path",
+            "Cargo.toml",
+            "--message-format=json",
+            "--jobs",
+            "1",
+        ]);
+    let (code, _, output) = SharedServiceChild::spawn(root, &format!("stock-{number}"), cargo)
+        .finish(Duration::from_secs(300), false);
+    assert_eq!(code, 0, "stock Cargo check failed: {output}");
+    output
+}
+
+fn check_diagnostics(output: &str) -> Vec<Value> {
+    let messages: Vec<_> = output
+        .split_once("\nstderr:\n")
+        .unwrap()
+        .0
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["reason"] == "compiler-message")
+        .map(|event| event["message"].clone())
+        .collect();
+    assert!(!messages.is_empty(), "expected compiler warnings: {output}");
+    messages
+}
+
 fn assert_whole_command_bounded_cache(
     run: impl Fn(&Path, u32, &Value) -> (i32, Vec<Value>, String),
 ) {
@@ -13241,8 +13284,25 @@ fn assert_whole_command_bounded_cache(
         "max_entries": 8,
     });
 
+    let compare = |number, profile: &Value| {
+        let started = Instant::now();
+        let stock = stock_whole_command_check(owner.path(), number, profile);
+        let stock_us = started.elapsed().as_micros();
+        let started = Instant::now();
+        let (code, events, output) = run(owner.path(), number, profile);
+        let canonical_us = started.elapsed().as_micros();
+        assert_eq!(code, 0, "canonical check failed: {output}");
+        assert_eq!(check_diagnostics(&stock), check_diagnostics(&output));
+        let stdout = output.split_once("\nstderr:\n").unwrap().0;
+        eprintln!(
+            "canonical fixture {number} stock_us={stock_us} canonical_us={canonical_us} stdout_sha256={}",
+            sha(stdout.strip_prefix("stdout:\n").unwrap().as_bytes())
+        );
+        (code, events, output)
+    };
+
     // 1. Cold miss on `source-a`: executes Cargo check and publishes verified CAS result.
-    let (code, events1, out1) = run(owner.path(), 1100, &profile);
+    let (code, events1, out1) = compare(1100, &profile);
     assert_eq!(code, 0, "cold whole-command check failed: {out1}");
     assert!(
         out1.contains("wcc_warning_marker_v1"),
@@ -13275,9 +13335,13 @@ fn assert_whole_command_bounded_cache(
     );
 
     // 2. Positive cache hit on relocated `source-b` (identical source bytes):
-    //    ZERO Cargo/rustc execution and exact diagnostic replay!
+    //    Cargo still plans the graph. The compilation invocation must be skipped.
     profile["source_root"] = json!(&second);
-    let (code, events2, out2) = run(owner.path(), 1101, &profile);
+    let (code, events2, out2) = compare(1101, &profile);
+    assert_eq!(
+        out1.split_once("\nstderr:\n").unwrap().0,
+        out2.split_once("\nstderr:\n").unwrap().0
+    );
     assert_eq!(code, 0, "whole-command cache hit failed: {out2}");
     assert!(
         out2.contains("wcc_warning_marker_v1"),
@@ -13295,6 +13359,7 @@ fn assert_whole_command_bounded_cache(
         .find(|e| e["kind"] == "canonical-whole-command-cache-hit")
         .expect("expected whole-command hit event");
     assert_eq!(hit2["action_key"], key1);
+    assert_eq!(hit2["manifest_object"], pub1["manifest_object"]);
     assert_eq!(hit2["cargo_executed"], false);
     assert!(
         decisions(&events2, "execute").is_empty() && decisions(&events2, "hit").is_empty(),
@@ -13308,7 +13373,7 @@ fn assert_whole_command_bounded_cache(
         "pub fn answer() -> u32 { canonical_dep::answer() + 1 }\n",
     );
     write(&second, "src/lib.rs", edited_lib);
-    let (code, events3, out3) = run(owner.path(), 1102, &profile);
+    let (code, events3, out3) = compare(1102, &profile);
     assert_eq!(code, 0, "edited source check failed: {out3}");
     assert!(out3.contains("wcc_warning_marker_v2"), "{out3}");
     assert!(!out3.contains("wcc_warning_marker_v1"), "{out3}");
@@ -13331,7 +13396,11 @@ fn assert_whole_command_bounded_cache(
         "edited check must publish new result: {events3:?}"
     );
 
-    let (code, events4, out4) = run(owner.path(), 1103, &profile);
+    let (code, events4, out4) = compare(1103, &profile);
+    assert_eq!(
+        out3.split_once("\nstderr:\n").unwrap().0,
+        out4.split_once("\nstderr:\n").unwrap().0
+    );
     assert_eq!(code, 0, "{out4}");
     assert!(out4.contains("wcc_warning_marker_v2"), "{out4}");
     let hit4 = events4

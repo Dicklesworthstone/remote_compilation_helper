@@ -1496,6 +1496,16 @@ pub trait RabsMetadataStore {
         durable: bool,
     ) -> Result<(), StoreError>;
 
+    /// Register the members of one published pack atomically. Each member
+    /// retains its logical identity and existing location quarantine. The
+    /// durability claim applies to this pack file only.
+    fn record_pack_locations(
+        &mut self,
+        pack_path: &str,
+        members: &[(&TypedDigest, &crate::pack::PackMember)],
+        durable: bool,
+    ) -> Result<(), StoreError>;
+
     /// Whether the object has at least one durable, non-quarantined
     /// location (H032: the commit-gate durability check).
     fn object_durably_located(&mut self, object: &TypedDigest) -> Result<bool, StoreError>;
@@ -1517,6 +1527,18 @@ pub trait RabsMetadataStore {
         &mut self,
         parent: &TypedDigest,
         child: &TypedDigest,
+        kind: &str,
+    ) -> Result<(), StoreError> {
+        self.add_object_edges(parent, std::slice::from_ref(child), kind)
+    }
+
+    /// Record one manifest's reachability edges in a single transaction.
+    /// A failed insert rolls back the entire batch. Existing edges of other
+    /// kinds and children outside this batch remain untouched.
+    fn add_object_edges(
+        &mut self,
+        parent: &TypedDigest,
+        children: &[TypedDigest],
         kind: &str,
     ) -> Result<(), StoreError>;
 
@@ -2429,10 +2451,14 @@ pub struct SqlMetadataStore<E: SqlEngine> {
 
 enum StoreAccess {
     Normal,
-    Inspection { _guard: Option<MountLock> },
+    Inspection {
+        _guard: Option<MountLock>,
+    },
     Maintenance,
     #[cfg(unix)]
-    Reclamation { owner: std::sync::Arc<()> },
+    Reclamation {
+        owner: std::sync::Arc<()>,
+    },
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -4488,6 +4514,39 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         })
     }
 
+    fn record_pack_locations(
+        &mut self,
+        pack_path: &str,
+        members: &[(&TypedDigest, &crate::pack::PackMember)],
+        durable: bool,
+    ) -> Result<(), StoreError> {
+        if members.is_empty() {
+            return Ok(());
+        }
+        for (id, member) in members {
+            if digest_key(id) != member.key {
+                return Err(StoreError::Corruption(
+                    "pack member identity mismatch".into(),
+                ));
+            }
+            self.intern(id.domain);
+        }
+        self.in_txn(|engine| {
+            for (id, member) in members {
+                Self::record_object_row(engine, id, to_seq(member.length, "logical_size")?)?;
+                Self::record_location_row(
+                    engine,
+                    id,
+                    &format!("{pack_path}#{}", member.offset),
+                    None,
+                    crate::pack::PACK_PROFILE_V1,
+                    durable,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     fn object_durably_located(&mut self, object: &TypedDigest) -> Result<bool, StoreError> {
         // Same quarantine rule as `object_located`, plus the H032 gate:
         // only a copy recorded as satisfying the FULL durability policy
@@ -4538,25 +4597,29 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         })
     }
 
-    fn add_object_edge(
+    fn add_object_edges(
         &mut self,
         parent: &TypedDigest,
-        child: &TypedDigest,
+        children: &[TypedDigest],
         kind: &str,
     ) -> Result<(), StoreError> {
-        let parent = digest_key(parent);
-        let child = digest_key(child);
-        let kind = kind.to_owned();
+        if children.is_empty() {
+            return Ok(());
+        }
+        let mut params = [
+            SqlValue::Text(digest_key(parent)),
+            SqlValue::Null,
+            SqlValue::Text(kind.to_owned()),
+        ];
         self.in_txn(move |engine| {
-            engine.execute(
-                "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
-                 VALUES (?1, ?2, ?3)",
-                &[
-                    SqlValue::Text(parent),
-                    SqlValue::Text(child),
-                    SqlValue::Text(kind),
-                ],
-            )?;
+            for child in children {
+                params[1] = SqlValue::Text(digest_key(child));
+                engine.execute(
+                    "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
+                     VALUES (?1, ?2, ?3)",
+                    &params,
+                )?;
+            }
             Ok(())
         })
     }
@@ -8304,10 +8367,7 @@ impl OfflineReclaimFence {
 
     /// Revalidate ownership immediately before a physical-GC phase. A failed
     /// check retains the remaining candidates and any committed unlink intent.
-    pub fn verify(
-        &self,
-        store: &mut SqlMetadataStore<RusqliteEngine>,
-    ) -> Result<(), StoreError> {
+    pub fn verify(&self, store: &mut SqlMetadataStore<RusqliteEngine>) -> Result<(), StoreError> {
         use std::os::unix::fs::MetadataExt as _;
         let io = |error: std::io::Error| StoreError::Backend(error.to_string());
         if !matches!(
@@ -8320,7 +8380,11 @@ impl OfflineReclaimFence {
         }
         self.mount.verify(&self.root).map_err(StoreError::Backend)?;
         let root = self.root.symlink_metadata().map_err(io)?;
-        let named = self.root.join("meta.sqlite").symlink_metadata().map_err(io)?;
+        let named = self
+            .root
+            .join("meta.sqlite")
+            .symlink_metadata()
+            .map_err(io)?;
         let held = self.index.metadata().map_err(io)?;
         if !root.is_dir()
             || root.mode() & 0o077 != 0
@@ -8359,7 +8423,11 @@ impl OfflineReclaimFence {
             use rustix::fs::{Mode, OFlags};
             rustix::fs::open(
                 path,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
+                OFlags::RDONLY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::NOCTTY,
                 Mode::empty(),
             )
             .map(std::fs::File::from)
@@ -8408,8 +8476,10 @@ impl SqlMetadataStore<RusqliteEngine> {
     /// must already have reached a durable COMMIT before the bytes disappear.
     /// An in-memory or unjournaled database cannot provide that guarantee.
     pub fn ensure_physical_gc_ready(&mut self) -> Result<(), StoreError> {
-        if matches!(self.access, StoreAccess::Inspection { .. } | StoreAccess::Maintenance)
-            || !self.engine.conn.is_autocommit()
+        if matches!(
+            self.access,
+            StoreAccess::Inspection { .. } | StoreAccess::Maintenance
+        ) || !self.engine.conn.is_autocommit()
         {
             return Err(StoreError::Backend(
                 "physical GC requires independently committed metadata writes".into(),
@@ -8426,8 +8496,7 @@ impl SqlMetadataStore<RusqliteEngine> {
             .conn
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
             .map_err(sql)?;
-        if synchronous < 2
-            || !matches!(journal.as_str(), "wal" | "delete" | "truncate" | "persist")
+        if synchronous < 2 || !matches!(journal.as_str(), "wal" | "delete" | "truncate" | "persist")
         {
             return Err(StoreError::Backend(
                 "physical GC requires a durable journal and synchronous=FULL or EXTRA".into(),
@@ -8445,7 +8514,9 @@ impl SqlMetadataStore<RusqliteEngine> {
         self.ensure_physical_gc_ready()?;
         let gc = &receipt.gc;
         if gc.mode != "physical-blob-v1" {
-            return Err(StoreError::Corruption("invalid physical GC receipt mode".into()));
+            return Err(StoreError::Corruption(
+                "invalid physical GC receipt mode".into(),
+            ));
         }
         let seq = to_seq(gc.seq, "physical GC sequence")?;
         let planned = to_seq(gc.planned, "physical GC planned")?;
@@ -8453,7 +8524,10 @@ impl SqlMetadataStore<RusqliteEngine> {
         let skipped = to_seq(gc.skipped, "physical GC skipped")?;
         let detail = format!(
             "{{\"unlinked_files\":{},\"unlinked_bytes\":{},\"recovered_locations\":{},\"retired_locations\":{}}}",
-            gc.reclaimed, receipt.unlinked_bytes, receipt.recovered_locations, receipt.retired_locations,
+            gc.reclaimed,
+            receipt.unlinked_bytes,
+            receipt.recovered_locations,
+            receipt.retired_locations,
         );
         self.in_txn(|engine| {
             engine.execute(
@@ -8501,7 +8575,9 @@ impl SqlMetadataStore<RusqliteEngine> {
         let path = root.join("meta.sqlite");
         let named = path.symlink_metadata().map_err(io)?;
         if !named.is_file() || named.nlink() != 1 {
-            return Err(StoreError::Backend("expected an unaliased regular CAS index".into()).into());
+            return Err(
+                StoreError::Backend("expected an unaliased regular CAS index".into()).into(),
+            );
         }
         let index = OfflineReclaimFence::open_index(&path)?;
         let held = index.metadata().map_err(io)?;
@@ -8532,7 +8608,9 @@ impl SqlMetadataStore<RusqliteEngine> {
         .map_err(sql)?;
         let mut store = Self::existing(
             RusqliteEngine { conn },
-            StoreAccess::Reclamation { owner: std::sync::Arc::clone(&fence.owner) },
+            StoreAccess::Reclamation {
+                owner: std::sync::Arc::clone(&fence.owner),
+            },
         )?;
         store.intern_domain(crate::publication::AUTHORITY_DIGEST_DOMAIN);
         fence.term = store.authority_term_high_water(cluster)?;
@@ -8565,7 +8643,10 @@ impl SqlMetadataStore<RusqliteEngine> {
             "gc run --physical",
             seq,
             "committed",
-            &format!("actor={actor} cluster={cluster} term={} schema={SCHEMA_VERSION}", fence.term),
+            &format!(
+                "actor={actor} cluster={cluster} term={} schema={SCHEMA_VERSION}",
+                fence.term
+            ),
         )?;
         fence.verify(&mut store)?;
         Ok(value)
@@ -9207,47 +9288,81 @@ mod tests {
             std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = root.join("meta.sqlite");
             let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
-            writer.acquire_authority(&authority(1)).unwrap();
-            writer.engine.conn.pragma_update(None, "journal_mode", journal).unwrap();
+            // Reopening the offline owner interns only the coordinator's
+            // production domain. The generic test authority uses a different one.
+            let active = AuthorityRow {
+                digest: digest(crate::publication::AUTHORITY_DIGEST_DOMAIN, 1),
+                ..authority(1)
+            };
+            writer.acquire_authority(&active).unwrap();
+            writer
+                .engine
+                .conn
+                .pragma_update(None, "journal_mode", journal)
+                .unwrap();
             drop(writer);
             let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
-                root, "cluster-a", "test", |store, fence| {
+                root,
+                "cluster-a",
+                "test",
+                |store, fence| {
                     fence.verify(store)?;
+                    assert_eq!(store.active_authority()?.as_ref(), Some(&active));
                     assert!(MountLock::acquire(root).is_err());
                     let other = rusqlite::Connection::open(&path).unwrap();
                     other.busy_timeout(std::time::Duration::ZERO).unwrap();
                     assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "{journal}");
                     store.record_decision_receipt(
-                        "physical-gc-test", "durable-before-unlink", 1, "intent", "interruption fixture",
+                        "physical-gc-test",
+                        "durable-before-unlink",
+                        1,
+                        "intent",
+                        "interruption fixture",
                     )?;
                     assert!(store.engine.conn.is_autocommit());
                     fence.verify(store)?;
                     assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "{journal}");
                     assert!(
-                        other.query_row("SELECT COUNT(*) FROM decision_receipts", [], |row| {
-                            row.get::<_, i64>(0)
-                        }).is_err(),
+                        other
+                            .query_row("SELECT COUNT(*) FROM decision_receipts", [], |row| {
+                                row.get::<_, i64>(0)
+                            })
+                            .is_err(),
                         "exclusive ownership must also block a new reader in {journal}",
                     );
-                    Err(StoreError::Backend("interrupted after durable intent".into()))
+                    Err(StoreError::Backend(
+                        "interrupted after durable intent".into(),
+                    ))
                 },
             );
-            assert!(result.unwrap_err().to_string().contains("interrupted"));
+            assert_eq!(
+                result.unwrap_err(),
+                StoreError::Backend("interrupted after durable intent".into()),
+                "reclamation must reach the injected interruption in {journal}"
+            );
             // TRUNCATE/PERSIST may retain a cold rollback-journal file. A
             // writable reopen performs SQLite's normal recovery; the separate
             // read-only inspection contract deliberately refuses such journals.
-            let mut inspection = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+            let mut inspection =
+                SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
             assert_eq!(
-                inspection.query(
-                    "SELECT decision FROM decision_receipts WHERE kind='physical-gc-test'", &[],
-                ).unwrap(),
+                inspection
+                    .query(
+                        "SELECT decision FROM decision_receipts WHERE kind='physical-gc-test'",
+                        &[],
+                    )
+                    .unwrap(),
                 vec![vec![SqlValue::Text("intent".into())]],
                 "the error must not roll back the already durable intent in {journal}",
             );
             assert!(
-                inspection.query(
-                    "SELECT seq FROM decision_receipts WHERE kind='offline-maintenance'", &[],
-                ).unwrap().is_empty(),
+                inspection
+                    .query(
+                        "SELECT seq FROM decision_receipts WHERE kind='offline-maintenance'",
+                        &[],
+                    )
+                    .unwrap()
+                    .is_empty(),
                 "an interrupted command must not acquire a completed receipt",
             );
         }
@@ -9267,17 +9382,38 @@ mod tests {
         writer.engine.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert!(writer.ensure_physical_gc_ready().is_err());
         writer.engine.conn.execute_batch("ROLLBACK").unwrap();
-        writer.engine.conn.pragma_update(None, "synchronous", "NORMAL").unwrap();
+        writer
+            .engine
+            .conn
+            .pragma_update(None, "synchronous", "NORMAL")
+            .unwrap();
         assert!(writer.ensure_physical_gc_ready().is_err());
-        writer.engine.conn.pragma_update(None, "synchronous", "FULL").unwrap();
+        writer
+            .engine
+            .conn
+            .pragma_update(None, "synchronous", "FULL")
+            .unwrap();
         for journal in ["memory", "off"] {
-            writer.engine.conn.pragma_update(None, "journal_mode", journal).unwrap();
+            writer
+                .engine
+                .conn
+                .pragma_update(None, "journal_mode", journal)
+                .unwrap();
             assert!(writer.ensure_physical_gc_ready().is_err());
         }
-        writer.engine.conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer
+            .engine
+            .conn
+            .pragma_update(None, "journal_mode", "WAL")
+            .unwrap();
         drop(writer);
         let nested: Result<(), StoreError> = SqlMetadataStore::with_offline_maintenance(
-            dir.path(), "cluster-a", "test", "gc run", false, |store| {
+            dir.path(),
+            "cluster-a",
+            "test",
+            "gc run",
+            false,
+            |store| {
                 assert!(store.ensure_physical_gc_ready().is_err());
                 Ok(())
             },
@@ -9290,7 +9426,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn offline_reclamation_fences_namespace_authority_and_index_replacement() {
-        for fault in ["namespace", "authority", "index", "root", "mount"] {
+        for fault in ["namespace", "domain", "authority", "index", "root", "mount"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("cas");
             std::fs::create_dir(&root).unwrap();
@@ -9298,14 +9434,29 @@ mod tests {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
             let path = root.join("meta.sqlite");
             let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
-            writer.acquire_authority(&authority(1)).unwrap();
+            let mut active = authority(1);
+            if fault != "domain" {
+                active.digest = digest(crate::publication::AUTHORITY_DIGEST_DOMAIN, 1);
+            }
+            writer.acquire_authority(&active).unwrap();
             drop(writer);
-            let cluster = if fault == "namespace" { "wrong" } else { "cluster-a" };
+            let cluster = if fault == "namespace" {
+                "wrong"
+            } else {
+                "cluster-a"
+            };
+            let mut entered = false;
             let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
-                &root, cluster, "test", |store, fence| {
+                &root,
+                cluster,
+                "test",
+                |store, fence| {
                     assert_ne!(fault, "namespace", "a different namespace cannot enter GC");
+                    assert_ne!(fault, "domain", "an unknown authority cannot enter GC");
+                    fence.verify(store)?;
+                    entered = true;
                     match fault {
-                        "authority" => store.release_authority(&authority(1).digest)?,
+                        "authority" => store.release_authority(&active.digest)?,
                         "index" => {
                             std::fs::rename(&path, root.join("retained-index")).unwrap();
                             std::fs::write(&path, b"replaced index").unwrap();
@@ -9318,14 +9469,35 @@ mod tests {
                             let lock = root.join(crate::startup_reconciliation::MOUNT_LOCK);
                             std::fs::rename(&lock, root.join("retained-lock")).unwrap();
                             std::fs::write(&lock, b"replaced lock").unwrap();
-                            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+                            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))
+                                .unwrap();
                         }
                         _ => unreachable!(),
                     }
                     fence.verify(store)
                 },
             );
-            assert!(result.is_err(), "{fault} must fence further physical GC");
+            let error = result.unwrap_err();
+            assert_eq!(entered, !matches!(fault, "namespace" | "domain"), "{error}");
+            match fault {
+                "namespace" => {
+                    assert!(matches!(error, StoreError::AuthorityClusterMismatch { .. }))
+                }
+                "domain" => assert_eq!(
+                    error,
+                    StoreError::DomainNotInterned(active.digest.domain.into())
+                ),
+                _ => {
+                    let reason = match fault {
+                        "authority" => "physical GC database ownership or authority changed",
+                        "index" => "physical GC mount or metadata identity changed",
+                        "root" => "CAS root changed after mounting",
+                        "mount" => "CAS mount lock changed after mounting",
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(error, StoreError::Backend(reason.into()));
+                }
+            }
         }
     }
 
@@ -9340,11 +9512,19 @@ mod tests {
         let other_dir = tempfile::tempdir().unwrap();
         let mut other = SqlMetadataStore::open(
             RusqliteEngine::open(&other_dir.path().join("meta.sqlite")).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         let result: Result<(), StoreError> = SqlMetadataStore::with_offline_reclamation(
-            dir.path(), "local", "test", |store, fence| {
+            dir.path(),
+            "local",
+            "test",
+            |store, fence| {
                 assert!(
-                    fence.verify(&mut other).unwrap_err().to_string().contains("does not belong")
+                    fence
+                        .verify(&mut other)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("does not belong")
                 );
                 fence.verify(store)
             },
@@ -9370,20 +9550,34 @@ mod tests {
             recovered_locations: 1,
             retired_locations: 7,
         };
-        store.engine.conn.execute_batch(
-            "CREATE TRIGGER reject_physical_summary BEFORE INSERT ON decision_receipts
+        store
+            .engine
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER reject_physical_summary BEFORE INSERT ON decision_receipts
              WHEN NEW.kind = 'rabs-physical-gc-summary-v1'
              BEGIN SELECT RAISE(ABORT, 'injected history failure'); END",
-        ).unwrap();
+            )
+            .unwrap();
         assert!(store.record_physical_gc_receipt(&receipt).is_err());
         assert!(store.engine.conn.is_autocommit());
-        assert!(store.query("SELECT seq FROM gc_receipts", &[]).unwrap().is_empty());
-        store.engine.conn.execute_batch("DROP TRIGGER reject_physical_summary").unwrap();
+        assert!(
+            store
+                .query("SELECT seq FROM gc_receipts", &[])
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .engine
+            .conn
+            .execute_batch("DROP TRIGGER reject_physical_summary")
+            .unwrap();
         store.record_physical_gc_receipt(&receipt).unwrap();
         drop(store);
         let mut read = SqlMetadataStore::open_inspection(&path).unwrap();
         assert_eq!(
-            read.query("SELECT planned, reclaimed, skipped FROM gc_receipts", &[]).unwrap(),
+            read.query("SELECT planned, reclaimed, skipped FROM gc_receipts", &[])
+                .unwrap(),
             vec![vec![SqlValue::Int(3), SqlValue::Int(2), SqlValue::Int(1)]],
         );
         assert_eq!(
@@ -11584,6 +11778,119 @@ mod object_location_tests {
     #[test]
     fn atomic_record_matches_split_metadata_with_one_commit_reference() {
         atomic_record_reopen(RusqliteEngine::open);
+    }
+
+    #[test]
+    fn manifest_edges_commit_once_and_survive_reopen() {
+        let (_directory, mut store) = fixture();
+        let parent = object();
+        let mut children = Vec::new();
+        for byte in 0..32 {
+            children.push(TypedDigest {
+                bytes: [byte; 32],
+                ..object()
+            });
+        }
+        let edges = "SELECT parent_key, child_key, kind FROM object_edges ORDER BY child_key, kind";
+        store.add_object_edges(&parent, &[], "output").unwrap();
+        assert_eq!((store.engine.begins, store.engine.commits), (0, 0));
+        for child in &children {
+            store.add_object_edge(&parent, child, "output").unwrap();
+        }
+        assert_eq!((store.engine.begins, store.engine.commits), (32, 32));
+        let expected = store.query(edges, &[]).unwrap();
+        assert_eq!(expected.len(), 32);
+
+        let (batch_dir, mut batch) = fixture();
+        children.push(children[0].clone());
+        batch
+            .add_object_edges(&parent, &children, "output")
+            .unwrap();
+        assert_eq!((batch.engine.begins, batch.engine.commits), (1, 1));
+        drop(batch);
+        let mut reopened = SqlMetadataStore::open(
+            RusqliteEngine::open(&batch_dir.path().join("meta.sqlite")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reopened.query(edges, &[]).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_manifest_edge_rolls_back_the_batch_and_preserves_prior_edges() {
+        let (_directory, mut store) = fixture();
+        let parent = object();
+        let first = TypedDigest {
+            bytes: [1; 32],
+            ..object()
+        };
+        let second = TypedDigest {
+            bytes: [2; 32],
+            ..object()
+        };
+        store.add_object_edge(&parent, &first, "prior").unwrap();
+        store
+            .engine
+            .execute(
+                "CREATE TRIGGER refuse_second BEFORE INSERT ON object_edges \
+                 WHEN NEW.kind = 'batch' AND EXISTS (SELECT 1 FROM object_edges WHERE kind = 'batch') \
+                 BEGIN SELECT RAISE(ABORT, 'edge fault'); END",
+                &[],
+            )
+            .unwrap();
+        store.engine.reset_counts();
+        assert!(
+            store
+                .add_object_edges(&parent, &[first, second], "batch")
+                .is_err()
+        );
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 0));
+        assert_eq!(
+            store.query("SELECT kind FROM object_edges", &[]).unwrap(),
+            vec![vec![SqlValue::Text("prior".into())]]
+        );
+    }
+
+    #[test]
+    fn pack_members_commit_together_and_a_late_failure_leaves_no_partial_locations() {
+        let (_directory, mut store) = fixture();
+        let members: Vec<_> = (0..32_u8)
+            .map(|byte| {
+                let bytes = vec![byte; 32];
+                let id = digest_set(&bytes, DigestRequest::default(), None)
+                    .unwrap()
+                    .atp_content_id;
+                (id, bytes)
+            })
+            .collect();
+        let inputs: Vec<_> = members
+            .iter()
+            .map(|(id, bytes)| (id.clone(), bytes.as_slice()))
+            .collect();
+        let pack = crate::pack::build_pack(&inputs).unwrap();
+        let index = crate::pack::PackIndex::parse(&pack).unwrap();
+        let ids: Vec<_> = members.into_iter().map(|(id, _)| id).collect();
+        let register = |store: &mut dyn RabsMetadataStore, path| {
+            crate::pack::record_pack_member_locations(store, path, &index, &ids, true)
+        };
+        store
+            .engine
+            .execute(
+                "CREATE TRIGGER refuse_late BEFORE INSERT ON object_locations \
+                 WHEN NEW.store_path LIKE '/bad#%' AND (SELECT COUNT(*) FROM object_locations) = 31 \
+                 BEGIN SELECT RAISE(ABORT, 'pack fault'); END",
+                &[],
+            )
+            .unwrap();
+        assert!(register(&mut store, "/bad").is_err());
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 0));
+        assert_eq!(snapshot(&mut store).map(|rows| rows.len()), [0, 0]);
+        store.engine.reset_counts();
+        register(&mut store, "/good").unwrap();
+        assert_eq!((store.engine.begins, store.engine.commits), (1, 1));
+        assert_eq!(snapshot(&mut store).map(|rows| rows.len()), [32, 32]);
+        for id in ids {
+            assert!(store.object_durably_located(&id).unwrap());
+        }
     }
 
     #[test]
