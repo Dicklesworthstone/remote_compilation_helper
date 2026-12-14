@@ -3384,6 +3384,10 @@ impl FallbackDaemonServer {
                                 "reason": "success",
                                 "build_id": 42,
                             }),
+                            // rchd's admission reply always carries the committed
+                            // slot count; only a dry-run preview omits it. Without
+                            // it the client refuses a disk-budgeted command such
+                            // as `cargo check` before transfer (exit 103).
                             FallbackDaemonFixture::MockCompletedJob { .. } => json!({
                                 "worker": {
                                     "id": "mock-job-worker",
@@ -3391,6 +3395,7 @@ impl FallbackDaemonServer {
                                     "user": "fixture",
                                     "identity_file": "/unused/identity",
                                     "slots_available": 4,
+                                    "reserved_slots": 1,
                                     "speed_score": 90.0,
                                 },
                                 "reason": "success",
