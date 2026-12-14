@@ -838,7 +838,7 @@ fn main() {
                  Without an epoch, seeds are process-only. CLI values override environment settings.\n\
                  Compatible inputs may reuse local target state; Cargo still executes every time.\n\
                  RABS_REQUIRE_LANDLOCK=1 requires kernel and /usr/bin/setpriv support for the Landlock filesystem profile.\n\
-                 Required workers accept canonical commands only and disable private Cargo target seeds.\n\
+                 Required workers accept canonical commands only; private Cargo target seeds are isolated by policy.\n\
                  Leave this worker-only setting unset or use 0 for existing behavior; other values refuse startup.\n\
                  Local rabsd canonical commands are unaffected by this worker setting.\n\
                  Select output_transfer=ranges-v1 and artifact_transfer=files-v1 in session-ok\n\
@@ -1003,7 +1003,7 @@ fn main() {
             }
         }
     };
-    let target_cache = if target_cache_bytes == 0 || require_landlock {
+    let target_cache = if target_cache_bytes == 0 {
         None
     } else {
         let cache = match target_epoch.as_deref() {

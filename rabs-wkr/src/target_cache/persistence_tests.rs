@@ -31,6 +31,48 @@ fn generations(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn required_landlock_target_seeds_remain_isolated_after_reopen() {
+    let disk = private_directory("rabs-persistent-landlock-target-").unwrap();
+    let (source, _, _, _) = small_fixture();
+    let input = inputs(source.path(), &["lib.rs"]);
+    let ordinary = scope();
+    let required = ordinary.with_required_landlock(true);
+    let cache = persistent(disk.path(), 4096, "host-v1");
+    publish_landlock_scope_fixture(&cache, ordinary, &input, b"ordinary target");
+    drop(cache);
+
+    let cache = persistent(disk.path(), 4096, "host-v1");
+    for command in ["build", "check"] {
+        assert!(
+            landlock_scope_bytes(&cache, required, &input, command).is_none(),
+            "reopening ordinary state cannot admit it to a required-policy {command}"
+        );
+        assert_eq!(
+            landlock_scope_bytes(&cache, ordinary, &input, command).as_deref(),
+            Some(&b"ordinary target"[..]),
+            "existing ordinary exact and compatible seeds remain usable"
+        );
+    }
+    publish_landlock_scope_fixture(&cache, required, &input, b"landlock target");
+    drop(cache);
+
+    let cache = persistent(disk.path(), 4096, "host-v1");
+    assert_eq!(cache.state.lock().unwrap().entries.len(), 2);
+    for (selected, expected) in [
+        (ordinary, &b"ordinary target"[..]),
+        (required, &b"landlock target"[..]),
+    ] {
+        for command in ["build", "check"] {
+            assert_eq!(
+                landlock_scope_bytes(&cache, selected, &input, command).as_deref(),
+                Some(expected),
+                "{command} must restore only its own persisted policy"
+            );
+        }
+    }
+}
+
+#[test]
 fn completed_target_survives_reopen_with_private_inodes_and_exact_timestamps() {
     let disk = private_directory("rabs-persistent-target-").unwrap();
     let (source, plan, target, _) = small_fixture();

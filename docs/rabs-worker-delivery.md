@@ -685,10 +685,15 @@ and the required policy, not a successful-enforcement receipt for an attempt.
 
 This first profile supports canonical commands. Sparse dependency metadata,
 archive and closed-metadata sessions are not advertised or accepted by a
-required worker. Private Cargo target seeding and capture are also disabled,
-including when a target-cache byte budget is configured: existing seeds could
-contain build-script effects produced without this requirement. Verified
-immutable source and toolchain byte reuse remains available.
+required worker. With a target-cache byte budget configured, private Cargo
+target seeding and capture use a separate partition bound to the worker's
+required policy and the versioned `landlock-fs-abi3-v1` profile. Unrestricted
+seeds cannot satisfy required-policy requests, and required-policy seeds cannot
+satisfy unrestricted requests, through either exact or compatible Cargo lookup.
+The partition survives persistent-cache reopen. Existing unrestricted seeds
+keep their identities; changing the policy selects the corresponding partition.
+Each request still enters the required namespace and Landlock launcher before
+Cargo runs. Verified immutable source and toolchain byte reuse remains available.
 
 Rules follow the declared read-only and writable namespace roots, with explicit
 runtime, private proc/device and temporary-directory access. This adds a

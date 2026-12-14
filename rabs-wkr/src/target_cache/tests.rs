@@ -276,6 +276,130 @@ fn stage_small(
     (pending, plan, captured)
 }
 
+fn landlock_scope_attempt(
+    cache: &Arc<TargetCache>,
+    scope: TargetCacheScope,
+    input: &WorkspaceInputs,
+    command: &str,
+) -> (TargetAttempt, Option<PreparedArtifacts>, ArtifactPlan) {
+    let (request, plan) = cargo_request(command, &[]);
+    let spec = fixture_spec("landlock-policy");
+    let exact = target_key(scope, &request, input, &spec, &support(), &plan, 1).unwrap();
+    let compatible =
+        target_compatibility_key(scope, &request, input, &spec, &support(), &plan, 1).unwrap();
+    assert!(compatible.is_some());
+    let (attempt, restored) = cache
+        .acquire(
+            exact,
+            compatible,
+            input.clone(),
+            || PreparedArtifacts::new(plan.clone()),
+            1,
+            &|| false,
+        )
+        .unwrap();
+    (attempt, restored, plan)
+}
+
+fn publish_landlock_scope_fixture(
+    cache: &Arc<TargetCache>,
+    scope: TargetCacheScope,
+    input: &WorkspaceInputs,
+    bytes: &[u8],
+) {
+    // Exercise the production Cargo contract, snapshot and publication paths
+    // with identifiable fixture bytes. This is not native Landlock evidence.
+    let (attempt, restored, plan) = landlock_scope_attempt(cache, scope, input, "build");
+    assert!(restored.is_none(), "a different policy must start cold");
+    let target = PreparedArtifacts::new(plan).unwrap();
+    fs::create_dir_all(target.backing().join("debug/deps")).unwrap();
+    fs::write(target.backing().join("debug/deps/libapp.rmeta"), bytes).unwrap();
+    let report = concat!(
+        "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"lib\"]},",
+        "\"filenames\":[\"/__rabs/out/cargo/debug/deps/libapp.rmeta\"],\"executable\":null}\n",
+        "{\"reason\":\"build-finished\",\"success\":true}\n",
+    );
+    let captured = target
+        .capture_with_cargo_output(None, report.as_bytes(), || false)
+        .unwrap();
+    attempt
+        .stage(&target, &captured, &|| false)
+        .unwrap()
+        .unwrap()
+        .publish();
+}
+
+fn landlock_scope_bytes(
+    cache: &Arc<TargetCache>,
+    scope: TargetCacheScope,
+    input: &WorkspaceInputs,
+    command: &str,
+) -> Option<Vec<u8>> {
+    let (_, restored, _) = landlock_scope_attempt(cache, scope, input, command);
+    restored.map(|target| fs::read(target.backing().join("debug/deps/libapp.rmeta")).unwrap())
+}
+
+#[test]
+fn target_scope_binds_versioned_landlock_without_changing_ordinary_identity() {
+    let (source, plan, _, _) = small_fixture();
+    let input = inputs(source.path(), &["lib.rs"]);
+    let request = fixture_request();
+    let spec = fixture_spec("landlock-policy");
+    let ordinary = scope();
+    let required = ordinary.with_required_landlock(true);
+    assert_eq!(required.with_required_landlock(true), required);
+    assert_eq!(required.with_required_landlock(false), ordinary);
+    assert_eq!(ordinary.with_required_landlock(false), ordinary);
+    let ordinary_description =
+        target_key_description(ordinary, &request, &input, &spec, &support(), &plan, 1).unwrap();
+    assert!(ordinary_description.get("landlock_profile").is_none());
+    let mut required_description =
+        target_key_description(required, &request, &input, &spec, &support(), &plan, 1).unwrap();
+    assert_eq!(
+        required_description["landlock_profile"],
+        rabs_sandbox::landlock::PROFILE
+    );
+    required_description
+        .as_object_mut()
+        .unwrap()
+        .remove("landlock_profile");
+    assert_eq!(required_description, ordinary_description);
+}
+
+#[test]
+fn required_landlock_target_seeds_are_isolated_in_both_directions() {
+    let (source, _, _, _) = small_fixture();
+    let input = inputs(source.path(), &["lib.rs"]);
+    for first_required in [false, true] {
+        let cache = Arc::new(TargetCache::new(4096).unwrap());
+        let first = scope().with_required_landlock(first_required);
+        let other = scope().with_required_landlock(!first_required);
+        publish_landlock_scope_fixture(&cache, first, &input, b"first policy");
+        for command in ["build", "check"] {
+            assert!(
+                landlock_scope_bytes(&cache, other, &input, command).is_none(),
+                "{command} cannot restore an exact or compatible seed from another policy"
+            );
+            assert_eq!(
+                landlock_scope_bytes(&cache, first, &input, command).as_deref(),
+                Some(&b"first policy"[..]),
+                "same-policy {command} must retain useful target state"
+            );
+        }
+        publish_landlock_scope_fixture(&cache, other, &input, b"other policy");
+        for (selected, expected) in [(first, &b"first policy"[..]), (other, &b"other policy"[..])] {
+            for command in ["build", "check"] {
+                assert_eq!(
+                    landlock_scope_bytes(&cache, selected, &input, command).as_deref(),
+                    Some(expected),
+                    "coexisting {command} seeds must remain in their own policy"
+                );
+            }
+        }
+        assert_eq!(cache.state.lock().unwrap().entries.len(), 2);
+    }
+}
+
 #[test]
 fn target_key_binds_inputs_scope_toolchain_command_environment_and_grant() {
     let (source, plan, _, _) = small_fixture();

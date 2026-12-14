@@ -87,6 +87,24 @@ must have a verified uploaded workspace, captured toolchain, and an explicit
 Cargo artifact-report or Nextest complete-tree contract. Dependency-only execution and generic artifact
 requests keep their existing behavior.
 
+### Reuse targets with required Landlock confinement
+
+Workers configured with `RABS_REQUIRE_LANDLOCK=1` can retain private Cargo
+targets under the same byte and entry limits. Their exact and compatible Cargo
+keys include the worker-selected, versioned Landlock profile in addition to the
+authenticated connection scope and normal source, toolchain, environment and
+namespace identities. Required and unrestricted executions cannot seed each
+other, including after persistent-cache reopen. The ordinary-policy key format
+remains unchanged, so existing unrestricted seeds retain their normal reuse.
+
+The worker selects this partition from its actual execution requirement, not a
+request field. It still checks required support before acquisition and installs
+the required rules before launching Cargo. A seed supplies an independently
+owned private target tree; it does not skip Cargo, relax confinement, authorize
+result caching, or make sparse dependency execution eligible. See the
+[required worker profile](rabs-worker-delivery.md#require-landlock-for-canonical-worker-commands)
+for kernel and helper requirements.
+
 ### Retain private rustc incremental state
 
 Set `"incremental": true` in the canonical Cargo profile to run with
