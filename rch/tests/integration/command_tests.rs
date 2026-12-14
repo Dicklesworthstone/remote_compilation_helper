@@ -3230,6 +3230,8 @@ struct FallbackGateRun {
     stdout: String,
     stderr: String,
     local_cargo_ran: bool,
+    #[cfg(target_os = "linux")]
+    only_locked_metadata: bool,
     incidents: Vec<serde_json::Value>,
     job_leases: Vec<rch_common::job_identity::DurableJobLease>,
     lease_at_local_start: Option<rch_common::job_identity::DurableJobLease>,
@@ -3646,7 +3648,7 @@ fn run_isolated_exec_with_socket(
     std::fs::write(
         &cargo,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n\
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
              for lease in \"$RCH_STATE_HOME\"/job-leases/*.json; do\n\
                  [ -f \"$lease\" ] || continue\n\
                  while IFS= read -r line || [ -n \"$line\" ]; do\n\
@@ -3746,6 +3748,14 @@ fn run_isolated_exec_with_socket(
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         local_cargo_ran: sentinel.exists(),
+        #[cfg(target_os = "linux")]
+        only_locked_metadata: std::fs::read_to_string(&sentinel).is_ok_and(|calls| {
+            calls
+                == format!(
+                    "metadata --locked --format-version 1 --manifest-path {}\n",
+                    project.join("Cargo.toml").display()
+                )
+        }),
         incidents,
         job_leases,
         lease_at_local_start,
@@ -3986,7 +3996,10 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
     let after = now();
     assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
     assert_eq!(run.envelope()["outcome"], "completed", "{}", run.stderr);
-    assert!(!run.local_cargo_ran && !run.ssh_ran, "{}", run.stderr);
+    assert_eq!(run.envelope()["location"], "remote", "{}", run.stderr);
+    // Dependency discovery runs one read-only Cargo query. Compare the
+    // entire call log so a local build on either side cannot go unnoticed.
+    assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
     assert_eq!(run.corpus.lines().count(), 1, "{}", run.stderr);
     assert!(!run.corpus.contains("fixture-private-"));
     let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
