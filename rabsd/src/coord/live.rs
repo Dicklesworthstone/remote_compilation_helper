@@ -5633,7 +5633,7 @@ pub fn declare_coordinator_domains(store: &mut dyn RabsMetadataStore) {
 const MAX_LIVE_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Truthful encoding profile tag for `flate2` deflate-compressed CAS blobs.
-pub const DEFLATE_PROFILE_V1: &str = "deflate-v1";
+pub use rabs_cas::blob_store::DEFLATE_PROFILE_V1;
 
 fn encode_deflate_v1(
     logical: &[u8],
