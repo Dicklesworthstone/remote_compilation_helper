@@ -155,7 +155,7 @@ the two input modes cannot be mixed.
   flagging skew.
 - **Contain:** automatic — refused sessions stay refused (fail
   closed); no downgrade.
-- **Operate:** `rch doctor --fleet`; follow its remediation lines.
+- **Operate:** `rch doctor --fleet` (read-only; supports `--json`, `--fleet-manifest <PATH>`, `--fleet-timeout-ms <MS>`; exits `0` healthy, `1` partial failure, `2` incompatible; stale-pin checks remain on `rch rabs doctor`); follow its remediation lines.
 - **Evidence:** both hellos, the doctor report, deploy timeline.
 - **Recover:** upgrade the older side per the doctor; verify with a
   fresh doctor run.

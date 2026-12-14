@@ -1010,6 +1010,30 @@ CHECKS PERFORMED:
             conflicts_with_all = ["fix", "watch", "runbook"]
         )]
         runbook_list: bool,
+
+        /// Run read-only RABS schema/protocol compatibility diagnosis across the
+        /// fleet (bead R009). Mutually exclusive with mutating or reliability modes.
+        #[arg(
+            long,
+            conflicts_with_all = ["fix", "dry_run", "reliability", "watch", "runbook", "runbook_list"]
+        )]
+        fleet: bool,
+
+        /// Optional JSON manifest listing coordinator and peer endpoints to probe
+        /// read-only (Unix sockets, TCP endpoints, local binaries, or SSH workers).
+        /// Only meaningful with `--fleet`.
+        #[arg(long = "fleet-manifest", requires = "fleet", value_name = "PATH")]
+        fleet_manifest: Option<PathBuf>,
+
+        /// Per-peer read-only probe timeout in milliseconds for `--fleet`
+        /// (clamped to 100..=30000).
+        #[arg(
+            long = "fleet-timeout-ms",
+            requires = "fleet",
+            default_value = "3000",
+            value_name = "MS"
+        )]
+        fleet_timeout_ms: u64,
     },
 
     /// Verify remote compilation by running a self-test
@@ -2831,24 +2855,38 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 watch_snapshot,
                 runbook,
                 runbook_list,
+                fleet,
+                fleet_manifest,
+                fleet_timeout_ms,
             } => {
-                handle_doctor(
-                    fix,
-                    dry_run,
-                    reliability,
-                    check_schemas,
-                    strict,
-                    lenient,
-                    scope,
-                    watch,
-                    watch_interval,
-                    transitions_only,
-                    watch_snapshot,
-                    runbook,
-                    runbook_list,
-                    &ctx,
-                )
-                .await
+                if fleet {
+                    commands::fleet_compat_doctor::run_fleet_compat_doctor(
+                        &ctx,
+                        commands::fleet_compat_doctor::FleetDoctorOptions {
+                            manifest: fleet_manifest,
+                            timeout_ms: fleet_timeout_ms,
+                        },
+                    )
+                    .await
+                } else {
+                    handle_doctor(
+                        fix,
+                        dry_run,
+                        reliability,
+                        check_schemas,
+                        strict,
+                        lenient,
+                        scope,
+                        watch,
+                        watch_interval,
+                        transitions_only,
+                        watch_snapshot,
+                        runbook,
+                        runbook_list,
+                        &ctx,
+                    )
+                    .await
+                }
             }
             Commands::SelfTest {
                 action,
@@ -11669,6 +11707,32 @@ mod tests {
             ),
             "Expected doctor command with reliability lenient mode"
         );
+    }
+
+    #[test]
+    fn cli_parses_doctor_fleet_and_rejects_mutating_flags() {
+        let _guard = test_guard!();
+        let cli = Cli::try_parse_from(["rch", "doctor", "--fleet", "--fleet-timeout-ms", "500"])
+            .expect("rch doctor --fleet must parse");
+        match cli.command {
+            Some(Commands::Doctor {
+                fleet,
+                fleet_manifest,
+                fleet_timeout_ms,
+                fix,
+                ..
+            }) => {
+                assert!(fleet);
+                assert!(fleet_manifest.is_none());
+                assert_eq!(fleet_timeout_ms, 500);
+                assert!(!fix);
+            }
+            _ => fail_expected("Expected doctor --fleet command"),
+        }
+
+        // Read-only invariant: --fleet MUST reject --fix and --dry-run!
+        assert!(Cli::try_parse_from(["rch", "doctor", "--fleet", "--fix"]).is_err());
+        assert!(Cli::try_parse_from(["rch", "doctor", "--fleet", "--dry-run"]).is_err());
     }
 
     #[test]

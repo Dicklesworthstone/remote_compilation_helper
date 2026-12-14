@@ -770,6 +770,12 @@ fn main() {
         println!("{info}");
         return;
     }
+    if let Some(compat) =
+        rabs_protocol::compat_doctor::compat_info_for_args("rabs-wkr", std::env::args_os().skip(1))
+    {
+        println!("{compat}");
+        return;
+    }
     #[cfg(target_os = "linux")]
     rabs_wkr::root_admission::initialize_worker_launcher();
     // Preserve native path bytes for this operator mode. It owns no worker

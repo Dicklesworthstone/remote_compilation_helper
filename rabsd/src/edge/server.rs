@@ -785,6 +785,10 @@ async fn handle_connection(
             {
                 incident_on_lane(&limits.control, std::sync::Arc::clone(&incidents), value).await
             }
+            Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("compat-info") => {
+                rabs_protocol::compat_doctor::compat_info_json_for_tool("rabsd")
+                    .unwrap_or_else(|| refusal("compat-unavailable", "compat metadata unavailable"))
+            }
             Ok(value) if value.get("kind").and_then(|k| k.as_str()) == Some("status") => {
                 let remote = live
                     .as_ref()
@@ -1321,6 +1325,12 @@ async fn status_on_lane(
                     }),
                 };
                 status.insert("shadow".to_owned(), shadow_status);
+                if let Some(compat_raw) =
+                    rabs_protocol::compat_doctor::compat_info_json_for_tool("rabsd")
+                    && let Ok(compat_val) = serde_json::from_str::<serde_json::Value>(&compat_raw)
+                {
+                    status.insert("compat".to_owned(), compat_val);
+                }
                 status.insert(
                     "prepared_jobs".to_owned(),
                     prepared_operations.map_or(serde_json::Value::Null, |store| {

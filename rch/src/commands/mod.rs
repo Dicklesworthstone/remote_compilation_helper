@@ -15,6 +15,7 @@ mod config_doctor;
 mod config_init;
 pub mod convergence;
 pub(crate) mod daemon;
+pub mod fleet_compat_doctor;
 pub mod footprints;
 mod helpers;
 pub(crate) mod hook;

@@ -699,6 +699,12 @@ fn main() {
         println!("{info}");
         return;
     }
+    if let Some(compat) =
+        rabs_protocol::compat_doctor::compat_info_for_args("rabsd", std::env::args_os().skip(1))
+    {
+        println!("{compat}");
+        return;
+    }
     let boot_started_at = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {

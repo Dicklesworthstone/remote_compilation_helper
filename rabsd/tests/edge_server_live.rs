@@ -506,3 +506,78 @@ fn stale_socket_takeover_and_live_daemon_refusal() {
     let (code, _) = terminate(&mut daemon);
     assert_eq!(code, 0);
 }
+
+#[test]
+fn compat_info_is_read_only_and_matches_cli_flag() {
+    let dir = socket_test_dir();
+    let socket = dir.path().join("rabsd.sock");
+    let marker = dir.path().join("rabsd.boot");
+    let state_dir = marker.with_extension("state");
+    let mut daemon = spawn_daemon(&socket, &marker);
+    wait_for_socket(&socket);
+
+    // Snapshot state_dir entries + lengths before probing compat-info.
+    let snapshot_dir = |root: &std::path::Path| -> Vec<(String, u64)> {
+        let mut entries: Vec<(String, u64)> = std::fs::read_dir(root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| {
+                let len = e.metadata().map_or(0, |m| m.len());
+                (e.file_name().to_string_lossy().into_owned(), len)
+            })
+            .collect();
+        entries.sort();
+        entries
+    };
+    let before = snapshot_dir(&state_dir);
+
+    let mut stream = connect(&socket);
+    assert!(handshake(&mut stream).contains("\"kind\":\"hello-ok\""));
+    send_line(&mut stream, r#"{"kind":"compat-info"}"#);
+    let compat_reply = read_line(&mut stream);
+
+    let wire_compat: serde_json::Value = serde_json::from_str(&compat_reply).unwrap();
+    assert_eq!(wire_compat["kind"], "compat-info");
+    assert_eq!(wire_compat["tool"], "rabsd");
+    assert_eq!(
+        wire_compat["schema_fingerprint"].as_u64(),
+        Some(rabs_protocol::schema_registry::registry_fingerprint())
+    );
+    assert_eq!(
+        wire_compat["wrapper_contract"].as_u64(),
+        Some(u64::from(
+            rabs_protocol::compat_doctor::CURRENT_WRAPPER_CONTRACT
+        ))
+    );
+
+    // Read-only guarantee: state_dir is completely unchanged by the compat-info probe.
+    let after_compat = snapshot_dir(&state_dir);
+    assert_eq!(
+        before, after_compat,
+        "compat-info probe must not mutate daemon state"
+    );
+
+    // status reply also exposes embedded `compat` matching compat-info.
+    send_line(&mut stream, r#"{"kind":"status"}"#);
+    let status_reply = read_line(&mut stream);
+    let status: serde_json::Value = serde_json::from_str(&status_reply).unwrap();
+    assert_eq!(status["compat"], wire_compat);
+
+    // Standalone CLI `--compat-info` matches the wire payload with zero daemon/service effects.
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_rabsd"))
+        .arg("--compat-info")
+        .output()
+        .expect("run rabsd --compat-info");
+    assert!(cli_out.status.success());
+    let cli_compat: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(cli_compat, wire_compat);
+
+    // Neither probe wrote incident-journal or shadow-receipt artifacts.
+    assert!(!state_dir.join("incidents.ndjson").exists());
+    assert!(!state_dir.join("shadow-receipts.ndjson").exists());
+
+    let (code, _) = terminate(&mut daemon);
+    assert_eq!(code, 0);
+}

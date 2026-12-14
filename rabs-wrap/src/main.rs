@@ -1622,6 +1622,12 @@ fn main() {
         println!("{info}");
         return;
     }
+    if let Some(compat) =
+        rabs_protocol::compat_doctor::compat_info_for_args("rabs-wrap", std::env::args_os().skip(1))
+    {
+        println!("{compat}");
+        return;
+    }
     supervision::run_if_guard();
     let Some(invocation) = invocation(std::env::args_os(), |kind| {
         let (primary, sidecar) = match kind {
