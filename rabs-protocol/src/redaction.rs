@@ -66,15 +66,27 @@ const SECRET_NAME_FRAGMENTS: &[&str] = &[
     "COOKIE",
 ];
 
-fn ascii_upper(s: &str) -> String {
-    s.chars().map(|c| c.to_ascii_uppercase()).collect()
+fn normalize_key(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect()
 }
 
 /// Classify an environment-variable (or flag) NAME.
+///
+/// Hyphens are normalized to underscores so CLI flag names like `--api-key`,
+/// `--private-key`, `--access-key`, and `--session-key` match the same
+/// secret fragments as their `API_KEY` / `PRIVATE_KEY` env-var equivalents.
 #[must_use]
 pub fn classify_env_key(name: &str) -> DataClass {
-    let upper = ascii_upper(name);
-    if SECRET_NAME_FRAGMENTS.iter().any(|f| upper.contains(f)) {
+    let normalized = normalize_key(name);
+    if SECRET_NAME_FRAGMENTS.iter().any(|f| normalized.contains(f)) {
         DataClass::SecretSensitive
     } else {
         DataClass::Public
@@ -240,6 +252,9 @@ mod tests {
             "--token=tok_live_abcdef",
             "--registry-token",
             "tok_live_zzz",
+            "--api-key=key_live_111",
+            "--private-key",
+            "priv_live_222",
             "--jobs=4",
         ];
         let out = redact_argv(&argv);
@@ -253,10 +268,19 @@ mod tests {
             "following value leaked: {joined}"
         );
         assert!(
+            !joined.contains("key_live_111"),
+            "hyphenated inline key leaked: {joined}"
+        );
+        assert!(
+            !joined.contains("priv_live_222"),
+            "hyphenated following key leaked: {joined}"
+        );
+        assert!(
             joined.contains("--jobs=4"),
             "non-secret flag mangled: {joined}"
         );
         assert!(joined.contains("--token=[REDACTED:secret]"));
+        assert!(joined.contains("--api-key=[REDACTED:secret]"));
     }
 
     #[test]
