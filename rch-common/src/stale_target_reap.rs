@@ -6793,8 +6793,14 @@ esac
         symlink(&child, &alias).unwrap();
         let roots = [&parent, &sibling, &literal, &child, &alias]
             .map(|path| path.to_str().unwrap().to_owned());
+        let script = retained.join("inventory.sh");
+        std::fs::write(
+            &script,
+            enumerate_targets_command_for_roots(&roots).unwrap(),
+        )
+        .unwrap();
         let output = Command::new("sh")
-            .args(["-c", &enumerate_targets_command_for_roots(&roots).unwrap()])
+            .arg(&script)
             .env("TMPDIR", &temporary)
             .env("RCH_WKR_BIN", retained.join("absent-worker"))
             .env("__gc_seen", format!("\n{}\n", literal.display()))
