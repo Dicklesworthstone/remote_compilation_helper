@@ -1,6 +1,8 @@
 //! True E2E Tests: Performance & Timing Budget Verification
 //!
-//! Tests that verify RCH meets its strict performance budgets as documented in AGENTS.md.
+//! Classifier timing, SSH connection latency and a strict delivery pilot.
+//! The selector and overhead targets require separate daemon and paired build
+//! measurements. Neither a connection nor a single delivery proves them.
 //!
 //! # Timing Budgets
 //!
@@ -398,30 +400,28 @@ async fn test_hook_classification_complex_commands() {
 }
 
 // =============================================================================
-// Worker Selection Performance Tests
+// Worker connection performance
 // =============================================================================
 
-/// Test: Worker selection timing must be <10ms
-///
-/// Measures time to select a worker from the pool (requires real workers).
+/// Check the SSH transport against its configured connection timeout.
 #[tokio::test]
-async fn test_worker_selection_timing() {
-    let logger = TestLoggerBuilder::new("test_worker_selection_timing")
+async fn test_worker_ssh_connection_timing() {
+    let logger = TestLoggerBuilder::new("test_worker_ssh_connection_timing")
         .print_realtime(true)
         .build();
 
     logger.log_with_context(
         LogLevel::Info,
         LogSource::Custom("performance".to_string()),
-        "Starting worker selection timing test",
+        "Starting SSH connection timing test",
         vec![
             ("phase".to_string(), "setup".to_string()),
             (
-                "budget_us".to_string(),
+                "separate_selector_budget_us".to_string(),
                 WORKER_SELECTION_BUDGET_US.to_string(),
             ),
             (
-                "panic_us".to_string(),
+                "separate_selector_panic_us".to_string(),
                 WORKER_SELECTION_PANIC_US.to_string(),
             ),
         ],
@@ -437,7 +437,7 @@ async fn test_worker_selection_timing() {
         return;
     };
 
-    // Test SSH connection establishment time (this is part of "worker selection")
+    // This goes directly to an already chosen worker.
     let iterations = 10;
     let mut samples = Vec::with_capacity(iterations);
     let mut failures = Vec::new();
@@ -487,7 +487,7 @@ async fn test_worker_selection_timing() {
 
     assert!(
         failures.is_empty(),
-        "SSH connection failed during worker selection timing for worker {} ({}/{iterations} failed): {}",
+        "SSH connection failed during connection timing for worker {} ({}/{iterations} failed): {}",
         worker_entry.id,
         failures.len(),
         failures.join("; ")
@@ -527,8 +527,136 @@ async fn test_worker_selection_timing() {
         stats.p95_us
     );
 
-    logger.info("Worker selection timing test completed");
+    logger.info("SSH connection timing test completed");
     logger.print_summary();
+}
+
+/// Run on a dispatcher with RCH_WORKER set to a dedicated Linux worker.
+/// A refused run or missing output fails this pilot. It never falls back to
+/// manual SSH, and its intentional failures are not successful build samples.
+#[test]
+#[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
+fn strict_remote_delivery() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::Value;
+    use std::process::Command;
+
+    let worker = std::env::var("RCH_WORKER").context("select a live RCH_WORKER")?;
+    ensure!(
+        !worker.is_empty() && !worker.contains(','),
+        "pin one worker"
+    );
+    for key in ["RCH_MOCK_SSH", "RCH_TEST_MODE"] {
+        ensure!(std::env::var_os(key).is_none(), "unset {key} for live work");
+    }
+
+    for exit in [0, 17, 120] {
+        let project = crate::isolated_fixture("hello_world");
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let directory = format!("report-{nonce}");
+        let report = project.join(&directory).join("argv");
+        ensure!(!report.try_exists()?, "stale output for {nonce}");
+        let code = exit.to_string();
+        let args = [
+            "--rch-probe",
+            &nonce,
+            &code,
+            "--help-json",
+            "--capabilities",
+            "--format",
+            "toon",
+            "two words",
+        ];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        command
+            .current_dir(&*project)
+            .args(["--json", "exec", "--worker", &worker, "--require-remote"])
+            .args(["--job", "--result-dir", &directory, "--"])
+            .args(["cargo", "run", "--quiet", "--offline", "-j", "1", "--"])
+            .args(args);
+        let started = Instant::now();
+        let output = command.output()?;
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(exit),
+            "{nonce}: {:?} {stdout} {stderr}",
+            output.status
+        );
+        let marker = format!("rch-probe {nonce}");
+        ensure!(
+            stdout.lines().filter(|line| *line == marker).count() == 1,
+            "expected one start for {nonce}: {stdout} {stderr}"
+        );
+        let receipt: Value =
+            serde_json::from_str(stdout.lines().last().context("missing receipt")?)?;
+        let admission = &receipt["admission"];
+        ensure!(
+            receipt["location"] == "remote"
+                && receipt["outcome"] == "completed"
+                && receipt["remote_exit_code"] == exit
+                && receipt["worker_id"] == worker
+                && receipt["remote_attempts"] == 1
+                && admission["worker_id"] == worker
+                && admission["strict_remote"] == true
+                && admission["terminal_acknowledged"] == true,
+            "unconfirmed delivery for {nonce}: {receipt}"
+        );
+        let delivered = std::fs::read(&report)?;
+        let elapsed = started.elapsed();
+        let expected = format!("{}\0", args.join("\0"));
+        ensure!(
+            delivered == expected.as_bytes(),
+            "stale or changed argv for {nonce}"
+        );
+        let result = &receipt["result_dirs"][0];
+        ensure!(
+            result["path"] == directory
+                && result["status"] == "ok"
+                && result["files"].as_u64().is_some_and(|n| n > 0)
+                && result["bytes"].as_u64().is_some_and(|n| n > 0)
+                && receipt["transfer"]["download_files"] == result["files"]
+                && receipt["transfer"]["download_bytes"] == result["bytes"],
+            "inconsistent result transfer for {nonce}: {receipt}"
+        );
+        let wrapper = admission["local_wrapper_id"]
+            .as_str()
+            .context("missing wrapper")?;
+        let build = admission["remote_build_id"]
+            .as_str()
+            .context("missing build")?
+            .parse::<u64>()?;
+        let total = receipt["duration_ms"]
+            .as_u64()
+            .context("missing duration")?;
+        ensure!(receipt["timing"]["total"] == total && u128::from(total) <= elapsed.as_millis());
+        eprintln!(
+            "nonce={nonce} worker={worker} wrapper={wrapper} build={build} exit={exit} delivered_us={} receipt={receipt}",
+            elapsed.as_micros()
+        );
+
+        let attach = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .current_dir(&*project)
+            .args(["--json", "jobs", "attach", wrapper, "--timeout-secs", "5"])
+            .output()?;
+        ensure!(
+            attach.status.success(),
+            "attach {wrapper}: {}",
+            String::from_utf8_lossy(&attach.stderr)
+        );
+        let attached: Value = serde_json::from_slice(&attach.stdout)?;
+        let job = attached.get("data").unwrap_or(&attached);
+        ensure!(
+            build > 0
+                && job["identity"]["local_wrapper_id"] == wrapper
+                && job["identity"]["remote_build_id"] == build
+                && job["terminal_acknowledged"] == true
+                && job["status"] == "completed"
+                && job["exit_code"] == exit,
+            "wrong terminal job for {nonce}: {job}"
+        );
+    }
+    Ok(())
 }
 
 // =============================================================================
