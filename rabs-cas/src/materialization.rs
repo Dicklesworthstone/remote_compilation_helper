@@ -1129,7 +1129,7 @@ pub enum QuarantineEscalationOutcome {
 /// Report emitted by [`scrub_and_repair_locations`] (bead H023; R004 `verify`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScrubReport {
-    /// Total non-quarantined raw locations inspected.
+    /// Total non-quarantined locations inspected, including encoded copies.
     pub scanned_locations: usize,
     /// Locations whose on-disk bytes matched their declared object digest.
     pub healthy_locations: usize,
@@ -1143,7 +1143,95 @@ pub struct ScrubReport {
     pub escalated_logical_objects: Vec<String>,
 }
 
-/// List durable quarantine rows, optionally filtered by [`QuarantineScope`].
+/// Limits for one background scrub pass. Oversized replica sets are reported
+/// and skipped, never mistaken for a complete inventory of an object.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrubLimits {
+    pub max_objects: usize,
+    pub max_replicas: usize,
+    pub max_bytes: u64,
+}
+
+/// Progress through the ordered object index. The owner may persist
+/// `next_object_key` after the pass; `None` means the end of this sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrubBatchReport {
+    pub scrub: ScrubReport,
+    pub next_object_key: Option<String>,
+    pub inspected_objects: usize,
+    pub deferred_objects: usize,
+    pub scanned_bytes: u64,
+    /// Conservative byte reservation for the metadata store's synchronous
+    /// repair-proof rereads, separate from the instrumented streamed bytes.
+    /// The sum of these fields never exceeds the pass's `max_bytes`. A proof
+    /// transaction already admitted may finish after cancellation is requested.
+    pub proof_read_bytes_reserved: u64,
+    pub repaired_bytes: u64,
+    pub interrupted: bool,
+}
+
+struct ScrubReadBudget<'a> {
+    remaining: u64,
+    scanned: u64,
+    proof_read_bytes_reserved: u64,
+    repaired: u64,
+    interrupted: bool,
+    keep_running: &'a dyn Fn() -> bool,
+}
+
+impl<'a> ScrubReadBudget<'a> {
+    fn new(remaining: u64, keep_running: &'a dyn Fn() -> bool) -> Self {
+        Self {
+            remaining,
+            scanned: 0,
+            proof_read_bytes_reserved: 0,
+            repaired: 0,
+            interrupted: false,
+            keep_running,
+        }
+    }
+
+    fn checkpoint(&mut self) -> bool {
+        if !(self.keep_running)() {
+            self.interrupted = true;
+            return false;
+        }
+        true
+    }
+
+    fn reserve_proof_reads(&mut self, bytes: u64) -> bool {
+        if !self.checkpoint() || bytes > self.remaining {
+            self.interrupted = true;
+            return false;
+        }
+        self.remaining -= bytes;
+        self.proof_read_bytes_reserved += bytes;
+        true
+    }
+
+    fn read(&mut self, reader: &mut impl Read, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || !(self.keep_running)() {
+            self.interrupted = true;
+            return Err(std::io::Error::other("scrub budget exhausted or cancelled"));
+        }
+        let limit = usize::try_from(self.remaining)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let count = reader.read(&mut bytes[..limit])?;
+        self.remaining -= count as u64;
+        self.scanned += count as u64;
+        Ok(count)
+    }
+}
+
+// verify_quarantine_repair may reverify after advancing a changed receipt's
+// incident, and release_quarantine_with_receipt independently verifies again.
+// All three reads must fit before admitting that synchronous proof phase.
+const MAX_REPAIR_PROOF_READS: u64 = 3;
+
+/// List scoped quarantines and legacy physical-copy holds, optionally filtered
+/// by [`QuarantineScope`]. Reading a flag-only hold never creates an incident;
+/// only successful byte verification may adopt it into the repair lifecycle.
 ///
 /// # Errors
 /// Store errors from querying `quarantines`.
@@ -1151,7 +1239,7 @@ pub fn list_quarantines(
     store: &mut dyn RabsMetadataStore,
     scope_filter: Option<QuarantineScope>,
 ) -> Result<Vec<QuarantineRow>, StoreError> {
-    let rows = match scope_filter {
+    let mut rows = match scope_filter {
         Some(scope) => store.query(
             "SELECT scope, subject, reason FROM quarantines \
              WHERE scope = ?1 ORDER BY scope, subject",
@@ -1162,6 +1250,17 @@ pub fn list_quarantines(
             &[],
         )?,
     };
+    if scope_filter.is_none_or(|scope| scope == QuarantineScope::Location) {
+        rows.extend(store.query(
+            "SELECT 'location', locations.store_path, ?1 FROM object_locations AS locations \
+             WHERE locations.quarantined != 0 AND NOT EXISTS \
+             (SELECT 1 FROM quarantines WHERE scope = 'location' \
+              AND subject = locations.store_path) GROUP BY locations.store_path",
+            &[SqlValue::Text(
+                crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON.to_owned(),
+            )],
+        )?);
+    }
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let [
@@ -1181,6 +1280,9 @@ pub fn list_quarantines(
             reason: reason.clone(),
         });
     }
+    out.sort_by(|left, right| {
+        (left.scope.as_str(), &left.subject).cmp(&(right.scope.as_str(), &right.subject))
+    });
     Ok(out)
 }
 
@@ -1201,6 +1303,21 @@ pub fn inspect_quarantine(
         ],
     )?;
     let Some(first) = rows.first() else {
+        if scope == QuarantineScope::Location
+            && !store
+                .query(
+                    "SELECT 1 FROM object_locations \
+                     WHERE store_path = ?1 AND quarantined != 0 LIMIT 1",
+                    &[SqlValue::Text(subject.to_owned())],
+                )?
+                .is_empty()
+        {
+            return Ok(Some(QuarantineRow {
+                scope,
+                subject: subject.to_owned(),
+                reason: crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON.to_owned(),
+            }));
+        }
         return Ok(None);
     };
     let [SqlValue::Text(reason)] = first.as_slice() else {
@@ -1229,8 +1346,22 @@ fn verify_location_matches_object_key(
     encoding: &str,
     expected_object_key: &str,
 ) -> bool {
+    verify_location_with_budget(
+        path,
+        encoding,
+        expected_object_key,
+        &mut ScrubReadBudget::new(u64::MAX, &|| true),
+    )
+}
+
+fn verify_location_with_budget(
+    path: &str,
+    encoding: &str,
+    expected_object_key: &str,
+    budget: &mut ScrubReadBudget<'_>,
+) -> bool {
     if encoding == RAW_PROFILE_V1 {
-        return verify_file_matches_object_key(path, expected_object_key);
+        return verify_file_with_budget(path, expected_object_key, budget);
     }
     if encoding == crate::pack::PACK_PROFILE_V1 {
         let Some((pack_path, offset_str)) = path.rsplit_once('#') else {
@@ -1264,15 +1395,17 @@ fn verify_location_matches_object_key(
             return false;
         };
         let mut pack_bytes = Vec::new();
-        // Bound pack read against unbounded disk growth (128 MiB cap).
-        if file
-            .by_ref()
-            .take((128 << 20) + 1)
-            .read_to_end(&mut pack_bytes)
-            .is_err()
-            || pack_bytes.len() > (128 << 20)
-        {
-            return false;
+        let mut buffer = [0_u8; 64 * 1024];
+        // Bound both allocation and IO, including when a file grows during
+        // verification. Cancellation is not a checksum mismatch.
+        loop {
+            match budget.read(&mut file, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) if pack_bytes.len() + count <= (128 << 20) => {
+                    pack_bytes.extend_from_slice(&buffer[..count]);
+                }
+                _ => return false,
+            }
         }
         let Ok(index) = crate::pack::PackIndex::parse(&pack_bytes) else {
             return false;
@@ -1291,7 +1424,7 @@ fn verify_location_matches_object_key(
         return crate::digest_set::digest_set(member, DigestRequest::default(), None)
             .is_ok_and(|set| digest_key(&set.atp_content_id) == expected_object_key);
     }
-    verify_encoded_file_matches_layout(path, encoding, expected_object_key)
+    verify_encoded_file_matches_layout(path, encoding, expected_object_key, budget)
 }
 
 /// Verify an H030 encoded representation file (`<logical_hex>.<profile>.<encoded_hex>`)
@@ -1302,6 +1435,7 @@ fn verify_encoded_file_matches_layout(
     path: &str,
     encoding: &str,
     expected_object_key: &str,
+    budget: &mut ScrubReadBudget<'_>,
 ) -> bool {
     use sha2::{Digest as _, Sha256};
 
@@ -1337,7 +1471,7 @@ fn verify_encoded_file_matches_layout(
     hasher.update(domain.as_bytes());
     let mut buf = [0_u8; 64 * 1024];
     loop {
-        match file.read(&mut buf) {
+        match budget.read(&mut file, &mut buf) {
             Ok(0) => break,
             Ok(n) => hasher.update(&buf[..n]),
             Err(_) => return false,
@@ -1351,13 +1485,25 @@ fn verify_encoded_file_matches_layout(
 /// Stream a raw replica and compare its ATP content key. Missing, unreadable
 /// and non-regular files fail verification without changing any metadata.
 pub fn verify_file_matches_object_key(path: &str, expected_object_key: &str) -> bool {
+    verify_file_with_budget(
+        path,
+        expected_object_key,
+        &mut ScrubReadBudget::new(u64::MAX, &|| true),
+    )
+}
+
+fn verify_file_with_budget(
+    path: &str,
+    expected_object_key: &str,
+    budget: &mut ScrubReadBudget<'_>,
+) -> bool {
     let Ok(mut file) = open_cas_copy(path) else {
         return false;
     };
     let mut writer = StreamingObjectWriter::new(DigestRequest::default(), None);
     let mut buf = [0_u8; 64 * 1024];
     loop {
-        match file.read(&mut buf) {
+        match budget.read(&mut file, &mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if writer.write(&buf[..n]).is_err() {
@@ -1469,117 +1615,471 @@ pub fn scrub_and_repair_locations(
     let mut report = ScrubReport::default();
 
     // Group non-quarantined locations by object_key so we can cross-check replicas.
-    let mut by_object: std::collections::BTreeMap<String, Vec<(String, String)>> =
+    let mut by_object: std::collections::BTreeMap<String, Vec<(String, String, bool)>> =
         std::collections::BTreeMap::new();
     for row in rows {
         if !row.quarantined {
-            by_object
-                .entry(row.object_key)
-                .or_default()
-                .push((row.store_path, row.encoding));
+            by_object.entry(row.object_key).or_default().push((
+                row.store_path,
+                row.encoding,
+                false,
+            ));
         }
     }
 
     let mut receipt_seq = seq.max(1);
+    let mut budget = ScrubReadBudget::new(u64::MAX, &|| true);
     for (object_key, entries) in by_object {
-        let mut healthy_raw_paths = Vec::new();
-        let mut healthy_any = false;
-        let mut corrupt_entries = Vec::new();
-        for (path, encoding) in &entries {
-            report.scanned_locations += 1;
-            if verify_location_matches_object_key(path, encoding, &object_key) {
-                report.healthy_locations += 1;
-                healthy_any = true;
-                if encoding == RAW_PROFILE_V1 {
-                    healthy_raw_paths.push(path.clone());
-                }
-            } else {
-                corrupt_entries.push((path.clone(), encoding.clone()));
-            }
-        }
-
-        if corrupt_entries.is_empty() {
-            continue;
-        }
-
-        for (bad_path, _) in &corrupt_entries {
-            store.add_quarantine(
-                QuarantineScope::Location,
-                bad_path,
-                "scrub-checksum-mismatch",
-            )?;
-            store.record_decision_receipt(
-                QUARANTINE_RECEIPT_KIND,
-                bad_path,
-                receipt_seq,
-                "quarantine-location",
-                "scrub-checksum-mismatch",
-            )?;
-            receipt_seq = receipt_seq.saturating_add(1);
-            report.quarantined_locations.push(bad_path.clone());
-        }
-
-        if let Some(donor) = healthy_raw_paths.first() {
-            // Repair corrupt raw replicas from a verified raw donor replica.
-            // Never overwrite a shared pack file in place with a single member.
-            for (bad_path, bad_encoding) in &corrupt_entries {
-                if bad_encoding != RAW_PROFILE_V1 {
-                    continue;
-                }
-                if store
-                    .query(
-                        "SELECT 1 FROM object_locations WHERE store_path = ?1 LIMIT 2",
-                        &[SqlValue::Text(bad_path.clone())],
-                    )?
-                    .len()
-                    != 1
-                {
-                    continue;
-                }
-                let bad_dest = Path::new(bad_path);
-                let Some(parent) = bad_dest.parent() else {
-                    continue;
-                };
-                let staging = staging_path(parent, bad_dest);
-                if std::fs::copy(donor, &staging).is_ok()
-                    && verify_file_matches_object_key(&staging.to_string_lossy(), &object_key)
-                    && std::fs::rename(&staging, bad_dest).is_ok()
-                {
-                    let repair_id =
-                        store.verify_quarantine_repair(QuarantineScope::Location, bad_path)?;
-                    if store.release_quarantine_with_receipt(
-                        QuarantineScope::Location,
-                        bad_path,
-                        &repair_id,
-                        receipt_seq,
-                    )? {
-                        report.repaired_locations.push(bad_path.clone());
-                    }
-                    receipt_seq = receipt_seq.saturating_add(1);
-                } else {
-                    let _ = std::fs::remove_file(&staging);
-                }
-            }
-        } else if !healthy_any {
-            // All replicas of this object are corrupt: escalate to LogicalObject.
-            store.add_quarantine(
-                QuarantineScope::LogicalObject,
-                &object_key,
-                "scrub-all-replicas-corrupt",
-            )?;
-            store.record_decision_receipt(
-                QUARANTINE_RECEIPT_KIND,
-                &object_key,
-                receipt_seq,
-                "escalate-logical-object",
-                "scrub-all-replicas-corrupt",
-            )?;
-            receipt_seq = receipt_seq.saturating_add(1);
-            report.escalated_logical_objects.push(object_key);
-        }
+        scrub_object_locations(
+            store,
+            &object_key,
+            &entries,
+            &mut receipt_seq,
+            &mut report,
+            &mut budget,
+            0, // Explicit operator sweep has no read-byte bound.
+        )?;
     }
 
     Ok(report)
+}
+
+/// Scrub a bounded page through the object index under the caller's exclusive
+/// maintenance ownership. All replicas of an object must fit the inventory
+/// bound and be checked before a checksum failure can escalate. Only physical
+/// paths inside `root` are admitted; external replicas remain an operator job.
+///
+/// The callback is checked between reads and before metadata changes. A byte,
+/// time or cancellation stop never becomes evidence of corruption. The caller
+/// must keep the store mount and authority stable through this function.
+///
+/// # Errors
+/// Invalid limits, malformed metadata, or failed quarantine/repair writes.
+pub fn scrub_and_repair_batch(
+    store: &mut dyn RabsMetadataStore,
+    root: &Path,
+    seq: u64,
+    after_object_key: Option<&str>,
+    limits: ScrubLimits,
+    keep_running: &dyn Fn() -> bool,
+) -> Result<ScrubBatchReport, StoreError> {
+    if !(1..=1024).contains(&limits.max_objects)
+        || !(1..=1024).contains(&limits.max_replicas)
+        || limits.max_bytes == 0
+        || !root.is_absolute()
+    {
+        return Err(StoreError::Corruption("invalid scrub limits/root".into()));
+    }
+    let mut report = ScrubBatchReport {
+        next_object_key: after_object_key.map(str::to_owned),
+        ..ScrubBatchReport::default()
+    };
+    if !keep_running() {
+        report.interrupted = true;
+        return Ok(report);
+    }
+    // The object_locations primary key supports this seek without retaining
+    // or sorting the entire store inventory in the maintenance process.
+    let objects = store.query(
+        "SELECT DISTINCT object_key FROM object_locations \
+         WHERE object_key > ?1 ORDER BY object_key LIMIT ?2",
+        &[
+            SqlValue::Text(after_object_key.unwrap_or("").into()),
+            SqlValue::Int((limits.max_objects + 1) as i64),
+        ],
+    )?;
+    let mut budget = ScrubReadBudget::new(limits.max_bytes, keep_running);
+    let mut receipt_seq = seq.max(1);
+    for row in objects.iter().take(limits.max_objects) {
+        let [SqlValue::Text(key)] = row.as_slice() else {
+            return Err(StoreError::Corruption("scrub object key shape".into()));
+        };
+        if !keep_running() {
+            report.interrupted = true;
+            break;
+        }
+        let rows = store.query(
+            "SELECT l.store_path, l.encoding, l.quarantined, q.reason FROM object_locations l \
+             LEFT JOIN quarantines q ON q.scope = 'location' AND q.subject = l.store_path \
+             WHERE l.object_key = ?1 ORDER BY l.store_path LIMIT ?2",
+            &[
+                SqlValue::Text(key.clone()),
+                SqlValue::Int((limits.max_replicas + 1) as i64),
+            ],
+        )?;
+        let mut entries = Vec::new();
+        let mut location_sizes = Vec::new();
+        let mut required = Some(0_u64);
+        let mut raw_locations = 0_u64;
+        let mut largest_raw_donor: Option<u64> = None;
+        for row in &rows {
+            let [
+                SqlValue::Text(path),
+                SqlValue::Text(encoding),
+                SqlValue::Int(flag),
+                reason,
+            ] = row.as_slice()
+            else {
+                return Err(StoreError::Corruption("scrub location shape".into()));
+            };
+            let quarantined = *flag != 0 || !matches!(reason, SqlValue::Null);
+            if quarantined
+                && !matches!(reason, SqlValue::Null)
+                && !matches!(reason, SqlValue::Text(reason)
+                    if reason == "scrub-checksum-mismatch"
+                        || reason == crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON)
+            {
+                // A checksum sweep cannot overwrite a collision/trust hold
+                // or count its quarantined bytes as a usable donor.
+                required = None;
+            }
+            // Reserve one EOF probe per file. Byte budgets count actual reads,
+            // not metadata lengths, so growth cannot overrun the bound.
+            let location_size = scrub_location_size(root, path, encoding);
+            required = required.and_then(|size| {
+                location_size
+                    .and_then(|len| len.checked_add(1))
+                    .and_then(|len| size.checked_add(len))
+            });
+            if encoding == RAW_PROFILE_V1 {
+                raw_locations += 1;
+                if !quarantined && let Some(size) = location_size {
+                    largest_raw_donor = Some(largest_raw_donor.unwrap_or(0).max(size));
+                }
+            }
+            location_sizes.push(location_size);
+            entries.push((path.clone(), encoding.clone(), quarantined));
+        }
+        // A new checksum failure may require a copy plus independent proof
+        // rereads. Reserve the entire worst-case repair before scanning: an
+        // object which only fits its initial scan must not retry forever at
+        // the same cursor while exhausting every pass halfway through repair.
+        if let Some(donor_bytes) = largest_raw_donor {
+            required = required.and_then(|size| {
+                donor_bytes
+                    .checked_add(1)
+                    .and_then(|bytes| bytes.checked_mul(1 + MAX_REPAIR_PROOF_READS))
+                    .and_then(|bytes| bytes.checked_mul(raw_locations.saturating_sub(1)))
+                    .and_then(|bytes| size.checked_add(bytes))
+            });
+        }
+        let release_logical_hold = inspect_quarantine(store, QuarantineScope::LogicalObject, key)?
+            .is_some_and(|row| row.reason == "scrub-all-replicas-corrupt");
+        let logical_proof_bytes = if release_logical_hold {
+            entries
+                .iter()
+                .zip(&location_sizes)
+                .try_fold(0_u64, |total, ((_, encoding, _), size)| {
+                    if !matches!(
+                        encoding.as_str(),
+                        RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1
+                    ) {
+                        return Some(total);
+                    }
+                    // A repaired raw location will have the donor's length,
+                    // not the corrupt/missing file's observed length.
+                    size.and_then(|size| {
+                        let size = if encoding == RAW_PROFILE_V1 {
+                            size.max(largest_raw_donor.unwrap_or(0))
+                        } else {
+                            size
+                        };
+                        size.checked_add(1).and_then(|size| total.checked_add(size))
+                    })
+                })
+                .and_then(|bytes| bytes.checked_mul(MAX_REPAIR_PROOF_READS))
+        } else {
+            Some(0)
+        };
+        required =
+            required.and_then(|size| logical_proof_bytes.and_then(|bytes| size.checked_add(bytes)));
+        if rows.len() > limits.max_replicas || required.is_none_or(|bytes| bytes > limits.max_bytes)
+        {
+            report.deferred_objects += 1;
+        } else if required.is_some_and(|bytes| bytes > budget.remaining) {
+            // Retry this object with a fresh pass budget, not a partial set.
+            report.interrupted = true;
+            break;
+        } else {
+            scrub_object_locations(
+                store,
+                key,
+                &entries,
+                &mut receipt_seq,
+                &mut report.scrub,
+                &mut budget,
+                logical_proof_bytes.unwrap_or(0),
+            )?;
+            if budget.interrupted {
+                report.interrupted = true;
+                break;
+            }
+        }
+        report.inspected_objects += 1;
+        report.next_object_key = Some(key.clone());
+    }
+    if !report.interrupted && objects.len() <= limits.max_objects {
+        report.next_object_key = None;
+    }
+    report.scanned_bytes = budget.scanned;
+    report.proof_read_bytes_reserved = budget.proof_read_bytes_reserved;
+    report.repaired_bytes = budget.repaired;
+    Ok(report)
+}
+
+fn scrub_location_size(root: &Path, locator: &str, encoding: &str) -> Option<u64> {
+    let physical = if encoding == crate::pack::PACK_PROFILE_V1 {
+        locator.rsplit_once('#')?.0
+    } else {
+        locator
+    };
+    let path = Path::new(physical);
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut current = root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        current.push(component);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if components.peek().is_some() && metadata.is_dir() => {}
+            Ok(metadata) if components.peek().is_none() && metadata.is_file() => {
+                return Some(metadata.len());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(0),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn scrub_object_locations(
+    store: &mut dyn RabsMetadataStore,
+    object_key: &str,
+    entries: &[(String, String, bool)],
+    receipt_seq: &mut u64,
+    report: &mut ScrubReport,
+    budget: &mut ScrubReadBudget<'_>,
+    logical_proof_bytes: u64,
+) -> Result<(), StoreError> {
+    let mut healthy_raw_paths = Vec::new();
+    let mut healthy_any = false;
+    let mut healthy_logical_copy = false;
+    let mut corrupt_entries = Vec::new();
+    for (path, encoding, quarantined) in entries {
+        if *quarantined {
+            // Retain a failed pass's repair target across cancellation and
+            // restart. A quarantined copy can never nominate itself donor.
+            corrupt_entries.push((path.clone(), encoding.clone(), true));
+            continue;
+        }
+        report.scanned_locations += 1;
+        if verify_location_with_budget(path, encoding, object_key, budget) {
+            report.healthy_locations += 1;
+            healthy_any = true;
+            healthy_logical_copy |= matches!(
+                encoding.as_str(),
+                RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1
+            );
+            if encoding == RAW_PROFILE_V1 {
+                healthy_raw_paths.push(path.clone());
+            }
+        } else {
+            corrupt_entries.push((path.clone(), encoding.clone(), false));
+        }
+        if budget.interrupted {
+            return Ok(());
+        }
+    }
+
+    if !budget.checkpoint() {
+        return Ok(());
+    }
+
+    for (bad_path, _, quarantined) in &corrupt_entries {
+        if *quarantined {
+            continue;
+        }
+        if !budget.checkpoint() {
+            return Ok(());
+        }
+        store.add_quarantine(
+            QuarantineScope::Location,
+            bad_path,
+            "scrub-checksum-mismatch",
+        )?;
+        store.record_decision_receipt(
+            QUARANTINE_RECEIPT_KIND,
+            bad_path,
+            *receipt_seq,
+            "quarantine-location",
+            "scrub-checksum-mismatch",
+        )?;
+        *receipt_seq = receipt_seq.saturating_add(1);
+        report.quarantined_locations.push(bad_path.clone());
+    }
+
+    if let Some(donor) = healthy_raw_paths.first() {
+        // Repair corrupt raw replicas from a verified raw donor replica.
+        // Never overwrite a shared pack file in place with a single member.
+        for (bad_path, bad_encoding, _) in &corrupt_entries {
+            if !budget.checkpoint() {
+                return Ok(());
+            }
+            if bad_encoding != RAW_PROFILE_V1 {
+                continue;
+            }
+            if store
+                .query(
+                    "SELECT 1 FROM object_locations WHERE store_path = ?1 LIMIT 2",
+                    &[SqlValue::Text(bad_path.clone())],
+                )?
+                .len()
+                != 1
+            {
+                continue;
+            }
+            let bad_dest = Path::new(bad_path);
+            let Some(parent) = bad_dest.parent() else {
+                continue;
+            };
+            let staging = staging_path(parent, bad_dest);
+            let Some(copied) = copy_scrub_replica(donor, &staging, object_key, budget) else {
+                if budget.interrupted {
+                    return Ok(());
+                }
+                continue;
+            };
+            if std::fs::rename(&staging, bad_dest).is_ok()
+                && std::fs::File::open(parent)
+                    .and_then(|dir| dir.sync_all())
+                    .is_ok()
+            {
+                let Some(proof_bytes) = copied
+                    .checked_add(1)
+                    .and_then(|bytes| bytes.checked_mul(MAX_REPAIR_PROOF_READS))
+                else {
+                    return Err(StoreError::Corruption(
+                        "scrub proof read bound overflow".into(),
+                    ));
+                };
+                if !budget.reserve_proof_reads(proof_bytes) {
+                    return Ok(());
+                }
+                let repair_id =
+                    store.verify_quarantine_repair(QuarantineScope::Location, bad_path)?;
+                if !budget.checkpoint() {
+                    return Ok(());
+                }
+                if store.release_quarantine_with_receipt(
+                    QuarantineScope::Location,
+                    bad_path,
+                    &repair_id,
+                    *receipt_seq,
+                )? {
+                    report.repaired_locations.push(bad_path.clone());
+                    budget.repaired = budget.repaired.saturating_add(copied);
+                }
+                *receipt_seq = receipt_seq.saturating_add(1);
+            } else {
+                let _ = std::fs::remove_file(&staging);
+            }
+        }
+    } else if !healthy_any
+        && !corrupt_entries.is_empty()
+        && inspect_quarantine(store, QuarantineScope::LogicalObject, object_key)?
+            .is_none_or(|row| row.reason == "scrub-all-replicas-corrupt")
+    {
+        // All replicas of this object are corrupt: escalate to LogicalObject.
+        if !budget.checkpoint() {
+            return Ok(());
+        }
+        store.add_quarantine(
+            QuarantineScope::LogicalObject,
+            object_key,
+            "scrub-all-replicas-corrupt",
+        )?;
+        store.record_decision_receipt(
+            QUARANTINE_RECEIPT_KIND,
+            object_key,
+            *receipt_seq,
+            "escalate-logical-object",
+            "scrub-all-replicas-corrupt",
+        )?;
+        *receipt_seq = receipt_seq.saturating_add(1);
+        report.escalated_logical_objects.push(object_key.to_owned());
+    }
+
+    // A recovered physical copy does not silently clear stronger logical or
+    // action holds. Only the scrub's own all-replicas-damaged incident may be
+    // released, through the same generation-bound byte proof as operator repair.
+    if !budget.interrupted
+        && healthy_logical_copy
+        && inspect_quarantine(store, QuarantineScope::LogicalObject, object_key)?
+            .is_some_and(|row| row.reason == "scrub-all-replicas-corrupt")
+    {
+        if !budget.reserve_proof_reads(logical_proof_bytes) {
+            return Ok(());
+        }
+        let repair = store.verify_quarantine_repair(QuarantineScope::LogicalObject, object_key)?;
+        if !budget.checkpoint() {
+            return Ok(());
+        }
+        store.release_quarantine_with_receipt(
+            QuarantineScope::LogicalObject,
+            object_key,
+            &repair,
+            *receipt_seq,
+        )?;
+        *receipt_seq = receipt_seq.saturating_add(1);
+    }
+
+    Ok(())
+}
+
+fn copy_scrub_replica(
+    donor: &str,
+    staging: &Path,
+    object_key: &str,
+    budget: &mut ScrubReadBudget<'_>,
+) -> Option<u64> {
+    use std::io::Write as _;
+    let mut source = open_cas_copy(donor).ok()?;
+    let mut target = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(staging)
+        .ok()?;
+    let copied = (|| {
+        let mut writer = StreamingObjectWriter::new(DigestRequest::default(), None);
+        let mut bytes = 0_u64;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = budget.read(&mut source, &mut buffer).ok()?;
+            if count == 0 {
+                break;
+            }
+            target.write_all(&buffer[..count]).ok()?;
+            writer.write(&buffer[..count]).ok()?;
+            bytes = bytes.checked_add(count as u64)?;
+        }
+        if digest_key(&writer.finish().ok()?.atp_content_id) != object_key {
+            return None;
+        }
+        target.sync_all().ok()?;
+        Some(bytes)
+    })();
+    if copied.is_none() {
+        // Only clean staging created by this invocation. A create_new
+        // collision above must preserve the previous owner's file.
+        let _ = std::fs::remove_file(staging);
+    }
+    copied
 }
 
 #[cfg(test)]
@@ -3514,6 +4014,329 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bounded_scrub_repairs_a_previously_quarantined_copy_and_its_logical_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"recover this retained logical object";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let key = digest_key(&object);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"damaged").unwrap();
+        let limits = ScrubLimits {
+            max_objects: 2,
+            max_replicas: 4,
+            max_bytes: 4096,
+        };
+        let first =
+            scrub_and_repair_batch(&mut store, dir.path(), 100, None, limits, &|| true).unwrap();
+        assert_eq!(first.scrub.escalated_logical_objects, vec![key.clone()]);
+        assert!(!store.object_located(&object).unwrap());
+
+        // This is a later pass, not an in-memory promise that a donor exists.
+        let donor = dir.path().join("replacement.raw");
+        fs::write(&donor, bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(2),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let repaired =
+            scrub_and_repair_batch(&mut store, dir.path(), 200, None, limits, &|| true).unwrap();
+        assert_eq!(repaired.scrub.repaired_locations, vec![primary.clone()]);
+        assert_eq!(repaired.repaired_bytes, bytes.len() as u64);
+        assert!(repaired.proof_read_bytes_reserved > 0);
+        assert!(repaired.scanned_bytes + repaired.proof_read_bytes_reserved <= limits.max_bytes);
+        assert_eq!(fs::read(&primary).unwrap(), bytes);
+        assert!(store.object_located(&object).unwrap());
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .is_none()
+        );
+
+        store
+            .add_quarantine(QuarantineScope::ActionEntry, &key, "semantic-divergence")
+            .unwrap();
+        scrub_and_repair_batch(&mut store, dir.path(), 300, None, limits, &|| true).unwrap();
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::ActionEntry, &key)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bounded_scrub_defers_a_repair_that_cannot_fit_copy_and_proof_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![0x5a; 1024];
+        let (mut store, _layout, object) = store_with_object(dir.path(), &bytes);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"damaged").unwrap();
+        let donor = dir.path().join("donor.raw");
+        fs::write(&donor, &bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let limits = ScrubLimits {
+            max_objects: 1,
+            max_replicas: 4,
+            max_bytes: 1536,
+        };
+        // Both initial reads fit. A copy and its independent proof rereads do
+        // not: defer this object instead of retrying the same partial repair
+        // on every tick and starving the rest of the ordered index.
+        let deferred =
+            scrub_and_repair_batch(&mut store, dir.path(), 1, None, limits, &|| true).unwrap();
+        assert_eq!(deferred.deferred_objects, 1);
+        assert_eq!(deferred.inspected_objects, 1);
+        assert!(!deferred.interrupted);
+        assert_eq!(deferred.scanned_bytes, 0);
+        assert_eq!(deferred.proof_read_bytes_reserved, 0);
+        assert!(list_quarantines(&mut store, None).unwrap().is_empty());
+
+        let sufficient = ScrubLimits {
+            max_bytes: 8 * 1024,
+            ..limits
+        };
+        let repaired =
+            scrub_and_repair_batch(&mut store, dir.path(), 2, None, sufficient, &|| true).unwrap();
+        assert_eq!(repaired.scrub.repaired_locations, vec![primary.clone()]);
+        assert!(
+            repaired.scanned_bytes + repaired.proof_read_bytes_reserved <= sufficient.max_bytes
+        );
+        assert!(repaired.proof_read_bytes_reserved >= 2 * bytes.len() as u64);
+        assert_eq!(fs::read(primary).unwrap(), bytes);
+    }
+
+    #[test]
+    fn bounded_scrub_releases_its_logical_hold_after_independent_physical_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"already physically recovered";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let key = digest_key(&object);
+        store
+            .add_quarantine(
+                QuarantineScope::LogicalObject,
+                &key,
+                "scrub-all-replicas-corrupt",
+            )
+            .unwrap();
+        let report = scrub_and_repair_batch(
+            &mut store,
+            dir.path(),
+            1,
+            None,
+            ScrubLimits {
+                max_objects: 1,
+                max_replicas: 4,
+                max_bytes: 4096,
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(report.scrub.healthy_locations, 1);
+        assert!(report.scrub.repaired_locations.is_empty());
+        assert!(report.proof_read_bytes_reserved >= 2 * bytes.len() as u64);
+        assert!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.object_located(&object).unwrap());
+    }
+
+    #[test]
+    fn bounded_scrub_preserves_stronger_logical_holds_without_stalling_the_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _layout, object) = store_with_object(dir.path(), b"expected bytes");
+        let key = digest_key(&object);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"corrupt").unwrap();
+        store
+            .add_quarantine(
+                QuarantineScope::LogicalObject,
+                &key,
+                "operator-investigation",
+            )
+            .unwrap();
+        let report = scrub_and_repair_batch(
+            &mut store,
+            dir.path(),
+            1,
+            None,
+            ScrubLimits {
+                max_objects: 1,
+                max_replicas: 4,
+                max_bytes: 4096,
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(report.inspected_objects, 1);
+        assert!(!report.interrupted);
+        assert_eq!(report.scrub.quarantined_locations, vec![primary]);
+        assert!(report.scrub.escalated_logical_objects.is_empty());
+        assert_eq!(
+            inspect_quarantine(&mut store, QuarantineScope::LogicalObject, &key)
+                .unwrap()
+                .unwrap()
+                .reason,
+            "operator-investigation"
+        );
+    }
+
+    #[test]
+    fn bounded_scrub_never_escalates_a_truncated_replica_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"healthy donor beyond the bounded inventory";
+        let (mut store, _layout, object) = store_with_object(dir.path(), bytes);
+        let primary = store.object_locations(&object).unwrap()[0].0.clone();
+        fs::write(&primary, b"damaged").unwrap();
+        let donor = dir.path().join("z-donor.raw");
+        fs::write(&donor, bytes).unwrap();
+        store
+            .add_location(
+                &object,
+                donor.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let report = scrub_and_repair_batch(
+            &mut store,
+            dir.path(),
+            1,
+            None,
+            ScrubLimits {
+                max_objects: 1,
+                max_replicas: 1,
+                max_bytes: 4096,
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(report.deferred_objects, 1);
+        assert_eq!(report.scanned_bytes, 0);
+        assert!(list_quarantines(&mut store, None).unwrap().is_empty());
+        assert_eq!(fs::read(&primary).unwrap(), b"damaged");
+    }
+
+    #[test]
+    fn bounded_scrub_cancellation_and_byte_limit_do_not_quarantine_partial_reads() {
+        use std::cell::Cell;
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![0x5a; 192 * 1024];
+        let (mut store, _layout, object) = store_with_object(dir.path(), &bytes);
+        let limits = ScrubLimits {
+            max_objects: 1,
+            max_replicas: 4,
+            max_bytes: 1024 * 1024,
+        };
+        let checks = Cell::new(0);
+        let report = scrub_and_repair_batch(&mut store, dir.path(), 1, None, limits, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() < 4
+        })
+        .unwrap();
+        assert!(report.interrupted);
+        assert!(report.scanned_bytes > 0 && report.scanned_bytes < bytes.len() as u64);
+        assert!(report.next_object_key.is_none());
+        assert!(list_quarantines(&mut store, None).unwrap().is_empty());
+
+        let limited = scrub_and_repair_batch(
+            &mut store,
+            dir.path(),
+            2,
+            None,
+            ScrubLimits {
+                max_bytes: 16,
+                ..limits
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(limited.deferred_objects, 1);
+        assert_eq!(limited.scanned_bytes, 0);
+        let complete =
+            scrub_and_repair_batch(&mut store, dir.path(), 3, None, limits, &|| true).unwrap();
+        assert_eq!(complete.scrub.healthy_locations, 1);
+        assert!(store.object_located(&object).unwrap());
+    }
+
+    #[test]
+    fn bounded_scrub_cursor_visits_later_objects_and_defers_external_paths() {
+        use crate::blob_store::{DurabilityPolicy, PutLimits, put_if_absent};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let (mut store, layout, first) = store_with_object(dir.path(), b"first object");
+        let second_bytes = b"second object";
+        let second = crate::digest_set::digest_set(second_bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id;
+        put_if_absent(
+            &layout,
+            &mut store,
+            &second,
+            &mut &second_bytes[..],
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        let external = outside.path().join("donor.raw");
+        fs::write(&external, b"first object").unwrap();
+        store
+            .add_location(
+                &first,
+                external.to_str().unwrap(),
+                Some(1),
+                RAW_PROFILE_V1,
+                true,
+            )
+            .unwrap();
+        let limits = ScrubLimits {
+            max_objects: 1,
+            max_replicas: 4,
+            max_bytes: 4096,
+        };
+        let first_page =
+            scrub_and_repair_batch(&mut store, dir.path(), 1, None, limits, &|| true).unwrap();
+        assert!(first_page.next_object_key.is_some());
+        let second_page = scrub_and_repair_batch(
+            &mut store,
+            dir.path(),
+            2,
+            first_page.next_object_key.as_deref(),
+            limits,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(
+            first_page.inspected_objects + second_page.inspected_objects,
+            2
+        );
+        assert_eq!(
+            first_page.deferred_objects + second_page.deferred_objects,
+            1
+        );
+        assert_eq!(
+            first_page.scrub.healthy_locations + second_page.scrub.healthy_locations,
+            1
+        );
+        assert!(second_page.next_object_key.is_none());
+        assert!(list_quarantines(&mut store, None).unwrap().is_empty());
     }
 
     #[test]
