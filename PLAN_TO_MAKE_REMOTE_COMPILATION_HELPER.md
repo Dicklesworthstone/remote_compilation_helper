@@ -4,6 +4,36 @@
 
 ---
 
+## Reality check and Wave B bridge plan, December 14, 2026 (`b5414d3b` / `v2.1.44`)
+
+> **Provenance & retirement (`AGENTS.md` anti-ceremony):** Created at explicit operator request (`/reality-check-for-project` end to end, 2026-12-14). Consumer: release/architecture operators and agents picking up Wave B via `br ready`. Gates: `bd-4bq1z` (Wave B cross-surface contract/anti-theater/E2E gate) and `bd-znmuo` (post-`v2.1.44` reconciliation + RULE 1 manifest). Retire this section once `bd-4bq1z`, `bd-eh0nw`, `bd-3y0hp`, `bd-wlkkr`, and `bd-znmuo` close on verified live evidence.
+
+### Executive Truth (Zero-Spin Summary)
+
+- **Shipped reality (`v2.1.44`, published 2026-12-15 00:07Z, tag `fecff7e4`):** Core Linux/macOS split-profile RCH (`rch`, `rch-hook`, `rchd`, `rch-wkr`) is **live, signed with pinned Minisign, verified, and actively rolling across 22 hosts** (`bd-qgmo1`). Live remote E2E verification at `b90e4ff3` passed (`rch exec --require-remote -- cargo test --locked -p rch-common --test no_python_guard`: build `30149214692445793` on `vmi1227854`, 4/4 pass, `terminal_acknowledged: true`, `PORT_DEBT = &[]`, `EXTENSIONLESS_PY_DEBT = &[]`). `cargo fmt --check` exits 0; `dashboard/` (`tsc --noEmit`, `tests/snapshot.mjs`, `tests/parity.mjs`) passes.
+- **Hard gaps still open at `b5414d3b` (despite 2,316/2,445 = 94.7% bead completion):**
+  1. **Windows workers are 100% non-functional:** `v2.1.44` shipped **0 Windows assets** (`bd-3bh1b`, stuck on `2.1.36`, `wsurf` unreachable in live `rch check`), AND `rch/src/transfer.rs:6873-6884` still unconditionally replaces every Windows build that carries a disk budget with exit 120 / `RCH-E330` (`bd-wlkkr`).
+  2. **Public site (`site/src/facts.ts:209`) is BROKEN at HEAD:** Commit `08e34f5b` (`bd-ejgqv`) switched `rch-hook/src/main.rs:112` to `process_hook_json_with_jobs_hint(`, regressing `bd-eh0nw.16` one day after it landed; `bun -e 'import "./src/facts.ts"'` crashes immediately, and 4 of 5 local WASM packages (`catalog`, `hook`, `rabs`, `storm`) + share cards are stale.
+  3. **Hook ordinary latency still misses `<1ms` p50:** `rch-hook` `v2.1.44` (`1.4 MB`, 0 `tokio`/`openssh`/`ftui`/`rich_rust` deps) averaged `2.8 ms` shell-piped on `hz2` (vs 26 MB `rch` at `4.1 ms` / `7.0 ms`), and Dec 12 isolated runs measured `2.21 ms` p50 ordinary (`bd-ejgqv`, `bd-3y0hp`); crossing `<1.0 ms` wall-clock p50 requires separating the Linux `execve` + dynamic linker floor (static musl / minimal-relocation + stat-only config sentinel).
+  4. **Core RCH full-pipeline `<15%` overhead & transfer targets remain UNPROVEN** on a live paired incumbent/A-A benchmark (`bd-eh0nw.7`), and `v2.1.44` rollout on `hz2`/`css`/`ts2` timed out its 540s drain leaving mixed `rch 2.1.43` + `rchd 2.1.44` on disk until paced retry completes.
+  5. **Seven brand-new `NO_BEAD` gap clusters uncovered today** (completing all 117 prior active beads would NOT have fixed them):
+     - **`bd-oqqlk` (P1):** 7 CLI gaps surviving `bd-h1a8x` (`self-test --json`/`--smoke`/`--load` raw JSON, `doctor --runbook --json` ignoring `ctx`, `init --json`/`completions --json`, no-op `workers benchmark --force`, sparse `--schema` 17-command table) → fixed + **Clap-introspected exhaustive CLI contract gate**.
+     - **`bd-l816v` (P1):** `install.sh:3032` calls non-existent `rch agents detect` on every `--easy-mode` install; `install.sh:3241` & `scripts/check_release_assets.sh:189` omit `rch-hook`; dead GHA Sigstore helper (`install.sh:1642`); broken Windows source fallback; `[profile.hook-release]` vs `--profile wrapper-release` drift; RABS DSR missing `.2.28` zigbuild & checked-in systemd unit → fixed + reusable **`assert_cli_invocations_parse` validator**.
+     - **`bd-8map6` (P1) & `bd-4dwz3` (P1):** **~10,700 LOC / 260 tautological theater tests** across 10 `rch-common/tests/*_e2e.rs` files (`release_gate_signoff_e2e.rs` has 0 `rch_common` imports and passes on `file_exists()`!), **7 of 10 `tests/true_e2e/failopen_tests.rs`** still pure theater, 90 default silent-green `require_workers()` returns + 40+ secondary skips, unmigrated `rch-common/tests/smoke.rs`, `scripts/run_all_e2e.sh:66` self-inclusion, AND `rch-common/tests/dependabot_automerge_workflow.rs` actively enforcing a forbidden GitHub Actions workflow → fixed/quarantined (RULE 1 compliant) + **shrink-only `anti_theater_guard.rs` & DSR-Only/No-GHA Policy Guard**.
+     - **`bd-quup1` (P1) & `bd-fxmox` (P2):** Literal raw NUL byte (`0x00`) in `dashboard/src/problems.js:795`, latent `prod-check.mjs:88` >40 cap failure, `App.tsx` render-time clock drift, leaked real fleet hostnames (`vmi1293453`, `hz1/3/4`, `trj`, `css`, `ts2`), hygiene-guard blind spots; FrankenTUI mouse capture dropping all mouse events, overlay close-key mismatch, unwired `FilterState` fields, ghost `Panel::Logs` focus, `"Build Logs"` mislabeling, dead `docs.rch.dev` alert URLs, dormant `rch_transfer_compression_ratio` / `rch_hook_*` metrics.
+     - **`bd-eh0nw.21` (P1):** Missing upstream caller-originated **UUIDv7 `logical_command_id`** producer (zero new deps in `rch-hook`, `env_remove` before child spawn to isolate nested Cargo) needed to turn dashboard `offload_pct: null` into mathematically exact, retry-deduplicated fleet offload share.
+     - **`bd-ckpar` (P2):** 15+ verified documentation/governance contradictions (`docs/QUICKSTART.md` broken commands, `docs/TESTING.md` GHA claims, `AGENTS.md` `panic=abort` & 5-crate drift, `README.md` crates.io-only contradiction & deleted script claims, `GATE_LEDGER.md:16` inert GHA citation, deleted `.py` test instructions in `docs/rabs-*.md`, stale `robot-docs`).
+     - **`bd-znmuo` (P2):** Reconcile ~20 landed-in-`v2.1.44` `in_progress` beads after live roll verification and present ONE consolidated RULE 1 `git rm` sign-off manifest to JE (67 `.py` files -> `PY_FILES_DEBT = 0`, 21 inert `.github/workflows/*.yml`, quarantined dead modules/theater, stray debris).
+     - **`bd-4bq1z` (P1):** Companion Wave B cross-surface contract, anti-theater, CLI-envelope, site/WASM provenance, and logical-offload E2E verification gate.
+
+### Wave B Parallel Execution Tracks (Validated via `bv --robot-plan` & `br dep cycles`, 0 cycles)
+
+- **Parallel Immediate Track (7 claimable now):** `bd-l816v`, `bd-oqqlk`, `bd-8map6`, `bd-4dwz3`, `bd-quup1`, `bd-fxmox`, plus `bd-eh0nw.16` (unblock `site/` immediately).
+- **Dependent Integration Track:** `bd-ckpar` (after `bd-l816v`), `bd-eh0nw.21` (after `bd-eh0nw.14`), `bd-znmuo` (after `bd-qgmo1`, `bd-8map6`, `bd-quup1`, `bd-fxmox`).
+- **Verification Gate:** `bd-4bq1z` (after all Wave B tracks) alongside `bd-eh0nw.8/.9/.18/.19/.20`, `bd-7ult0`, `bd-eh0nw.7` (live overhead qualification), and `bd-3bh1b` -> `bd-wlkkr` (Windows restoration).
+
+---
+
 ## Reality check for the next RCH candidate, December 12, 2026
 
 **Linux Cargo offload works end to end on a real worker. The released client can still return success for a command that never ran.** The [candidate parser](rch/src/main.rs#L2370) passed the live argument tests below. The release operator still needs independent verification of command identity, receipt accuracy and recovery. Retire this section when a later candidate has independently reproduced the controls, corrected the failures and published the measured results in the linked issues. The original targets below still apply.
