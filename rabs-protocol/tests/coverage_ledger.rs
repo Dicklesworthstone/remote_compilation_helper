@@ -171,12 +171,19 @@ fn cargo_metadata_targets(manifest_path: &Path, rabs_only: bool) -> Vec<CargoTar
     parse_cargo_metadata_targets(&stdout, rabs_only).expect("parse cargo metadata JSON")
 }
 
+#[derive(Clone, Copy)]
+enum FeatureSelection<'a> {
+    Default,
+    Named(&'a str),
+    All,
+}
+
 /// Compile test targets in an isolated target dir and return compiled test executable artifacts.
 fn compile_test_artifacts(
     manifest_path: &Path,
     target_dir: &Path,
     packages: &[&str],
-    features: Option<&str>,
+    features: FeatureSelection<'_>,
 ) -> Vec<CompiledTestArtifact> {
     let mut cmd = Command::new("cargo");
     cmd.arg("test")
@@ -195,10 +202,15 @@ fn compile_test_artifacts(
     for pkg in packages {
         cmd.arg("-p").arg(pkg);
     }
-    if let Some(feat) = features
-        && !feat.is_empty()
-    {
-        cmd.arg("--features").arg(feat);
+    match features {
+        FeatureSelection::Default => {}
+        FeatureSelection::Named(feat) if !feat.is_empty() => {
+            cmd.arg("--features").arg(feat);
+        }
+        FeatureSelection::Named(_) => {}
+        FeatureSelection::All => {
+            cmd.arg("--all-features");
+        }
     }
     let output = cmd.output().expect("spawn cargo test --no-run");
     assert!(
@@ -837,7 +849,8 @@ fn duplicate_case() {
     );
 
     // 3. Compile default features via real `cargo test --no-run --message-format=json`.
-    let default_artifacts = compile_test_artifacts(&manifest, &target_dir, &[], None);
+    let default_artifacts =
+        compile_test_artifacts(&manifest, &target_dir, &[], FeatureSelection::Default);
     assert_eq!(default_artifacts.len(), 3);
 
     // Build + list + execute default suites.
@@ -1078,7 +1091,12 @@ fn duplicate_case() {
     // 8. Enable `--features extra_gate` AND run `--include-ignored`:
     //    `cfg_disabled_probe` (C102) and `gated_module_probe` (C103) now compile & pass,
     //    AND with 0 unbuilt, 0 omitted, 0 ignored, 0 skipped, 0 failed -> ReleaseProofArtifactBundle is Verified!
-    let extra_artifacts = compile_test_artifacts(&manifest, &target_dir, &[], Some("extra_gate"));
+    let extra_artifacts = compile_test_artifacts(
+        &manifest,
+        &target_dir,
+        &[],
+        FeatureSelection::Named("extra_gate"),
+    );
     let mut extra_suites = Vec::new();
     for target in &expected_targets {
         let art = match_artifact_for_target(target, &extra_artifacts).expect("extra artifact");
@@ -1182,20 +1200,33 @@ fn collect_workspace_compiled_report(
     floor: &[LedgerFloorRow],
 ) -> CoverageLedgerReport {
     let mut explicit_artifacts: Vec<CompiledTestArtifact> = Vec::new();
+    let mut feature_label = "default";
     if let Ok(path) = std::env::var("RABS_COVERAGE_ARTIFACTS_JSON")
         && !path.trim().is_empty()
     {
         let raw = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read RABS_COVERAGE_ARTIFACTS_JSON {path}: {e}"));
         explicit_artifacts = parse_cargo_test_no_run_artifacts(&raw);
+        if std::env::var_os("RABS_COVERAGE_ALL_FEATURES").is_some() {
+            feature_label = "all-features";
+        }
     } else if std::env::var_os("RABS_COVERAGE_COMPILE_ALL").is_some() {
-        let scratch = TempFixtureDir::create("workspace_compile_all");
+        let scratch;
+        let compile_target_dir = if let Some(dir) = std::env::var_os("RABS_COVERAGE_TARGET_DIR") {
+            PathBuf::from(dir)
+        } else if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            PathBuf::from(dir)
+        } else {
+            scratch = TempFixtureDir::create("workspace_compile_all");
+            scratch.path.join("target")
+        };
         explicit_artifacts = compile_test_artifacts(
             &root.join("Cargo.toml"),
-            &scratch.path.join("target"),
+            &compile_target_dir,
             &ALL_RABS_CRATES,
-            None,
+            FeatureSelection::All,
         );
+        feature_label = "all-features";
     }
 
     let discovered_bins = discover_active_build_test_binaries(expected_targets);
@@ -1233,7 +1264,7 @@ fn collect_workspace_compiled_report(
 
     evaluate_coverage_report(
         &host_target_triple(),
-        "default",
+        feature_label,
         expected_targets,
         suites,
         floor,
@@ -1276,6 +1307,12 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
         compiled_report.omitted_targets
     );
 
+    let compiled_by_crate: BTreeMap<&str, _> = compiled_report
+        .crates
+        .iter()
+        .map(|c| (c.crate_name.as_str(), c))
+        .collect();
+
     // When explicit workspace artifacts are provided (or RABS_COVERAGE_COMPILE_ALL=1),
     // verify the full compiled ledger directly against the committed floor and allow explicit regeneration.
     let full_compiled = std::env::var_os("RABS_COVERAGE_ARTIFACTS_JSON").is_some()
@@ -1287,21 +1324,54 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
             "refusing to regenerate ledger with {} unbuilt suites",
             compiled_report.unbuilt_suites
         );
-        std::fs::write(&path, render_ledger_markdown(&compiled_report)).expect("write ledger");
+        // Never allow ledger regeneration to weaken any existing committed crate floor.
+        for row in &floor {
+            let compiled_crate = compiled_by_crate
+                .get(row.crate_name.as_str())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "committed floor crate {} absent from metadata during regeneration",
+                        row.crate_name
+                    )
+                });
+            if let Err(violation) = check_crate_floor(
+                row,
+                compiled_crate.counts.discovered,
+                &compiled_crate.markers,
+            ) {
+                panic!("refusing to regenerate weakened floor: {violation}");
+            }
+        }
+        let rendered = render_ledger_markdown(&compiled_report);
+        std::fs::write(&path, &rendered).expect("write ledger");
+        if std::env::var_os("RABS_COVERAGE_PRINT_LEDGER").is_some() {
+            println!("---BEGIN_RABS_COVERAGE_LEDGER---\n{rendered}---END_RABS_COVERAGE_LEDGER---");
+        }
         return;
     }
 
-    // Hold every committed floor row strictly to its floor (zero weakening!):
-    // - If ALL targets in the crate were compiled & listed -> check compiled counts/markers directly!
-    // - If some targets in the crate are unbuilt in a single-crate `-p rabs-protocol` run ->
-    //   keep the suite honestly `Unbuilt` in `compiled_report` (so release proof is `Partial`, never `Verified`),
-    //   and enforce the floor over the crate's recursive Cargo target tree (never letting a drop pass silently).
-    let compiled_by_crate: BTreeMap<&str, _> = compiled_report
-        .crates
-        .iter()
-        .map(|c| (c.crate_name.as_str(), c))
-        .collect();
+    // Committed ledger must cover all 12 RABS crates (including the 5 runtime/binary crates).
+    let floor_crates: BTreeSet<&str> = floor.iter().map(|r| r.crate_name.as_str()).collect();
+    for required_crate in ALL_RABS_CRATES {
+        assert!(
+            floor_crates.contains(required_crate),
+            "committed ledger {LEDGER_PATH} omits RABS crate {required_crate} (saw {} rows)",
+            floor.len()
+        );
+    }
 
+    // Hold every committed floor row strictly to its floor (zero weakening!):
+    // - In a full `--all-features` compiled run (`RABS_COVERAGE_COMPILE_ALL=1` or
+    //   `RABS_COVERAGE_ARTIFACTS_JSON`), verify EVERY crate strictly against compiled
+    //   `--list` counts and compiled-file markers with zero lexical fallback.
+    // - In a default-feature or single-crate `-p rabs-protocol` run, experimental
+    //   feature-gated modules (`#[cfg(feature = "experimental-...")]`) are intentionally
+    //   absent from default-feature test binaries and sibling crates may be unbuilt; keep
+    //   suites honestly `Unbuilt` in `compiled_report` (so release proof is `Partial`, never
+    //   `Verified`), and check each target's max(compiled, recursive-tree) count + union of
+    //   markers against the full `--all-features` floor so deleting ANY test (default or
+    //   experimental) still trips the gate immediately.
+    let all_features_compiled = full_compiled && compiled_report.features == "all-features";
     for row in &floor {
         let compiled_crate = compiled_by_crate
             .get(row.crate_name.as_str())
@@ -1312,7 +1382,12 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
                 )
             });
 
-        if compiled_crate.unbuilt_suites == 0 && compiled_crate.built_suites > 0 {
+        if all_features_compiled {
+            assert_eq!(
+                compiled_crate.unbuilt_suites, 0,
+                "full all-features audit must build every suite in {}",
+                row.crate_name
+            );
             if let Err(violation) = check_crate_floor(
                 row,
                 compiled_crate.counts.discovered,
@@ -1324,11 +1399,12 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
             let mut crate_tests = 0usize;
             let mut crate_markers = BTreeSet::new();
             for suite in &compiled_crate.suites {
+                let (lex_tests, lex_markers) = scan_target_tree_lexical(&suite.target);
                 if suite.build_status == SuiteBuildStatus::Built {
-                    crate_tests += suite.counts.discovered;
+                    crate_tests += suite.counts.discovered.max(lex_tests);
                     crate_markers.extend(suite.markers.iter().cloned());
+                    crate_markers.extend(lex_markers);
                 } else {
-                    let (lex_tests, lex_markers) = scan_target_tree_lexical(&suite.target);
                     crate_tests += lex_tests;
                     crate_markers.extend(lex_markers);
                 }

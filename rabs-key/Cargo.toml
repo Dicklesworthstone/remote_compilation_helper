@@ -13,6 +13,17 @@ description = "Canonical RABS action-key construction, discovery recipes, presen
 [lib]
 doctest = false
 
+# Unwired future-milestone and prototype modules stay opt-in (off by default)
+# so normal builds reflect only wired or Bucket A capabilities (bead 4pidu.53).
+# Opt in with `--all-features` to compile and test experimental modules.
+[features]
+default = []
+experimental-m11-build-scripts = []
+experimental-m12-test-cache = []
+experimental-m16-frontier = []
+experimental-diagnostics = []
+experimental-unwired-models = []
+
 # rabs-protocol is the ONLY permitted dependency (hashing enters later via an
 # explicitly reviewed pure digest crate). No Tokio, no Asupersync, no
 # network/filesystem/process crates. Dependency-direction CI (bead A002)

@@ -42,6 +42,7 @@ pub mod cargo_target;
 pub mod cgroup_envelope;
 pub mod dependency_context;
 pub mod edit_watcher;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod env_builder;
 pub mod equality_suite;
 pub mod external_inputs;
@@ -50,6 +51,7 @@ pub mod landlock;
 pub mod layout;
 pub mod leak_scanner;
 pub mod loader_directories;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod metadata_policy;
 pub mod native_archive;
 pub mod network_isolation;
@@ -72,5 +74,6 @@ pub mod toolchain_dataset;
 pub mod toolchain_file_cache;
 pub mod toolchain_transfer;
 pub mod unit_convergence;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod unit_mappings;
 pub mod upload_policy;

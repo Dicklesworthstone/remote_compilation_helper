@@ -14,6 +14,7 @@ pub(crate) enum DependencyKind {
     Include,
     Input,
     Startup,
+    SearchDir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +104,56 @@ fn push_input(
     result.push(Dependency {
         kind,
         path: path.to_owned(),
+    });
+    Ok(())
+}
+
+/// Parse one bounded `SEARCH_DIR(path)` command.
+///
+/// Only ordinary relative paths (`libs`, `./libs`, `sub/libs`) or explicit
+/// canonical `/__rabs/...` paths without `..`, globs, or `$` expansions are
+/// accepted here; host-absolute paths (e.g. `/usr/lib`, `/etc`) and sysroot
+/// `=` prefixes are refused unless validated inside canonical bounds.
+fn push_search_dir(
+    tokens: &[Token<'_>],
+    index: &mut usize,
+    result: &mut Vec<Dependency>,
+) -> Result<(), String> {
+    if !matches!(tokens.get(*index), Some(Token::Delimiter(b'('))) {
+        return Err("linker-script SEARCH_DIR requires parentheses".into());
+    }
+    *index += 1;
+    let Some(Token::Word(path, _)) = tokens.get(*index) else {
+        return Err("linker-script SEARCH_DIR requires a single directory operand".into());
+    };
+    *index += 1;
+    if !matches!(tokens.get(*index), Some(Token::Delimiter(b')'))) {
+        return Err("linker-script SEARCH_DIR accepts exactly one directory operand".into());
+    }
+    *index += 1;
+
+    let canonical_abs = path.starts_with("/__rabs/");
+    let valid_rel = !path.starts_with(['-', '/', '=', '$'])
+        && path.split('/').all(|part| !part.is_empty() && part != "..");
+    let valid_abs = canonical_abs
+        && path
+            .trim_start_matches('/')
+            .split('/')
+            .all(|part| !part.is_empty() && part != "..");
+    if path.is_empty()
+        || path.contains(['*', '?', '[', ']', '\\', '$'])
+        || (!valid_rel && !valid_abs)
+    {
+        return Err(format!(
+            "linker-script SEARCH_DIR escapes canonical bounds: {path:?}"
+        ));
+    }
+    if result.len() >= MAX_INPUTS {
+        return Err("linker-script input count exceeds bound".into());
+    }
+    result.push(Dependency {
+        kind: DependencyKind::SearchDir,
+        path: (*path).to_owned(),
     });
     Ok(())
 }
@@ -313,9 +364,12 @@ pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<Dependency>, String> {
                 }
             }
             Token::Word("SEARCH_DIR", false) => {
-                return Err(
-                    "linker-script SEARCH_DIR requires unimplemented search-state capture".into(),
-                );
+                if braces != 0 {
+                    return Err(
+                        "SEARCH_DIR inside a braced command requires syntax-context capture".into(),
+                    );
+                }
+                push_search_dir(&tokens, &mut index, &mut result)?;
             }
             Token::Word("MAP" | "HLL" | "SYSLIB", false) => {
                 return Err(
@@ -382,7 +436,14 @@ mod tests {
     #[test]
     fn refuses_search_mutation_and_nonlocal_or_implicit_operands() {
         for source in [
-            "SEARCH_DIR(local)",
+            "SEARCH_DIR(/etc)",
+            "SEARCH_DIR(/usr/lib)",
+            "SEARCH_DIR(../escape)",
+            "SEARCH_DIR(local/../escape)",
+            "SEARCH_DIR(=/usr/lib)",
+            "SEARCH_DIR($SYSROOT/lib)",
+            "SEARCH_DIR(\"\")",
+            "SEARCH_DIR(a b)",
             "MAP(side-effect.map)",
             "HLL(runtime)",
             "SYSLIB(native)",
@@ -396,6 +457,34 @@ mod tests {
         ] {
             assert!(dependencies(source.as_bytes()).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn parses_bounded_search_dir_operands_inside_workspace_or_canonical_roots() {
+        let actual = dependencies(
+            br#"
+            SEARCH_DIR(libs)
+            SEARCH_DIR("./nested/libs")
+            SEARCH_DIR("/__rabs/workspace/vendor/libs")
+            INPUT(helper.a)
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            actual,
+            [
+                (DependencyKind::SearchDir, "libs"),
+                (DependencyKind::SearchDir, "./nested/libs"),
+                (DependencyKind::SearchDir, "/__rabs/workspace/vendor/libs"),
+                (DependencyKind::Input, "helper.a"),
+            ]
+            .into_iter()
+            .map(|(kind, path)| Dependency {
+                kind,
+                path: path.into(),
+            })
+            .collect::<Vec<_>>()
+        );
     }
 
     #[test]

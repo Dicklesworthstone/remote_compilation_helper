@@ -41,7 +41,10 @@ pub mod grant_planes;
 pub mod hard_exclusions;
 pub mod health_policy;
 pub mod lineage_waiters;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod managed_pool;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod pool_sizing;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod priority_classes;
 pub mod speculation_brownout;

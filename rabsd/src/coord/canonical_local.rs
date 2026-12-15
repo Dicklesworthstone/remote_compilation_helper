@@ -95,6 +95,7 @@ const RUSTDOC: &str = "/__rabs/toolchain/bin/rustdoc";
 const TARGET: &str = "/__rabs/out/cargo";
 const WRAPPER: &str = "/__rabs/home/control/rabs-wrap";
 const ARCHIVE_WRAPPER: &str = "/__rabs/home/control/rabs-ar";
+const LINK_WRAPPER: &str = "/__rabs/home/control/rabs-ld";
 const SOCKET: &str = "/__rabs/home/control/rustc.sock";
 const MAX_GRAPH_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -177,6 +178,11 @@ struct Profile {
     /// compiler unchanged; these fields do not enable general link caching.
     native_c: Option<String>,
     native_cxx: Option<String>,
+    /// Opt-in exact native link caching (`rabs-ld`/`rabs-link`) using an
+    /// ordinary executable linker member of the captured toolchain, e.g.
+    /// `bin/ld`, `bin/ld.lld`, or `bin/cc`.
+    #[serde(default)]
+    native_linker: Option<String>,
     /// A persistent coordinator can own several independent canonical builds.
     /// This socket stays outside the compiler namespace.
     service_socket: Option<PathBuf>,
@@ -1311,9 +1317,11 @@ impl Profile {
     fn command_environment(&self) -> io::Result<Vec<(String, String)>> {
         self.native_archive_program()?;
         self.native_compile_programs()?;
+        self.native_linker_program()?;
         require(
             self.native_c.is_some()
                 || self.native_cxx.is_some()
+                || self.native_linker.is_some()
                 || !self
                     .env
                     .keys()
@@ -1435,6 +1443,33 @@ impl Profile {
             ).map_err(|error| invalid(error.to_string()))?;
         }
         Ok(programs)
+    }
+
+    fn native_linker_program(&self) -> io::Result<Option<String>> {
+        const ALLOWED_LINKERS: &[&str] = &[
+            "ld", "ld.lld", "ld.bfd", "ld.gold", "lld", "mold", "cc", "gcc", "clang", "c++", "g++",
+            "clang++",
+        ];
+
+        let Some(member) = &self.native_linker else {
+            return Ok(None);
+        };
+        require(
+            relative_member(member)
+                && Path::new(member)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| ALLOWED_LINKERS.contains(&name)),
+            "native_linker must name an ordinary relative linker member of the captured toolchain",
+        )?;
+        require(
+            !self
+                .env
+                .keys()
+                .any(|name| matches!(name.as_str(), "LD" | "HOST_LD" | "TARGET_LD")),
+            "native_linker cannot be combined with an env linker override",
+        )?;
+        Ok(Some(format!("/__rabs/toolchain/{member}")))
     }
 
     fn source_specification(&self) -> io::Result<Value> {
@@ -2101,6 +2136,7 @@ fn run_operation_owned(
     ])?;
     let native_archive = profile.native_archive_program()?;
     let native_compilers = profile.native_compile_programs()?;
+    let native_linker = profile.native_linker_program()?;
     let paths = if let Some(program) = &native_archive {
         paths
             .with_native_archive_tool(program)
@@ -2112,6 +2148,11 @@ fn run_operation_owned(
     for (language, program) in &native_compilers {
         paths = paths
             .with_native_compile_tool(*language, program)
+            .map_err(io::Error::other)?;
+    }
+    if let Some(program) = &native_linker {
+        paths = paths
+            .with_native_link_tool(program)
             .map_err(io::Error::other)?;
     }
     if profile.command == CompilationCommand::Clippy {
@@ -2253,6 +2294,12 @@ fn run_operation_owned(
             (real.into(), program.clone()),
         ]);
     }
+    if let Some(program) = &native_linker {
+        spec.env.extend([
+            ("LD".into(), LINK_WRAPPER.into()),
+            ("RABS_REAL_LD".into(), program.clone()),
+        ]);
+    }
     let wrapper_sha256: Option<[u8; 32]> =
         if profile.target_cache.is_some() || profile.whole_command_cache.is_some() {
             Some(Sha256::digest(&wrapper_bytes).into())
@@ -2387,6 +2434,11 @@ fn run_operation_owned(
     for (language, program) in &native_compilers {
         paths = paths
             .with_native_compile_tool(*language, program)
+            .map_err(io::Error::other)?;
+    }
+    if let Some(program) = &native_linker {
+        paths = paths
+            .with_native_link_tool(program)
             .map_err(io::Error::other)?;
     }
     let paths = if graph.requires_closed_dependency_execution() {
@@ -2604,6 +2656,10 @@ fn run_operation_owned(
             rabs_key::native_compile::NativeCompileLanguage::Cxx => "rabs-cxx",
         };
         install_wrapper(&control.join(name), &wrapper_bytes)?;
+    }
+    if native_linker.is_some() {
+        install_wrapper(&control.join("rabs-ld"), &wrapper_bytes)?;
+        install_wrapper(&control.join("rabs-link"), &wrapper_bytes)?;
     }
     drop(wrapper_bytes);
     let cargo_home_baseline = if whole_command_admitted {
@@ -3886,6 +3942,29 @@ mod tests {
                 "{member:?}: {failure}"
             );
         }
+    }
+
+    #[test]
+    fn native_linker_profile_selects_only_explicit_captured_linker_member() {
+        let mut profile = application_environment_profile();
+        assert_eq!(profile.native_linker_program().unwrap(), None);
+        for member in ["bin/ld", "bin/ld.lld", "bin/cc", "sdk/bin/mold"] {
+            profile.native_linker = Some(member.into());
+            assert_eq!(
+                profile.native_linker_program().unwrap(),
+                Some(format!("/__rabs/toolchain/{member}"))
+            );
+            assert!(profile.validate_logical().is_ok());
+        }
+        for bad in ["", "/usr/bin/ld", "../bin/ld", "bin/ar", "bin/ld\0"] {
+            profile.native_linker = Some(bad.into());
+            let err = profile.validate_logical().unwrap_err().to_string();
+            assert!(err.contains("native_linker must name"), "{bad:?}: {err}");
+        }
+        profile.native_linker = Some("bin/ld.lld".into());
+        profile.env.insert("LD".into(), "/usr/bin/ld".into());
+        let err = profile.validate_logical().unwrap_err().to_string();
+        assert!(err.contains("linker override"), "{err}");
     }
 
     #[test]

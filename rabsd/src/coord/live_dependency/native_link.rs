@@ -897,9 +897,15 @@ impl PreparedNativeLink {
             link_error(format!("resolve cwd {}: {err}", workspace_root.display()))
         })?;
 
-        let linker_program = if let Some(paths) = &req.canonical_paths
-            && tool.starts_with("/__rabs/")
-        {
+        let linker_program = if let Some(paths) = &req.canonical_paths {
+            let expected = paths
+                .native_link_tool()
+                .ok_or_else(|| link_error("native linker was not selected by the operation"))?;
+            if tool != expected {
+                return Err(link_error(
+                    "native linker differs from the operation's selected captured linker",
+                ));
+            }
             paths.physical(Path::new(tool))?
         } else {
             PathBuf::from(tool)
@@ -1426,6 +1432,39 @@ impl PreparedNativeLink {
             }
         }
 
+        // Pre-register bounded `SEARCH_DIR(...)` directories from explicit `-T`
+        // scripts before `-l<name>` library resolution so `-l` matches GNU ld
+        // search ordering while staying strictly inside captured roots.
+        let is_gnu_ld = linker_profile.version_line.starts_with("GNU ld ");
+        for root in script_roots.iter().filter(|r| r.input_directory.is_none()) {
+            if let Some(script) = script_map.get(&root.path) {
+                let deps = script_inputs::dependencies(&script.3).map_err(link_error)?;
+                for dep in deps
+                    .into_iter()
+                    .filter(|d| d.kind == script_inputs::DependencyKind::SearchDir)
+                {
+                    if !is_gnu_ld {
+                        return Err(link_error(
+                            "local linker-script SEARCH_DIR capture requires GNU ld",
+                        ));
+                    }
+                    let (_, pdir) = register_search_dir(
+                        &dep.path,
+                        &workspace_canon,
+                        req.canonical_paths.as_deref(),
+                        &mut closure.search_directories,
+                        &mut search_dirs_phys,
+                    )?;
+                    if !pdir.is_dir() {
+                        return Err(link_error(format!(
+                            "linker-script SEARCH_DIR target is not an existing directory: {}",
+                            dep.path
+                        )));
+                    }
+                }
+            }
+        }
+
         let output_raw = output_arg
             .ok_or_else(|| link_error("exact link caching requires explicit -o <output>"))?;
         let physical_output = if let Some(paths) = &req.canonical_paths
@@ -1567,8 +1606,9 @@ impl PreparedNativeLink {
                 "/__rabs/workspace"
             },
             canonical_paths: req.canonical_paths.as_deref(),
-            search_directories: &search_dirs_phys,
-            gnu_ld: linker_profile.version_line.starts_with("GNU ld "),
+            search_directories: &mut search_dirs_phys,
+            gnu_ld: is_gnu_ld,
+            has_named_libs: !named_libs.is_empty(),
             files: &mut file_map,
             library_files: &resolved_lib_files,
             scripts: &mut script_map,
@@ -2312,8 +2352,9 @@ struct LinkerScriptCapture<'a> {
     workspace: &'a Path,
     cwd: &'a str,
     canonical_paths: Option<&'a canonical::CanonicalPaths>,
-    search_directories: &'a [LinkSearchDirectory],
+    search_directories: &'a mut Vec<LinkSearchDirectory>,
     gnu_ld: bool,
+    has_named_libs: bool,
     files: &'a mut BTreeMap<String, CapturedLinkFile>,
     library_files: &'a BTreeMap<String, CapturedLinkFile>,
     scripts: &'a mut BTreeMap<String, CapturedLinkScript>,
@@ -2398,6 +2439,35 @@ impl LinkerScriptCapture<'_> {
             self.dependencies += 1;
             if self.dependencies > MAX_EXPANDED_ARGS {
                 return Err(link_error("linker-script dependency count exceeds bound"));
+            }
+            if dependency.kind == script_inputs::DependencyKind::SearchDir {
+                if root.input_directory.is_some() && self.has_named_libs {
+                    return Err(link_error(
+                        "SEARCH_DIR in an implicit script after -l resolution requires multi-pass search capture",
+                    ));
+                }
+                let (vdir, pdir) = canonicalize_under_root(
+                    Path::new(&dependency.path),
+                    self.workspace,
+                    self.canonical_paths,
+                )?;
+                let pdir = pdir.ok_or_else(|| link_error("missing physical SEARCH_DIR"))?;
+                if !pdir.is_dir() {
+                    return Err(link_error(format!(
+                        "linker-script SEARCH_DIR target is not an existing directory: {}",
+                        dependency.path
+                    )));
+                }
+                if !self.search_directories.iter().any(|d| d.visible == vdir) {
+                    let _ = register_search_dir(
+                        &dependency.path,
+                        self.workspace,
+                        self.canonical_paths,
+                        &mut self.closure.search_directories,
+                        self.search_directories,
+                    )?;
+                }
+                continue;
             }
             if dependency.kind == script_inputs::DependencyKind::Startup
                 && root.input_directory.is_some()
@@ -6985,5 +7055,175 @@ mod tests {
         let run = Command::new(wt_inc.path().join("app")).output().unwrap();
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ans=42");
+    }
+
+    #[test]
+    fn exact_link_cache_handles_bounded_search_dir_and_rejects_escaping_paths() {
+        if !Path::new("/usr/bin/cc").is_file() {
+            return;
+        }
+        let sha256_hex = |data: &[u8]| -> String {
+            Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("LC_ALL".to_owned(), "C".to_owned()),
+            ("SOURCE_DATE_EPOCH".to_owned(), "1700000000".to_owned()),
+        ];
+        let (_cas_dir, _coord, lane) = boot_live_lane();
+
+        let make_search_dir_worktree = |val: i32, script_extra: &str| {
+            let wt = crate::test_util::private_tempdir();
+            let libs_dir = wt.path().join("custom_libs");
+            std::fs::create_dir_all(&libs_dir).unwrap();
+            std::fs::write(
+                wt.path().join("helper.c"),
+                format!("int helper_val(void) {{ return {val}; }}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                wt.path().join("main.c"),
+                "#include <stdio.h>\nextern int helper_val(void);\nint main(void) { printf(\"sd=%d\\n\", helper_val()); return 0; }\n",
+            )
+            .unwrap();
+            assert!(
+                Command::new("/usr/bin/cc")
+                    .current_dir(wt.path())
+                    .args(["-c", "helper.c", "-o", "helper.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("/usr/bin/cc")
+                    .current_dir(wt.path())
+                    .args(["-c", "main.c", "-o", "main.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("ar")
+                    .current_dir(wt.path())
+                    .args(["rcs", "custom_libs/libhelper.a", "helper.o"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            // Implicit linker script using bounded SEARCH_DIR(custom_libs) to resolve libhelper.a
+            // WITHOUT passing `-L custom_libs` on the command line!
+            std::fs::write(
+                wt.path().join("search.ld"),
+                format!("SEARCH_DIR(custom_libs)\nINPUT(libhelper.a)\n{script_extra}"),
+            )
+            .unwrap();
+            wt
+        };
+
+        let link_argv = vec![
+            "/usr/bin/cc".to_owned(),
+            "main.o".to_owned(),
+            "search.ld".to_owned(),
+            "-o".to_owned(),
+            "app".to_owned(),
+        ];
+
+        // Stock linker baseline output SHA-256.
+        let wt_stock = make_search_dir_worktree(77, "");
+        assert!(
+            Command::new("/usr/bin/cc")
+                .current_dir(wt_stock.path())
+                .args(["main.o", "search.ld", "-o", "app"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let stock_bytes = std::fs::read(wt_stock.path().join("app")).unwrap();
+        let stock_sha256 = sha256_hex(&stock_bytes);
+
+        // Qualify across 3 clean worktrees, then verify 4th earns exact CAS HIT.
+        for _ in 0..3 {
+            let wt_q = make_search_dir_worktree(77, "");
+            let (d, _, _, _) = execute_or_serve_link(&lane, wt_q.path(), &link_argv);
+            assert_eq!(d, "execute");
+        }
+
+        let wt_hit = make_search_dir_worktree(77, "");
+        let prepared_v1 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &link_argv,
+            cwd: wt_hit.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("prepare bounded SEARCH_DIR link");
+        let action_key_v1 = format!("{:?}", prepared_v1.action_key);
+
+        let t0 = std::time::Instant::now();
+        let (decision, hit_bytes, _, _) = execute_or_serve_link(&lane, wt_hit.path(), &link_argv);
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        assert_eq!(
+            decision, "hit",
+            "4th identical bounded SEARCH_DIR link must hit"
+        );
+        let output_sha256 = sha256_hex(&hit_bytes);
+        assert_eq!(
+            output_sha256, stock_sha256,
+            "cached binary must match stock linker byte-for-byte"
+        );
+        let run = Command::new(wt_hit.path().join("app")).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "sd=77");
+
+        // Emit structured M5 JSONL record.
+        let record = serde_json::json!({
+            "stage": "m5_native_link",
+            "tool": "/usr/bin/cc",
+            "action_key": action_key_v1,
+            "cache_outcome": decision,
+            "output_sha256": output_sha256,
+            "stock_sha256": stock_sha256,
+            "elapsed_ms": elapsed_ms,
+        });
+        eprintln!("{record}");
+
+        // Negative control 1: mutating the archive resolved via SEARCH_DIR changes the action key.
+        let wt_mut = make_search_dir_worktree(88, "");
+        let prepared_v2 = PreparedNativeLink::prepare(NativeLinkRequest {
+            argv: &link_argv,
+            cwd: wt_mut.path().to_str().unwrap(),
+            env: &env,
+            canonical_paths: None,
+        })
+        .expect("prepare mutated SEARCH_DIR link");
+        let action_key_v2 = format!("{:?}", prepared_v2.action_key);
+        assert_ne!(
+            action_key_v1, action_key_v2,
+            "mutating library resolved through SEARCH_DIR must invalidate action key"
+        );
+        let (mut_decision, _, _, _) = execute_or_serve_link(&lane, wt_mut.path(), &link_argv);
+        assert_eq!(mut_decision, "execute");
+
+        // Negative control 2: escaping or nonexistent SEARCH_DIR paths MUST be strictly refused.
+        for bad_script in [
+            "SEARCH_DIR(/etc)\nINPUT(libhelper.a)\n",
+            "SEARCH_DIR(../outside)\nINPUT(libhelper.a)\n",
+            "SEARCH_DIR(nonexistent_dir)\nINPUT(libhelper.a)\n",
+        ] {
+            let wt_bad = make_search_dir_worktree(77, "");
+            std::fs::write(wt_bad.path().join("search.ld"), bad_script).unwrap();
+            let res = PreparedNativeLink::prepare(NativeLinkRequest {
+                argv: &link_argv,
+                cwd: wt_bad.path().to_str().unwrap(),
+                env: &env,
+                canonical_paths: None,
+            });
+            assert!(
+                res.is_err(),
+                "escaping or missing SEARCH_DIR must be refused: {bad_script:?}"
+            );
+        }
     }
 }

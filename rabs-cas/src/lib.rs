@@ -47,6 +47,7 @@ pub mod chunking;
 pub mod closure_validation;
 pub mod collision_policy;
 pub mod compression_policy;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod crash_matrix;
 pub mod dependency_snapshot;
 pub mod digest_set;
@@ -73,6 +74,7 @@ pub mod serving_state;
 pub mod sparse_writer;
 pub mod staging_journal;
 pub mod startup_reconciliation;
+#[cfg(feature = "experimental-unwired-models")]
 pub mod terminal_gate;
 pub mod tree_manifest;
 pub mod trust_evidence;

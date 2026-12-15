@@ -14,6 +14,11 @@ publish = false
 [lib]
 doctest = false
 
+# Unwired prototype modules stay opt-in (off by default; bead 4pidu.53).
+[features]
+default = []
+experimental-unwired-models = []
+
 # rabs-protocol is the ONLY permitted dependency. No Tokio, no Asupersync,
 # no network/filesystem/process crates. Dependency-direction CI (bead A002)
 # enforces this.

@@ -63,6 +63,7 @@ pub struct CanonicalPaths {
     native_archive_tool: Option<String>,
     native_c_tool: Option<String>,
     native_cxx_tool: Option<String>,
+    native_link_tool: Option<String>,
     closed_dependency_execution_required: bool,
     workspace_units: Vec<CompilationUnit>,
     workspace_tests_selected: bool,
@@ -348,6 +349,7 @@ impl CanonicalPaths {
             native_archive_tool: None,
             native_c_tool: None,
             native_cxx_tool: None,
+            native_link_tool: None,
             closed_dependency_execution_required: false,
             workspace_units: Vec::new(),
             workspace_tests_selected: false,
@@ -490,6 +492,48 @@ impl CanonicalPaths {
             rabs_key::native_compile::NativeCompileLanguage::C => self.native_c_tool.as_deref(),
             rabs_key::native_compile::NativeCompileLanguage::Cxx => self.native_cxx_tool.as_deref(),
         }
+    }
+
+    /// Bind an operator-selected linker program from the captured toolchain before
+    /// exposing `rabs-ld`/`rabs-link` to project code (M5 exact link cache).
+    pub(crate) fn with_native_link_tool(
+        mut self: Arc<Self>,
+        program: &str,
+    ) -> Result<Arc<Self>, String> {
+        const ALLOWED_LINKERS: &[&str] = &[
+            "ld", "ld.lld", "ld.bfd", "ld.gold", "lld", "mold", "cc", "gcc", "clang", "c++", "g++",
+            "clang++",
+        ];
+
+        let path = Path::new(program);
+        if !ordinary_absolute(path)
+            || !path.starts_with("/__rabs/toolchain")
+            || !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| ALLOWED_LINKERS.contains(&name))
+        {
+            return Err(
+                "native linker must be an ordinary selected linker in the captured toolchain"
+                    .into(),
+            );
+        }
+        let metadata =
+            std::fs::symlink_metadata(self.physical(path)?).map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return Err("native linker must be an ordinary captured executable".into());
+        }
+        let paths = Arc::get_mut(&mut self)
+            .ok_or("native linker must be bound before sharing its capability")?;
+        if paths.native_link_tool.is_some() {
+            return Err("native linker is already bound".into());
+        }
+        paths.native_link_tool = Some(program.to_owned());
+        Ok(self)
+    }
+
+    pub(crate) fn native_link_tool(&self) -> Option<&str> {
+        self.native_link_tool.as_deref()
     }
 
     /// Recheck the exact compiler image and, for a reused remote SDK, its
@@ -1146,6 +1190,44 @@ mod tests {
         assert!(
             paths
                 .with_native_archive_tool("/__rabs/toolchain/llvm-ar")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn native_link_capability_requires_ordinary_executable_captured_linker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (owner, paths) = fixture();
+        assert_eq!(paths.native_link_tool(), None);
+        let bin = owner.path().join("2/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let ld = bin.join("ld.lld");
+        std::fs::write(&ld, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&ld, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        for bad in [
+            "/usr/bin/ld",
+            "/__rabs/toolchain/bin/not-a-linker",
+            "/__rabs/workspace/ld.lld",
+        ] {
+            assert!(
+                Arc::clone(&paths).with_native_link_tool(bad).is_err(),
+                "{bad}"
+            );
+        }
+
+        let bound = paths
+            .with_native_link_tool("/__rabs/toolchain/bin/ld.lld")
+            .unwrap();
+        assert_eq!(
+            bound.native_link_tool(),
+            Some("/__rabs/toolchain/bin/ld.lld")
+        );
+        // Rebinding a second time must fail.
+        assert!(
+            bound
+                .with_native_link_tool("/__rabs/toolchain/bin/ld.lld")
                 .is_err()
         );
     }

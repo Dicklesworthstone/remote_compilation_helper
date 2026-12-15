@@ -14,6 +14,11 @@ publish = false
 [lib]
 doctest = false
 
+# Unwired deferred-model modules stay opt-in (off by default; bead 4pidu.53).
+[features]
+default = []
+experimental-deferred-models = []
+
 # Exact revision pin per docs/adr/007-asupersync-revision-pin.md (bead A003):
 # the plan-reviewed commit; advances ONLY via the ADR's upgrade procedure
 # (A010 report + A009 contract suite). This crate is the sole place

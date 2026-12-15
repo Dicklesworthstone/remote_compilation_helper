@@ -35,15 +35,17 @@
 //!
 //! - **Live daemon/worker runtime modules** (wired into `rabsd` / `rabs-wkr`):
 //!   `daemon_runtime`, `obligations`, `obligation_dashboard`, `crashpack`,
-//!   `region_tree`, `worker_transport`, `process_groups`, `stream_drain`,
-//!   `jobserver`, `root_permits`.
-//! - **Deferred model/policy libraries** (unit-tested contracts awaiting
-//!   later-milestone direct runtime wiring — never claim live integration):
-//!   `attempt_outcome`, `cargo_launch`, `delivery_obligations`, `supervision`,
-//!   `termination`.
+//!   `region_tree`, `supervision` (used by `crashpack`), `worker_transport`,
+//!   `process_groups`, `stream_drain`, `jobserver`, `root_permits`.
+//! - **Integration-tested runtime adapters** (compiled by default for live
+//!   Linux integration suites): `cargo_launch`, `termination`.
+//! - **Deferred model/policy libraries** (feature-gated behind
+//!   `experimental-deferred-models`, off by default — never claim live
+//!   integration): `attempt_outcome`, `delivery_obligations`.
 
 pub mod crashpack;
 pub mod daemon_runtime;
+#[cfg(feature = "experimental-deferred-models")]
 pub mod delivery_obligations;
 pub mod obligation_dashboard;
 pub mod obligations;
@@ -51,6 +53,7 @@ pub mod region_tree;
 pub mod supervision;
 pub mod worker_transport;
 
+#[cfg(feature = "experimental-deferred-models")]
 pub mod attempt_outcome;
 pub mod cargo_launch;
 pub mod jobserver;

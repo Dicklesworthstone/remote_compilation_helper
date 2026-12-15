@@ -13,6 +13,14 @@ description = "Stable RABS domain and wire schemas shared by wrappers, edge, coo
 [lib]
 doctest = false
 
+# Unwired future-milestone and prototype schemas stay opt-in (off by default)
+# so normal builds expose only wired or integration-tested protocol surfaces
+# (bead 4pidu.53). Opt in with `--all-features` to compile and test them.
+[features]
+default = []
+experimental-m12-test-cache = []
+experimental-unwired-models = []
+
 # INTENTIONALLY EMPTY: rabs-protocol must never depend on Asupersync, Tokio,
 # network servers, daemon crates, or anything with filesystem/process effects.
 # Dependency-direction CI (bead A002) enforces this.

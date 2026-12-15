@@ -23,6 +23,8 @@ fsqlite = ["dep:fsqlite"]
 # (bd-g900u). Off by default; never in a normal build. rabsd enables it as
 # a dev-dependency feature only.
 test-support = []
+# Unwired prototype modules stay opt-in (off by default; bead 4pidu.53).
+experimental-unwired-models = []
 
 # Core storage APIs stay synchronous; the FrankenSQLite backend encapsulates
 # its own runtime. Filesystem effects are permitted here (this crate OWNS durable storage). The metadata

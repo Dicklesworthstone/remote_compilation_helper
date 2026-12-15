@@ -14,6 +14,11 @@ publish = false
 [lib]
 doctest = false
 
+# Unwired prototype modules stay opt-in (off by default; bead 4pidu.53).
+[features]
+default = []
+experimental-unwired-models = []
+
 # Pure policy core: decisions are deterministic functions of typed evidence
 # (worker snapshots, resource envelopes) so receipts replay. No Tokio, no
 # Asupersync, no I/O. Dependency-direction CI (bead A002) enforces this.

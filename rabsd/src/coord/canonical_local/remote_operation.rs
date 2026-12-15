@@ -70,6 +70,10 @@ pub(super) struct RemoteOperationSettings {
     pub(super) native_c: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) native_cxx: Option<String>,
+    /// Optional ordinary relative linker member (`bin/ld`, `bin/ld.lld`, `bin/cc`)
+    /// for M5 exact link caching (`rabs-ld`/`rabs-link`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) native_linker: Option<String>,
 }
 
 impl RemoteOperationSettings {
@@ -118,6 +122,7 @@ impl RemoteOperationSettings {
             native_archive: self.native_archive.clone(),
             native_c: self.native_c.clone(),
             native_cxx: self.native_cxx.clone(),
+            native_linker: self.native_linker.clone(),
             service_socket: None,
             command: self.command,
             stdin: self.stdin,
