@@ -242,8 +242,12 @@ fn namespace_command(
     // Match ssh.rs's registry layout. No source, pair or activity descriptors
     // exist in this parent. Every attempt drops its metadata flock before the
     // bounded wait, allowing exact-owner recovery to release the old claim.
+    // Give only the first attempt the longer contention window. On a
+    // validated conflict the admission loop already has a monotonic deadline
+    // on this worker. Pass it through instead of restarting the wait.
     Ok(format!(
         "{locate}{setup}rch_source_attempt() {{ (\nset -eu\n\
+         export RCH_NAMESPACE_LOCK_WINDOW=\"${{rch_admission_deadline:-initial}}\"\n\
          exec \"$rch_admission_worker\" source-admission metadata-lock \"$registry/metadata.lock\" sh -c {script} \
          rch-source-namespace \"$registry\" {identity} {digest} topology {check} {create} \
          <<'RCH_NAMESPACE_SCOPE'\n{body}RCH_NAMESPACE_SCOPE\n\
@@ -1108,6 +1112,9 @@ mod tests {
         let output = std::process::Command::new("sh")
             .args(["-c", &command])
             .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+            // The namespace script must supply its own first-attempt
+            // window, ignoring any deadline inherited from the worker.
+            .env("RCH_NAMESPACE_LOCK_WINDOW", "1")
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
             .output()

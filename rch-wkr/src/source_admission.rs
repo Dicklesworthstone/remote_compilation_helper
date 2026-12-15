@@ -161,12 +161,39 @@ mod unix {
         Ok(0)
     }
 
+    // bd-3n1qs: ordinary registry RPCs on hz4 held this mutex for 5–7s.
+    // Allow a nine-second first wait inside the existing 15s controller.
+    // Retries must fit the original conflict deadline. Legacy clients do
+    // not send a window and keep their original five-second wait.
+    fn metadata_deadline(
+        started: u64,
+        timing_scale: f64,
+        window: Option<&OsStr>,
+    ) -> io::Result<u64> {
+        let legacy = deadline(started, budget(5, timing_scale)?)?;
+        match window {
+            None => Ok(legacy),
+            Some(value) if value == "initial" => deadline(started, budget(9, timing_scale)?),
+            Some(value) => {
+                let retry = decimal(value)?;
+                if retry == 0 || retry > MAX_CLOCK_NS {
+                    return Err(invalid("invalid retry deadline"));
+                }
+                Ok(legacy.min(retry))
+            }
+        }
+    }
+
     fn metadata_lock(arguments: &[OsString], timing_scale: f64) -> io::Result<i32> {
         if arguments.len() < 2 {
             return Err(invalid("metadata lock requires a path and command"));
         }
         let started = now_ns()?;
-        let deadline = deadline(started, budget(5, timing_scale)?)?;
+        let deadline = metadata_deadline(
+            started,
+            timing_scale,
+            std::env::var_os("RCH_NAMESPACE_LOCK_WINDOW").as_deref(),
+        )?;
         let path = &arguments[0];
         let descriptor = rustix::fs::open(
             path,
@@ -274,6 +301,19 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn metadata_wait_only_extends_initial_contention() {
+            let start = 1_000_000_000;
+            let end = |window: &str| metadata_deadline(start, 1.25, Some(OsStr::new(window)));
+            assert_eq!(metadata_deadline(start, 1.25, None).unwrap(), 7_250_000_000);
+            assert_eq!(end("initial").unwrap(), 12_250_000_000);
+            assert_eq!(end("3500000000").unwrap(), 3_500_000_000);
+            assert_eq!(end("12300000000").unwrap(), 7_250_000_000);
+            for invalid in ["", "0", "initial ", "9223372036854775808"] {
+                assert!(end(invalid).is_err());
+            }
+        }
 
         #[test]
         fn transported_scale_preserves_the_finite_decimal_domain() {
