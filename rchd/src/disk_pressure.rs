@@ -92,6 +92,10 @@ pub struct PressureAssessment {
     /// Disk I/O utilization percentage when telemetry is available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_io_util_pct: Option<f64>,
+    /// Retain the host-wide I/O stall sample for disk-only refreshes. The
+    /// receipt time below bounds its lifetime just like memory pressure.
+    #[serde(skip)]
+    pub(crate) io_psi_full_avg60: Option<f64>,
     /// Memory pressure score when telemetry is available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_pressure: Option<f64>,
@@ -121,6 +125,7 @@ impl Default for PressureAssessment {
             build_disk_free_gb: None,
             build_disk_total_gb: None,
             disk_io_util_pct: None,
+            io_psi_full_avg60: None,
             memory_pressure: None,
             telemetry_age_secs: None,
             telemetry_fresh: false,
@@ -815,6 +820,7 @@ impl DiskPressureMonitor {
             let disk_total_gb = next.disk_total_gb.unwrap_or(-1.0);
             let disk_free_ratio = next.disk_free_ratio.unwrap_or(-1.0);
             let disk_io_util_pct = next.disk_io_util_pct.unwrap_or(-1.0);
+            let io_psi_full_avg60 = next.io_psi_full_avg60.unwrap_or(-1.0);
             let memory_pressure = next.memory_pressure.unwrap_or(-1.0);
             // -1 = "never received", consistent with the other unknown-value
             // sentinels above (previously u64::MAX, which rendered as
@@ -835,6 +841,7 @@ impl DiskPressureMonitor {
                     disk_total_gb,
                     disk_free_ratio,
                     disk_io_util_pct,
+                    io_psi_full_avg60,
                     memory_pressure,
                     telemetry_age_secs,
                     "Disk pressure policy decision"
@@ -849,6 +856,7 @@ impl DiskPressureMonitor {
                     disk_total_gb,
                     disk_free_ratio,
                     disk_io_util_pct,
+                    io_psi_full_avg60,
                     memory_pressure,
                     telemetry_age_secs,
                     "Disk pressure policy decision"
@@ -863,6 +871,7 @@ impl DiskPressureMonitor {
                     disk_total_gb,
                     disk_free_ratio,
                     disk_io_util_pct,
+                    io_psi_full_avg60,
                     memory_pressure,
                     telemetry_age_secs,
                     "Disk pressure policy decision"
@@ -916,6 +925,11 @@ fn telemetry_freshness_sample(
     }
 }
 
+// Be conservative about withholding a whole worker. At this level all
+// non-idle tasks are stalled on I/O for at least half the rolling minute.
+// A busy device or an isolated 10-second spike alone is insufficient.
+const CRITICAL_IO_PSI_FULL_AVG60: f64 = 50.0;
+
 /// Evaluate pressure policy from capabilities + latest telemetry.
 pub fn evaluate_pressure_policy(
     capabilities: &WorkerCapabilities,
@@ -923,18 +937,14 @@ pub fn evaluate_pressure_policy(
     config: &DiskPressurePolicyConfig,
 ) -> PressureAssessment {
     let memory_pressure = latest.map(|entry| entry.telemetry.memory.admission_pressure());
-    let disk_io_util_pct = latest.and_then(|entry| {
-        entry
-            .telemetry
-            .disk
-            .as_ref()
-            .map(|disk| disk.max_io_utilization_pct)
-    });
+    let disk = latest.and_then(|entry| entry.telemetry.disk.as_ref());
     evaluate_pressure_with_metrics(
         capabilities,
         latest.map(|entry| entry.received_at.timestamp_millis()),
         true,
-        disk_io_util_pct,
+        disk.map(|sample| sample.max_io_utilization_pct),
+        disk.and_then(|sample| sample.io_psi_full_avg60)
+            .filter(|pct| (0.0..=100.0).contains(pct)),
         memory_pressure,
         config,
     )
@@ -959,6 +969,7 @@ pub(crate) fn refresh_pressure_policy(
         received_at,
         previous.telemetry_fresh,
         previous.disk_io_util_pct,
+        previous.io_psi_full_avg60,
         previous.memory_pressure,
         config,
     );
@@ -981,6 +992,7 @@ fn evaluate_pressure_with_metrics(
     telemetry_received_at_unix_ms: Option<i64>,
     freshness_permitted: bool,
     disk_io_util_pct: Option<f64>,
+    io_psi_full_avg60: Option<f64>,
     memory_pressure: Option<f64>,
     config: &DiskPressurePolicyConfig,
 ) -> PressureAssessment {
@@ -1089,38 +1101,53 @@ fn evaluate_pressure_with_metrics(
     // Staging can be a third filesystem. Its absolute and ratio thresholds
     // must both be enforced, without reinterpreting a differing sample as
     // `/tmp` or letting a low-ratio, roomy canonical volume hide it.
-    let (state, confidence, reason_code, mut policy_rule) =
-        if let Some(staging) = &capabilities.staging_disk {
-            let mut staging_verdict = match staging.measured_gb() {
-                Some(_) if capabilities.measured_build_disk_gb().is_none() => (
-                    PressureState::Critical,
-                    PressureConfidence::Low,
-                    "build_disk_unavailable".to_string(),
-                    "required_build_roots_unmeasured".to_string(),
-                ),
-                Some((free, total)) if telemetry_fresh => classify_with_fresh_telemetry(
-                    free,
-                    total,
-                    free / total,
-                    disk_io_util_pct,
-                    memory_pressure,
-                    config,
-                ),
-                Some((free, total)) => {
-                    classify_without_fresh_telemetry(free, total, free / total, config)
-                }
-                None => (
-                    PressureState::Critical,
-                    PressureConfidence::Low,
-                    "staging_disk_unavailable".to_string(),
-                    "required_staging_root_unmeasured".to_string(),
-                ),
-            };
-            staging_verdict.3 = format!("staging_root={:?}; {}", staging.root, staging_verdict.3);
-            worse_verdict(verdict, staging_verdict)
-        } else {
-            verdict
+    let verdict = if let Some(staging) = &capabilities.staging_disk {
+        let mut staging_verdict = match staging.measured_gb() {
+            Some(_) if capabilities.measured_build_disk_gb().is_none() => (
+                PressureState::Critical,
+                PressureConfidence::Low,
+                "build_disk_unavailable".to_string(),
+                "required_build_roots_unmeasured".to_string(),
+            ),
+            Some((free, total)) if telemetry_fresh => classify_with_fresh_telemetry(
+                free,
+                total,
+                free / total,
+                disk_io_util_pct,
+                memory_pressure,
+                config,
+            ),
+            Some((free, total)) => {
+                classify_without_fresh_telemetry(free, total, free / total, config)
+            }
+            None => (
+                PressureState::Critical,
+                PressureConfidence::Low,
+                "staging_disk_unavailable".to_string(),
+                "required_staging_root_unmeasured".to_string(),
+            ),
         };
+        staging_verdict.3 = format!("staging_root={:?}; {}", staging.root, staging_verdict.3);
+        worse_verdict(verdict, staging_verdict)
+    } else {
+        verdict
+    };
+
+    // PSI describes the whole host. A roomy disk (or a failed capacity
+    // probe) cannot disprove a fresh stall. Preserve a more specific
+    // critical disk or memory reason when both rules reject the worker.
+    let (state, confidence, reason_code, mut policy_rule) = match io_psi_full_avg60 {
+        Some(pct) if telemetry_fresh && pct >= CRITICAL_IO_PSI_FULL_AVG60 => worse_verdict(
+            verdict,
+            (
+                PressureState::Critical,
+                PressureConfidence::High,
+                "io_stall_critical".to_string(),
+                format!("io_psi_full_avg60={pct:.2} >= {CRITICAL_IO_PSI_FULL_AVG60}"),
+            ),
+        ),
+        _ => verdict,
+    };
 
     // Explain why a low percentage did not zero this worker. The existing
     // status and capabilities surfaces already carry this rule, so operators
@@ -1152,6 +1179,7 @@ fn evaluate_pressure_with_metrics(
         build_disk_free_gb,
         build_disk_total_gb,
         disk_io_util_pct,
+        io_psi_full_avg60,
         memory_pressure,
         telemetry_age_secs,
         telemetry_fresh,
@@ -2907,6 +2935,114 @@ mod tests {
             "{}",
             result.reason_code
         );
+    }
+
+    #[test]
+    fn io_psi_requires_a_fresh_sustained_full_stall_and_preserves_disk_floors() {
+        let caps = test_capabilities(80.0, 200.0);
+        let policy = DiskPressurePolicyConfig::default();
+        let mut sample = test_received_telemetry(12.0, 40.0, 0);
+        for (pct, expected) in [
+            (None, PressureState::Healthy),
+            (Some(0.0), PressureState::Healthy),
+            (Some(49.99), PressureState::Healthy),
+            (Some(50.0), PressureState::Critical),
+            (Some(100.0), PressureState::Critical),
+            (Some(100.01), PressureState::Healthy),
+            (Some(f64::INFINITY), PressureState::Healthy),
+            (Some(f64::NAN), PressureState::Healthy),
+        ] {
+            sample.telemetry.disk.as_mut().unwrap().io_psi_full_avg60 = pct;
+            let result = evaluate_pressure_policy(&caps, Some(&sample), &policy);
+            assert_eq!(result.state, expected, "{pct:?}");
+        }
+
+        sample.telemetry.disk.as_mut().unwrap().io_psi_full_avg60 = Some(55.99);
+        let low_disk = test_capabilities(4.0, 200.0);
+        let full = evaluate_pressure_policy(&low_disk, Some(&sample), &policy);
+        assert_eq!(full.reason_code, "disk_free_below_critical_gb");
+        let recovered = refresh_pressure_policy(&caps, &full, &policy);
+        assert_eq!(recovered.reason_code, "io_stall_critical");
+        assert_eq!(
+            recovered.telemetry_received_at_unix_ms,
+            full.telemetry_received_at_unix_ms
+        );
+        let mut missing = refresh_pressure_policy(&WorkerCapabilities::new(), &recovered, &policy);
+        assert_eq!(missing.reason_code, "io_stall_critical");
+        missing.telemetry_received_at_unix_ms = Some(current_unix_ms() - 91_000);
+        let stale = refresh_pressure_policy(&caps, &missing, &policy);
+        assert!(!stale.telemetry_fresh);
+        assert_eq!(stale.state, PressureState::TelemetryGap);
+        assert_eq!(
+            refresh_pressure_policy(&low_disk, &stale, &policy).state,
+            PressureState::Critical
+        );
+    }
+
+    #[tokio::test]
+    async fn io_psi_poll_blocks_new_admission_and_reservation_until_recovery() {
+        use crate::admission::{AdmissionConfig, AdmissionGate, AdmissionVerdict};
+        use crate::headroom::{HeadroomConfig, HeadroomEstimator};
+
+        let pool = WorkerPool::new();
+        let id = rch_common::WorkerId::new("worker-1");
+        pool.add_worker(rch_common::WorkerConfig {
+            id: id.clone(),
+            host: "worker".into(),
+            user: "builder".into(),
+            total_slots: 8,
+            ..Default::default()
+        })
+        .await;
+        let worker = pool.get(&id).await.unwrap();
+        worker.set_status(rch_common::WorkerStatus::Healthy).await;
+        worker
+            .set_capabilities(test_capabilities(80.0, 200.0))
+            .await;
+        let endpoint = worker.endpoint_snapshot().await;
+        let store = Arc::new(TelemetryStore::new(Duration::from_secs(300), None));
+        let monitor =
+            DiskPressureMonitor::new(pool, store.clone(), DiskPressurePolicyConfig::default());
+        let gate = AdmissionGate::new(
+            AdmissionConfig::default(),
+            Arc::new(HeadroomEstimator::new(
+                Arc::new(crate::history::BuildHistory::new(10)),
+                HeadroomConfig::default(),
+            )),
+        );
+
+        // Even at 97% device utilization the old worker remains eligible
+        // with ample free space. Replay hz3's 2026-12-15 stalled sample on
+        // that same endpoint, then a later healthy reading.
+        let mut wire =
+            serde_json::to_value(test_received_telemetry(97.0, 40.0, 0).telemetry).unwrap();
+        assert!(worker.reserve_slots(1).await);
+        for pct in [None, Some(55.99), Some(0.0)] {
+            if let Some(value) = pct {
+                wire["disk"]["io_psi_full_avg60_v1"] = serde_json::json!(value);
+            }
+            let telemetry = WorkerTelemetry::from_json(&wire.to_string()).unwrap();
+            assert!(telemetry.is_compatible());
+            store.ingest_for_endpoint(telemetry, TelemetrySource::SshPoll, &endpoint);
+            let assessment = monitor.evaluate_worker(worker.clone()).await.unwrap();
+            if pct == Some(55.99) {
+                assert_eq!(assessment.reason_code, "io_stall_critical");
+                assert!(assessment.policy_rule.contains("55.99"));
+                let admission = gate.evaluate(&worker, id.as_str(), "project").await;
+                assert!(
+                    matches!(admission, AdmissionVerdict::Reject { reason_code, .. }
+                    if reason_code == "admission_critical_pressure")
+                );
+                assert!(!worker.reserve_slots(1).await);
+            } else {
+                assert_eq!(assessment.reason_code, "disk_io_high");
+                assert!(worker.reserve_slots(1).await);
+                worker.release_slots(1).await;
+            }
+            assert_eq!(worker.used_slots(), 1, "preserve the running build");
+        }
+        worker.release_slots(1).await;
+        assert_eq!(worker.used_slots(), 0);
     }
 
     #[test]

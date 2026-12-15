@@ -1397,6 +1397,7 @@ mod tests {
             build_disk_free_gb: None,
             build_disk_total_gb: None,
             disk_io_util_pct: None,
+            io_psi_full_avg60: None,
             memory_pressure: None,
             telemetry_age_secs: Some(5),
             telemetry_fresh: true,

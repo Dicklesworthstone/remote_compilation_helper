@@ -344,6 +344,15 @@ pub struct DiskTelemetry {
     pub total_write_throughput_mbps: f64,
     /// Maximum I/O utilization across all devices.
     pub max_io_utilization_pct: f64,
+    /// Host-wide time when all non-idle tasks waited for I/O, in percent.
+    /// Version this optional extension separately. Old daemons reject a new
+    /// envelope version but ignore unknown fields in the current envelope.
+    #[serde(
+        default,
+        rename = "io_psi_full_avg60_v1",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub io_psi_full_avg60: Option<f64>,
     /// File descriptor statistics.
     pub fd_stats: Option<FileDescriptorStats>,
 }
@@ -365,6 +374,7 @@ impl DiskTelemetry {
             total_read_throughput_mbps,
             total_write_throughput_mbps,
             max_io_utilization_pct,
+            io_psi_full_avg60: None,
             fd_stats,
         };
 
@@ -397,6 +407,12 @@ impl DiskTelemetry {
 
         telemetry
     }
+}
+
+// Linux memory and I/O PSI have the same two-line format. Use the same
+// strict parser as the worker's namespace refusal diagnostic.
+fn io_full_avg60(content: &str) -> Option<f64> {
+    super::memory::MemoryPressureStall::parse(content).map(|sample| sample.full_avg60)
 }
 
 /// Collector that maintains state for delta calculations.
@@ -444,7 +460,12 @@ impl DiskCollector {
                 }
             }
 
-            Some(DiskTelemetry::from_metrics(device_metrics, fd_stats))
+            let mut disk = DiskTelemetry::from_metrics(device_metrics, fd_stats);
+            disk.io_psi_full_avg60 = std::fs::read_to_string("/proc/pressure/io")
+                .ok()
+                .as_deref()
+                .and_then(io_full_avg60);
+            Some(disk)
         } else {
             // First call - no previous data to calculate delta
             debug!("Disk collector initialized, first sample collected");
@@ -835,6 +856,47 @@ mod tests {
         info!("RESULT: got expected error");
 
         info!("TEST PASS: test_parse_file_nr_malformed");
+    }
+
+    #[test]
+    fn io_psi_only_publishes_a_complete_full_avg60_sample() {
+        let some = "some avg10=85 avg60=65 avg300=31 total=3000";
+        let full = "full avg10=70.39 avg60=55.99 avg300=13 total=2000";
+        let mut disk = DiskTelemetry::from_metrics(vec![], None);
+        let legacy = serde_json::to_value(&disk).unwrap();
+        assert!(legacy.get("io_psi_full_avg60_v1").is_none());
+        let old: DiskTelemetry = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.io_psi_full_avg60, None);
+        disk.io_psi_full_avg60 = io_full_avg60(&format!("{some}\n{full}\n"));
+        let current = serde_json::to_value(&disk).unwrap();
+        assert_eq!(current["io_psi_full_avg60_v1"], 55.99);
+        assert_eq!(io_full_avg60(some), None);
+        assert_eq!(io_full_avg60(full), None);
+        for value in ["NaN", "101", "-1", ""] {
+            let invalid = format!("{some}\nfull avg10=2 avg60={value} avg300=1 total=3");
+            assert_eq!(io_full_avg60(&invalid), None);
+        }
+        let idle = format!("{some}\nfull avg10=77 avg60=0 avg300=10 total=7");
+        assert_eq!(io_full_avg60(&idle), Some(0.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn io_psi_linux_collector_reads_the_host_sample_after_warmup() {
+        let mut collector = DiskCollector::new();
+        assert!(collector.collect().unwrap().is_none());
+        let disk = collector.collect().unwrap().unwrap();
+        if std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .as_deref()
+            .and_then(io_full_avg60)
+            .is_some()
+        {
+            assert!(
+                disk.io_psi_full_avg60
+                    .is_some_and(|pct| (0.0..=100.0).contains(&pct))
+            );
+        }
     }
 
     #[test]

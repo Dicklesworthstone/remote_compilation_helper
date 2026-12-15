@@ -291,15 +291,24 @@ utilization or the memory pressure score.
 
 ```bash
 rch status --json | jq '.data.daemon.workers[] |
-  {id, pressure_state, pressure_reason_code, pressure_telemetry_age_secs,
+  {id, pressure_state, pressure_reason_code, pressure_policy_rule, pressure_telemetry_age_secs,
    pressure_telemetry_fresh, pressure_disk_io_util_pct, pressure_memory_pressure}'
 ```
 
-The daemon considers disk headroom, device utilization and memory pressure
-at admission. The worker's I/O stall sample comes later and covers the whole
-host. Compare several attempts on the same worker before attributing delays
-to storage. A failed process census or disconnected guardian merits its own
-investigation even on a busy host.
+Linux workers include the host-wide I/O stall average in disk telemetry when
+the kernel supplies a complete PSI sample. With a fresh sample, `rchd` marks
+the worker critical at `full avg60` of 50% or higher, even if the build disk
+has ample free space. Look for `io_stall_critical` and the measured percentage
+in `pressure_policy_rule`. An existing critical disk or memory reason takes
+precedence. New reservations wait for recovery or another eligible worker.
+Running builds keep their slots.
+
+The daemon ignores stale or absent stall measurements. Older workers omit
+the optional `disk.io_psi_full_avg60_v1` field. Disk capacity, device utilization
+and memory pressure rules still apply. The namespace diagnostic samples I/O
+again at refusal, so its value can differ from the admission sample. Compare
+several attempts before attributing delays to storage. A failed process census
+or disconnected guardian merits its own investigation even on a busy host.
 
 #### Namespace failure, daemon completion and readmission
 
