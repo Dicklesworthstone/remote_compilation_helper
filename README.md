@@ -1687,7 +1687,11 @@ interrupted collection uses the same persisted destination with
 
 Add `--fresh-result-dirs` when each run must start with empty reports or
 mutation outputs on the worker. This is off by default; leave it off for
-incremental outputs such as a shared fuzzing corpus.
+incremental outputs such as a shared fuzzing corpus. Without it, the worker's
+copy follows the source upload: results collected into the checkout (the
+default) are uploaded again with the next job, but a directory collected to a
+separate `--result-dest` exists only on the worker, and the next job's upload
+removes it. Keep incremental outputs in the checkout.
 
 ```bash
 # Choose a new destination for each run to keep local results separate too:

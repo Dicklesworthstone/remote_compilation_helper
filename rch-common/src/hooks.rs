@@ -371,9 +371,9 @@ pub fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Re
                 }
                 // Two legacy entries become two identical frontend entries
                 // after the rewrite above (ts2 has carried a doubled rch-hook
-                // since 2026-12-12). Keep the first of each exact RCH hook;
-                // RCH hooks that differ in any field and other tools'
-                // hooks are left as they are.
+                // since 2026-12-12). Keep the first of each exact RCH hook
+                // within this entry; RCH hooks that differ in any field and
+                // other tools' hooks are left as they are.
                 let mut index = 0;
                 while index < hooks.len() {
                     if hook_command_is_rch(&hooks[index]) && hooks[..index].contains(&hooks[index])
