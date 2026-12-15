@@ -131,7 +131,7 @@ fn overlapping_discovery_preserves_full_preview_and_refuses_partial_results() {
     let restricted = base.join("restricted");
     fs::create_dir_all(restricted.join(".rch-target-w-pid-1")).unwrap();
     let permissions = fs::metadata(&restricted).unwrap().permissions();
-    fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
     let readable = fs::read_dir(&restricted).is_ok();
     let legacy = run(&original);
     let current = run(&native);
