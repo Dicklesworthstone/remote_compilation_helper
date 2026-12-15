@@ -7919,7 +7919,16 @@ fn handle_error_explain(sub: ErrorSubcommand, ctx: &OutputContext) -> Result<()>
 fn handle_completions(action: CompletionsAction, ctx: &OutputContext) -> Result<()> {
     match action {
         CompletionsAction::Generate { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "rch", &mut std::io::stdout());
+            use std::io::Write;
+
+            // The generator expects an infallible writer. Buffer the script
+            // first so a failed stdout write cannot panic inside clap.
+            let script = completions::generate_completion_script(shell);
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(script.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(ui::context::OutputError::Delivery)?;
             Ok(())
         }
         CompletionsAction::Install { shell, dry_run } => {
