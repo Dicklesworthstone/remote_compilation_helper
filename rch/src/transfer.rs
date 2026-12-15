@@ -7550,9 +7550,13 @@ exit \"$__rch_disk_status\"; }}"
                 )
             };
             let watchdog = escape(Cow::Owned(watchdog));
+            // dash may fork a writer for a large fd 4 heredoc. Attach the
+            // redirection to a shell function so the outer shell owns that
+            // writer. The explicit return keeps the shell from exec'ing
+            // setsid with an existing child, which the reaper must refuse.
             let launch = shell_command_with_literal_script(
                 &format!(
-                    "\"$@\" sh -c {watchdog} rch-build {escaped_pgid_file} {watchdog_timeout_secs} {} {build_id} sh -lc 3>&2",
+                    "rch_start_build \"$@\" sh -c {watchdog} rch-build {escaped_pgid_file} {watchdog_timeout_secs} {} {build_id} sh -lc 3>&2",
                     self.deadline_marker,
                 ),
                 &colored_command,
@@ -7576,6 +7580,7 @@ set -- rch-wkr-setsid-unavailable; fi;; \
 *) set -- setsid;; esac; \
 if [ \"$#\" -eq 0 ] || ! command -v \"$1\" >/dev/null 2>&1; then \
 {}; fi; \
+rch_start_build() {{ \"$@\"; return $?; }}; \
 mkdir -p {} && rm -f {} && {launch}",
                 setup_refusal,
                 escaped_run_dir,
@@ -17264,6 +17269,9 @@ Number of files transferred: 42
     async fn test_external_timeout_real_build_id_watchdog_and_pipe_lifetime() {
         let _guard = test_guard!();
         let retained = tempfile::tempdir().unwrap().keep();
+        // Force a pipe-backed heredoc writer to remain alive until the
+        // workload reads fd 4. It must not be a pre-existing reaper child.
+        let large = format!("#{}\nprintf tail; exit 37", "x".repeat(80 * 1024));
         for (name, script, status, deadline, seconds) in [
             (
                 "streams",
@@ -17272,6 +17280,7 @@ Number of files transferred: 42
                 false,
                 15,
             ),
+            ("large", large.as_str(), 37, false, 15),
             ("exit137", "exit 137", 137, false, 15),
             ("selfkill", "kill -KILL $$", 137, false, 15),
             (
@@ -17319,6 +17328,9 @@ Number of files transferred: 42
             if name == "streams" {
                 assert_eq!(output.stdout, b"stdout");
                 assert_eq!(output.stderr, b"stderr-without-newline");
+            }
+            if name == "large" {
+                assert_eq!(output.stdout, b"tail");
             }
             if deadline {
                 let descendant = std::fs::read_to_string(directory.join("descendant.pid")).unwrap();
