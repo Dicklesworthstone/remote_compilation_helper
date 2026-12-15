@@ -153,7 +153,10 @@ later scan. A journal gate held by another handle also defers automatic recovery
 until a later scan; brief local contention does not create a ten-minute failure
 delay. This observation proves nothing about the worker or the gate owner's
 process identity. Manual recovery continues to report the held journal as an
-explicit error. Neither kind of deferral clears an earlier genuine failure.
+explicit error, `RCH-E331` (category `build`): wait for the other owner, often
+rchd's own recovery of an orphaned wrapper, then check `rch jobs show
+<wrapper-id>` before repeating the command. Neither kind of deferral clears an
+earlier genuine failure.
 Transport, protocol, journal validation, and reconciliation failures retain
 exponential backoff from ten minutes to six hours. These are attempt bounds,
 not completion promises: worker settlement, administrative disable, transport

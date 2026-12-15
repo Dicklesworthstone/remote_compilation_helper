@@ -111,7 +111,9 @@ pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> 
             return run_daemon_managed_recovery(*can_disable_background, run_unix(action, ctx))
                 .await;
         }
-        run_unix(action, ctx).await
+        run_unix(action, ctx)
+            .await
+            .map_err(manual_journal_busy_error)
     }
     #[cfg(not(unix))]
     {
@@ -144,6 +146,24 @@ fn automatic_recovery_result(result: Result<()>) -> Result<()> {
             error
         }
     })
+}
+
+/// A manual command that meets the journal gate's exact contention result
+/// lost a race with another owner, most often rchd's own recovery of an
+/// orphaned wrapper. That is a retryable observation, not the RCH-E504
+/// internal-state error the generic boundary would report. Only the typed
+/// error qualifies; diagnostics that merely mention a busy lock stay as they are.
+#[cfg(unix)]
+fn manual_journal_busy_error(error: anyhow::Error) -> anyhow::Error {
+    if !error
+        .chain()
+        .any(|cause| cause.is::<crate::hook::JobJournalBusy>())
+    {
+        return error;
+    }
+    rch_common::ApiError::from_code(rch_common::ErrorCode::BuildJobJournalBusy)
+        .with_details(format!("{error:#}"))
+        .into()
 }
 
 /// Used only by the outer CLI exit boundary, after owned recovery futures and
@@ -1842,6 +1862,45 @@ mod tests {
                 automatic_recovery_exit_code(&managed.context("outer CLI boundary")),
                 Some(AUTOMATIC_RECOVERY_DEFERRED_EXIT_CODE)
             );
+        }
+    }
+
+    /// A manual `rch jobs recover` that races rchd's own recovery of an
+    /// orphaned wrapper got RCH-E504 "Unexpected internal state" (trj,
+    /// 2026-12-15). Only the typed contention result becomes RCH-E331.
+    #[cfg(unix)]
+    #[test]
+    fn manual_journal_contention_is_a_typed_busy_error_not_internal_state() {
+        for contextual in [false, true] {
+            let busy = anyhow::Error::new(crate::hook::JobJournalBusy);
+            let busy = if contextual {
+                busy.context("claim the original job journal")
+            } else {
+                busy
+            };
+            let api = crate::top_level_api_error(&manual_journal_busy_error(busy));
+            assert_eq!(api.code, "RCH-E331");
+            assert_eq!(api.category, rch_common::ErrorCategory::Build);
+            assert!(
+                api.details
+                    .as_deref()
+                    .is_some_and(|details| details.contains("journal is held by another handle")),
+                "{api:?}"
+            );
+            assert!(
+                api.remediation
+                    .iter()
+                    .any(|step| step.contains("rch jobs show <wrapper-id>")),
+                "{api:?}"
+            );
+        }
+
+        for error in [
+            anyhow::anyhow!(crate::hook::JobJournalBusy.to_string()),
+            anyhow::anyhow!("remote completion identity mismatch"),
+        ] {
+            let api = crate::top_level_api_error(&manual_journal_busy_error(error));
+            assert_eq!(api.code, "RCH-E504");
         }
     }
 
