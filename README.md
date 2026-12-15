@@ -598,6 +598,24 @@ rch init
 6. Hook installation
 7. Validation build
 
+Run `rch workers discover` to review hosts from SSH config and shell aliases.
+`rch workers discover --add` asks about each host. Add `--probe` to check
+the selected hosts over SSH and set their slots from the detected CPU count.
+The batch is saved only after all selected probes succeed. A nonstandard
+SSH port cannot be stored in a worker entry.
+
+```bash
+# Import all discovered hosts after reviewing the list.
+rch workers discover --add --yes
+
+# Or probe and add one host with the current username and default SSH key.
+RCH_INIT_HOST=builder.example rch workers init --yes
+```
+
+Imports preserve existing worker IDs and hosts, including disabled entries.
+`rch init --yes` uses only the configured fleet. On a new installation,
+add an enabled worker before running unattended setup.
+
 ### Manual Path
 
 ```bash

@@ -306,29 +306,21 @@ exclude_patterns = [
         }
     }
 
-    // Write example workers.toml. Note: `identity_file` defaults to
-    // `~/.ssh/id_rsa`; if that file doesn't exist, `rch config validate`
-    // will flag RCH-E009. Run `rch workers init` once you have real workers.
+    // An example must never become a target for probes or deployment.
     let wrote_workers = if !workers_path.exists() {
         let workers_content = r###"# RCH Workers Configuration
 # Define your remote compilation workers here
 
-# Example worker definition
-[[workers]]
-id = "worker1"
-host = "192.168.1.100"
-user = "ubuntu"
-identity_file = "~/.ssh/id_rsa"
-total_slots = 16
-priority = 100
-tags = ["rust", "fast"]
-enabled = true
-
-# Add more workers as needed:
+# Run rch workers init, or customize and uncomment this example.
 # [[workers]]
-# id = "worker2"
-# host = "192.168.1.101"
-# ...
+# id = "worker1"
+# host = "192.0.2.10"
+# user = "ubuntu"
+# identity_file = "~/.ssh/id_rsa"
+# total_slots = 16
+# priority = 100
+# tags = ["rust", "fast"]
+# enabled = true
 "###;
         write_configuration(workers_path, workers_content, false)?
     } else {
@@ -833,8 +825,11 @@ mod tests {
                         parsed["general"]["socket_path"].as_str(),
                         Some(expected_socket.as_str())
                     );
-                    toml::from_str::<toml::Value>(std::str::from_utf8(&worker_bytes).unwrap())
-                        .unwrap();
+                    let fleet = toml::from_str::<WorkersConfig>(
+                        std::str::from_utf8(&worker_bytes).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(fleet.workers.is_empty());
                 }
                 assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
                 assert!(!write_configuration(&config, "later replacement\n", false).unwrap());

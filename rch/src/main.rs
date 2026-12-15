@@ -1628,11 +1628,11 @@ checks; the worker accepts builds only after those checks pass."#)]
         /// Probe discovered hosts for SSH connectivity
         #[arg(long)]
         probe: bool,
-        /// Add discovered hosts to workers.toml
+        /// Select hosts to append to workers.toml without replacing existing entries
         #[arg(long)]
         add: bool,
-        /// Skip interactive confirmation when adding
-        #[arg(long)]
+        /// Import every discovered host without prompting
+        #[arg(long, requires = "add")]
         yes: bool,
     },
     /// Synchronize Rust toolchain to workers
@@ -1674,7 +1674,7 @@ checks; the worker accepts builds only after those checks pass."#)]
     /// Interactive wizard to add a new worker
     #[command(after_help = r#"EXAMPLES:
     rch workers init                # Interactive wizard to add a worker
-    rch workers init --yes          # Accept all detected defaults
+    RCH_INIT_HOST=builder.example rch workers init --yes
 
 This wizard will guide you through adding a worker:
   1. Enter hostname/IP and SSH credentials
@@ -11054,6 +11054,7 @@ mod tests {
     #[test]
     fn cli_parses_workers_discover() {
         let _guard = test_guard!();
+        assert!(Cli::try_parse_from(["rch", "workers", "discover", "--yes"]).is_err());
         let cli = Cli::try_parse_from(["rch", "workers", "discover", "--probe", "--add"]).unwrap();
         match cli.command {
             Some(Commands::Workers {

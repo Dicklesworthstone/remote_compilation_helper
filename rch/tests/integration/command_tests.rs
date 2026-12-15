@@ -5173,7 +5173,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
     use Outcome::{Failure, Report, Success};
     use OutputContract::*;
     let (command, args, outcome) = match path {
-        "init" => (path, "", Failure),
+        "init" | "workers init" => (path, "", Failure),
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
         "workers list" | "workers discover" => (path, "", Success),
         "workers capabilities" => (path, "", Failure),
@@ -5248,7 +5248,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "web" => (path, "--no-open --url https://dashboard.invalid", Success),
         "capabilities" | "robot-docs guide" | "schema list" => (path, "", Success),
         "schema export" => (path, "--output schemas", Success),
-        "config edit" | "workers init" => return Some(InteractiveOnly),
+        "config edit" => return Some(InteractiveOnly),
         "daemon start"
         | "daemon stop"
         | "daemon restart"
@@ -5301,6 +5301,34 @@ fn collect_contract_paths(help: &serde_json::Value, prefix: &str, paths: &mut Ve
     }
 }
 
+// tru decodes every number as f64. Restore only exactly representable
+// nonnegative integers for comparisons with JSON and the typed schemas.
+fn normalize_toon_integral_floats(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Number(num) if num.is_f64() => {
+            if let Some(f) = num.as_f64()
+                && (0.0..9_007_199_254_740_992.0).contains(&f)
+                && f.fract() == 0.0
+            {
+                *value = Value::from(f as u64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_toon_integral_floats),
+        Value::Object(map) => map.values_mut().for_each(normalize_toon_integral_floats),
+        _ => {}
+    }
+}
+
+fn decode_toon(text: &str) -> Option<serde_json::Value> {
+    if text.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut doc = serde_json::from_str(&toon_rust::toon_to_json(text).ok()?).ok()?;
+    normalize_toon_integral_floats(&mut doc);
+    Some(doc)
+}
+
 fn valid_envelope(doc: &serde_json::Value, command: &str) -> bool {
     doc["api_version"] == "1.0"
         && doc["timestamp"].is_u64()
@@ -5324,6 +5352,124 @@ fn cli_envelope_contract_rejects_unclassified_leaf_and_raw_payload() {
         &serde_json::json!({"run":{}, "results":[]}),
         "self-test"
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_envelope_contract_worker_imports_preserve_the_fleet() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for format in ["json", "toon"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let directory = home.join("config");
+        let workers = directory.join("workers.toml");
+        let hosts = home.join(".ssh/config");
+        std::fs::create_dir(home.join(".ssh")).unwrap();
+        let ssh = home.join("ssh");
+        // An isolated transport fixture checks the target and supplies the
+        // probe protocol. No host configuration or network access is needed.
+        std::fs::write(
+            &ssh,
+            r#"#!/bin/sh
+case "$*" in
+    *builder@single.example*CORES*) printf 'CORES:12\nARCH:x86_64\nRUST:rustc fixture\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |args: &str, host: &str, ok: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("USER", "builder")
+                .env("PATH", home)
+                .env("RCH_INIT_HOST", host)
+                .env("RCH_CONFIG_DIR", &directory)
+                .env("RCH_SOCKET_PATH", home.join("absent.sock"))
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .current_dir(home)
+                .arg("--no-self-healing");
+            if format == "toon" {
+                cmd.args(["--format", "toon"]);
+            } else {
+                cmd.arg("--json");
+            }
+            let output = cmd.args(args.split_whitespace()).output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            let doc = if format == "toon" {
+                decode_toon(&text).unwrap()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+            let label = args.split(" --").next().unwrap();
+            assert!(valid_envelope(&doc, label), "{args}: {doc}");
+            assert_eq!(output.status.code(), Some(i32::from(!ok)), "{args}: {doc}");
+            assert_eq!(doc["success"], ok, "{args}: {doc}");
+            doc
+        };
+        let import = "workers discover --add --yes";
+        std::fs::write(
+            &hosts,
+            "Host build-a\n HostName first.example\n User dev\n IdentityFile ~/.ssh/dev\n",
+        )
+        .unwrap();
+        run("init --yes", "", false);
+        let template = std::fs::read_to_string(&workers).unwrap();
+        let parsed: toml::Table = toml::from_str(&template).unwrap();
+        assert!(parsed.get("workers").is_none());
+        run("workers discover --add", "", false);
+        run("workers discover --probe --add --yes", "", false);
+        run("workers init --yes", "-bad", false);
+        run("workers init --yes", "unreachable.example", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), template);
+
+        let original = "# operator settings\n[[workers]]\nid='parked'\nhost='old.example'\nenabled=false\nos='windows'\n";
+        std::fs::write(&workers, original).unwrap();
+        std::fs::write(
+            &hosts,
+            "Host PARKED\n HostName different.example\nHost renamed\n HostName old.example\nHost build-a\n HostName first.example\n User dev\n IdentityFile ~/.ssh/dev\n",
+        )
+        .unwrap();
+        let report = run(import, "", true);
+        let details = &report["data"]["import"];
+        assert_eq!(details["added"], serde_json::json!(["build-a"]));
+        assert_eq!(details["already_configured"].as_array().unwrap().len(), 2);
+        let added = std::fs::read_to_string(&workers).unwrap();
+        assert!(added.starts_with(original));
+        let parsed: toml::Table = toml::from_str(&added).unwrap();
+        let entries = parsed["workers"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["user"].as_str(), Some("dev"));
+        assert_eq!(entries[1]["host"].as_str(), Some("first.example"));
+        assert_eq!(
+            entries[1]["identity_file"].as_str(),
+            home.join(".ssh/dev").to_str()
+        );
+        assert_eq!(
+            run(import, "", true)["data"]["import"]["added"],
+            serde_json::json!([])
+        );
+        std::fs::write(&hosts, "Host jump\n HostName jump.example\n Port 2222\n").unwrap();
+        run(import, "", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), added);
+
+        let initialized = run("workers init --yes", "single.example", true);
+        assert_eq!(initialized["data"]["total_slots"], 12);
+        let saved = std::fs::read_to_string(&workers).unwrap();
+        let parsed: toml::Table = toml::from_str(&saved).unwrap();
+        let entry = &parsed["workers"].as_array().unwrap()[2];
+        assert_eq!(entry["id"].as_str(), Some("single"));
+        assert_eq!(entry["total_slots"].as_integer(), Some(12));
+        run("workers init --yes", "single.example", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), saved);
+        std::fs::write(&hosts, "Host new\n HostName new.example\n").unwrap();
+        std::fs::write(&workers, "[malformed").unwrap();
+        run(import, "", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), "[malformed");
+    }
 }
 
 #[cfg(unix)]
@@ -5401,11 +5547,12 @@ fn cli_envelope_contract_self_test_run_and_preview() {
         drop(stream);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success());
-        let mut text = String::from_utf8(out.stdout).unwrap();
-        if format == "toon" {
-            text = toon_rust::toon_to_json(&text).unwrap();
-        }
-        let report = serde_json::from_str(&text).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let report = if format == "toon" {
+            decode_toon(&text).unwrap()
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
         assert!(valid_envelope(&report, "self-test"));
         assert_eq!(report["data"]["run"], reply["run"]);
         assert_eq!(report["data"]["results"][0]["worker_id"], "fixture");
@@ -5420,6 +5567,7 @@ fn cli_envelope_contract_refuses_full_stdout() {
     let home = rch_common::testing::short_socket_dir();
     for args in [
         "doctor --runbook RCH-R002",
+        "workers discover",
         "completions status",
         "completions install bash --dry-run",
         "completions uninstall bash --dry-run",
@@ -5569,6 +5717,8 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         ("doctor", "doctor runbook", "--runbook RCH-R000", Failure),
         ("agents status", "agents list", "", Success),
         ("web", "web", "--no-open", Failure),
+        ("workers init", "workers init", "--yes", Failure),
+        ("workers discover", "workers discover", "--add", Failure),
         ("completions install", "completions install", "", Failure),
     ] {
         cases.push((
@@ -5612,10 +5762,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             let output = cmd.args(&args).output().unwrap();
             let stdout = String::from_utf8(output.stdout).unwrap();
             let parsed = if format == "toon" && matches!(contract, ApiResponseEnvelope { .. }) {
-                (!stdout.trim_start().starts_with('{'))
-                    .then(|| toon_rust::toon_to_json(&stdout).ok())
-                    .flatten()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                decode_toon(&stdout)
             } else {
                 serde_json::from_str(&stdout).ok()
             };
@@ -5850,32 +5997,6 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-
-    fn normalize_toon_integral_floats(value: &mut Value) {
-        match value {
-            Value::Number(num) => {
-                if let Some(f) = num.as_f64()
-                    && f.is_finite()
-                    && f >= 0.0
-                    && f.fract() == 0.0
-                    && f <= u64::MAX as f64
-                {
-                    *value = Value::from(f as u64);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    normalize_toon_integral_floats(item);
-                }
-            }
-            Value::Object(map) => {
-                for val in map.values_mut() {
-                    normalize_toon_integral_floats(val);
-                }
-            }
-            _ => {}
-        }
-    }
 
     let parse_toon = |out: &std::process::Output| -> Value {
         assert!(

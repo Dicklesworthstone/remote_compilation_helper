@@ -3,7 +3,7 @@
 //! This module contains commands for adding new workers interactively
 //! and discovering potential workers from SSH config.
 
-use crate::config::{WorkerEntry, WorkersConfig};
+use crate::config::{WorkerEntry, WorkersConfig, default_identity_file};
 use crate::error::ConfigError;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
@@ -20,29 +20,25 @@ use super::helpers::{classify_ssh_error_message, ssh_key_path_from_identity};
 // Workers Init Command
 // =============================================================================
 
-/// Interactive wizard to add a new worker.
+/// Add one worker, using the same probe and defaults in both modes.
 pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     use dialoguer::{Confirm, Input};
 
-    let style = ctx.theme();
-
-    println!();
-    println!("{}", style.format_header("Add New Worker"));
-    println!();
-    println!(
-        "  {} This wizard will guide you through adding a remote compilation worker.",
-        style.muted("→")
+    anyhow::ensure!(
+        yes || !ctx.is_json(),
+        "Machine-readable worker setup requires RCH_INIT_HOST and --yes"
     );
-    println!();
-
-    // Step 1: Get hostname
-    println!("{}", style.highlight("Step 1/5: Connection Details"));
+    let style = ctx.theme();
     let hostname: String = if yes {
-        return Err(ConfigError::MissingField {
-            field: "RCH_INIT_HOST environment variable (required with --yes flag)".to_string(),
-        }
-        .into());
+        std::env::var("RCH_INIT_HOST")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ConfigError::MissingField {
+                field: "RCH_INIT_HOST environment variable (required with --yes flag)".to_string(),
+            })?
     } else {
+        println!("{}", style.format_header("Add New Worker"));
+        println!("{}", style.highlight("Step 1/5: Connection Details"));
         Input::new()
             .with_prompt("Hostname or IP address")
             .interact_text()?
@@ -62,9 +58,7 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     };
 
     // Get SSH key path with default
-    let default_key = dirs::home_dir()
-        .map(|h| h.join(".ssh/id_rsa").display().to_string())
-        .unwrap_or_else(|| "~/.ssh/id_rsa".to_string());
+    let default_key = default_identity_file();
     let identity_file: String = if yes {
         default_key
     } else {
@@ -75,11 +69,11 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     };
 
     // Get worker ID with default based on hostname
-    let default_id = hostname
-        .split('.')
-        .next()
-        .unwrap_or(&hostname)
-        .replace(|c: char| !c.is_alphanumeric() && c != '-', "-");
+    let default_id = if hostname.parse::<std::net::IpAddr>().is_ok() {
+        hostname.replace(':', "-")
+    } else {
+        hostname.split('.').next().unwrap_or(&hostname).to_owned()
+    };
     let worker_id: String = if yes {
         default_id
     } else {
@@ -88,113 +82,33 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
             .default(default_id)
             .interact_text()?
     };
-    println!();
-
-    // Step 2: Test SSH connection
-    println!("{}", style.highlight("Step 2/5: Testing SSH Connection"));
-    print!(
-        "  {} Connecting to {}@{}... ",
-        StatusIndicator::Info.display(style),
-        style.highlight(&username),
-        style.highlight(&hostname)
-    );
-
-    // Build SSH test command
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-o").arg("BatchMode=yes");
-    cmd.arg("-o").arg("ConnectTimeout=10");
-    cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
-    cmd.arg("-i").arg(&identity_file);
-    if let Some(opts) = rch_common::ssh_utils::identities_only_args(&identity_file) {
-        cmd.args(opts);
+    let mut new_worker = worker_defaults(&worker_id, &hostname, &username, identity_file)?;
+    if !yes {
+        println!("{}", style.highlight("Step 2/5: Testing SSH connection"));
     }
-
-    let target = format!("{}@{}", username, hostname);
-    cmd.arg(&target);
-    cmd.arg("echo 'RCH_TEST_OK'");
-
-    let output = cmd.output().await;
-    match output {
-        Ok(out) if out.status.success() => {
-            println!("{}", style.success("OK"));
+    let info = probe_host(&hostname, &username, Some(&new_worker.identity_file), 22).await?;
+    new_worker.total_slots = info.slots();
+    if yes {
+        let report = append_workers(&[new_worker])?;
+        anyhow::ensure!(
+            !report.added.is_empty(),
+            "Worker ID '{worker_id}' or host '{hostname}' is already configured"
+        );
+        if ctx.is_json() {
+            ctx.json(&ApiResponse::ok(
+                "workers init",
+                serde_json::json!({
+                    "id":worker_id, "host":hostname, "total_slots":info.slots(), "probe":info
+                }),
+            ))?;
+        } else {
+            println!("Added worker '{worker_id}' to workers.toml");
         }
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            println!("{}", style.error("FAILED"));
-            println!();
-            println!(
-                "  {} SSH connection failed: {}",
-                StatusIndicator::Error.display(style),
-                style.error(stderr.trim())
-            );
-            println!();
-            println!("  {} Check:", style.muted("→"));
-            println!("      - SSH key exists and has correct permissions");
-            println!("      - Hostname/IP is correct and reachable");
-            println!("      - User has SSH access to the host");
-            return Ok(());
-        }
-        Err(e) => {
-            println!("{}", style.error("ERROR"));
-            println!();
-            println!(
-                "  {} Failed to run SSH: {}",
-                StatusIndicator::Error.display(style),
-                style.error(&e.to_string())
-            );
-            return Ok(());
-        }
+        return Ok(());
     }
-    println!();
-
-    // Step 3: Check for Rust installation
-    println!(
-        "{}",
-        style.highlight("Step 3/5: Checking Rust Installation")
-    );
-    print!(
-        "  {} Checking for Rust... ",
-        StatusIndicator::Info.display(style)
-    );
-
-    let mut cmd = Command::new("ssh");
-    cmd.arg("-o").arg("BatchMode=yes");
-    cmd.arg("-o").arg("ConnectTimeout=10");
-    cmd.arg("-i").arg(&identity_file);
-    if let Some(opts) = rch_common::ssh_utils::identities_only_args(&identity_file) {
-        cmd.args(opts);
-    }
-    cmd.arg(&target);
-    cmd.arg("rustc --version 2>/dev/null || echo 'NOT_INSTALLED'");
-
-    let output = cmd.output().await;
-    let rust_installed = match output {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if stdout.contains("NOT_INSTALLED") {
-                println!("{}", style.warning("NOT FOUND"));
-                println!();
-                println!(
-                    "  {} Rust is not installed on the remote host.",
-                    StatusIndicator::Warning.display(style)
-                );
-                println!(
-                    "  {} You can install it later with: rch workers sync-toolchain",
-                    style.muted("→")
-                );
-                false
-            } else {
-                let version = stdout.trim();
-                println!("{} {}", style.success("OK"), style.muted(version));
-                true
-            }
-        }
-        _ => {
-            println!("{}", style.warning("UNKNOWN"));
-            false
-        }
-    };
-    println!();
+    println!("{}", style.highlight("Step 3/5: Detected system"));
+    println!("  {}", info.summary());
+    let rust_installed = info.rust_version.is_some();
 
     // Step 4: Confirm and save
     println!("{}", style.highlight("Step 4/5: Review Configuration"));
@@ -205,7 +119,7 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     println!(
         "  {} {}",
         style.key("SSH Key:"),
-        style.value(&identity_file)
+        style.value(&new_worker.identity_file)
     );
     println!(
         "  {} {}",
@@ -218,15 +132,10 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     );
     println!();
 
-    let proceed = if yes {
-        true
-    } else {
-        Confirm::new()
-            .with_prompt("Save this worker configuration?")
-            .default(true)
-            .interact()
-            .unwrap_or(false)
-    };
+    let proceed = Confirm::new()
+        .with_prompt("Save this worker configuration?")
+        .default(true)
+        .interact()?;
 
     if !proceed {
         println!();
@@ -241,19 +150,7 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     // Step 5: Save to workers.toml
     println!("{}", style.highlight("Step 5/5: Saving Configuration"));
 
-    let config_path = config_dir()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine config directory"))?
-        .join("workers.toml");
-    // Work on the file itself, never on the loaded fleet: loading filters out
-    // disabled workers, and a parse error used to
-    // become an empty fleet that was then written over the operator's file.
-    let existing = match std::fs::read_to_string(&config_path) {
-        Ok(text) => Some(text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error).with_context(|| format!("Failed to read {}", config_path.display()));
-        }
-    };
+    let (config_path, existing) = read_fleet()?;
     let already_configured = existing
         .as_deref()
         .map(|text| workers_toml_has_worker(text, &worker_id))
@@ -267,15 +164,10 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
             StatusIndicator::Warning.display(style),
             worker_id
         );
-        let overwrite = if yes {
-            false
-        } else {
-            Confirm::new()
-                .with_prompt("Overwrite existing worker?")
-                .default(false)
-                .interact()
-                .unwrap_or(false)
-        };
+        let overwrite = Confirm::new()
+            .with_prompt("Overwrite existing worker?")
+            .default(false)
+            .interact()?;
 
         if !overwrite {
             println!();
@@ -286,19 +178,6 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
             return Ok(());
         }
     }
-
-    // Create new worker config
-    let new_worker = WorkerConfig {
-        id: WorkerId::new(&worker_id),
-        host: hostname.clone(),
-        user: username.clone(),
-        identity_file: identity_file.clone(),
-        total_slots: 8, // Default
-        priority: 100,  // Default
-        tags: vec![],
-        tools: Vec::new(),
-        remote_base: None,
-    };
 
     let toml_content = upsert_worker_entry(existing.as_deref(), &new_worker)?;
     write_file_atomically(&config_path, &toml_content).context("Failed to write workers.toml")?;
@@ -343,6 +222,112 @@ pub async fn workers_init(yes: bool, ctx: &OutputContext) -> Result<()> {
     );
 
     Ok(())
+}
+
+fn validate_target(host: &str, user: &str) -> Result<()> {
+    let literal = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    anyhow::ensure!(
+        !host.is_empty()
+            && !host.starts_with('-')
+            && host.chars().all(|c| literal(c) || c == ':')
+            && !user.is_empty()
+            && !user.starts_with('-')
+            && user.chars().all(literal),
+        "Expected a literal SSH username and hostname or IP address"
+    );
+    Ok(())
+}
+
+fn worker_defaults(
+    id: &str,
+    host: &str,
+    user: &str,
+    identity_file: String,
+) -> Result<WorkerConfig> {
+    validate_target(host, user)?;
+    // Keep imported aliases within the daemon's worker ID grammar.
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && !id.starts_with('.')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
+        "Invalid worker ID '{id}'"
+    );
+    anyhow::ensure!(
+        !identity_file.trim().is_empty(),
+        "Missing SSH identity path"
+    );
+    Ok(WorkerConfig {
+        id: WorkerId::new(id),
+        host: host.to_owned(),
+        user: user.to_owned(),
+        identity_file,
+        total_slots: 8,
+        priority: 100,
+        tags: vec![],
+        tools: vec![],
+        remote_base: None,
+    })
+}
+
+fn read_fleet() -> Result<(std::path::PathBuf, Option<String>)> {
+    let dir = config_dir().context("Could not determine config directory")?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("workers.toml");
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read {}", path.display()));
+        }
+    };
+    Ok((path, existing))
+}
+
+#[derive(Default, Serialize)]
+struct ImportReport {
+    added: Vec<String>,
+    already_configured: Vec<String>,
+}
+
+/// Read the full file (including disabled workers) after selection. Assemble
+/// the batch in memory before publishing a single atomic replacement.
+fn append_workers(workers: &[WorkerConfig]) -> Result<ImportReport> {
+    let mut report = ImportReport::default();
+    if workers.is_empty() {
+        return Ok(report);
+    }
+    let (path, mut text) = read_fleet()?;
+    let existing = toml::from_str::<WorkersConfig>(text.as_deref().unwrap_or_default())
+        .context("Invalid workers.toml, no workers added")?;
+    let mut ids = std::collections::HashSet::new();
+    let mut hosts = std::collections::HashSet::new();
+    for entry in existing.workers {
+        ids.insert(entry.id.trim().to_ascii_lowercase());
+        hosts.insert(entry.host.trim().to_ascii_lowercase());
+    }
+    for worker in workers {
+        let id = worker.id.as_str().to_ascii_lowercase();
+        let host = worker.host.to_ascii_lowercase();
+        if ids.contains(&id) || hosts.contains(&host) {
+            report.already_configured.push(worker.id.to_string());
+            continue;
+        }
+        ids.insert(id);
+        hosts.insert(host);
+        text = Some(upsert_worker_entry(text.as_deref(), worker)?);
+        report.added.push(worker.id.to_string());
+    }
+    if !report.added.is_empty() {
+        write_file_atomically(
+            &path,
+            text.as_deref().context("Missing worker configuration")?,
+        )
+        .context("Failed to write workers.toml")?;
+    }
+    Ok(report)
 }
 
 /// Whether `workers.toml` text already declares `worker_id`, enabled or not.
@@ -501,10 +486,14 @@ fn serialize_workers_config(workers: &[WorkerConfig]) -> Result<String> {
 /// Discover potential workers from SSH config and shell aliases.
 pub async fn workers_discover(
     probe: bool,
-    _add: bool,
-    _yes: bool,
+    add: bool,
+    yes: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !add || !ctx.is_json() || yes,
+        "Use --add --yes to import discovered workers in machine mode"
+    );
     let style = ctx.theme();
 
     // Discover hosts from SSH config and shell aliases
@@ -512,13 +501,15 @@ pub async fn workers_discover(
 
     if hosts.is_empty() {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::ok(
+            ctx.json(&ApiResponse::ok(
                 "workers discover",
                 serde_json::json!({
                     "discovered": [],
+                    "count": 0,
+                    "import": add.then(ImportReport::default),
                     "message": "No potential workers found"
                 }),
-            ));
+            ))?;
         } else {
             println!(
                 "{} No potential workers found in SSH config or shell aliases.",
@@ -533,24 +524,59 @@ pub async fn workers_discover(
         return Ok(());
     }
 
-    // If probing, test each host
-    let probed_hosts: Vec<(DiscoveredHost, Option<ProbeInfo>)> = if probe {
-        let mut results = Vec::new();
-        for host in &hosts {
-            let info = probe_host(host).await.ok();
-            results.push((host.clone(), info));
+    let mut selected = Vec::new();
+    let mut probed_hosts = Vec::with_capacity(hosts.len());
+    for host in &hosts {
+        let selected_for_import = add
+            && (yes
+                || dialoguer::Confirm::new()
+                    .with_prompt(format!(
+                        "Add {} ({}@{})?",
+                        host.alias, host.user, host.hostname
+                    ))
+                    .default(false)
+                    .interact()?);
+        let mut worker = if selected_for_import {
+            Some(discovered_worker(host)?)
+        } else {
+            None
+        };
+        let info = if probe && (!add || selected_for_import) {
+            let result = probe_host(
+                &host.hostname,
+                &host.user,
+                worker
+                    .as_ref()
+                    .map(|w| w.identity_file.as_str())
+                    .or(host.identity_file.as_deref()),
+                host.port,
+            )
+            .await;
+            if let Some(worker) = &mut worker {
+                let info = result.with_context(|| format!("Probe failed for {}", host.alias))?;
+                worker.total_slots = info.slots();
+                Some(info)
+            } else {
+                result.ok()
+            }
+        } else {
+            None
+        };
+        if let Some(worker) = worker {
+            selected.push(worker);
         }
-        results
-    } else {
-        hosts.iter().map(|h| (h.clone(), None)).collect()
-    };
+        probed_hosts.push((host, info));
+    }
+    let import = add.then(|| append_workers(&selected)).transpose()?;
 
     if ctx.is_json() {
         let discovered: Vec<_> = probed_hosts
             .iter()
             .map(|(host, info)| {
                 serde_json::json!({
+                    "alias": host.alias,
                     "hostname": host.hostname,
+                    "port": host.port,
                     "user": host.user,
                     "identity_file": host.identity_file,
                     "source": format!("{:?}", host.source),
@@ -566,13 +592,14 @@ pub async fn workers_discover(
             })
             .collect();
 
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "workers discover",
             serde_json::json!({
                 "discovered": discovered,
-                "count": discovered.len()
+                "count": discovered.len(),
+                "import": import
             }),
-        ));
+        ))?;
         return Ok(());
     }
 
@@ -619,10 +646,18 @@ pub async fn workers_discover(
     );
     println!();
 
-    if !probe {
+    if let Some(report) = import {
+        println!("Added to workers.toml: {}", report.added.len());
+        if !report.already_configured.is_empty() {
+            println!(
+                "Already configured: {}",
+                report.already_configured.join(", ")
+            );
+        }
+    } else if !probe {
         println!("  {} Next steps:", style.muted("Hint"));
         println!("      rch workers discover --probe   # Test SSH connectivity");
-        println!("      rch workers discover --add --yes  # Add to workers.toml");
+        println!("      rch workers discover --add     # Select workers for workers.toml");
     }
 
     Ok(())
@@ -631,6 +666,23 @@ pub async fn workers_discover(
 // =============================================================================
 // Helper Types and Functions
 // =============================================================================
+
+fn discovered_worker(host: &DiscoveredHost) -> Result<WorkerConfig> {
+    anyhow::ensure!(
+        host.port == 22,
+        "Cannot store SSH port {} for {} in workers.toml. Configure a dedicated SSH alias instead.",
+        host.port,
+        host.alias
+    );
+    worker_defaults(
+        &host.alias,
+        &host.hostname,
+        &host.user,
+        host.identity_file
+            .clone()
+            .unwrap_or_else(default_identity_file),
+    )
+}
 
 /// Information gathered when probing a host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -643,6 +695,10 @@ struct ProbeInfo {
 }
 
 impl ProbeInfo {
+    fn slots(&self) -> u32 {
+        if self.cores == 0 { 8 } else { self.cores }
+    }
+
     fn summary(&self) -> String {
         let rust = self.rust_version.as_deref().unwrap_or("not installed");
         format!(
@@ -653,21 +709,25 @@ impl ProbeInfo {
 }
 
 /// Probe a discovered host to check connectivity and get comprehensive system info.
-async fn probe_host(host: &DiscoveredHost) -> Result<ProbeInfo> {
+async fn probe_host(hostname: &str, user: &str, key: Option<&str>, port: u16) -> Result<ProbeInfo> {
+    validate_target(hostname, user)?;
     // Build SSH command with a comprehensive probe script
     let mut cmd = Command::new("ssh");
     cmd.arg("-o").arg("BatchMode=yes");
     cmd.arg("-o").arg("ConnectTimeout=10");
     cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
 
-    if let Some(ref identity) = host.identity_file {
+    if port != 22 {
+        cmd.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = key {
         cmd.arg("-i").arg(identity);
         if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity) {
             cmd.args(opts);
         }
     }
 
-    let target = format!("{}@{}", host.user, host.hostname);
+    let target = format!("{user}@{hostname}");
     cmd.arg(&target);
 
     // Single command that gathers all info in a parseable format
@@ -679,7 +739,11 @@ echo "ARCH:$(uname -m 2>/dev/null || echo unknown)""#;
 
     cmd.arg(probe_script);
 
-    let output = cmd.output().await.context("Failed to execute SSH")?;
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .context("Timed out probing worker over SSH")?
+        .context("Failed to execute SSH")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -689,10 +753,10 @@ echo "ARCH:$(uname -m 2>/dev/null || echo unknown)""#;
         } else {
             stderr.trim()
         };
-        let key_path = ssh_key_path_from_identity(host.identity_file.as_deref());
+        let key_path = ssh_key_path_from_identity(key);
         let ssh_error = classify_ssh_error_message(
-            &host.hostname,
-            &host.user,
+            hostname,
+            user,
             key_path,
             message,
             Duration::from_secs(10), // ConnectTimeout used in probe
