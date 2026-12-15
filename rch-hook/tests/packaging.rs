@@ -251,7 +251,7 @@ source "$1"
 MODE=worker
 LOCK_FILE="$RCH_TEST_ROOT/install.lock"
 uname() {{ case "$1" in -s) echo MINGW64_NT ;; -m) echo x86_64 ;; *) return 2 ;; esac; }}
-rustc() {{ printf 'host: x86_64-pc-windows-msvc\n'; }}
+rustc() {{ printf 'host: x86_64-pc-windows-msvc\r\n'; }}
 {RECORD_CARGO}
 detect_platform
 configure_source_build_layout "$RCH_TEST_ROOT"
@@ -474,6 +474,8 @@ fn installer_dsr_parity_test() {
     .unwrap();
     let release_gate =
         std::fs::read_to_string(repo_root.join("scripts/release_target_gate.sh")).unwrap();
+    let asset_check =
+        std::fs::read_to_string(repo_root.join("scripts/check_release_assets.sh")).unwrap();
     let published_pub =
         std::fs::read_to_string(repo_root.join(".github/rch-minisign.pub")).unwrap();
     let updater_verify =
@@ -499,6 +501,25 @@ fn installer_dsr_parity_test() {
         .collect();
     core_bins.sort_unstable();
     assert_eq!(core_bins, ["rch", "rch-hook", "rch-wkr", "rchd"]);
+    let triples = [
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ];
+    for (recipe, expected) in [(&core_recipe, &triples[..]), (&rabs_recipe, &triples[1..])] {
+        let mut targets = recipe["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|target| target["triple"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        assert_eq!(targets, expected);
+        for target in targets {
+            assert!(install_sh.contains(target), "installer missing {target}");
+            assert!(release_gate.contains(target), "gate missing {target}");
+        }
+    }
     assert!(release_gate.contains("--profile hook-release -p rch-hook"));
     assert!(release_gate.contains("--profile hook-release --target \"$triple.2.28\""));
     assert!(release_gate.contains("--with-rabs)"));
@@ -545,6 +566,17 @@ fn installer_dsr_parity_test() {
         .map(|v| v.as_str().unwrap())
         .collect();
     rabs_bins.sort_unstable();
+    let mut verified_bins = asset_check
+        .split_once("RABS_ALL_TOOLS=(")
+        .unwrap()
+        .1
+        .split_once(')')
+        .unwrap()
+        .0
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    verified_bins.sort_unstable();
+    assert_eq!(verified_bins, rabs_bins);
     assert_eq!(
         rabs_bins,
         [

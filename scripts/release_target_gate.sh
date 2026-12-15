@@ -194,6 +194,21 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
             echo "$name FAIL RABS build failed: tail $log on the builder"
             continue
         fi
+        # readelf also understands the non-native target. Check the actual
+        # linked version requirements even when zigbuild accepted .2.28.
+        for bin in cargo-rabs rabs-wrap rabs-cargo rabs-recover rabs-install \
+            rabsd rabs-wkr rabs-cargo-root rabs-delivery-cas; do
+            case "$bin" in
+                rabsd|rabs-wkr|rabs-cargo-root|rabs-delivery-cas) profile=daemon-release ;;
+                *) profile=wrapper-release ;;
+            esac
+            if ! versions=$(readelf --version-info --wide "$root/target/$triple/$profile/$bin" 2>>"$log"); then
+                bad="cannot inspect $bin version requirements"; break
+            fi
+            floor=$(printf '%s\n' "$versions" GLIBC_2.28 | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+            [ "$floor" = GLIBC_2.28 ] || { bad="$bin requires $floor (limit GLIBC_2.28)"; break; }
+        done
+        if [ -n "$bad" ]; then echo "$name FAIL $bad"; continue; fi
         # A native packager can inspect both targets. Source probes execute
         # staged binaries, so only request them for the builder's own ISA.
         packager="$root/target/x86_64-unknown-linux-gnu/wrapper-release/rabs-install"

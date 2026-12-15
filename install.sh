@@ -880,6 +880,7 @@ configure_source_build_layout() {
         if [[ "$line" == host:* ]]; then
             host_fields=$((host_fields + 1))
             SOURCE_BUILD_HOST="${line#host: }"
+            SOURCE_BUILD_HOST="${SOURCE_BUILD_HOST%$'\r'}"
         fi
     done <<< "$compiler_version"
     if [[ "$host_fields" != 1 ||

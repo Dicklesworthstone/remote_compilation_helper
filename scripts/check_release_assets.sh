@@ -520,6 +520,25 @@ run_self_test() {
         echo "  self-test[7] complete RABS ELF64 archive passes . FAIL" >&2; fails=1
     fi
 
+    # A combined release can contain the four core tools. The frontend is
+    # optional, but a present frontend must be an executable regular file.
+    for t in rch rch-hook rchd rch-wkr; do
+        _make_fake_elf "$rabs_dir/$t" '\x3e' '\x00'
+    done
+    tar -czf "$tmp/combined.tar.gz" -C "$rabs_dir" "${RABS_ALL_TOOLS[@]}" rch rch-hook rchd rch-wkr
+    if check_rabs_archive "$tmp/combined.tar.gz" x86_64-unknown-linux-gnu 1; then
+        echo "  self-test[7a] combined archive with rch-hook ..... OK"
+    else
+        echo "  self-test[7a] combined archive with rch-hook ..... FAIL" >&2; fails=1
+    fi
+    chmod 644 "$rabs_dir/rch-hook"
+    tar -czf "$tmp/bad-hook.tar.gz" -C "$rabs_dir" "${RABS_ALL_TOOLS[@]}" rch rch-hook rchd rch-wkr
+    if check_rabs_archive "$tmp/bad-hook.tar.gz" x86_64-unknown-linux-gnu 1; then
+        echo "  self-test[7b] non-executable rch-hook rejected ... FAIL" >&2; fails=1
+    else
+        echo "  self-test[7b] non-executable rch-hook rejected ... OK"
+    fi
+
     # 8) missing rabs-wrap fails closed
     tar -czf "$tmp/rabs-missing.tar.gz" -C "$rabs_dir" cargo-rabs rabsd rabs-wkr rabs-cargo-root rabs-delivery-cas rabs-recover rabs-cargo rabs-install
     if check_rabs_archive "$tmp/rabs-missing.tar.gz" x86_64-unknown-linux-gnu 1 >/dev/null 2>&1; then
