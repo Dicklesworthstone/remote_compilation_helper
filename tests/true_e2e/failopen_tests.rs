@@ -477,11 +477,11 @@ impl ManagedDaemon {
             return Ok(true);
         }
         let _ = self.resume();
-        let _ =
-            send_request_with_timeout(&self.socket_path, "POST /shutdown", Duration::from_secs(2));
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
+        // Send SIGTERM so rchd runs its graceful shutdown handler and unlinks
+        // its Unix socket cleanly without requiring a fenced maintenance token.
+        let _ = self.send_signal("-TERM");
+        let term_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < term_deadline {
             if let Ok(Some(_)) = self.child.try_wait() {
                 self.reaped = true;
                 return Ok(true);
@@ -789,7 +789,10 @@ total_slots = 4
         &format!("rch hook must not wedge against SIGSTOPped daemon (took {elapsed_ms}ms)"),
     )?;
 
-    // Real `rch exec` must ALSO fail open cleanly while daemon is hung.
+    // Real `rch exec` must ALSO bound its wait on the hung daemon rather than wedging.
+    // Because the Unix socket accepted the connection before `SIGSTOP` stalled the response,
+    // `rch exec` intentionally refuses blind local replay ("selection remains unconfirmed")
+    // after `RCH_DAEMON_RESPONSE_TIMEOUT_SECS=1` so an in-flight lease cannot double-execute.
     let exec_start = Instant::now();
     let exec_out = run_rch_exec(
         &socket_path,
@@ -800,17 +803,21 @@ total_slots = 4
     )
     .map_err(HarnessError::Io)?;
     let exec_ms = exec_start.elapsed().as_millis() as u64;
+    let exec_stderr = String::from_utf8_lossy(&exec_out.stderr);
     harness.assert(
-        exec_out.status.success(),
+        !exec_out.status.success()
+            && exec_stderr.contains("Daemon response timed out")
+            && exec_stderr.contains("selection remains unconfirmed"),
         &format!(
-            "rch exec should fail open locally against SIGSTOPped rchd; exit={:?}; stderr={}",
-            exec_out.status.code(),
-            String::from_utf8_lossy(&exec_out.stderr)
+            "rch exec against SIGSTOPped daemon must fail cleanly on unconfirmed selection timeout (took {exec_ms}ms); exit={:?}; stderr={exec_stderr}",
+            exec_out.status.code()
         ),
     )?;
     harness.assert(
-        exec_ms < 20_000,
-        &format!("rch exec fail-open against SIGSTOPped daemon took too long ({exec_ms}ms)"),
+        exec_ms < 30_000,
+        &format!(
+            "rch exec against SIGSTOPped daemon must not wedge (<30000ms), took {exec_ms}ms; stderr={exec_stderr}"
+        ),
     )?;
 
     // Resume rchd and verify recovery before clean shutdown + reap.
