@@ -397,9 +397,9 @@ export function helpView() {
 
 /**
  * Case-insensitive id match. A box can be BOTH a dev machine and a worker
- * (hz1 dispatches builds and takes them), so a bare id that matches both
- * resolves to `both` and the diagnose view carries both halves; `dev:hz1` /
- * `worker:hz1` pick one.
+ * (box-a dispatches builds and takes them), so a bare id that matches both
+ * resolves to `both` and the diagnose view carries both halves; `dev:box-a` /
+ * `worker:box-a` pick one.
  */
 function resolveTarget(snap, target) {
   let want = String(target).trim().toLowerCase();
@@ -726,7 +726,7 @@ export function buildLlmView(snap, opts = {}) {
     const i = colIndex.get(w.id);
     const seenBy = w.seen_by ?? cols[i] ?? [];
     // This worker's derated slot reading on EVERY dev machine that has it —
-    // rchd derates independently, so "0 slots on ts2, 8 on css" is a real
+    // rchd derates independently, so "0 slots on dev-a, 8 on dev-b" is a real
     // and diagnosable state.
     const slotsBy = {};
     for (const d of snap.dispatchers) {

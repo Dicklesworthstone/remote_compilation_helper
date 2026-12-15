@@ -7,7 +7,7 @@
   "raw_response": {
     "workers": [
       {
-        "worker_id": "vmi1227854",
+        "worker_id": "linux-builder-1",
         "speedscore": null,
         "status": "healthy"
       },
@@ -32,7 +32,7 @@
   },
   "expected_statuses": [
     {
-      "worker_id": "vmi1227854",
+      "worker_id": "linux-builder-1",
       "status": "healthy",
       "circuit_state": "unknown"
     },

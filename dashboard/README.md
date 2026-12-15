@@ -120,7 +120,7 @@ npm run dev               # http://localhost:5173
 RCH_DASH_PASSPHRASE='<32+ random chars>'
 # `name` = probe over ssh; `name=tailscale-ip:9101` = ask rchd's tailnet API
 # (fast; see "How machines are collected" below)
-RCH_DASH_DISPATCHERS='builder-a=100.64.1.2:9101,builder-b=100.64.1.3:9101,local=100.64.1.1:9101'
+RCH_DASH_DISPATCHERS='builder-a=100.64.0.12:9101,builder-b=100.64.0.13:9101,local=100.64.0.11:9101'
 RCH_DASH_API_TOKEN='<the [api] token every rchd was configured with>'
 RCH_DASH_LABEL='my rch fleet'
 # after the blob store exists (see "Two ticks" below):

@@ -4,6 +4,8 @@ interface Props {
   values: number[];
   /** Snapshot timestamps (ISO) matching `values` — enables the "when" in the hover tip. */
   times?: string[];
+  /** Shared reader clock (epoch ms) from App so hover ages agree with the rest of the page. */
+  now?: number;
   /** Format the hovered value (e.g. fmtGb for disk-free series). */
   format?: (n: number) => string;
   /** Draw the area under the line as well as the stroke. */
@@ -20,6 +22,7 @@ interface Props {
 export function Sparkline({
   values,
   times,
+  now,
   format,
   filled = true,
   stroke = "var(--accent)",
@@ -57,7 +60,8 @@ export function Sparkline({
     const v = values[hover];
     if (v == null) return null;
     const when = times?.[hover] ? Date.parse(times[hover]) : NaN;
-    const ago = Number.isFinite(when) ? ` · ${fmtAgo(Date.now() - when)}` : "";
+    const clock = now ?? Date.now();
+    const ago = Number.isFinite(when) ? ` · ${fmtAgo(clock - when)}` : "";
     return `${format ? format(v) : String(v)}${ago}`;
   })();
 

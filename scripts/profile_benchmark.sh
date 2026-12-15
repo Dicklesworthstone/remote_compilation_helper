@@ -7,13 +7,15 @@
 # plus classifier criterion timings per profile from the worker.
 #
 # Usage:
-#   RCH_PROFILE_WORKER=vmi1152480 scripts/profile_benchmark.sh [out.ndjson]
+#   RCH_PROFILE_WORKER=worker-a scripts/profile_benchmark.sh [out.ndjson]
+#   RCH_PROFILE_WORKER=worker-a RCH_PROFILE_HOST=ubuntu@worker-a RCH_PROFILE_KEY=~/.ssh/id_ed25519 \
+#     scripts/profile_benchmark.sh [out.ndjson]
 #   SKIP_BUILDS=1 RCH_PROFILE_WORKER=... scripts/profile_benchmark.sh  # measure-only
 #   FLEET_TRACES=1 [TRACE_REPS=5] [STORM_N=4] [STORM_CRATES="..."] ... # live-fleet
 #     traces (transfer/sync floor, warm cache hit, cold target, compile storm)
 set -uo pipefail
 
-WORKER="${RCH_PROFILE_WORKER:-ovh-a}"
+WORKER="${RCH_PROFILE_WORKER:-worker-a}"
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 OUT="${1:-benchmarks/baselines/profile_split.ndjson}"
 CRIT_LOG="${OUT%.ndjson}.criterion.txt"
@@ -22,12 +24,14 @@ MEASURE_DIR="$TARGET_DIR/profile-evidence/$WORKER"
 mkdir -p "$(dirname "$OUT")" "$MEASURE_DIR"
 : > "$OUT"
 
-# Worker SSH coordinates (worker id -> host/user/key).
-case "$WORKER" in
-    ovh-a) W_HOST="ubuntu@51.222.245.56"; W_KEY="$HOME/.ssh/je_ovh_ssh_key.pem" ;;
-    ovh-b) W_HOST="ubuntu@37.187.75.150"; W_KEY="$HOME/.ssh/je_ovh_ssh_key.pem" ;;
-    *)     W_HOST="root@$WORKER";         W_KEY="$HOME/.ssh/contabo_vps_ed25519" ;;
-esac
+# Worker SSH coordinates: supply RCH_PROFILE_HOST / RCH_PROFILE_KEY or configure
+# the worker alias in ~/.ssh/config (no hardcoded operator IPs or key paths).
+W_HOST="${RCH_PROFILE_HOST:-$WORKER}"
+W_KEY="${RCH_PROFILE_KEY:-}"
+SSH_OPTS=(-o ConnectTimeout=10 -o BatchMode=yes)
+if [[ -n "$W_KEY" ]]; then
+    SSH_OPTS+=(-i "$W_KEY")
+fi
 
 PROJECT="/data/projects/remote_compilation_helper"
 
@@ -44,7 +48,7 @@ pull_bin() { # profile, bin -> echoes local path (may be missing)
     local profile="$1" bin="$2"
     local glob remote_path local_path
     glob="$PROJECT/.rch-target-$WORKER-pool-*/$profile/$bin"
-    remote_path=$(ssh -i "$W_KEY" -o ConnectTimeout=10 -o BatchMode=yes \
+    remote_path=$(ssh "${SSH_OPTS[@]}" \
         "$W_HOST" "ls -1t $glob 2>/dev/null | head -1")
     if [[ -z "$remote_path" ]]; then
         echo "pull_bin: no binary for $bin ($profile) on $WORKER" >&2
@@ -52,7 +56,11 @@ pull_bin() { # profile, bin -> echoes local path (may be missing)
         return
     fi
     mkdir -p "$MEASURE_DIR/$profile"
-    rsync -q -e "ssh -i $W_KEY -o ConnectTimeout=10 -o BatchMode=yes" \
+    local ssh_cmd="ssh -o ConnectTimeout=10 -o BatchMode=yes"
+    if [[ -n "$W_KEY" ]]; then
+        ssh_cmd="$ssh_cmd -i $W_KEY"
+    fi
+    rsync -q -e "$ssh_cmd" \
         "$W_HOST:$remote_path" "$MEASURE_DIR/$profile/" 2>/dev/null
     local_path="$MEASURE_DIR/$profile/$bin"
     [[ -x "$local_path" ]] && { echo "$local_path"; return; }

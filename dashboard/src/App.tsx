@@ -397,6 +397,7 @@ export default function App() {
     return buildProblems({
       workers,
       devs,
+      now,
       snapshotValid: valid,
       ageSeconds: valid ? (now - snapshotMs) / 1000 : 0,
       staleAfter: STALE_CRIT_SECONDS,
@@ -503,7 +504,7 @@ export default function App() {
         </div>
       )}
 
-      <Overview snap={snap} counts={counts} hardProblems={hardProblems.length} />
+      <Overview snap={snap} counts={counts} hardProblems={hardProblems.length} now={now} />
 
       <Problems
         problems={derived.problems}
@@ -550,7 +551,7 @@ export default function App() {
           ) : (
             <div className="grid">
               {devs.map((d) => (
-                <DevMachineCard key={d.id} d={d} onOpen={setOpenDev} />
+                <DevMachineCard key={d.id} d={d} now={now} onOpen={setOpenDev} />
               ))}
             </div>
           )}
@@ -587,6 +588,7 @@ export default function App() {
       <DevMachineDrawer
         d={devs.find((d) => d.id === openDev) ?? null}
         snapshotMs={snapshotMs}
+        now={now}
         onClose={() => setOpenDev(null)}
         onOpenWorker={openWorkerFrom}
         fleetWorkerIds={fleetWorkerIds}

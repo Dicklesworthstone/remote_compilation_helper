@@ -122,7 +122,7 @@ chk("`localhost` is this machine", isLocalDispatcher("localhost"));
 chk("own short hostname is this machine", isLocalDispatcher(short));
 chk("hostname match ignores case", isLocalDispatcher(short.toUpperCase()));
 chk("user@ prefix still resolves to this machine", isLocalDispatcher(`ubuntu@${short}`));
-chk("a real remote is not this machine", isLocalDispatcher("hz3") === false);
+chk("a real remote is not this machine", isLocalDispatcher("worker-a") === false);
 chk("surrounding whitespace is tolerated", isLocalDispatcher(`  ${short} `));
 
 // `local`, `localhost` and the bare hostname all name one machine. Collecting
@@ -133,7 +133,7 @@ chk(
     dispatcherId("localhost") === dispatcherId(short),
   dispatcherId("local"),
 );
-chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
+chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
 
 // ------------------------------------------------------------ the ssh probe
 
@@ -310,7 +310,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       posture_description: "offloading",
       remediation_hints: [
         {
-          worker_id: "hz3",
+          worker_id: "worker-a",
           severity: "critical",
           message: "disk",
           suggested_action: "reclaim",
@@ -329,8 +329,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
         },
         workers: [
           {
-            id: "hz3",
-            host: "hz3",
+            id: "worker-a",
+            host: "worker-a",
             status: "healthy",
             used_slots: 1,
             total_slots: 16,
@@ -350,7 +350,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
             project_id: "rch",
             command: "cargo build",
             location: "Remote",
-            worker_id: "hz3",
+            worker_id: "worker-a",
             duration_ms: 5,
             exit_code: 0,
             completed_at: "t",
@@ -364,14 +364,14 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   });
   const CAPS = JSON.stringify({
     success: true,
-    data: { workers: [{ id: "hz3", capabilities: { num_cpus: 64, rustc_version: "1.90" } }] },
+    data: { workers: [{ id: "worker-a", capabilities: { num_cpus: 64, rustc_version: "1.90" } }] },
   });
   const LIST = JSON.stringify({
     success: true,
-    data: { workers: [{ id: "hz3", tags: ["big"], priority: 120 }] },
+    data: { workers: [{ id: "worker-a", tags: ["big"], priority: 120 }] },
   });
   const MET =
-    'rch_worker_latency_ms_sum{worker="hz3"} 200\nrch_worker_latency_ms_count{worker="hz3"} 4\nrch_worker_last_seen_timestamp{worker="hz3"} 1787800000\n';
+    'rch_worker_latency_ms_sum{worker="worker-a"} 200\nrch_worker_latency_ms_count{worker="worker-a"} 4\nrch_worker_last_seen_timestamp{worker="worker-a"} 1787800000\n';
   // The three dev-machine self-checks, shaped exactly as rch 1.0.60 prints them.
   const DOC = JSON.stringify({
     success: true,
@@ -416,7 +416,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   });
 
   const healthy = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -436,7 +436,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
 
   // ONE section fails, exactly as `rch workers list` exiting non-zero used to.
   const listDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -466,7 +466,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
 
   // The other three sections, each failing alone.
   const capsDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", "", 127],
@@ -484,7 +484,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
 
   const metDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -502,7 +502,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   // An empty metrics response leaves legacy contact times unknown.
   const metEmpty = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -518,7 +518,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   // Only `rch status` failing takes the dispatcher down, which is what it did
   // before: `reachable` is defined as "status parsed".
   const statusDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", "", 1],
       ["c", CAPS],
@@ -536,7 +536,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   // A subcommand that exits non-zero but still printed usable JSON was parsed
   // before — some rch subcommands do exactly that — and still is.
   const noisyExit = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS, 3],
       ["c", CAPS],
@@ -551,9 +551,9 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
 
   // Transport failure: no frames at all. Every section must still name itself,
   // exactly as four dead ssh calls each named themselves before.
-  const dead = dispatcherFromProbe("hz3-dev", {
+  const dead = dispatcherFromProbe("dev-a", {
     sections: new Map(),
-    error: "ssh: connect to host hz3-dev port 22: No route to host",
+    error: "ssh: connect to host dev-a port 22: No route to host",
   });
   chk(
     "an unreachable host reports all seven sections by name",
@@ -575,7 +575,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
 
   // rch's own error envelope, which is not a transport failure at all.
   const rchFailed = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       [
         "s",
@@ -627,7 +627,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   // ...and what a missing hook looks like, since that is the alarm.
   const noHook = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -647,7 +647,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   // Each self-check failing ALONE costs only itself, names itself, and leaves
   // the dispatcher reachable — the same isolation the original four have.
   const docDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -667,7 +667,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     JSON.stringify(docDead.collection_errors),
   );
   const shimDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -685,7 +685,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       shimDead.collection_errors[0] === "shim status: exited 2",
   );
   const hookDead = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", STATUS],
       ["c", CAPS],
@@ -705,7 +705,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   // An rch too old to have the subcommand prints nothing at all: still unknown,
   // still named — never silently "fine".
   const oldRch = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe(
       [
         ["s", STATUS],
@@ -755,8 +755,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       convergence: {
         status: "drifting",
         workers: [
-          { worker_id: "hz3", drift_state: "ready", missing_repos: [] },
-          { worker_id: "hz4", drift_state: "drifting", missing_repos: ["a", "b"] },
+          { worker_id: "worker-a", drift_state: "ready", missing_repos: [] },
+          { worker_id: "worker-b", drift_state: "drifting", missing_repos: ["a", "b"] },
         ],
         summary: { total_workers: 2, ready: 1, drifting: 1, converging: 0, failed: 0, stale: 0 },
       },
@@ -772,7 +772,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
         },
         workers: [
           {
-            id: "hz3",
+            id: "worker-a",
             status: "unreachable",
             circuit_state: "open",
             used_slots: 0,
@@ -790,7 +790,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
           {
             id: 42,
             project_id: "p",
-            worker_id: "hz3",
+            worker_id: "worker-a",
             command: "cargo test",
             started_at: "t0",
             heartbeat_age_secs: 4,
@@ -818,7 +818,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
           {
             kind: "worker_offline",
             severity: "error",
-            worker_id: "hz3",
+            worker_id: "worker-a",
             message: "down",
             first_seen: "t1",
             last_seen: "t2",
@@ -828,8 +828,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
         issues: [
           {
             severity: "error",
-            summary: "Worker 'hz3' is unreachable",
-            remediation: "rch workers probe hz3",
+            summary: "Worker 'worker-a' is unreachable",
+            remediation: "rch workers probe worker-a",
           },
         ],
         test_stats: { total_runs: 10, passed_runs: 7, failed_runs: 3 },
@@ -837,7 +837,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     },
   });
   const rich = dispatcherFromProbe(
-    "hz3-dev",
+    "dev-a",
     probe([
       ["s", RICH],
       ["c", CAPS],
@@ -853,19 +853,19 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   chk(
     "alerts survive as [kind, severity, worker, message, first_seen, last_seen, state]",
     JSON.stringify(rich.alerts) ===
-      JSON.stringify([["worker_offline", "error", "hz3", "down", "t1", "t2", "active"]]),
+      JSON.stringify([["worker_offline", "error", "worker-a", "down", "t1", "t2", "active"]]),
     JSON.stringify(rich.alerts),
   );
   chk(
     "issues preserve severity, summary, remediation and worker scope",
     JSON.stringify(rich.issues) ===
-      JSON.stringify([["error", "Worker 'hz3' is unreachable", "rch workers probe hz3", "hz3"]]),
+      JSON.stringify([["error", "Worker 'worker-a' is unreachable", "rch workers probe worker-a", "worker-a"]]),
   );
   chk(
     "active builds carry the stall detectors, with the id as a string",
     JSON.stringify(rich.active) ===
       JSON.stringify([
-        ["42", "p", "hz3", "cargo test", "t0", 4, 394, "sync_up", false, false, true, 0.25, 8, 395],
+        ["42", "p", "worker-a", "cargo test", "t0", 4, 394, "sync_up", false, false, true, 0.25, 8, 395],
       ]),
     JSON.stringify(rich.active),
   );
@@ -892,7 +892,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
         preciseStatus.data.daemon.queued_builds[1].id,
     );
     const precise = dispatcherFromProbe(
-      "hz3-dev",
+      "dev-a",
       probe([["s", JSON.stringify(preciseStatus)]]),
     );
     chk(
@@ -902,7 +902,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       JSON.stringify(precise.queued),
     );
     const preciseApi = dispatcherFromProbe(
-      "hz3-dev",
+      "dev-a",
       sectionsFromApi(
         { status: { ok: true, text: JSON.stringify(preciseStatus.data.daemon) } },
         null,
@@ -918,7 +918,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     rich.convergence.status === "drifting" &&
       rich.convergence.ready === 1 &&
       rich.convergence.drifting === 1 &&
-      JSON.stringify(rich.convergence.workers) === JSON.stringify([["hz4", "drifting", 2]]),
+      JSON.stringify(rich.convergence.workers) === JSON.stringify([["worker-b", "drifting", 2]]),
     JSON.stringify(rich.convergence),
   );
   chk(
@@ -960,7 +960,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     const status = JSON.parse(RICH);
     status.data.daemon.test_stats.scope = scope;
     const scoped = dispatcherFromProbe(
-      "hz3-dev",
+      "dev-a",
       probe([
         ["s", JSON.stringify(status)],
         ["c", CAPS],
@@ -1099,8 +1099,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   const hints = hintsFromIssues([
     {
       severity: "error",
-      summary: "Worker 'wsurf' is unreachable",
-      remediation: "rch workers probe wsurf",
+      summary: "Worker 'worker-c' is unreachable",
+      remediation: "rch workers probe worker-c",
     },
     { severity: "warning", summary: "Operating at reduced capacity", remediation: null },
     7,
@@ -1108,9 +1108,9 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   chk(
     "issues become hints with the worker parsed out and severities mapped",
     hints.length === 2 &&
-      hints[0].worker_id === "wsurf" &&
+      hints[0].worker_id === "worker-c" &&
       hints[0].severity === "critical" &&
-      hints[0].suggested_action === "rch workers probe wsurf" &&
+      hints[0].suggested_action === "rch workers probe worker-c" &&
       hints[0].reason_code === "daemon_issue" &&
       hints[1].worker_id === null &&
       hints[1].severity === "warning",
@@ -1139,7 +1139,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     },
     workers: [
       {
-        id: "hz3",
+        id: "worker-a",
         host: "h",
         user: "u",
         status: "healthy",
@@ -1164,8 +1164,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     issues: [
       {
         severity: "error",
-        summary: "Worker 'hz3' is unreachable",
-        remediation: "rch workers probe hz3",
+        summary: "Worker 'worker-a' is unreachable",
+        remediation: "rch workers probe worker-a",
       },
     ],
   };
@@ -1176,14 +1176,14 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   });
   const api = {
     status: ok(FULL),
-    caps: ok({ workers: [{ id: "hz3", capabilities: { num_cpus: 64 } }] }),
-    config: ok({ workers: [{ id: "hz3", tags: ["big"], priority: 120, status: "healthy" }] }),
-    metrics: ok('rch_worker_last_seen_timestamp{worker="hz3"} 1787800000\n'),
+    caps: ok({ workers: [{ id: "worker-a", capabilities: { num_cpus: 64 } }] }),
+    config: ok({ workers: [{ id: "worker-a", tags: ["big"], priority: 120, status: "healthy" }] }),
+    metrics: ok('rch_worker_last_seen_timestamp{worker="worker-a"} 1787800000\n'),
     conv: ok({
       status: "converging",
       workers: [
-        { worker_id: "hz3", drift_state: "ready", missing_repos: [] },
-        { worker_id: "hz4", drift_state: "drifting", missing_repos: ["a", "b"] },
+        { worker_id: "worker-a", drift_state: "ready", missing_repos: [] },
+        { worker_id: "worker-b", drift_state: "drifting", missing_repos: ["a", "b"] },
       ],
       summary: { total_workers: 2, ready: 1, drifting: 1, converging: 0, failed: 0, stale: 0 },
       recent_outcomes: [],
@@ -1220,7 +1220,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       },
     },
   };
-  const viaApi = dispatcherFromProbe("hz3-dev", sectionsFromApi(api, self));
+  const viaApi = dispatcherFromProbe("dev-a", sectionsFromApi(api, self));
   const many = Array.from({ length: 28 }, (_, i) => ({
     project_id: `p${28 - i}`, location: i === 0 ? "Remote" : "Local",
     completed_at: new Date(Date.UTC(2026, 0, 1, 0, 0, 28 - i)).toISOString(),
@@ -1372,8 +1372,8 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       }],
     }],
     issues: [{
-      worker_id: "hz3", severity: "warning", summary: "Typed worker issue",
-      remediation: "rch workers probe hz3",
+      worker_id: "worker-a", severity: "warning", summary: "Typed worker issue",
+      remediation: "rch workers probe worker-a",
     }],
     remediation: {
       overall: "self_healing_in_progress",
@@ -1391,9 +1391,9 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       { id: 7, id_text: "7; false", project_id: "invalid text" },
     ],
   };
-  const current = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+  const current = dispatcherFromProbe("dev-a", sectionsFromApi({
     ...api, status: ok(currentFull),
-    caps: ok({ workers: [{ id: "hz3", capabilities: { num_cpus: 64, tmp_disk_free_gb: 1, tmp_disk_total_gb: 16 } }] }),
+    caps: ok({ workers: [{ id: "worker-a", capabilities: { num_cpus: 64, tmp_disk_free_gb: 1, tmp_disk_total_gb: 16 } }] }),
   }, self));
   chk("tailnet collection preserves closed admission", current.posture === "admission_closed");
   chk(
@@ -1442,7 +1442,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   chk(
     "typed daemon issue identity survives the compact snapshot",
-    current.issues[0][3] === "hz3" && current.hints.some((h) => h[0] === "hz3" && h[2] === "Typed worker issue"),
+    current.issues[0][3] === "worker-a" && current.hints.some((h) => h[0] === "worker-a" && h[2] === "Typed worker issue"),
   );
   chk(
     "nonhealthy remediation bands keep their action class and supporting guidance",
@@ -1452,17 +1452,17 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   chk(
     "administrative intent is visible without recommending automatic re-enable",
-    current.hints.some((h) => h[0] === "hz3" && h[4] === "admin_disabled" && /planned inspection/.test(h[2]) && /probe 'hz3'/.test(h[3]) && /without enabling/.test(h[3])),
+    current.hints.some((h) => h[0] === "worker-a" && h[4] === "admin_disabled" && /planned inspection/.test(h[2]) && /probe 'worker-a'/.test(h[3]) && /without enabling/.test(h[3])),
   );
-  const topology = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+  const topology = dispatcherFromProbe("dev-a", sectionsFromApi({
     ...api, status: ok({ ...currentFull, workers: [{ ...currentFull.workers[0], admin_disable: null }] }),
   }, self));
   chk(
     "mapping-specific exclusions name the exact roots and preserve global health",
     topology.workers[0].status === "healthy" && topology.hints.some((h) =>
-      h[0] === "hz3" && h[4] === "source_topology_incompatible" && /\/Users\/dev\/projects/.test(h[2]) && /\/dp/.test(h[2])),
+      h[0] === "worker-a" && h[4] === "source_topology_incompatible" && /\/Users\/dev\/projects/.test(h[2]) && /\/dp/.test(h[2])),
   );
-  const partialDisk = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+  const partialDisk = dispatcherFromProbe("dev-a", sectionsFromApi({
     ...api,
     status: ok({ ...currentFull, workers: [{ ...currentFull.workers[0], pressure_build_disk_total_gb: null }] }),
   }, self));
@@ -1472,7 +1472,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       partialDisk.workers[0].pressure.disk_total_gb === null &&
       computeTotals(partialDisk.workers, [partialDisk]).disk_reporting_workers === 0,
   );
-  const legacyDisk = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+  const legacyDisk = dispatcherFromProbe("dev-a", sectionsFromApi({
     ...api,
     status: ok({ ...FULL, workers: [{ ...FULL.workers[0], pressure_disk_free_gb: 2, pressure_disk_total_gb: 16 }] }),
   }, self));
@@ -1534,11 +1534,11 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   ]) {
     const full = { ...usable, ...over };
     const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
-    const http = dispatcherFromProbe("hz3-dev", probe);
+    const http = dispatcherFromProbe("dev-a", probe);
     probe.sections.set("s", {
       rc: 0, text: JSON.stringify({ success: true, data: { posture: "remote_ready", daemon: full } }),
     });
-    const ssh = dispatcherFromProbe("hz3-dev", probe);
+    const ssh = dispatcherFromProbe("dev-a", probe);
     chk(`HTTP and SSH agree on ${label}`,
       ssh.posture === expected && http.posture === expected &&
         ssh.posture_description === http.posture_description &&
@@ -1572,12 +1572,12 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   ]) {
     const full = { ...FULL, admission };
     const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
-    const viaHttp = dispatcherFromProbe("hz3-dev", probe);
+    const viaHttp = dispatcherFromProbe("dev-a", probe);
     probe.sections.set("s", {
       rc: 0,
       text: JSON.stringify({ success: true, data: { posture: "remote_ready", daemon: full } }),
     });
-    const viaSsh = dispatcherFromProbe("hz3-dev", probe);
+    const viaSsh = dispatcherFromProbe("dev-a", probe);
     chk(
       `${cause} closes HTTP and older SSH clients despite free capacity and remote history`,
       viaHttp.posture === "admission_closed" && viaSsh.posture === viaHttp.posture &&
@@ -1591,7 +1591,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     ["zero build free space", { pressure_build_disk_free_gb: 0, pressure_build_disk_total_gb: 900 }, 0, 900, "build"],
     ["total-only build sample", { pressure_build_disk_total_gb: 900 }, 2, 16, "tightest"],
   ]) {
-    const mapped = dispatcherFromProbe("hz3-dev", sectionsFromApi({
+    const mapped = dispatcherFromProbe("dev-a", sectionsFromApi({
       ...api,
       status: ok({ ...FULL, workers: [{
         ...FULL.workers[0], pressure_disk_free_gb: 2, pressure_disk_total_gb: 16, ...buildDisk,
@@ -1607,7 +1607,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   chk(
     "the API path's hints come from the daemon's issues",
     viaApi.hints.length === 1 &&
-      viaApi.hints[0][0] === "hz3" &&
+      viaApi.hints[0][0] === "worker-a" &&
       viaApi.hints[0][4] === "daemon_issue",
   );
   chk(
@@ -1615,7 +1615,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     viaApi.daemon.version === "1.0.61" && viaApi.build_stats.remote === 1,
   );
   // No self-checks cached yet: unknown, named, never fine.
-  const noSelf = dispatcherFromProbe("hz3-dev", sectionsFromApi(api, null));
+  const noSelf = dispatcherFromProbe("dev-a", sectionsFromApi(api, null));
   chk(
     "missing self-checks are unknown and named",
     noSelf.reachable &&
@@ -1635,7 +1635,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     "a refused GET is an absent section with an HTTP reason",
     !denied.sections.has("c") && denied.errors.c === "HTTP 401",
   );
-  const deniedDev = dispatcherFromProbe("hz3-dev", denied);
+  const deniedDev = dispatcherFromProbe("dev-a", denied);
   chk(
     "...and the record names it by section and status",
     deniedDev.reachable &&
@@ -1650,7 +1650,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   chk(
     "a transport failure carries its reason",
-    dispatcherFromProbe("hz3-dev", timedOut).collection_errors[0] ===
+    dispatcherFromProbe("dev-a", timedOut).collection_errors[0] ===
       "metrics: timed out after 15s",
   );
   // Non-JSON where JSON was expected is a failed section, not a crash.
@@ -1666,7 +1666,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
     viaApi.convergence?.status === "converging" &&
       viaApi.convergence.ready === 1 &&
       viaApi.convergence.drifting === 1 &&
-      JSON.stringify(viaApi.convergence.workers) === JSON.stringify([["hz4", "drifting", 2]]),
+      JSON.stringify(viaApi.convergence.workers) === JSON.stringify([["worker-b", "drifting", 2]]),
     JSON.stringify(viaApi.convergence),
   );
   // An rchd too old to serve the route (404) leaves convergence UNKNOWN with
@@ -1675,13 +1675,13 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   const noConv = sectionsFromApi({ ...api, conv: { ok: false, status: 404, text: "" } }, self);
   chk(
     "a 404 convergence GET is null convergence with an HTTP reason",
-    noConv.errors.v === "HTTP 404" && dispatcherFromProbe("hz3-dev", noConv).convergence === null,
+    noConv.errors.v === "HTTP 404" && dispatcherFromProbe("dev-a", noConv).convergence === null,
   );
   const badConv = sectionsFromApi({ ...api, conv: ok({ error: { code: "E1" } }) }, self);
   chk(
     "a non-convergence body is null convergence, named",
     badConv.errors.v === "not a convergence body" &&
-      dispatcherFromProbe("hz3-dev", badConv).convergence === null,
+      dispatcherFromProbe("dev-a", badConv).convergence === null,
   );
 }
 
@@ -1690,7 +1690,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   const script =
     'd=$(mktemp -d "${TMPDIR:-/tmp}/rchdash.XXXXXX" 2>/dev/null)\nif [ -n "$d" ]; then\n...';
   const sshRefused = {
-    message: `Command failed: ssh -o BatchMode=yes -o ConnectTimeout=12 trj ${script}\nssh: connect to host 10.10.10.1 port 22: Connection refused\r\n`,
+    message: `Command failed: ssh -o BatchMode=yes -o ConnectTimeout=12 dev-b ${script}\nssh: connect to host 10.10.10.1 port 22: Connection refused\r\n`,
     stderr: "ssh: connect to host 10.10.10.1 port 22: Connection refused\r\n",
     code: 255,
   };
@@ -1712,9 +1712,9 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   chk(
     "with nothing else to go on, the script is stripped from the message",
-    describeExecError({ message: `Command failed: ssh -o BatchMode=yes trj ${script}` }) ===
-      "Command failed: ssh trj",
-    describeExecError({ message: `Command failed: ssh -o BatchMode=yes trj ${script}` }),
+    describeExecError({ message: `Command failed: ssh -o BatchMode=yes dev-b ${script}` }) ===
+      "Command failed: ssh dev-b",
+    describeExecError({ message: `Command failed: ssh -o BatchMode=yes dev-b ${script}` }),
   );
 }
 
@@ -1963,15 +1963,15 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
 
   const input = [
     dev(
-      [B("rch", "cargo build", "Remote", "hz3")],
-      [H("hz3", "critical", "disk 96% full", "run sbh reclaim", "disk_low")],
+      [B("rch", "cargo build", "Remote", "worker-a")],
+      [H("worker-a", "critical", "disk 96% full", "run sbh reclaim", "disk_low")],
     ),
     // The SAME advice about the SAME worker from a second dispatcher: this
     // repetition is the entire reason the table exists.
     dev(
-      [B("rch", "cargo build", "Remote", "hz3"), B("beads", "cargo test", "Local", null)],
+      [B("rch", "cargo build", "Remote", "worker-a"), B("beads", "cargo test", "Local", null)],
       [
-        H("hz3", "critical", "disk 96% full", "run sbh reclaim", "disk_low"),
+        H("worker-a", "critical", "disk 96% full", "run sbh reclaim", "disk_low"),
         H(null, "warn", "telemetry stale", null, ""),
       ],
     ),
@@ -1987,7 +1987,7 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
       new Set([
         "rch",
         "cargo build",
-        "hz3",
+        "worker-a",
         "disk 96% full",
         "run sbh reclaim",
         "disk_low",
@@ -1999,11 +1999,11 @@ chk("a remote keeps its own id", dispatcherId("hz3") === "hz3");
   );
   chk("the table has no duplicates", new Set(strings).size === strings.length);
   // Hottest first, so the most repeated strings get the shortest indices —
-  // worth 303B on the live fleet. "hz3" occurs 4 times (two builds, two hints),
+  // worth 303B on the live fleet. "worker-a" occurs 4 times (two builds, two hints),
   // more than anything else.
   chk(
     "the table is ordered hottest-first",
-    strings[0] === "hz3",
+    strings[0] === "worker-a",
     JSON.stringify(strings.slice(0, 3)),
   );
   // Ties break on first appearance, so the same input always yields the same
@@ -2148,7 +2148,7 @@ chk(
 // hint text and hostnames the fleet actually emits (— · → ✓ all appear in
 // remediation hints).
 const unicodeSample = JSON.stringify({
-  msg: "Worker vmi1293453 — storage pressure ✓ · 39.7 GB free → run `du -sh /tmp/rch-*`",
+  msg: "Worker worker-a — storage pressure ✓ · 39.7 GB free → run `du -sh /tmp/rch-*`",
   repeated: Array.from({ length: 40 }, () => "the same hint about the same shared worker"),
 });
 chk(
@@ -2180,7 +2180,7 @@ chk(
 
 const levelSample = JSON.stringify({
   schema: "rch.dashboard.snapshot.v2",
-  note: "Worker vmi1293453 — storage pressure ✓ · 39.7 GB free → run `du -sh /tmp/rch-*`",
+  note: "Worker worker-a — storage pressure ✓ · 39.7 GB free → run `du -sh /tmp/rch-*`",
   workers: Array.from({ length: 120 }, (_, i) => ({
     id: `wkr-${String(i).padStart(4, "0")}`,
     status: ["healthy", "degraded", "draining", "unreachable"][i % 4],

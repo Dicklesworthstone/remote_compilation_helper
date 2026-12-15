@@ -4,6 +4,7 @@ import type { DispatcherView } from "../types";
 
 interface Props {
   d: DispatcherView;
+  now: number;
   onOpen: (id: string) => void;
 }
 
@@ -12,10 +13,10 @@ interface Props {
  * the remote/local split, because a dev box that has quietly stopped offloading
  * looks perfectly healthy on every other surface.
  */
-export function DevMachineCard({ d, onOpen }: Props) {
+export function DevMachineCard({ d, now, onOpen }: Props) {
   const s = d.build_stats;
   const active = activeCounts(d);
-  const survey = compilerSurvey(d);
+  const survey = compilerSurvey(d, now);
   const { remotePct, scope, remote, local, unknown, total, complete } = d.records;
   const counts = `${remote} remote, ${local} local, ${unknown} unknown`;
   const cls = remotePct == null ? "off" : remotePct < 50 ? "crit" : remotePct < 80 ? "warn" : "ok";

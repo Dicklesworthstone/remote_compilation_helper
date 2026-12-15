@@ -229,7 +229,7 @@ function problemTouches(p, id) {
   const lc = id.toLowerCase();
   const t = p.target.toLowerCase();
   if (t === lc || t.startsWith(`${lc}:`) || p.on.toLowerCase() === lc) return true;
-  // Match a whole root-cause worker ID so hz1 does not claim hz10's row.
+  // Match a whole root-cause worker ID so w1 does not claim w10's row.
   if (p.kind === "fleet.degraded") {
     const named = (p.detail.split("— fix ")[1] ?? "").split(",").map((x) => x.trim().toLowerCase());
     return named.includes(lc);
@@ -792,7 +792,7 @@ export function buildProblems({
   const byCmd = new Map();
   for (const p of problems) {
     if (!p.action) continue;
-    const key = `${p.on} ${p.action}`;
+    const key = `${p.on}\x00${p.action}`;
     const prev = byCmd.get(key);
     if (prev) {
       if (!prev.fixes.includes(p.target)) prev.fixes.push(p.target);

@@ -15,7 +15,8 @@
 import { build } from "esbuild";
 import { dispatcherFromProbe } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
-import { buildProblems, PROBLEM_KINDS } from "../src/problems.js";
+import { buildProblems, compilerSurvey, compilerTotals, PROBLEM_KINDS } from "../src/problems.js";
+import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
 import {
   buildLlmView,
   classifyDev,
@@ -656,7 +657,7 @@ for (const [name, dev] of devCases) {
 // both the browser classifier and the LLM one.
 {
   const builds = [
-    ["rch", "cargo build -p rch", "Remote", "hz3", 12345, 0, "2026-08-26T11:58:00.000Z"],
+    ["rch", "cargo build -p rch", "Remote", "worker-a", 12345, 0, "2026-08-26T11:58:00.000Z"],
     // exit_code 0 and duration_ms 0 are the readings `|| null` would erase:
     // 0 means the build SUCCEEDED, not "no exit code".
     ["beads", "cargo test", "Local", null, 0, 0, "2026-08-26T11:59:00.000Z"],
@@ -698,8 +699,8 @@ for (const [name, dev] of devCases) {
   chk("a failing build keeps its exit code", dv.recent_builds[2].exit_code === 101);
 
   const hints = [
-    ["hz4", "critical", "disk 96% full", "run sbh reclaim", "disk_free_below_critical_gb"],
-    ["vmi1", "warn", "telemetry stale", null, null],
+    ["worker-b", "critical", "disk 96% full", "run sbh reclaim", "disk_free_below_critical_gb"],
+    ["worker-c", "warn", "telemetry stale", null, null],
   ];
   const hv = derive.classifyDispatcher(d({ hints }));
   chk(
@@ -762,7 +763,7 @@ for (const [name, dev] of devCases) {
 // against the wrong table, or a `null` mistaken for entry 0, is invisible to
 // the type checker and shows up only as the wrong text on a live fleet.
 {
-  const strings = ["cargo build -p rch", "disk 96% full", "run sbh reclaim", "hz4", "rch"];
+  const strings = ["cargo build -p rch", "disk 96% full", "run sbh reclaim", "worker-b", "rch"];
   //                     0                      1                 2            3     4
 
   // Interned form and literal form of the SAME data. The interned tuples put an
@@ -776,7 +777,7 @@ for (const [name, dev] of devCases) {
     [null, "", "Local", null, 0, 0, "2026-08-26T11:59:00.000Z"],
   ];
   const literalBuilds = [
-    ["rch", "cargo build -p rch", "Remote", "hz4", 12345, 0, "2026-08-26T11:58:00.000Z"],
+    ["rch", "cargo build -p rch", "Remote", "worker-b", 12345, 0, "2026-08-26T11:58:00.000Z"],
     [null, "", "Local", null, 0, 0, "2026-08-26T11:59:00.000Z"],
   ];
   const internedHints = [
@@ -784,7 +785,7 @@ for (const [name, dev] of devCases) {
     [null, "warn", 1, null, ""],
   ];
   const literalHints = [
-    ["hz4", "critical", "disk 96% full", "run sbh reclaim", "disk 96% full"],
+    ["worker-b", "critical", "disk 96% full", "run sbh reclaim", "disk 96% full"],
     [null, "warn", "disk 96% full", null, ""],
   ];
 
@@ -1527,18 +1528,18 @@ chk(
   const w1warn = onlyWarn.problems.find((p) => p.kind === "worker.warn" && p.target === "w1");
   chk("a row with no action has no `on`", w1warn && w1warn.action === "" && w1warn.on === "");
   // Target scoping matches whole ids inside the fleet row, never substrings.
-  const hz = buildLlmView(
+  const wholeId = buildLlmView(
     {
       ...snapFx,
-      workers: [w({ id: "hz1", status: "unreachable" }), w({ id: "hz10" })],
+      workers: [w({ id: "w1", status: "unreachable" }), w({ id: "w10" })],
       dispatchers: snapFx.dispatchers.map((d) => ({ ...d, hints: [], issues: [], alerts: [] })),
     },
-    { view: "problems", target: "hz10", now: SNAP_MS },
+    { view: "problems", target: "w10", now: SNAP_MS },
   );
   chk(
-    "scoping to hz10 does not pull in the fleet row that names hz1",
-    !hz.problems.some((p) => p.kind === "fleet.degraded"),
-    JSON.stringify(hz.problems.map((p) => p.kind)),
+    "scoping to w10 does not pull in the fleet row that names w1",
+    !wholeId.problems.some((p) => p.kind === "fleet.degraded"),
+    JSON.stringify(wholeId.problems.map((p) => p.kind)),
   );
   // An rch-side failure (not ssh) on an unreachable machine is a daemon or
   // doctor question ON THAT BOX, never an ssh check from the collector.
@@ -1742,6 +1743,90 @@ chk(
     partial.insufficient.sort().join() === "parse,project,toon,totals" &&
     partial.perUnit.toon.fit === null && partial.cpu.parse.excluded[1].reason === "below floor" &&
     !partial.text.includes("no CPU stage crossed"));
+}
+
+// ------------------------------------------------ prod-check >40 cap & shared clock sync (bd-quup1)
+{
+  const capped = {
+    problems: Array.from({ length: PROBLEMS_RENDER_CAP }, (_, i) => ({ kind: `worker.warn`, target: `w-${i}` })),
+    problems_total: 47,
+    problems_omitted: 7,
+  };
+  chk(
+    "prod-check accepts 40 rendered rows when problems_total exceeds the 40-row cap",
+    verifyProblemCountConsistency(capped, 40).ok,
+    verifyProblemCountConsistency(capped, 40).detail,
+  );
+  chk(
+    "prod-check accepts exact matches below the 40-row cap",
+    verifyProblemCountConsistency({ problems: [{ kind: "worker.warn" }], problems_total: 1, problems_omitted: 0 }, 1).ok &&
+      verifyProblemCountConsistency({ problems: [], problems_total: 0, problems_omitted: 0 }, 0).ok,
+  );
+  // Planted negative controls: legacy un-capped expectation or dropped omission count must fail.
+  chk(
+    "prod-check rejects un-capped row count when problems_total > 40",
+    !verifyProblemCountConsistency(capped, 47).ok,
+  );
+  chk(
+    "prod-check rejects missing problems_omitted when problems_total > 40",
+    !verifyProblemCountConsistency({ ...capped, problems_omitted: 0 }, 40).ok,
+  );
+  chk(
+    "prod-check rejects row count mismatch below cap",
+    !verifyProblemCountConsistency({ problems: [{}, {}], problems_total: 2, problems_omitted: 0 }, 1).ok,
+  );
+
+  // Clock-sync invariant: passing the same `now` to buildProblems, compilerTotals, and
+  // compilerSurvey flips staleness atomically at the 900s boundary across all surfaces.
+  const observedMs = Date.UTC(2026, 8, 26, 12, 0, 0);
+  const devWithSurvey = {
+    ...d({ id: "dev-clock" }),
+    shim: { installed: true, up_to_date: true, on_path: true },
+    compiler_survey: {
+      source: "linux_proc",
+      scope: "unmanaged_dispatcher_compilers",
+      count: 3,
+      observed_unix_ms: observedMs,
+      refresh: "fresh",
+      reason: null,
+    },
+  };
+  const freshNow = observedMs + 899_999;
+  const staleNow = observedMs + 900_000;
+  const freshSurvey = compilerSurvey(devWithSurvey, freshNow);
+  const freshTotals = compilerTotals([devWithSurvey], freshNow);
+  const freshProbs = buildProblems({ workers: [], devs: [devWithSurvey], now: freshNow });
+  chk(
+    "at 899.999s, compilerSurvey, compilerTotals, and buildProblems all agree the survey is fresh",
+    freshSurvey.count === 3 &&
+      freshTotals.local_builds_running === 3 &&
+      freshProbs.problems.some((p) => p.kind === "dev.unmanaged_local_builds"),
+  );
+  const staleSurvey = compilerSurvey(devWithSurvey, staleNow);
+  const staleTotals = compilerTotals([devWithSurvey], staleNow);
+  const staleProbs = buildProblems({ workers: [], devs: [devWithSurvey], now: staleNow });
+  chk(
+    "at 900.000s, compilerSurvey, compilerTotals, and buildProblems all agree the survey is stale",
+    staleSurvey.count === null &&
+      staleSurvey.reason === "stale" &&
+      staleTotals.local_builds_running === null &&
+      !staleProbs.problems.some((p) => p.kind === "dev.unmanaged_local_builds"),
+  );
+  // NUL-delimited next_actions deduplication key works identically with the ASCII `\x00` escape.
+  const dedup = buildProblems({
+    workers: [],
+    devs: [
+      { ...d({ id: "dev-a" }), level: "unreachable", levelReason: "ssh refused", reachable: false, collection_errors: ["status: ssh: connect failed"] },
+      { ...d({ id: "dev-b" }), level: "unreachable", levelReason: "ssh refused", reachable: false, collection_errors: ["status: ssh: connect failed"] },
+    ],
+    now: freshNow,
+  });
+  chk(
+    "next_actions dedupes actions per (on, action) using the NUL separator escape",
+    dedup.next_actions.length === 2 &&
+      dedup.next_actions.every((a) => a.on === "collector"),
+    JSON.stringify(dedup.next_actions),
+  );
 }
 console.log(fails === 0 ? "\nALL PARITY CHECKS PASSED" : `\n${fails} PARITY CHECK(S) FAILED`);
 process.exit(fails ? 1 : 0);

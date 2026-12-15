@@ -1200,7 +1200,7 @@ mod tests {
         let json = serde_json::json!({
             "workers": [
                 {
-                    "worker_id": "vmi1227854",
+                    "worker_id": "linux-builder-1",
                     "speedscore": null,
                     "status": "healthy"
                 }
@@ -1219,7 +1219,7 @@ mod tests {
         let json = serde_json::json!({
             "workers": [
                 {
-                    "worker_id": "vmi1227854",
+                    "worker_id": "linux-builder-1",
                     "speedscore": null,
                     "status": {
                         "status": "degraded",

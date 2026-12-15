@@ -8,6 +8,8 @@ interface Props {
   d: DispatcherView | null;
   /** When the snapshot was taken — build ages are judged against it, never the reader's clock. */
   snapshotMs: number;
+  /** Shared reader clock (epoch ms) from App so compiler survey staleness matches Overview and Problems. */
+  now: number;
   onClose: () => void;
   /** Cross-links: ids resolve against the fleet-wide views held in App. */
   onOpenWorker: (id: string) => void;
@@ -23,7 +25,7 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
   );
 }
 
-export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWorkerIds }: Props) {
+export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fleetWorkerIds }: Props) {
   const { ref, onCancel, onClick, onKeyDown } = useDialog(d != null, onClose);
   const [copied, setCopied] = useState(false);
 
@@ -80,7 +82,7 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
   // A closed native dialog stays in the DOM (display:none), and tests plus the
   // padding-click guard assert on its removal — early return keeps them honest.
   if (!d) return null;
-  const survey = compilerSurvey(d);
+  const survey = compilerSurvey(d, now);
   const last = survey.last_success;
   const poolTime = d.readiness?.observed_unix_ms;
   const observed = poolTime == null ? null : new Date(poolTime).toJSON();
@@ -236,7 +238,7 @@ export function DevMachineDrawer({ d, snapshotMs, onClose, onOpenWorker, fleetWo
               survey.count == null ? (
                 <>Unknown ({survey.reason?.replaceAll("_", " ")})
                   {survey.raw_count != null && <> · raw count {survey.raw_count}</>}
-                  {last && <> · last scan found {last.count}, {fmtAge((Date.now() - last.observed_unix_ms) / 1000)}</>}
+                  {last && <> · last scan found {last.count}, {fmtAge((now - last.observed_unix_ms) / 1000)}</>}
                 </>
               ) : (
                 <span className={survey.count > 0 ? "fail-mark" : undefined}>

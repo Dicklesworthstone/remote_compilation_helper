@@ -12,9 +12,9 @@
  * Usage:
  *   node tools/fleet-llm.mjs                            # summary, TOON
  *   node tools/fleet-llm.mjs --view problems            # just problems + next_actions (cheapest)
- *   node tools/fleet-llm.mjs --view diagnose --target hz1
+ *   node tools/fleet-llm.mjs --view diagnose --target box-a
  *                                                       # everything about ONE machine or worker
- *   node tools/fleet-llm.mjs --target css               # summary filtered to one entity
+ *   node tools/fleet-llm.mjs --target dev-a             # summary filtered to one entity
  *   node tools/fleet-llm.mjs --view help                # the contract; needs no passphrase
  *   node tools/fleet-llm.mjs --format json --view full
  *   node tools/fleet-llm.mjs --in path/to.enc.json

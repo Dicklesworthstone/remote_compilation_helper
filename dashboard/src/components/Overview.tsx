@@ -7,6 +7,7 @@ interface Props {
   snap: Snapshot;
   counts: Partial<Record<HealthLevel, number>>;
   hardProblems: number;
+  now: number;
 }
 
 /**
@@ -15,9 +16,9 @@ interface Props {
  * the snapshot on each snapshot change, which is nanoseconds against a
  * 96-point history.
  */
-export function Overview({ snap, counts, hardProblems }: Props) {
+export function Overview({ snap, counts, hardProblems, now }: Props) {
   const t = snap.totals;
-  const survey = compilerTotals(snap.dispatchers);
+  const survey = compilerTotals(snap.dispatchers, now);
   const attention = (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.offline ?? 0);
   const { reporting, complete, remote, local, unknown } = retainedCoverage(snap.dispatchers);
   const diskUsedPct =
@@ -136,6 +137,7 @@ export function Overview({ snap, counts, hardProblems }: Props) {
               <Sparkline
                 values={snap.history.map((h) => h.slots_used)}
                 times={times}
+                now={now}
                 stroke="var(--busy)"
                 label="slots in use over time"
               />
@@ -146,6 +148,7 @@ export function Overview({ snap, counts, hardProblems }: Props) {
               <Sparkline
                 values={snap.history.map((h) => h.disk_free_gb)}
                 times={times}
+                now={now}
                 format={(n) => fmtGb(n)}
                 stroke="var(--ok)"
                 label="fleet disk free over time"
@@ -157,6 +160,7 @@ export function Overview({ snap, counts, hardProblems }: Props) {
               <Sparkline
                 values={snap.history.map((h) => h.builds_remote)}
                 times={times}
+                now={now}
                 stroke="var(--accent)"
                 label="retained remote records at each snapshot"
               />
