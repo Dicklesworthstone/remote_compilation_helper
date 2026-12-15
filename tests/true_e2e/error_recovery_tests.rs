@@ -64,6 +64,7 @@ async fn get_connected_client(
 /// - Open (failed, blocking requests)
 /// - Half-open (testing recovery)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_circuit_breaker_state_tracking() {
     let logger = TestLoggerBuilder::new("test_circuit_breaker_state_tracking")
         .print_realtime(true)
@@ -86,6 +87,11 @@ async fn test_circuit_breaker_state_tracking() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_circuit_breaker_state_tracking",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -162,6 +168,7 @@ async fn test_circuit_breaker_state_tracking() {
 ///
 /// Simulates failures and verifies the circuit breaker detects them.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_circuit_breaker_failure_detection() {
     let logger = TestLoggerBuilder::new("test_circuit_breaker_failure_detection")
         .print_realtime(true)
@@ -184,6 +191,11 @@ async fn test_circuit_breaker_failure_detection() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_circuit_breaker_failure_detection",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -270,6 +282,7 @@ async fn test_circuit_breaker_failure_detection() {
 ///
 /// Checks that the worker has the required Rust toolchain installed.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_toolchain_rust_availability() {
     let logger = TestLoggerBuilder::new("test_toolchain_rust_availability")
         .print_realtime(true)
@@ -292,6 +305,11 @@ async fn test_toolchain_rust_availability() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_toolchain_rust_availability",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -399,6 +417,7 @@ async fn test_toolchain_rust_availability() {
 ///
 /// Checks that the worker has gcc/clang and make installed.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_toolchain_c_availability() {
     let logger = TestLoggerBuilder::new("test_toolchain_c_availability")
         .print_realtime(true)
@@ -421,6 +440,11 @@ async fn test_toolchain_c_availability() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_toolchain_c_availability",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -537,6 +561,7 @@ async fn test_toolchain_c_availability() {
 ///
 /// Verifies that the system gracefully handles missing tools.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_toolchain_missing_detection() {
     let logger = TestLoggerBuilder::new("test_toolchain_missing_detection")
         .print_realtime(true)
@@ -559,6 +584,11 @@ async fn test_toolchain_missing_detection() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_toolchain_missing_detection",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -638,6 +668,7 @@ async fn test_toolchain_missing_detection() {
 ///
 /// Verifies that the worker has sufficient disk space for compilation.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_worker_disk_space_check() {
     let logger = TestLoggerBuilder::new("test_worker_disk_space_check")
         .print_realtime(true)
@@ -660,6 +691,11 @@ async fn test_worker_disk_space_check() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_worker_disk_space_check",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -772,6 +808,7 @@ async fn test_worker_disk_space_check() {
 ///
 /// Checks the worker's memory status for compilation readiness.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_worker_memory_check() {
     let logger = TestLoggerBuilder::new("test_worker_memory_check")
         .print_realtime(true)
@@ -794,6 +831,11 @@ async fn test_worker_memory_check() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_worker_memory_check",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -957,6 +999,7 @@ async fn test_worker_memory_check() {
 ///
 /// Verifies that rsync is available for file transfer.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_worker_rsync_availability() {
     let logger = TestLoggerBuilder::new("test_worker_rsync_availability")
         .print_realtime(true)
@@ -979,6 +1022,11 @@ async fn test_worker_rsync_availability() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_worker_rsync_availability",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1057,6 +1105,7 @@ async fn test_worker_rsync_availability() {
 ///
 /// Verifies that the system can recover from transient errors.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_transient_error_recovery() {
     let logger = TestLoggerBuilder::new("test_transient_error_recovery")
         .print_realtime(true)
@@ -1079,6 +1128,11 @@ async fn test_transient_error_recovery() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_transient_error_recovery",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1156,6 +1210,7 @@ async fn test_transient_error_recovery() {
 ///
 /// Verifies that a disconnected session can be re-established.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_disconnect_reconnect() {
     let logger = TestLoggerBuilder::new("test_disconnect_reconnect")
         .print_realtime(true)
@@ -1178,6 +1233,11 @@ async fn test_disconnect_reconnect() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_disconnect_reconnect",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 

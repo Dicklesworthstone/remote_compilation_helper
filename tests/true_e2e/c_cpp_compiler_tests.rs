@@ -335,6 +335,7 @@ fn assert_binary_runs(logger: &rch_common::e2e::TestLogger, binary_path: &Path) 
 // =============================================================================
 
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_true_e2e_gcc_direct_compile_and_sync() {
     let logger = TestLoggerBuilder::new("test_true_e2e_gcc_direct_compile_and_sync")
         .print_realtime(true)
@@ -347,6 +348,11 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
     };
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_gcc_direct_compile_and_sync",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -372,6 +378,11 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
     if !has_gcc {
         logger.warn("Test skipped: gcc not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_gcc_direct_compile_and_sync",
+            "remote_tool:gcc",
+            "gcc not available on worker",
+        );
         return;
     }
 
@@ -382,6 +393,11 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_gcc_direct_compile_and_sync",
+            "fixture:hello_c",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -549,6 +565,7 @@ async fn test_true_e2e_gcc_direct_compile_and_sync() {
 }
 
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_true_e2e_gcc_error_propagation() {
     let logger = TestLoggerBuilder::new("test_true_e2e_gcc_error_propagation")
         .print_realtime(true)
@@ -561,6 +578,11 @@ async fn test_true_e2e_gcc_error_propagation() {
     };
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_gcc_error_propagation",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -577,6 +599,11 @@ async fn test_true_e2e_gcc_error_propagation() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_gcc_error_propagation",
+            "fixture:broken_c",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -686,6 +713,7 @@ async fn test_true_e2e_gcc_error_propagation() {
 // =============================================================================
 
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_true_e2e_make_build_and_sync() {
     let logger = TestLoggerBuilder::new("test_true_e2e_make_build_and_sync")
         .print_realtime(true)
@@ -698,6 +726,11 @@ async fn test_true_e2e_make_build_and_sync() {
     };
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_make_build_and_sync",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -723,6 +756,11 @@ async fn test_true_e2e_make_build_and_sync() {
     if !has_make {
         logger.warn("Test skipped: make not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_make_build_and_sync",
+            "remote_tool:make",
+            "make not available on worker",
+        );
         return;
     }
 
@@ -733,6 +771,11 @@ async fn test_true_e2e_make_build_and_sync() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_make_build_and_sync",
+            "fixture:hello_c",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -896,6 +939,7 @@ async fn test_true_e2e_make_build_and_sync() {
 }
 
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_true_e2e_cmake_build_and_sync() {
     let logger = TestLoggerBuilder::new("test_true_e2e_cmake_build_and_sync")
         .print_realtime(true)
@@ -908,6 +952,11 @@ async fn test_true_e2e_cmake_build_and_sync() {
     };
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_cmake_build_and_sync",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -933,6 +982,11 @@ async fn test_true_e2e_cmake_build_and_sync() {
     if !has_cmake {
         logger.warn("Test skipped: cmake not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_cmake_build_and_sync",
+            "remote_tool:cmake",
+            "cmake not available on worker",
+        );
         return;
     }
 
@@ -943,6 +997,11 @@ async fn test_true_e2e_cmake_build_and_sync() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_cmake_build_and_sync",
+            "fixture:hello_c",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -1135,6 +1194,7 @@ async fn test_true_e2e_cmake_build_and_sync() {
 }
 
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_true_e2e_ninja_build_and_sync() {
     let logger = TestLoggerBuilder::new("test_true_e2e_ninja_build_and_sync")
         .print_realtime(true)
@@ -1147,6 +1207,11 @@ async fn test_true_e2e_ninja_build_and_sync() {
     };
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_ninja_build_and_sync",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -1176,6 +1241,11 @@ async fn test_true_e2e_ninja_build_and_sync() {
     if !has_cmake || !has_ninja {
         logger.warn("Test skipped: cmake or ninja not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_ninja_build_and_sync",
+            "remote_tool:cmake_ninja",
+            "cmake or ninja not available on worker",
+        );
         return;
     }
 
@@ -1186,6 +1256,11 @@ async fn test_true_e2e_ninja_build_and_sync() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_true_e2e_ninja_build_and_sync",
+            "fixture:hello_c",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 

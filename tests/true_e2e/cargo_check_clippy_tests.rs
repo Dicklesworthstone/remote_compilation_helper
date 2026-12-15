@@ -146,6 +146,7 @@ async fn cleanup_remote(client: &mut SshClient, remote_path: &str) -> Result<(),
 /// Expected: exit code 0
 /// Verify: no errors in output
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_check_clean() {
     let logger = TestLoggerBuilder::new("test_cargo_check_clean")
         .print_realtime(true)
@@ -169,6 +170,11 @@ async fn test_cargo_check_clean() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_clean",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -276,6 +282,7 @@ async fn test_cargo_check_clean() {
 /// Expected: exit code 0
 /// Verify: warning output present
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_check_with_warnings() {
     let logger = TestLoggerBuilder::new("test_cargo_check_with_warnings")
         .print_realtime(true)
@@ -299,6 +306,11 @@ async fn test_cargo_check_with_warnings() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_with_warnings",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -316,6 +328,14 @@ async fn test_cargo_check_with_warnings() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_with_warnings",
+            "fixture:clippy_warnings",
+            &format!(
+                "clippy_warnings fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -390,6 +410,7 @@ async fn test_cargo_check_with_warnings() {
 /// Expected: non-zero exit code
 /// Verify: compilation error in output
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_check_with_errors() {
     let logger = TestLoggerBuilder::new("test_cargo_check_with_errors")
         .print_realtime(true)
@@ -413,6 +434,11 @@ async fn test_cargo_check_with_errors() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_with_errors",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -431,6 +457,14 @@ async fn test_cargo_check_with_errors() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_with_errors",
+            "fixture:broken_project",
+            &format!(
+                "broken_project fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -517,6 +551,7 @@ async fn test_cargo_check_with_errors() {
 /// Expected: exit code 0
 /// Verify: all workspace members checked
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_check_workspace() {
     let logger = TestLoggerBuilder::new("test_cargo_check_workspace")
         .print_realtime(true)
@@ -539,6 +574,11 @@ async fn test_cargo_check_workspace() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_workspace",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -557,6 +597,14 @@ async fn test_cargo_check_workspace() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_check_workspace",
+            "fixture:rust_workspace",
+            &format!(
+                "rust_workspace fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -626,6 +674,7 @@ async fn test_cargo_check_workspace() {
 /// Expected: exit code 0
 /// Verify: no warnings
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_clippy_clean() {
     let logger = TestLoggerBuilder::new("test_cargo_clippy_clean")
         .print_realtime(true)
@@ -649,6 +698,11 @@ async fn test_cargo_clippy_clean() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_clippy_clean",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -746,6 +800,7 @@ async fn test_cargo_clippy_clean() {
 /// Expected: exit code 0 (warnings don't cause failure by default)
 /// Verify: clippy warnings in output
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_clippy_with_warnings() {
     let logger = TestLoggerBuilder::new("test_cargo_clippy_with_warnings")
         .print_realtime(true)
@@ -769,6 +824,11 @@ async fn test_cargo_clippy_with_warnings() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_clippy_with_warnings",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -787,6 +847,14 @@ async fn test_cargo_clippy_with_warnings() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_clippy_with_warnings",
+            "fixture:clippy_warnings",
+            &format!(
+                "clippy_warnings fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -873,6 +941,7 @@ async fn test_cargo_clippy_with_warnings() {
 /// Expected: non-zero exit code
 /// Verify: clippy fails due to warnings treated as errors
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_clippy_deny_warnings() {
     let logger = TestLoggerBuilder::new("test_cargo_clippy_deny_warnings")
         .print_realtime(true)
@@ -899,6 +968,11 @@ async fn test_cargo_clippy_deny_warnings() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_clippy_deny_warnings",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -917,6 +991,14 @@ async fn test_cargo_clippy_deny_warnings() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_clippy_deny_warnings",
+            "fixture:clippy_warnings",
+            &format!(
+                "clippy_warnings fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 

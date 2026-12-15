@@ -404,6 +404,15 @@ run_tests() {
     local test_args=("--features" "true-e2e")
     test_args+=("--" "--test-threads=1")  # Run serially for E2E tests
 
+    # Live-worker tests are explicitly marked `#[ignore]` so default offline runs
+    # report honest `ignored` counts instead of fake green early returns. When
+    # preflight verified live workers or RCH_E2E_REQUIRE_WORKERS=1 is set, run
+    # them all and enforce strict worker-required failure semantics.
+    if [[ "${RCH_E2E_REQUIRE_WORKERS:-0}" == "1" ]] || [[ "$SKIP_PREFLIGHT" == "0" ]]; then
+        export RCH_E2E_REQUIRE_WORKERS="${RCH_E2E_REQUIRE_WORKERS:-1}"
+        test_args+=("--include-ignored")
+    fi
+
     if [[ -n "$FILTER" ]]; then
         test_args+=("$FILTER")
     fi

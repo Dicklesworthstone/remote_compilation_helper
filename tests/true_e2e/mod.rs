@@ -149,3 +149,25 @@ pub fn isolated_fixture(name: &str) -> IsolatedFixture {
         .unwrap_or_else(|e| panic!("failed to copy fixture {} into tempdir: {e}", src.display()));
     IsolatedFixture { dir }
 }
+
+/// Handle a missing test prerequisite inside a `true_e2e` test.
+///
+/// Under `RCH_E2E_REQUIRE_WORKERS=1`, missing fixtures, compilers, SSH agents,
+/// or enabled workers MUST panic instead of returning a silent fake green `ok`.
+/// Outside strict mode, emit a structured JSONL skip record before returning.
+pub fn skip_or_fail_prereq(test_name: &str, prereq: &str, reason: &str) {
+    let strict = should_require_workers();
+    let record = serde_json::json!({
+        "test": test_name,
+        "event": "prereq_missing",
+        "prereq": prereq,
+        "reason": reason,
+        "strict": strict,
+    });
+    eprintln!("{record}");
+    if strict {
+        panic!(
+            "{test_name}: prerequisite `{prereq}` missing under {ENV_REQUIRE_WORKERS}=1: {reason}"
+        );
+    }
+}

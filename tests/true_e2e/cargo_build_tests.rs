@@ -172,6 +172,7 @@ async fn cleanup_remote(client: &mut SshClient, remote_path: &str) -> Result<(),
 /// Expected: target/debug/hello_world binary exists locally
 /// Verify: binary runs and produces expected output
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_basic() {
     let logger = TestLoggerBuilder::new("test_cargo_build_basic")
         .print_realtime(true)
@@ -194,6 +195,11 @@ async fn test_cargo_build_basic() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_basic",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -401,6 +407,7 @@ async fn test_cargo_build_basic() {
 /// - artifacts sync back
 /// - local binary runs and confirms build.rs-generated symbols are linked
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_with_build_rs_fixture() {
     let logger = TestLoggerBuilder::new("test_cargo_build_with_build_rs_fixture")
         .print_realtime(true)
@@ -423,6 +430,11 @@ async fn test_cargo_build_with_build_rs_fixture() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_with_build_rs_fixture",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -574,6 +586,7 @@ async fn test_cargo_build_with_build_rs_fixture() {
 /// Expected: target/release/hello_world binary exists
 /// Verify: binary is optimized (smaller, no debug symbols)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_release() {
     let logger = TestLoggerBuilder::new("test_cargo_build_release")
         .print_realtime(true)
@@ -596,6 +609,11 @@ async fn test_cargo_build_release() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_release",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -755,6 +773,7 @@ async fn test_cargo_build_release() {
 /// Command: `cargo build --bin hello_world`
 /// Expected: only specified binary built
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_specific_target() {
     let logger = TestLoggerBuilder::new("test_cargo_build_specific_target")
         .print_realtime(true)
@@ -777,6 +796,11 @@ async fn test_cargo_build_specific_target() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_specific_target",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -897,6 +921,7 @@ async fn test_cargo_build_specific_target() {
 /// Command: `cargo build --workspace`
 /// Expected: all workspace members built
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_workspace() {
     let logger = TestLoggerBuilder::new("test_cargo_build_workspace")
         .print_realtime(true)
@@ -919,6 +944,11 @@ async fn test_cargo_build_workspace() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_workspace",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -937,6 +967,14 @@ async fn test_cargo_build_workspace() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_workspace",
+            "fixture",
+            &format!(
+                "rust_workspace fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -1056,6 +1094,7 @@ async fn test_cargo_build_workspace() {
 /// Command: `cargo build -p hello_world`
 /// Expected: only that package built
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_package_specific() {
     let logger = TestLoggerBuilder::new("test_cargo_build_package_specific")
         .print_realtime(true)
@@ -1078,6 +1117,11 @@ async fn test_cargo_build_package_specific() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_package_specific",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1191,6 +1235,7 @@ async fn test_cargo_build_package_specific() {
 ///
 /// Verify that exit code 0 is correctly propagated for successful builds.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_exit_code_success() {
     let logger = TestLoggerBuilder::new("test_cargo_build_exit_code_success")
         .print_realtime(true)
@@ -1213,6 +1258,11 @@ async fn test_cargo_build_exit_code_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_exit_code_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1281,6 +1331,7 @@ async fn test_cargo_build_exit_code_success() {
 ///
 /// Verify that after cleanup, no artifacts remain on the worker.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_cleanup() {
     let logger = TestLoggerBuilder::new("test_cargo_build_cleanup")
         .print_realtime(true)
@@ -1300,6 +1351,11 @@ async fn test_cargo_build_cleanup() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_cleanup",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1433,6 +1489,7 @@ fn feature_flags_fixture_dir() -> crate::IsolatedFixture {
 /// Expected: Feature is correctly passed to the remote worker
 /// Verify: Build succeeds with the feature enabled
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_with_features() {
     let logger = TestLoggerBuilder::new("test_cargo_build_with_features")
         .print_realtime(true)
@@ -1456,6 +1513,11 @@ async fn test_cargo_build_with_features() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_with_features",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1474,6 +1536,14 @@ async fn test_cargo_build_with_features() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_with_features",
+            "fixture",
+            &format!(
+                "feature_flags fixture not found at {}",
+                fixture_dir.display()
+            ),
+        );
         return;
     }
 
@@ -1713,6 +1783,7 @@ async fn test_cargo_build_with_features() {
 /// Verify that only changed files are recompiled on subsequent builds.
 /// This tests that the remote worker preserves build cache between invocations.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_build_incremental() {
     let logger = TestLoggerBuilder::new("test_cargo_build_incremental")
         .print_realtime(true)
@@ -1735,6 +1806,11 @@ async fn test_cargo_build_incremental() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_build_incremental",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 

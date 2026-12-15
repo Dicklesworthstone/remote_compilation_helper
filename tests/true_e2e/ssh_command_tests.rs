@@ -63,6 +63,7 @@ async fn get_connected_client(
 
 /// Test 1.1: Simple echo command
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_simple_echo() {
     let logger = TestLoggerBuilder::new("test_cmd_simple_echo")
         .print_realtime(true)
@@ -77,6 +78,11 @@ async fn test_cmd_simple_echo() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_simple_echo",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -154,6 +160,7 @@ async fn test_cmd_simple_echo() {
 
 /// Test 1.2: Command with specific exit code
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_exit_code() {
     let logger = TestLoggerBuilder::new("test_cmd_exit_code")
         .print_realtime(true)
@@ -168,6 +175,11 @@ async fn test_cmd_exit_code() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_exit_code",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -238,6 +250,7 @@ async fn test_cmd_exit_code() {
 
 /// Test 1.3: Command with stderr output
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_stderr_output() {
     let logger = TestLoggerBuilder::new("test_cmd_stderr_output")
         .print_realtime(true)
@@ -252,6 +265,11 @@ async fn test_cmd_stderr_output() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_stderr_output",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -331,6 +349,7 @@ async fn test_cmd_stderr_output() {
 
 /// Test 2.1: Working directory
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_working_directory() {
     let logger = TestLoggerBuilder::new("test_cmd_working_directory")
         .print_realtime(true)
@@ -345,6 +364,11 @@ async fn test_cmd_working_directory() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_working_directory",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -404,6 +428,7 @@ async fn test_cmd_working_directory() {
 
 /// Test 2.2: Environment variables
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_environment_variables() {
     let logger = TestLoggerBuilder::new("test_cmd_environment_variables")
         .print_realtime(true)
@@ -418,6 +443,11 @@ async fn test_cmd_environment_variables() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_environment_variables",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -486,6 +516,7 @@ async fn test_cmd_environment_variables() {
 
 /// Test 3.1: Long output handling
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_long_output() {
     let logger = TestLoggerBuilder::new("test_cmd_long_output")
         .print_realtime(true)
@@ -500,6 +531,11 @@ async fn test_cmd_long_output() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_long_output",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -578,6 +614,7 @@ async fn test_cmd_long_output() {
 
 /// Test 3.2: Binary output handling
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_binary_output() {
     let logger = TestLoggerBuilder::new("test_cmd_binary_output")
         .print_realtime(true)
@@ -592,6 +629,11 @@ async fn test_cmd_binary_output() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_binary_output",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -676,6 +718,7 @@ async fn test_cmd_binary_output() {
 
 /// Test 3.3: Short-running timed command
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_timed_execution() {
     let logger = TestLoggerBuilder::new("test_cmd_timed_execution")
         .print_realtime(true)
@@ -690,6 +733,11 @@ async fn test_cmd_timed_execution() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_timed_execution",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -771,6 +819,7 @@ async fn test_cmd_timed_execution() {
 
 /// Test 4.1: Command not found
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_not_found() {
     let logger = TestLoggerBuilder::new("test_cmd_not_found")
         .print_realtime(true)
@@ -785,6 +834,11 @@ async fn test_cmd_not_found() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_not_found",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -867,6 +921,7 @@ async fn test_cmd_not_found() {
 
 /// Test 4.2: Command with permission denied
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_permission_denied() {
     let logger = TestLoggerBuilder::new("test_cmd_permission_denied")
         .print_realtime(true)
@@ -881,6 +936,11 @@ async fn test_cmd_permission_denied() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_permission_denied",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -953,6 +1013,7 @@ async fn test_cmd_permission_denied() {
 
 /// Test 4.3: Mixed stdout and stderr
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_mixed_output() {
     let logger = TestLoggerBuilder::new("test_cmd_mixed_output")
         .print_realtime(true)
@@ -967,6 +1028,11 @@ async fn test_cmd_mixed_output() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_mixed_output",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1033,6 +1099,7 @@ async fn test_cmd_mixed_output() {
 
 /// Test 4.4: Pipe command
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_pipe() {
     let logger = TestLoggerBuilder::new("test_cmd_pipe")
         .print_realtime(true)
@@ -1047,6 +1114,11 @@ async fn test_cmd_pipe() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_pipe",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1103,6 +1175,7 @@ async fn test_cmd_pipe() {
 
 /// Test 4.5: Subshell command
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cmd_subshell() {
     let logger = TestLoggerBuilder::new("test_cmd_subshell")
         .print_realtime(true)
@@ -1117,6 +1190,11 @@ async fn test_cmd_subshell() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cmd_subshell",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 

@@ -22,6 +22,7 @@ RUST_LOG=debug cargo test test_name -- --nocapture
   - `rch/tests/`
   - `rchd/tests/`
 - E2E tests: `rchd/tests/e2e_*.rs` and `rch/tests/e2e_*.rs`
+- True E2E (live workers): `RCH_E2E_REQUIRE_WORKERS=1 cargo test --features true-e2e -p rch --test true_e2e -- --include-ignored --test-threads=1` (or `./scripts/run_true_e2e.sh`; live-worker tests are marked `#[ignore]` so offline runs report honest `ignored` counts)
 - Scripted E2E: `scripts/e2e_test.sh` (supports `RCH_MOCK_SSH=1`)
 
 ## Test Logging Standards

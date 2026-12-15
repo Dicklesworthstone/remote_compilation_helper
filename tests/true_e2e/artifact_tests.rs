@@ -325,6 +325,7 @@ impl IntegrityResult {
 /// - Verify hashes match
 /// - Verify binary executes correctly
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_binary_artifact_integrity() {
     let logger = TestLogger::for_test("test_binary_artifact_integrity");
 
@@ -341,6 +342,11 @@ async fn test_binary_artifact_integrity() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_binary_artifact_integrity",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -559,6 +565,7 @@ async fn test_binary_artifact_integrity() {
 /// - Verify both transfer correctly
 /// - Compare sizes (release should be smaller or equal with optimizations)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_debug_vs_release_artifacts() {
     let logger = TestLogger::for_test("test_debug_vs_release_artifacts");
 
@@ -575,6 +582,11 @@ async fn test_debug_vs_release_artifacts() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_debug_vs_release_artifacts",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -737,6 +749,7 @@ async fn test_debug_vs_release_artifacts() {
 /// - Retrieve .rlib artifacts
 /// - Verify archive integrity
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_library_artifact_retrieval() {
     let logger = TestLogger::for_test("test_library_artifact_retrieval");
 
@@ -753,6 +766,11 @@ async fn test_library_artifact_retrieval() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_library_artifact_retrieval",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -872,6 +890,7 @@ async fn test_library_artifact_retrieval() {
 /// - Make small change, rebuild
 /// - Transfer again, verify only changed artifacts transferred
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_incremental_artifact_sync() {
     let logger = TestLogger::for_test("test_incremental_artifact_sync");
 
@@ -884,6 +903,11 @@ async fn test_incremental_artifact_sync() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_incremental_artifact_sync",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 
@@ -1100,6 +1124,7 @@ async fn test_incremental_artifact_sync() {
 /// This test verifies that larger build artifacts (debug info, etc.)
 /// transfer correctly without corruption.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_large_artifact_handling() {
     let logger = TestLogger::for_test("test_large_artifact_handling");
 
@@ -1112,6 +1137,11 @@ async fn test_large_artifact_handling() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_large_artifact_handling",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 

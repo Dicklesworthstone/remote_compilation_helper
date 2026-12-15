@@ -62,8 +62,9 @@ done
 OS_LABEL="$(printf '%s' "${RUNNER_OS:-$(uname -s)}" | tr '[:upper:]' '[:lower:]')"
 TEST_LOGS_DIR="$PROJECT_ROOT/target/test-logs"
 
-# Discover e2e scripts (sorted, deterministic).
-mapfile -t ALL_SCRIPTS < <(find "$PROJECT_ROOT/scripts" -maxdepth 1 -name 'e2e_*.sh' -printf '%f\n' | sort)
+# Discover e2e scripts (sorted, deterministic), excluding the top-level wrapper
+# `e2e_test.sh` which delegates to `e2e_pipeline.sh` and would duplicate it.
+mapfile -t ALL_SCRIPTS < <(find "$PROJECT_ROOT/scripts" -maxdepth 1 -name 'e2e_*.sh' ! -name 'e2e_test.sh' -printf '%f\n' | sort)
 
 # Apply the filter (glob match on basename).
 SELECTED=()

@@ -204,6 +204,7 @@ fn find_bench_binary(root: &Path) -> Option<PathBuf> {
 /// Command: `cargo bench`
 /// Expected: exit code 0 and bench artifact present
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_bench_basic() -> Result<(), String> {
     let logger = TestLogger::for_test("test_cargo_bench_basic");
 
@@ -220,18 +221,22 @@ async fn test_cargo_bench_basic() -> Result<(), String> {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_cargo_bench_basic",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return Ok(());
     };
 
     let fixture_dir = bench_project_fixture_dir();
     if !fixture_dir.exists() {
-        logger.log(
-            TestPhase::Setup,
-            format!(
-                "Test skipped: bench_project fixture not found at {}",
-                fixture_dir.display()
-            ),
+        let reason = format!(
+            "bench_project fixture not found at {}",
+            fixture_dir.display()
         );
+        logger.log(TestPhase::Setup, format!("Test skipped: {reason}"));
+        crate::skip_or_fail_prereq("test_cargo_bench_basic", "fixture", &reason);
         return Ok(());
     }
 

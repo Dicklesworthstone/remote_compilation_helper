@@ -405,6 +405,7 @@ async fn test_hook_classification_complex_commands() {
 
 /// Check the SSH transport against its configured connection timeout.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_worker_ssh_connection_timing() {
     let logger = TestLoggerBuilder::new("test_worker_ssh_connection_timing")
         .print_realtime(true)
@@ -434,6 +435,11 @@ async fn test_worker_ssh_connection_timing() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_worker_ssh_connection_timing",
+            "enabled_worker",
+            "no enabled worker found",
+        );
         return;
     };
 

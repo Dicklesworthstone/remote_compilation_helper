@@ -34,6 +34,24 @@ fn require_workers() -> Option<TestWorkersConfig> {
     rch_common::e2e::load_workers_or_skip()
 }
 
+fn skip_or_fail_prereq(test_name: &str, prereq: &str, reason: &str) {
+    let strict = rch_common::e2e::should_require_workers();
+    let record = serde_json::json!({
+        "test": test_name,
+        "event": "prereq_missing",
+        "prereq": prereq,
+        "reason": reason,
+        "strict": strict,
+    });
+    eprintln!("{record}");
+    if strict {
+        panic!(
+            "{test_name}: prerequisite `{prereq}` missing under {}=1: {reason}",
+            rch_common::e2e::ENV_REQUIRE_WORKERS
+        );
+    }
+}
+
 /// Get a single enabled worker for testing.
 fn get_test_worker(config: &TestWorkersConfig) -> Option<&rch_common::e2e::TestWorkerEntry> {
     config.enabled_workers().first().copied()
@@ -207,6 +225,7 @@ fn log_phase(
 
 /// Test 1.1: Basic SSH connection to worker
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_basic_connect() {
     let logger = TestLoggerBuilder::new("test_ssh_basic_connect")
         .print_realtime(true)
@@ -221,6 +240,11 @@ async fn test_ssh_basic_connect() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_basic_connect",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -376,6 +400,14 @@ async fn run_key_auth_test(test_name: &str, key_type: KeyType) {
             vec![("key_type".to_string(), key_type.as_str().to_string())],
         );
         logger.print_summary();
+        skip_or_fail_prereq(
+            test_name,
+            "ssh_key_type",
+            &format!(
+                "no enabled worker configured with {} key",
+                key_type.as_str()
+            ),
+        );
         return;
     };
 
@@ -480,24 +512,28 @@ async fn run_key_auth_test(test_name: &str, key_type: KeyType) {
 
 /// Test 1.2: Ed25519 key authentication
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_ed25519_auth() {
     run_key_auth_test("test_ssh_ed25519_auth", KeyType::Ed25519).await;
 }
 
 /// Test 1.3: RSA key authentication (if available)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_rsa_auth() {
     run_key_auth_test("test_ssh_rsa_auth", KeyType::Rsa).await;
 }
 
 /// Test 1.4: ECDSA key authentication (if available)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_ecdsa_auth() {
     run_key_auth_test("test_ssh_ecdsa_auth", KeyType::Ecdsa).await;
 }
 
 /// Test 1.5: SSH agent authentication (if available)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_agent_authentication() {
     let logger = TestLoggerBuilder::new("test_ssh_agent_authentication")
         .print_realtime(true)
@@ -512,6 +548,11 @@ async fn test_ssh_agent_authentication() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_agent_authentication",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -543,6 +584,11 @@ async fn test_ssh_agent_authentication() {
                 vec![],
             );
             logger.print_summary();
+            skip_or_fail_prereq(
+                "test_ssh_agent_authentication",
+                "ssh_agent",
+                "SSH_AUTH_SOCK is not set",
+            );
             return;
         }
     };
@@ -570,6 +616,11 @@ async fn test_ssh_agent_authentication() {
             vec![],
         );
         logger.print_summary();
+        skip_or_fail_prereq(
+            "test_ssh_agent_authentication",
+            "ssh_agent_keys",
+            "SSH agent has no loaded keys",
+        );
         return;
     }
 
@@ -675,6 +726,7 @@ async fn test_ssh_agent_authentication() {
 
 /// Test 1.6: Wrong key rejection (optional)
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_wrong_key_rejection() {
     let logger = TestLoggerBuilder::new("test_ssh_wrong_key_rejection")
         .print_realtime(true)
@@ -689,6 +741,11 @@ async fn test_ssh_wrong_key_rejection() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_wrong_key_rejection",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -704,6 +761,11 @@ async fn test_ssh_wrong_key_rejection() {
                 vec![],
             );
             logger.print_summary();
+            skip_or_fail_prereq(
+                "test_ssh_wrong_key_rejection",
+                "invalid_key_env",
+                "RCH_E2E_INVALID_KEY_PATH is not set",
+            );
             return;
         }
     };
@@ -718,6 +780,11 @@ async fn test_ssh_wrong_key_rejection() {
             vec![("key_path".to_string(), invalid_key_path.clone())],
         );
         logger.print_summary();
+        skip_or_fail_prereq(
+            "test_ssh_wrong_key_rejection",
+            "invalid_key_file",
+            &format!("invalid key path does not exist: {invalid_key_path}"),
+        );
         return;
     }
 
@@ -877,6 +944,7 @@ async fn test_ssh_connection_timeout() {
 
 /// Test 3.1: Connection pool reuses connections
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_pool_reuse() {
     let logger = TestLoggerBuilder::new("test_ssh_pool_reuse")
         .print_realtime(true)
@@ -891,6 +959,11 @@ async fn test_ssh_pool_reuse() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_pool_reuse",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1017,6 +1090,7 @@ async fn test_ssh_pool_reuse() {
 
 /// Test 3.2: Connection pool doesn't leak connections
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_pool_no_leaks() {
     let logger = TestLoggerBuilder::new("test_ssh_pool_no_leaks")
         .print_realtime(true)
@@ -1031,6 +1105,11 @@ async fn test_ssh_pool_no_leaks() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_pool_no_leaks",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1107,6 +1186,7 @@ async fn test_ssh_pool_no_leaks() {
 
 /// Test 4: SSH health check
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_health_check() {
     let logger = TestLoggerBuilder::new("test_ssh_health_check")
         .print_realtime(true)
@@ -1121,6 +1201,11 @@ async fn test_ssh_health_check() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_health_check",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1171,6 +1256,7 @@ async fn test_ssh_health_check() {
 
 /// Test 5: Connect to multiple workers simultaneously
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_multiple_workers() {
     let logger = TestLoggerBuilder::new("test_ssh_multiple_workers")
         .print_realtime(true)
@@ -1189,6 +1275,11 @@ async fn test_ssh_multiple_workers() {
             "Test skipped: need at least 2 workers, have {}",
             enabled.len()
         ));
+        skip_or_fail_prereq(
+            "test_ssh_multiple_workers",
+            "worker_count",
+            &format!("need at least 2 enabled workers, have {}", enabled.len()),
+        );
         return;
     }
 
@@ -1301,6 +1392,7 @@ async fn test_ssh_multiple_workers() {
 
 /// Test 6: Reconnection after disconnect
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_ssh_reconnection() {
     let logger = TestLoggerBuilder::new("test_ssh_reconnection")
         .print_realtime(true)
@@ -1315,6 +1407,11 @@ async fn test_ssh_reconnection() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        skip_or_fail_prereq(
+            "test_ssh_reconnection",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 

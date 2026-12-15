@@ -352,6 +352,7 @@ fn sync_file_from_remote(
 
 /// Test that successful cargo build returns exit code 0 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_cargo_build_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_cargo_build_success")
         .print_realtime(true)
@@ -374,6 +375,11 @@ async fn test_exit_code_cargo_build_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_build_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -487,6 +493,7 @@ async fn test_exit_code_cargo_build_success() {
 
 /// Test that successful cargo test returns exit code 0 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_cargo_test_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_cargo_test_success")
         .print_realtime(true)
@@ -509,6 +516,11 @@ async fn test_exit_code_cargo_test_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_test_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -609,6 +621,7 @@ async fn test_exit_code_cargo_test_success() {
 
 /// Test that cargo build with errors returns exit code 1 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_cargo_build_error() {
     let logger = TestLoggerBuilder::new("test_exit_code_cargo_build_error")
         .print_realtime(true)
@@ -632,6 +645,11 @@ async fn test_exit_code_cargo_build_error() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_build_error",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -648,6 +666,11 @@ async fn test_exit_code_cargo_build_error() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_build_error",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -752,6 +775,7 @@ async fn test_exit_code_cargo_build_error() {
 
 /// Test that cargo test with failures returns exit code 101 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_cargo_test_failures() {
     let logger = TestLoggerBuilder::new("test_exit_code_cargo_test_failures")
         .print_realtime(true)
@@ -775,6 +799,11 @@ async fn test_exit_code_cargo_test_failures() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_test_failures",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -791,6 +820,11 @@ async fn test_exit_code_cargo_test_failures() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cargo_test_failures",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -894,6 +928,7 @@ async fn test_exit_code_cargo_test_failures() {
 
 /// Test that direct rustc compilation exit codes match between local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_rustc_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_rustc_success")
         .print_realtime(true)
@@ -916,6 +951,11 @@ async fn test_exit_code_rustc_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_rustc_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -932,6 +972,11 @@ async fn test_exit_code_rustc_success() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_rustc_success",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -1034,6 +1079,7 @@ async fn test_exit_code_rustc_success() {
 
 /// Test that rustc with errors returns exit code 1 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_rustc_error() {
     let logger = TestLoggerBuilder::new("test_exit_code_rustc_error")
         .print_realtime(true)
@@ -1056,6 +1102,11 @@ async fn test_exit_code_rustc_error() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_rustc_error",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1072,6 +1123,11 @@ async fn test_exit_code_rustc_error() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_rustc_error",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -1178,6 +1234,7 @@ async fn test_exit_code_rustc_error() {
 
 /// Test that gcc compilation success returns exit code 0 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_gcc_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_gcc_success")
         .print_realtime(true)
@@ -1200,6 +1257,11 @@ async fn test_exit_code_gcc_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gcc_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1216,6 +1278,11 @@ async fn test_exit_code_gcc_success() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gcc_success",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -1305,6 +1372,7 @@ async fn test_exit_code_gcc_success() {
 
 /// Test that gcc with errors returns exit code 1 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_gcc_error() {
     let logger = TestLoggerBuilder::new("test_exit_code_gcc_error")
         .print_realtime(true)
@@ -1327,6 +1395,11 @@ async fn test_exit_code_gcc_error() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gcc_error",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1343,6 +1416,11 @@ async fn test_exit_code_gcc_error() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gcc_error",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -1446,6 +1524,7 @@ async fn test_exit_code_gcc_error() {
 /// Test that clang via make returns exit code 0 on both local and remote, and
 /// that the remotely-built artifact can be copied back and executed locally.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_clang_make_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_clang_make_success")
         .print_realtime(true)
@@ -1463,6 +1542,11 @@ async fn test_exit_code_clang_make_success() {
 
     let Some(local_clang) = local_tool_version("clang") else {
         logger.warn("Test skipped: clang not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clang_make_success",
+            "local_tool",
+            "clang not available locally",
+        );
         return;
     };
 
@@ -1484,6 +1568,11 @@ async fn test_exit_code_clang_make_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clang_make_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1496,6 +1585,11 @@ async fn test_exit_code_clang_make_success() {
     let Some(remote_clang) = remote_tool_version(&mut client, "clang").await else {
         logger.warn("Test skipped: clang not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clang_make_success",
+            "remote_tool",
+            &format!("clang not available on worker {}", worker_entry.id),
+        );
         return;
     };
 
@@ -1518,6 +1612,11 @@ async fn test_exit_code_clang_make_success() {
             fixture_src.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clang_make_success",
+            "fixture",
+            &format!("fixture not found at {}", fixture_src.display()),
+        );
         return;
     }
 
@@ -1686,6 +1785,7 @@ async fn test_exit_code_clang_make_success() {
 
 /// Test that g++ compilation success returns exit code 0 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_gpp_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_gpp_success")
         .print_realtime(true)
@@ -1703,6 +1803,11 @@ async fn test_exit_code_gpp_success() {
 
     let Some(local_gpp) = local_tool_version("g++") else {
         logger.warn("Test skipped: g++ not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gpp_success",
+            "local_tool",
+            "g++ not available locally",
+        );
         return;
     };
 
@@ -1724,6 +1829,11 @@ async fn test_exit_code_gpp_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gpp_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1736,6 +1846,11 @@ async fn test_exit_code_gpp_success() {
     let Some(remote_gpp) = remote_tool_version(&mut client, "g++").await else {
         logger.warn("Test skipped: g++ not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_gpp_success",
+            "remote_tool",
+            &format!("g++ not available on worker {}", worker_entry.id),
+        );
         return;
     };
 
@@ -1861,6 +1976,7 @@ int main() {
 
 /// Test that clang++ compilation success returns exit code 0 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_clangpp_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_clangpp_success")
         .print_realtime(true)
@@ -1878,6 +1994,11 @@ async fn test_exit_code_clangpp_success() {
 
     let Some(local_clangpp) = local_tool_version("clang++") else {
         logger.warn("Test skipped: clang++ not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clangpp_success",
+            "local_tool",
+            "clang++ not available locally",
+        );
         return;
     };
 
@@ -1899,6 +2020,11 @@ async fn test_exit_code_clangpp_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clangpp_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -1911,6 +2037,11 @@ async fn test_exit_code_clangpp_success() {
     let Some(remote_clangpp) = remote_tool_version(&mut client, "clang++").await else {
         logger.warn("Test skipped: clang++ not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_clangpp_success",
+            "remote_tool",
+            &format!("clang++ not available on worker {}", worker_entry.id),
+        );
         return;
     };
 
@@ -2013,6 +2144,7 @@ int main() {
 
 /// Test that `cmake --build` succeeds locally and remotely and the produced binary runs.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_cmake_build_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_cmake_build_success")
         .print_realtime(true)
@@ -2030,6 +2162,11 @@ async fn test_exit_code_cmake_build_success() {
 
     let Some(local_cmake) = local_tool_version("cmake") else {
         logger.warn("Test skipped: cmake not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cmake_build_success",
+            "local_tool",
+            "cmake not available locally",
+        );
         return;
     };
     logger.log_with_context(
@@ -2050,6 +2187,11 @@ async fn test_exit_code_cmake_build_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cmake_build_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2062,6 +2204,11 @@ async fn test_exit_code_cmake_build_success() {
     let Some(remote_cmake) = remote_tool_version(&mut client, "cmake").await else {
         logger.warn("Test skipped: cmake not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cmake_build_success",
+            "remote_tool",
+            &format!("cmake not available on worker {}", worker_entry.id),
+        );
         return;
     };
     logger.log_with_context(
@@ -2083,6 +2230,11 @@ async fn test_exit_code_cmake_build_success() {
             fixture_src.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_cmake_build_success",
+            "fixture",
+            &format!("fixture not found at {}", fixture_src.display()),
+        );
         return;
     }
 
@@ -2176,6 +2328,7 @@ async fn test_exit_code_cmake_build_success() {
 
 /// Test that `ninja` builds succeed (when available) and produced artifacts run locally.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_ninja_build_success() {
     let logger = TestLoggerBuilder::new("test_exit_code_ninja_build_success")
         .print_realtime(true)
@@ -2193,10 +2346,20 @@ async fn test_exit_code_ninja_build_success() {
 
     let Some(_local_cmake) = local_tool_version("cmake") else {
         logger.warn("Test skipped: cmake not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "local_tool",
+            "cmake not available locally",
+        );
         return;
     };
     let Some(local_ninja) = local_tool_version("ninja") else {
         logger.warn("Test skipped: ninja not available locally");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "local_tool",
+            "ninja not available locally",
+        );
         return;
     };
     logger.log_with_context(
@@ -2217,6 +2380,11 @@ async fn test_exit_code_ninja_build_success() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2229,11 +2397,21 @@ async fn test_exit_code_ninja_build_success() {
     if remote_tool_version(&mut client, "ninja").await.is_none() {
         logger.warn("Test skipped: ninja not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "remote_tool",
+            &format!("ninja not available on worker {}", worker_entry.id),
+        );
         return;
     }
     if remote_tool_version(&mut client, "cmake").await.is_none() {
         logger.warn("Test skipped: cmake not available on worker");
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "remote_tool",
+            &format!("cmake not available on worker {}", worker_entry.id),
+        );
         return;
     }
 
@@ -2244,6 +2422,11 @@ async fn test_exit_code_ninja_build_success() {
             fixture_src.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_ninja_build_success",
+            "fixture",
+            &format!("fixture not found at {}", fixture_src.display()),
+        );
         return;
     }
 
@@ -2335,6 +2518,7 @@ async fn test_exit_code_ninja_build_success() {
 
 /// Test that make with missing target returns exit code 2 on both local and remote.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_make_error() {
     let logger = TestLoggerBuilder::new("test_exit_code_make_error")
         .print_realtime(true)
@@ -2357,6 +2541,11 @@ async fn test_exit_code_make_error() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_make_error",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2373,6 +2562,11 @@ async fn test_exit_code_make_error() {
             fixture_dir.display()
         ));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq(
+            "test_exit_code_make_error",
+            "fixture",
+            &format!("fixture not found at {}", fixture_dir.display()),
+        );
         return;
     }
 
@@ -2474,6 +2668,7 @@ async fn test_exit_code_make_error() {
 /// Test that a process killed with SIGTERM returns exit code 143 (128+15).
 /// Note: This test runs a sleep command and kills it.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_signal_sigterm() {
     let logger = TestLoggerBuilder::new("test_exit_code_signal_sigterm")
         .print_realtime(true)
@@ -2497,6 +2692,11 @@ async fn test_exit_code_signal_sigterm() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_signal_sigterm",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2600,6 +2800,7 @@ async fn test_exit_code_signal_sigterm() {
 
 /// Test that a process killed with SIGKILL returns exit code 137 (128+9).
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_signal_sigkill() {
     let logger = TestLoggerBuilder::new("test_exit_code_signal_sigkill")
         .print_realtime(true)
@@ -2623,6 +2824,11 @@ async fn test_exit_code_signal_sigkill() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_signal_sigkill",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2688,6 +2894,7 @@ async fn test_exit_code_signal_sigkill() {
 
 /// Test that arbitrary exit codes are correctly propagated.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_arbitrary() {
     let logger = TestLoggerBuilder::new("test_exit_code_arbitrary")
         .print_realtime(true)
@@ -2707,6 +2914,11 @@ async fn test_exit_code_arbitrary() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_arbitrary",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 
@@ -2760,6 +2972,7 @@ async fn test_exit_code_arbitrary() {
 
 /// Summary test that verifies all major exit code categories.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_exit_code_summary() {
     let logger = TestLoggerBuilder::new("test_exit_code_summary")
         .print_realtime(true)
@@ -2779,6 +2992,11 @@ async fn test_exit_code_summary() {
 
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.warn("Test skipped: no enabled worker found");
+        crate::skip_or_fail_prereq(
+            "test_exit_code_summary",
+            "enabled_worker",
+            "no enabled worker found in workers config",
+        );
         return;
     };
 

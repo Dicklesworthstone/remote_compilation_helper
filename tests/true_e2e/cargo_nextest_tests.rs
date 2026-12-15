@@ -154,6 +154,7 @@ async fn nextest_available_remote(client: &mut SshClient) -> bool {
 
 /// Test: cargo nextest run on hello_world fixture
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1 and pass --include-ignored)"]
 async fn test_cargo_nextest_run() -> Result<(), String> {
     let logger = TestLogger::for_test("test_cargo_nextest_run");
 
@@ -164,10 +165,9 @@ async fn test_cargo_nextest_run() -> Result<(), String> {
     );
 
     if !nextest_available_local() {
-        logger.log(
-            TestPhase::Setup,
-            "Test skipped: cargo nextest not installed locally",
-        );
+        let reason = "cargo nextest not installed locally";
+        logger.log(TestPhase::Setup, format!("Test skipped: {reason}"));
+        crate::skip_or_fail_prereq("test_cargo_nextest_run", "cargo_nextest_local", reason);
         return Ok(());
     }
 
@@ -177,19 +177,17 @@ async fn test_cargo_nextest_run() -> Result<(), String> {
     };
 
     let Some(worker_entry) = get_test_worker(&config) else {
-        logger.log(TestPhase::Setup, "Test skipped: no enabled worker found");
+        let reason = "no enabled worker found";
+        logger.log(TestPhase::Setup, format!("Test skipped: {reason}"));
+        crate::skip_or_fail_prereq("test_cargo_nextest_run", "enabled_worker", reason);
         return Ok(());
     };
 
     let fixture_dir = hello_world_fixture_dir();
     if !fixture_dir.exists() {
-        logger.log(
-            TestPhase::Setup,
-            format!(
-                "Test skipped: hello_world fixture not found at {}",
-                fixture_dir.display()
-            ),
-        );
+        let reason = format!("hello_world fixture not found at {}", fixture_dir.display());
+        logger.log(TestPhase::Setup, format!("Test skipped: {reason}"));
+        crate::skip_or_fail_prereq("test_cargo_nextest_run", "fixture", &reason);
         return Ok(());
     }
 
@@ -200,11 +198,10 @@ async fn test_cargo_nextest_run() -> Result<(), String> {
     };
 
     if !nextest_available_remote(&mut client).await {
-        logger.log(
-            TestPhase::Setup,
-            "Test skipped: cargo nextest not installed on worker",
-        );
+        let reason = "cargo nextest not installed on worker";
+        logger.log(TestPhase::Setup, format!("Test skipped: {reason}"));
         client.disconnect().await.ok();
+        crate::skip_or_fail_prereq("test_cargo_nextest_run", "cargo_nextest_remote", reason);
         return Ok(());
     }
 
