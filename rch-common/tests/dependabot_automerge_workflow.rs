@@ -1,12 +1,49 @@
-//! GitHub Workflow Validation Tests
+//! DSR-Only / No-GitHub-Actions Policy Guard (bd-8map6)
 //!
-//! Ensures critical workflows remain syntactically valid and keep their expected
-//! structure (prevents silent automerge failures due to YAML drift).
+//! Replaces the retired `dependabot_automerge_workflow` validator in-place
+//! (RULE 1: no unauthorized file deletions) to enforce AGENTS.md's binding rule:
 //!
-//! Bead: bd-zxiv
+//!   "NO GITHUB ACTIONS — EVER, FOR ANYTHING (USE `/dsr` ONLY)"
+//!
+//! Enforces three invariants:
+//! 1. Legacy `.github/workflows/*.yml` files are capped by a shrink-only debt table
+//!    (`LEGACY_GHA_WORKFLOW_DEBT`, 21 historical remnants pending RULE 1 `git rm` in `bd-znmuo`).
+//!    No new workflow file may ever be added, and removing legacy files forces the debt down to 0.
+//! 2. Zero active Rust test files, scripts, or operator docs dispatch/enable GitHub Actions
+//!    (`gh workflow run`, `gh workflow enable`, `workflow_dispatch` CLI invocation, or
+//!    enforcement of active `.github/workflows/*.yml` triggers).
+//! 3. Planted negative controls prove the scanner catches synthetic GHA dispatch/enforcement
+//!    and unauthorized 22nd workflow additions with file + line diagnostics.
 
-use serde_yaml_ng::{Mapping, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// Shrink-only inventory of inert legacy `.github/workflows/*.yml` files kept on disk
+/// solely pending explicit RULE 1 `git rm` approval in `bd-znmuo`.
+/// NEVER add entries here; only remove entries in the same commit as an approved `git rm`.
+const LEGACY_GHA_WORKFLOW_DEBT: &[&str] = &[
+    "admission-integration.yml",
+    "ci.yml",
+    "dependabot-automerge.yml",
+    "durable-execution.yml",
+    "e2e.yml",
+    "managed-pool.yml",
+    "notify-acfs.yml",
+    "rabs-binaries.yml",
+    "release-automation.yml",
+    "release.yml",
+    "remote-only-policy.yml",
+    "remote-process-platform.yml",
+    "rsync-paths.yml",
+    "rsync-transport.yml",
+    "source-admission.yml",
+    "source-content-ssh.yml",
+    "source-execution-recovery.yml",
+    "test-release.yml",
+    "update-lock.yml",
+    "windows-source-sync.yml",
+    "wrapper-contract.yml",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -15,160 +52,227 @@ fn repo_root() -> PathBuf {
         .expect("CARGO_MANIFEST_DIR should have a parent (repo root)")
 }
 
-fn workflow_path() -> PathBuf {
-    repo_root().join(".github/workflows/dependabot-automerge.yml")
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyViolation {
+    file: String,
+    line: usize,
+    rule: &'static str,
+    snippet: String,
 }
 
-fn map_get<'a>(map: &'a Mapping, key: &str) -> Option<&'a Value> {
-    map.get(Value::String(key.to_string()))
+fn scan_text_for_active_gha_usage(rel_path: &str, content: &str) -> Vec<PolicyViolation> {
+    let mut violations = Vec::new();
+    let forbidden_commands: &[(&str, &str)] = &[
+        ("gh workflow run", "active `gh workflow run` dispatch"),
+        (
+            "gh workflow enable",
+            "active `gh workflow enable` activation",
+        ),
+        ("gh api /repos/", "direct GitHub Actions dispatch API"),
+    ];
+
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+
+        // Allow explicit policy prose forbidding these commands (e.g., AGENTS.md).
+        if trimmed.contains("NEVER")
+            || trimmed.contains("FORBIDDEN")
+            || trimmed.contains("never rely on")
+            || trimmed.contains("do not ")
+            || trimmed.contains("Do not ")
+        {
+            continue;
+        }
+
+        for (needle, rule) in forbidden_commands {
+            if line.contains(needle) {
+                violations.push(PolicyViolation {
+                    file: rel_path.to_string(),
+                    line: line_no,
+                    rule,
+                    snippet: trimmed.chars().take(120).collect(),
+                });
+            }
+        }
+
+        // Reject tests or scripts that assert active GitHub Actions workflow triggers.
+        if (rel_path.ends_with(".rs") || rel_path.ends_with(".sh"))
+            && line.contains(".github/workflows/")
+            && !trimmed.starts_with("//")
+            && !trimmed.starts_with('#')
+            && !trimmed.contains("inert")
+            && !trimmed.contains("LEGACY_GHA_WORKFLOW_DEBT")
+            && !trimmed.contains("git rm")
+        {
+            violations.push(PolicyViolation {
+                file: rel_path.to_string(),
+                line: line_no,
+                rule: "active code references .github/workflows/",
+                snippet: trimmed.chars().take(120).collect(),
+            });
+        }
+    }
+
+    violations
 }
 
-fn as_mapping<'a>(value: &'a Value, context: &str) -> &'a Mapping {
-    value
-        .as_mapping()
-        .unwrap_or_else(|| panic!("{context} must be a YAML mapping"))
+fn audit_workflow_debt(actual_files: &[String], allowed_debt: &[&str]) -> Vec<String> {
+    let actual: BTreeSet<&str> = actual_files.iter().map(String::as_str).collect();
+    let allowed: BTreeSet<&str> = allowed_debt.iter().copied().collect();
+    let mut errors = Vec::new();
+
+    for unexpected in actual.difference(&allowed) {
+        errors.push(format!(
+            "unauthorized .github/workflows/{unexpected}: GitHub Actions are forbidden; never add workflow files"
+        ));
+    }
+    for stale in allowed.difference(&actual) {
+        errors.push(format!(
+            "stale LEGACY_GHA_WORKFLOW_DEBT entry '{stale}': file was removed — shrink the debt table in the same commit"
+        ));
+    }
+
+    errors
 }
 
-fn as_sequence<'a>(value: &'a Value, context: &str) -> &'a Vec<Value> {
-    value
-        .as_sequence()
-        .unwrap_or_else(|| panic!("{context} must be a YAML sequence"))
-}
-
-fn as_str<'a>(value: &'a Value, context: &str) -> &'a str {
-    value
-        .as_str()
-        .unwrap_or_else(|| panic!("{context} must be a YAML string"))
-}
-
-fn mapping_keys_as_strings(map: &Mapping) -> Vec<String> {
-    map.keys()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect()
+fn collect_files_recursive(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(name, "target" | "node_modules" | ".git" | ".rch-tmp")
+                || name.starts_with(".rch-target-")
+            {
+                continue;
+            }
+            collect_files_recursive(&path, exts, out);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && exts.contains(&ext)
+        {
+            out.push(path);
+        }
+    }
 }
 
 #[test]
-fn dependabot_automerge_workflow_is_valid_and_has_expected_steps() {
-    let path = workflow_path();
-    let content = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", path.display()));
-
-    let root: Value = serde_yaml_ng::from_str(&content)
-        .unwrap_or_else(|e| panic!("Invalid YAML in {}: {e}", path.display()));
-
-    let root_map = as_mapping(&root, "workflow root");
-
-    // name
-    let name = map_get(root_map, "name").expect("workflow must have 'name'");
-    assert!(!as_str(name, "workflow.name").trim().is_empty());
-
-    // on
-    let on_value = map_get(root_map, "on").expect("workflow must have 'on'");
-    let triggers: Vec<String> = match on_value {
-        Value::String(single) => vec![single.clone()],
-        Value::Sequence(seq) => seq
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect(),
-        Value::Mapping(map) => mapping_keys_as_strings(map),
-        other => panic!("workflow.on must be string/sequence/mapping; got {other:?}"),
-    };
-    assert!(
-        triggers.contains(&"pull_request".to_string())
-            || triggers.contains(&"pull_request_target".to_string()),
-        "workflow.on must include pull_request or pull_request_target; got {triggers:?}"
-    );
-
-    // permissions
-    let permissions = map_get(root_map, "permissions").expect("workflow must have 'permissions'");
-    let permissions_map = as_mapping(permissions, "workflow.permissions");
-
-    assert_eq!(
-        map_get(permissions_map, "contents")
-            .map(|v| as_str(v, "workflow.permissions.contents"))
-            .unwrap_or(""),
-        "write",
-        "workflow.permissions.contents must be 'write'"
-    );
-    assert_eq!(
-        map_get(permissions_map, "pull-requests")
-            .map(|v| as_str(v, "workflow.permissions.pull-requests"))
-            .unwrap_or(""),
-        "write",
-        "workflow.permissions.pull-requests must be 'write'"
-    );
-
-    // jobs.automerge
-    let jobs = map_get(root_map, "jobs").expect("workflow must have 'jobs'");
-    let jobs_map = as_mapping(jobs, "workflow.jobs");
-    let automerge = map_get(jobs_map, "automerge").expect("workflow.jobs must have 'automerge'");
-    let automerge_map = as_mapping(automerge, "workflow.jobs.automerge");
-
-    let job_if = map_get(automerge_map, "if").expect("automerge job must have 'if'");
-    let job_if_str = as_str(job_if, "workflow.jobs.automerge.if");
-    assert!(
-        job_if_str.contains("dependabot[bot]"),
-        "automerge job 'if' must restrict to dependabot[bot]; got: {job_if_str:?}"
-    );
-
-    let steps_value = map_get(automerge_map, "steps").expect("automerge job must have 'steps'");
-    let steps = as_sequence(steps_value, "workflow.jobs.automerge.steps");
-
-    // Step: dependabot/fetch-metadata
-    let has_fetch_metadata = steps.iter().any(|step: &Value| {
-        step.as_mapping()
-            .and_then(|step_map| map_get(step_map, "uses"))
-            .and_then(Value::as_str)
-            .is_some_and(|uses: &str| uses.starts_with("dependabot/fetch-metadata@"))
-    });
-    assert!(
-        has_fetch_metadata,
-        "automerge workflow must include dependabot/fetch-metadata step"
-    );
-
-    // Step(s): gh pr merge --auto --squash "$PR_URL"
-    let merge_steps: Vec<&Mapping> = steps
-        .iter()
-        .filter_map(|step: &Value| step.as_mapping())
-        .filter(|step_map| {
-            map_get(step_map, "run")
-                .and_then(Value::as_str)
-                .is_some_and(|run| run.contains("gh pr merge"))
-        })
-        .collect();
-
-    assert!(
-        !merge_steps.is_empty(),
-        "automerge workflow must include at least one 'gh pr merge' step"
-    );
-
-    for (idx, step_map) in merge_steps.iter().enumerate() {
-        let run = map_get(step_map, "run")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        assert!(
-            run.contains("--auto") && run.contains("--squash"),
-            "merge step {idx} must include --auto and --squash; got: {run:?}"
-        );
-
-        let env = map_get(step_map, "env").expect("merge step must define env");
-        let env_map = as_mapping(env, "merge_step.env");
-
-        let pr_url = map_get(env_map, "PR_URL").expect("merge step env must set PR_URL");
-        let gh_token = map_get(env_map, "GH_TOKEN").expect("merge step env must set GH_TOKEN");
-
-        let pr_url_str = as_str(pr_url, "merge_step.env.PR_URL");
-        let gh_token_str = as_str(gh_token, "merge_step.env.GH_TOKEN");
-
-        assert!(
-            pr_url_str.contains("github.event.pull_request.html_url"),
-            "PR_URL must reference github.event.pull_request.html_url; got: {pr_url_str:?}"
-        );
-        assert!(
-            gh_token_str.contains("secrets.GITHUB_TOKEN"),
-            "GH_TOKEN must reference secrets.GITHUB_TOKEN; got: {gh_token_str:?}"
-        );
+fn dsr_only_no_gha_workflow_debt_is_strictly_bounded() {
+    let root = repo_root();
+    let wf_dir = root.join(".github/workflows");
+    let mut actual = Vec::new();
+    if wf_dir.is_dir() {
+        for entry in std::fs::read_dir(&wf_dir)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", wf_dir.display()))
+        {
+            let entry = entry.expect("workflow dir entry");
+            if entry.path().is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                actual.push(name.to_string());
+            }
+        }
     }
+    actual.sort();
+
+    let errors = audit_workflow_debt(&actual, LEGACY_GHA_WORKFLOW_DEBT);
+    assert!(
+        errors.is_empty(),
+        "DSR-only / No-GHA workflow debt mismatch (actual={actual:?}):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn dsr_only_no_active_tests_or_scripts_enforce_or_dispatch_github_actions() {
+    let root = repo_root();
+    let mut candidates = Vec::new();
+    for subdir in [
+        "rch-common/tests",
+        "rch/tests",
+        "rchd/tests",
+        "rch-telemetry/tests",
+        "rch-wkr/tests",
+        "rch-hook/tests",
+        "tests/true_e2e",
+        "scripts",
+    ] {
+        collect_files_recursive(&root.join(subdir), &["rs", "sh"], &mut candidates);
+    }
+    candidates.sort();
+
+    let mut all_violations = Vec::new();
+    for path in candidates {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // Skip this policy guard itself (which contains planted negative test fixtures).
+        if rel == "rch-common/tests/dependabot_automerge_workflow.rs" {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // Skip quarantined retired theater files awaiting RULE 1 removal.
+        if content.contains("retired-theater-pending-rule1-rm") {
+            continue;
+        }
+        all_violations.extend(scan_text_for_active_gha_usage(&rel, &content));
+    }
+
+    assert!(
+        all_violations.is_empty(),
+        "Active tests/scripts must not enforce or dispatch GitHub Actions (DSR-only policy):\n{:#?}",
+        all_violations
+    );
+}
+
+#[test]
+fn dsr_only_guard_rejects_planted_gha_dispatch_and_new_workflow_file() {
+    // Planted negative control 1: active `gh workflow run` in a script.
+    let bad_script =
+        "#!/usr/bin/env bash\nset -euo pipefail\ngh workflow run release.yml --ref main\n";
+    let script_violations =
+        scan_text_for_active_gha_usage("scripts/planted_release.sh", bad_script);
+    assert_eq!(
+        script_violations.len(),
+        1,
+        "must catch planted gh workflow run"
+    );
+    assert_eq!(script_violations[0].line, 3);
+    assert_eq!(script_violations[0].file, "scripts/planted_release.sh");
+
+    // Planted negative control 2: active Rust test enforcing `.github/workflows/ci.yml`.
+    let bad_test = "fn check() {\n    let p = root.join(\".github/workflows/ci.yml\");\n}\n";
+    let test_violations =
+        scan_text_for_active_gha_usage("rch-common/tests/planted_ci.rs", bad_test);
+    assert_eq!(
+        test_violations.len(),
+        1,
+        "must catch planted .github/workflows/ reference in active Rust test"
+    );
+    assert_eq!(test_violations[0].line, 2);
+
+    // Planted negative control 3: adding an unauthorized 22nd workflow file fails the ratchet.
+    let mut with_extra: Vec<String> = LEGACY_GHA_WORKFLOW_DEBT
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    with_extra.push("planted-new-ci.yml".to_string());
+    let debt_errors = audit_workflow_debt(&with_extra, LEGACY_GHA_WORKFLOW_DEBT);
+    assert_eq!(debt_errors.len(), 1);
+    assert!(debt_errors[0].contains("planted-new-ci.yml"));
+
+    // Planted negative control 4: deleting a legacy file without shrinking debt fails the ratchet.
+    let shrunk_actual: Vec<String> = LEGACY_GHA_WORKFLOW_DEBT[1..]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let shrink_errors = audit_workflow_debt(&shrunk_actual, LEGACY_GHA_WORKFLOW_DEBT);
+    assert_eq!(shrink_errors.len(), 1);
+    assert!(shrink_errors[0].contains("stale LEGACY_GHA_WORKFLOW_DEBT entry"));
 }

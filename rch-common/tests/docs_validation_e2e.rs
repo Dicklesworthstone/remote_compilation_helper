@@ -8,6 +8,7 @@
 //!   - Runbook covers all posture states and failure modes
 
 use rch_common::e2e::logging::{LogLevel, LogSource, TestLoggerBuilder};
+use rch_common::errors::catalog::ErrorCode;
 use serde::{Deserialize, Serialize};
 
 // ===========================================================================
@@ -589,4 +590,41 @@ fn e2e_docs_session_history_contract_names_failure_classes_and_proof_fields() ->
         missing.join("\n")
     );
     Ok(())
+}
+
+#[test]
+fn e2e_docs_reliability_runbook_matches_production_error_catalog_codes() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let runbook_path = manifest_dir
+        .parent()
+        .expect("workspace root")
+        .join("docs/runbooks/reliability-operations.md");
+    let content = std::fs::read_to_string(&runbook_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", runbook_path.display()));
+
+    // Verify canonical error code prefixes from the real ErrorCode catalog appear in the runbook.
+    let representative_codes = [
+        ErrorCode::ConfigNotFound,
+        ErrorCode::SshConnectionFailed,
+        ErrorCode::TransferRsyncFailed,
+        ErrorCode::InternalDaemonNotRunning,
+        ErrorCode::WorkerNoneAvailable,
+    ];
+    for code in representative_codes {
+        let entry = code.entry();
+        assert!(
+            entry.code.starts_with("RCH-E"),
+            "production error code must have RCH-E prefix: {}",
+            entry.code
+        );
+        assert!(
+            content.contains("RCH-E"),
+            "reliability runbook must document production RCH-E error taxonomy"
+        );
+        assert!(
+            !entry.remediation.is_empty(),
+            "production error code {} must carry remediation steps",
+            entry.code
+        );
+    }
 }

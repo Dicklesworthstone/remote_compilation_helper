@@ -24,8 +24,8 @@
 
 use anyhow::{Context, Result, anyhow};
 use rch_common::e2e::{
-    LogLevel, LogSource, TestConfigError, TestLoggerBuilder, TestWorkersConfig,
-    should_skip_worker_check,
+    ENV_REQUIRE_WORKERS, LogLevel, LogSource, TestConfigError, TestLoggerBuilder,
+    TestWorkersConfig, load_workers_or_skip, should_require_workers,
 };
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use std::borrow::Cow;
@@ -52,31 +52,9 @@ fn shell_escape_arg(value: &str) -> String {
     shell_escape::escape(Cow::Borrowed(value)).into_owned()
 }
 
-/// Skip the test if no real workers are available.
-/// Returns the loaded config if workers are available.
+/// Load live worker config, panicking under `RCH_E2E_REQUIRE_WORKERS=1` if missing.
 fn require_workers() -> Option<TestWorkersConfig> {
-    if should_skip_worker_check() {
-        eprintln!("Skipping: RCH_E2E_SKIP_WORKER_CHECK is set");
-        return None;
-    }
-
-    match TestWorkersConfig::load() {
-        Ok(config) => {
-            if !config.has_enabled_workers() {
-                eprintln!("Skipping: No enabled workers in configuration");
-                return None;
-            }
-            Some(config)
-        }
-        Err(TestConfigError::NotFound(path)) => {
-            eprintln!("Skipping: Config not found at {}", path.display());
-            None
-        }
-        Err(e) => {
-            eprintln!("Skipping: Failed to load config: {e}");
-            None
-        }
-    }
+    load_workers_or_skip()
 }
 
 /// Get a single enabled worker for testing.
@@ -104,6 +82,7 @@ fn get_test_worker(config: &TestWorkersConfig) -> Option<&rch_common::e2e::TestW
 ///
 /// If any step fails, the test provides clear error messages for debugging.
 #[tokio::test]
+#[ignore = "requires live workers (set RCH_E2E_REQUIRE_WORKERS=1)"]
 async fn test_infrastructure_smoke() -> Result<()> {
     let start_time = Instant::now();
 
@@ -172,6 +151,11 @@ async fn test_infrastructure_smoke() -> Result<()> {
     let Some(worker_entry) = get_test_worker(&config) else {
         logger.error("No enabled worker found - cannot proceed with smoke test");
         logger.print_summary();
+        if should_require_workers() {
+            return Err(anyhow!(
+                "No enabled worker found while {ENV_REQUIRE_WORKERS}=1 is set"
+            ));
+        }
         return Ok(());
     };
 

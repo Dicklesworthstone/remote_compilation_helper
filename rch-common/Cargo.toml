@@ -79,6 +79,9 @@ logging = ["dep:tracing-subscriber", "dep:tracing-appender"]
 yaml = ["dep:serde_yaml_ng"]
 e2e = ["runtime", "dep:tempfile", "dep:unicode-width"]
 rich-ui = ["rich_rust"]
+# Non-default quarantine gate for retired theater integration tests awaiting
+# explicit RULE 1 `git rm` sign-off (bd-8map6 / bd-znmuo). Never enable in default/full.
+retired-theater-pending-rule1-rm = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

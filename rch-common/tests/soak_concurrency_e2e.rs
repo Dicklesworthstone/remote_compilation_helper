@@ -1,3 +1,6 @@
+#![cfg(feature = "retired-theater-pending-rule1-rm")]
+//! QUARANTINED (bd-8map6): Pure-theater test file pending RULE 1 `git rm` sign-off in `bd-znmuo`.
+//!
 //! Long-Duration Concurrency Soak E2E Tests (bd-vvmd.7.9)
 //!
 //! Deterministic soak tests that repeatedly exercise reliability scenarios

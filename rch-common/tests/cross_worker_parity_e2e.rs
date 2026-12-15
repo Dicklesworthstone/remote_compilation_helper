@@ -1,3 +1,6 @@
+#![cfg(feature = "retired-theater-pending-rule1-rm")]
+//! QUARANTINED (bd-8map6): Pure-theater test file pending RULE 1 `git rm` sign-off in `bd-znmuo`.
+//!
 //! Cross-Worker Determinism/Parity Validation E2E Tests (bd-vvmd.7.10)
 //!
 //! Validates that identical inputs produce equivalent outcomes across workers.

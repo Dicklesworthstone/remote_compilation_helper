@@ -1,3 +1,6 @@
+#![cfg(feature = "retired-theater-pending-rule1-rm")]
+//! QUARANTINED (bd-8map6): Pure-theater test file pending RULE 1 `git rm` sign-off in `bd-znmuo`.
+//!
 //! Reliability requirement-to-test coverage matrix (bd-vvmd.7.8)
 //!
 //! Authoritative mapping from each reliability requirement/failure mode to:

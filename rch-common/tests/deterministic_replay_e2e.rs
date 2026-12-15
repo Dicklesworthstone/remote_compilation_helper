@@ -1,3 +1,6 @@
+#![cfg(feature = "retired-theater-pending-rule1-rm")]
+//! QUARANTINED (bd-8map6): Pure-theater test file pending RULE 1 `git rm` sign-off in `bd-znmuo`.
+//!
 //! Deterministic Replay Workflow E2E Tests (bd-vvmd.7.12)
 //!
 //! Tests for replaying failed reliability scenarios from captured artifact bundles.
