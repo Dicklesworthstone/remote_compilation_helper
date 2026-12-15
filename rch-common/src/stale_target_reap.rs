@@ -1002,6 +1002,23 @@ __gc_walk() {
   fi
 }; "#;
 
+// Request an extended probe only for multi-root GNU-style discovery. The
+// original v1 reply selects the existing per-root algorithm during rolling
+// upgrades. Unknown replies, failed probes and incomplete native walks never
+// select another implementation or reach a collection pass.
+const DISCOVERY_NEGOTIATE: &str = r#"__gc_native=0
+if [ "$__gc_prune_denied" = 1 ] && [ "$__gc_snapshot_ready" = 1 ]; then
+  __gc_probe=$(RCH_GC_DISCOVERY_PROBE=1 "$__gc_snapshot_worker" cache-inventory probe 8>&- && printf '.') || {
+    printf 'RCH_GC_DISCOVERY_UPGRADE_REQUIRED: install rch-wkr with cache-inventory v1\n' >&2
+    __gc_discovery_failed
+  }
+  case "$__gc_probe" in
+    "rch-wkr cache-inventory v1 discover v1$__lf.") __gc_native=1 ;;
+    "rch-wkr cache-inventory v1$__lf.") ;;
+    *) __gc_discovery_failed ;;
+  esac
+fi; "#;
+
 /// `names` is every directory basename ANY pass of this script will look at.
 /// The tree is walked once for all of them (bd-2bsz0): a depth-8 walk of a
 /// worker's mirror root took 350-440 s with a cold dentry cache, and the
@@ -1032,6 +1049,20 @@ fn candidate_discovery_preamble(
     // the bounded list can exceed the OS limit on a single environment entry.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
+    let root_count = match &roots {
+        DiscoveryRoots::Inline(bases) => bases.len(),
+        DiscoveryRoots::Stdin { count } => *count,
+    };
+    let negotiate = if root_count > 1 {
+        DISCOVERY_NEGOTIATE
+    } else {
+        "__gc_native=0; "
+    };
+    let patterns = names
+        .iter()
+        .map(|name| shell_escape::escape((*name).into()).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
     let (root_input, root_loop, root_end) = match roots {
         DiscoveryRoots::Inline(bases) => {
             let bases = bases
@@ -1078,6 +1109,7 @@ fn candidate_discovery_preamble(
          case \"$__tmpscan\" in /*/*) ;; *) __tmpscan=\"\";; esac; \
          if [ -n \"$__tmpscan\" ] && [ ! \"$__tmpbase\" -ef \"$__tmpscan\" ]; then \
            printf 'RCH_GC_DISCOVERY_INCOMPLETE changed-temp-root\\n' >&2; exit 1; fi; \
+         __gc_snapshot_ready=0; \
          {gates}\
          __all=$(rch_gc_mktemp) || {{ {cleanup}{on_guard_exit}exit 0; }}; \
          __gc_roots=$(rch_gc_mktemp) || {{ rm -f \"$__all\"; {cleanup}{on_guard_exit}exit 0; }}; \
@@ -1090,6 +1122,8 @@ fn candidate_discovery_preamble(
          {DISCOVERY_PATH_RECORDS}\
          {DISCOVERY_WALK}\
          {root_input}\
+         {negotiate}\
+         __gc_count=0; \
          __gc_select_root=\"\"; \
          unset __gc_seen; __gc_seen=$__lf; \
          {root_loop}\
@@ -1106,10 +1140,17 @@ fn candidate_discovery_preamble(
            case \"$__gc_seen\" in *\"$__lf$__rt$__lf\"*) continue;; esac; \
            __gc_seen=\"$__gc_seen$__rt$__lf\"; \
            printf '%s\\n' \"$__rt\" >> \"$__gc_roots\" || __gc_discovery_failed; \
-           if ! __gc_walk \"$__rt\" 8 {name_alternatives} >> \"$__all\"; \
-           then __gc_discovery_failed; fi; \
+           __gc_count=$((__gc_count + 1)); \
+           if [ \"$__gc_native\" = 0 ]; then \
+             if ! __gc_walk \"$__rt\" 8 {name_alternatives} >> \"$__all\"; \
+             then __gc_discovery_failed; fi; \
+           fi; \
          {root_end}\
          unset __gc_seen; \
+         if [ \"$__gc_native\" = 1 ] && [ \"$__gc_count\" -gt 0 ]; then \
+           \"$__gc_snapshot_worker\" cache-inventory discover \"$__gc_count\" {patterns} \
+             < \"$__gc_roots\" >> \"$__all\" 8>&- || __gc_discovery_failed; \
+         fi; \
          printf 'RCH_GC_ROOT tmp %s\\n' \"$__tmpscan\"; \
          if [ -n \"$__tmpscan\" ]; then \
            if ! __gc_walk \"$__tmpscan\" 1 -name \"rch_target_*\" >> \"$__all\"; \

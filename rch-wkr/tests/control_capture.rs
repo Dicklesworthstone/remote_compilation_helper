@@ -13,6 +13,139 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 const WORKER: &str = env!("CARGO_BIN_EXE_rch-wkr");
 
+/// Run both discovery protocols against one frozen tree. Only the probe
+/// request changes. Root resolution, liveness observations and every metadata
+/// walk go through the production preview script with the same worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn overlapping_discovery_preserves_full_preview_and_refuses_partial_results() {
+    use rch_common::stale_target_reap::{
+        GateEvidence, enumerate_targets_command_for_roots, parse_scan_root_reports,
+        parse_target_entries,
+    };
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let fixture = Fixture::new();
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let temp = root.join("worker temp");
+    let base = root.join("projects");
+    let child = base.join("repo [a]* ");
+    let alias = root.join("alias");
+    let pool = child.join(".rch-target-w-pool-key");
+    let registered = pool.join("separate-root");
+    let deep = child.join("a/b/c/d/e/f/g/.rch-target-w-job-deep");
+    let cache = registered.join("rch-cargo-cache-child");
+    let direct = base.join(".rch-target");
+    let legacy = temp.join("rch_target_old");
+    let expected = [&pool, &deep, &cache, &direct, &legacy];
+    for path in expected {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("artifact"), vec![42; 8193]).unwrap();
+    }
+    fs::create_dir_all(pool.join(".rch-target-w-pool-hidden")).unwrap();
+    fs::create_dir_all(child.join("a/b/c/d/e/f/g/h/.rch-target-w-pid-too-deep")).unwrap();
+    fs::create_dir_all(root.join("outside/.rch-target-w-job-outside")).unwrap();
+    symlink(root.join("outside"), child.join("link")).unwrap();
+    symlink(&child, &alias).unwrap();
+    let missing = root.join("absent");
+    let roots = [&alias, &base, &missing, &child, &registered, &direct]
+        .map(|path| path.to_str().unwrap().to_owned());
+    let artifact = fs::File::open(deep.join("artifact")).unwrap();
+    let newest = artifact.metadata().unwrap().modified().unwrap();
+    fs::File::open(&deep)
+        .unwrap()
+        .set_modified(newest - Duration::from_secs(300))
+        .unwrap();
+    let newest = newest
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let deep_kb = (fs::metadata(&deep).unwrap().len() + 8193) / 1024;
+    let native = enumerate_targets_command_for_roots(&roots).unwrap();
+    let original = native.replace("RCH_GC_DISCOVERY_PROBE=1", "RCH_GC_DISCOVERY_PROBE=0");
+    assert_ne!(native, original);
+    let run = |script: &str| {
+        Command::new("/bin/sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_WKR_BIN", WORKER)
+            .env("LC_ALL", "C")
+            .env("TMPDIR", &temp)
+            .env("RCH_GC_SCRATCH", &temp)
+            .args(["-c", script])
+            .output()
+            .unwrap()
+    };
+    let mut baseline = None;
+    for (mode, script) in [
+        ("find", &original),
+        ("native", &native),
+        ("native", &native),
+        ("find", &original),
+    ] {
+        let start = Instant::now();
+        let output = run(script);
+        let elapsed = start.elapsed();
+        assert!(output.status.success(), "{mode}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let reports = parse_scan_root_reports(&stdout);
+        assert_eq!(reports.len(), roots.len(), "{stdout}");
+        assert_eq!(reports[0].resolved, reports[3].resolved);
+        assert!(reports[2].skipped.is_some());
+        let entries = parse_target_entries(&stdout);
+        assert_eq!(entries.len(), expected.len(), "{stdout}");
+        for path in expected {
+            assert!(
+                entries.iter().any(|e| Path::new(&e.path) == path),
+                "{stdout}"
+            );
+        }
+        let entry = entries.iter().find(|e| Path::new(&e.path) == deep).unwrap();
+        assert_eq!(entry.newest_mtime_unix, newest);
+        assert_eq!(entry.kb, deep_kb);
+        assert_ne!(entry.open_handles, GateEvidence::Free, "{stdout}");
+        eprintln!(
+            "discovery={mode} full_preview_us={} entries={}",
+            elapsed.as_micros(),
+            entries.len()
+        );
+        if let Some(first) = &baseline {
+            assert_eq!(first, &stdout);
+        } else {
+            baseline = Some(stdout);
+        }
+    }
+    // Prove the native route ran. Its count mismatch must never retry the
+    // legacy walk, authorize a partial list or report an empty success.
+    let broken = native.replace("discover \"$__gc_count\"", "discover 99");
+    assert_ne!(native, broken);
+    let failed = run(&broken);
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete discovery roots"));
+    assert!(parse_target_entries(&String::from_utf8_lossy(&failed.stdout)).is_empty());
+    assert_eq!(artifact.metadata().unwrap().len(), 8193);
+
+    // The test login may have DAC override. Compare the actual access it
+    // has with GNU find in both cases and always restore the retained tree.
+    let restricted = base.join("restricted");
+    fs::create_dir_all(restricted.join(".rch-target-w-pid-1")).unwrap();
+    let permissions = fs::metadata(&restricted).unwrap().permissions();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0)).unwrap();
+    let readable = fs::read_dir(&restricted).is_ok();
+    let legacy = run(&original);
+    let current = run(&native);
+    fs::set_permissions(&restricted, permissions).unwrap();
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert!(current.status.success(), "{current:?}");
+    assert_eq!(current.stdout, legacy.stdout);
+    assert_eq!(
+        parse_target_entries(&String::from_utf8_lossy(&current.stdout)).len(),
+        expected.len() + usize::from(readable)
+    );
+    eprintln!("discovery mode_000_readable={readable}");
+}
+
 /// A real native worker process measures private filesystem trees with no
 /// runtime, shell, or optional logging available. Linux/macOS traversal is
 /// evidence for the shared implementation, not native Windows qualification.

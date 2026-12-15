@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, info, warn};
 
-/// Native observation for Windows GC/cache status, before logging or Tokio.
+/// Native cache discovery and observation, before logging or Tokio.
 /// Failure leaves an incomplete observation, never a successful empty scan.
 pub(crate) fn inventory_main(arguments: &[std::ffi::OsString]) -> i32 {
     match inventory::run(arguments, &mut std::io::stdout().lock()) {
@@ -15,6 +15,312 @@ pub(crate) fn inventory_main(arguments: &[std::ffi::OsString]) -> i32 {
         Err(error) => {
             eprintln!("RCH_CACHE_INVENTORY_INCOMPLETE: {error:#}");
             74
+        }
+    }
+}
+
+/// Linux multi-root discovery only. The caller still owns the ordered root
+/// reports, temp-root scans, liveness gates, metadata and collection decisions.
+/// A registered child gets its own full eight levels, even below an otherwise
+/// pruned target. Cutting the parent walk at exactly that path means we list
+/// each directory at most once without widening any root's reach.
+#[cfg(target_os = "linux")]
+mod discovery {
+    use anyhow::{Context as _, Result, bail, ensure};
+    use rch_common::stale_target_reap::{CARGO_CACHE_GLOB, DEFAULT_TARGET_NAME, is_safe_gc_path};
+    use rustix::fs::{self, Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    const DIRECTORY: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    // Only the literal find expressions sent by the common discovery builder.
+    // In particular a job-only pass must descend into pools, and a name can
+    // contain both "-pool-" and "-job-". GcClass alone cannot express this.
+    fn pattern(value: &OsString) -> Result<(&[u8], &[u8])> {
+        let Some(
+            glob @ (".rch-target-*-job-*"
+            | ".rch-target-*-pid-*"
+            | ".rch-target-*-pool-*"
+            | DEFAULT_TARGET_NAME
+            | CARGO_CACHE_GLOB),
+        ) = value.to_str()
+        else {
+            bail!("unsupported discovery pattern");
+        };
+        let (prefix, token) = glob.split_once('*').unwrap_or((glob, ""));
+        Ok((prefix.as_bytes(), token.trim_end_matches('*').as_bytes()))
+    }
+
+    fn matches(path: &Path, patterns: &[(&[u8], &[u8])]) -> bool {
+        let name = path.file_name().unwrap_or_default().as_bytes();
+        patterns.iter().any(|&(prefix, token)| {
+            if prefix == DEFAULT_TARGET_NAME.as_bytes() {
+                return name == prefix;
+            }
+            name.strip_prefix(prefix).is_some_and(|tail| {
+                token.is_empty() || tail.windows(token.len()).any(|part| part == token)
+            })
+        })
+    }
+
+    fn open_root(path: &Path) -> Result<(rustix::fd::OwnedFd, (u64, u64))> {
+        let fd = fs::openat2(
+            CWD,
+            path,
+            DIRECTORY,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        fs::accessat(
+            &fd,
+            ".",
+            Access::EXEC_OK | Access::READ_OK,
+            AtFlags::EACCESS,
+        )?;
+        let info = fs::fstat(&fd)?;
+        Ok((fd, (info.st_dev, info.st_ino)))
+    }
+
+    struct Walk<'a> {
+        roots: HashMap<&'a OsStr, (u64, u64)>,
+        patterns: Vec<(&'a [u8], &'a [u8])>,
+        candidates: Vec<u8>,
+        directories: usize,
+    }
+
+    impl Walk<'_> {
+        fn candidate(&mut self, path: &Path) -> Result<bool> {
+            if !matches(path, &self.patterns) {
+                return Ok(false);
+            }
+            let bytes = path.as_os_str().as_bytes();
+            ensure!(
+                !bytes.contains(&b'\n') && !bytes.contains(&b'\r'),
+                "invalid discovery path"
+            );
+            ensure!(
+                self.candidates.len() + bytes.len() < 8 * 1024 * 1024,
+                "discovery output too large"
+            );
+            self.candidates.extend_from_slice(bytes);
+            self.candidates.push(b'\n');
+            Ok(true)
+        }
+
+        fn visit(&mut self, parent: &Path, mut dir: Dir, depth: usize) -> Result<()> {
+            self.directories += 1;
+            while let Some(entry) = dir.next() {
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b"..") {
+                    continue;
+                }
+                let kind = match entry.file_type() {
+                    FileType::Unknown => FileType::from_raw_mode(
+                        fs::statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+                    ),
+                    known => known,
+                };
+                if kind != FileType::Directory {
+                    continue;
+                }
+                let path = parent.join(OsStr::from_bytes(name.to_bytes()));
+                if self.roots.contains_key(path.as_os_str()) || self.candidate(&path)? || depth == 1
+                {
+                    continue;
+                }
+                // Match GNU find's denied-child pruning. Every other error,
+                // including a vanished entry or a link replacement, aborts.
+                match fs::accessat(
+                    dir.fd()?,
+                    name,
+                    Access::READ_OK | Access::EXEC_OK,
+                    AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+                ) {
+                    Err(Errno::ACCESS | Errno::PERM) => continue,
+                    result => result?,
+                }
+                let child = fs::openat(dir.fd()?, name, DIRECTORY, Mode::empty())?;
+                self.visit(&path, Dir::new(child)?, depth - 1)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn run(
+        args: &[OsString],
+        input: impl Read,
+        output: &mut impl Write,
+    ) -> Result<usize> {
+        let [count, globs @ ..] = args else {
+            bail!("missing discovery root count")
+        };
+        let count = count
+            .to_str()
+            .context("invalid discovery count")?
+            .parse::<usize>()?;
+        ensure!(
+            (1..=2 * rch_common::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS).contains(&count)
+                && (1..=5).contains(&globs.len()),
+            "invalid discovery bounds"
+        );
+        let mut records = String::new();
+        input
+            .take((count * 4097 + 1) as u64)
+            .read_to_string(&mut records)?;
+        let records = records
+            .strip_suffix('\n')
+            .context("incomplete discovery roots")?;
+        let mut walk = Walk {
+            roots: HashMap::with_capacity(count),
+            patterns: globs.iter().map(pattern).collect::<Result<_>>()?,
+            candidates: Vec::new(),
+            directories: 0,
+        };
+        for record in records.split('\n') {
+            ensure!(is_safe_gc_path(record), "invalid discovery root");
+            let path = Path::new(record);
+            let (_, identity) = open_root(path)?;
+            ensure!(
+                walk.roots.insert(path.as_os_str(), identity).is_none(),
+                "duplicate discovery root"
+            );
+        }
+        ensure!(walk.roots.len() == count, "incomplete discovery roots");
+        for path in records.split('\n').map(Path::new) {
+            let fd = reopen(path, walk.roots[path.as_os_str()])?;
+            if !walk.candidate(path)? {
+                walk.visit(path, Dir::new(fd)?, super::inventory::BASE_DEPTH)?;
+            }
+        }
+        for (path, identity) in walk.roots {
+            reopen(Path::new(path), identity)?;
+        }
+        output.write_all(&walk.candidates)?;
+        output.flush()?;
+        Ok(walk.directories)
+    }
+
+    fn reopen(path: &Path, expected: (u64, u64)) -> Result<rustix::fd::OwnedFd> {
+        let (fd, identity) = open_root(path)?;
+        ensure!(identity == expected, "discovery root changed");
+        Ok(fd)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+        use std::process::Command;
+
+        #[test]
+        fn overlapping_discovery_lists_each_directory_once_and_matches_find() {
+            let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let base = fixture.join("base");
+            let child = base.join("project");
+            let nested = child.join("nested");
+            for index in 0..64 {
+                fs::create_dir_all(nested.join(format!("dir-{index}/src/lib"))).unwrap();
+            }
+            let deep = nested.join("a/b/c/d/e/f/g/.rch-target-w-job-deep");
+            let both = nested.join(".rch-target-w-pool-key-job-1");
+            let below_pool = child.join(".rch-target-w-pool-key/.rch-target-w-job-2");
+            for target in [&deep, &both, &below_pool] {
+                fs::create_dir_all(target).unwrap();
+            }
+            let roots = [&base, &child, &nested];
+            let records = format!(
+                "{}\n{}\n{}\n",
+                base.display(),
+                child.display(),
+                nested.display()
+            );
+            for names in [
+                vec![".rch-target-*-job-*"],
+                vec![".rch-target-*-job-*", ".rch-target-*-pool-*"],
+            ] {
+                let mut args = vec![OsString::from("3")];
+                args.extend(names.iter().map(OsString::from));
+                let mut native = Vec::new();
+                let visits = run(&args, records.as_bytes(), &mut native).unwrap();
+                let mut find = Command::new("find");
+                find.args(roots).args(["-maxdepth", "8", "-type", "d", "("]);
+                find.args(["(", "-name", names[0]]);
+                for name in &names[1..] {
+                    find.args(["-o", "-name", name]);
+                }
+                let result = find
+                    .args([")", "-prune", "-printf", "target %p\n"])
+                    .args(["-o", "-printf", "dir %d %p\n", ")"])
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                let stdout = String::from_utf8(result.stdout).unwrap();
+                let mut expected = std::collections::BTreeSet::new();
+                let mut listed = Vec::new();
+                for line in stdout.lines() {
+                    if let Some(target) = line.strip_prefix("target ") {
+                        expected.insert(target);
+                    } else if let Some(dir) = line.strip_prefix("dir ")
+                        && !dir.starts_with("8 ")
+                    {
+                        listed.push(dir.split_once(' ').unwrap().1);
+                    }
+                }
+                let actual = String::from_utf8(native).unwrap();
+                assert_eq!(actual.lines().count(), expected.len());
+                assert_eq!(
+                    actual.lines().collect::<std::collections::BTreeSet<_>>(),
+                    expected
+                );
+                assert!(expected.contains(deep.to_str().unwrap()));
+                assert!(expected.contains(both.to_str().unwrap()));
+                assert_eq!(
+                    expected.contains(below_pool.to_str().unwrap()),
+                    names.len() == 1
+                );
+                let total = listed.len();
+                listed.sort_unstable();
+                listed.dedup();
+                assert_eq!(visits, listed.len());
+                assert!(visits < total);
+                eprintln!("discovery names={names:?} find_dirs={total} native_dirs={visits}");
+            }
+        }
+
+        #[test]
+        fn overlapping_discovery_rejects_replaced_roots_and_partial_records() {
+            let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let base = fixture.join("base");
+            let moved = fixture.join("moved");
+            let alias = fixture.join("alias");
+            fs::create_dir_all(base.join(".rch-target")).unwrap();
+            let (_, identity) = open_root(&base).unwrap();
+            fs::rename(&base, &moved).unwrap();
+            fs::create_dir(&base).unwrap();
+            assert!(reopen(&base, identity).is_err());
+            symlink(&moved, &alias).unwrap();
+            let args = ["2", ".rch-target"].map(OsString::from);
+            for other in [&alias, &moved, &fixture.join("absent")] {
+                let input = format!("{}\n{}\n", moved.display(), other.display());
+                let mut output = Vec::new();
+                assert!(run(&args, input.as_bytes(), &mut output).is_err());
+                assert!(output.is_empty());
+            }
+            let data = format!("{}\n{}\n", moved.display(), base.display());
+            let mut output = Vec::new();
+            assert!(run(&args, data.trim_end().as_bytes(), &mut output).is_err());
+            assert!(output.is_empty());
+            assert!(run(&args, data.as_bytes(), &mut [0_u8; 1].as_mut_slice()).is_err());
         }
     }
 }
@@ -35,7 +341,7 @@ mod inventory {
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
     const PROBE: &str = "rch-wkr cache-inventory v1\n";
-    const BASE_DEPTH: usize = 8;
+    pub(super) const BASE_DEPTH: usize = 8;
     const TEMP_DEPTH: usize = 6;
     const MAX_TREE_DEPTH: usize = 256;
     const MAX_ENTRIES: usize = 5_000_000;
@@ -306,6 +612,23 @@ mod inventory {
     }
 
     pub(super) fn run(arguments: &[OsString], output: &mut impl Write) -> Result<()> {
+        // Old dispatchers require the exact unextended probe response. A
+        // dispatcher requesting discovery negotiates before starting a walk.
+        #[cfg(target_os = "linux")]
+        if arguments == [OsString::from("probe")]
+            && std::env::var_os("RCH_GC_DISCOVERY_PROBE").as_deref() == Some("1".as_ref())
+        {
+            output.write_all(b"rch-wkr cache-inventory v1 discover v1\n")?;
+            output.flush()?;
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if let [operation, args @ ..] = arguments
+            && operation == "discover"
+        {
+            super::discovery::run(args, std::io::stdin().lock(), output)?;
+            return Ok(());
+        }
         run_with_budget(arguments, output, &mut Budget::default())
     }
 
