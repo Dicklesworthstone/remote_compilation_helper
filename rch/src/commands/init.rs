@@ -235,8 +235,8 @@ async fn unattended_setup(skip_test: bool) -> Result<InitResult> {
         ])
         .into());
     }
-    record(workers_discover(true, false, true, ctx).await)?;
-    record(workers_discover(false, true, true, ctx).await)?;
+    // Only operate on the configured fleet. Unattended setup must never
+    // promote SSH aliases into deployment targets without a selection.
     record(workers_probe(None, true, None, None, ctx).await)?;
     record(workers_deploy_binary(None, true, false, false, ctx).await)?;
     record(workers_sync_toolchain(None, true, false, ctx).await)?;
@@ -359,6 +359,11 @@ mod tests {
                 json = toon_rust::toon_to_json(&json).unwrap();
             }
             let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let schema = crate::envelope_schema("init", None).unwrap();
+            jsonschema::validator_for(&schema)
+                .unwrap()
+                .validate(&decoded)
+                .unwrap();
             assert_eq!(decoded["command"], "init");
             let step = &decoded["data"]["steps"][0];
             assert_eq!(step["command"], "config init");

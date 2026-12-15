@@ -1,12 +1,24 @@
-# Comprehensive Plan: Integrating rich_rust into RCH
+# Historical plan for integrating rich_rust into RCH
 
-> **Goal**: Add beautiful, premium terminal output throughout RCH while preserving agent compatibility.
+> **Historical status.** RCH shipped optional rich output using
+> `rich_rust 0.2.3` from crates.io. The [CLI](rch/Cargo.toml) enables
+> `rich-ui` by default. [`rch dashboard`](rch/src/tui/app.rs) uses
+> FrankenTUI (`ftui 0.7.0`). See the [workspace manifest](Cargo.toml)
+> and [lockfile](Cargo.lock) for the current dependencies.
+>
+> The designs, examples and checklist below record the original proposal.
+> The proposed `benches/ui_overhead.rs` and `rchd/src/ui/dashboard.rs`
+> never became the current entry points. Use the [UI benchmark](rch-common/benches/ui_bench.rs)
+> and the CLI dashboard linked above. The feature-branch and GitHub Actions
+> proposals are retired. Work on `main`, run checks through RCH and use DSR
+> for releases as described in [AGENTS.md](AGENTS.md).
 
 ---
 
 ## Executive Summary
 
-This plan integrates `rich_rust` into the Remote Compilation Helper (RCH) to provide stunning visual output for human operators watching AI agents work, while ensuring **zero interference** with the agents themselves. The key insight is that agents interact through structured protocols (JSON, exit codes, streamed output), while humans observe through status commands and daemon logs.
+The proposal aimed to make status commands and daemon logs easier for operators
+to read while preserving JSON, exit codes and streamed output for agents.
 
 ---
 
@@ -144,26 +156,9 @@ rch-common/
 
 ### 3.2 Dependency Addition
 
-```toml
-# In workspace Cargo.toml
-[workspace.dependencies]
-rich_rust = { path = "/dp/rich_rust", features = ["full"] }
-
-# Or when published:
-# rich_rust = { version = "0.1", features = ["full"] }
-
-# In rch/Cargo.toml
-[dependencies]
-rich_rust = { workspace = true }
-
-# In rchd/Cargo.toml
-[dependencies]
-rich_rust = { workspace = true }
-
-# In rch-common/Cargo.toml (minimal features)
-[dependencies]
-rich_rust = { workspace = true, default-features = false }
-```
+The local path dependency proposed here was superseded by a crates.io workspace
+dependency. [`rch`](rch/Cargo.toml), [`rchd`](rchd/Cargo.toml) and
+[`rch-common`](rch-common/Cargo.toml) each declare `rich_rust` as optional.
 
 ### 3.3 Context-Aware Console Wrapper
 
@@ -972,11 +967,10 @@ mod ui {
 
 ### 6.4 Benchmarks
 
-Add benchmarks to ensure no regression:
+The original sketch below predates the [UI](rch-common/benches/ui_bench.rs)
+and [classifier](rch-common/benches/classifier.rs) benchmarks.
 
 ```rust
-// benches/ui_overhead.rs
-
 #[bench]
 fn bench_classify_without_ui(b: &mut Bencher) {
     let cmd = "cargo build --release";
@@ -1067,20 +1061,15 @@ fn test_worker_table_snapshot() {
 }
 ```
 
-### 7.4 CI Verification
+### 7.4 Verification
 
-```yaml
-# .github/workflows/ci.yml
-- name: Test with rich-ui
-  run: cargo test --features rich-ui
+The proposed CI workflow is retired. Run the current output-mode checks from
+the repository root through RCH.
 
-- name: Test without rich-ui
-  run: cargo test --no-default-features
-
-- name: Test NO_COLOR behavior
-  env:
-    NO_COLOR: 1
-  run: cargo test
+```sh
+rch exec -- cargo test --locked -p rch --bin rch --features rich-ui ui::context::tests
+rch exec -- cargo test --locked -p rch --bin rch --no-default-features ui::context::tests
+rch exec -- cargo test --locked -p rch-common --lib ui::context::tests::test_no_color
 ```
 
 ---
@@ -1185,7 +1174,7 @@ Probing 3 workers...
 
 ---
 
-## Appendix B: Files to Create/Modify
+## Appendix B: Proposed file layout (historical)
 
 ### New Files
 
@@ -1230,13 +1219,13 @@ rchd/src/api.rs              # Add rich logging option
 
 ---
 
-## Appendix C: Checklist
+## Appendix C: Original checklist (historical)
 
 ### Pre-Implementation
 
 - [ ] Review this plan with stakeholders
 - [ ] Verify rich_rust path/version
-- [ ] Create feature branch
+- ~~Create feature branch~~ (retired, work on `main`)
 - [ ] Set up benchmarks baseline
 
 ### Phase 1: Foundation
@@ -1290,4 +1279,4 @@ rchd/src/api.rs              # Add rich logging option
 
 ---
 
-*This plan provides a comprehensive roadmap for integrating rich_rust into RCH while maintaining full compatibility with AI coding agents.*
+See [the current testing guide](docs/TESTING.md) for workspace verification.

@@ -3338,6 +3338,29 @@ fn test_robot_docs_guide_json_outputs_api_envelope() {
             .is_some_and(|guide| guide.contains("RCH Agent Guide"))
     );
 
+    let guide = parsed["data"]["guide"].as_str().unwrap();
+    for (group, actions) in [
+        ("convergence", &["status", "dry-run", "repair"][..]),
+        ("sync", &["--worker", "--dry-run", "--force"][..]),
+    ] {
+        let help = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .args([group, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        for action in actions {
+            assert!(help.contains(action), "{group} {action} missing from help");
+            assert!(
+                guide.lines().any(|line| {
+                    line.trim_start().starts_with(&format!("rch {group} "))
+                        && line.split_whitespace().any(|word| word == *action)
+                }),
+                "missing guidance for {group} {action}"
+            );
+        }
+    }
+
     crate::test_log!("TEST PASS: test_robot_docs_guide_json_outputs_api_envelope");
 }
 
@@ -5152,7 +5175,8 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
     let (command, args, outcome) = match path {
         "init" => (path, "", Failure),
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
-        "workers list" | "workers capabilities" | "workers discover" => (path, "", Success),
+        "workers list" | "workers discover" => (path, "", Success),
+        "workers capabilities" => (path, "", Failure),
         "workers benchmark" | "workers probe" => (path, "missing", Failure),
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
@@ -5176,22 +5200,33 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "cache clean" => (path, "--base cache", Report),
         "footprints show" | "footprints forget" => (path, "missing", Failure),
         "diagnose" => (path, "cargo build", Success),
-        "why action" | "rabs action show" | "rabs operation show" | "rabs locate"
-        | "rabs object stat" | "rabs object verify" => (path, "missing", Failure),
+        "why action"
+        | "rabs action show"
+        | "rabs operation show"
+        | "rabs locate"
+        | "rabs object stat"
+        | "rabs object verify" => (path, "missing", Failure),
         "why miss" => (path, "--prior missing --current absent", Failure),
         "why refusal" => (path, "--outcome first-seen", Success),
-        "why fragmentation" | "advise" | "rabs gc plan" | "rabs gc history" | "rabs doctor"
-        | "rabs verify" | "rabs quarantine list" | "rabs inventory" | "rabs release-verdict show"
-        | "rabs telemetry" | "rabs mode show" | "rabs mode resolve" => (path, "", Report),
+        "why fragmentation"
+        | "advise"
+        | "rabs gc plan"
+        | "rabs gc history"
+        | "rabs doctor"
+        | "rabs verify"
+        | "rabs quarantine list"
+        | "rabs inventory"
+        | "rabs release-verdict show"
+        | "rabs telemetry"
+        | "rabs mode show"
+        | "rabs mode resolve" => (path, "", Report),
         "rabs worker reconcile" => (path, "missing", Report),
         "rabs quarantine inspect" | "rabs quarantine verify" => (path, "worker missing", Report),
         "admit" => (path, "-- printf ok", Success),
         "exec" => return Some(DocumentedCustomEnvelope("-- printf passthrough")),
         "hook test" | "hook status" | "agents list" | "shim status" => (path, "", Success),
         "agents status" => (path, "claude-code", Success),
-        "agents install-hook" | "agents uninstall-hook" => {
-            (path, "claude-code --dry-run", Success)
-        }
+        "agents install-hook" | "agents uninstall-hook" => (path, "claude-code --dry-run", Success),
         "completions generate" => return Some(DocumentedCustomEnvelope("bash")),
         "completions install" | "completions uninstall" => (path, "bash --dry-run", Success),
         "completions status" => (path, "", Success),
@@ -5203,19 +5238,41 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "fleet status" | "fleet verify" => (path, "--worker missing", Report),
         "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Report),
         "fleet history" => (path, "", Success),
-        "fleet doctor" => ("fleet.doctor.reliability", "--reliability", Report),
+        "fleet doctor" => (
+            "fleet.doctor.reliability",
+            "--reliability --workers missing",
+            Success,
+        ),
         "speedscore" => ("speedscore history", "--all --history", Success),
         "dashboard" => return Some(DocumentedCustomEnvelope("--mock-data --dump-state")),
-        "web" => (path, "--no-open", Success),
+        "web" => (path, "--no-open --url https://dashboard.invalid", Success),
         "capabilities" | "robot-docs guide" | "schema list" => (path, "", Success),
         "schema export" => (path, "--output schemas", Success),
         "config edit" | "workers init" => return Some(InteractiveOnly),
-        "daemon start" | "daemon stop" | "daemon restart" | "daemon reload"
-        | "daemon admission recover" | "workers drain" | "workers enable" | "workers disable"
-        | "convergence repair" | "config init" | "config set" | "config reset" | "rabs gc run"
-        | "rabs quarantine release" | "rabs release-verdict record" | "rabs mode set"
-        | "rabs canary configure" | "rabs canary evaluate" | "rabs canary peer-ack"
-        | "rabs rollback" | "hook install" | "hook uninstall" | "shim install" | "shim uninstall"
+        "daemon start"
+        | "daemon stop"
+        | "daemon restart"
+        | "daemon reload"
+        | "daemon admission recover"
+        | "workers drain"
+        | "workers enable"
+        | "workers disable"
+        | "convergence repair"
+        | "config init"
+        | "config set"
+        | "config reset"
+        | "rabs gc run"
+        | "rabs quarantine release"
+        | "rabs release-verdict record"
+        | "rabs mode set"
+        | "rabs canary configure"
+        | "rabs canary evaluate"
+        | "rabs canary peer-ack"
+        | "rabs rollback"
+        | "hook install"
+        | "hook uninstall"
+        | "shim install"
+        | "shim uninstall"
         | "fleet drain" => {
             return Some(ApiResponseEnvelope {
                 command: path,
@@ -5257,12 +5314,144 @@ fn valid_envelope(doc: &serde_json::Value, command: &str) -> bool {
 
 #[test]
 fn cli_envelope_contract_rejects_unclassified_leaf_and_raw_payload() {
-    let planted = serde_json::json!({"subcommands":[{"name":"jobs","subcommands":[{"name":"new"}]}]});
+    let planted =
+        serde_json::json!({"subcommands":[{"name":"jobs","subcommands":[{"name":"new"}]}]});
     let mut paths = Vec::new();
     collect_contract_paths(&planted, "", &mut paths);
     assert_eq!(paths, ["jobs new"]);
     assert!(output_contract(&paths[0]).is_none());
-    assert!(!valid_envelope(&serde_json::json!({"run":{}, "results":[]}), "self-test"));
+    assert!(!valid_envelope(
+        &serde_json::json!({"run":{}, "results":[]}),
+        "self-test"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_envelope_contract_self_test_run_and_preview() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let root = rch_common::testing::short_socket_dir();
+    let socket = root.path().join("self-test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", root.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_DAEMON_TIMEOUT_MS", "1000")
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .current_dir(root.path())
+            .arg("--no-self-healing");
+        cmd
+    };
+    let schema = cli().args(["--schema", "self-test"]).output().unwrap();
+    let schema = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for format in ["json", "toon"] {
+        let flags: &[&str] = if format == "json" {
+            &["--json"]
+        } else {
+            &["--format", "toon"]
+        };
+        let preview = cli()
+            .args(flags)
+            .args(["self-test", "--dry-run"])
+            .output()
+            .unwrap();
+        assert_eq!(preview.status.code(), Some(1));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let mut child = cli()
+            .args(flags)
+            .args(["self-test", "--worker", "fixture"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(child.try_wait().unwrap().is_none());
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("self-test socket: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        assert_eq!(request, "POST /self-test/run?worker=fixture&timeout=300\n");
+        let reply = serde_json::json!({
+            "run":{"id":42,"run_type":"manual","started_at":"a","completed_at":"b",
+                "workers_tested":1,"workers_passed":1,"workers_failed":0,"duration_ms":7},
+            "results":[{"run_id":42,"worker_id":"fixture","passed":true}]
+        });
+        writeln!(stream, "{reply}").unwrap();
+        drop(stream);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let mut text = String::from_utf8(out.stdout).unwrap();
+        if format == "toon" {
+            text = toon_rust::toon_to_json(&text).unwrap();
+        }
+        let report = serde_json::from_str(&text).unwrap();
+        assert!(valid_envelope(&report, "self-test"));
+        assert_eq!(report["data"]["run"], reply["run"]);
+        assert_eq!(report["data"]["results"][0]["worker_id"], "fixture");
+        validator.validate(&report).unwrap();
+        assert!(!validator.is_valid(&reply));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_envelope_contract_refuses_full_stdout() {
+    let home = rch_common::testing::short_socket_dir();
+    for args in [
+        "doctor --runbook RCH-R002",
+        "completions status",
+        "completions install bash --dry-run",
+        "completions uninstall bash --dry-run",
+        "self-test --smoke --dry-run",
+        "self-test --load --dry-run",
+        "dashboard --dump-state --mock-data",
+        "--schema status",
+    ] {
+        for format in ["--json", "--format toon"] {
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+                .env_clear()
+                .env("HOME", home.path())
+                .env("RCH_SOCKET_PATH", home.path().join("absent.sock"))
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .current_dir(home.path())
+                .args(format.split_whitespace())
+                .args(args.split_whitespace())
+                .stdout(full)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args} {format}: {err}");
+            assert!(
+                err.contains("could not be delivered") && !err.contains("panicked"),
+                "{args} {format}: {err}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5324,6 +5513,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             .env("RCH_STATE_HOME", &state_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
             .env("RCH_SOCKET_PATH", home.join("unavailable.sock"))
+            .env("RCH_NO_UPDATE_CHECK", "1")
             .env("RABS_STATE_DIR", home.join("rabs"))
             .env("NO_COLOR", "1")
             .current_dir(home);
@@ -5346,10 +5536,9 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             assert!(!commands.is_empty() && !validator.is_valid(&json!({"success":true})));
         }
     }
-    for name in [
-        "status", "check", "jobs", "queue", "admit", "gc", "cache", "fleet", "shim", "agents",
-        "self-test", "doctor", "footprints", "speedscore", "update", "cancel", "completions", "init",
-    ] {
+    let required = "status check jobs queue admit gc cache fleet shim agents self-test doctor \
+                    footprints speedscore update cancel completions init";
+    for name in required.split_whitespace() {
         assert!(groups.contains(name), "missing schema for {name}");
     }
 
@@ -5364,16 +5553,32 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             (path.as_str(), contract)
         })
         .collect::<Vec<_>>();
+    use Outcome::{Failure, Success};
     for (path, command, args, outcome) in [
-        ("self-test", "self-test", "--soak --dry-run", Outcome::Success),
-        ("self-test", "self-test", "--load --dry-run", Outcome::Success),
-        ("self-test", "self-test", "--load", Outcome::Failure),
-        ("self-test", "self-test", "--worker missing", Outcome::Failure),
-        ("doctor", "doctor.runbook.list", "--runbook-list", Outcome::Success),
-        ("doctor", "doctor runbook", "--runbook RCH-R000", Outcome::Failure),
-        ("completions install", "completions install", "", Outcome::Failure),
+        (
+            "self-test",
+            "self-test",
+            "--smoke --soak --dry-run",
+            Success,
+        ),
+        ("self-test", "self-test", "--load --dry-run", Success),
+        ("self-test", "self-test", "--load", Failure),
+        ("self-test", "self-test", "--dry-run", Failure),
+        ("self-test", "self-test", "--worker missing", Failure),
+        ("doctor", "doctor.runbook.list", "--runbook-list", Success),
+        ("doctor", "doctor runbook", "--runbook RCH-R000", Failure),
+        ("agents status", "agents list", "", Success),
+        ("web", "web", "--no-open", Failure),
+        ("completions install", "completions install", "", Failure),
     ] {
-        cases.push((path, ApiResponseEnvelope { command, args: Some(args), outcome }));
+        cases.push((
+            path,
+            ApiResponseEnvelope {
+                command,
+                args: Some(args),
+                outcome,
+            },
+        ));
     }
     let mut failures = Vec::new();
     for (path, contract) in cases {
@@ -5381,7 +5586,10 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             ApiResponseEnvelope { args: None, .. } | InteractiveOnly => continue,
             ApiResponseEnvelope { args: Some(a), .. } | DocumentedCustomEnvelope(a) => a,
         };
-        let args = path.split_whitespace().chain(extra.split_whitespace()).collect::<Vec<_>>();
+        let args = path
+            .split_whitespace()
+            .chain(extra.split_whitespace())
+            .collect::<Vec<_>>();
         let schema = if groups.contains(args[0]) && matches!(contract, ApiResponseEnvelope { .. }) {
             let mut query = vec!["--schema"];
             query.extend_from_slice(&args);
@@ -5413,19 +5621,27 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             };
             let doc = parsed.as_ref().unwrap_or(&Value::Null);
             let (valid, exit_ok) = match contract {
-                ApiResponseEnvelope { command, outcome, .. } => {
+                ApiResponseEnvelope {
+                    command, outcome, ..
+                } => {
                     let exit_ok = match outcome {
                         Outcome::Success => output.status.success() && doc["success"] == true,
-                        Outcome::Failure => output.status.code() == Some(1) && doc["success"] == false,
+                        Outcome::Failure => {
+                            output.status.code() == Some(1) && doc["success"] == false
+                        }
                         Outcome::Report => matches!(output.status.code(), Some(0..=2)),
                     };
                     (valid_envelope(doc, command), exit_ok)
                 }
                 DocumentedCustomEnvelope(_) => (
                     match path {
-                        "dashboard" => doc["schema_version"] == 2 && doc.get("api_version").is_none(),
+                        "dashboard" => {
+                            doc["schema_version"] == 2 && doc.get("api_version").is_none()
+                        }
                         "exec" => stdout == "passthrough",
-                        "completions generate" => stdout.contains("complete") && stdout.contains("rch"),
+                        "completions generate" => {
+                            stdout.contains("complete") && stdout.contains("rch")
+                        }
                         _ => unreachable!(),
                     },
                     output.status.success(),
@@ -5433,11 +5649,14 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                 InteractiveOnly => unreachable!(),
             };
             let schema_error = schema.as_ref().and_then(|v| v.validate(doc).err());
-            eprintln!("{}", json!({
-                "subcommand": args.join(" "), "format": format, "exit_code": output.status.code(),
-                "envelope_valid":valid, "schema_valid":schema.as_ref().map(|_| schema_error.is_none()),
-                "elapsed_ms":start.elapsed().as_millis(),
-            }));
+            eprintln!(
+                "{}",
+                json!({
+                    "subcommand": args.join(" "), "format": format, "exit_code": output.status.code(),
+                    "envelope_valid":valid, "schema_valid":schema.as_ref().map(|_| schema_error.is_none()),
+                    "elapsed_ms":start.elapsed().as_millis(),
+                })
+            );
             if !valid || !exit_ok || schema_error.is_some() {
                 failures.push(format!(
                     "{args:?} {format} exit={} schema={schema_error:?} stdout={:.320} stderr={:.320}",

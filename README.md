@@ -281,7 +281,7 @@ separate ownership contract and are refused.
 Agent Shell / Claude Code
         |
         v
-PreToolUse Hook -> rch (classifier + hook protocol)
+PreToolUse Hook -> rch-hook (classify + rewrite) -> rch exec
         |
         v
       rchd (daemon)
@@ -297,16 +297,19 @@ Remote workers (rch-wkr)
       - report capabilities/health/telemetry
 ```
 
-Workspace crates:
+The [workspace](Cargo.toml) contains six RCH crates and twelve crates for
+the optional RABS compiler sidecar.
 
-- `rch/`: Hook + primary CLI
-- `rchd/`: Local daemon + scheduling/reliability APIs
-- `rch-wkr/`: Worker execution/caching agent
-- `rch-common/`: Shared protocol/types/patterns/UI foundations
-- `rch-telemetry/`: Telemetry collection/storage integration
-- [`rch-hook/`](rch-hook/src/main.rs) reads the hook event and hands an eligible command back to the agent as a rewrite.
-- [`rabs-wrap/`](rabs-wrap/src/main.rs) and [`rabsd/`](rabsd/src/coord/live.rs) handle optional compiler-level reuse on a Linux worker.
-- [`rabs-cas/`](rabs-cas/src/metadata_store.rs) maintains the content-addressed store, including object locations, pins and publication records.
+| Responsibility | Crates |
+|---|---|
+| Read hook events, rewrite eligible commands and run the transfer pipeline | [`rch-hook`](rch-hook/src/main.rs), [`rch`](rch/src/main.rs) |
+| Schedule builds and execute them on workers | `rchd`, `rch-wkr` |
+| Share protocol types, classification rules and telemetry | `rch-common`, `rch-telemetry` |
+| Capture compiler actions and derive keys | `rabs-protocol`, `rabs-action`, `rabs-key` |
+| Store objects and publication records, isolate execution | [`rabs-cas`](rabs-cas/src/metadata_store.rs), `rabs-sandbox` |
+| Wrap compiler invocations and provide native Cargo clients | [`rabs-wrap`](rabs-wrap/src/main.rs), [`rabs-cli`](rabs-cli/src/cargo_subcommand.rs) |
+| Schedule actions, replay traces and integrate the runtime | `rabs-scheduler`, `rabs-replay`, `rabs-asupersync` |
+| Coordinate compiler reuse and run sidecar operations on workers | [`rabsd`](rabsd/src/coord/live.rs), `rabs-wkr` |
 
 ### Following one Cargo command
 
@@ -523,35 +526,20 @@ Run the worker build on a host targeting the worker's OS and architecture.
 
 ```bash
 cargo build --locked --profile wrapper-release -p rch --bin rch
-cargo build --locked --profile wrapper-release -p rch-hook --bin rch-hook
+cargo build --locked --profile hook-release -p rch-hook --bin rch-hook
 cargo build --locked --profile daemon-release -p rchd -p rch-wkr --bin rchd --bin rch-wkr
 ```
 
-With Cargo's default target directory, look for `rch` and `rch-hook` under
-`target/wrapper-release/` and the daemon and worker under
+With Cargo's default target directory, look for `rch` under
+`target/wrapper-release/`, `rch-hook` under `target/hook-release/` and the daemon and worker under
 `target/daemon-release/`. Put the dispatcher frontends side by side. Separate
 Cargo invocations keep the full CLI's UI dependencies out of the synchronous
 frontend. The wrapper profile favors small binaries and allows panic
 unwinding for containment. The daemon profile favors sustained throughput
 and retains symbols for diagnosing failures.
 
-<details>
-<summary>Ordinary Cargo release layout for a two-binary build</summary>
-
-The generic release profile aborts on panic and this example omits the
-dedicated hook and worker. Use the split profiles above for deployment.
-The copy commands assume an existing `~/.local/bin` and will replace
-same-named executables there.
-
-```bash
-git clone https://github.com/Dicklesworthstone/remote_compilation_helper.git
-cd remote_compilation_helper
-cargo build --release
-cp target/release/rch ~/.local/bin/
-cp target/release/rchd ~/.local/bin/
-```
-
-</details>
+The generic `--release` profile aborts on panic. Use the split profiles
+above for deployment so the frontend can contain failures.
 
 ### Source Build Note
 
@@ -564,10 +552,9 @@ Cargo to fetch missing sources.
 
 **Terminal UI and output libraries.**
 
-All dependencies — including the FrankenTUI (`ftui-*`), `rich_rust`, and TOON
-(`tru`) crates — resolve from crates.io, so a clean `git clone && cargo build`
-builds on any machine with no special directory layout or pre-cloned
-dependency tree required.
+FrankenTUI (`ftui-*`), `rich_rust` and TOON (`tru`) resolve from crates.io.
+Cargo fetches the pinned runtime sources separately from Git. A clean
+checkout needs no sibling repositories.
 
 ### rsync Requirement (macOS note)
 
@@ -647,11 +634,9 @@ Running `rch hook install` upgrades ordinary legacy `rch` hook entries while
 preserving custom arguments and other tools' hooks. An installation without an
 executable sibling `rch-hook` continues to use `rch`.
 
-Dispatcher source installs build both frontends with `wrapper-release`
-(including panic unwinding), using separate Cargo invocations so the CLI's UI
-features do not enter the lean frontend. For direct builds, run
-`cargo build --profile wrapper-release -p rch` followed by
-`cargo build --profile wrapper-release -p rch-hook`. The core DSR archive recipe is
+Dispatcher source installs build `rch` with `wrapper-release` and `rch-hook`
+with `hook-release`. Both allow panic unwinding. Separate Cargo invocations
+keep the CLI's UI features out of the lean frontend. The core DSR archive recipe is
 [`packaging/dsr-split-profile.toml`](packaging/dsr-split-profile.toml); it packages
 `rch`, `rch-hook`, `rchd`, and `rch-wkr` from their respective profiles.
 
@@ -825,8 +810,7 @@ The `rabs-cli` crate provides a native Rust `cargo-rabs` executable for Cargo's
 standard `cargo rabs` subcommand. It supports local cache preparation, strict
 or attach-only daemon setup, RCH dispatch, canonical profiles and retained-result
 recovery through the existing native owners. See the [native Cargo subcommand
-installation and usage](docs/rabs-canonical-cargo.md#native-cargo-subcommand);
-the legacy bundle installer still selects the script launcher.
+installation and usage](docs/rabs-canonical-cargo.md#native-cargo-subcommand).
 
 The `cargo rabs` examples below assume that Cargo finds the **native**
 `cargo-rabs` on `PATH`, as installed by `install.sh --with-rabs`.
@@ -1596,11 +1580,10 @@ mode rather than fabricate diagnostic parity.
 
 Use the exit status together with the record binding. This route does not
 provide native Windows delivery, an installer transaction, a source-content
-receipt, or performance qualification. `scripts/e2e_cargo_json_stdout.py` checks
-the actual shim, retained producer bytes, both real native binaries, cached
-delivery, completed same-id stdout recovery, a broken stdout pipe, and a genuine
-Cargo target-selection failure against an externally
-admitted source and artifact root. No test result is implied by this description.
+receipt, or performance qualification. The Rust tests in
+[Cargo output contracts](rch/src/hook/cargo_output_contract.rs) cover delivery
+of named examples. The [retrieval tests](rch/src/hook/retrieval_recovery.rs)
+exercise retained Cargo JSON and terminal recovery outside the original stage.
 Wrapper-loss, pending recovery, cancellation, full installers, native Windows,
 and same-invocation live-incumbent/A/A performance acceptance remain open.
 
@@ -2320,8 +2303,9 @@ rch --schema completions status # schema lookup does not run the command
 `self-test` report under `data`, including `data.events` and `data.log_path`
 for smoke runs. A failed load check can carry both `error` and a diagnostic
 report in `data`. For `doctor --runbook RCH-R002`, read `data.markdown`.
-Unattended `init` requires `--yes` and stops before contacting an example
-worker. Replace that entry in `workers.toml` before rerunning setup.
+Unattended `init` requires `--yes` and operates only on configured workers.
+On the first run it writes the templates and stops before contacting the
+example worker. Replace that entry in `workers.toml` before rerunning setup.
 
 The `response_schema_commands` field in `rch capabilities --json` identifies
 groups that publish the full response schema. Older schemas such as

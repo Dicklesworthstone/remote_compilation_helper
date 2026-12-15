@@ -121,7 +121,8 @@ RULE 1 applies, so list it for JE with the exact `git rm` command instead of del
 
 ## Toolchain: Rust & Cargo
 
-We only use **Cargo** in this project, NEVER any other package manager.
+Use **Cargo exclusively for Rust crates**. The separate web projects use npm in
+`dashboard/` and Bun in `site/`. Keep their lockfiles separate.
 
 - **Edition:** Rust 2024 (nightly required — see `rust-toolchain.toml`)
 - **Dependency versions:** Explicit versions for stability
@@ -160,7 +161,7 @@ The workspace defines four release profiles in root `Cargo.toml`:
 
 - `[profile.release]` — size-optimized (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 - `[profile.wrapper-release]` — used for `rch`, `rch-hook`, and `rabs-wrap` (`opt-level = "z"`, `lto = true`, `panic = "unwind"`, `strip = true`; `panic = "unwind"` is non-negotiable for containment).
-- `[profile.hook-release]` — `wrapper-release` under its own name, with no overrides, used only for the `rch-hook` in DSR release archives: DSR runs one Cargo invocation per profile, and a separate profile keeps the frontend from inheriting `rch`'s unified features.
+- `[profile.hook-release]` — inherits `wrapper-release` with no overrides. The source installer and DSR build `rch-hook` separately to keep the frontend from inheriting `rch`'s unified features.
 - `[profile.daemon-release]` — used for `rchd`, `rch-wkr`, `rabsd`, and `rabs-wkr` (`opt-level = 3`, `lto = "thin"`, `panic = "unwind"`, `strip = false` so crashpacks stay debuggable).
 
 ```toml
@@ -251,10 +252,16 @@ cargo test --workspace -- --nocapture
 
 # Run tests for a specific crate
 cargo test -p rch
+cargo test -p rch-hook
 cargo test -p rchd
 cargo test -p rch-common
 cargo test -p rch-wkr
 cargo test -p rch-telemetry
+
+# Test the optional compiler sidecar and its native clients
+cargo test -p rabs-protocol -p rabs-action -p rabs-key -p rabs-cas
+cargo test -p rabs-sandbox -p rabs-scheduler -p rabs-replay -p rabs-asupersync
+cargo test -p rabs-wrap -p rabs-cli -p rabsd -p rabs-wkr
 
 # Run tests with all features enabled
 cargo test --workspace --all-features
@@ -264,7 +271,7 @@ cargo test --workspace --all-features
 
 ```bash
 # Test command classification
-cargo test -p rch classify
+cargo test -p rch-common classify
 
 # Test worker selection
 cargo test -p rchd selection
@@ -285,10 +292,16 @@ RCH_MOCK_SSH=1 ./scripts/e2e_test.sh
 | Crate | Focus Areas |
 |-------|-------------|
 | `rch` | Hook protocol, command classification, transfer pipeline, exit code handling |
+| `rch-hook` | Synchronous hook frontend, fast pass-through and rewrites |
 | `rchd` | Worker state management, selection algorithm, SSH pool, daemon communication |
 | `rch-wkr` | Remote executor, cache management |
 | `rch-common` | Shared types, protocol parsing, pattern matching, UI components |
 | `rch-telemetry` | OpenTelemetry integration, metrics collection |
+| `rabs-protocol`, `rabs-action`, `rabs-key` | Wire contracts, compiler action capture, key identity |
+| `rabs-cas`, `rabs-sandbox` | Object storage, metadata, input and output isolation |
+| `rabs-scheduler`, `rabs-replay`, `rabs-asupersync` | Scheduling, replay evidence, runtime integration |
+| `rabs-wrap`, `rabs-cli` | Compiler wrapper, native Cargo and recovery clients |
+| `rabsd`, `rabs-wkr` | Coordinator state and worker execution |
 | `tests/` (workspace) | True end-to-end tests with fixtures (hello_world, rust_workspace, failing_tests, etc.) |
 
 ---
@@ -363,7 +376,8 @@ remote_compilation_helper/
 
 | Crate | Key Files | Purpose |
 |-------|-----------|---------|
-| `rch` | `src/main.rs` | Hook entry point |
+| `rch-hook` | `src/main.rs` | Synchronous PreToolUse frontend |
+| `rch` | `src/main.rs` | CLI dispatch and full hook entry point |
 | `rch` | `src/hook.rs`, `src/hook/` | Claude Code hook protocol, execution pipeline, retrieval/recovery |
 | `rch` | `src/transfer.rs` | Code transfer pipeline (rsync + zstd) |
 | `rchd` | `src/main.rs` | Daemon entry point |
@@ -378,8 +392,20 @@ remote_compilation_helper/
 | `rch-common` | `src/ssh.rs` | Shared SSH connection pool (`SshPool`) |
 | `rch-common` | `src/ui/` | UI module (context, display, error, icons, theme, progress) |
 | `rch-telemetry` | `src/` | OpenTelemetry + Prometheus metrics |
-| `~/.config/rch/config.toml` | User configuration |
-| `~/.config/rch/workers.toml` | Worker definitions |
+| `rabs-protocol` | `src/lib.rs` | Sidecar protocol and identities |
+| `rabs-action` | `src/lib.rs` | Compiler action capture |
+| `rabs-key` | `src/lib.rs` | Action keys and miss explanations |
+| `rabs-cas` | `src/metadata_store.rs` | Object and publication metadata |
+| `rabs-sandbox` | `src/lib.rs` | Execution isolation |
+| `rabs-scheduler` | `src/lib.rs` | Action scheduling |
+| `rabs-replay` | `src/main.rs` | Trace replay |
+| `rabs-asupersync` | `src/lib.rs` | Runtime integration |
+| `rabs-wrap` | `src/main.rs` | Compiler wrapper |
+| `rabs-cli` | `src/cargo_subcommand.rs`, `src/cargo_main.rs`, `src/main.rs` | Cargo clients and recovery |
+| `rabsd` | `src/main.rs`, `src/coord/live.rs` | Coordinator |
+| `rabs-wkr` | `src/main.rs` | Sidecar worker |
+| User | `~/.config/rch/config.toml` | User configuration |
+| User | `~/.config/rch/workers.toml` | Worker definitions |
 
 ### Core Concepts
 
@@ -388,25 +414,30 @@ remote_compilation_helper/
 RCH must identify compilation commands with high precision:
 
 **Supported Commands:**
-- Rust: `cargo build`, `cargo test`, `cargo run`, `cargo check`, `rustc`
-- Bun/TypeScript: `bun test`, `bun typecheck`
-- C/C++: `gcc`, `g++`, `clang`, `clang++`
-- Build systems: `make`, `cmake --build`, `ninja`
+- Rust includes `cargo build`, `cargo test`, `cargo run`, `cargo check`, `cargo clippy`,
+  `cargo doc`, `cargo nextest run`, `cargo bench` and `rustc`.
+- JavaScript and TypeScript include `bun test`, `bun typecheck` and supported `tsc` checks.
+- Go includes `go build`, `go test` and `go vet`.
+- C and C++ include `gcc`, `g++`, `clang` and `clang++`.
+- Build systems include `make`, `cmake --build`, `ninja`, `meson compile` and `nix build`.
 
 **Commands NOT Intercepted (run locally):**
 - Bun package management: `bun install`, `bun add`, `bun remove`, `bun link`
 - Bun execution: `bun run`, `bun build`, `bun dev`, `bun repl`
 - Bun package runner: `bun x` / `bunx` (like npx)
 - Watch modes: `bun test --watch`, `bun typecheck --watch`
-- Piped/redirected/backgrounded commands
+- Complex pipelines, redirects and background jobs outside the supported wrapper and suffix rules
 
 **Rationale for Bun Interception:**
 Bun's `test` and `typecheck` commands are CPU-intensive operations (running tests, type-checking large codebases) that benefit from remote execution, similar to `cargo test` and `cargo check`. Package management and dev servers must run locally because they modify `node_modules/` or bind to local ports.
 
-**Pattern Matching Strategy:**
-1. Quick keyword filter (SIMD-accelerated)
-2. Full regex classification
-3. Context extraction (working dir, project root, flags)
+**Five classification tiers in `rch-common/src/patterns.rs`**
+
+0. Reject empty commands and non-command input. Recognize supported compound forms, wrappers and benign suffixes before checking shell structure.
+1. Reject unsafe shell structures.
+2. Use the SIMD keyword filter to discard unrelated commands.
+3. Exclude known negative patterns.
+4. Classify the remaining candidates by tool, arguments and confidence.
 
 #### Classification Details: cargo test
 
@@ -442,7 +473,9 @@ All non-zero exits deny local re-execution (correct behavior—re-running won't 
 
 #### 2. Worker Fleet Management
 
-Workers are remote Linux machines with:
+Worker selection accounts for Linux, Darwin and Windows. Use
+`rch workers capabilities` to check a worker's actual tools and platform.
+A typical Linux worker has the following prerequisites.
 - Passwordless SSH access via key
 - Rust nightly toolchain
 - GCC/Clang installed
@@ -653,13 +686,13 @@ Key principles:
 
 - **Fail-open philosophy** — if anything times out or errors, allow local execution rather than blocking
 - **SIMD-accelerated keyword filter** using `memchr` for sub-millisecond command classification
-- **Two-phase classification** — quick keyword filter first, then full regex only for candidates
+- **Five-tier classification** — reject empty or unsafe input, filter keywords, check exclusions and classify candidates
 - **Unix socket daemon communication** — minimal latency for hook → daemon IPC
 - **rsync + zstd transfer pipeline** — incremental sync with compression for fast code transfer
 - **Structured tracing** throughout — every operation emits spans with latency and context
 - **Context-aware output** — automatic detection of hook/machine/interactive/plain modes
 - **Stream separation** — stdout for data, stderr for diagnostics (Unix convention)
-- **Size-optimized release builds** — `opt-level = "z"` + `panic = "abort"` for lean distribution binary
+- **Split release builds** — `wrapper-release`, `hook-release` and `daemon-release` all use `panic = "unwind"` for containment. The generic `release` profile aborts on panic.
 
 ---
 
@@ -897,7 +930,7 @@ Parse: `file:line:col` → location | 💡 → how to fix | Exit 0/1 → pass/fa
 
 ## RCH — Remote Compilation Helper
 
-RCH offloads `cargo build`, `cargo test`, `cargo clippy`, and other compilation commands to a fleet of remote workers (`rch workers list`) instead of building locally. This prevents compilation storms from overwhelming csd when many agents run simultaneously.
+RCH offloads `cargo build`, `cargo test`, `cargo clippy` and other compilation commands to remote workers (`rch workers list`). This keeps simultaneous builds from overwhelming the dispatcher.
 
 **RCH is installed at `~/.local/bin/rch` and is hooked into Claude Code's PreToolUse automatically.** Most of the time you don't need to do anything if you are Claude Code — builds are intercepted and offloaded transparently.
 
@@ -981,7 +1014,7 @@ rg -l -t rust 'unwrap\(' | xargs ast-grep run -l Rust -p '$X.unwrap()' --json
 
 ```
 mcp__morph-mcp__warp_grep(
-  repoPath: "/dp/remote_compilation_helper",
+  repoPath: "/data/projects/remote_compilation_helper",
   query: "How does the transfer pipeline work?"
 )
 ```
@@ -1110,7 +1143,7 @@ You constantly bother me and stop working with concerned questions that look sim
 ```
 Unexpected changes (need guidance)
 
-- Working tree still shows edits I did not make in Cargo.toml, Cargo.lock, rch/src/classify.rs, rchd/src/workers.rs. Please advise whether to keep/commit/revert these before any further work. I did not touch them.
+- Working tree still shows edits I did not make in Cargo.toml, Cargo.lock, rch-common/src/patterns.rs, rchd/src/workers.rs. Please advise whether to keep/commit/revert these before any further work. I did not touch them.
 
 Next steps (pick one)
 

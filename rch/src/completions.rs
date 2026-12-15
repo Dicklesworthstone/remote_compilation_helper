@@ -415,6 +415,12 @@ mod tests {
                 }
                 let report: serde_json::Value = serde_json::from_str(&json).unwrap();
                 assert_eq!(report["command"], format!("completions {action}"));
+                let schema =
+                    crate::envelope_schema(report["command"].as_str().unwrap(), None).unwrap();
+                jsonschema::validator_for(&schema)
+                    .unwrap()
+                    .validate(&report)
+                    .unwrap();
                 assert_eq!(report["success"], true);
                 let data = &report["data"];
                 if action == "status" {
