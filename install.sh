@@ -480,7 +480,7 @@ detect_platform() {
 
     TARGET="${os}-${arch}"
 
-    # Map to release target triples used by GitHub Actions artifacts.
+    # Map to release target triples used by DSR.
     # RELEASE_TARGETS is an ordered candidate list: the download step tries each
     # in turn and uses the first asset that actually exists in the release. This
     # matters for linux-x86_64, where the preferred fully-static -musl asset is
@@ -494,7 +494,13 @@ detect_platform() {
         linux-aarch64)  RELEASE_TARGETS=("aarch64-unknown-linux-gnu") ;;
         darwin-x86_64)  RELEASE_TARGETS=("x86_64-apple-darwin") ;;
         darwin-aarch64) RELEASE_TARGETS=("aarch64-apple-darwin") ;;
-        windows-x86_64) RELEASE_TARGETS=("x86_64-pc-windows-msvc"); RELEASE_ARCHIVE_EXT="zip" ;;
+        windows-x86_64)
+            [[ "$MODE" == "worker" ]] || die "Windows supports only the rch-wkr worker. Use --worker or install the dispatcher on Linux or macOS."
+            WORKER_BIN=rch-wkr.exe
+            RELEASE_TARGETS=("x86_64-pc-windows-msvc")
+            RELEASE_ARCHIVE_EXT="zip"
+            ;;
+        windows-*) die "Windows workers require x86_64" ;;
     esac
     if [[ ${#RELEASE_TARGETS[@]} -eq 0 ]]; then
         RELEASE_TARGETS=("$TARGET")
@@ -792,7 +798,9 @@ validate_split_binaries() {
     fi
     for binary in "${binaries[@]}"; do
         profile=daemon-release
-        if [[ "$binary" == "$HOOK_BIN" || "$binary" == "$HOOK_FRONTEND_BIN" ]]; then
+        if [[ "$binary" == "$HOOK_FRONTEND_BIN" ]]; then
+            profile=hook-release
+        elif [[ "$binary" == "$HOOK_BIN" ]]; then
             profile=wrapper-release
         fi
         source_path="$TARGET_DIR/$profile/$binary"
@@ -888,8 +896,8 @@ build_hook_frontend() {
     [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" && "$MODE" != "worker" ]] || return 0
     # A separate Cargo invocation prevents the CLI's rich-ui/miette features
     # from being unified into the dedicated frontend's qualified dependency set.
-    info "Building lightweight rch-hook (wrapper-release profile)..."
-    if ! cargo build --locked --profile wrapper-release -p rch-hook --bin rch-hook \
+    info "Building lightweight rch-hook (hook-release profile)..."
+    if ! cargo build --locked --profile hook-release -p rch-hook --bin rch-hook \
         --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST"; then
         error "RCH hook build failed; existing binaries were not replaced"
         return 1
@@ -912,6 +920,17 @@ build_rabs_toolset() {
         die "Requested RABS daemon/worker build failed; installation stopped"
     fi
     install_rabs_toolset "$TARGET_DIR/wrapper-release/rabs-install" --from-build "$TARGET_DIR"
+}
+
+build_windows_worker() {
+    if [[ "$MODE" != "worker" || "$SOURCE_BUILD_HOST" != x86_64-pc-windows-* ]]; then
+        error "Windows source installation requires --worker and a native x86_64 Windows Rust toolchain"
+        return 1
+    fi
+    cargo build --locked --profile daemon-release -p rch-wkr --bin rch-wkr \
+        --target-dir "$SOURCE_BUILD_TARGET_DIR" --target "$SOURCE_BUILD_HOST" || return 1
+    validate_split_binaries || return 1
+    install_split_binary "$WORKER_BIN" "daemon-release" required
 }
 
 build_from_source() {
@@ -940,6 +959,10 @@ build_from_source() {
     # symbols retained for crashpacks). RABS is built only when requested and
     # its complete generation must install successfully before reporting success.
     configure_source_build_layout "$project_dir" || return 1
+    if [[ "$WORKER_BIN" == rch-wkr.exe ]]; then
+        build_windows_worker
+        return $?
+    fi
 
     if $USE_GUM; then
         if ! spin "Building rch (wrapper-release profile)..." cargo build --locked --profile wrapper-release -p rch --bin rch \
@@ -981,7 +1004,7 @@ build_from_source() {
         install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
         install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
         if [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" ]]; then
-            install_split_binary "$HOOK_FRONTEND_BIN" "wrapper-release" required || return 1
+            install_split_binary "$HOOK_FRONTEND_BIN" "hook-release" required || return 1
         fi
     fi
 
@@ -1203,6 +1226,10 @@ clone_and_build_from_source() {
 
     # A021 split profiles (see build_from_source for rationale).
     configure_source_build_layout "$TEMP_DIR/rch" || return 1
+    if [[ "$WORKER_BIN" == rch-wkr.exe ]]; then
+        build_windows_worker
+        return $?
+    fi
 
     if $USE_GUM; then
         if ! spin "Building rch (wrapper-release profile; this may take a few minutes)..." cargo build --locked --profile wrapper-release -p rch --bin rch \
@@ -1237,7 +1264,7 @@ clone_and_build_from_source() {
         install_split_binary "$WORKER_BIN" "daemon-release" required || return 1
         install_split_binary "$HOOK_BIN" "wrapper-release" required || return 1
         if [[ "$SOURCE_HAS_HOOK_FRONTEND" == "true" ]]; then
-            install_split_binary "$HOOK_FRONTEND_BIN" "wrapper-release" required || return 1
+            install_split_binary "$HOOK_FRONTEND_BIN" "hook-release" required || return 1
         fi
     fi
 
@@ -1637,48 +1664,6 @@ verify_minisign_signature() {
     rm -f "$sig_file"
     success "Minisign signature verified (key ${RELEASE_MINISIGN_KEY_ID})"
     return 0
-}
-
-verify_sigstore_bundle() {
-    local file="$1"
-    local artifact_url="$2"
-
-    # Check if cosign is available
-    if ! command_exists cosign; then
-        warn "cosign not found; skipping Sigstore signature verification"
-        info "Install cosign for enhanced security: https://docs.sigstore.dev/cosign/installation/"
-        return 0
-    fi
-
-    local bundle_url="${artifact_url}.sigstore.json"
-    local bundle_file="${file}.sigstore.json"
-    # Pinned identity and OIDC issuer matching rch/src/update/verify.rs (never wildcards).
-    local expected_identity='^https://github\.com/Dicklesworthstone/remote_compilation_helper/\.github/workflows/release\.yml@refs/.*$'
-    local expected_issuer='https://token.actions.githubusercontent.com'
-
-    info "Downloading Sigstore bundle..."
-    if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$bundle_url" -o "$bundle_file" 2>/dev/null; then
-        warn "Could not download Sigstore bundle; skipping signature verification"
-        return 0
-    fi
-
-    info "Verifying Sigstore signature..."
-    local verify_err=""
-    if verify_err=$(cosign verify-blob --bundle "$bundle_file" \
-        --certificate-identity-regexp="$expected_identity" \
-        --certificate-oidc-issuer="$expected_issuer" \
-        "$file" 2>&1); then
-        success "Sigstore signature verified"
-        rm -f "$bundle_file"
-        return 0
-    else
-        error "Sigstore signature verification failed!"
-        if [[ -n "$verify_err" ]]; then
-            error "  cosign: $verify_err"
-        fi
-        rm -f "$bundle_file"
-        return 1
-    fi
 }
 
 # ============================================================================
@@ -3029,7 +3014,7 @@ detect_agents() {
     local rch_bin="$INSTALL_DIR/$HOOK_BIN"
     if [[ -x "$rch_bin" ]]; then
         local detect_output=""
-        if detect_output=$("$rch_bin" agents detect 2>&1); then
+        if detect_output=$("$rch_bin" agents list 2>&1); then
             [[ -n "$detect_output" ]] && echo "$detect_output"
             restore_errexit
             return 0
@@ -3240,8 +3225,13 @@ print_summary() {
     else
         echo "  📦 Installed:"
         echo "      • rch      (hook CLI)"
+        if [[ -x "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+            echo "      • rch-hook (hook frontend)"
+        fi
         echo "      • rchd     (daemon)"
-        echo "      • rch-wkr  (worker)"
+        if [[ -x "$INSTALL_DIR/$WORKER_BIN" ]]; then
+            echo "      • rch-wkr  (worker)"
+        fi
         echo ""
 
         if [[ "${ENABLE_SERVICE:-true}" == "true" ]] && [[ "${NO_SERVICE:-}" != "true" ]]; then
