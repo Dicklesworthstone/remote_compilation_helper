@@ -278,7 +278,7 @@ fn build_reaper_settles_sibling_and_nested_groups() {
     let mut unrelated = Command::new("setsid");
     unrelated.args(["/bin/sleep", "60"]);
     let mut unrelated = Running::new(unrelated);
-    for mode in ["deadline", "term", "kill"] {
+    for mode in ["deadline", "term", "kill", "paused"] {
         let root = tempfile::tempdir().unwrap().keep();
         let record = root.join("42.pgid");
         let mut launch = Command::new("/bin/sh");
@@ -287,7 +287,7 @@ fn build_reaper_settles_sibling_and_nested_groups() {
             .env("RCH_WKR_BIN", WORKER)
             .env(ROLE, "payload")
             .args(["-c", "exec setsid \"$@\" 3>&2", "rch-test", WORKER])
-            .args(["scoped-launch", "reap-build", "/bin/sh", "-c"])
+            .args(["scoped-launch", "reap-build", "sh", "-c"])
             .arg(rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT)
             .arg("rch-build")
             .arg(&record)
@@ -322,8 +322,8 @@ fn build_reaper_settles_sibling_and_nested_groups() {
             assert_eq!(group, if role == "payload" { session } else { pid });
             members.push(pid);
         }
-        if mode != "deadline" {
-            let cancel = Command::new("/bin/sh")
+        let cancel = |signal: &str| {
+            Command::new("/bin/sh")
                 .env("RCH_WKR_BIN", WORKER)
                 .arg("-c")
                 .arg(format!(
@@ -332,9 +332,30 @@ fn build_reaper_settles_sibling_and_nested_groups() {
                 ))
                 .arg("rch-test-cancel")
                 .arg(&record)
-                .arg(mode)
+                .arg(signal)
                 .output()
-                .unwrap();
+                .unwrap()
+        };
+        if mode == "paused" {
+            // Hold the subreaper after the recorded group dies. A fresh
+            // canceller must neither certify nor signal the sibling groups
+            // solely because they retain that session ID.
+            let reaper = Pid::from_child(&job.child);
+            rustix::process::kill_process(reaper, Signal::STOP).unwrap();
+            let first = cancel("kill");
+            let retry = cancel("term");
+            let survivors = members[1..].iter().all(|pid| {
+                matches!(
+                    rch_common::process_identity::observe_process(*pid),
+                    rch_common::process_identity::ProcessObservation::Present(_)
+                )
+            });
+            rustix::process::kill_process(reaper, Signal::CONT).unwrap();
+            assert_eq!(first.status.code(), Some(45), "{first:?}");
+            assert_eq!(retry.status.code(), Some(43), "{retry:?}");
+            assert!(survivors, "session membership granted signal authority");
+        } else if mode != "deadline" {
+            let cancel = cancel(mode);
             assert!(cancel.status.success(), "{mode}: {cancel:?}");
             for pid in &members {
                 assert_eq!(

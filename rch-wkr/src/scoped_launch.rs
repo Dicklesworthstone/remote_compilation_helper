@@ -305,15 +305,33 @@ mod unix {
         }
 
         pub(super) fn run(command: &[OsString]) -> io::Result<i32> {
+            // Only interpose on the tracked launcher's shell invocation.
+            // Don't pick an executable from the job or its PATH.
+            if !matches!(command, [sh, option, _, name, ..]
+                if sh == "sh" && option == "-c" && name == "rch-build")
+            {
+                return Err(invalid("expected sh -c SCRIPT rch-build ..."));
+            }
             prepare()?;
             let cancelled = Arc::new(AtomicBool::new(false));
             for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
                 signal_hook::flag::register(signal as i32, Arc::clone(&cancelled))?;
             }
-            let child = Command::new(&command[0]).args(&command[1..]).spawn()?;
+            let child = Command::new("/bin/sh").args(&command[1..]).spawn()?;
             let supervisor = Pid::from_raw(child.id() as i32);
             let mut stop_by = None;
             let status = loop {
+                // Check even during continuous child exits or interruptions.
+                // No other waiter can release the supervisor's PID.
+                if cancelled.load(Ordering::Acquire) {
+                    let deadline = stop_by.get_or_insert_with(|| {
+                        let _ = kill(supervisor, Signal::SIGTERM);
+                        Instant::now() + SETTLE
+                    });
+                    if Instant::now() >= *deadline {
+                        break 255;
+                    }
+                }
                 // Reap adopted zombies during long builds too. Live services
                 // are allowed to outlast a parent until the supervisor exits.
                 match waitpid(None, Some(wait_flags())) {
@@ -322,15 +340,6 @@ mod unix {
                         break 128 + signal as i32;
                     }
                     Ok(WaitStatus::StillAlive) => {
-                        if cancelled.load(Ordering::Acquire) {
-                            let deadline = stop_by.get_or_insert_with(|| {
-                                let _ = kill(supervisor, Signal::SIGTERM);
-                                Instant::now() + SETTLE
-                            });
-                            if Instant::now() >= *deadline {
-                                break 255;
-                            }
-                        }
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     Ok(_) | Err(Errno::EINTR) => {}

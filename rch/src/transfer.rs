@@ -7558,23 +7558,23 @@ exit \"$__rch_disk_status\"; }}"
                 &colored_command,
             );
 
-            // Darwin provides setsid(2), but not setsid(1): the deployed
-            // rch-wkr starts the session and execs. A missing or older rch-wkr
-            // names a command that does not exist, so the setup refusal below
-            // fires; never bypass session creation or the supervisor's witnesses.
+            // Linux needs a subreaper outside the supervised group. Darwin
+            // provides setsid(2), but relies on rch-wkr for the launcher.
+            // Keep the same pre-start refusal on a mixed-version fleet.
             format!(
                 "{locate}case \"$(uname -s)\" in \
 Linux) if rch_wkr_locate && \
-    [ \"$(\"$RCH_WKR\" scoped-launch probe-build-reaper)\" = 'rch-wkr build-reaper v1' ]; then \
+    __rch_reaper=$(\"$RCH_WKR\" scoped-launch probe-build-reaper) && \
+    [ \"$__rch_reaper\" = 'rch-wkr build-reaper v1' ]; then \
     set -- setsid \"$RCH_WKR\" scoped-launch reap-build; else \
     printf '%s\\n' 'RCH: Linux build reaper unavailable; deploy the matching rch-wkr' >&2; \
-    {setup_refusal}; fi;; \
+    set --; fi;; \
 Darwin) if rch_wkr_locate && \"$RCH_WKR\" setsid true 2>/dev/null; \
 then set -- \"$RCH_WKR\" setsid; else \
 printf '%s\\n' 'RCH: this Darwin worker has no rch-wkr setsid launcher; deploy the matching rch-wkr' >&2; \
 set -- rch-wkr-setsid-unavailable; fi;; \
 *) set -- setsid;; esac; \
-if ! command -v \"$1\" >/dev/null 2>&1; then \
+if [ \"$#\" -eq 0 ] || ! command -v \"$1\" >/dev/null 2>&1; then \
 {}; fi; \
 mkdir -p {} && rm -f {} && {launch}",
                 setup_refusal,
@@ -16709,6 +16709,13 @@ Number of files transferred: 42
             (Some(2), "sh -c 'exit 101'", 101, false, 15),
             (None, "sh -c 'exit 137'", 137, false, 15),
             (Some(3), "sleep 20", 137, true, 1),
+            (
+                Some(4),
+                r#"sh -c 'setsid sh -c "echo \$\$ > detached.pid; exec sleep 20" & wait'"#,
+                137,
+                true,
+                1,
+            ),
             (None, "sleep 20", 137, true, 1),
         ]
         .into_iter()
@@ -16730,6 +16737,14 @@ Number of files transferred: 42
             };
             assert_eq!(result.exit_code, status, "case {index}: {result:?}");
             pipeline.ensure_remote_disk_budget(&result).unwrap();
+            if build_id == Some(4) {
+                let pid = std::fs::read_to_string(directory.join("detached.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+                assert!(pid > 1 && !Path::new(&format!("/proc/{pid}")).exists());
+            }
             assert_eq!(
                 result
                     .stderr
@@ -17017,7 +17032,7 @@ Number of files transferred: 42
         // chmod belongs here: the generated command chmods restricted dirs
         // before the setsid capability check, so without it the fixture died
         // at exit 127 and never reached the refusal this test asserts.
-        for tool in ["touch", "mkdir", "rm", "chmod"] {
+        for tool in ["touch", "mkdir", "rm", "chmod", "uname"] {
             std::os::unix::fs::symlink(format!("/bin/{tool}"), bin.join(tool)).unwrap();
         }
         let pipeline = TransferPipeline::new(
@@ -17034,12 +17049,25 @@ Number of files transferred: 42
             ..Default::default()
         });
         let workload = "printf 'started' > workload-started";
-        let unavailable = Command::new("/bin/sh") // ubs:ignore — production command with isolated capability PATH
-            .arg("-c")
-            .arg(pipeline.build_remote_command(workload, None))
+        let script = dir.join("command.sh");
+        std::fs::write(&script, pipeline.build_remote_command(workload, None)).unwrap();
+        let unavailable = Command::new("/bin/sh")
+            .arg(&script)
             .env("PATH", &bin)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
             .output()
             .unwrap();
+        // A successful exit without the capability token cannot authorize a
+        // launch, even with a real setsid and the rest of the tools present.
+        let old_worker = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_WKR_BIN", "/bin/true")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&old_worker.stderr).contains("Linux build reaper unavailable")
+        );
         // Publishing to an absent parent fails after real /proc identity reads,
         // and must give the same pre-workload refusal as a missing capability.
         let unpublished = Command::new("setsid")
@@ -17057,7 +17085,7 @@ Number of files transferred: 42
             .current_dir(&dir)
             .output()
             .unwrap();
-        for output in [unavailable, unpublished] {
+        for output in [unavailable, old_worker, unpublished] {
             let result = CommandResult {
                 exit_code: output.status.code().unwrap(),
                 stdout: String::from_utf8(output.stdout).unwrap(),
