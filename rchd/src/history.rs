@@ -5491,7 +5491,12 @@ mod tests {
             for growth in [5.2, 14.0, 57.0, 20.3] {
                 book.record(&family, growth, now - 3600, false);
             }
-            book.record(&family_footprint_key(project, &cargo), 57.0, now - 3600, false);
+            book.record(
+                &family_footprint_key(project, &cargo),
+                57.0,
+                now - 3600,
+                false,
+            );
             for (command, samples) in [
                 (&binary, &[3.2, 15.0, 4.0][..]),
                 (&fmt, &[5.2][..]),
@@ -5515,7 +5520,11 @@ mod tests {
         let ask = |command: &str| {
             let mut request = warm_test_request(project, command);
             request.job_mode = true;
-            selector.build_disk_budget(&request).unwrap().max_growth_bytes / GIB
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes
+                / GIB
         };
         // Its own 15 GiB high-water, floored at the 16 GiB job prior, + 25%.
         assert_eq!(history.learned_footprint_gib(project, &binary), Some(16.0));
