@@ -15,6 +15,8 @@
 mod app;
 mod event;
 mod state;
+// Retired unwired status helper module (0 production callers; pending RULE 1 removal in bd-znmuo).
+#[cfg(test)]
 pub mod status;
 mod widgets;
 

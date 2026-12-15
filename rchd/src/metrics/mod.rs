@@ -182,17 +182,6 @@ lazy_static! {
         &["direction"]
     ).expect("Failed to create TRANSFER_DURATION metric");
 
-    /// Compression effectiveness ratio (not measured: the hook reports only
-    /// the bytes on the wire, not their uncompressed size).
-    pub static ref TRANSFER_COMPRESSION_RATIO: prometheus::Histogram = prometheus::Histogram::with_opts(
-        HistogramOpts::new(
-            "rch_transfer_compression_ratio",
-            "Compression effectiveness ratio; the hook reports no uncompressed size to compare \
-             with the bytes on the wire, so nothing measures it and this stays empty"
-        )
-        .buckets(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0])
-    ).expect("Failed to create TRANSFER_COMPRESSION_RATIO metric");
-
     // =========================================================================
     // Daemon Metrics
     // =========================================================================
@@ -338,7 +327,6 @@ fn daemon_collectors() -> Vec<Box<dyn prometheus::core::Collector>> {
         Box::new(TRANSFER_BYTES_TOTAL.clone()),
         Box::new(TRANSFER_FILES_TOTAL.clone()),
         Box::new(TRANSFER_DURATION.clone()),
-        Box::new(TRANSFER_COMPRESSION_RATIO.clone()),
         // Daemon metrics
         Box::new(DAEMON_UPTIME.clone()),
         Box::new(DAEMON_INFO.clone()),
@@ -538,11 +526,6 @@ pub fn observe_transfer_duration(direction: &str, duration_secs: f64) {
     TRANSFER_DURATION
         .with_label_values(&[direction])
         .observe(duration_secs);
-}
-
-/// Record compression ratio.
-pub fn observe_compression_ratio(ratio: f64) {
-    TRANSFER_COMPRESSION_RATIO.observe(ratio);
 }
 
 /// Record the upload and download durations a completed build's release reported.
@@ -1032,7 +1015,6 @@ mod tests {
         inc_transfer_bytes(direction, 1_000_000);
         inc_transfer_files(direction, 50);
         observe_transfer_duration(direction, 2.5);
-        observe_compression_ratio(0.65);
 
         let bytes = TRANSFER_BYTES_TOTAL.with_label_values(&[direction]).get();
         let files = TRANSFER_FILES_TOTAL.with_label_values(&[direction]).get();
@@ -1210,12 +1192,9 @@ mod tests {
         }
     }
 
-    // Explicitly allowlisted unmeasured daemon metric families (documented in
-    // module doc comment above; must stay minimal and shrink over time).
-    const KNOWN_UNMEASURED_DAEMON_FAMILIES: &[(&str, &str)] = &[(
-        "rch_transfer_compression_ratio",
-        "hook reports wire bytes without uncompressed size; ratio is unmeasured",
-    )];
+    // Explicitly allowlisted unmeasured daemon metric families (must remain empty:
+    // every registered daemon metric family must have a live production emitter).
+    const KNOWN_UNMEASURED_DAEMON_FAMILIES: &[(&str, &str)] = &[];
 
     // Maps each daemon-registered family to the production emitter symbols
     // verified in non-test `rchd/src/` code outside `metrics/mod.rs`.
@@ -1794,12 +1773,6 @@ mod tests {
         metrics.record_doctor_fix_step("applied");
         metrics.observe_doctor_fix_duration("applied", 0.05);
         metrics.record_doctor_daemon_unreachable();
-        metrics.record_hook_invocation("pass_through");
-        metrics.observe_hook_duration("pass_through", 0.001);
-        metrics.observe_hook_classify_duration("non_compilation", 0.0002);
-        metrics.record_hook_config_cache("hit", "fresh");
-        metrics.record_hook_fail_open("daemon_unreachable");
-        metrics.record_hook_autostart_lock("acquired");
         metrics.observe_request_duration("rchd_api", 0.01);
     }
 
@@ -1975,11 +1948,20 @@ mod tests {
             .map(|mf| mf.name().to_string())
             .collect();
         let cli_err = audit_daemon_metric_families(&full_families, &corpus)
-            .expect_err("guard must reject CLI doctor/hook families in rchd registry");
+            .expect_err("guard must reject CLI doctor families in rchd registry");
         assert_eq!(
             cli_err.len(),
-            12,
-            "expected all 12 zero-producer doctor/hook families to be flagged, got: {cli_err:?}"
+            6,
+            "expected all 6 zero-producer doctor families to be flagged, got: {cli_err:?}"
+        );
+        let planted_hook_err =
+            audit_daemon_metric_families(&["rch_hook_planted_total".to_string()], &corpus)
+                .expect_err("guard must reject any planted rch_hook_* family in rchd registry");
+        assert!(
+            planted_hook_err
+                .iter()
+                .any(|msg| msg.contains("rch_hook_planted_total")),
+            "expected planted rch_hook_* family in failure list, got: {planted_hook_err:?}"
         );
 
         // Case 3: accidentally registering full 17 remediation families instead of daemon 14.
@@ -2095,5 +2077,51 @@ fn prod_not_test() { keep_me_3(); }
         });
         assert_eq!(metrics.artifact_files_count(mode), files_before + 7);
         assert_eq!(metrics.artifact_bytes_count(mode), bytes_before + 16_384);
+    }
+
+    #[test]
+    fn prometheus_alert_rules_have_valid_runbook_urls_and_live_metrics() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("rchd sits under workspace root");
+        let alerts_path = workspace_root.join("docs/observability/prometheus-alerts.yaml");
+        let content = std::fs::read_to_string(&alerts_path)
+            .expect("read docs/observability/prometheus-alerts.yaml");
+
+        assert!(
+            !content.contains("docs.rch.dev"),
+            "prometheus-alerts.yaml must not link to dead docs.rch.dev URLs"
+        );
+        assert!(
+            !content.contains("RchPoorCompression")
+                && !content.contains("rch_transfer_compression_ratio"),
+            "dormant RchPoorCompression / rch_transfer_compression_ratio must stay removed"
+        );
+
+        let prefix = "https://github.com/Dicklesworthstone/remote_compilation_helper/blob/main/";
+        let mut runbook_urls = 0usize;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("runbook_url:") {
+                let url = rest.trim().trim_matches('"').trim_matches('\'');
+                runbook_urls += 1;
+                let rel_with_anchor = url.strip_prefix(prefix).unwrap_or_else(|| {
+                    panic!("runbook_url must point to canonical repo blob URL, got: {url}")
+                });
+                let rel_path = rel_with_anchor
+                    .split('#')
+                    .next()
+                    .expect("non-empty runbook path");
+                let target = workspace_root.join(rel_path);
+                assert!(
+                    target.is_file(),
+                    "runbook_url target {rel_path} does not exist on disk"
+                );
+            }
+        }
+        assert!(
+            runbook_urls >= 3,
+            "expected at least 3 verified runbook_url annotations, found {runbook_urls}"
+        );
     }
 }

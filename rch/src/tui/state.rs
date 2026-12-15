@@ -339,7 +339,7 @@ impl TuiState {
     }
 
     /// Get length of current selected list.
-    fn current_list_len(&self) -> usize {
+    pub(crate) fn current_list_len(&self) -> usize {
         match self.selected_panel {
             Panel::Workers => self.workers.len(),
             Panel::ActiveBuilds => self.active_builds.len(),
@@ -436,25 +436,37 @@ impl TuiState {
         }
     }
 
-    /// Switch to next panel.
+    /// Switch to next visible panel (skips `Panel::Logs` when `log_view` is closed).
     pub fn next_panel(&mut self) {
-        self.selected_panel = self.selected_panel.next();
+        let mut next = self.selected_panel.next();
+        if next == Panel::Logs && self.log_view.is_none() {
+            next = next.next();
+        }
+        self.selected_panel = next;
         self.selected_index = 0;
     }
 
-    /// Switch to previous panel.
+    /// Switch to previous visible panel (skips `Panel::Logs` when `log_view` is closed).
     pub fn prev_panel(&mut self) {
-        self.selected_panel = self.selected_panel.prev();
+        let mut prev = self.selected_panel.prev();
+        if prev == Panel::Logs && self.log_view.is_none() {
+            prev = prev.prev();
+        }
+        self.selected_panel = prev;
         self.selected_index = 0;
     }
 
     /// Jump to a specific panel by index (0=Workers, 1=ActiveBuilds, 2=BuildHistory, 3=Logs).
+    ///
+    /// When `log_view` is closed, `Panel::Logs` is invisible, so jumping to index `>= 3`
+    /// focuses the last visible panel (`Panel::BuildHistory`) instead of a hidden ghost stop.
     pub fn jump_to_panel(&mut self, index: u8) {
         let panel = match index {
             0 => Panel::Workers,
             1 => Panel::ActiveBuilds,
             2 => Panel::BuildHistory,
-            _ => Panel::Logs,
+            _ if self.log_view.is_some() => Panel::Logs,
+            _ => Panel::BuildHistory,
         };
         self.selected_panel = panel;
         self.selected_index = 0;
@@ -605,6 +617,88 @@ impl TuiState {
         self.build_history_sort = self.build_history_sort.reverse();
         // Reset selection when sort changes
         self.selected_index = 0;
+    }
+
+    /// Toggle success-only build history filter (mutually exclusive with `failed_only`).
+    pub fn toggle_filter_success_only(&mut self) {
+        self.filter.success_only = !self.filter.success_only;
+        if self.filter.success_only {
+            self.filter.failed_only = false;
+        }
+        self.selected_index = 0;
+        self.clamp_selection();
+    }
+
+    /// Toggle failed-only build history filter (mutually exclusive with `success_only`).
+    pub fn toggle_filter_failed_only(&mut self) {
+        self.filter.failed_only = !self.filter.failed_only;
+        if self.filter.failed_only {
+            self.filter.success_only = false;
+        }
+        self.selected_index = 0;
+        self.clamp_selection();
+    }
+
+    /// Cycle worker filter through `None` -> sorted distinct worker IDs -> `None`.
+    pub fn cycle_worker_filter(&mut self) {
+        let mut workers: Vec<String> = self
+            .workers
+            .iter()
+            .map(|w| w.id.clone())
+            .chain(self.build_history.iter().filter_map(|b| b.worker.clone()))
+            .collect();
+        workers.sort();
+        workers.dedup();
+        if workers.is_empty() {
+            self.filter.worker_filter = None;
+        } else {
+            self.filter.worker_filter = match self.filter.worker_filter.as_deref() {
+                None => workers.into_iter().next(),
+                Some(current) => match workers.iter().position(|w| w == current) {
+                    Some(idx) if idx + 1 < workers.len() => Some(workers[idx + 1].clone()),
+                    _ => None,
+                },
+            };
+        }
+        self.selected_index = 0;
+        self.clamp_selection();
+    }
+
+    /// Clear all active build history filters.
+    pub fn clear_filters(&mut self) {
+        self.filter = FilterState::default();
+        self.selected_index = 0;
+        self.clamp_selection();
+    }
+
+    /// True if any build-history filter field is active.
+    pub fn has_active_filter(&self) -> bool {
+        !self.filter.query.is_empty()
+            || self.filter.worker_filter.is_some()
+            || self.filter.success_only
+            || self.filter.failed_only
+    }
+
+    /// Human-readable summary of active build-history filters for the panel title.
+    pub fn active_filter_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.filter.success_only {
+            parts.push("passed".to_string());
+        }
+        if self.filter.failed_only {
+            parts.push("failed".to_string());
+        }
+        if let Some(ref worker) = self.filter.worker_filter {
+            parts.push(format!("worker={worker}"));
+        }
+        if !self.filter.query.is_empty() {
+            parts.push(format!("q='{}'", self.filter.query));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(", "))
+        }
     }
 
     /// Get filtered and sorted build history based on current filter and sort state.
@@ -1003,6 +1097,7 @@ mod tests {
     fn test_panel_cycle_next_prev() {
         init_test_logging();
         info!("TEST START: test_panel_cycle_next_prev");
+        // When log_view is closed, Panel::Logs must be skipped so focus never vanishes.
         let mut state = TuiState::default();
         assert_eq!(state.selected_panel, Panel::Workers);
         state.next_panel();
@@ -1010,10 +1105,20 @@ mod tests {
         state.next_panel();
         assert_eq!(state.selected_panel, Panel::BuildHistory);
         state.next_panel();
+        assert_eq!(state.selected_panel, Panel::Workers);
+
+        state.prev_panel();
+        assert_eq!(state.selected_panel, Panel::BuildHistory);
+        state.prev_panel();
+        assert_eq!(state.selected_panel, Panel::ActiveBuilds);
+
+        // When log_view is open, Panel::Logs is included in the cycle.
+        state.log_view = Some(LogViewState::default());
+        state.selected_panel = Panel::BuildHistory;
+        state.next_panel();
         assert_eq!(state.selected_panel, Panel::Logs);
         state.next_panel();
         assert_eq!(state.selected_panel, Panel::Workers);
-
         state.prev_panel();
         assert_eq!(state.selected_panel, Panel::Logs);
         state.prev_panel();
@@ -1785,19 +1890,68 @@ mod tests {
         init_test_logging();
         info!("TEST START: test_jump_to_panel_logs");
         let mut state = TuiState::default();
+        // With log_view closed, jumping to index 3 lands on last visible panel (BuildHistory).
+        state.jump_to_panel(3);
+        assert_eq!(state.selected_panel, Panel::BuildHistory);
+        // With log_view open, jumping to index 3 focuses Panel::Logs.
+        state.log_view = Some(LogViewState::default());
         state.jump_to_panel(3);
         assert_eq!(state.selected_panel, Panel::Logs);
         info!("TEST PASS: test_jump_to_panel_logs");
     }
 
     #[test]
-    fn test_jump_to_panel_invalid_index_defaults_to_logs() {
+    fn test_jump_to_panel_invalid_index_focuses_last_visible_panel() {
         init_test_logging();
-        info!("TEST START: test_jump_to_panel_invalid_index_defaults_to_logs");
+        info!("TEST START: test_jump_to_panel_invalid_index_focuses_last_visible_panel");
         let mut state = TuiState::default();
         state.jump_to_panel(99);
+        assert_eq!(state.selected_panel, Panel::BuildHistory);
+        state.log_view = Some(LogViewState::default());
+        state.jump_to_panel(99);
         assert_eq!(state.selected_panel, Panel::Logs);
-        info!("TEST PASS: test_jump_to_panel_invalid_index_defaults_to_logs");
+        info!("TEST PASS: test_jump_to_panel_invalid_index_focuses_last_visible_panel");
+    }
+
+    #[test]
+    fn test_filter_toggle_helpers_and_worker_cycle() {
+        init_test_logging();
+        let mut state = TuiState {
+            workers: vec![make_worker("w-b"), make_worker("w-a")],
+            ..Default::default()
+        };
+        state
+            .build_history
+            .push_back(make_history("1", "cargo build", Some("w-a"), true));
+        state
+            .build_history
+            .push_back(make_history("2", "cargo test", Some("w-b"), false));
+
+        state.toggle_filter_success_only();
+        assert!(state.filter.success_only && !state.filter.failed_only);
+        assert_eq!(state.filtered_build_history().len(), 1);
+        assert_eq!(state.filtered_build_history()[0].id, "1");
+
+        // Switching to failed-only clears success-only cleanly.
+        state.toggle_filter_failed_only();
+        assert!(state.filter.failed_only && !state.filter.success_only);
+        assert_eq!(state.filtered_build_history().len(), 1);
+        assert_eq!(state.filtered_build_history()[0].id, "2");
+
+        // Worker filter cycles deterministically through sorted worker IDs then None.
+        state.clear_filters();
+        assert!(!state.has_active_filter());
+        state.cycle_worker_filter();
+        assert_eq!(state.filter.worker_filter.as_deref(), Some("w-a"));
+        assert_eq!(state.filtered_build_history().len(), 1);
+        assert_eq!(state.filtered_build_history()[0].id, "1");
+        state.cycle_worker_filter();
+        assert_eq!(state.filter.worker_filter.as_deref(), Some("w-b"));
+        assert_eq!(state.filtered_build_history().len(), 1);
+        assert_eq!(state.filtered_build_history()[0].id, "2");
+        state.cycle_worker_filter();
+        assert_eq!(state.filter.worker_filter, None);
+        assert_eq!(state.filtered_build_history().len(), 2);
     }
 
     // ==================== Vim navigation: select_first / select_last ====================

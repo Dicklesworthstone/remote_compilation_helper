@@ -639,7 +639,6 @@ mod tests {
         let _ = metrics::register_metrics();
         let telemetry = metrics::tracing::prometheus_metrics_for_test();
         telemetry.record_doctor_verdict("pass", "full");
-        telemetry.record_hook_invocation("pass_through");
         telemetry.observe_request_duration("rchd_api", 0.01);
 
         let state = make_test_state();

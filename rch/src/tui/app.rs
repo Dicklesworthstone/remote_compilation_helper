@@ -8,10 +8,12 @@ use crate::status_display::{
 };
 #[cfg(any(unix, test))]
 use crate::status_types::DaemonFullStatusResponse;
+#[cfg(any(unix, test))]
+use crate::tui::event::Action;
 #[cfg(unix)]
-use crate::tui::event::{Action, poll_event_with_flags};
+use crate::tui::event::poll_event_with_flags;
 use crate::tui::state::ColorBlindMode;
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 use crate::tui::state::{ConfirmAction, ConfirmDialog};
 #[cfg(any(unix, test))]
 use crate::tui::{
@@ -29,6 +31,8 @@ use chrono::{DateTime, Utc};
 use ftui::Frame;
 #[cfg(unix)]
 use ftui_backend::{Backend, BackendEventSource, BackendFeatures, BackendPresenter};
+#[cfg(any(unix, test))]
+use ftui_core::geometry::Rect;
 #[cfg(any(unix, test))]
 use ftui_render::buffer::Buffer;
 #[cfg(unix)]
@@ -250,6 +254,7 @@ fn state_to_json(state: &TuiState) -> serde_json::Value {
             "status": daemon_status,
             "version": &state.daemon.version,
             "uptime_ms": state.daemon.uptime.as_millis() as u64,
+            "config_path": state.daemon.config_path.display().to_string(),
             "socket_path": state.daemon.socket_path.display().to_string(),
             "refreshed_at": state.daemon.refreshed_at,
             "retained_builds": state.daemon.retained_builds,
@@ -297,7 +302,7 @@ fn apply_mock_data(state: &mut TuiState) {
         status: Status::Running,
         uptime: Duration::from_secs(123),
         version: "mock".to_string(),
-        config_path: PathBuf::new(),
+        config_path: PathBuf::from("/etc/rch/config.toml"),
         socket_path: PathBuf::from("/tmp/rch.sock"),
         refreshed_at: Some(now),
         retained_builds: 7,
@@ -729,7 +734,9 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
         status: Status::Running,
         uptime: Duration::from_secs(response.daemon.uptime_secs),
         version: response.daemon.version,
-        config_path: PathBuf::new(),
+        config_path: crate::config::config_dir()
+            .map(|dir| dir.join("config.toml"))
+            .unwrap_or_default(),
         socket_path: PathBuf::from(&response.daemon.socket_path),
         refreshed_at: Some(refreshed_at),
         retained_builds: response.stats.total_builds,
@@ -947,6 +954,384 @@ impl Drop for ActiveLogStream {
     }
 }
 
+/// Apply pure synchronous TUI state transitions (navigation, overlays, filters, mouse).
+///
+/// Extracted from `run_app` so state transitions and mouse hit-testing can be verified
+/// deterministically in unit tests without requiring a live PTY.
+#[cfg(any(unix, test))]
+fn apply_sync_action(
+    state: &mut TuiState,
+    action: Action,
+    layout_bounds: Rect,
+    log_visible_height: usize,
+) -> Option<Action> {
+    match action {
+        Action::Quit => {
+            // Close topmost overlay first (confirm dialog before detail/remediation/help/log).
+            if state.confirm_dialog.is_some() {
+                state.confirm_dialog = None;
+            } else if state.detail_modal.is_some() {
+                state.detail_modal = None;
+            } else if state.show_remediation {
+                state.show_remediation = false;
+            } else if state.show_help {
+                state.show_help = false;
+            } else if state.filter_mode {
+                state.filter_mode = false;
+                state.clamp_selection();
+            } else if state.log_view.is_some() {
+                state.close_log_view();
+            } else {
+                state.should_quit = true;
+            }
+            None
+        }
+        Action::Up => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.scroll_up(1, log_visible_height);
+                } else {
+                    state.select_up();
+                }
+            }
+            None
+        }
+        Action::Down => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.scroll_down(1, log_visible_height);
+                } else {
+                    state.select_down();
+                }
+            }
+            None
+        }
+        Action::MouseScrollUp => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.scroll_up(3, log_visible_height);
+                } else {
+                    state.select_up();
+                }
+            }
+            None
+        }
+        Action::MouseScrollDown => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.scroll_down(3, log_visible_height);
+                } else {
+                    state.select_down();
+                }
+            }
+            None
+        }
+        Action::MouseClick { x, y } => {
+            // Never accidentally confirm destructive confirmation dialogs with a click.
+            if state.confirm_dialog.is_some() || state.filter_mode {
+                return None;
+            }
+            // Dismiss informational overlays on click.
+            if state.detail_modal.is_some() {
+                state.detail_modal = None;
+                return None;
+            }
+            if state.show_remediation {
+                state.show_remediation = false;
+                return None;
+            }
+            if state.show_help {
+                state.show_help = false;
+                return None;
+            }
+            if state.log_view.is_some() {
+                return None;
+            }
+
+            let has_detail = state.show_detail && state.selected_detail().is_some();
+            let layout = widgets::compute_panel_layout(layout_bounds, has_detail);
+            let contains = |rect: Rect| {
+                x >= rect.x
+                    && x < rect.x.saturating_add(rect.width)
+                    && y >= rect.y
+                    && y < rect.y.saturating_add(rect.height)
+            };
+            let clicked = if contains(layout.workers) {
+                Some((Panel::Workers, layout.workers))
+            } else if contains(layout.active_builds) {
+                Some((Panel::ActiveBuilds, layout.active_builds))
+            } else if contains(layout.build_history) {
+                Some((Panel::BuildHistory, layout.build_history))
+            } else {
+                None
+            };
+            if let Some((panel, rect)) = clicked {
+                state.selected_panel = panel;
+                let inner_top = rect.y.saturating_add(1);
+                let inner_bottom = rect.y.saturating_add(rect.height.saturating_sub(1));
+                if y >= inner_top && y < inner_bottom {
+                    let row = (y - inner_top) as usize;
+                    let len = state.current_list_len();
+                    if len > 0 {
+                        state.selected_index = row.min(len - 1);
+                    } else {
+                        state.selected_index = 0;
+                    }
+                } else {
+                    state.clamp_selection();
+                }
+            }
+            None
+        }
+        Action::PageUp => {
+            if !state.has_blocking_overlay()
+                && let Some(ref mut log_view) = state.log_view
+            {
+                log_view.scroll_up(20, log_visible_height);
+            }
+            None
+        }
+        Action::PageDown => {
+            if !state.has_blocking_overlay()
+                && let Some(ref mut log_view) = state.log_view
+            {
+                log_view.scroll_down(20, log_visible_height);
+            }
+            None
+        }
+        Action::JumpTop => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.jump_top();
+                } else {
+                    state.select_first();
+                }
+            }
+            None
+        }
+        Action::JumpBottom => {
+            if !state.has_blocking_overlay() {
+                if let Some(ref mut log_view) = state.log_view {
+                    log_view.jump_bottom(log_visible_height);
+                } else {
+                    state.select_last();
+                }
+            }
+            None
+        }
+        Action::JumpToPanel(index) => {
+            if !state.has_blocking_overlay() && state.log_view.is_none() {
+                state.jump_to_panel(index);
+            }
+            None
+        }
+        Action::NextPanel => {
+            if !state.has_blocking_overlay() && state.log_view.is_none() {
+                state.next_panel();
+            }
+            None
+        }
+        Action::PrevPanel => {
+            if !state.has_blocking_overlay() && state.log_view.is_none() {
+                state.prev_panel();
+            }
+            None
+        }
+        Action::Select => {
+            if state.filter_mode {
+                state.filter_mode = false;
+                state.selected_index = 0;
+                state.clamp_selection();
+            } else if !state.show_help && !state.show_remediation && state.confirm_dialog.is_none()
+            {
+                if state.detail_modal.is_none()
+                    && let Some(ref mut log_view) = state.log_view
+                {
+                    log_view.toggle_auto_scroll(log_visible_height);
+                } else {
+                    state.handle_select();
+                }
+            }
+            None
+        }
+        Action::Back => {
+            if state.confirm_dialog.is_some() {
+                state.confirm_dialog = None;
+            } else if state.detail_modal.is_some() {
+                state.detail_modal = None;
+            } else if state.show_remediation {
+                state.show_remediation = false;
+            } else if state.show_help {
+                state.show_help = false;
+            } else if state.filter_mode {
+                state.filter_mode = false;
+                state.clamp_selection();
+            } else if state.log_view.is_some() {
+                state.close_log_view();
+            }
+            None
+        }
+        Action::Help => {
+            if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
+                state.show_remediation = false;
+                state.show_help = !state.show_help;
+            }
+            None
+        }
+        Action::ToggleRemediation => {
+            if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
+                state.show_help = false;
+                state.show_remediation = !state.show_remediation;
+            }
+            None
+        }
+        Action::Filter => {
+            if !state.show_help
+                && !state.show_remediation
+                && state.detail_modal.is_none()
+                && state.confirm_dialog.is_none()
+                && state.log_view.is_none()
+            {
+                state.filter_mode = !state.filter_mode;
+                state.clamp_selection();
+            }
+            None
+        }
+        Action::SortCycle => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.cycle_build_history_sort();
+            }
+            None
+        }
+        Action::SortReverse => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.reverse_build_history_sort();
+            }
+            None
+        }
+        Action::FilterSuccessOnly => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.toggle_filter_success_only();
+            }
+            None
+        }
+        Action::FilterFailedOnly => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.toggle_filter_failed_only();
+            }
+            None
+        }
+        Action::FilterCycleWorker => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.cycle_worker_filter();
+            }
+            None
+        }
+        Action::FilterClear => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::BuildHistory
+            {
+                state.clear_filters();
+            }
+            None
+        }
+        Action::DrainWorker => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::Workers
+                && let Some(worker) = state.selected_worker()
+            {
+                let worker_id = worker.id.clone();
+                state.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("Drain worker '{}'?", worker_id),
+                    message: "This will stop routing new\njobs to this worker.".into(),
+                    action: ConfirmAction::DrainWorker(worker_id),
+                });
+            }
+            None
+        }
+        Action::DrainAllWorkers => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::Workers
+                && !state.workers.is_empty()
+            {
+                state.confirm_dialog = Some(ConfirmDialog {
+                    title: "Drain ALL workers?".into(),
+                    message: "This will stop routing new\njobs to every worker.".into(),
+                    action: ConfirmAction::DrainAllWorkers,
+                });
+            }
+            None
+        }
+        Action::CancelBuild => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::ActiveBuilds
+                && let Some(build) = state.selected_active_build()
+            {
+                let build_id = build.id.clone();
+                state.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("Cancel build '{}'?", build_id),
+                    message: "This will send SIGTERM to\nthe build process.".into(),
+                    action: ConfirmAction::CancelBuild(build_id),
+                });
+            }
+            None
+        }
+        Action::ForceKillBuild => {
+            if !state.has_blocking_overlay()
+                && state.log_view.is_none()
+                && state.selected_panel == Panel::ActiveBuilds
+                && let Some(build) = state.selected_active_build()
+            {
+                let build_id = build.id.clone();
+                state.confirm_dialog = Some(ConfirmDialog {
+                    title: format!("FORCE KILL build '{}'?", build_id),
+                    message: "This will send SIGKILL.\nThe process cannot clean up.".into(),
+                    action: ConfirmAction::ForceKillBuild(build_id),
+                });
+            }
+            None
+        }
+        Action::Dismiss => {
+            state.confirm_dialog = None;
+            None
+        }
+        Action::TextInput(c) => {
+            if state.filter_mode {
+                state.filter.query.push(c);
+                state.clamp_selection();
+            }
+            None
+        }
+        Action::DeleteChar => {
+            if state.filter_mode {
+                state.filter.query.pop();
+                state.clamp_selection();
+            }
+            None
+        }
+        other => Some(other),
+    }
+}
+
 /// Main application loop.
 #[cfg(unix)]
 async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiConfig) -> Result<()> {
@@ -1047,154 +1432,13 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
         let confirm_mode = state.confirm_dialog.is_some();
         if let Some(action) =
             poll_event_with_flags(backend.events(), tick_rate, state.filter_mode, confirm_mode)?
+            && let Some(async_action) =
+                apply_sync_action(state, action, Rect::new(0, 0, w, h), log_visible_height)
         {
-            match action {
-                Action::Quit => {
-                    // Close topmost overlay first (confirm dialog before detail/remediation/help/log).
-                    if state.confirm_dialog.is_some() {
-                        state.confirm_dialog = None;
-                    } else if state.detail_modal.is_some() {
-                        state.detail_modal = None;
-                    } else if state.show_remediation {
-                        state.show_remediation = false;
-                    } else if state.show_help {
-                        state.show_help = false;
-                    } else if state.filter_mode {
-                        state.filter_mode = false;
-                        state.clamp_selection();
-                    } else if state.log_view.is_some() {
-                        state.close_log_view();
-                    } else {
-                        state.should_quit = true;
-                    }
-                }
-                Action::Up => {
-                    if !state.has_blocking_overlay() {
-                        if let Some(ref mut log_view) = state.log_view {
-                            log_view.scroll_up(1, log_visible_height);
-                        } else {
-                            state.select_up();
-                        }
-                    }
-                }
-                Action::Down => {
-                    if !state.has_blocking_overlay() {
-                        if let Some(ref mut log_view) = state.log_view {
-                            log_view.scroll_down(1, log_visible_height);
-                        } else {
-                            state.select_down();
-                        }
-                    }
-                }
-                Action::PageUp => {
-                    if !state.has_blocking_overlay()
-                        && let Some(ref mut log_view) = state.log_view
-                    {
-                        log_view.scroll_up(20, log_visible_height);
-                    }
-                }
-                Action::PageDown => {
-                    if !state.has_blocking_overlay()
-                        && let Some(ref mut log_view) = state.log_view
-                    {
-                        log_view.scroll_down(20, log_visible_height);
-                    }
-                }
-                Action::JumpTop => {
-                    if !state.has_blocking_overlay() {
-                        if let Some(ref mut log_view) = state.log_view {
-                            log_view.jump_top();
-                        } else {
-                            state.select_first();
-                        }
-                    }
-                }
-                Action::JumpBottom => {
-                    if !state.has_blocking_overlay() {
-                        if let Some(ref mut log_view) = state.log_view {
-                            log_view.jump_bottom(log_visible_height);
-                        } else {
-                            state.select_last();
-                        }
-                    }
-                }
-                Action::JumpToPanel(index) => {
-                    if !state.has_blocking_overlay() && state.log_view.is_none() {
-                        state.jump_to_panel(index);
-                    }
-                }
-                Action::NextPanel => {
-                    if !state.has_blocking_overlay() && state.log_view.is_none() {
-                        state.next_panel();
-                    }
-                }
-                Action::PrevPanel => {
-                    if !state.has_blocking_overlay() && state.log_view.is_none() {
-                        state.prev_panel();
-                    }
-                }
+            match async_action {
                 Action::Refresh => {
                     // Fetch fresh data from daemon
                     refresh_state(state, config).await;
-                }
-                Action::Select => {
-                    if state.filter_mode {
-                        // Apply filter and exit filter mode
-                        state.filter_mode = false;
-                        state.selected_index = 0;
-                        state.clamp_selection();
-                    } else if !state.show_help
-                        && !state.show_remediation
-                        && state.confirm_dialog.is_none()
-                    {
-                        if state.detail_modal.is_none()
-                            && let Some(ref mut log_view) = state.log_view
-                        {
-                            log_view.toggle_auto_scroll(log_visible_height);
-                        } else {
-                            state.handle_select();
-                        }
-                    }
-                }
-                Action::Back => {
-                    // Close topmost overlay first.
-                    if state.confirm_dialog.is_some() {
-                        state.confirm_dialog = None;
-                    } else if state.detail_modal.is_some() {
-                        state.detail_modal = None;
-                    } else if state.show_remediation {
-                        state.show_remediation = false;
-                    } else if state.show_help {
-                        state.show_help = false;
-                    } else if state.filter_mode {
-                        state.filter_mode = false;
-                        state.clamp_selection();
-                    } else if state.log_view.is_some() {
-                        state.close_log_view();
-                    }
-                }
-                Action::Help => {
-                    if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
-                        state.show_remediation = false;
-                        state.show_help = !state.show_help;
-                    }
-                }
-                Action::ToggleRemediation => {
-                    if state.confirm_dialog.is_none() && state.detail_modal.is_none() {
-                        state.show_help = false;
-                        state.show_remediation = !state.show_remediation;
-                    }
-                }
-                Action::Filter => {
-                    if !state.show_help
-                        && !state.show_remediation
-                        && state.detail_modal.is_none()
-                        && state.confirm_dialog.is_none()
-                        && state.log_view.is_none()
-                    {
-                        state.filter_mode = !state.filter_mode;
-                        state.clamp_selection();
-                    }
                 }
                 Action::Copy => {
                     // Copy selected item (or open modal/log view) via OSC-52.
@@ -1209,36 +1453,6 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         }
                     }
                 }
-                Action::SortCycle => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::BuildHistory
-                    {
-                        state.cycle_build_history_sort();
-                    }
-                }
-                Action::SortReverse => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::BuildHistory
-                    {
-                        state.reverse_build_history_sort();
-                    }
-                }
-                Action::DrainWorker => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::Workers
-                        && let Some(worker) = state.selected_worker()
-                    {
-                        let worker_id = worker.id.clone();
-                        state.confirm_dialog = Some(ConfirmDialog {
-                            title: format!("Drain worker '{}'?", worker_id),
-                            message: "This will stop routing new\njobs to this worker.".into(),
-                            action: ConfirmAction::DrainWorker(worker_id),
-                        });
-                    }
-                }
                 Action::EnableWorker => {
                     if !state.has_blocking_overlay()
                         && state.log_view.is_none()
@@ -1251,19 +1465,6 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         } else {
                             refresh_state(state, config).await;
                         }
-                    }
-                }
-                Action::DrainAllWorkers => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::Workers
-                        && !state.workers.is_empty()
-                    {
-                        state.confirm_dialog = Some(ConfirmDialog {
-                            title: "Drain ALL workers?".into(),
-                            message: "This will stop routing new\njobs to every worker.".into(),
-                            action: ConfirmAction::DrainAllWorkers,
-                        });
                     }
                 }
                 Action::EnableAllWorkers => {
@@ -1284,34 +1485,6 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         if !had_error {
                             refresh_state(state, config).await;
                         }
-                    }
-                }
-                Action::CancelBuild => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::ActiveBuilds
-                        && let Some(build) = state.selected_active_build()
-                    {
-                        let build_id = build.id.clone();
-                        state.confirm_dialog = Some(ConfirmDialog {
-                            title: format!("Cancel build '{}'?", build_id),
-                            message: "This will send SIGTERM to\nthe build process.".into(),
-                            action: ConfirmAction::CancelBuild(build_id),
-                        });
-                    }
-                }
-                Action::ForceKillBuild => {
-                    if !state.has_blocking_overlay()
-                        && state.log_view.is_none()
-                        && state.selected_panel == Panel::ActiveBuilds
-                        && let Some(build) = state.selected_active_build()
-                    {
-                        let build_id = build.id.clone();
-                        state.confirm_dialog = Some(ConfirmDialog {
-                            title: format!("FORCE KILL build '{}'?", build_id),
-                            message: "This will send SIGKILL.\nThe process cannot clean up.".into(),
-                            action: ConfirmAction::ForceKillBuild(build_id),
-                        });
                     }
                 }
                 Action::Confirm => {
@@ -1357,24 +1530,6 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         }
                     }
                 }
-                Action::Dismiss => {
-                    // Dismiss the confirmation dialog
-                    state.confirm_dialog = None;
-                }
-                Action::TextInput(c) => {
-                    // Append character to filter query (only active in filter_mode)
-                    if state.filter_mode {
-                        state.filter.query.push(c);
-                        state.clamp_selection();
-                    }
-                }
-                Action::DeleteChar => {
-                    // Delete last character from filter query
-                    if state.filter_mode {
-                        state.filter.query.pop();
-                        state.clamp_selection();
-                    }
-                }
                 Action::Tick => {
                     state.expire_copy_feedback();
                     // Regular tick - refresh data periodically
@@ -1382,6 +1537,7 @@ async fn run_app(backend: &mut TtyBackend, state: &mut TuiState, config: &TuiCon
                         refresh_state(state, config).await;
                     }
                 }
+                _ => {}
             }
         }
 
@@ -2453,5 +2609,148 @@ mod tests {
             formatted.contains("warning: cancellation_requested (operator)"),
             "got: {formatted}"
         );
+    }
+
+    #[test]
+    fn mouse_click_focuses_panel_selects_row_and_respects_overlays() {
+        let _guard = test_guard!();
+        let mut state = TuiState::new();
+        apply_mock_data(&mut state);
+        let bounds = Rect::new(0, 0, 100, 30);
+        let has_detail = state.show_detail && state.selected_detail().is_some();
+        let layout = widgets::compute_panel_layout(bounds, has_detail);
+
+        // Click row 1 inside Workers panel.
+        apply_sync_action(
+            &mut state,
+            Action::MouseClick {
+                x: layout.workers.x + 2,
+                y: layout.workers.y + 2,
+            },
+            bounds,
+            10,
+        );
+        assert_eq!(state.selected_panel, Panel::Workers);
+        assert_eq!(state.selected_index, 1);
+
+        // Click row 0 inside BuildHistory panel.
+        apply_sync_action(
+            &mut state,
+            Action::MouseClick {
+                x: layout.build_history.x + 2,
+                y: layout.build_history.y + 1,
+            },
+            bounds,
+            10,
+        );
+        assert_eq!(state.selected_panel, Panel::BuildHistory);
+        assert_eq!(state.selected_index, 0);
+
+        // Scroll wheel moves selection down then back up.
+        apply_sync_action(&mut state, Action::MouseScrollDown, bounds, 10);
+        assert_eq!(state.selected_index, 1);
+        apply_sync_action(&mut state, Action::MouseScrollUp, bounds, 10);
+        assert_eq!(state.selected_index, 0);
+
+        // Click dismisses Help overlay, but never confirms a destructive ConfirmDialog.
+        state.show_help = true;
+        apply_sync_action(
+            &mut state,
+            Action::MouseClick {
+                x: layout.workers.x + 2,
+                y: layout.workers.y + 1,
+            },
+            bounds,
+            10,
+        );
+        assert!(!state.show_help);
+
+        state.confirm_dialog = Some(ConfirmDialog {
+            title: "Drain?".into(),
+            message: "Confirm".into(),
+            action: ConfirmAction::DrainAllWorkers,
+        });
+        apply_sync_action(&mut state, Action::MouseClick { x: 10, y: 10 }, bounds, 10);
+        assert!(state.confirm_dialog.is_some());
+    }
+
+    #[test]
+    fn overlay_dismissal_text_matches_actual_key_bindings() {
+        let _guard = test_guard!();
+        let mut state = TuiState::new();
+        apply_mock_data(&mut state);
+        let bounds = Rect::new(0, 0, 120, 60);
+
+        state.show_help = true;
+        let help_screen = render_snapshot(&state, 120, 60);
+        assert!(
+            help_screen.contains("Press ?, F1, Esc, Backspace, or q to close"),
+            "Help overlay must state truthful close keys:\n{help_screen}"
+        );
+        assert!(!help_screen.contains("Press any key to close"));
+        // Help closes on Help, Back, and Quit without quitting the app.
+        for close_action in [Action::Help, Action::Back, Action::Quit] {
+            state.show_help = true;
+            state.should_quit = false;
+            apply_sync_action(&mut state, close_action, bounds, 10);
+            assert!(!state.show_help);
+            assert!(!state.should_quit);
+        }
+
+        state.show_remediation = true;
+        let rem_screen = render_snapshot(&state, 120, 60);
+        assert!(
+            rem_screen.contains("Press R, Esc, Backspace, or q to close (r to refresh)"),
+            "Remediation overlay must state truthful close keys:\n{rem_screen}"
+        );
+        for close_action in [Action::ToggleRemediation, Action::Back, Action::Quit] {
+            state.show_remediation = true;
+            state.should_quit = false;
+            apply_sync_action(&mut state, close_action, bounds, 10);
+            assert!(!state.show_remediation);
+            assert!(!state.should_quit);
+        }
+        // Refresh passes through to the async loop without closing remediation.
+        state.show_remediation = true;
+        assert_eq!(
+            apply_sync_action(&mut state, Action::Refresh, bounds, 10),
+            Some(Action::Refresh)
+        );
+        assert!(state.show_remediation);
+    }
+
+    #[test]
+    fn build_history_filter_actions_update_view_and_dump_state() {
+        let _guard = test_guard!();
+        let mut state = TuiState::new();
+        apply_mock_data(&mut state);
+        let bounds = Rect::new(0, 0, 120, 32);
+
+        state.selected_panel = Panel::BuildHistory;
+        apply_sync_action(&mut state, Action::FilterFailedOnly, bounds, 10);
+        assert!(state.filter.failed_only && !state.filter.success_only);
+        assert!(state.filtered_build_history().iter().all(|b| !b.success));
+
+        let snap = render_snapshot(&state, 120, 32);
+        assert!(
+            snap.contains("[filter: failed]"),
+            "Build History title must indicate active filter:\n{snap}"
+        );
+
+        let dumped = state_to_json(&state);
+        assert_eq!(dumped["filter"]["failed_only"], serde_json::json!(true));
+        assert!(
+            !dumped["daemon"]["config_path"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "daemon.config_path must be populated in dump-state JSON"
+        );
+
+        apply_sync_action(&mut state, Action::FilterCycleWorker, bounds, 10);
+        assert!(state.filter.worker_filter.is_some());
+
+        apply_sync_action(&mut state, Action::FilterClear, bounds, 10);
+        assert!(!state.has_active_filter());
     }
 }

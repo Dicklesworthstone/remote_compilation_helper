@@ -1,7 +1,8 @@
-//! TUI status indicator mappings.
+//! TUI status indicator mappings (retired unwired module — pending RULE 1 removal in `bd-znmuo`).
 //!
-//! Maps TUI state types to StatusIndicator and provides consistent symbols
-//! and colors for the TUI display.
+//! `rch/src/tui/widgets.rs` renders all status icons directly via `crate::ui::theme::Symbols`;
+//! this module has zero production callers and is gated to `#[cfg(test)]` in `tui/mod.rs`
+//! until approved for deletion under RULE 1.
 
 use crate::tui::state::{BuildStatus, CircuitState, Status, WorkerStatus};
 use crate::ui::theme::{StatusIndicator, Symbols};

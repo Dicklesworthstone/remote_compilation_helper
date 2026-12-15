@@ -4,7 +4,7 @@
 
 use ftui::KeyCode;
 use ftui_backend::BackendEventSource;
-use ftui_core::event::{Event, KeyEvent, Modifiers};
+use ftui_core::event::{Event, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::time::Duration;
 
 /// Keyboard action from user input.
@@ -68,6 +68,20 @@ pub enum Action {
     SortCycle,
     /// Reverse sort direction (build history panel).
     SortReverse,
+    /// Toggle passed/success-only build history filter.
+    FilterSuccessOnly,
+    /// Toggle failed-only build history filter.
+    FilterFailedOnly,
+    /// Cycle worker filter on build history.
+    FilterCycleWorker,
+    /// Clear all build history filters.
+    FilterClear,
+    /// Left mouse click at terminal cell coordinates `(x, y)`.
+    MouseClick { x: u16, y: u16 },
+    /// Mouse scroll wheel up.
+    MouseScrollUp,
+    /// Mouse scroll wheel down.
+    MouseScrollDown,
     /// No action (tick).
     Tick,
 }
@@ -110,6 +124,10 @@ fn handle_key(key: KeyEvent) -> Action {
         KeyCode::Char('4') => Action::JumpToPanel(3),
         KeyCode::Char('s') => Action::SortCycle,
         KeyCode::Char('S') => Action::SortReverse,
+        KeyCode::Char('p') => Action::FilterSuccessOnly,
+        KeyCode::Char('f') => Action::FilterFailedOnly,
+        KeyCode::Char('w') => Action::FilterCycleWorker,
+        KeyCode::Char('c') => Action::FilterClear,
         _ => Action::Tick,
     }
 }
@@ -142,6 +160,19 @@ fn handle_key_input_mode(key: KeyEvent) -> Action {
     }
 }
 
+/// Convert a mouse event to an action (outside modal confirmation/text-input states).
+pub(crate) fn handle_mouse(mouse: MouseEvent) -> Option<Action> {
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => Some(Action::MouseClick {
+            x: mouse.x,
+            y: mouse.y,
+        }),
+        MouseEventKind::ScrollUp => Some(Action::MouseScrollUp),
+        MouseEventKind::ScrollDown => Some(Action::MouseScrollDown),
+        _ => None,
+    }
+}
+
 /// Poll for events with input mode and confirm dialog flags.
 pub fn poll_event_with_flags(
     events: &mut impl BackendEventSource<Error = std::io::Error>,
@@ -162,6 +193,7 @@ pub fn poll_event_with_flags(
                     };
                     Ok(Some(action))
                 }
+                Event::Mouse(mouse) if !confirm_mode && !input_mode => Ok(handle_mouse(mouse)),
                 Event::Resize { .. } => Ok(Some(Action::Tick)),
                 _ => Ok(None),
             }
@@ -828,5 +860,59 @@ mod tests {
         assert_ne!(Action::JumpToPanel(0), Action::JumpToPanel(1));
         assert_ne!(Action::JumpToPanel(0), Action::Tick);
         info!("TEST PASS: test_jump_to_panel_action_equality");
+    }
+
+    #[test]
+    fn test_handle_key_filter_shortcuts() {
+        init_test_logging();
+        assert_eq!(
+            handle_key(KeyEvent::new(KeyCode::Char('p'))),
+            Action::FilterSuccessOnly
+        );
+        assert_eq!(
+            handle_key(KeyEvent::new(KeyCode::Char('f'))),
+            Action::FilterFailedOnly
+        );
+        assert_eq!(
+            handle_key(KeyEvent::new(KeyCode::Char('w'))),
+            Action::FilterCycleWorker
+        );
+        assert_eq!(
+            handle_key(KeyEvent::new(KeyCode::Char('c'))),
+            Action::FilterClear
+        );
+    }
+
+    #[test]
+    fn test_handle_mouse_click_and_scroll() {
+        init_test_logging();
+        assert_eq!(
+            handle_mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                12,
+                7
+            )),
+            Some(Action::MouseClick { x: 12, y: 7 })
+        );
+        assert_eq!(
+            handle_mouse(MouseEvent::new(MouseEventKind::ScrollUp, 5, 5)),
+            Some(Action::MouseScrollUp)
+        );
+        assert_eq!(
+            handle_mouse(MouseEvent::new(MouseEventKind::ScrollDown, 5, 5)),
+            Some(Action::MouseScrollDown)
+        );
+        assert_eq!(
+            handle_mouse(MouseEvent::new(MouseEventKind::Moved, 5, 5)),
+            None
+        );
+        assert_eq!(
+            handle_mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Right),
+                5,
+                5
+            )),
+            None
+        );
     }
 }

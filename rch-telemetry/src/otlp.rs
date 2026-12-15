@@ -25,7 +25,7 @@ use opentelemetry_otlp::{MetricExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider};
 
-use crate::metrics::{DEFAULT_HISTOGRAM_BUCKETS, HOOK_HISTOGRAM_BUCKETS};
+use crate::metrics::DEFAULT_HISTOGRAM_BUCKETS;
 
 /// Resolved OTLP exporter configuration.
 #[derive(Debug, Clone)]
@@ -112,12 +112,6 @@ pub struct OtelMetrics {
     doctor_fix_steps_total: Counter<u64>,
     doctor_fix_duration_seconds: Histogram<f64>,
     doctor_daemon_unreachable_total: Counter<u64>,
-    hook_invocations_total: Counter<u64>,
-    hook_duration_seconds: Histogram<f64>,
-    hook_classify_duration_seconds: Histogram<f64>,
-    hook_config_cache_total: Counter<u64>,
-    hook_fail_open_total: Counter<u64>,
-    hook_autostart_lock_total: Counter<u64>,
     request_duration_seconds: Histogram<f64>,
 }
 
@@ -222,34 +216,6 @@ impl OtelMetrics {
                 .u64_counter("rch_doctor_daemon_unreachable_total")
                 .with_description("Doctor invocations where daemon data was unreachable")
                 .build(),
-            hook_invocations_total: meter
-                .u64_counter("rch_hook_invocations_total")
-                .with_description("Hook invocations by outcome")
-                .build(),
-            hook_duration_seconds: meter
-                .f64_histogram("rch_hook_duration_seconds")
-                .with_description("Hook duration in seconds by outcome")
-                .with_unit("s")
-                .with_boundaries(HOOK_HISTOGRAM_BUCKETS.to_vec())
-                .build(),
-            hook_classify_duration_seconds: meter
-                .f64_histogram("rch_hook_classify_duration_seconds")
-                .with_description("Hook classification duration in seconds by kind")
-                .with_unit("s")
-                .with_boundaries(HOOK_HISTOGRAM_BUCKETS.to_vec())
-                .build(),
-            hook_config_cache_total: meter
-                .u64_counter("rch_hook_config_cache_total")
-                .with_description("Hook config cache events by result and reason")
-                .build(),
-            hook_fail_open_total: meter
-                .u64_counter("rch_hook_fail_open_total")
-                .with_description("Hook fail-open events by reason")
-                .build(),
-            hook_autostart_lock_total: meter
-                .u64_counter("rch_hook_autostart_lock_total")
-                .with_description("Hook daemon autostart lock events by outcome")
-                .build(),
             request_duration_seconds: meter
                 .f64_histogram("rch_request_duration_seconds")
                 .with_description("Entrypoint request duration in seconds")
@@ -329,41 +295,6 @@ impl OtelMetrics {
         self.doctor_daemon_unreachable_total.add(1, &[]);
     }
 
-    pub(crate) fn record_hook_invocation(&self, outcome: &str) {
-        self.hook_invocations_total
-            .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
-    }
-
-    pub(crate) fn observe_hook_duration(&self, outcome: &str, seconds: f64) {
-        self.hook_duration_seconds
-            .record(seconds, &[KeyValue::new("outcome", outcome.to_string())]);
-    }
-
-    pub(crate) fn observe_hook_classify_duration(&self, kind: &str, seconds: f64) {
-        self.hook_classify_duration_seconds
-            .record(seconds, &[KeyValue::new("kind", kind.to_string())]);
-    }
-
-    pub(crate) fn record_hook_config_cache(&self, result: &str, reason: &str) {
-        self.hook_config_cache_total.add(
-            1,
-            &[
-                KeyValue::new("result", result.to_string()),
-                KeyValue::new("reason", reason.to_string()),
-            ],
-        );
-    }
-
-    pub(crate) fn record_hook_fail_open(&self, reason: &str) {
-        self.hook_fail_open_total
-            .add(1, &[KeyValue::new("reason", reason.to_string())]);
-    }
-
-    pub(crate) fn record_hook_autostart_lock(&self, outcome: &str) {
-        self.hook_autostart_lock_total
-            .add(1, &[KeyValue::new("outcome", outcome.to_string())]);
-    }
-
     pub(crate) fn observe_request_duration(&self, entrypoint: &str, seconds: f64) {
         self.request_duration_seconds.record(
             seconds,
@@ -427,13 +358,7 @@ mod tests {
         otel.record_doctor_fix_step("applied");
         otel.observe_doctor_fix_duration("applied", 0.5);
         otel.record_doctor_daemon_unreachable();
-        otel.record_hook_invocation("redirect");
-        otel.observe_hook_duration("redirect", 0.001);
-        otel.observe_hook_classify_duration("cargo_build", 0.0005);
-        otel.record_hook_config_cache("hit", "none");
-        otel.record_hook_fail_open("daemon_unavailable");
-        otel.record_hook_autostart_lock("acquired_flock");
-        otel.observe_request_duration("hook", 0.01);
+        otel.observe_request_duration("rchd_api", 0.01);
 
         otel.force_flush();
 
@@ -454,12 +379,6 @@ mod tests {
             "rch_doctor_fix_steps_total",
             "rch_doctor_fix_duration_seconds",
             "rch_doctor_daemon_unreachable_total",
-            "rch_hook_invocations_total",
-            "rch_hook_duration_seconds",
-            "rch_hook_classify_duration_seconds",
-            "rch_hook_config_cache_total",
-            "rch_hook_fail_open_total",
-            "rch_hook_autostart_lock_total",
             "rch_request_duration_seconds",
         ] {
             assert!(

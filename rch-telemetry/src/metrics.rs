@@ -16,8 +16,6 @@ use tracing_subscriber::layer::Context;
 
 pub(crate) const DEFAULT_HISTOGRAM_BUCKETS: &[f64] =
     &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
-pub(crate) const HOOK_HISTOGRAM_BUCKETS: &[f64] =
-    &[0.0001, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.025, 0.05];
 const MAX_TRACKED_REQUESTS: usize = 1024;
 
 const VERDICT_LABELS: &[&str] = &["healthy", "degraded", "failing", "unknown"];
@@ -68,63 +66,6 @@ const FIX_OUTCOME_LABELS: &[&str] = &[
     "skipped",
     "dry_run",
     "rejected_by_policy",
-    "other",
-];
-const HOOK_OUTCOME_LABELS: &[&str] = &["allow", "redirect", "fail_open", "deny", "error", "other"];
-const CLASSIFY_KIND_LABELS: &[&str] = &[
-    "cargo_build",
-    "cargo_check",
-    "cargo_clippy",
-    "cargo_test",
-    "cargo_doc",
-    "cargo_nextest",
-    "cargo_bench",
-    "rustc",
-    "bun_test",
-    "bun_typecheck",
-    "cc",
-    "build_system",
-    "non_compilation",
-    "unknown",
-    "other",
-];
-const CONFIG_CACHE_RESULT_LABELS: &[&str] = &[
-    "hit",
-    "miss",
-    "disabled",
-    "corrupt_recovered",
-    "write_failed",
-    "written",
-    "other",
-];
-const CONFIG_CACHE_REASON_LABELS: &[&str] = &[
-    "none",
-    "schema_bumped",
-    "source_changed",
-    "disabled",
-    "corrupt",
-    "write_failed",
-    "source_changed_during_parse",
-    "other",
-];
-const FAIL_OPEN_REASON_LABELS: &[&str] = &[
-    "daemon_unavailable",
-    "invalid_hook_input",
-    "config_error",
-    "classification_error",
-    "timeout",
-    "worker_unavailable",
-    "dependency_preflight",
-    "remote_pipeline_failed",
-    "panic",
-    "other",
-];
-const AUTOSTART_LOCK_OUTCOME_LABELS: &[&str] = &[
-    "acquired_flock",
-    "acquired_content_fallback",
-    "contended",
-    "stale_replaced",
-    "failed",
     "other",
 ];
 const ENTRYPOINT_LABELS: &[&str] = &[
@@ -180,43 +121,13 @@ const METRIC_SPECS: &[MetricSpec] = &[
         label_values: &[],
     },
     MetricSpec {
-        name: "rch_hook_invocations_total",
-        labels: &["outcome"],
-        label_values: &[HOOK_OUTCOME_LABELS],
-    },
-    MetricSpec {
-        name: "rch_hook_duration_seconds",
-        labels: &["outcome"],
-        label_values: &[HOOK_OUTCOME_LABELS],
-    },
-    MetricSpec {
-        name: "rch_hook_classify_duration_seconds",
-        labels: &["kind"],
-        label_values: &[CLASSIFY_KIND_LABELS],
-    },
-    MetricSpec {
-        name: "rch_hook_config_cache_total",
-        labels: &["result", "reason"],
-        label_values: &[CONFIG_CACHE_RESULT_LABELS, CONFIG_CACHE_REASON_LABELS],
-    },
-    MetricSpec {
-        name: "rch_hook_fail_open_total",
-        labels: &["reason"],
-        label_values: &[FAIL_OPEN_REASON_LABELS],
-    },
-    MetricSpec {
-        name: "rch_hook_autostart_lock_total",
-        labels: &["outcome"],
-        label_values: &[AUTOSTART_LOCK_OUTCOME_LABELS],
-    },
-    MetricSpec {
         name: "rch_request_duration_seconds",
         labels: &["entrypoint"],
         label_values: &[ENTRYPOINT_LABELS],
     },
 ];
 
-/// Prometheus collectors for doctor, hook, and request-correlation events.
+/// Prometheus collectors for doctor and request-correlation events.
 #[derive(Clone)]
 pub struct Metrics {
     /// Doctor verdicts by bounded verdict and scope.
@@ -231,18 +142,6 @@ pub struct Metrics {
     pub doctor_fix_duration_seconds: HistogramVec,
     /// Doctor invocations where daemon data was unavailable.
     pub doctor_daemon_unreachable_total: Counter,
-    /// Hook invocations by final outcome.
-    pub hook_invocations_total: CounterVec,
-    /// Hook wall-clock duration in seconds by outcome.
-    pub hook_duration_seconds: HistogramVec,
-    /// Hook classification duration in seconds by normalized command kind.
-    pub hook_classify_duration_seconds: HistogramVec,
-    /// Hook config cache events by result and reason.
-    pub hook_config_cache_total: CounterVec,
-    /// Hook fail-open events by bounded reason.
-    pub hook_fail_open_total: CounterVec,
-    /// Hook autostart lock events by outcome.
-    pub hook_autostart_lock_total: CounterVec,
     /// Entrypoint request durations in seconds.
     pub request_duration_seconds: HistogramVec,
     /// Optional OTLP mirror. When present, every record/observe call is also
@@ -287,38 +186,6 @@ impl Metrics {
                 "rch_doctor_daemon_unreachable_total",
                 "Doctor invocations where daemon data was unreachable",
             ))?,
-            hook_invocations_total: counter_vec(
-                "rch_hook_invocations_total",
-                "Hook invocations by outcome",
-                &["outcome"],
-            )?,
-            hook_duration_seconds: histogram_vec(
-                "rch_hook_duration_seconds",
-                "Hook duration in seconds by outcome",
-                HOOK_HISTOGRAM_BUCKETS,
-                &["outcome"],
-            )?,
-            hook_classify_duration_seconds: histogram_vec(
-                "rch_hook_classify_duration_seconds",
-                "Hook classification duration in seconds by kind",
-                HOOK_HISTOGRAM_BUCKETS,
-                &["kind"],
-            )?,
-            hook_config_cache_total: counter_vec(
-                "rch_hook_config_cache_total",
-                "Hook config cache events by result and reason",
-                &["result", "reason"],
-            )?,
-            hook_fail_open_total: counter_vec(
-                "rch_hook_fail_open_total",
-                "Hook fail-open events by reason",
-                &["reason"],
-            )?,
-            hook_autostart_lock_total: counter_vec(
-                "rch_hook_autostart_lock_total",
-                "Hook daemon autostart lock events by outcome",
-                &["outcome"],
-            )?,
             request_duration_seconds: histogram_vec(
                 "rch_request_duration_seconds",
                 "Entrypoint request duration in seconds",
@@ -368,15 +235,6 @@ impl Metrics {
             registry,
             Box::new(self.doctor_daemon_unreachable_total.clone()),
         )?;
-        register_collector(registry, Box::new(self.hook_invocations_total.clone()))?;
-        register_collector(registry, Box::new(self.hook_duration_seconds.clone()))?;
-        register_collector(
-            registry,
-            Box::new(self.hook_classify_duration_seconds.clone()),
-        )?;
-        register_collector(registry, Box::new(self.hook_config_cache_total.clone()))?;
-        register_collector(registry, Box::new(self.hook_fail_open_total.clone()))?;
-        register_collector(registry, Box::new(self.hook_autostart_lock_total.clone()))?;
         register_collector(registry, Box::new(self.request_duration_seconds.clone()))?;
         Ok(())
     }
@@ -384,8 +242,8 @@ impl Metrics {
     /// Register only the daemon-produced collector (`rch_request_duration_seconds`).
     ///
     /// `rchd` only emits `rch_request_duration_seconds{entrypoint="rchd_api"}`;
-    /// keeping `rch_doctor_*` and `rch_hook_*` out of the daemon's Prometheus
-    /// registry avoids exporting 12 zero-producer families on `:9100/metrics`.
+    /// keeping `rch_doctor_*` out of the daemon's Prometheus registry avoids
+    /// exporting zero-producer CLI families on `:9100/metrics`.
     pub fn register_daemon_metrics(&self, registry: &Registry) -> prometheus::Result<()> {
         register_collector(registry, Box::new(self.request_duration_seconds.clone()))?;
         Ok(())
@@ -458,75 +316,6 @@ impl Metrics {
         self.doctor_daemon_unreachable_total.inc();
         if let Some(otel) = &self.otel {
             otel.record_doctor_daemon_unreachable();
-        }
-    }
-
-    /// Increment `rch_hook_invocations_total`.
-    pub fn record_hook_invocation(&self, outcome: &str) {
-        let outcome = normalize_hook_outcome(outcome);
-        self.hook_invocations_total
-            .with_label_values(&[outcome])
-            .inc();
-        if let Some(otel) = &self.otel {
-            otel.record_hook_invocation(outcome);
-        }
-    }
-
-    /// Observe `rch_hook_duration_seconds`.
-    pub fn observe_hook_duration(&self, outcome: &str, seconds: f64) {
-        let outcome = normalize_hook_outcome(outcome);
-        let seconds = sanitize_duration(seconds);
-        self.hook_duration_seconds
-            .with_label_values(&[outcome])
-            .observe(seconds);
-        if let Some(otel) = &self.otel {
-            otel.observe_hook_duration(outcome, seconds);
-        }
-    }
-
-    /// Observe `rch_hook_classify_duration_seconds`.
-    pub fn observe_hook_classify_duration(&self, kind: &str, seconds: f64) {
-        let kind = normalize_classify_kind(kind);
-        let seconds = sanitize_duration(seconds);
-        self.hook_classify_duration_seconds
-            .with_label_values(&[kind])
-            .observe(seconds);
-        if let Some(otel) = &self.otel {
-            otel.observe_hook_classify_duration(kind, seconds);
-        }
-    }
-
-    /// Increment `rch_hook_config_cache_total`.
-    pub fn record_hook_config_cache(&self, result: &str, reason: &str) {
-        let (result, reason) = (
-            normalize_config_cache_result(result),
-            normalize_config_cache_reason(reason),
-        );
-        self.hook_config_cache_total
-            .with_label_values(&[result, reason])
-            .inc();
-        if let Some(otel) = &self.otel {
-            otel.record_hook_config_cache(result, reason);
-        }
-    }
-
-    /// Increment `rch_hook_fail_open_total`.
-    pub fn record_hook_fail_open(&self, reason: &str) {
-        let reason = normalize_fail_open_reason(reason);
-        self.hook_fail_open_total.with_label_values(&[reason]).inc();
-        if let Some(otel) = &self.otel {
-            otel.record_hook_fail_open(reason);
-        }
-    }
-
-    /// Increment `rch_hook_autostart_lock_total`.
-    pub fn record_hook_autostart_lock(&self, outcome: &str) {
-        let outcome = normalize_autostart_lock_outcome(outcome);
-        self.hook_autostart_lock_total
-            .with_label_values(&[outcome])
-            .inc();
-        if let Some(otel) = &self.otel {
-            otel.record_hook_autostart_lock(outcome);
         }
     }
 
@@ -621,52 +410,6 @@ impl MetricsLayer {
                 if let Some(seconds) = fields.duration_seconds() {
                     self.metrics.observe_doctor_fix_duration(outcome, seconds);
                 }
-                true
-            }
-            "hook.invocation" | "hook.invocation.end" => {
-                let outcome = fields.string("outcome").unwrap_or("other");
-                self.metrics.record_hook_invocation(outcome);
-                if let Some(seconds) = fields.duration_seconds() {
-                    self.metrics.observe_hook_duration(outcome, seconds);
-                }
-                true
-            }
-            "hook.timing.record" | "hook.classify" | "hook.classify.end" => {
-                let kind = fields
-                    .string("kind")
-                    .or_else(|| fields.string("classification_kind"))
-                    .unwrap_or("unknown");
-                let seconds = fields.duration_seconds().unwrap_or(0.0);
-                self.metrics.observe_hook_classify_duration(kind, seconds);
-                true
-            }
-            "config.cache.hit"
-            | "config.cache.miss_schema_bumped"
-            | "config.cache.miss_source_changed"
-            | "config.cache.corrupt_recovered"
-            | "config.cache.write_failed"
-            | "config.cache.written"
-            | "config.cache.write_skipped_source_changed_during_parse" => {
-                let (result, reason) = config_cache_result_reason(event_name);
-                self.metrics.record_hook_config_cache(result, reason);
-                true
-            }
-            "hook.config.cache_hit" | "hook.config.cache_miss" => {
-                let result = fields
-                    .string("result")
-                    .unwrap_or_else(|| hook_config_cache_result_from_event(event_name));
-                let reason = fields.string("reason").unwrap_or("none");
-                self.metrics.record_hook_config_cache(result, reason);
-                true
-            }
-            "hook.fail_open" => {
-                let reason = fields.string("reason").unwrap_or("other");
-                self.metrics.record_hook_fail_open(reason);
-                true
-            }
-            "hook.autostart_lock" => {
-                let outcome = fields.string("outcome").unwrap_or("other");
-                self.metrics.record_hook_autostart_lock(outcome);
                 true
             }
             "request.start" => {
@@ -999,44 +742,6 @@ fn normalize_fix_outcome(value: &str) -> &'static str {
     normalize_from(value, FIX_OUTCOME_LABELS, "other")
 }
 
-fn normalize_hook_outcome(value: &str) -> &'static str {
-    normalize_from(value, HOOK_OUTCOME_LABELS, "other")
-}
-
-fn normalize_classify_kind(value: &str) -> &'static str {
-    let token = normalize_token(value);
-    match token.as_str() {
-        "cargobuild" => "cargo_build",
-        "cargocheck" => "cargo_check",
-        "cargoclippy" => "cargo_clippy",
-        "cargotest" => "cargo_test",
-        "cargodoc" => "cargo_doc",
-        "cargonextest" => "cargo_nextest",
-        "cargobench" => "cargo_bench",
-        "bun_test" | "buntest" => "bun_test",
-        "bun_typecheck" | "buntypecheck" => "bun_typecheck",
-        "gcc" | "g__" | "clang" | "clang__" | "cc" => "cc",
-        "make" | "cmake" | "ninja" | "meson" | "buildsystem" | "build_system" => "build_system",
-        _ => normalize_from(&token, CLASSIFY_KIND_LABELS, "other"),
-    }
-}
-
-fn normalize_config_cache_result(value: &str) -> &'static str {
-    normalize_from(value, CONFIG_CACHE_RESULT_LABELS, "other")
-}
-
-fn normalize_config_cache_reason(value: &str) -> &'static str {
-    normalize_from(value, CONFIG_CACHE_REASON_LABELS, "other")
-}
-
-fn normalize_fail_open_reason(value: &str) -> &'static str {
-    normalize_from(value, FAIL_OPEN_REASON_LABELS, "other")
-}
-
-fn normalize_autostart_lock_outcome(value: &str) -> &'static str {
-    normalize_from(value, AUTOSTART_LOCK_OUTCOME_LABELS, "other")
-}
-
 fn normalize_entrypoint(value: &str) -> &'static str {
     normalize_from(value, ENTRYPOINT_LABELS, "other")
 }
@@ -1056,29 +761,6 @@ fn fix_outcome_from_event(event_name: &str) -> &'static str {
         "doctor.fix.step.applied" => "applied",
         "doctor.fix.step.failed" => "failed",
         _ => "other",
-    }
-}
-
-fn hook_config_cache_result_from_event(event_name: &str) -> &'static str {
-    match event_name {
-        "hook.config.cache_hit" => "hit",
-        "hook.config.cache_miss" => "miss",
-        _ => "other",
-    }
-}
-
-fn config_cache_result_reason(event_name: &str) -> (&'static str, &'static str) {
-    match event_name {
-        "config.cache.hit" => ("hit", "none"),
-        "config.cache.miss_schema_bumped" => ("miss", "schema_bumped"),
-        "config.cache.miss_source_changed" => ("miss", "source_changed"),
-        "config.cache.corrupt_recovered" => ("corrupt_recovered", "corrupt"),
-        "config.cache.write_failed" => ("write_failed", "write_failed"),
-        "config.cache.written" => ("written", "none"),
-        "config.cache.write_skipped_source_changed_during_parse" => {
-            ("miss", "source_changed_during_parse")
-        }
-        _ => ("other", "other"),
     }
 }
 
@@ -1107,14 +789,18 @@ mod tests {
             .register(&registry)
             .expect("duplicate register is ignored");
         metrics.record_doctor_verdict("healthy", "all");
-        metrics.observe_hook_classify_duration("cargo_test", 0.001);
+        metrics.observe_request_duration("rchd_api", 0.001);
         let names = registry
             .gather()
             .into_iter()
             .map(|family| family.name().to_string())
             .collect::<Vec<_>>();
         assert!(names.contains(&"rch_doctor_verdict_total".to_string()));
-        assert!(names.contains(&"rch_hook_classify_duration_seconds".to_string()));
+        assert!(names.contains(&"rch_request_duration_seconds".to_string()));
+        assert!(
+            !names.iter().any(|name| name.starts_with("rch_hook_")),
+            "removed phantom rch_hook_* families must not be registered: {names:?}"
+        );
     }
 
     #[test]
@@ -1256,54 +942,6 @@ mod tests {
     }
 
     #[test]
-    fn hook_classify_event_increments_histogram() {
-        let (metrics, layer) = metrics_with_layer();
-        run_with_layer(layer, || {
-            tracing::debug!(
-                target: "rch::hook::timing",
-                kind = "CargoTest",
-                duration_us = 2_500_u64,
-                "hook.classify",
-            );
-        });
-
-        assert_eq!(
-            metrics
-                .hook_classify_duration_seconds
-                .with_label_values(&["cargo_test"])
-                .get_sample_count(),
-            1
-        );
-    }
-
-    #[test]
-    fn config_cache_event_increments_bounded_counter() {
-        let (metrics, layer) = metrics_with_layer();
-        run_with_layer(layer, || {
-            tracing::debug!(
-                target: "rch::hook::config_cache",
-                path = "/home/alice/.config/rch/config.cache.json",
-                "config.cache.hit",
-            );
-        });
-
-        assert_eq!(
-            metrics
-                .hook_config_cache_total
-                .with_label_values(&["hit", "none"])
-                .get(),
-            1.0
-        );
-        assert_eq!(
-            metrics
-                .hook_config_cache_total
-                .with_label_values(&["other", "other"])
-                .get(),
-            0.0
-        );
-    }
-
-    #[test]
     fn unmapped_rch_event_returns_false_and_self_signal_is_ignored() {
         let (_, layer) = metrics_with_layer();
         let mut fields = EventFields::default();
@@ -1434,7 +1072,7 @@ mod tests {
         let metrics = Metrics::new().expect("metrics construct");
         metrics.record_doctor_diagnostic("RCH-E100", "critical");
         metrics.record_doctor_diagnostic("/home/alice/private/token", "super_secret");
-        metrics.record_hook_fail_open("--password=hunter2");
+        metrics.observe_request_duration("--password=hunter2", 0.01);
 
         assert_eq!(
             metrics
@@ -1452,10 +1090,10 @@ mod tests {
         );
         assert_eq!(
             metrics
-                .hook_fail_open_total
+                .request_duration_seconds
                 .with_label_values(&["other"])
-                .get(),
-            1.0
+                .get_sample_count(),
+            1
         );
     }
 
@@ -1475,12 +1113,6 @@ mod tests {
         metrics.record_doctor_fix_step("applied");
         metrics.observe_doctor_fix_duration("applied", 0.05);
         metrics.record_doctor_daemon_unreachable();
-        metrics.record_hook_invocation("pass_through");
-        metrics.observe_hook_duration("pass_through", 0.001);
-        metrics.observe_hook_classify_duration("non_compilation", 0.0002);
-        metrics.record_hook_config_cache("hit", "fresh");
-        metrics.record_hook_fail_open("daemon_unreachable");
-        metrics.record_hook_autostart_lock("acquired");
         metrics.observe_request_duration("rchd_api", 0.01);
 
         let family_names: Vec<String> = registry
@@ -1491,8 +1123,72 @@ mod tests {
         assert_eq!(
             family_names,
             vec!["rch_request_duration_seconds".to_string()],
-            "daemon registration must not expose CLI doctor/hook families"
+            "daemon registration must not expose CLI doctor families"
         );
+    }
+
+    #[test]
+    fn telemetry_dead_metric_guard_verifies_every_spec_has_live_emitter() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("rch-telemetry sits under workspace root");
+        let doctor_src = std::fs::read_to_string(workspace_root.join("rch/src/doctor.rs"))
+            .expect("read rch/src/doctor.rs");
+        let rchd_tracing_src =
+            std::fs::read_to_string(workspace_root.join("rchd/src/metrics/tracing.rs"))
+                .expect("read rchd/src/metrics/tracing.rs");
+
+        // Every family in METRIC_SPECS must map to a real live tracing event or helper call.
+        let emitters: &[(&str, &str, &str)] = &[
+            ("rch_doctor_verdict_total", "doctor.verdict", &doctor_src),
+            (
+                "rch_doctor_probe_duration_seconds",
+                "doctor.probe.end",
+                &doctor_src,
+            ),
+            (
+                "rch_doctor_diagnostic_total",
+                "doctor.diagnostic",
+                &doctor_src,
+            ),
+            (
+                "rch_doctor_fix_steps_total",
+                "doctor.remediation.step",
+                &doctor_src,
+            ),
+            (
+                "rch_doctor_fix_duration_seconds",
+                "doctor.remediation.step",
+                &doctor_src,
+            ),
+            (
+                "rch_doctor_daemon_unreachable_total",
+                "daemon_unreachable",
+                &doctor_src,
+            ),
+            (
+                "rch_request_duration_seconds",
+                "observe_request_duration(",
+                &rchd_tracing_src,
+            ),
+        ];
+
+        assert_eq!(
+            Metrics::specs().len(),
+            emitters.len(),
+            "every METRIC_SPECS entry must have a verified live emitter entry"
+        );
+        for spec in Metrics::specs() {
+            let (_, marker, src) = emitters
+                .iter()
+                .find(|(name, _, _)| *name == spec.name)
+                .unwrap_or_else(|| panic!("missing emitter mapping for {}", spec.name));
+            assert!(
+                src.contains(marker),
+                "metric {} expected live emitter token {marker:?} in production source",
+                spec.name
+            );
+        }
     }
 
     #[test]

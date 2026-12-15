@@ -275,10 +275,8 @@ The transfer byte and file counters grow when a remote build is released, by
 everything that build moved, so their rate comes in steps. Byte counts are
 what went over the wire, compressed by rsync. Releases from older `rch`
 clients carry no counts and add nothing; the daemon accepts them as before.
-
-`rch_transfer_compression_ratio` stays empty: the hook reports only the bytes
-on the wire, not their uncompressed size, so nothing measures a ratio and the
-`RchPoorCompression` rule cannot fire.
+(Compression ratio is not exported because `rch` reports wire bytes rather than
+uncompressed payload sizes.)
 
 Command classification happens in the hook, so the daemon has no per-tier
 classification metrics: commands the hook rejects never reach it. For the
@@ -303,7 +301,7 @@ counted: the build queues.
 
 ### OpenTelemetry (OTLP) Export
 
-The doctor/hook event metrics (`rch_doctor_*`, `rch_hook_*`,
+The doctor and request event metrics (`rch_doctor_*`,
 `rch_request_duration_seconds`) are mirrored to an OpenTelemetry collector
 over OTLP/gRPC when enabled. The Prometheus inventory remains the single
 source of truth — OTLP carries the *same* metric names and labels, so both
@@ -583,9 +581,8 @@ Alert groups:
 - **rch-daemon** - Daemon down, high connection count
 - **rch-slot-utilization** - Capacity planning alerts
 
-`RchPoorCompression` reads `rch_transfer_compression_ratio`, which nothing
-measures yet, so it never fires. There is no rule for the 1ms
-non-compilation budget, because the daemon never sees those decisions.
+There is no rule for the 1ms non-compilation budget, because the daemon never
+sees those decisions (the hook handles pass-through locally).
 
 ### Terminal Dashboard
 

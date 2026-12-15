@@ -123,12 +123,38 @@ struct ColorScheme {
     selected_fg: PackedRgba,
 }
 
-/// Render the main dashboard layout.
-pub fn render(frame: &mut Frame, state: &TuiState) {
-    let colors = get_colors(state.high_contrast, state.color_blind);
+/// Computed layout rectangles shared by rendering and mouse hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PanelLayout {
+    pub header: Rect,
+    pub main: Rect,
+    pub detail: Option<Rect>,
+    pub footer: Rect,
+    pub workers: Rect,
+    pub active_builds: Rect,
+    pub build_history: Rect,
+}
 
-    let has_detail = state.show_detail && state.selected_detail().is_some();
+/// Split the main content area into `(workers, active_builds, build_history)`.
+fn split_main_content(main: Rect) -> (Rect, Rect, Rect) {
+    let h_chunks = Flex::horizontal()
+        .constraints([
+            Constraint::Percentage(40.0), // Workers
+            Constraint::Percentage(60.0), // Builds
+        ])
+        .split(main);
+    let build_chunks = Flex::vertical()
+        .constraints([
+            Constraint::Percentage(50.0), // Active builds
+            Constraint::Percentage(50.0), // Build history
+        ])
+        .split(h_chunks[1]);
+    (h_chunks[0], build_chunks[0], build_chunks[1])
+}
 
+/// Compute dashboard layout rectangles (single source of truth for both
+/// rendering and mouse click hit-testing).
+pub(crate) fn compute_panel_layout(area: Rect, has_detail: bool) -> PanelLayout {
     let chunks = if has_detail {
         Flex::vertical()
             .margin(ftui_core::geometry::Sides::all(1))
@@ -138,7 +164,7 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
                 Constraint::Fixed(3), // Detail bar
                 Constraint::Fixed(3), // Footer
             ])
-            .split(frame.bounds())
+            .split(area)
     } else {
         Flex::vertical()
             .margin(ftui_core::geometry::Sides::all(1))
@@ -147,18 +173,39 @@ pub fn render(frame: &mut Frame, state: &TuiState) {
                 Constraint::Min(10),  // Main content
                 Constraint::Fixed(3), // Footer
             ])
-            .split(frame.bounds())
+            .split(area)
     };
-
-    render_header(frame, chunks[0], state, &colors);
-    render_main_content(frame, chunks[1], state, &colors);
-
-    if has_detail {
-        render_detail_bar(frame, chunks[2], state, &colors);
-        render_footer(frame, chunks[3], state, &colors);
+    let (header, main, detail, footer) = if has_detail {
+        (chunks[0], chunks[1], Some(chunks[2]), chunks[3])
     } else {
-        render_footer(frame, chunks[2], state, &colors);
+        (chunks[0], chunks[1], None, chunks[2])
+    };
+    let (workers, active_builds, build_history) = split_main_content(main);
+    PanelLayout {
+        header,
+        main,
+        detail,
+        footer,
+        workers,
+        active_builds,
+        build_history,
     }
+}
+
+/// Render the main dashboard layout.
+pub fn render(frame: &mut Frame, state: &TuiState) {
+    let colors = get_colors(state.high_contrast, state.color_blind);
+
+    let has_detail = state.show_detail && state.selected_detail().is_some();
+    let layout = compute_panel_layout(frame.bounds(), has_detail);
+
+    render_header(frame, layout.header, state, &colors);
+    render_main_content(frame, layout.main, state, &colors);
+
+    if let Some(detail_area) = layout.detail {
+        render_detail_bar(frame, detail_area, state, &colors);
+    }
+    render_footer(frame, layout.footer, state, &colors);
 
     // Render overlays on top
     if let Some(ref modal) = state.detail_modal {
@@ -342,24 +389,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, colors: 
         return;
     }
 
-    let chunks = Flex::horizontal()
-        .constraints([
-            Constraint::Percentage(40.0), // Workers
-            Constraint::Percentage(60.0), // Builds
-        ])
-        .split(area);
-
-    render_workers_panel(frame, chunks[0], state, colors);
-
-    let build_chunks = Flex::vertical()
-        .constraints([
-            Constraint::Percentage(50.0), // Active builds
-            Constraint::Percentage(50.0), // Build history
-        ])
-        .split(chunks[1]);
-
-    render_active_builds_panel(frame, build_chunks[0], state, colors);
-    render_build_history_panel(frame, build_chunks[1], state, colors);
+    let (workers, active_builds, build_history) = split_main_content(area);
+    render_workers_panel(frame, workers, state, colors);
+    render_active_builds_panel(frame, active_builds, state, colors);
+    render_build_history_panel(frame, build_history, state, colors);
 }
 
 /// Render the workers panel.
@@ -596,14 +629,19 @@ fn render_build_history_panel(
         })
         .collect();
 
-    // Build title with sort indicator
+    // Build title with sort and active filter indicators
     let sort_indicator = state.build_history_sort.display_name();
-    let title = if state.filter_mode || !state.filter.query.is_empty() {
+    let title = if state.filter_mode || state.has_active_filter() {
+        let filter_badge = state
+            .active_filter_summary()
+            .map(|summary| format!(" [filter: {summary}]"))
+            .unwrap_or_default();
         format!(
-            "Build History [{}/{}] (sorted: {}) (/ to filter)",
+            "Build History [{}/{}] (sorted: {}){} (/ to filter)",
             filtered.len(),
             state.build_history.len(),
-            sort_indicator
+            sort_indicator,
+            filter_badge,
         )
     } else {
         format!(
@@ -724,10 +762,22 @@ fn render_detail_bar(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
 fn render_footer(frame: &mut Frame, area: Rect, state: &TuiState, colors: &ColorScheme) {
     let hints = if state.detail_modal.is_some() {
         vec![("Esc/Enter", "Close details"), ("y", "Copy")]
+    } else if state.show_help {
+        vec![("?/F1/Esc/q", "Close help")]
+    } else if state.show_remediation {
+        vec![("R/Esc/q", "Close remediation"), ("r", "Refresh")]
     } else if state.filter_mode {
         vec![("Esc", "Exit filter"), ("Enter", "Apply")]
     } else if state.log_view.is_some() {
-        vec![("Esc", "Close logs"), ("↑/↓", "Scroll"), ("y", "Copy")]
+        vec![("Esc", "Close events"), ("↑/↓", "Scroll"), ("y", "Copy")]
+    } else if state.selected_panel == Panel::BuildHistory {
+        vec![
+            ("q", "Quit"),
+            ("/", "Search"),
+            ("p/f/w/c", "Pass/Fail/Worker/Clear"),
+            ("s/S", "Sort"),
+            ("?", "Help"),
+        ]
     } else {
         vec![
             ("q", "Quit"),
@@ -788,15 +838,15 @@ fn render_help_overlay(frame: &mut Frame, colors: &ColorScheme) {
         Line::from("  H / L       Jump to first / last panel"),
         Line::from("  g / G       Jump to first / last item"),
         Line::from("  Enter       Select/expand item"),
-        Line::from("  Backspace   Go back / Close log view"),
+        Line::from("  Backspace   Go back / Close event stream"),
+        Line::from("  Click/Wheel Focus panel, select row, scroll"),
         Line::from(""),
         Line::from_spans(vec![Span::styled(
-            "Scrolling (Log View)",
+            "Scrolling (Event Stream)",
             Style::new().bold(),
         )]),
         Line::from("  PgUp/PgDn   Scroll page up/down"),
-        Line::from("  g           Jump to top"),
-        Line::from("  G           Jump to bottom (resume auto-scroll)"),
+        Line::from("  g / G       Jump to top / bottom (resume auto-scroll)"),
         Line::from(""),
         Line::from_spans(vec![Span::styled("Actions", Style::new().bold())]),
         Line::from("  r / R       Refresh data / toggle remediation overlay"),
@@ -806,29 +856,26 @@ fn render_help_overlay(frame: &mut Frame, colors: &ColorScheme) {
             "Worker Actions (Workers panel)",
             Style::new().bold(),
         )]),
-        Line::from("  d           Drain selected worker"),
-        Line::from("  e           Enable selected worker"),
-        Line::from("  D           Drain ALL workers"),
-        Line::from("  E           Enable ALL workers"),
+        Line::from("  d / D       Drain selected / Drain ALL workers"),
+        Line::from("  e / E       Enable selected / Enable ALL workers"),
         Line::from(""),
         Line::from_spans(vec![Span::styled(
             "Build Actions (Active Builds panel)",
             Style::new().bold(),
         )]),
-        Line::from("  x           Cancel selected build (SIGTERM)"),
-        Line::from("  X           Force kill selected build (SIGKILL)"),
+        Line::from("  x / X       Cancel selected (SIGTERM) / Force kill"),
         Line::from(""),
         Line::from_spans(vec![Span::styled("Search & Filter", Style::new().bold())]),
-        Line::from("  /           Open filter (Build History panel)"),
-        Line::from("  Enter       Apply filter"),
-        Line::from("  Esc         Cancel filter"),
+        Line::from("  /           Open text filter (Build History panel)"),
+        Line::from("  p / f       Toggle passed-only / failed-only filter"),
+        Line::from("  w / c       Cycle worker filter / clear all filters"),
+        Line::from("  Enter / Esc Apply / cancel text filter"),
         Line::from(""),
         Line::from_spans(vec![Span::styled(
             "Sort (Build History panel)",
             Style::new().bold(),
         )]),
-        Line::from("  s           Cycle sort order"),
-        Line::from("  S           Reverse sort direction"),
+        Line::from("  s / S       Cycle sort order / reverse sort direction"),
         Line::from(""),
         Line::from_spans(vec![Span::styled("General", Style::new().bold())]),
         Line::from("  q, Esc      Quit / Close overlay"),
@@ -836,7 +883,7 @@ fn render_help_overlay(frame: &mut Frame, colors: &ColorScheme) {
         Line::from("  Ctrl+C      Force quit"),
         Line::from(""),
         Line::from(Span::styled(
-            "Press any key to close",
+            "Press ?, F1, Esc, Backspace, or q to close",
             Style::new().fg(colors.muted),
         )),
     ];
@@ -975,7 +1022,7 @@ fn render_remediation_overlay(frame: &mut Frame, state: &TuiState, colors: &Colo
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Press 'R' or any key to close",
+        "Press R, Esc, Backspace, or q to close (r to refresh)",
         Style::new().fg(colors.muted),
     )));
 
@@ -1300,7 +1347,7 @@ fn render_logs_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors: &C
         .unwrap_or_default();
 
     let title = format!(
-        "Build Logs: {}{}{}{} (Esc to close, PgUp/PgDn to scroll)",
+        "Build Events: {}{}{}{} (Esc to close, PgUp/PgDn to scroll; compiler output streams to caller stderr)",
         log_view.build_id, scroll_indicator, auto_scroll_indicator, status_suffix,
     );
 
@@ -2388,7 +2435,7 @@ mod tests {
             let colors = get_colors(false, ColorBlindMode::None);
             render_footer(f, Rect::new(0, 0, 80, 5), &state, &colors);
         });
-        assert!(content.contains("Close logs"));
+        assert!(content.contains("Close events"));
         assert!(content.contains("Scroll"));
         assert!(content.contains("Copy"));
         info!("TEST PASS: test_render_footer_log_view_hints");
@@ -2410,7 +2457,7 @@ mod tests {
             let colors = get_colors(false, ColorBlindMode::None);
             render_logs_panel(f, Rect::new(0, 0, 80, 8), &state, &colors);
         });
-        assert!(content.contains("Build Logs"));
+        assert!(content.contains("Build Events"));
         info!("TEST PASS: test_render_logs_panel_empty_lines");
     }
 

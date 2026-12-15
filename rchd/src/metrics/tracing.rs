@@ -156,7 +156,6 @@ mod tests {
         // Even if CLI-only metrics are mutated on this handle, they must not be
         // registered on the daemon's Prometheus registry.
         metrics.record_doctor_verdict("pass", "full");
-        metrics.record_hook_invocation("pass_through");
         drop(RequestDuration::start(Some(metrics)));
         let mut text = Vec::new();
         prometheus::TextEncoder::new()
