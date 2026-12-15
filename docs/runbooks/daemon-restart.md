@@ -348,6 +348,45 @@ subsequent probes share the remaining wait budget, including when a daemon
 stops replying. A zero value refuses after the first closed observation. A proven
 no-start refusal retires the wrapper's lease without inventing a remote exit code.
 
+### When the daemon socket filesystem is full
+
+If the daemon keeps restarting, inspect the socket from the affected dispatcher.
+An unreachable daemon can leave a stale socket even when its history is readable.
+
+```bash
+rch daemon status --json
+rch status --json
+rch check
+```
+
+Look for `error.context.socket_directory` and
+`error.context.socket_storage_exhausted`. The latter reports `blocks`, `inodes`,
+or `blocks and inodes` when the filesystem reports zero availability for a
+measured resource. A failed connection alone cannot establish the cause. The
+client checks the configured socket directory without writing to it.
+
+On Linux, compare the affected directory with the path in the startup journal.
+
+```bash
+socket=$(rch config get general.socket_path --json | jq -er '.data.value')
+directory=$(dirname -- "$socket")
+df -h -- "$directory"
+df -i -- "$directory"
+journalctl --user -u rchd.service -n 40 --no-pager
+```
+
+By default, `rchd` must be able to persist a new ownership snapshot beside
+the socket. A full `$XDG_RUNTIME_DIR` can prevent this even with ample space on
+the project volume. If the service uses `--history-file`, inspect its directory
+separately. Check quotas and the space needed for a fresh snapshot if the
+journal reports a failed write despite some free space.
+
+Restore capacity on the affected filesystem and keep large scratch jobs off
+the runtime volume. Preserve the existing history, ownership snapshot, socket
+and client leases. Changing the history path during an incident can strand
+outstanding reservations. Follow the supervisor procedure below, then confirm
+that `rch daemon admission status --json` reports open admission.
+
 ### Recover Through the Matching Supervisor
 
 Use this after repairing a durable ownership storage fault, or when the daemon

@@ -483,11 +483,104 @@ async fn wait_for_daemon_ready() -> bool {
     false
 }
 
+/// A failed connect alone cannot tell us why rchd stopped. Check the actual
+/// socket directory, where rchd also persists ownership by default. Never
+/// write a probe or assume a custom --history-file is on this filesystem.
+#[derive(Debug)]
+pub(crate) struct SocketStorageFull<'a> {
+    directory: &'a Path,
+    resource: &'static str,
+}
+
+impl<'a> SocketStorageFull<'a> {
+    #[cfg(unix)]
+    pub(crate) fn inspect(socket: &'a Path) -> Option<Self> {
+        let parent = socket.parent()?;
+        let directory = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        let stats = rustix::fs::statvfs(directory).ok()?;
+        Self::from_counts(
+            directory,
+            stats.f_blocks,
+            stats.f_bavail,
+            stats.f_files,
+            stats.f_favail,
+        )
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn inspect(_socket: &'a Path) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn from_counts(
+        directory: &'a Path,
+        blocks: u64,
+        available_blocks: u64,
+        inodes: u64,
+        available_inodes: u64,
+    ) -> Option<Self> {
+        // A zero total can mean the filesystem has no fixed pool (e.g.
+        // btrfs inodes). Reserved blocks need not be available to rchd.
+        let resource = match (
+            blocks > 0 && available_blocks == 0,
+            inodes > 0 && available_inodes == 0,
+        ) {
+            (true, true) => "blocks and inodes",
+            (true, false) => "blocks",
+            (false, true) => "inodes",
+            (false, false) => return None,
+        };
+        Some(Self {
+            directory,
+            resource,
+        })
+    }
+
+    pub(crate) fn warning(&self) -> String {
+        format!(
+            "Daemon socket filesystem at {:?} has no available {}. Free space there and check the rchd journal. Preserve ownership files.",
+            self.directory, self.resource
+        )
+    }
+
+    fn annotate(&self, mut error: ApiError) -> ApiError {
+        let warning = self.warning();
+        let details = match error.details.take() {
+            Some(details) => format!("{details}. {warning}"),
+            None => warning.clone(),
+        };
+        error.remediation.insert(0, warning);
+        error
+            .with_details(details)
+            .with_context("socket_directory", self.directory.to_string_lossy())
+            .with_context("socket_storage_exhausted", self.resource)
+    }
+
+    /// Keep the transport error downcastable by callers that implement recovery.
+    #[cfg(unix)]
+    pub(super) fn connection_error(&self, error: anyhow::Error) -> anyhow::Error {
+        let api = self.annotate(ApiError::new(
+            ErrorCode::InternalDaemonSocket,
+            format!("{error:#}"),
+        ));
+        error.context(api)
+    }
+}
+
 /// Why `rch daemon status` or `rch daemon reload` failed when no daemon
 /// answered on the configured socket. A missing socket means nothing is
 /// running; a socket that exists but does not answer is stale or belongs to a
 /// hung daemon.
-fn daemon_not_running_error(socket_path: &str, socket_exists: bool) -> ApiError {
+fn daemon_not_running_error(
+    socket_path: &str,
+    socket_exists: bool,
+    storage: Option<&SocketStorageFull<'_>>,
+) -> ApiError {
     let (code, details, socket_state) = if socket_exists {
         (
             ErrorCode::InternalDaemonSocket,
@@ -509,6 +602,9 @@ fn daemon_not_running_error(socket_path: &str, socket_exists: bool) -> ApiError 
         "Start the daemon: rch daemon start".to_string(),
         "See why it stopped: rch daemon logs".to_string(),
     ];
+    if let Some(full) = storage {
+        return full.annotate(error);
+    }
     error
 }
 
@@ -568,7 +664,11 @@ pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
         // still see the probed socket, and add the reason for the failure.
         let _ = ctx.json(&ApiResponse {
             success: false,
-            error: Some(daemon_not_running_error(&socket_path_str, socket_exists)),
+            error: Some(daemon_not_running_error(
+                &socket_path_str,
+                socket_exists,
+                SocketStorageFull::inspect(socket_path).as_ref(),
+            )),
             ..response
         });
         return Err(crate::doctor::DoctorExit(1).into());
@@ -631,11 +731,19 @@ pub async fn daemon_status(ctx: &OutputContext) -> Result<()> {
             style.muted(socket_note)
         );
         eprintln!();
-        eprintln!(
-            "  {} Start with: {}",
-            StatusIndicator::Info.display(style),
-            style.highlight("rch daemon start")
-        );
+        if let Some(full) = SocketStorageFull::inspect(socket_path) {
+            eprintln!(
+                "  {} {}",
+                StatusIndicator::Error.display(style),
+                full.warning()
+            );
+        } else {
+            eprintln!(
+                "  {} Start with: {}",
+                StatusIndicator::Info.display(style),
+                style.highlight("rch daemon start")
+            );
+        }
     }
 
     if running {
@@ -1979,11 +2087,14 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
 
     // Check if daemon is running
     if !Path::new(&socket_path_str).exists() {
+        let storage = SocketStorageFull::inspect(Path::new(&socket_path_str));
         if ctx.is_json() {
             let _ = ctx.json(&ApiResponse::<()>::err(
                 "daemon reload",
-                daemon_not_running_error(&socket_path_str, false),
+                daemon_not_running_error(&socket_path_str, false, storage.as_ref()),
             ));
+        } else if let Some(full) = storage {
+            eprintln!("{}", full.warning());
         } else {
             println!(
                 "{} Daemon is not running. Start it with {}",
@@ -2104,6 +2215,7 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
                 let error = daemon_not_running_error(
                     &socket_path_str,
                     Path::new(&socket_path_str).exists(),
+                    SocketStorageFull::inspect(Path::new(&socket_path_str)).as_ref(),
                 )
                 .with_details(format!("Failed to communicate with daemon: {}", e));
                 let _ = ctx.json(&ApiResponse::<()>::err("daemon reload", error));
@@ -2256,6 +2368,63 @@ pub fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_storage_reports_only_exhausted_measured_resources() {
+        let directory = Path::new("/run/user/1011");
+        for (blocks, available, inodes, free, expected) in [
+            (100, 0, 200, 1, Some("blocks")),
+            (100, 1, 200, 0, Some("inodes")),
+            (100, 0, 200, 0, Some("blocks and inodes")),
+            (100, 1, 200, 1, None),
+            (100, 1, 0, 0, None),
+            (0, 0, 0, 0, None),
+            (0, 0, 1, 0, Some("inodes")),
+            (1, 0, 0, 0, Some("blocks")),
+        ] {
+            let full = SocketStorageFull::from_counts(directory, blocks, available, inodes, free);
+            assert_eq!(full.as_ref().map(|value| value.resource), expected);
+            let Some(full) = full else { continue };
+            for (exists, code, state) in [
+                (true, "RCH-E500", "unresponsive"),
+                (false, "RCH-E502", "missing"),
+            ] {
+                let socket = "/run/user/1011/custom.sock";
+                let api = daemon_not_running_error(socket, exists, Some(&full));
+                assert_eq!(api.code, code);
+                assert_eq!(api.context.fields["socket_state"], state);
+                assert_eq!(api.context.fields["socket_path"], socket);
+                assert_eq!(api.context.fields["socket_directory"], "/run/user/1011");
+                assert_eq!(
+                    api.context.fields["socket_storage_exhausted"],
+                    full.resource
+                );
+                assert!(api.remediation[0].contains("Preserve ownership"));
+                assert!(api.to_string().contains("/run/user/1011"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_storage_probe_does_not_create_or_modify_missing_or_stale_endpoints() {
+        let root = rch_common::testing::short_socket_dir();
+        let absent = root.path().join("absent");
+        assert!(SocketStorageFull::inspect(&absent.join("d.sock")).is_none());
+        assert!(!absent.exists());
+        let socket = root.path().join("d.sock");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let storage = rustix::fs::statvfs(root.path()).unwrap();
+        assert!(storage.f_bavail > 0 && (storage.f_files == 0 || storage.f_favail > 0));
+        assert!(SocketStorageFull::inspect(&socket).is_none());
+        let stale = daemon_not_running_error(socket.to_str().unwrap(), true, None);
+        assert_eq!(stale.context.fields["socket_state"], "unresponsive");
+        let context = &stale.context.fields;
+        assert!(!context.contains_key("socket_storage_exhausted"));
+        assert!(socket.exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

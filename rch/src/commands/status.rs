@@ -4054,7 +4054,7 @@ fn local_fallback_issue_from(
 }
 
 fn status_error_with_local_builds(
-    error: anyhow::Error,
+    mut error: anyhow::Error,
     hints: &[crate::status_types::RemediationHint],
 ) -> anyhow::Error {
     if hints.is_empty() {
@@ -4067,6 +4067,14 @@ fn status_error_with_local_builds(
         .map(|hint| hint.message.as_str())
         .collect::<Vec<_>>()
         .join("; ");
+    // Keep an existing socket storage diagnosis alongside the local build
+    // observations, without wrapping the same typed error twice.
+    if let Some(api) = error.downcast_mut::<rch_common::ApiError>() {
+        api.context
+            .fields
+            .insert("local_build_warning".into(), warning);
+        return error;
+    }
     let code = if error.downcast_ref::<serde_json::Error>().is_some() {
         rch_common::ErrorCode::InternalSerdeError
     } else {
@@ -4821,6 +4829,17 @@ struct HookCheckInfo {
     installed: bool,
 }
 
+fn daemon_unavailable_issue(error: &anyhow::Error) -> String {
+    // The short human report displays only the first issue.
+    if let Some(api) = error.downcast_ref::<rch_common::ApiError>()
+        && api.context.fields.contains_key("socket_storage_exhausted")
+        && let Some(details) = &api.details
+    {
+        return format!("Daemon not running. {details}");
+    }
+    "Daemon not running".to_string()
+}
+
 /// Quick health check: "Is RCH working right now?"
 ///
 /// Returns exit codes:
@@ -4920,7 +4939,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
                 }
             }
         }
-        Err(_) => {
+        Err(error) => {
             // Daemon not running or socket not found
             let daemon_info = DaemonCheckInfo {
                 running: false,
@@ -4937,7 +4956,7 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
                 2,
                 daemon_info,
                 workers_info,
-                vec!["Daemon not running".to_string()],
+                vec![daemon_unavailable_issue(&error)],
             )
         }
     };
@@ -5507,6 +5526,42 @@ mod tests {
                 .contains("pid=4242")
         );
         assert!(local_build_status_hints(None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_storage_survives_status_hints_and_check_readiness() {
+        use crate::commands::daemon::SocketStorageFull;
+        let failure = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let original = failure.to_string();
+        let error = anyhow::Error::new(failure);
+        assert_eq!(daemon_unavailable_issue(&error), "Daemon not running");
+        let full = SocketStorageFull::from_counts(Path::new("/custom/run"), 9, 0, 20, 1).unwrap();
+        let error = full.connection_error(error);
+        let hints = [crate::status_types::RemediationHint {
+            reason_code: "local_fallbacks".into(),
+            severity: "warning".into(),
+            message: "2 local builds".into(),
+            suggested_action: "inspect".into(),
+            worker_id: None,
+        }];
+        let error = status_error_with_local_builds(error, &hints);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        let check = daemon_unavailable_issue(&error);
+        assert!(check.contains("/custom/run") && check.contains("no available blocks"));
+        let api = crate::top_level_api_error(&error);
+        let json = serde_json::to_value(ApiResponse::<()>::err("status", api)).unwrap();
+        assert_eq!(json["success"], false);
+        assert_eq!(json["error"]["code"], "RCH-E500");
+        let context = &json["error"]["context"];
+        assert_eq!(context["local_build_warning"], "2 local builds");
+        assert_eq!(context["socket_directory"], "/custom/run");
+        assert_eq!(context["socket_storage_exhausted"], "blocks");
+        let details = json["error"]["details"].as_str().unwrap();
+        assert!(details.contains(&original));
     }
 
     fn check_issue(severity: &str, summary: &str) -> IssueFromApi {

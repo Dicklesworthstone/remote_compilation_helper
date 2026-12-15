@@ -914,14 +914,20 @@ pub async fn send_daemon_command(_command: &str) -> Result<String> {
 pub async fn send_daemon_command(command: &str) -> Result<String> {
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
-    if !socket_path.exists() {
-        return Err(DaemonError::SocketNotFound {
+    let response = if socket_path.exists() {
+        send_daemon_command_to_socket(socket_path, command).await
+    } else {
+        Err(DaemonError::SocketNotFound {
             socket_path: socket_path.display().to_string(),
         }
-        .into());
-    }
-
-    send_daemon_command_to_socket(socket_path, command).await
+        .into())
+    };
+    response.map_err(
+        |error| match super::daemon::SocketStorageFull::inspect(socket_path) {
+            Some(full) => full.connection_error(error),
+            None => error,
+        },
+    )
 }
 
 #[cfg(unix)]

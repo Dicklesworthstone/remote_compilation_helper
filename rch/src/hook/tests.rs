@@ -17952,6 +17952,29 @@ fn test_build_socket_failure_incident_records_reason_and_mismatch() {
 }
 
 #[test]
+fn socket_storage_keeps_incident_reason_and_redacts_home_on_terminal_failure() {
+    use crate::commands::daemon::SocketStorageFull;
+    let full = SocketStorageFull::from_counts(Path::new("/home/alice/run"), 8, 1, 8, 0).unwrap();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    for (refused, code) in [(true, "RCH-I012"), (false, "RCH-I011")] {
+        let detail = report_daemon_storage(&full, &reporter, refused);
+        let event = build_local_fallback_incident(
+            "cargo check",
+            "daemon unavailable",
+            refused,
+            1_700_000_000_001,
+            Some(&detail),
+        );
+        assert_eq!(event.reason_code.code(), code);
+        assert_eq!(event.details["reason"], "daemon unavailable");
+        let error = &event.details["error"];
+        assert!(error.contains("no available inodes"));
+        assert!(error.contains("/home/<redacted>/run"));
+        assert!(!error.contains("alice"));
+    }
+}
+
+#[test]
 fn test_build_recovery_terminal_incident_proof_vs_fallback() {
     // Proof mode => ProofRefusal (RCH-I012), no local fallback allowed.
     let refusal = super::build_recovery_terminal_incident(

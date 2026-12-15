@@ -2320,6 +2320,22 @@ enum DaemonRecoveryAction {
     Refuse,
 }
 
+/// Display the actual endpoint locally but mask home paths before passing
+/// the explanation into the persistent terminal incident.
+fn report_daemon_storage(
+    full: &crate::commands::daemon::SocketStorageFull<'_>,
+    reporter: &HookReporter,
+    refusing: bool,
+) -> String {
+    let warning = full.warning();
+    if refusing {
+        reporter.summary_critical(&format!("[RCH] {warning}"));
+    } else {
+        reporter.summary(&format!("[RCH] {warning}"));
+    }
+    redact_path(&warning)
+}
+
 /// Decide the terminal action. `retry_succeeded` is whether the post-autostart
 /// selection retry produced a usable daemon response. A successful retry always
 /// wins; otherwise proof mode refuses and convenience mode falls back.
@@ -5782,13 +5798,28 @@ pub async fn run_exec(
                 None
             };
 
-            if retry.is_none() {
+            let storage_warning = if retry.is_none() {
                 // Every selection failure passed the unconfirmed-outcome gate
                 // above, so no admission request was dispatched. Retire
                 // this wrapper before the terminal policy can run locally or
                 // exit: process::exit does not run lease cleanup.
                 durable_lease.confirm_failed_before_admission()?;
-            }
+                // Recovery may have selected an alternate socket. Diagnose
+                // the final endpoint only on failure, keeping the reason
+                // stable for receipts and local-fallback aggregation.
+                crate::commands::daemon::SocketStorageFull::inspect(Path::new(
+                    &config.general.socket_path,
+                ))
+                .map(|full| {
+                    report_daemon_storage(
+                        &full,
+                        &reporter,
+                        require_remote || !config.compilation.allow_local_fallback,
+                    )
+                })
+            } else {
+                None
+            };
 
             match decide_recovery_action(retry.is_some(), strict_remote) {
                 // Daemon came back after autostart + retry — proceed remotely.
@@ -5815,7 +5846,7 @@ pub async fn run_exec(
                         "daemon unavailable",
                         require_remote,
                         config.compilation.allow_local_fallback,
-                        None,
+                        storage_warning.as_deref(),
                         None,
                     );
                 }
@@ -5830,7 +5861,7 @@ pub async fn run_exec(
                         "daemon unavailable",
                         require_remote,
                         config.compilation.allow_local_fallback,
-                        None,
+                        storage_warning.as_deref(),
                         None,
                     );
                 }
