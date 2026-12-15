@@ -204,6 +204,9 @@ pub enum ErrorCode {
     BuildCargoWorkspaceInheritance,
     /// A worker stopped or refused a job to preserve its build disk budget.
     BuildDiskBudgetExceeded,
+    /// Another rch process owns a durable job's journal (usually rchd's own
+    /// recovery of an orphaned wrapper); nothing was changed.
+    BuildJobJournalBusy,
 
     // -- Process Triage (E310-E319) --
     /// Process triage adapter binary unavailable or not installed
@@ -380,6 +383,7 @@ impl ErrorCode {
             Self::BuildArtifactForeignTarget => 327,
             Self::BuildCargoWorkspaceInheritance => 329,
             Self::BuildDiskBudgetExceeded => 330,
+            Self::BuildJobJournalBusy => 331,
 
             // Process Triage (310-319)
             Self::ProcessTriageAdapterUnavailable => 310,
@@ -561,6 +565,7 @@ impl ErrorCode {
                 "Cargo workspace inheritance failed under remote topology"
             }
             Self::BuildDiskBudgetExceeded => "Remote build disk budget could not be maintained",
+            Self::BuildJobJournalBusy => "Another rch process owns this job's journal",
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => {
@@ -970,6 +975,11 @@ impl ErrorCode {
                 "Reduce artifact sizes with appropriate CARGO_PROFILE_* settings",
                 "Inspect the typed failure before retrying; a started job must not be replayed automatically",
             ],
+            Self::BuildJobJournalBusy => &[
+                "rchd recovers a job whose wrapper is gone by itself and owns the journal until that attempt ends",
+                "Wait, then run `rch jobs show <wrapper-id>`; repeat the same `rch jobs` command only if the job is still pending",
+                "Nothing was replayed or changed; leave the job's lock files in place",
+            ],
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => &[
@@ -1312,6 +1322,7 @@ impl ErrorCode {
             Self::BuildArtifactForeignTarget,
             Self::BuildCargoWorkspaceInheritance,
             Self::BuildDiskBudgetExceeded,
+            Self::BuildJobJournalBusy,
             // Process Triage
             Self::ProcessTriageAdapterUnavailable,
             Self::ProcessTriageDetectorUncertain,
@@ -1718,6 +1729,11 @@ mod tests {
         assert_eq!(ErrorCode::BuildDiskBudgetExceeded.code_string(), "RCH-E330");
         assert_eq!(
             ErrorCode::BuildDiskBudgetExceeded.category(),
+            ErrorCategory::Build
+        );
+        assert_eq!(ErrorCode::BuildJobJournalBusy.code_string(), "RCH-E331");
+        assert_eq!(
+            ErrorCode::BuildJobJournalBusy.category(),
             ErrorCategory::Build
         );
     }
