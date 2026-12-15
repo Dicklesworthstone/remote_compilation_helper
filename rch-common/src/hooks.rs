@@ -369,6 +369,21 @@ pub fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Re
                         changed = true;
                     }
                 }
+                // Two legacy entries become two identical frontend entries
+                // after the rewrite above (ts2 has carried a doubled rch-hook
+                // since 2026-12-12). Keep the first of each exact RCH hook;
+                // RCH hooks that differ in any field and other tools'
+                // hooks are left as they are.
+                let mut index = 0;
+                while index < hooks.len() {
+                    if hook_command_is_rch(&hooks[index]) && hooks[..index].contains(&hooks[index])
+                    {
+                        hooks.remove(index);
+                        changed = true;
+                    } else {
+                        index += 1;
+                    }
+                }
             }
         }
         return Ok(changed);
@@ -854,6 +869,54 @@ mod tests {
         assert!(install_rch_hook_in_settings(&mut settings, desired.clone()).unwrap());
         assert_eq!(settings, expected);
         assert!(!install_rch_hook_in_settings(&mut settings, desired).unwrap());
+    }
+
+    #[test]
+    fn merge_lean_hook_collapses_exact_duplicate_rch_hooks_only() {
+        let desired = json!({"type": "command", "command": "/home/u/.local/bin/rch-hook"});
+        // Two legacy entries are rewritten to the same frontend: keep one.
+        let mut settings = json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": "/home/u/.local/bin/dcg"}]},
+            {"matcher": "Bash", "hooks": [
+                {"type": "command", "command": "/home/u/.local/bin/rch"},
+                {"type": "command", "command": "archive --record"},
+                {"type": "command", "command": "/home/u/.local/bin/rch"},
+                {"type": "command", "command": "archive --record"}
+            ]}
+        ]}});
+        assert!(install_rch_hook_in_settings(&mut settings, desired.clone()).unwrap());
+        assert_eq!(
+            settings["hooks"]["PreToolUse"],
+            json!([
+                {"matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": "/home/u/.local/bin/dcg"}]},
+                {"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": "/home/u/.local/bin/rch-hook"},
+                    {"type": "command", "command": "archive --record"},
+                    {"type": "command", "command": "archive --record"}
+                ]}
+            ])
+        );
+        assert!(!install_rch_hook_in_settings(&mut settings, desired.clone()).unwrap());
+
+        // An already doubled frontend (the ts2 shape) is collapsed in place.
+        let mut doubled = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "/home/u/.local/bin/rch-hook"},
+            {"type": "command", "command": "/home/u/.local/bin/rch-hook"}
+        ]}]}});
+        assert!(install_rch_hook_in_settings(&mut doubled, desired.clone()).unwrap());
+        assert_eq!(
+            doubled["hooks"]["PreToolUse"][0]["hooks"],
+            json!([{"type": "command", "command": "/home/u/.local/bin/rch-hook"}])
+        );
+
+        // RCH hooks that differ in any field are an operator's choice: keep both.
+        let mut distinct = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": "/home/u/.local/bin/rch-hook"},
+            {"type": "command", "command": "/home/u/.local/bin/rch-hook", "timeout": 30}
+        ]}]}});
+        let unchanged = distinct.clone();
+        assert!(!install_rch_hook_in_settings(&mut distinct, desired).unwrap());
+        assert_eq!(distinct, unchanged);
     }
 
     #[test]
