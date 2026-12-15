@@ -5180,7 +5180,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "workers benchmark" | "workers probe" => (path, "missing", Failure),
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
-            (path, "missing --dry-run", Report)
+            (path, "missing --dry-run", Failure)
         }
         "status" | "queue" | "self-test status" | "self-test history" => (path, "", Failure),
         "check" => (path, "", Report),
@@ -5235,8 +5235,9 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "doctor" => ("doctor runbook", "--runbook RCH-R002", Success),
         "self-test" => (path, "--smoke --dry-run", Success),
         "update" => ("update verify", "--verify", Success),
-        "fleet status" | "fleet verify" => (path, "--worker missing", Report),
-        "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Report),
+        "fleet status" | "fleet verify" => (path, "--worker missing", Failure),
+        "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Failure),
+        "fleet drain" => (path, "missing", Failure),
         "fleet history" => (path, "", Success),
         "fleet doctor" => (
             "fleet.doctor.reliability",
@@ -5272,8 +5273,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         | "hook install"
         | "hook uninstall"
         | "shim install"
-        | "shim uninstall"
-        | "fleet drain" => {
+        | "shim uninstall" => {
             return Some(ApiResponseEnvelope {
                 command: path,
                 args: None,
@@ -5568,6 +5568,7 @@ fn cli_envelope_contract_refuses_full_stdout() {
     for args in [
         "doctor --runbook RCH-R002",
         "workers discover",
+        "completions generate bash",
         "completions status",
         "completions install bash --dry-run",
         "completions uninstall bash --dry-run",
@@ -5719,6 +5720,12 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         ("web", "web", "--no-open", Failure),
         ("workers init", "workers init", "--yes", Failure),
         ("workers discover", "workers discover", "--add", Failure),
+        (
+            "fleet deploy",
+            "fleet deploy",
+            "--worker fixture-worker,missing --dry-run",
+            Failure,
+        ),
         ("completions install", "completions install", "", Failure),
     ] {
         cases.push((
@@ -5776,7 +5783,12 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                         Outcome::Failure => {
                             output.status.code() == Some(1) && doc["success"] == false
                         }
-                        Outcome::Report => matches!(output.status.code(), Some(0..=2)),
+                        Outcome::Report => match output.status.code() {
+                            Some(0) => doc["success"] == true,
+                            Some(1) => doc["success"] == false,
+                            Some(2) => path == "check" && doc["success"] == true,
+                            _ => false,
+                        },
                     };
                     (valid_envelope(doc, command), exit_ok)
                 }

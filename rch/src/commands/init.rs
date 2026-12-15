@@ -334,7 +334,15 @@ mod tests {
         );
         assert!(!dir.join("config.toml").exists());
         assert!(!dir.join("workers.toml").exists());
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if attempt == 1 {
+                // Older templates enabled this example by default.
+                std::fs::write(
+                    dir.join("workers.toml"),
+                    "[[workers]]\nid='worker1'\nhost='192.168.1.100'\nenabled=true\n",
+                )
+                .unwrap();
+            }
             let error = init_wizard(true, true, &ctx).await.unwrap_err();
             assert_eq!(
                 error.downcast_ref::<ApiError>().unwrap().code,

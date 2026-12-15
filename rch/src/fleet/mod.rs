@@ -68,56 +68,8 @@ pub async fn deploy(
     use dialoguer::Confirm;
     let style = ctx.theme();
 
-    // Load workers configuration
     let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "fleet deploy",
-                ApiError::new(
-                    ErrorCode::ConfigNotFound,
-                    "No workers configured. Run 'rch workers discover --add' first.",
-                ),
-            ));
-        } else {
-            println!(
-                "{} No workers configured.",
-                StatusIndicator::Error.display(style)
-            );
-            println!("  {} Run: rch workers discover --add", style.muted("→"));
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<_> = if let Some(ref ids) = worker {
-        let ids: Vec<&str> = ids.split(',').map(|s| s.trim()).collect();
-        workers
-            .iter()
-            .filter(|w| ids.iter().any(|id| w.id.0 == *id))
-            .collect()
-    } else {
-        workers.iter().collect()
-    };
-
-    if target_workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "fleet deploy",
-                ApiError::new(
-                    ErrorCode::ConfigInvalidWorker,
-                    format!("Worker(s) '{}' not found", worker.unwrap_or_default()),
-                ),
-            ));
-        } else {
-            println!(
-                "{} Worker(s) not found: {}",
-                StatusIndicator::Error.display(style),
-                worker.unwrap_or_default()
-            );
-        }
-        return Ok(());
-    }
+    let target_workers = fleet_targets(ctx, "fleet deploy", &workers, worker.as_deref())?;
 
     // Determine deployment strategy
     let strategy = if let Some(percent) = canary {
@@ -186,10 +138,10 @@ pub async fn deploy(
         Ok(guard) => guard,
         Err(err) => {
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "fleet deploy",
                     ApiError::new(ErrorCode::InternalStateError, err.to_string()),
-                ));
+                ))?;
             } else {
                 println!("{} {}", StatusIndicator::Error.display(style), err);
             }
@@ -305,7 +257,7 @@ pub async fn deploy(
 
     // Output results
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("fleet deploy", &result));
+        ctx.json(&ApiResponse::ok("fleet deploy", &result))?;
     } else {
         match result {
             FleetResult::Success {
@@ -391,20 +343,8 @@ pub async fn rollback(
 
     let style = ctx.theme();
 
-    // Resolve targets before confirmation or acquiring the fleet lock. An
-    // empty configured fleet or an unmatched worker selector is a failure.
     let workers = load_workers_from_config()?;
-    let target_workers = match rollback_targets(&workers, worker.as_deref()) {
-        Ok(workers) => workers,
-        Err(error) => {
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err("fleet rollback", *error));
-            } else {
-                println!("{} {}", StatusIndicator::Error.display(style), error);
-            }
-            return Err(crate::doctor::DoctorExit(1).into());
-        }
-    };
+    let target_workers = fleet_targets(ctx, "fleet rollback", &workers, worker.as_deref())?;
 
     if !ctx.is_json() {
         println!("{}", style.format_header("Fleet Rollback"));
@@ -441,7 +381,7 @@ pub async fn rollback(
                 workers: target_workers.iter().map(|w| w.id.0.as_str()).collect(),
                 target_version: to_version.as_deref(),
             };
-            let _ = ctx.json(&ApiResponse::ok("fleet rollback", &dry_run_result));
+            ctx.json(&ApiResponse::ok("fleet rollback", &dry_run_result))?;
         } else {
             println!(
                 "  {} Would rollback {} worker(s)",
@@ -461,10 +401,10 @@ pub async fn rollback(
         Ok(guard) => guard,
         Err(err) => {
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "fleet rollback",
                     ApiError::new(ErrorCode::InternalStateError, err.to_string()),
-                ));
+                ))?;
             } else {
                 println!("{} {}", StatusIndicator::Error.display(style), err);
             }
@@ -512,7 +452,7 @@ pub async fn rollback(
 
     let response = rollback_response(&results);
     if ctx.is_json() {
-        let _ = ctx.json(&response);
+        ctx.json(&response)?;
     } else {
         let success_count = results.iter().filter(|r| r.success).count();
         let fail_count = results.len() - success_count;
@@ -535,41 +475,44 @@ pub async fn rollback(
     Ok(())
 }
 
-fn rollback_targets<'a>(
+/// Resolve the entire selection before taking a lock or contacting any worker.
+/// A typo in one ID must never silently narrow a fleet operation.
+fn fleet_targets<'a>(
+    ctx: &OutputContext,
+    command: &str,
     workers: &'a [rch_common::WorkerConfig],
     requested: Option<&str>,
-) -> std::result::Result<Vec<&'a rch_common::WorkerConfig>, Box<ApiError>> {
+) -> Result<Vec<&'a rch_common::WorkerConfig>> {
+    let reject = |error: ApiError| {
+        if ctx.is_json() {
+            ctx.json(&ApiResponse::<()>::err(command, error))?;
+        } else {
+            println!("{} {}", StatusIndicator::Error.display(ctx.theme()), error);
+        }
+        Err(crate::doctor::DoctorExit(1).into())
+    };
     if workers.is_empty() {
-        return Err(Box::new(ApiError::new(
+        return reject(ApiError::new(
             ErrorCode::ConfigNotFound,
             "No workers configured.",
-        )));
+        ));
     }
-    let targets: Vec<_> = match requested {
-        Some(ids) => {
-            let ids: Vec<_> = ids.split(',').map(str::trim).collect();
-            for id in &ids {
-                if id.is_empty() || !workers.iter().any(|worker| worker.id.0 == *id) {
-                    return Err(Box::new(ApiError::new(
-                        ErrorCode::ConfigInvalidWorker,
-                        format!("Worker '{}' not found", id),
-                    )));
-                }
-            }
-            workers
-                .iter()
-                .filter(|worker| ids.iter().any(|id| worker.id.0 == *id))
-                .collect()
-        }
-        None => workers.iter().collect(),
+    let Some(requested) = requested else {
+        return Ok(workers.iter().collect());
     };
-    if targets.is_empty() {
-        return Err(Box::new(ApiError::new(
-            ErrorCode::ConfigInvalidWorker,
-            format!("Worker(s) '{}' not found", requested.unwrap_or_default()),
-        )));
+    let ids: Vec<_> = requested.split(',').map(str::trim).collect();
+    for id in &ids {
+        if id.is_empty() || !workers.iter().any(|worker| worker.id.0 == *id) {
+            return reject(ApiError::new(
+                ErrorCode::ConfigInvalidWorker,
+                format!("Worker '{id}' not found"),
+            ));
+        }
     }
-    Ok(targets)
+    Ok(workers
+        .iter()
+        .filter(|worker| ids.contains(&worker.id.as_str()))
+        .collect())
 }
 
 fn rollback_response(
@@ -596,44 +539,18 @@ fn rollback_response(
 /// Show fleet deployment status.
 pub async fn status(ctx: &OutputContext, worker: Option<String>, watch: bool) -> Result<()> {
     let style = ctx.theme();
+    let workers = load_workers_from_config()?;
+    let target_workers = fleet_targets(ctx, "fleet status", &workers, worker.as_deref())?;
 
     // Load configuration for fleet operations
     let config = load_config().unwrap_or_default();
     let fleet_config = &config.fleet;
 
-    // Load workers configuration
-    let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "fleet status",
-                ApiError::new(ErrorCode::ConfigNotFound, "No workers configured."),
-            ));
-        } else {
-            println!(
-                "{} No workers configured.",
-                StatusIndicator::Error.display(style)
-            );
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<_> = if let Some(ref ids) = worker {
-        let ids: Vec<&str> = ids.split(',').map(|s| s.trim()).collect();
-        workers
-            .iter()
-            .filter(|w| ids.iter().any(|id| w.id.0 == *id))
-            .collect()
-    } else {
-        workers.iter().collect()
-    };
-
     // Get status for each worker
     let status_results = preflight::get_fleet_status(&target_workers, ctx, fleet_config).await?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("fleet status", &status_results));
+        ctx.json(&ApiResponse::ok("fleet status", &status_results))?;
         return Ok(());
     }
 
@@ -698,38 +615,12 @@ const FLEET_STATUS_WATCH_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// Verify worker installations.
 pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
     let style = ctx.theme();
+    let workers = load_workers_from_config()?;
+    let target_workers = fleet_targets(ctx, "fleet verify", &workers, worker.as_deref())?;
 
     // Load configuration for fleet operations
     let config = load_config().unwrap_or_default();
     let fleet_config = &config.fleet;
-
-    // Load workers configuration
-    let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "fleet verify",
-                ApiError::new(ErrorCode::ConfigNotFound, "No workers configured."),
-            ));
-        } else {
-            println!(
-                "{} No workers configured.",
-                StatusIndicator::Error.display(style)
-            );
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<_> = if let Some(ref ids) = worker {
-        let ids: Vec<&str> = ids.split(',').map(|s| s.trim()).collect();
-        workers
-            .iter()
-            .filter(|w| ids.iter().any(|id| w.id.0 == *id))
-            .collect()
-    } else {
-        workers.iter().collect()
-    };
 
     if !ctx.is_json() {
         println!("{}", style.format_header("Fleet Verification"));
@@ -781,7 +672,7 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
     }
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("fleet verify", &results));
+        ctx.json(&ApiResponse::ok("fleet verify", &results))?;
     } else {
         println!();
         if all_ok {
@@ -802,7 +693,6 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
 }
 
 /// Drain workers before maintenance.
-/// Drain workers before maintenance.
 ///
 /// If `skip_confirm` is false, prompts for confirmation before draining.
 pub async fn drain(
@@ -816,15 +706,16 @@ pub async fn drain(
 
     let style = ctx.theme();
 
-    if worker.is_none() && !all {
+    // Require exactly one selector. Never let --all override a specific request.
+    if worker.is_some() == all {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
+            ctx.json(&ApiResponse::<()>::err(
                 "fleet drain",
                 ApiError::new(
                     ErrorCode::ConfigValidationError,
                     "Specify either a worker ID or --all",
                 ),
-            ));
+            ))?;
         } else {
             println!(
                 "{} Specify either {} or {}",
@@ -837,20 +728,12 @@ pub async fn drain(
         return Err(crate::doctor::DoctorExit(1).into());
     }
 
-    // Load workers configuration
     let workers = load_workers_from_config()?;
-
-    // Filter to target workers
-    let target_workers: Vec<_> = if all {
+    let target_workers = if all {
+        // Explicit --all is an idempotent no-op for an empty fleet.
         workers.iter().collect()
-    } else if let Some(ref ids) = worker {
-        let ids: Vec<&str> = ids.split(',').map(|s| s.trim()).collect();
-        workers
-            .iter()
-            .filter(|w| ids.iter().any(|id| w.id.0 == *id))
-            .collect()
     } else {
-        vec![]
+        fleet_targets(ctx, "fleet drain", &workers, worker.as_deref())?
     };
 
     if !ctx.is_json() {
@@ -871,10 +754,10 @@ pub async fn drain(
         Ok(guard) => guard,
         Err(err) => {
             if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::<()>::err(
+                ctx.json(&ApiResponse::<()>::err(
                     "fleet drain",
                     ApiError::new(ErrorCode::InternalStateError, err.to_string()),
-                ));
+                ))?;
             } else {
                 println!("{} {}", StatusIndicator::Error.display(style), err);
             }
@@ -977,7 +860,7 @@ pub async fn drain(
             Err(_) => serde_json::Value::Null,
         };
         if failed.is_empty() {
-            let _ = ctx.json(&ApiResponse::ok(
+            ctx.json(&ApiResponse::ok(
                 "fleet drain",
                 serde_json::json!({
                     "workers_drained": drained,
@@ -985,14 +868,14 @@ pub async fn drain(
                     "idle_confirmed": matches!(&still_busy, Ok(busy) if busy.is_empty()),
                     "timeout": timeout,
                 }),
-            ));
+            ))?;
         } else {
             let failed_ids: Vec<&str> = failed.iter().map(|(id, _)| id.as_str()).collect();
             let details: Vec<String> = failed
                 .iter()
                 .map(|(id, error)| format!("{id}: {error}"))
                 .collect();
-            let _ = ctx.json(&ApiResponse::<()>::err(
+            ctx.json(&ApiResponse::<()>::err(
                 "fleet drain",
                 ApiError::new(
                     ErrorCode::WorkerStateError,
@@ -1005,7 +888,7 @@ pub async fn drain(
                 .with_details(details.join("; "))
                 .with_context("failed_workers", failed_ids.join(","))
                 .with_context("drained_workers", drained.join(",")),
-            ));
+            ))?;
         }
     }
 
@@ -1075,7 +958,7 @@ pub async fn history(ctx: &OutputContext, limit: usize, worker: Option<String>) 
     let entries = manager.get_history(limit, worker.as_deref())?;
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("fleet history", &entries));
+        ctx.json(&ApiResponse::ok("fleet history", &entries))?;
         return Ok(());
     }
 
@@ -1178,8 +1061,9 @@ fn local_binary_candidate_locations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::set_test_config_dir_override;
     use crate::ui::context::{ColorChoice, OutputConfig, OutputContext, OutputFormat, OutputMode};
-    use crate::ui::writer::SharedOutputBuffer;
+    use crate::ui::writer::{OutputWriter, SharedOutputBuffer};
 
     #[test]
     fn drain_first_leaves_operator_held_workers_alone() {
@@ -1207,7 +1091,7 @@ mod tests {
         );
     }
 
-    fn json_ctx() -> (OutputContext, SharedOutputBuffer) {
+    fn machine_ctx(format: OutputFormat) -> (OutputContext, SharedOutputBuffer) {
         let stdout = SharedOutputBuffer::new();
         let stderr = SharedOutputBuffer::new();
 
@@ -1215,7 +1099,7 @@ mod tests {
             OutputConfig {
                 force_mode: Some(OutputMode::Json),
                 color: ColorChoice::Never,
-                format: OutputFormat::Json,
+                format,
                 ..OutputConfig::default()
             },
             stdout.as_writer(false),
@@ -1223,6 +1107,30 @@ mod tests {
         );
 
         (ctx, stdout)
+    }
+
+    // Keep unit tests independent of the dispatcher's real workers.toml.
+    struct TestFleet;
+
+    impl TestFleet {
+        fn new(configured: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap().keep();
+            if configured {
+                std::fs::write(
+                    dir.join("workers.toml"),
+                    "[[workers]]\nid = 'one'\nhost = 'mock://one.local'\n",
+                )
+                .unwrap();
+            }
+            set_test_config_dir_override(Some(dir));
+            Self
+        }
+    }
+
+    impl Drop for TestFleet {
+        fn drop(&mut self) {
+            set_test_config_dir_override(None);
+        }
     }
 
     fn plain_ctx() -> OutputContext {
@@ -1240,22 +1148,32 @@ mod tests {
         )
     }
 
-    fn parse_json_output(stdout: &SharedOutputBuffer) -> serde_json::Value {
+    fn parse_output(stdout: &SharedOutputBuffer, format: OutputFormat) -> serde_json::Value {
         let raw = stdout.to_string_lossy();
-        let trimmed = raw.trim();
-        assert!(!trimmed.is_empty(), "expected JSON output, got empty");
-        serde_json::from_str(trimmed).expect("output should be valid JSON")
+        let json = match format {
+            OutputFormat::Json => raw,
+            OutputFormat::Toon => toon_rust::toon_to_json(&raw).unwrap(),
+        };
+        serde_json::from_str(&json).expect("expected one structured response")
     }
 
-    fn assert_is_api_response(value: &serde_json::Value) {
-        assert!(
-            value.get("success").is_some(),
-            "expected ApiResponse-like JSON with 'success' field"
+    fn assert_rejected(
+        error: anyhow::Error,
+        stdout: &SharedOutputBuffer,
+        format: OutputFormat,
+        command: &str,
+        code: ErrorCode,
+    ) {
+        assert_eq!(
+            error.downcast_ref::<crate::doctor::DoctorExit>().unwrap().0,
+            1,
+            "{command}"
         );
-        assert!(
-            value.get("command").is_some(),
-            "expected ApiResponse-like JSON with 'command' field"
-        );
+        let value = parse_output(stdout, format);
+        assert_eq!(value["command"], command);
+        assert_eq!(value["success"], false, "{value}");
+        assert_eq!(value["error"]["code"], code.code_string(), "{value}");
+        assert!(value["data"].is_null(), "{value}");
     }
 
     #[test]
@@ -1291,15 +1209,18 @@ mod tests {
 
     #[tokio::test]
     async fn deploy_dry_run_emits_json_response() {
-        let (ctx, stdout) = json_ctx();
+        let _fleet = TestFleet::new(true);
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
         deploy(
             &ctx, None, 2, None, 0, false, false, true, false, 0, true, false, None, None, true,
         )
         .await
         .unwrap();
 
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
+        let value = parse_output(&stdout, OutputFormat::Json);
+        assert_eq!(value["command"], "fleet deploy");
+        assert_eq!(value["success"], true);
+        assert_eq!(value["data"]["predictions"][0]["worker_id"], "one");
     }
 
     #[test]
@@ -1344,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_target_selection_rejects_empty_and_unmatched_fleets() {
+    fn fleet_target_selection_rejects_empty_and_unmatched_fleets() {
         let worker = |id: &str| rch_common::WorkerConfig {
             id: rch_common::WorkerId::new(id),
             host: format!("mock://{id}.local"),
@@ -1356,20 +1277,27 @@ mod tests {
             tools: vec![],
             remote_base: None,
         };
-        let no_workers = rollback_targets(&[], None).unwrap_err();
-        assert_eq!(
-            no_workers.code,
-            ApiError::from_code(ErrorCode::ConfigNotFound).code
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
+        assert_rejected(
+            fleet_targets(&ctx, "fleet rollback", &[], None).unwrap_err(),
+            &stdout,
+            OutputFormat::Json,
+            "fleet rollback",
+            ErrorCode::ConfigNotFound,
         );
         let workers = [worker("one"), worker("two")];
         for selector in ["missing", "", " , ", "one,missing", "one,", ",two"] {
-            let error = rollback_targets(&workers, Some(selector)).unwrap_err();
-            assert_eq!(
-                error.code,
-                ApiError::from_code(ErrorCode::ConfigInvalidWorker).code
+            let (ctx, stdout) = machine_ctx(OutputFormat::Json);
+            assert_rejected(
+                fleet_targets(&ctx, "fleet rollback", &workers, Some(selector)).unwrap_err(),
+                &stdout,
+                OutputFormat::Json,
+                "fleet rollback",
+                ErrorCode::ConfigInvalidWorker,
             );
         }
-        let selected = rollback_targets(&workers, Some(" two , one ")).unwrap();
+        let select = |ids| fleet_targets(&ctx, "fleet rollback", &workers, ids).unwrap();
+        let selected = select(Some(" two , one "));
         assert_eq!(
             selected
                 .iter()
@@ -1377,73 +1305,103 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
-        assert_eq!(rollback_targets(&workers, None).unwrap().len(), 2);
-        assert_eq!(
-            rollback_targets(&workers, Some("one,one")).unwrap().len(),
-            1
-        );
+        assert_eq!(select(None).len(), 2);
+        assert_eq!(select(Some("one,one")).len(), 1);
     }
 
     #[tokio::test]
     async fn rollback_dry_run_emits_json_response() {
-        let (ctx, stdout) = json_ctx();
-        let result = rollback(&ctx, None, None, 2, false, true, true).await;
+        let _fleet = TestFleet::new(true);
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
+        rollback(&ctx, None, None, 2, false, true, true).await.unwrap();
 
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
-        if value["success"] == false {
-            let error = result.unwrap_err();
-            assert!(error.downcast_ref::<crate::doctor::DoctorExit>().is_some());
-            assert_eq!(
-                value["error"]["code"],
-                ApiError::from_code(ErrorCode::ConfigNotFound).code
-            );
-        } else {
-            result.unwrap();
-            assert_eq!(value["data"]["dry_run"], true);
-            assert!(value["data"]["worker_count"].as_u64().unwrap() > 0);
+        let value = parse_output(&stdout, OutputFormat::Json);
+        assert_eq!(value["command"], "fleet rollback");
+        assert_eq!(value["success"], true);
+        assert_eq!(value["data"]["dry_run"], true);
+        assert_eq!(value["data"]["worker_count"], 1);
+        assert_eq!(value["data"]["workers"][0], "one");
+    }
+
+    #[tokio::test]
+    async fn fleet_commands_reject_missing_and_partial_targets() {
+        for configured in [false, true] {
+            let _fleet = TestFleet::new(configured);
+            let code = if configured {
+                ErrorCode::ConfigInvalidWorker
+            } else {
+                ErrorCode::ConfigNotFound
+            };
+            for format in [OutputFormat::Json, OutputFormat::Toon] {
+                for selector in ["missing", "one,missing"] {
+                    let worker = || Some(selector.to_string());
+                    let (ctx, out) = machine_ctx(format);
+                    let error = deploy(
+                        &ctx, worker(), 2, None, 0, false, false, true, false, 0, true, false,
+                        None, None, true,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert_rejected(error, &out, format, "fleet deploy", code);
+
+                    let (ctx, out) = machine_ctx(format);
+                    let error = rollback(&ctx, worker(), None, 2, false, true, true)
+                        .await
+                        .unwrap_err();
+                    assert_rejected(error, &out, format, "fleet rollback", code);
+
+                    let (ctx, out) = machine_ctx(format);
+                    let error = status(&ctx, worker(), false).await.unwrap_err();
+                    assert_rejected(error, &out, format, "fleet status", code);
+
+                    let (ctx, out) = machine_ctx(format);
+                    let error = verify(&ctx, worker()).await.unwrap_err();
+                    assert_rejected(error, &out, format, "fleet verify", code);
+                }
+            }
         }
     }
 
     #[tokio::test]
-    async fn status_emits_json_response() {
-        let (ctx, stdout) = json_ctx();
-        status(&ctx, Some("definitely-missing-worker".to_string()), false)
-            .await
-            .unwrap();
+    async fn deploy_propagates_delivery_errors_for_success_and_rejection() {
+        use crate::ui::context::OutputError;
 
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
-    }
-
-    #[tokio::test]
-    async fn verify_emits_json_response() {
-        let (ctx, stdout) = json_ctx();
-        verify(&ctx, Some("definitely-missing-worker".to_string()))
-            .await
-            .unwrap();
-
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
+        let _fleet = TestFleet::new(true);
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            for worker in ["one", "missing"] {
+                let ctx = OutputContext::with_writers(
+                    OutputConfig {
+                        json: true,
+                        format,
+                        ..Default::default()
+                    },
+                    OutputWriter::new(std::io::Cursor::new([0_u8; 7]), false),
+                    OutputWriter::stderr(),
+                );
+                let error = deploy(
+                    &ctx, Some(worker.into()), 2, None, 0, false, false, true, false, 0, true,
+                    false, None, None, true,
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<OutputError>(),
+                    Some(OutputError::Delivery(_))
+                ));
+            }
+        }
     }
 
     #[tokio::test]
     async fn drain_requires_worker_or_all_in_json_mode() {
-        let (ctx, stdout) = json_ctx();
-        let error = drain(&ctx, None, false, 10, true).await.unwrap_err();
-        assert!(
-            error.downcast_ref::<crate::doctor::DoctorExit>().is_some(),
-            "a drain with no target must exit non-zero: {error:#}"
-        );
-
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
-        assert!(
-            !value
-                .get("success")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-            "expected validation error"
+        let _fleet = TestFleet::new(false);
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
+        assert_rejected(
+            drain(&ctx, None, false, 10, true).await.unwrap_err(),
+            &stdout,
+            OutputFormat::Json,
+            "fleet drain",
+            ErrorCode::ConfigValidationError,
         );
     }
 
@@ -1454,15 +1412,17 @@ mod tests {
 
     #[tokio::test]
     async fn history_emits_json_response() {
-        let (ctx, stdout) = json_ctx();
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
         history(&ctx, 5, None).await.unwrap();
 
-        let value = parse_json_output(&stdout);
-        assert_is_api_response(&value);
+        let value = parse_output(&stdout, OutputFormat::Json);
+        assert_eq!(value["command"], "fleet history");
+        assert_eq!(value["success"], true);
     }
 
     #[tokio::test]
     async fn non_json_modes_do_not_panic() {
+        let _fleet = TestFleet::new(true);
         let ctx = plain_ctx();
 
         deploy(
@@ -1471,34 +1431,15 @@ mod tests {
         .await
         .unwrap();
 
-        // These smoke checks use the host's configuration. An empty fleet
-        // is now an explicit rollback error even in dry-run mode.
-        let configured_workers = load_workers_from_config().unwrap();
-        let rollback_result = rollback(&ctx, None, None, 2, false, true, true).await;
-        if configured_workers.is_empty() {
-            assert!(
-                rollback_result
-                    .unwrap_err()
-                    .downcast_ref::<crate::doctor::DoctorExit>()
-                    .is_some()
-            );
-        } else {
-            rollback_result.unwrap();
+        rollback(&ctx, None, None, 2, false, true, true).await.unwrap();
+        for result in [
+            status(&ctx, Some("missing".into()), false).await,
+            verify(&ctx, Some("missing".into())).await,
+            drain(&ctx, None, false, 10, true).await,
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.downcast_ref::<crate::doctor::DoctorExit>().unwrap().0, 1);
         }
-        status(&ctx, Some("definitely-missing-worker".to_string()), false)
-            .await
-            .unwrap();
-        verify(&ctx, Some("definitely-missing-worker".to_string()))
-            .await
-            .unwrap();
-        // No target is a usage error: reported, and a non-zero exit.
-        assert!(
-            drain(&ctx, None, false, 10, true)
-                .await
-                .unwrap_err()
-                .downcast_ref::<crate::doctor::DoctorExit>()
-                .is_some()
-        );
         history(&ctx, 5, None).await.unwrap();
     }
 }

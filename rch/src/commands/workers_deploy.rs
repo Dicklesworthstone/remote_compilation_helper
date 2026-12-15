@@ -7,15 +7,14 @@ use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 use anyhow::{Context, Result};
 use rch_common::ssh_utils::shell_escape_path_with_home;
-use rch_common::{ApiError, ApiResponse, ErrorCode, WorkerConfig};
+use rch_common::{ApiResponse, WorkerConfig};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 use super::helpers::{
-    classify_ssh_error_message, major_version_mismatch, ssh_key_path_from_identity,
+    classify_ssh_error_message, major_version_mismatch, setup_targets, ssh_key_path_from_identity,
 };
-use super::load_workers_from_config;
 
 // =============================================================================
 // Workers Deploy Binary Command
@@ -35,77 +34,7 @@ pub async fn workers_deploy_binary(
 ) -> Result<()> {
     let style = ctx.theme();
 
-    if worker_id.is_none() && !all {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers deploy-binary",
-                ApiError::new(
-                    ErrorCode::ConfigValidationError,
-                    "Specify either a worker ID or --all",
-                ),
-            ));
-        } else {
-            println!(
-                "{} Specify either {} or {}",
-                StatusIndicator::Error.display(style),
-                style.highlight("<worker-id>"),
-                style.highlight("--all")
-            );
-        }
-        return Ok(());
-    }
-
-    // Load workers configuration
-    let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers deploy-binary",
-                ApiError::new(
-                    ErrorCode::ConfigNotFound,
-                    "No workers configured. Run 'rch workers discover --add' first.",
-                ),
-            ));
-        } else {
-            println!(
-                "{} No workers configured.",
-                StatusIndicator::Error.display(style)
-            );
-            println!(
-                "  {} Run '{}' first.",
-                style.muted("→"),
-                style.highlight("rch workers discover --add")
-            );
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<&WorkerConfig> = if all {
-        workers.iter().collect()
-    } else {
-        let wid = worker_id.as_ref().unwrap();
-        workers.iter().filter(|w| w.id.as_str() == wid).collect()
-    };
-
-    if target_workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers deploy-binary",
-                ApiError::new(
-                    ErrorCode::ConfigInvalidWorker,
-                    format!("Worker '{}' not found in configuration", worker_id.unwrap()),
-                ),
-            ));
-        } else {
-            println!(
-                "{} Worker '{}' not found in configuration.",
-                StatusIndicator::Error.display(style),
-                worker_id.unwrap()
-            );
-        }
-        return Ok(());
-    }
+    let workers = setup_targets(worker_id.as_deref(), all)?;
 
     // The deployed artifact is THIS host's rch-wkr binary, so it can only run
     // on workers with the same OS. Deploying across platforms bricks the
@@ -114,7 +43,7 @@ pub async fn workers_deploy_binary(
     // Unlabelled workers are the historical Linux fleet.
     let local_os = std::env::consts::OS;
     let (target_workers, os_mismatched): (Vec<&WorkerConfig>, Vec<&WorkerConfig>) =
-        target_workers.into_iter().partition(|w| {
+        workers.iter().partition(|w| {
             worker_os_matches_local(rch_common::types::declared_os(&w.tags).as_deref(), local_os)
         });
 
@@ -145,10 +74,10 @@ pub async fn workers_deploy_binary(
     }
     if target_workers.is_empty() {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::ok(
+            ctx.json(&ApiResponse::ok(
                 "workers deploy-binary",
                 serde_json::json!({ "local_version": null, "results": results }),
-            ));
+            ))?;
         }
         return Ok(());
     }
@@ -177,13 +106,13 @@ pub async fn workers_deploy_binary(
 
     // Output JSON response if needed
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "workers deploy-binary",
             serde_json::json!({
                 "local_version": local_version,
                 "results": results
             }),
-        ));
+        ))?;
     }
 
     Ok(())
