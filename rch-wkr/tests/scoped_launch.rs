@@ -238,6 +238,138 @@ fn timeout_kills_stopped_children_and_descendants() {
     assert_stopped(&pids);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn build_reaper_settles_sibling_and_nested_groups() {
+    use std::os::unix::process::CommandExt as _;
+
+    // Re-enter this Rust test as the real workload. Each service starts a
+    // separate process group, just like the canonical Cargo integration suite.
+    const ROLE: &str = "RCH_TEST_BUILD_REAPER_ROLE";
+    let fixture = |role: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "build_reaper_settles_sibling_and_nested_groups"])
+            .env(ROLE, role);
+        command
+    };
+    if let Ok(role) = std::env::var(ROLE) {
+        let groups: &[&str] = match role.as_str() {
+            "payload" => &["worker", "daemon"],
+            "daemon" => &["compiler"],
+            "worker" | "compiler" => &[],
+            _ => panic!("unexpected fixture role"),
+        };
+        let _children: Vec<_> = groups
+            .iter()
+            .map(|name| fixture(name).process_group(0).spawn().unwrap())
+            .collect();
+        let pid = std::process::id();
+        let group = rustix::process::getpgrp().as_raw_nonzero().get();
+        let session = rustix::process::getsid(None)
+            .unwrap()
+            .as_raw_nonzero()
+            .get();
+        std::fs::write(&role, format!("{pid} {group} {session}\n")).unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let mut unrelated = Command::new("setsid");
+    unrelated.args(["/bin/sleep", "60"]);
+    let mut unrelated = Running::new(unrelated);
+    for mode in ["deadline", "term", "kill"] {
+        let root = tempfile::tempdir().unwrap().keep();
+        let record = root.join("42.pgid");
+        let mut launch = Command::new("/bin/sh");
+        launch
+            .current_dir(&root)
+            .env("RCH_WKR_BIN", WORKER)
+            .env(ROLE, "payload")
+            .args(["-c", "exec setsid \"$@\" 3>&2", "rch-test", WORKER])
+            .args(["scoped-launch", "reap-build", "/bin/sh", "-c"])
+            .arg(rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT)
+            .arg("rch-build")
+            .arg(&record)
+            .arg(if mode == "deadline" { "2" } else { "20" })
+            .args(["RCH_TEST_GROUP_DEADLINE", "42"])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "build_reaper_settles_sibling_and_nested_groups"]);
+        let started = Instant::now();
+        let mut job = Running::new(launch);
+        let mut members = Vec::new();
+        for role in ["payload", "worker", "daemon", "compiler"] {
+            let row = loop {
+                if let Ok(text) = std::fs::read_to_string(root.join(role))
+                    && text.ends_with('\n')
+                {
+                    break text;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5)
+                        && job.child.try_wait().unwrap().is_none(),
+                    "{mode} missing {role}: {}",
+                    std::fs::read_to_string(&job.stderr).unwrap()
+                );
+                thread::sleep(Duration::from_millis(10));
+            };
+            let fields: Vec<u32> = row.split_whitespace().map(|n| n.parse().unwrap()).collect();
+            let [pid, group, session] = fields[..] else {
+                panic!("malformed process evidence: {row}");
+            };
+            let receipt = std::fs::read_to_string(&record).unwrap();
+            assert_eq!(receipt.split(':').nth(3).unwrap(), session.to_string());
+            assert_eq!(group, if role == "payload" { session } else { pid });
+            members.push(pid);
+        }
+        if mode != "deadline" {
+            let cancel = Command::new("/bin/sh")
+                .env("RCH_WKR_BIN", WORKER)
+                .arg("-c")
+                .arg(format!(
+                    "{}\nrch_remote_cancel \"$1\" 42 \"$2\"",
+                    rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
+                ))
+                .arg("rch-test-cancel")
+                .arg(&record)
+                .arg(mode)
+                .output()
+                .unwrap();
+            assert!(cancel.status.success(), "{mode}: {cancel:?}");
+            for pid in &members {
+                assert_eq!(
+                    rch_common::process_identity::observe_process(*pid),
+                    rch_common::process_identity::ProcessObservation::Absent,
+                    "{mode} confirmed while {pid} was live"
+                );
+            }
+        }
+        let status = job.wait();
+        let stderr = std::fs::read_to_string(&job.stderr).unwrap();
+        assert!(!status.success(), "{mode}: {status}, {stderr}");
+        if mode == "deadline" {
+            assert_eq!(status.code(), Some(137), "{stderr}");
+        }
+        assert_eq!(
+            stderr.lines().any(|line| line == "RCH_TEST_GROUP_DEADLINE"),
+            mode == "deadline",
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("RCH_SCOPED_COMPLETION_UNCONFIRMED"),
+            "{stderr}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        for pid in members {
+            assert!(
+                !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "{mode} left {pid}"
+            );
+        }
+        assert!(unrelated.child.try_wait().unwrap().is_none());
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn native_capture_keeps_the_timeout_armed_until_inherited_pipes_close() {

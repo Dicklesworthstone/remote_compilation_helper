@@ -205,9 +205,145 @@ mod unix {
                 Ok(REFUSED)
             }
             Some("timeout") => timeout(&arguments[1..]),
+            #[cfg(target_os = "linux")]
+            Some("probe-build-reaper") if arguments.len() == 1 => {
+                build_reaper::prepare()?;
+                io::stdout()
+                    .lock()
+                    .write_all(b"rch-wkr build-reaper v1\n")?;
+                Ok(0)
+            }
+            #[cfg(target_os = "linux")]
+            Some("reap-build") if arguments.len() > 1 => build_reaper::run(&arguments[1..]),
             _ => Err(invalid(
-                "expected probe, path-absent, absent, kill-self, or timeout",
+                "unsupported scoped-launch operation or invalid arguments",
             )),
+        }
+    }
+
+    // The disk guardian, deadline watchdog and external canceller can each
+    // kill the entire inner group at once. Stay OUTSIDE it, above the shell
+    // supervisor, so even orphaned leaders of other groups come to us.
+    #[cfg(target_os = "linux")]
+    mod build_reaper {
+        use super::{diagnostic, invalid};
+        use nix::errno::Errno;
+        use nix::sys::signal::{Signal, kill};
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+        use nix::unistd::Pid;
+        use std::ffi::OsString;
+        use std::io;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        const CHILDREN: &str = "/proc/thread-self/children";
+        const SETTLE: Duration = Duration::from_secs(2);
+
+        pub(super) fn prepare() -> io::Result<()> {
+            if rch_common::process_identity::current_process_identity().is_none()
+                || !std::fs::read(CHILDREN)?.is_empty()
+            {
+                return Err(invalid(
+                    "build reaper requires a private child set and local procfs",
+                ));
+            }
+            // A nonzero pid_t here represents the boolean prctl argument.
+            rustix::process::set_child_subreaper(Some(rustix::process::Pid::INIT))?;
+            // Never inherit SIG_IGN/SA_NOCLDWAIT. The only thread that can
+            // release an owned PID is the one doing the explicit waits below.
+            signal_hook::flag::register(
+                signal_hook::consts::SIGCHLD,
+                Arc::new(AtomicBool::new(false)),
+            )?;
+            Ok(())
+        }
+
+        fn wait_flags() -> WaitPidFlag {
+            WaitPidFlag::WNOHANG | WaitPidFlag::__WALL
+        }
+
+        fn settle() -> io::Result<()> {
+            let deadline = Instant::now() + SETTLE;
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("build descendants did not settle"));
+                }
+                match waitpid(None, Some(wait_flags())) {
+                    Err(Errno::ECHILD) => return Ok(()),
+                    Ok(WaitStatus::StillAlive) => {}
+                    Ok(_) | Err(Errno::EINTR) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+                // /proc can miss concurrent adoptions. It supplies candidates
+                // only. Re-scan after each generation until kernel ECHILD.
+                for member in std::fs::read_to_string(CHILDREN)?.split_ascii_whitespace() {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::other("build descendant signal deadline"));
+                    }
+                    let number = member
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|pid| *pid > 1)
+                        .ok_or_else(|| invalid("invalid adopted child PID"))?;
+                    let pid = Pid::from_raw(number);
+                    // A positive waitpid selector proves this is our child.
+                    // No intervening wait: even if it exits now its zombie
+                    // pins that PID. Never signal by historical PGID or SID.
+                    match waitpid(pid, Some(wait_flags())) {
+                        Ok(WaitStatus::StillAlive) => match kill(pid, Signal::SIGKILL) {
+                            Ok(()) | Err(Errno::ESRCH) => {}
+                            Err(error) => return Err(error.into()),
+                        },
+                        Ok(_) | Err(Errno::ECHILD | Errno::EINTR) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        pub(super) fn run(command: &[OsString]) -> io::Result<i32> {
+            prepare()?;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+                signal_hook::flag::register(signal as i32, Arc::clone(&cancelled))?;
+            }
+            let child = Command::new(&command[0]).args(&command[1..]).spawn()?;
+            let supervisor = Pid::from_raw(child.id() as i32);
+            let mut stop_by = None;
+            let status = loop {
+                // Reap adopted zombies during long builds too. Live services
+                // are allowed to outlast a parent until the supervisor exits.
+                match waitpid(None, Some(wait_flags())) {
+                    Ok(WaitStatus::Exited(pid, code)) if pid == supervisor => break code,
+                    Ok(WaitStatus::Signaled(pid, signal, _)) if pid == supervisor => {
+                        break 128 + signal as i32;
+                    }
+                    Ok(WaitStatus::StillAlive) => {
+                        if cancelled.load(Ordering::Acquire) {
+                            let deadline = stop_by.get_or_insert_with(|| {
+                                let _ = kill(supervisor, Signal::SIGTERM);
+                                Instant::now() + SETTLE
+                            });
+                            if Instant::now() >= *deadline {
+                                break 255;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(_) | Err(Errno::EINTR) => {}
+                    Err(_) => break 255,
+                }
+            };
+            if let Err(error) = settle() {
+                diagnostic(&format!(
+                    "RCH_SCOPED_COMPLETION_UNCONFIRMED\nRCH_BUILD_REAPER: {error}"
+                ));
+                return Ok(255);
+            }
+            Ok(status)
         }
     }
 

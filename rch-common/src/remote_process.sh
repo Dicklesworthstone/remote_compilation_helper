@@ -337,6 +337,22 @@ rch_group_state() {
             *) return 2;;
         esac
     fi
+    # External cancellation must not confirm an empty group while another
+    # group in the same Linux session is still running. SID can veto success,
+    # never authorize a signal. The inner supervisor must exit first so its
+    # parent subreaper can drain the adopted children.
+    if [ "$rch_posix_state" = 0 ] && [ "${rch_external_cancel:-0}" = 1 ]; then
+        rch_session_rows=$(LC_ALL=C rch_control_capture "${rch_observation_seconds}s" \
+            ps -e -o pid= -o sid= -o s= -o nlwp=) || return 2
+        printf "%s\n" "$rch_session_rows" | LC_ALL=C awk -v sid="$rch_pgid" -v observer="$$" '
+            NF != 4 || $1 !~ /^[1-9][0-9]*$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[RSDTtKWPIXZx]$/ || $4 !~ /^[1-9][0-9]*$/ { bad=1; next }
+            seen[$1]++ { bad=1 }
+            $1 == observer && $2 == sid { bad=1 }
+            $2 == sid && ($3 !~ /^[ZXx]$/ || $4 != 1) { live=1 }
+            END { if (bad || !seen[observer]) exit 2; exit live ? 1 : 0 }
+        '
+        return $?
+    fi
     return "$rch_posix_state"
 }
 
@@ -513,7 +529,7 @@ rch_remote_cancel() {
             *) return 44;;
         esac
     fi
-    rch_remote_cancel_loaded "$3"
+    rch_remote_cancel_loaded "$3" external
 }
 
 # Only validated in-memory identity grants signal authority.
@@ -541,6 +557,8 @@ rch_remote_cancel_loaded() (
     rch_witness_identity=
     rch_term_sent=0
     rch_mode=$1
+    rch_external_cancel=0
+    [ "${2:-}" != external ] || rch_external_cancel=1
     rch_kill_sent=0
     # Birth-fenced KILL precedes slow census; completion still needs census.
     if [ "$rch_mode" = kill ] && [ "${rch_scope_bound:-0}" != 1 ] &&

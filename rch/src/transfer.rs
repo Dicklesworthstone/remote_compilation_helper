@@ -7515,11 +7515,10 @@ exit \"$__rch_disk_status\"; }}"
             // test binary (and its fixtures) that the test harness spawned survive
             // the cap and reparent to init as 20-45h PPID-1 orphans. Instead we run
             // the raw command and arm an in-session watchdog that, at the wall-clock
-            // cap, SIGKILLs the whole process group (`-$pgid`) — the SAME group the
-            // daemon's stuck-detector kills (`cancellation.rs`). One group, both
-            // reapers, entire tree. Killing the group includes the leader `sh -c`,
-            // but that is a child of the ssh `sh -s`, so the outer shell still
-            // reports 137 (128+SIGKILL) for clean timeout exit semantics.
+            // cap, SIGKILLs the recorded group. A workload can create additional
+            // groups (e.g. RABS services). On Linux a dedicated subreaper above
+            // the shell supervisor drains those descendants before returning
+            // the original status, including 137 for an enforced deadline.
             // The RABS adapter plus disk supervisor can exceed Linux's single
             // argv limit even though each embedded program fits. Carry their
             // literal composition on a private descriptor instead. Preserve
@@ -7565,6 +7564,11 @@ exit \"$__rch_disk_status\"; }}"
             // fires; never bypass session creation or the supervisor's witnesses.
             format!(
                 "{locate}case \"$(uname -s)\" in \
+Linux) if rch_wkr_locate && \
+    [ \"$(\"$RCH_WKR\" scoped-launch probe-build-reaper)\" = 'rch-wkr build-reaper v1' ]; then \
+    set -- setsid \"$RCH_WKR\" scoped-launch reap-build; else \
+    printf '%s\\n' 'RCH: Linux build reaper unavailable; deploy the matching rch-wkr' >&2; \
+    {setup_refusal}; fi;; \
 Darwin) if rch_wkr_locate && \"$RCH_WKR\" setsid true 2>/dev/null; \
 then set -- \"$RCH_WKR\" setsid; else \
 printf '%s\\n' 'RCH: this Darwin worker has no rch-wkr setsid launcher; deploy the matching rch-wkr' >&2; \
