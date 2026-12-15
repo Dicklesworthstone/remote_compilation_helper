@@ -798,6 +798,10 @@ pub struct StopOptions {
     /// Upper bound for `drain`, in seconds (0 = no waiting, just close
     /// admission and re-check once).
     pub drain_timeout_secs: u64,
+    /// Before closing admission, wait up to this many seconds for an idle
+    /// snapshot (0 = do not wait). Admission stays open while waiting, so a
+    /// dispatcher whose builds outlast any drain window can still restart.
+    pub wait_idle_secs: u64,
     /// Interrupt active builds (after the drain window, if `drain` is set).
     pub force: bool,
 }
@@ -1355,6 +1359,49 @@ impl Drop for MaintenanceLease {
     }
 }
 
+/// Pause between `--wait-idle` polls. Each poll is one read-only admission
+/// snapshot, which includes the daemon's client-lease scan.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// `--wait-idle`: watch the read-only admission snapshot, admission still
+/// open, until stopping would interrupt nothing (the proof a drain waits
+/// for). Nothing is changed while waiting, so a refusal here leaves every
+/// build and the admission state exactly as they were. Returns the wait.
+async fn wait_for_idle(path: &Path, limit: Duration, ctx: &OutputContext) -> Result<Duration> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + limit;
+    let mut announced = false;
+    loop {
+        // admission_status_at bounds each request by MAINTENANCE_REQUEST_TIMEOUT.
+        let last = match admission_status_at(path).await {
+            Ok(status) if status.success => {
+                let workload = DaemonWorkload::from_admission(status);
+                if workload.is_idle() {
+                    return Ok(started.elapsed());
+                }
+                workload.describe()
+            }
+            Ok(status) => serde_json::to_string(&status).unwrap_or_default(),
+            Err(error) => format!("{error:#}"),
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "no idle moment within {}s; admission was never closed and no build was touched (last: {last})",
+            limit.as_secs()
+        );
+        if !announced && !ctx.is_json() {
+            println!(
+                "{} Waiting up to {}s for an idle moment before closing admission (now: {last})...",
+                StatusIndicator::Info.display(ctx.theme()),
+                limit.as_secs()
+            );
+            announced = true;
+        }
+        tokio::time::sleep(IDLE_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
 /// Renew this operation's lease while waiting. A timeout leaves its fence
 /// owned until the caller either commits a forced shutdown or awaits cleanup.
 async fn drain_until_idle(
@@ -1790,6 +1837,20 @@ async fn daemon_maintenance(
     let mut previous = None;
     let mut stopped_supervisor = None;
     if socket_path.try_exists()? {
+        if opts.wait_idle_secs > 0 {
+            let waited = tokio::select! {
+                biased;
+                _ = signals.cancelled() => anyhow::bail!("maintenance cancelled before admission changed"),
+                result = wait_for_idle(socket_path, Duration::from_secs(opts.wait_idle_secs), ctx) => result?,
+            };
+            if !ctx.is_json() {
+                println!(
+                    "{} Idle after {}s; closing admission",
+                    StatusIndicator::Info.display(ctx.theme()),
+                    waited.as_secs()
+                );
+            }
+        }
         let mut lease = tokio::select! {
             biased;
             _ = signals.cancelled() => anyhow::bail!("maintenance cancelled before admission changed"),

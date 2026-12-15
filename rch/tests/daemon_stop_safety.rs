@@ -27,6 +27,10 @@ enum Reply {
     ReleaseRefused,
     NeverRetires,
     Retires,
+    /// Every open-admission snapshot reports in-flight work.
+    Busy,
+    /// The first two open-admission snapshots report in-flight work.
+    BusyThenIdle,
 }
 
 struct Daemon {
@@ -55,6 +59,7 @@ impl Daemon {
             let incarnation = "bcb2d77f-9a55-42b3-8170-1913c1b30667";
             let mut owner: Option<(u32, String, rch_common::process_identity::ProcessIdentity)> =
                 None;
+            let mut open_snapshots = 0_u32;
             while !stopping.load(Ordering::SeqCst) {
                 let (mut stream, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -145,12 +150,21 @@ impl Daemon {
                     }
                     snapshot(&owner, false, "acquired").to_string()
                 } else if route == "GET /restart-admission" {
-                    snapshot(
+                    let mut state = snapshot(
                         &owner,
                         false,
                         if owner.is_some() { "owned" } else { "open" },
-                    )
-                    .to_string()
+                    );
+                    if owner.is_none() {
+                        open_snapshots += 1;
+                        if matches!(reply, Reply::Busy)
+                            || (matches!(reply, Reply::BusyThenIdle) && open_snapshots <= 2)
+                        {
+                            state["active_build_ids"] = json!([41]);
+                            state["client_lease_ids"] = json!(["rchw-busy"]);
+                        }
+                    }
+                    state.to_string()
                 } else if route == "POST /restart-admission/release" {
                     assert_eq!(owner.as_ref().map(|(_, token, _)| token.as_str()), token);
                     assert_eq!(owner.as_ref().map(|(pid, _, _)| *pid), Some(peer_pid));
@@ -552,4 +566,94 @@ fn timeout_never_reports_reopened_when_release_or_readback_keeps_admission_close
     );
     assert_eq!(routes(&daemon).last().unwrap(), "GET /restart-admission");
     assert!(!directory.path().join("unsafe-commands.log").exists());
+}
+
+/// `--wait-idle` on a dispatcher that never goes idle refuses without ever
+/// closing admission: only read-only snapshots reach the daemon.
+#[test]
+fn wait_idle_without_an_idle_moment_never_closes_admission() {
+    for action in ["stop", "restart"] {
+        for machine in [false, true] {
+            let directory = rch_common::testing::short_socket_dir();
+            let daemon = Daemon::start(directory.path(), Reply::Busy);
+            let meta = std::fs::symlink_metadata(&daemon.socket).unwrap();
+            let output = run_cli(
+                directory.path(),
+                &daemon.socket,
+                action,
+                machine,
+                &["--drain", "--wait-idle", "1"],
+            );
+            assert_eq!(output.status.code(), Some(1), "{action}: {output:?}");
+            let seen = routes(&daemon);
+            assert!(!seen.is_empty(), "{action}: no snapshot was taken");
+            assert!(
+                seen.iter().all(|route| route == "GET /restart-admission"),
+                "{action}: admission changed while waiting: {seen:?}"
+            );
+            let retained = std::fs::symlink_metadata(&daemon.socket).unwrap();
+            assert_eq!((retained.dev(), retained.ino()), (meta.dev(), meta.ino()));
+            assert!(!directory.path().join("unsafe-commands.log").exists());
+            let rendered = if machine {
+                let response: Value =
+                    serde_json::from_slice(&output.stdout).expect("one JSON error response");
+                assert_eq!(response["success"], false, "{response}");
+                response.to_string()
+            } else {
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            };
+            assert!(rendered.contains("no idle moment"), "{action}: {rendered}");
+            assert!(rendered.contains("never closed"), "{action}: {rendered}");
+        }
+    }
+}
+
+/// Admission is acquired only after an idle snapshot: two busy polls, the idle
+/// one that ends the wait, the acquisition's own snapshot, then the fence.
+#[test]
+fn wait_idle_closes_admission_only_after_an_idle_snapshot() {
+    let directory = rch_common::testing::short_socket_dir();
+    let daemon = Daemon::start(directory.path(), Reply::BusyThenIdle);
+    let output = run_cli(
+        directory.path(),
+        &daemon.socket,
+        "stop",
+        true,
+        &["--drain", "--wait-idle", "15"],
+    );
+    let seen = routes(&daemon);
+    assert_eq!(
+        seen[..5],
+        [
+            "GET /restart-admission",
+            "GET /restart-admission",
+            "GET /restart-admission",
+            "GET /restart-admission",
+            "POST /restart-admission"
+        ],
+        "{seen:?}"
+    );
+    // This harness's endpoint stays live after the acknowledgement, so the
+    // stop itself is reported unconfirmed; the wait did not refuse it.
+    let response: Value = serde_json::from_slice(&output.stdout).expect("one JSON response");
+    assert!(
+        !response.to_string().contains("no idle moment"),
+        "{response}"
+    );
+    assert!(!directory.path().join("unsafe-commands.log").exists());
+}
+
+#[test]
+fn wait_idle_requires_drain() {
+    let directory = rch_common::testing::short_socket_dir();
+    let daemon = Daemon::start(directory.path(), Reply::Busy);
+    let output = run_cli(
+        directory.path(),
+        &daemon.socket,
+        "restart",
+        false,
+        &["--wait-idle", "5"],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(routes(&daemon).is_empty(), "{:?}", routes(&daemon));
 }
