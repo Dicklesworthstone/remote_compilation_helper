@@ -2312,11 +2312,26 @@ rch --robot-triage --json       # quick_ref + recommended commands + health prob
 rch capabilities --json         # commands, aliases, env vars, exit codes, output formats
 rch robot-docs guide            # in-tool operating guide, no README lookup needed
 rch --help-json workers/list    # machine-readable help for nested command paths
+rch --schema self-test          # full response schema for run, smoke, soak and load
+rch --schema completions status # schema lookup does not run the command
 ```
 
-`--json` uses the standard API envelope for command output; `--format toon`
-emits the same data as TOON. The legacy `rch --capabilities` flag remains a
-raw JSON shortcut for lightweight discovery.
+`--json` and `--format toon` use the same response envelope. Read the
+`self-test` report under `data`, including `data.events` and `data.log_path`
+for smoke runs. A failed load check can carry both `error` and a diagnostic
+report in `data`. For `doctor --runbook RCH-R002`, read `data.markdown`.
+Unattended `init` requires `--yes` and stops before contacting an example
+worker. Replace that entry in `workers.toml` before rerunning setup.
+
+The `response_schema_commands` field in `rch capabilities --json` identifies
+groups that publish the full response schema. Older schemas such as
+`rch --schema workers list` describe the payload under `data`.
+`--capabilities`, `--help-json`, `--schema` and `dashboard --dump-state`
+write raw JSON. `completions generate` writes a shell script. `exec` preserves
+command output, including Cargo's JSON stream with `--cargo-json`.
+
+`workers benchmark` always measures a fresh compile. Drop the former
+`--force` flag from scripts. Use `workers compare` to read stored SpeedScores.
 
 ---
 

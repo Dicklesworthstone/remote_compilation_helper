@@ -5123,6 +5123,148 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OutputContract<'a> {
+    ApiResponseEnvelope {
+        command: &'a str,
+        // None is reserved for mutations with no safe preview.
+        args: Option<&'static str>,
+        outcome: Outcome,
+    },
+    DocumentedCustomEnvelope(&'static str),
+    InteractiveOnly,
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Success,
+    Failure,
+    // A report such as `check` can describe a degraded system and exit 2.
+    Report,
+}
+
+/// Every match is a canonical Clap path, including the default actions of
+/// groups with an optional subcommand. Use missing identities to exercise
+/// refusal before any SSH, deployment, or live worker operation.
+fn output_contract(path: &str) -> Option<OutputContract<'_>> {
+    use Outcome::{Failure, Report, Success};
+    use OutputContract::*;
+    let (command, args, outcome) = match path {
+        "init" => (path, "", Failure),
+        "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
+        "workers list" | "workers capabilities" | "workers discover" => (path, "", Success),
+        "workers benchmark" | "workers probe" => (path, "missing", Failure),
+        "workers compare" => (path, "missing another", Failure),
+        "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
+            (path, "missing --dry-run", Report)
+        }
+        "status" | "queue" | "self-test status" | "self-test history" => (path, "", Failure),
+        "check" => (path, "", Report),
+        "jobs" | "jobs pending" | "jobs prune" => (path, "", Success),
+        "jobs show" | "jobs attach" | "jobs cancel" | "jobs recover" => {
+            (path, "rchw-missing", Failure)
+        }
+        "jobs forget" => (path, "99999", Failure),
+        "cancel" => (path, "99999 --dry-run", Failure),
+        "convergence status" => (path, "", Failure),
+        "convergence dry-run" => (path, "missing", Failure),
+        "sync" => (path, "--dry-run", Report),
+        "config show" | "config validate" | "config lint" | "config doctor" | "config diff"
+        | "config export" => (path, "", Success),
+        "config get" => (path, "general.enabled", Success),
+        "cache warm" | "cache status" | "gc" => (path, "--workers missing", Failure),
+        "cache clean" => (path, "--base cache", Report),
+        "footprints show" | "footprints forget" => (path, "missing", Failure),
+        "diagnose" => (path, "cargo build", Success),
+        "why action" | "rabs action show" | "rabs operation show" | "rabs locate"
+        | "rabs object stat" | "rabs object verify" => (path, "missing", Failure),
+        "why miss" => (path, "--prior missing --current absent", Failure),
+        "why refusal" => (path, "--outcome first-seen", Success),
+        "why fragmentation" | "advise" | "rabs gc plan" | "rabs gc history" | "rabs doctor"
+        | "rabs verify" | "rabs quarantine list" | "rabs inventory" | "rabs release-verdict show"
+        | "rabs telemetry" | "rabs mode show" | "rabs mode resolve" => (path, "", Report),
+        "rabs worker reconcile" => (path, "missing", Report),
+        "rabs quarantine inspect" | "rabs quarantine verify" => (path, "worker missing", Report),
+        "admit" => (path, "-- printf ok", Success),
+        "exec" => return Some(DocumentedCustomEnvelope("-- printf passthrough")),
+        "hook test" | "hook status" | "agents list" | "shim status" => (path, "", Success),
+        "agents status" => (path, "claude-code", Success),
+        "agents install-hook" | "agents uninstall-hook" => {
+            (path, "claude-code --dry-run", Success)
+        }
+        "completions generate" => return Some(DocumentedCustomEnvelope("bash")),
+        "completions install" | "completions uninstall" => (path, "bash --dry-run", Success),
+        "completions status" => (path, "", Success),
+        "error explain" => ("error.explain", "RCH-E001", Success),
+        "error list" => ("error.list", "", Success),
+        "doctor" => ("doctor runbook", "--runbook RCH-R002", Success),
+        "self-test" => (path, "--smoke --dry-run", Success),
+        "update" => ("update verify", "--verify", Success),
+        "fleet status" | "fleet verify" => (path, "--worker missing", Report),
+        "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Report),
+        "fleet history" => (path, "", Success),
+        "fleet doctor" => ("fleet.doctor.reliability", "--reliability", Report),
+        "speedscore" => ("speedscore history", "--all --history", Success),
+        "dashboard" => return Some(DocumentedCustomEnvelope("--mock-data --dump-state")),
+        "web" => (path, "--no-open", Success),
+        "capabilities" | "robot-docs guide" | "schema list" => (path, "", Success),
+        "schema export" => (path, "--output schemas", Success),
+        "config edit" | "workers init" => return Some(InteractiveOnly),
+        "daemon start" | "daemon stop" | "daemon restart" | "daemon reload"
+        | "daemon admission recover" | "workers drain" | "workers enable" | "workers disable"
+        | "convergence repair" | "config init" | "config set" | "config reset" | "rabs gc run"
+        | "rabs quarantine release" | "rabs release-verdict record" | "rabs mode set"
+        | "rabs canary configure" | "rabs canary evaluate" | "rabs canary peer-ack"
+        | "rabs rollback" | "hook install" | "hook uninstall" | "shim install" | "shim uninstall"
+        | "fleet drain" => {
+            return Some(ApiResponseEnvelope {
+                command: path,
+                args: None,
+                outcome: Success,
+            });
+        }
+        _ => return None,
+    };
+    Some(ApiResponseEnvelope {
+        command,
+        args: Some(args),
+        outcome,
+    })
+}
+
+fn collect_contract_paths(help: &serde_json::Value, prefix: &str, paths: &mut Vec<String>) {
+    for sub in help["subcommands"].as_array().unwrap() {
+        let name = sub["name"].as_str().unwrap();
+        let path = format!("{prefix} {name}").trim_start().to_owned();
+        if sub.get("subcommands").is_some() {
+            collect_contract_paths(sub, &path, paths);
+        } else {
+            paths.push(path);
+        }
+    }
+}
+
+fn valid_envelope(doc: &serde_json::Value, command: &str) -> bool {
+    doc["api_version"] == "1.0"
+        && doc["timestamp"].is_u64()
+        && doc["command"] == command
+        && match doc["success"].as_bool() {
+            Some(true) => !doc["data"].is_null() && doc["error"].is_null(),
+            Some(false) => doc["error"]["code"].is_string() && doc["error"]["message"].is_string(),
+            None => false,
+        }
+}
+
+#[test]
+fn cli_envelope_contract_rejects_unclassified_leaf_and_raw_payload() {
+    let planted = serde_json::json!({"subcommands":[{"name":"jobs","subcommands":[{"name":"new"}]}]});
+    let mut paths = Vec::new();
+    collect_contract_paths(&planted, "", &mut paths);
+    assert_eq!(paths, ["jobs new"]);
+    assert!(output_contract(&paths[0]).is_none());
+    assert!(!valid_envelope(&serde_json::json!({"run":{}, "results":[]}), "self-test"));
+}
+
 #[test]
 fn cli_envelope_contract_test_json_and_toon_parity() {
     let temp = tempfile::tempdir().unwrap();
@@ -5170,96 +5312,141 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         "stale anthropics/rch URL must not appear in --help:\n{help_text}"
     );
 
-    let cases: &[(&[&str], &str)] = &[
-        (&["schema", "list"], "schema list"),
-        (&["config", "doctor"], "config doctor"),
-        (&["config", "show"], "config show"),
-        (&["config", "validate"], "config validate"),
-        (&["config", "lint"], "config lint"),
-        (&["shim", "status"], "shim status"),
-        (&["jobs"], "jobs"),
-        (&["jobs", "prune"], "jobs prune"),
-        (&["agents", "list"], "agents list"),
-        (
-            &["agents", "install-hook", "claude-code", "--dry-run"],
-            "agents install-hook",
-        ),
-        (
-            &["agents", "uninstall-hook", "claude-code", "--dry-run"],
-            "agents uninstall-hook",
-        ),
-        (&["hook", "status"], "hook status"),
-        (&["capabilities"], "capabilities"),
-        (&["robot-docs", "guide"], "robot-docs guide"),
-        (&["diagnose", "cargo build"], "diagnose"),
-    ];
-
-    for (args, expected_command) in cases {
-        for format in ["json", "toon"] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
-            cmd.env_clear()
-                .env("HOME", home)
-                .env("PATH", "/usr/bin:/bin")
-                .env("RCH_CONFIG_DIR", &config_dir)
-                .env("XDG_CONFIG_HOME", home)
-                .env("RCH_STATE_HOME", &state_dir)
-                .env("XDG_CACHE_HOME", &cache_dir)
-                .env("NO_COLOR", "1")
-                .current_dir(home)
-                .args(["--no-self-healing", "--json", "--format", format])
-                .args(*args);
-            let output = cmd.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{expected_command} ({format}) failed: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            assert!(
-                !stdout.trim().is_empty(),
-                "{expected_command} ({format}) emitted empty stdout"
-            );
-
-            let envelope: serde_json::Value = if format == "toon" {
-                assert!(
-                    !stdout.trim_start().starts_with('{'),
-                    "{expected_command} (toon) emitted raw JSON instead of TOON:\n{stdout}"
-                );
-                let round_tripped = toon_rust::toon_to_json(&stdout).unwrap_or_else(|e| {
-                    panic!("{expected_command} (toon) invalid TOON ({e}):\n{stdout}")
-                });
-                serde_json::from_str(&round_tripped).unwrap_or_else(|e| {
-                    panic!("{expected_command} (toon->json) parse failed ({e}):\n{round_tripped}")
-                })
-            } else {
-                serde_json::from_str(&stdout).unwrap_or_else(|e| {
-                    panic!("{expected_command} (json) parse failed ({e}):\n{stdout}")
-                })
-            };
-
-            assert_eq!(
-                envelope["api_version"], "1.0",
-                "{expected_command} ({format}): {envelope}"
-            );
-            assert_eq!(
-                envelope["command"], *expected_command,
-                "{expected_command} ({format}): {envelope}"
-            );
-            assert_eq!(
-                envelope["success"], true,
-                "{expected_command} ({format}): {envelope}"
-            );
-            assert!(
-                envelope["timestamp"].is_number(),
-                "{expected_command} ({format}) missing numeric timestamp: {envelope}"
-            );
-            assert!(
-                envelope.get("data").is_some() && !envelope["data"].is_null(),
-                "{expected_command} ({format}) missing data payload: {envelope}"
-            );
+    use OutputContract::*;
+    use serde_json::{Value, json};
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CONFIG_DIR", &config_dir)
+            .env("XDG_CONFIG_HOME", home)
+            .env("RCH_STATE_HOME", &state_dir)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("RCH_SOCKET_PATH", home.join("unavailable.sock"))
+            .env("RABS_STATE_DIR", home.join("rabs"))
+            .env("NO_COLOR", "1")
+            .current_dir(home);
+        cmd
+    };
+    let discovery = |args: &[&str]| -> Value {
+        let out = cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let capabilities = discovery(&["--capabilities"]);
+    let mut groups = std::collections::BTreeSet::new();
+    for group in capabilities["commands"].as_array().unwrap() {
+        if let Some(commands) = group["response_schema_commands"].as_array() {
+            let name = group["name"].as_str().unwrap();
+            groups.insert(name);
+            let schema = discovery(&["--schema", name]);
+            assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+            let validator = jsonschema::validator_for(&schema).unwrap();
+            assert!(!commands.is_empty() && !validator.is_valid(&json!({"success":true})));
         }
     }
+    for name in [
+        "status", "check", "jobs", "queue", "admit", "gc", "cache", "fleet", "shim", "agents",
+        "self-test", "doctor", "footprints", "speedscore", "update", "cancel", "completions", "init",
+    ] {
+        assert!(groups.contains(name), "missing schema for {name}");
+    }
+
+    // --help-json is the recursive projection of Cli::command(). The binary
+    // test checks that this projection does not lose a single leaf.
+    let mut paths = vec!["jobs".to_owned(), "self-test".to_owned()];
+    collect_contract_paths(&discovery(&["--help-json"]), "", &mut paths);
+    let mut cases = paths
+        .iter()
+        .map(|path| {
+            let contract = output_contract(path).unwrap_or_else(|| panic!("unclassified: {path}"));
+            (path.as_str(), contract)
+        })
+        .collect::<Vec<_>>();
+    for (path, command, args, outcome) in [
+        ("self-test", "self-test", "--soak --dry-run", Outcome::Success),
+        ("self-test", "self-test", "--load --dry-run", Outcome::Success),
+        ("self-test", "self-test", "--load", Outcome::Failure),
+        ("self-test", "self-test", "--worker missing", Outcome::Failure),
+        ("doctor", "doctor.runbook.list", "--runbook-list", Outcome::Success),
+        ("doctor", "doctor runbook", "--runbook RCH-R000", Outcome::Failure),
+        ("completions install", "completions install", "", Outcome::Failure),
+    ] {
+        cases.push((path, ApiResponseEnvelope { command, args: Some(args), outcome }));
+    }
+    let mut failures = Vec::new();
+    for (path, contract) in cases {
+        let extra = match contract {
+            ApiResponseEnvelope { args: None, .. } | InteractiveOnly => continue,
+            ApiResponseEnvelope { args: Some(a), .. } | DocumentedCustomEnvelope(a) => a,
+        };
+        let args = path.split_whitespace().chain(extra.split_whitespace()).collect::<Vec<_>>();
+        let schema = if groups.contains(args[0]) && matches!(contract, ApiResponseEnvelope { .. }) {
+            let mut query = vec!["--schema"];
+            query.extend_from_slice(&args);
+            Some(jsonschema::validator_for(&discovery(&query)).unwrap())
+        } else {
+            None
+        };
+        for format in ["json", "toon"] {
+            let start = std::time::Instant::now();
+            let mut cmd = cli();
+            cmd.arg("--no-self-healing");
+            if format == "json" {
+                cmd.arg("--json");
+            } else {
+                cmd.args(["--format", "toon"]);
+            }
+            if path == "exec" || path == "hook test" {
+                cmd.env("RCH_ENABLED", "false");
+            }
+            let output = cmd.args(&args).output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let parsed = if format == "toon" && matches!(contract, ApiResponseEnvelope { .. }) {
+                (!stdout.trim_start().starts_with('{'))
+                    .then(|| toon_rust::toon_to_json(&stdout).ok())
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            } else {
+                serde_json::from_str(&stdout).ok()
+            };
+            let doc = parsed.as_ref().unwrap_or(&Value::Null);
+            let (valid, exit_ok) = match contract {
+                ApiResponseEnvelope { command, outcome, .. } => {
+                    let exit_ok = match outcome {
+                        Outcome::Success => output.status.success() && doc["success"] == true,
+                        Outcome::Failure => output.status.code() == Some(1) && doc["success"] == false,
+                        Outcome::Report => matches!(output.status.code(), Some(0..=2)),
+                    };
+                    (valid_envelope(doc, command), exit_ok)
+                }
+                DocumentedCustomEnvelope(_) => (
+                    match path {
+                        "dashboard" => doc["schema_version"] == 2 && doc.get("api_version").is_none(),
+                        "exec" => stdout == "passthrough",
+                        "completions generate" => stdout.contains("complete") && stdout.contains("rch"),
+                        _ => unreachable!(),
+                    },
+                    output.status.success(),
+                ),
+                InteractiveOnly => unreachable!(),
+            };
+            let schema_error = schema.as_ref().and_then(|v| v.validate(doc).err());
+            eprintln!("{}", json!({
+                "subcommand": args.join(" "), "format": format, "exit_code": output.status.code(),
+                "envelope_valid":valid, "schema_valid":schema.as_ref().map(|_| schema_error.is_none()),
+                "elapsed_ms":start.elapsed().as_millis(),
+            }));
+            if !valid || !exit_ok || schema_error.is_some() {
+                failures.push(format!(
+                    "{args:?} {format} exit={} schema={schema_error:?} stdout={:.320} stderr={:.320}",
+                    output.status, stdout, String::from_utf8_lossy(&output.stderr)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 
     // Verify `rch config doctor --json` surfaces DOC-E030 for an invalid relative remote_base.
     std::fs::write(

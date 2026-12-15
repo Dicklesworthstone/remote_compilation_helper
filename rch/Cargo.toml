@@ -110,6 +110,7 @@ rich-ui = ["dep:rich_rust", "rch-common/rich-ui"]
 true-e2e = []
 
 [dev-dependencies]
+jsonschema = { version = "0.61.2", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.25.0"
 proptest = "1.11.0"
