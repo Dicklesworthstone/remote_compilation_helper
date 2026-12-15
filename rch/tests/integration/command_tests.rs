@@ -5788,7 +5788,9 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             }
             let output = cmd.args(&args).output().unwrap();
             let stdout = String::from_utf8(output.stdout).unwrap();
-            let parsed = if format == "toon" && matches!(contract, ApiResponseEnvelope { .. }) {
+            let parsed = if format == "toon"
+                && (matches!(contract, ApiResponseEnvelope { .. }) || path == "exec")
+            {
                 decode_toon(&stdout)
             } else {
                 serde_json::from_str(&stdout).ok()
@@ -5824,7 +5826,15 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                         "dashboard" => {
                             doc["schema_version"] == 2 && doc.get("api_version").is_none()
                         }
-                        "exec" => stdout == "passthrough",
+                        "exec" => {
+                            doc["api_version"] == "1.0"
+                                && doc["command"] == "printf passthrough"
+                                && doc["outcome"] == "completed"
+                                && doc["location"] == "local"
+                                && doc["remote_exit_code"] == 0
+                                && doc.get("success").is_none()
+                                && output.stderr.ends_with(b"passthrough")
+                        }
                         "completions generate" => {
                             stdout.contains("complete") && stdout.contains("rch")
                         }
@@ -5852,6 +5862,15 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+
+    // Outside machine mode, the same payload still owns stdout.
+    let plain = cli()
+        .env("RCH_ENABLED", "false")
+        .args(["--no-self-healing", "exec", "--", "printf", "passthrough"])
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    assert_eq!(plain.stdout, b"passthrough");
 
     // Verify `rch config doctor --json` surfaces DOC-E030 for an invalid relative remote_base.
     std::fs::write(

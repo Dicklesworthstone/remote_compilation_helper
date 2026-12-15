@@ -2329,8 +2329,9 @@ The `response_schema_commands` field in `rch capabilities --json` identifies
 groups that publish the full response schema. Older schemas such as
 `rch --schema workers list` describe the payload under `data`.
 `--capabilities`, `--help-json`, `--schema` and `dashboard --dump-state`
-write raw JSON. `completions generate` writes a shell script. `exec` preserves
-command output, including Cargo's JSON stream with `--cargo-json`.
+write raw JSON. `completions generate` writes a shell script. In machine mode
+`exec` writes its execution receipt to stdout and streams command output to
+stderr. Use `--cargo-json` on its own for Cargo's JSON stream on stdout.
 
 `workers benchmark` always measures a fresh compile. Drop the former
 `--force` flag from scripts. Use `workers compare` to read stored SpeedScores.

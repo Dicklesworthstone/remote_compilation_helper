@@ -76,9 +76,10 @@ running, so `rch daemon status || rch daemon start` works in a script. With
 reload: no daemon, or a reload it rejected such as an unparseable
 `workers.toml`.
 
-With `--json`, `rch exec` ends its stdout with one JSON line saying where the
-command ran. Remote job output streams to stderr. Local commands can write
-to stdout before the receipt, as in this example.
+With `--json` or `--format toon`, `rch exec` writes an execution receipt to
+stdout. Local and remote commands stream their output to stderr. In the
+following terminal transcript, `hi` arrives on stderr and the JSON receipt
+arrives on stdout.
 
 ```bash
 $ rch --json exec -- echo hi
