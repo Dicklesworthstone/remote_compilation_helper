@@ -476,16 +476,22 @@ fn native_archive_install_preserves_core_tools_and_supports_read_only_verificati
         .map(|name| (*name, b'0', fixture.native.as_slice()))
         .collect();
     entries.push(("rch", b'0', b"core bytes are not installed by RABS"));
+    entries.push(("rch-hook", b'0', b"frontend belongs to the core installer"));
     entries.push(("install-rabs", b'0', b"ignored legacy helper data"));
     archive(&path, &entries);
     fs::create_dir(&fixture.root).unwrap();
     fs::set_permissions(&fixture.root, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(fixture.root.join("rch"), b"existing core").unwrap();
+    fs::write(fixture.root.join("rch-hook"), b"existing frontend").unwrap();
     let mut sources = Source::Archive(path).capture().unwrap();
     install(&mut sources, &fixture.root, false).unwrap();
     assert_eq!(
         fs::read(fixture.root.join("rch")).unwrap(),
         b"existing core"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("rch-hook")).unwrap(),
+        b"existing frontend"
     );
     let before = snapshot(&fixture.root);
     verify_installed(&sources.expected, &fixture.root).unwrap();
@@ -500,6 +506,8 @@ fn raw_archives_reject_foreign_paths_duplicates_and_extension_headers() {
         ("/rabsd", b'0'),
         ("./rabsd", b'0'),
         ("foreign", b'0'),
+        ("rch-hook", b'2'),
+        ("rch-hook-extra", b'0'),
         ("rabsd", b'1'),
         ("rabsd", b'2'),
         ("rabsd", b'3'),

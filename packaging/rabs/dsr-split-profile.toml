@@ -30,7 +30,7 @@ binaries = [
     "rabs-install",
 ]
 build_command = """
-RCH_BUILD_SOURCE="${COMMIT_SHA}" cargo build --profile wrapper-release --target "${TARGET}" \
+RCH_BUILD_SOURCE="${COMMIT_SHA}" cargo zigbuild --locked --profile wrapper-release --target "${TARGET}.2.28" \
   -p rabs-wrap --bin rabs-wrap \
   -p rabs-cli --features installer --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install
 """
@@ -48,7 +48,7 @@ binaries = [
     "rabs-delivery-cas",
 ]
 build_command = """
-RCH_BUILD_SOURCE="${COMMIT_SHA}" cargo build --profile daemon-release --target "${TARGET}" \
+RCH_BUILD_SOURCE="${COMMIT_SHA}" cargo zigbuild --locked --profile daemon-release --target "${TARGET}.2.28" \
   -p rabsd --bin rabsd --bin rabs-delivery-cas \
   -p rabs-wkr --bin rabs-wkr --bin rabs-cargo-root
 """

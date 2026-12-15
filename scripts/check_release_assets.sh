@@ -186,6 +186,12 @@ check_rabs_archive() {
                     return 1
                 fi
                 ;;
+            rch-hook)
+                if [[ "${mode:1:9}" != *x* ]]; then
+                    echo "RCH-GATE-RABS-ARCHIVE: non-executable companion: $name ($mode)" >&2
+                    return 1
+                fi
+                ;;
             rch|rchd|rch-wkr|install-rabs)
                 ;;
             *)

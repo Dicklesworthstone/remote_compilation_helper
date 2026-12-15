@@ -13,22 +13,38 @@ panic = "unwind"
 opt_level = "z"
 strip = true
 lto = true
-binaries = ["rch", "rch-hook"]
+binaries = ["rch"]
 build_command = """
 set -eu
 export RCH_BUILD_SOURCE="${COMMIT_SHA}"
-# Keep the frontend's dependency features isolated from the full CLI.
-for binary in rch rch-hook; do
-  case "${TARGET}" in
-    *-unknown-linux-gnu)
-      cargo zigbuild --locked --profile wrapper-release --target "${TARGET}.2.28" \
-        -p "$binary" --bin "$binary" ;;
-    aarch64-apple-darwin)
-      cargo build --locked --profile wrapper-release --target "${TARGET}" \
-        -p "$binary" --bin "$binary" ;;
-    *) echo "Unsupported core release target: ${TARGET}" >&2; exit 1 ;;
-  esac
-done
+case "${TARGET}" in
+  *-unknown-linux-gnu)
+    cargo zigbuild --locked --profile wrapper-release --target "${TARGET}.2.28" -p rch --bin rch ;;
+  aarch64-apple-darwin)
+    cargo build --locked --profile wrapper-release --target "${TARGET}" -p rch --bin rch ;;
+  *) echo "Unsupported core release target: ${TARGET}" >&2; exit 1 ;;
+esac
+"""
+
+# DSR groups builds by profile. Keep the frontend's dependency features
+# isolated from the full CLI even when the recipes are collected together.
+[profiles.hook_release]
+cargo_profile = "hook-release"
+panic = "unwind"
+opt_level = "z"
+strip = true
+lto = true
+binaries = ["rch-hook"]
+build_command = """
+set -eu
+export RCH_BUILD_SOURCE="${COMMIT_SHA}"
+case "${TARGET}" in
+  *-unknown-linux-gnu)
+    cargo zigbuild --locked --profile hook-release --target "${TARGET}.2.28" -p rch-hook --bin rch-hook ;;
+  aarch64-apple-darwin)
+    cargo build --locked --profile hook-release --target "${TARGET}" -p rch-hook --bin rch-hook ;;
+  *) echo "Unsupported core release target: ${TARGET}" >&2; exit 1 ;;
+esac
 """
 
 [profiles.daemon_release]
@@ -60,7 +76,8 @@ set -eu
 mkdir -p "${DIST_DIR}"
 stage=$(mktemp -d "${DIST_DIR}/rch-package.XXXXXXXX")
 for binary in rch rch-hook; do
-  source="target/${TARGET}/wrapper-release/${binary}"
+  case "$binary" in rch) profile=wrapper-release ;; rch-hook) profile=hook-release ;; esac
+  source="target/${TARGET}/${profile}/${binary}"
   if test ! -f "$source" || test ! -s "$source" || test ! -x "$source" || test -L "$source"; then
     echo "Unusable wrapper binary: $source" >&2
     exit 1

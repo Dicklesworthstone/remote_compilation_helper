@@ -575,7 +575,10 @@ fn read_archive_tools(
                 .to_owned();
             require(
                 TOOLS.contains(&name.as_str())
-                    || matches!(name.as_str(), "rch" | "rchd" | "rch-wkr" | "install-rabs"),
+                    || matches!(
+                        name.as_str(),
+                        "rch" | "rch-hook" | "rchd" | "rch-wkr" | "install-rabs"
+                    ),
                 "unexpected or noncanonical release archive member",
             )?;
             require(
@@ -594,11 +597,13 @@ fn read_archive_tools(
                 total <= limit,
                 "release archive exceeds its expanded byte limit",
             )?;
-            let copied = if TOOLS.contains(&name.as_str()) {
+            if TOOLS.contains(&name.as_str()) || name == "rch-hook" {
                 require(
                     entry.header().mode()? & 0o111 != 0,
                     "release tool is not executable",
                 )?;
+            }
+            let copied = if TOOLS.contains(&name.as_str()) {
                 visit(&name, &mut entry, size)?
             } else {
                 io::copy(&mut entry, &mut io::sink())?

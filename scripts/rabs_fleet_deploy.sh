@@ -78,6 +78,9 @@ SSH_OPTS=(-o ConnectTimeout=20 -o BatchMode=yes)
 
 input_error() { printf 'rabs_fleet_deploy: %s\n' "$1" >&2; exit 2; }
 
+unit_template="$(cd "$(dirname "${BASH_SOURCE[0]}")/../packaging/rabs" && pwd)/rabs-wkr.service"
+[[ -s $unit_template && -r $unit_template ]] || input_error 'missing packaged rabs-wkr.service template'
+
 DEPLOY_CAPABILITY=${RABS_DEPLOY_CAPABILITY-canonical}
 case "$DEPLOY_CAPABILITY" in
   canonical|dependency-rlib) ;;
@@ -468,26 +471,18 @@ emit copy done
 # Stage the complete unit before changing the live service. Explicit User=root
 # supplies the root account's HOME for the existing durable worker state path.
 emit unit start
-ssh "${SSH_OPTS[@]}" "root@$WORKER" "set -eu; umask 077; set -C; cat > '$STAGE/rabs-wkr.service'" <<UNIT ||
+render_worker_unit() {
+  local line
+  # Only the fixed binary path and the validated stage and endpoint are
+  # substituted. Keep the template as data, including any shell syntax.
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line//@STAGE@/$STAGE}
+    line=${line//@REMOTE_BIN@/$REMOTE_BIN}
+    printf '%s\n' "${line//@COORDINATOR@/$COORDINATOR}"
+  done < "$unit_template"
+}
+render_worker_unit | ssh "${SSH_OPTS[@]}" "root@$WORKER" "set -eu; umask 077; set -C; cat > '$STAGE/rabs-wkr.service'" ||
   failed unit 'systemd unit transfer failed'
-[Unit]
-Description=RABS trusted worker
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-EnvironmentFile=$STAGE/worker.env
-ExecStart=$REMOTE_BIN --coordinator "$COORDINATOR"
-Restart=on-failure
-RestartSec=5
-# The worker offers results, never commits (R50); no privileged mode.
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-UNIT
 
 # Refuse an unusable/wrong-architecture binary before replacing the running one.
 emit verify start

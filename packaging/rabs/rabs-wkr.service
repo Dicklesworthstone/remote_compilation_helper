@@ -1,0 +1,16 @@
+[Unit]
+Description=RABS trusted worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=@STAGE@/worker.env
+ExecStart=@REMOTE_BIN@ --coordinator "@COORDINATOR@"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
