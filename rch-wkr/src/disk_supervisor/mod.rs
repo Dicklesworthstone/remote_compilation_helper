@@ -920,12 +920,23 @@ mod unix {
         ))
     }
 
-    fn finish_descendants(owner: &Owner, heartbeat: &Heartbeat, allowance: Duration) -> Result<()> {
+    /// A progressing initial census may be slow. Arm only on first use and
+    /// never grant additional time when a later census still finds writers.
+    fn writer_exit_deadline(allowance: Duration) -> impl FnMut() -> Instant {
         let mut deadline = None;
+        move || *deadline.get_or_insert_with(|| Instant::now() + allowance)
+    }
+
+    fn finish_descendants(
+        owner: &Owner,
+        heartbeat: &Heartbeat,
+        mut exit_deadline: impl FnMut() -> Instant,
+        mut census: impl FnMut() -> Result<ledger::Snapshot>,
+    ) -> Result<()> {
         loop {
             heartbeat.progress(b'H')?;
             ledger::check_owner(owner.group, &owner.boot, &owner.start, owner.guardian)?;
-            let snapshot = ledger::process_snapshot(&mut || heartbeat.progress(b'H'))?;
+            let snapshot = census()?;
             let supervisor = std::process::id();
             let descendants: Vec<_> = snapshot
                 .values()
@@ -951,9 +962,7 @@ mod unix {
             if descendants.is_empty() {
                 return Ok(());
             }
-            // A progressing initial census may be slow. Start the writer exit
-            // window only after discovery, retaining the stalled-read fence.
-            let deadline = *deadline.get_or_insert_with(|| Instant::now() + allowance);
+            let deadline = exit_deadline();
             for descendant in descendants {
                 ledger::kill_descendant(descendant, owner.group)?;
             }
@@ -1276,7 +1285,12 @@ mod unix {
                 }
                 thread::sleep(POLL);
             };
-            finish_descendants(&owner, heartbeat, timing.finalization)?;
+            finish_descendants(
+                &owner,
+                heartbeat,
+                writer_exit_deadline(timing.finalization),
+                || ledger::process_snapshot(&mut || heartbeat.progress(b'H')),
+            )?;
             let (samples, at) = free.wait(heartbeat, signals)?;
             accounting.observe_free(samples, at)?;
             if let Some(mut output) = output {
@@ -1353,6 +1367,100 @@ mod unix {
 
         fn plan() -> Value {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn slow_first_writer_census_preserves_exit_window() {
+            use std::os::unix::process::CommandExt as _;
+
+            // Never run the supervisor's writer cleanup in the test runner's
+            // process group. Only the private group leader can enter the test.
+            const CHILD: &str = "RCH_TEST_PRIVATE_WRITER_CENSUS";
+            if std::env::var_os(CHILD).is_none() {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "disk_supervisor::unix::tests::slow_first_writer_census_preserves_exit_window",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .process_group(0)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed;"));
+                return;
+            }
+            let group = own_group().unwrap();
+            assert_eq!(group, std::process::id());
+            let guardian = rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32;
+            let heartbeat = Heartbeat {
+                writer: Arc::new(File::options().write(true).open("/dev/null").unwrap()),
+                guardian,
+                group,
+            };
+            let boot = ledger::boot_identity().unwrap();
+            let snapshot = ledger::process_snapshot(&mut || heartbeat.progress(b'H')).unwrap();
+            let owner = Owner {
+                start: ledger::leader_start(group, &snapshot, &boot).unwrap(),
+                boot,
+                guardian,
+                group,
+                controls: BTreeSet::from([group]),
+                scaffolding: ledger::Snapshot::new(),
+            };
+            for early in [true, false] {
+                // A real pipe writer remains alive until the pidfd signal.
+                // Its private pipe also closes if this test unexpectedly exits.
+                let mut writer = Command::new("/usr/bin/yes")
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                writer
+                    .stdout
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut [0])
+                    .unwrap();
+                let mut deadline = writer_exit_deadline(Duration::from_secs(2));
+                if early {
+                    // Negative control: the historical order charged the
+                    // first census against the entire writer exit window.
+                    deadline();
+                }
+                let mut calls = 0;
+                let result = finish_descendants(&owner, &heartbeat, deadline, || {
+                    calls += 1;
+                    if calls == 1 {
+                        for _ in 0..24 {
+                            thread::sleep(Duration::from_millis(100));
+                            heartbeat.progress(b'H')?;
+                        }
+                    }
+                    let snapshot = ledger::process_snapshot(&mut || heartbeat.progress(b'H'))?;
+                    if calls == 1 {
+                        let record = &snapshot[&writer.id()];
+                        assert_eq!(record.group, group);
+                        assert!(record.is_alive());
+                    }
+                    Ok(snapshot)
+                });
+                if early {
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.detail, "background build writers did not stop");
+                    assert_eq!(calls, 1);
+                } else {
+                    result.unwrap();
+                    assert!(calls >= 2, "success requires an empty follow-up census");
+                }
+                let limit = Instant::now() + Duration::from_secs(5);
+                while writer.try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < limit, "writer survived cleanup");
+                    thread::sleep(TASK_POLL);
+                }
+                assert_eq!(writer.wait().unwrap().signal(), Some(Signal::KILL.as_raw()));
+            }
         }
 
         #[test]
