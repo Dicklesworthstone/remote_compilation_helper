@@ -160,7 +160,7 @@ fn estimate_total_duration(predictions: &[WorkerPrediction], strategy: &Deployme
 pub fn display_dry_run(result: &DryRunResult, ctx: &OutputContext, command: &str) -> Result<()> {
     let style = ctx.theme();
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(command, result));
+        ctx.json(&ApiResponse::ok(command, result))?;
         return Ok(());
     }
 

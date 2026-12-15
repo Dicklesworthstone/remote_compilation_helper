@@ -494,18 +494,25 @@ fn fleet_targets<'a>(
     if workers.is_empty() {
         return reject(ApiError::new(
             ErrorCode::ConfigNotFound,
-            "No workers configured.",
+            "No enabled workers configured. Run 'rch workers discover --add' first.",
         ));
     }
     let Some(requested) = requested else {
         return Ok(workers.iter().collect());
     };
     let ids: Vec<_> = requested.split(',').map(str::trim).collect();
-    for id in &ids {
-        if id.is_empty() || !workers.iter().any(|worker| worker.id.0 == *id) {
+    for &id in &ids {
+        let mut matches = workers.iter().filter(|worker| worker.id.as_str() == id);
+        if id.is_empty() || matches.next().is_none() {
             return reject(ApiError::new(
                 ErrorCode::ConfigInvalidWorker,
                 format!("Worker '{id}' not found"),
+            ));
+        }
+        if matches.next().is_some() {
+            return reject(ApiError::new(
+                ErrorCode::ConfigInvalidWorker,
+                format!("Multiple enabled workers have the ID '{id}'"),
             ));
         }
     }
@@ -1207,15 +1214,18 @@ mod tests {
         );
     }
 
+    async fn deploy_dry_run(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
+        deploy(
+            ctx, worker, 2, None, 0, false, false, true, false, 0, true, false, None, None, true,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn deploy_dry_run_emits_json_response() {
         let _fleet = TestFleet::new(true);
         let (ctx, stdout) = machine_ctx(OutputFormat::Json);
-        deploy(
-            &ctx, None, 2, None, 0, false, false, true, false, 0, true, false, None, None, true,
-        )
-        .await
-        .unwrap();
+        deploy_dry_run(&ctx, None).await.unwrap();
 
         let value = parse_output(&stdout, OutputFormat::Json);
         assert_eq!(value["command"], "fleet deploy");
@@ -1296,6 +1306,15 @@ mod tests {
                 ErrorCode::ConfigInvalidWorker,
             );
         }
+        let ambiguous = [worker("one"), worker("two"), worker("two")];
+        let (ctx, stdout) = machine_ctx(OutputFormat::Json);
+        assert_rejected(
+            fleet_targets(&ctx, "fleet drain", &ambiguous, Some("one,two")).unwrap_err(),
+            &stdout,
+            OutputFormat::Json,
+            "fleet drain",
+            ErrorCode::ConfigInvalidWorker,
+        );
         let select = |ids| fleet_targets(&ctx, "fleet rollback", &workers, ids).unwrap();
         let selected = select(Some(" two , one "));
         assert_eq!(
@@ -1313,7 +1332,9 @@ mod tests {
     async fn rollback_dry_run_emits_json_response() {
         let _fleet = TestFleet::new(true);
         let (ctx, stdout) = machine_ctx(OutputFormat::Json);
-        rollback(&ctx, None, None, 2, false, true, true).await.unwrap();
+        rollback(&ctx, None, None, 2, false, true, true)
+            .await
+            .unwrap();
 
         let value = parse_output(&stdout, OutputFormat::Json);
         assert_eq!(value["command"], "fleet rollback");
@@ -1325,7 +1346,11 @@ mod tests {
 
     #[tokio::test]
     async fn fleet_commands_reject_missing_and_partial_targets() {
-        for configured in [false, true] {
+        for (configured, selector) in [
+            (false, None),
+            (true, Some("missing")),
+            (true, Some("one,missing")),
+        ] {
             let _fleet = TestFleet::new(configured);
             let code = if configured {
                 ErrorCode::ConfigInvalidWorker
@@ -1333,31 +1358,24 @@ mod tests {
                 ErrorCode::ConfigNotFound
             };
             for format in [OutputFormat::Json, OutputFormat::Toon] {
-                for selector in ["missing", "one,missing"] {
-                    let worker = || Some(selector.to_string());
-                    let (ctx, out) = machine_ctx(format);
-                    let error = deploy(
-                        &ctx, worker(), 2, None, 0, false, false, true, false, 0, true, false,
-                        None, None, true,
-                    )
+                let worker = || selector.map(String::from);
+                let (ctx, out) = machine_ctx(format);
+                let error = deploy_dry_run(&ctx, worker()).await.unwrap_err();
+                assert_rejected(error, &out, format, "fleet deploy", code);
+
+                let (ctx, out) = machine_ctx(format);
+                let error = rollback(&ctx, worker(), None, 2, false, true, true)
                     .await
                     .unwrap_err();
-                    assert_rejected(error, &out, format, "fleet deploy", code);
+                assert_rejected(error, &out, format, "fleet rollback", code);
 
-                    let (ctx, out) = machine_ctx(format);
-                    let error = rollback(&ctx, worker(), None, 2, false, true, true)
-                        .await
-                        .unwrap_err();
-                    assert_rejected(error, &out, format, "fleet rollback", code);
+                let (ctx, out) = machine_ctx(format);
+                let error = status(&ctx, worker(), false).await.unwrap_err();
+                assert_rejected(error, &out, format, "fleet status", code);
 
-                    let (ctx, out) = machine_ctx(format);
-                    let error = status(&ctx, worker(), false).await.unwrap_err();
-                    assert_rejected(error, &out, format, "fleet status", code);
-
-                    let (ctx, out) = machine_ctx(format);
-                    let error = verify(&ctx, worker()).await.unwrap_err();
-                    assert_rejected(error, &out, format, "fleet verify", code);
-                }
+                let (ctx, out) = machine_ctx(format);
+                let error = verify(&ctx, worker()).await.unwrap_err();
+                assert_rejected(error, &out, format, "fleet verify", code);
             }
         }
     }
@@ -1378,12 +1396,7 @@ mod tests {
                     OutputWriter::new(std::io::Cursor::new([0_u8; 7]), false),
                     OutputWriter::stderr(),
                 );
-                let error = deploy(
-                    &ctx, Some(worker.into()), 2, None, 0, false, false, true, false, 0, true,
-                    false, None, None, true,
-                )
-                .await
-                .unwrap_err();
+                let error = deploy_dry_run(&ctx, Some(worker.into())).await.unwrap_err();
                 assert!(matches!(
                     error.downcast_ref::<OutputError>(),
                     Some(OutputError::Delivery(_))
@@ -1405,10 +1418,27 @@ mod tests {
         );
     }
 
-    // `drain --all` is deliberately NOT exercised in-process: these tests read
-    // the host's real workers.toml and daemon, so on a dispatcher it drained
-    // the whole live fleet (2026-09-28). It runs in the isolated subprocess
-    // suite rch/tests/fleet_drain_daemon.rs instead.
+    #[tokio::test]
+    async fn drain_rejects_missing_worker_in_machine_modes() {
+        let _fleet = TestFleet::new(true);
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let (ctx, out) = machine_ctx(format);
+            let error = drain(&ctx, Some("missing".into()), false, 0, true)
+                .await
+                .unwrap_err();
+            assert_rejected(
+                error,
+                &out,
+                format,
+                "fleet drain",
+                ErrorCode::ConfigInvalidWorker,
+            );
+        }
+    }
+
+    // Keep drain --all in the isolated subprocess suite rch/tests/fleet_drain_daemon.rs.
+    // In-process tests can still reach the dispatcher's daemon, which led to
+    // draining the entire live fleet on 2026-09-28.
 
     #[tokio::test]
     async fn history_emits_json_response() {
@@ -1425,20 +1455,20 @@ mod tests {
         let _fleet = TestFleet::new(true);
         let ctx = plain_ctx();
 
-        deploy(
-            &ctx, None, 2, None, 0, false, false, true, false, 0, true, false, None, None, true,
-        )
-        .await
-        .unwrap();
-
-        rollback(&ctx, None, None, 2, false, true, true).await.unwrap();
+        deploy_dry_run(&ctx, None).await.unwrap();
+        rollback(&ctx, None, None, 2, false, true, true)
+            .await
+            .unwrap();
         for result in [
             status(&ctx, Some("missing".into()), false).await,
             verify(&ctx, Some("missing".into())).await,
             drain(&ctx, None, false, 10, true).await,
         ] {
             let error = result.unwrap_err();
-            assert_eq!(error.downcast_ref::<crate::doctor::DoctorExit>().unwrap().0, 1);
+            assert_eq!(
+                error.downcast_ref::<crate::doctor::DoctorExit>().unwrap().0,
+                1
+            );
         }
         history(&ctx, 5, None).await.unwrap();
     }

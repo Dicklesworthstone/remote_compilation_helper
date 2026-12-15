@@ -5726,6 +5726,18 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             "--worker fixture-worker,missing --dry-run",
             Failure,
         ),
+        (
+            "fleet drain",
+            "fleet drain",
+            "fixture-worker,missing --timeout 0",
+            Failure,
+        ),
+        (
+            "fleet drain",
+            "fleet drain",
+            "fixture-worker --all --timeout 0",
+            Failure,
+        ),
         ("completions install", "completions install", "", Failure),
     ] {
         cases.push((
