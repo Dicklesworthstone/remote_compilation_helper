@@ -49,6 +49,26 @@ rch daemon status
 rch status --workers
 ```
 
+### Restart a Busy Dispatcher
+
+A drain closes admission and then waits for the builds already in flight. On a
+dispatcher whose builds routinely run longer than the drain timeout (40-minute
+test suites, for example), the drain times out, admission reopens, and the
+daemon is never restarted, while new builds were turned away for the whole
+window. Wait for an idle moment first instead:
+
+```bash
+# Wait up to an hour for nothing to be active, queued or leased, with admission
+# still open; then close admission and restart (drain bounded by 540 s)
+rch daemon restart --drain --wait-idle 3600 --drain-timeout 540 -y
+```
+
+`--wait-idle` requires `--drain` and only reads the admission snapshot while it
+waits. If no idle moment comes, the command exits nonzero with
+`no idle moment within <N>s; admission was never closed`, and every build and
+the admission state are exactly as they were. A build that arrives between the
+idle snapshot and the admission change is drained as usual.
+
 ### Restart After Cancelling Stuck Work
 
 Cancel the specific stuck builds through the tracked cancellation path, verify

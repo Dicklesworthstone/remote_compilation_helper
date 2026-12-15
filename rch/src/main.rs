@@ -1398,6 +1398,10 @@ enum DaemonAction {
         /// Maximum seconds to wait when draining
         #[arg(long, default_value = "300", requires = "drain")]
         drain_timeout: u64,
+        /// Before closing admission, wait up to SECONDS for a moment with no active,
+        /// queued or leased build; admission stays open while waiting (0 = do not wait)
+        #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
+        wait_idle: u64,
         /// Interrupt in-flight builds (after the drain window, if --drain is set)
         #[arg(long)]
         force: bool,
@@ -1413,6 +1417,10 @@ enum DaemonAction {
         /// Maximum seconds to wait when draining
         #[arg(long, default_value = "300", requires = "drain")]
         drain_timeout: u64,
+        /// Before closing admission, wait up to SECONDS for a moment with no active,
+        /// queued or leased build; admission stays open while waiting (0 = do not wait)
+        #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
+        wait_idle: u64,
         /// Interrupt in-flight builds (after the drain window, if --drain is set)
         #[arg(long)]
         force: bool,
@@ -4549,6 +4557,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             yes,
             drain,
             drain_timeout,
+            wait_idle,
             force,
         } => {
             commands::daemon_stop(
@@ -4556,6 +4565,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     yes,
                     drain,
                     drain_timeout_secs: drain_timeout,
+                    wait_idle_secs: wait_idle,
                     force,
                 },
                 ctx,
@@ -4566,6 +4576,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             yes,
             drain,
             drain_timeout,
+            wait_idle,
             force,
         } => {
             commands::daemon_restart(
@@ -4573,6 +4584,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     yes,
                     drain,
                     drain_timeout_secs: drain_timeout,
+                    wait_idle_secs: wait_idle,
                     force,
                 },
                 ctx,
