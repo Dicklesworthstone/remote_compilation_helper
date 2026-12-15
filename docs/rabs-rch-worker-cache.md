@@ -10,8 +10,7 @@ cross-worker cache sharing, or automatic `rabs-wkr` action dispatch.
 
 Use matching rebuilt `rch` and `rch-wkr` binaries, and install `rabs-wrap` and
 `rabsd` on each selected Linux worker. Preparation runs entirely in the native
-`rch-wkr worker-cache` command; it does not load the `cargo-rabs` script or an
-interpreter. The RABS binaries are located beside the deployed worker or on
+`rch-wkr worker-cache` command. The RABS binaries are located beside the deployed worker or on
 its execution PATH, with explicit `CARGO_RABS_WRAP` and `CARGO_RABS_DAEMON`
 overrides available. Existing installation instructions are in
 [rabs-ssh-deployment.md](rabs-ssh-deployment.md).
@@ -63,7 +62,8 @@ backend. Symlink aliases retain their invocation spelling, while aliases or
 hardlinks to the frontend itself refuse. Linux and macOS dispatchers are
 supported. Canonical profiles remain a separate, explicit execution mode.
 
-The existing script launcher also selects the remote profile:
+The native `cargo-rabs` subcommand also selects this profile with
+`--rabs-remote`. Install it on the dispatcher's PATH to use `cargo rabs`.
 
 ```sh
 cargo rabs --rabs-remote build --release
@@ -71,9 +71,8 @@ cargo +nightly rabs --rabs-remote check
 RCH_WORKER=worker-a cargo rabs --rabs-remote test --no-run
 ```
 
-Both entry points require a matching rebuilt RCH client and the worker
-installation described above. The script retains its sibling/PATH/release
-search. Neither remote entry point needs a local RABS daemon or wrapper.
+Both native entry points require a matching rebuilt RCH client and the worker
+installation described above. Neither needs a local RABS daemon or wrapper.
 RCH may still perform its own metadata and toolchain probes.
 
 Each frontend execs `rch exec --source-content-receipt -- cargo ...` with
@@ -251,33 +250,23 @@ executables; those tests do not establish compiler cache hits or fleet speedups.
 The shared command-builder tests cover toolchain selection, quoting and opt-out
 parity. The workspace's no-interpreter guard includes the native worker path.
 
-The remaining results below describe historical scripted-launcher and fleet
-qualification. They do not qualify the new native worker adapter; the retained
-script fixtures are not executed by its Rust test suite.
+For focused checks, run the native tests through RCH. The first checks that
+the Cargo subcommand hands the build to RCH without a local retry. The second
+checks that a blocked diagnostics reader cannot stall Cargo on Linux.
 
-Eighteen additional tests in `scripts/tests/test_cargo_rabs.py` exercise the
-remote entry point with real exec, signals, streams, cwd and jobserver handles.
-They cover missing or recursive RCH executables, local-option conflicts,
-unsupported argument encoding, routing/toolchain/argument preservation,
-status propagation and the absence of launcher retries or local setup. The
-RCH program in these tests is an explicit fixture. Three tests continue through
-the production `worker_cache.py` and imported preparation API, proving
-shared fixture-daemon setup, worker-side cache refusal and jobserver custody.
-They still do not run the Rust RCH backend, SSH, real remote Cargo, source receipts
-or cache hits. Run this whole test file through DSR with the other native suites.
-Native macOS and full fleet acceptance remain separate checks.
+```sh
+rch exec --require-remote -- cargo test -p rabs-cli --test cargo cargo_subcommand_remote_alias_uses_only_rch_and_never_retries_locally
+rch exec --require-remote -- cargo test -p rch-wkr --test worker_cache closed_or_stalled_diagnostic_reader_cannot_block_stock_cargo
+```
 
-`tests/test_rabs_worker_cache_diagnostics.py` adds sixteen adapter regressions
-with real filled/broken pipes, raw diagnostic bytes, regular-file offsets,
-jobserver descriptors, and relay cancellation under INT/TERM/HUP. Cargo and
-installed preparation code are explicit doubles; one cancellation driver records
-real fork results, and resource-failure tests inject fork refusal. Successful and
-timed-out setup both wedge against the exact prior adapter when stderr is full;
-the repaired adapter passes the same tests without draining that pipe. All 68
-launcher tests and all 16 diagnostic tests passed during this integration.
+CI and release qualification use DSR exclusively. Native macOS and live
+fleet acceptance require separate checks.
 
-CI and release qualification use DSR exclusively. The original fixture-suite
-results above establish their stated process and adapter behavior.
+### Historical qualification
+
+The retired launcher passed 68 launcher tests and 16 diagnostic tests.
+Those results apply to the older adapter. The Rust tests above cover the
+current native handoff and worker processes.
 
 Real Linux qualification on November 5, 2026 also passed the original four-round
 public cache ladder through RCH/SSH: execute and commit, two verification
