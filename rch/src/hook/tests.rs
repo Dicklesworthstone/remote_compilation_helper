@@ -18077,6 +18077,41 @@ fn test_local_fallback_incident_records_reason_and_redacts_command() {
     );
 }
 
+/// bd-qtz55 / bd-1tash: an exhausted build's incident names every worker it
+/// was placed on, ahead of the last error, so the error bound cannot drop it.
+#[test]
+fn exhausted_retry_incident_leads_with_every_tried_worker() {
+    let tried = [WorkerId::new("ovh-a"), WorkerId::new("hz3")];
+    let long_error = format!("hz3: refused {}", "x".repeat(2_000));
+    let error = super::exhausted_retry_error(&tried, Some(&long_error));
+    let incident = super::build_local_fallback_incident(
+        "cargo test",
+        "remote execution failed; remote retries exhausted",
+        true,
+        1_700_000_000_012,
+        error.as_deref(),
+    );
+    let recorded = incident.details.get("error").expect("error recorded");
+    assert!(
+        recorded.starts_with("tried workers [ovh-a, hz3]; hz3: refused x"),
+        "{recorded}"
+    );
+    assert_eq!(
+        incident.details.get("reason").map(String::as_str),
+        Some("remote execution failed; remote retries exhausted")
+    );
+
+    assert_eq!(
+        super::exhausted_retry_error(&tried, None).as_deref(),
+        Some("tried workers [ovh-a, hz3]")
+    );
+    assert_eq!(
+        super::exhausted_retry_error(&[], Some("hz3: boom")).as_deref(),
+        Some("hz3: boom")
+    );
+    assert_eq!(super::exhausted_retry_error(&[], None), None);
+}
+
 #[test]
 fn remote_failure_local_policy_honours_require_remote_and_allow_local_fallback() {
     // #114: the one decision every remote-failure exit in `run_exec` uses.

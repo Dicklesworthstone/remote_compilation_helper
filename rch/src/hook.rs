@@ -3495,6 +3495,25 @@ fn build_local_fallback_incident(
     }
 }
 
+/// The error detail for a build whose remote retries ran out. The ledger keeps
+/// only the last worker's error, which cannot show where the retries went
+/// (bd-qtz55, bd-1tash), so lead with every worker the build was placed on:
+/// ahead of the error, the length bound on that detail cannot cut it off.
+fn exhausted_retry_error(tried_workers: &[WorkerId], error: Option<&str>) -> Option<String> {
+    if tried_workers.is_empty() {
+        return error.map(str::to_owned);
+    }
+    let tried = tried_workers
+        .iter()
+        .map(WorkerId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(match error {
+        Some(error) => format!("tried workers [{tried}]; {error}"),
+        None => format!("tried workers [{tried}]"),
+    })
+}
+
 /// The incident for a remote-failure local exit refused by
 /// `compilation.allow_local_fallback = false` (#114): RCH-I012 with
 /// `local_fallback_allowed = false`. The `policy` detail names the config
@@ -7339,6 +7358,7 @@ pub async fn run_exec(
                 if job && !require_remote {
                     reason = format!("job admission exhausted: {reason}");
                 }
+                let error = exhausted_retry_error(&tried_workers, error.as_deref());
                 if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal() {
                     warn!(
                         "Failed to persist acknowledged durable lease terminal state: {}",
