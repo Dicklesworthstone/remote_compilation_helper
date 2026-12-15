@@ -429,8 +429,82 @@ const FOOTPRINT_MIN_GROWTH_GIB: f64 = 1.0;
 /// Ignoring them restores the conservative prior immediately, without making
 /// an already-starved command run successfully before it can be admitted.
 pub fn footprint_key(project_id: &str, command: &str) -> String {
-    serde_json::to_string(&(3_u8, footprint_project(project_id), command.trim()))
-        .expect("string tuple serializes")
+    serde_json::to_string(&(
+        3_u8,
+        footprint_project(project_id),
+        footprint_command(command).as_ref(),
+    ))
+    .expect("string tuple serializes")
+}
+
+/// Stands for a per-run stamp in an exact footprint key.
+const FOOTPRINT_RUN_STAMP: &str = "{run}";
+
+/// A command that names a per-run scratch directory, such as a gate's
+/// `scratch/gate-of-record/20261211T054021829884Z-2028c2417cb7`, names the
+/// run, not the work: keyed verbatim, each run's rows start with no history
+/// of their own and take the family's high-water (bead mt-wqli70). A path
+/// component or argument that is exactly a UTC timestamp in ISO 8601 basic
+/// form, optionally followed by `-<hex>`, is replaced by `{run}`. A command
+/// without such a stamp keeps its existing key. Warm-pool evidence stays
+/// verbatim: a new run's directory is not the old run's warm output.
+pub(crate) fn footprint_command(command: &str) -> std::borrow::Cow<'_, str> {
+    let command = command.trim();
+    let delimiter = |ch: char| ch.is_whitespace() || matches!(ch, '/' | '=' | '\'' | '"' | ',');
+    if !command.split(delimiter).any(is_run_stamp) {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut normalized = String::with_capacity(command.len());
+    let mut start = 0;
+    for (index, ch) in command.char_indices() {
+        if delimiter(ch) {
+            let component = &command[start..index];
+            normalized.push_str(if is_run_stamp(component) {
+                FOOTPRINT_RUN_STAMP
+            } else {
+                component
+            });
+            normalized.push(ch);
+            start = index + ch.len_utf8();
+        }
+    }
+    let last = &command[start..];
+    normalized.push_str(if is_run_stamp(last) {
+        FOOTPRINT_RUN_STAMP
+    } else {
+        last
+    });
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// `YYYYMMDDTHHMMSS`, up to nine fractional digits, an optional `Z`, and an
+/// optional `-<hex>` suffix (a gate appends its certified head).
+fn is_run_stamp(component: &str) -> bool {
+    let (stamp, suffix) = component
+        .split_once('-')
+        .map_or((component, None), |(stamp, suffix)| (stamp, Some(suffix)));
+    let stamp = stamp.strip_suffix('Z').unwrap_or(stamp);
+    let Some((date, clock)) = stamp.split_once('T') else {
+        return false;
+    };
+    let field = |digits: &str, range: std::ops::RangeInclusive<u32>| {
+        digits
+            .parse::<u32>()
+            .is_ok_and(|value| range.contains(&value))
+    };
+    date.len() == 8
+        && (6..=15).contains(&clock.len())
+        && date
+            .bytes()
+            .chain(clock.bytes())
+            .all(|byte| byte.is_ascii_digit())
+        && field(&date[4..6], 1..=12)
+        && field(&date[6..8], 1..=31)
+        && field(&clock[0..2], 0..=23)
+        && field(&clock[2..4], 0..=59)
+        && field(&clock[4..6], 0..=60)
+        && suffix
+            .is_none_or(|hex| !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Clean-overlay ownership is per invocation, but its project evidence must
@@ -695,9 +769,7 @@ impl ParsedFootprintKey {
             return true;
         };
         match self.source {
-            FootprintSource::Exact | FootprintSource::Warm => {
-                self.command.as_deref() == Some(command.trim())
-            }
+            FootprintSource::Exact | FootprintSource::Warm => self.matches_command(command),
             FootprintSource::Legacy => self.kind == command_footprint_kind(command),
             FootprintSource::Family => {
                 if self.kind != command_footprint_kind(command) {
@@ -717,8 +789,18 @@ impl ParsedFootprintKey {
         self.matches_project(project)
             && command.is_none_or(|command| {
                 matches!(self.source, FootprintSource::Exact | FootprintSource::Warm)
-                    && self.command.as_deref() == Some(command.trim())
+                    && self.matches_command(command)
             })
+    }
+
+    /// Exact keys hold the command without run stamps (older keys and warm
+    /// keys hold it verbatim), so a selection by any run's command finds both.
+    fn matches_command(&self, command: &str) -> bool {
+        self.command.as_deref().is_some_and(|recorded| {
+            recorded == command.trim()
+                || (self.source == FootprintSource::Exact
+                    && recorded == footprint_command(command).as_ref())
+        })
     }
 
     fn record(self) -> FootprintRecord {
@@ -840,12 +922,48 @@ impl FootprintBook {
     /// Load a persisted book. A missing or unreadable file is an empty book:
     /// admission then uses conservative cold requirements.
     pub fn load(path: &std::path::Path) -> Self {
-        match std::fs::read(path) {
+        let mut book: Self = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
                 tracing::warn!(path = %path.display(), %error, "ignoring unreadable footprint book");
                 Self::default()
             }),
             Err(_) => Self::default(),
+        };
+        book.merge_run_stamped_keys();
+        book
+    }
+
+    /// Exact keys written before [`footprint_command`] dropped run stamps
+    /// hold one run each. Move their samples to the key every later run uses,
+    /// replayed oldest first through the retention rule a new sample takes,
+    /// so a row's earlier runs fund its next one from the first restart.
+    fn merge_run_stamped_keys(&mut self) {
+        let mut merged: HashMap<String, Vec<FootprintSample>> = HashMap::new();
+        let keys: Vec<String> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let Ok((3, project, command)) = serde_json::from_str::<(u32, String, String)>(&key)
+            else {
+                continue;
+            };
+            let rekeyed = footprint_key(&project, &command);
+            if rekeyed != key
+                && let Some(samples) = self.entries.remove(&key)
+            {
+                merged.entry(rekeyed).or_default().extend(samples);
+            }
+        }
+        for (key, mut samples) in merged {
+            samples.extend(self.entries.remove(&key).unwrap_or_default());
+            samples.sort_by_key(|sample| sample.observed_unix);
+            let entry = self.entries.entry(key).or_default();
+            for sample in samples {
+                record_footprint_sample(
+                    entry,
+                    sample.growth_gib,
+                    sample.observed_unix,
+                    sample.complete,
+                );
+            }
         }
     }
 
@@ -1742,6 +1860,68 @@ mod tests {
     }
 
     #[test]
+    fn footprint_key_drops_only_whole_run_stamps() {
+        let gate = |run: &str| {
+            format!(
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh \
+                 scratch/gate-of-record/{run} cargo_test_01 cargo -j 3 test -p mtdt-cache"
+            )
+        };
+        let first = gate("20261211T054021829884Z-2028c2417cb7");
+        assert_eq!(
+            footprint_command(&first),
+            gate("{run}"),
+            "a gate run's stamp and certified head name the run, not the work"
+        );
+        for run in [
+            "20261215T121314000001Z-94033436aa4c",
+            "20261215T121314Z",
+            "20261215T121314",
+            "20261215T121314123456789Z-ABCDEF0",
+        ] {
+            assert_eq!(
+                footprint_key("p", &first),
+                footprint_key("p", &gate(run)),
+                "{run}"
+            );
+        }
+        assert_eq!(
+            footprint_command("job --out=20261211T054021Z,'w/20261211T054021Z' x"),
+            "job --out={run},'w/{run}' x"
+        );
+        // Anything that is not exactly a stamp keeps its own key.
+        for run in [
+            "run-20261211T054021Z",
+            "20261211T054021Zx",
+            "20261211T0540Z",
+            "2026121T054021Z",
+            "20261311T054021Z",
+            "20261200T054021Z",
+            "20261211T246021Z",
+            "20261211T054021Z-",
+            "20261211T054021Z-xyz",
+            "20261211T0540218298841234Z",
+        ] {
+            assert_ne!(
+                footprint_key("p", &first),
+                footprint_key("p", &gate(run)),
+                "{run}"
+            );
+            assert_eq!(footprint_command(&gate(run)), gate(run), "{run}");
+        }
+        // Commands without a stamp keep the key they had, byte for byte.
+        let plain = "  cargo test -p core --test 20261211 ";
+        assert!(matches!(
+            footprint_command(plain),
+            std::borrow::Cow::Borrowed("cargo test -p core --test 20261211")
+        ));
+        assert_eq!(
+            footprint_key("p", plain),
+            r#"[3,"p","cargo test -p core --test 20261211"]"#
+        );
+    }
+
+    #[test]
     fn footprint_estimate_is_the_largest_unexpired_sample() {
         let mut book = FootprintBook::default();
         let now = 1_800_000_000;
@@ -1803,6 +1983,47 @@ mod tests {
 
         std::fs::write(&path, b"{not json").unwrap();
         assert!(FootprintBook::load(&path).entries.is_empty());
+    }
+
+    #[test]
+    fn footprint_book_load_moves_run_stamped_samples_to_the_run_free_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.footprints.json");
+        let row = |run: &str| {
+            format!(
+                "bash scripts/gate_of_record_job.sh scratch/gate-of-record/{run} \
+                 cargo_fmt_check fmt -j 1"
+            )
+        };
+        // Keys as the previous daemon wrote them, with the command verbatim.
+        let verbatim = |command: &str| serde_json::to_string(&(3_u8, "p", command)).unwrap();
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let first = verbatim(&row("20261211T054021829884Z-2028c2417cb7"));
+        let second = verbatim(&row("20261213T054445000001Z-94033436aa4c"));
+        book.record(&second, 3.0, now - 3600, true);
+        book.record(&first, 5.2, now - 7200, false);
+        book.record(&verbatim("cargo test -p core"), 4.0, now - 60, false);
+        book.persist(&path).unwrap();
+
+        let loaded = FootprintBook::load(&path);
+        let run_free = footprint_key("p", &row("20261215T000000Z"));
+        let mut keys: Vec<_> = loaded.entries.keys().cloned().collect();
+        keys.sort();
+        let mut expected = vec![run_free.clone(), footprint_key("p", "cargo test -p core")];
+        expected.sort();
+        assert_eq!(keys, expected, "no run-stamped key survives the load");
+        let samples: Vec<_> = loaded.entries[&run_free]
+            .iter()
+            .map(|sample| (sample.growth_gib, sample.observed_unix, sample.complete))
+            .collect();
+        assert_eq!(samples, [(5.2, now - 7200, false), (3.0, now - 3600, true)]);
+        assert_eq!(loaded.estimate_gib(&run_free, now), Some(5.2));
+        assert_eq!(
+            loaded.entries[&footprint_key("p", "cargo test -p core")].len(),
+            1,
+            "a key without a run stamp is left as it was"
+        );
     }
 
     #[test]

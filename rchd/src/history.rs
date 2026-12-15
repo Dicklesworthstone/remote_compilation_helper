@@ -5547,6 +5547,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn job_rows_keep_their_own_history_across_gate_runs() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        // The gate stages every run under scratch/gate-of-record/<run id>, a
+        // UTC stamp and the certified head, and passes that path to each row
+        // (mt-wqli70). Keyed verbatim, every run's first attempt found no
+        // history of its own and asked for the family's 72 GiB.
+        let project = "mtdt-gate-of-record-2d110dc5";
+        let row = |run: &str, name: &str, args: &str| {
+            format!(
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh \
+                 scratch/gate-of-record/{run} {name} {args}"
+            )
+        };
+        let earlier = "20261211T054021829884Z-2028c2417cb7";
+        let next = "20261215T121314000001Z-94033436aa4c";
+        let measured = row(earlier, "mtdt_binary_build", "binary -j 3");
+        let binary = row(next, "mtdt_binary_build", "binary -j 3");
+        let fmt = row(next, "cargo_fmt_check", "fmt -j 1");
+        let family = family_footprint_key(project, &binary);
+
+        let history = Arc::new(BuildHistory::new(20));
+        let now = Utc::now().timestamp();
+        {
+            let mut book = history.footprints.lock().unwrap();
+            book.record(&family, 57.0, now - 3600, false);
+            for growth in [3.2, 15.0] {
+                book.record(&footprint_key(project, &measured), growth, now - 600, false);
+            }
+        }
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let ask = |command: &str| {
+            let mut request = warm_test_request(project, command);
+            request.job_mode = true;
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes
+                / GIB
+        };
+        // The next run's first attempt: the row's 15 GiB from the earlier
+        // run, floored at the 16 GiB job prior, + 25%.
+        assert_eq!(ask(&binary), 20, "not the family's 72 GiB");
+        assert_eq!(history.learned_footprint_gib(project, &binary), Some(16.0));
+        // A row with no history in any run still takes the family's.
+        assert_eq!(ask(&fmt), 72);
+
+        // `rch footprints show` and `forget` select the row by any run's command.
+        let snapshot = history.footprint_snapshot(project, Some(&binary));
+        assert_eq!(snapshot.growth_budget_gib, Some(20));
+        let exact: Vec<_> = snapshot
+            .records
+            .iter()
+            .filter(|record| record.source == rch_common::footprints::FootprintSource::Exact)
+            .collect();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].high_water_gib, Some(15.0));
+        let reset = history.forget_footprints(project, Some(&binary)).unwrap();
+        assert_eq!((reset.removed_entries, reset.removed_samples), (1, 2));
+        assert_eq!(ask(&binary), 72);
+    }
+
+    #[tokio::test]
+    async fn restart_funds_gate_rows_from_runs_recorded_under_verbatim_keys() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        // The daemon before mt-wqli70's follow-up keyed every run's row by
+        // its verbatim command. After a restart, the next run's first attempt
+        // must already see those runs, not wait for a row to be admitted at
+        // the family's 72 GiB again.
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("history.jsonl");
+        let project = "mtdt-gate-of-record-2d110dc5";
+        let row = |run: &str| {
+            format!(
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh \
+                 scratch/gate-of-record/{run} mtdt_binary_build binary -j 3"
+            )
+        };
+        let verbatim = |command: &str| serde_json::to_string(&(3_u8, project, command)).unwrap();
+        let binary = row("20261215T121314000001Z-94033436aa4c");
+        let now = Utc::now().timestamp();
+        {
+            let mut book = FootprintBook::default();
+            book.record(
+                &family_footprint_key(project, &binary),
+                57.0,
+                now - 3600,
+                false,
+            );
+            book.record(
+                &verbatim(&row("20261211T054021829884Z-2028c2417cb7")),
+                15.0,
+                now - 4 * 24 * 3600,
+                false,
+            );
+            book.record(
+                &verbatim(&row("20261213T054445000001Z-e0771ddfd300")),
+                3.2,
+                now - 2 * 24 * 3600,
+                false,
+            );
+            book.persist(&footprint_path(&path)).unwrap();
+        }
+        let history = Arc::new(BuildHistory::load_from_file(&path, 20).unwrap());
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let mut request = warm_test_request(project, &binary);
+        request.job_mode = true;
+        assert_eq!(
+            selector
+                .build_disk_budget(&request)
+                .unwrap()
+                .max_growth_bytes
+                / GIB,
+            20,
+            "the earlier runs' 15 GiB, floored at the 16 GiB job prior, + 25%"
+        );
+    }
+
+    #[tokio::test]
     async fn family_learning_charges_pool_additions_and_preserves_cold_safety() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
         let history = Arc::new(BuildHistory::new(20));
