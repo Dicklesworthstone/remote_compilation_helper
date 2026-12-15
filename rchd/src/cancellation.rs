@@ -5607,35 +5607,67 @@ sleep() { rch_cancel_test_clock=$((rch_cancel_test_clock + 1500)); }
         // This legacy record proves no identity, so an unknown census refuses with
         // 43 (87695314): unknown grants neither stop authority nor proof of death.
         // The identified case below keeps the 44 observation fault covered.
-        for (probe, expected) in [
-            ("exit 1", 43),
-            (":", 43),
-            ("printf 'not a process table\\n'", 43),
+        // An empty group is confirmed only after a second census of its
+        // session, pid, sid, state, nlwp (117d6dd6): a live process there,
+        // or an unreadable session census, vetoes success.
+        const OBSERVER_SESSION: &str = "printf '%s 99 S 1\\n' \"$OBS\"";
+        for (probe, session, expected) in [
+            ("exit 1", OBSERVER_SESSION, 43),
+            (":", OBSERVER_SESSION, 43),
+            ("printf 'not a process table\\n'", OBSERVER_SESSION, 43),
             // The thread census is pid, lwp, pgid, stat, nlwp (be002dc0).
-            ("printf '10 10 10 S 1\\n'", 43),
-            ("printf '%s %s 123 S 1\\n' \"$OBS\" \"$OBS\"", 43),
+            ("printf '10 10 10 S 1\\n'", OBSERVER_SESSION, 43),
+            (
+                "printf '%s %s 123 S 1\\n' \"$OBS\" \"$OBS\"",
+                OBSERVER_SESSION,
+                43,
+            ),
             (
                 "printf '%s %s 99 S 1\\n100 100 123 R 1\\n' \"$OBS\" \"$OBS\"",
+                OBSERVER_SESSION,
                 43,
             ),
             (
                 "printf '%s %s 99 S 1\\n100 100 123 Z 1\\n101 101 123 S 1\\n' \"$OBS\" \"$OBS\"",
+                OBSERVER_SESSION,
                 43,
             ),
             (
                 "printf '%s %s 99 S 1\\n100 100 123 Z 1\\n' \"$OBS\" \"$OBS\"",
+                "printf '%s 99 S 1\\n100 123 Z 1\\n' \"$OBS\"",
                 0,
             ),
-            ("printf '%s %s 99 S 1\\n' \"$OBS\" \"$OBS\"", 0),
+            (
+                "printf '%s %s 99 S 1\\n' \"$OBS\" \"$OBS\"",
+                OBSERVER_SESSION,
+                0,
+            ),
+            // The group is empty, but its session still runs a process that
+            // left the group: never success, and no identity to signal it.
+            (
+                "printf '%s %s 99 S 1\\n100 100 123 Z 1\\n' \"$OBS\" \"$OBS\"",
+                "printf '%s 99 S 1\\n100 123 Z 1\\n101 123 S 1\\n' \"$OBS\"",
+                43,
+            ),
+            (
+                "printf '%s %s 99 S 1\\n' \"$OBS\" \"$OBS\"",
+                "printf 'not a session table\\n'",
+                43,
+            ),
         ] {
+            let fake_ps = format!("case \"$*\" in\n*sid=*) {session};;\n*) {probe};;\nesac");
             let prefix = format!(
                 "{CLOCK}\nkill() {{ return 0; }};\n{}",
-                fake_ps_on_path(&root, probe)
+                fake_ps_on_path(&root, &fake_ps)
             );
             let output = remote_cancel_probe_fixture(&path, &prefix).await;
             #[cfg(target_os = "linux")]
             {
-                assert_eq!(output.status.code(), Some(expected), "{probe}: {output:?}");
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected),
+                    "{fake_ps}: {output:?}"
+                );
                 assert_eq!(remote_kill_confirmed(&output, 42), expected == 0);
             }
             // The protocol reads its record with GNU `stat -c` and procfs, so
@@ -5643,7 +5675,7 @@ sleep() { rch_cancel_test_clock=$((rch_cancel_test_clock + 1500)); }
             #[cfg(not(target_os = "linux"))]
             {
                 let _ = expected;
-                assert!(!remote_kill_confirmed(&output, 42), "{probe}: {output:?}");
+                assert!(!remote_kill_confirmed(&output, 42), "{fake_ps}: {output:?}");
             }
         }
 
