@@ -5747,6 +5747,12 @@ fn check_daemon(
             fix_message: None,
         }
     };
+    if result.fixable {
+        report_full_socket_storage(
+            &mut result,
+            crate::commands::daemon::SocketStorageFull::inspect(&socket_path),
+        );
+    }
 
     let mut fix_line: Option<(StatusIndicator, String)> = None;
     if options.fix && result.fixable && result.status != CheckStatus::Pass {
@@ -5826,6 +5832,24 @@ fn check_daemon(
     if !ctx.is_json() {
         println!();
     }
+}
+
+/// rchd cannot start while its socket filesystem is exhausted (bd-7s51i), so
+/// offering to start it would only fail again: report the cause instead.
+fn report_full_socket_storage(
+    result: &mut CheckResult,
+    full: Option<crate::commands::daemon::SocketStorageFull<'_>>,
+) {
+    let Some(full) = full.filter(|_| result.fixable) else {
+        return;
+    };
+    result.status = CheckStatus::Fail;
+    result.message = "Daemon is down and its socket filesystem is full".to_string();
+    result.details = Some(full.warning());
+    result.suggestion = Some(
+        "Free space in that directory; a daemon supervised by systemd or launchd restarts on its own once there is room, otherwise run: rch daemon start".to_string(),
+    );
+    result.fixable = false;
 }
 
 fn daemon_socket_accepts_connections(socket_path: &Path) -> bool {
@@ -6571,6 +6595,55 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    /// bd-7s51i: a down daemon on an exhausted socket filesystem is reported
+    /// as that cause, not as a startable daemon.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_check_reports_full_socket_storage_instead_of_offering_a_start() {
+        use crate::commands::daemon::SocketStorageFull;
+        let not_running = || CheckResult {
+            category: "daemon".to_string(),
+            name: "daemon_socket".to_string(),
+            status: CheckStatus::Warning,
+            message: "Daemon is not running".to_string(),
+            details: Some("/run/user/1000/rch.sock".to_string()),
+            suggestion: Some("Start daemon with: rch daemon start".to_string()),
+            fixable: true,
+            fix_applied: false,
+            fix_message: None,
+        };
+        let directory = Path::new("/run/user/1000");
+
+        let mut full = not_running();
+        report_full_socket_storage(
+            &mut full,
+            SocketStorageFull::from_counts(directory, 800, 0, 900, 12),
+        );
+        assert_eq!(full.status, CheckStatus::Fail);
+        assert!(!full.fixable);
+        let details = full.details.as_deref().unwrap();
+        assert!(details.contains("/run/user/1000") && details.contains("no available blocks"));
+
+        let mut healthy = not_running();
+        report_full_socket_storage(
+            &mut healthy,
+            SocketStorageFull::from_counts(directory, 800, 5, 900, 12),
+        );
+        assert_eq!(healthy.status, CheckStatus::Warning);
+        assert!(healthy.fixable);
+
+        // A daemon on another environment's socket is not startable here and
+        // keeps its own diagnosis.
+        let mut elsewhere = not_running();
+        elsewhere.fixable = false;
+        report_full_socket_storage(
+            &mut elsewhere,
+            SocketStorageFull::from_counts(directory, 800, 0, 900, 0),
+        );
+        assert_eq!(elsewhere.status, CheckStatus::Warning);
+        assert_eq!(elsewhere.message, "Daemon is not running");
+    }
 
     /// bd-rqjaj: a custom exclude list that predates newer defaults is named,
     /// with the omitted patterns; the defaults themselves (or a superset) pass.
