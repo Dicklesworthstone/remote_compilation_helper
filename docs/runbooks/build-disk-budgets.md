@@ -362,25 +362,32 @@ The detailed reason distinguishes `cold_required`, `admission`, `growth`, `free_
 feeds the existing worker disk-pressure recovery path. Exceeding one project's
 growth budget does not by itself prove the entire disk is full.
 
+For `monitor_unavailable`, look at `detail` before retrying. An error such as
+`stat output[0]` concerns the target directory itself. Subsequent output
+indices follow the distinct declared outputs and then any Cargo cache roots
+included in the walk. An error such as `open probe[1]` concerns the second
+free-space probe. Probe indices follow the submitted probe list, then any
+output and cache roots absent from that list. Both lists start at zero.
+These labels identify the operation without publishing the path. Check for
+a moved or replaced mount or directory. Keep the original ownership records.
+
 ## Worker requirements
 
-Use Python 3.8 or newer with its standard library. The embedded supervisor runs
-through `python3 -I -S`; no Python package installation is needed. The minimum
-version describes the implementation's API requirements, not a claim that every
-Python version or worker platform has been tested.
+Deploy a matching native `rch-wkr`. On the worker, `rch-wkr disk-supervise
+probe` should print `rch-wkr disk-supervise v1`. Shared CPU admission also
+requires `probe-cpu`, and large command scripts require `probe-script`.
 
 Linux requires procfs in the active PID namespace, readable kernel boot and
 process-start identities, and `setsid` for the tracked SSH launch. macOS uses
-Python's `setsid` syscall and the updated `rch-wkr process-identity` helper on
-the remote PATH, together with native boot-session and process information.
+`rch-wkr setsid` together with native boot-session and process information.
 The accounting directory and receipt locations must support the required Unix
 permissions, locking, and atomic replacement operations.
 
-Missing Python, unsupported platforms such as Windows, or unverifiable process
+Missing worker support, unsupported platforms such as Windows, or unverifiable process
 identity refuse guarded execution before the workload starts. If monitoring
 becomes unavailable after launch, the job is stopped and cannot be replayed
 automatically. Linux uses pidfds where available to terminate surviving
-background descendants safely; older Python/kernel combinations and macOS fail
+background descendants safely. Kernels without pidfd support and macOS fail
 closed when such descendants require cleanup without a safe individual-process
 signal mechanism. Ordinary foreground completion does not require that fallback.
 See [worker recovery](worker-recovery.md) for ownership and cancellation recovery.

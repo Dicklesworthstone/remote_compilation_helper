@@ -184,27 +184,47 @@ pub(super) fn validate_cargo_cache_plan(plan: Option<&Value>, required: bool) ->
     Ok(())
 }
 
-fn output_bindings(paths: &[PathBuf]) -> Result<Bindings> {
-    let mut bindings = BTreeMap::new();
-    for path in paths {
-        let info = os_result(rustix::fs::statat(
-            rustix::fs::CWD,
-            path,
-            AtFlags::SYMLINK_NOFOLLOW,
-        ))?;
-        if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
-            return Err(Failure::unavailable(
-                "output root is not a physical directory",
-            ));
-        }
-        bindings.insert(path.clone(), identity(&info));
-    }
-    Ok(bindings)
+// Receipts cross the worker boundary. Identify the operation and position
+// in the effective plan without copying arbitrary project paths into them.
+fn root_error(operation: &str, index: usize, error: rustix::io::Errno) -> Failure {
+    Failure::unavailable(format!(
+        "{operation}[{index}]: {}",
+        std::io::Error::from(error)
+    ))
 }
 
-fn verify_output_bindings(bindings: &Bindings) -> Result<()> {
-    if output_bindings(&bindings.keys().cloned().collect::<Vec<_>>())? != *bindings {
-        return Err(Failure::unavailable("output root changed during execution"));
+fn output_identity(path: &Path, index: usize) -> Result<Identity> {
+    let info = rustix::fs::statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| root_error("stat output", index, error))?;
+    if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
+        return Err(Failure::unavailable(format!(
+            "output[{index}] root is not a physical directory"
+        )));
+    }
+    Ok(identity(&info))
+}
+
+fn output_bindings(paths: &[PathBuf]) -> Result<Bindings> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| Ok((path.clone(), output_identity(path, index)?)))
+        .collect()
+}
+
+fn verify_output_bindings(paths: &[PathBuf], bindings: &Bindings) -> Result<()> {
+    // Keep admission order even when the map sorts a later root first.
+    if paths.len() != bindings.len() {
+        return Err(Failure::unavailable(
+            "output root set changed during execution",
+        ));
+    }
+    for (index, path) in paths.iter().enumerate() {
+        if bindings.get(path) != Some(&output_identity(path, index)?) {
+            return Err(Failure::unavailable(format!(
+                "output[{index}] root changed during execution"
+            )));
+        }
     }
     Ok(())
 }
@@ -409,16 +429,20 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
 
 fn filesystem_sample(paths: &[PathBuf]) -> Result<BTreeMap<u64, u64>> {
     let mut samples = BTreeMap::<u64, u64>::new();
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
         // One open directory binds the device and unprivileged available blocks.
         // Probes may be symlinks; managed output roots are checked separately.
-        let descriptor = os_result(rustix::fs::open(
+        let descriptor = rustix::fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-        ))?;
-        let device = identity(&os_result(rustix::fs::fstat(&descriptor))?).0;
-        let info = os_result(rustix::fs::fstatvfs(&descriptor))?;
+        )
+        .map_err(|error| root_error("open probe", index, error))?;
+        let stat = rustix::fs::fstat(&descriptor)
+            .map_err(|error| root_error("fstat probe", index, error))?;
+        let device = identity(&stat).0;
+        let info = rustix::fs::fstatvfs(&descriptor)
+            .map_err(|error| root_error("fstatvfs probe", index, error))?;
         #[allow(clippy::unnecessary_cast)]
         let available = (info.f_bavail as u64)
             .checked_mul(info.f_frsize as u64)
@@ -903,7 +927,7 @@ impl Scanner {
 
     fn verify_bindings(&self) -> Result<()> {
         verify_cargo_cache_bindings(&self.cargo_aliases)?;
-        verify_output_bindings(&self.bindings)
+        verify_output_bindings(&self.outputs, &self.bindings)
     }
 
     pub(super) fn sample(&self) -> Result<(BTreeMap<u64, u64>, Instant)> {
@@ -911,7 +935,7 @@ impl Scanner {
         let samples = filesystem_sample(&self.paths)?;
         // Timestamp receipt, before post-probe validation or supervisor delay.
         let sampled_at = Instant::now();
-        verify_output_bindings(&self.bindings)?;
+        verify_output_bindings(&self.outputs, &self.bindings)?;
         verify_cargo_cache_bindings(&self.cargo_aliases)?;
         Ok((samples, sampled_at))
     }
@@ -925,7 +949,7 @@ impl Scanner {
             MAX_INCREMENTAL_ENTRIES,
             || {},
         )?;
-        verify_output_bindings(&self.bindings)?;
+        verify_output_bindings(&self.outputs, &self.bindings)?;
         verify_cargo_cache_bindings(&self.cargo_aliases)?;
         Ok(result)
     }
@@ -1229,6 +1253,31 @@ mod tests {
 
     fn scanner(target: &Path, outputs: &[PathBuf]) -> Scanner {
         Scanner::new(target, &[target.to_owned()], outputs, None, "test-boot").unwrap()
+    }
+
+    #[test]
+    fn missing_disk_root_keeps_plan_order_and_cannot_rebind() {
+        let (root, target) = tree();
+        let earlier = root.path().join("a private name");
+        fs::create_dir(&earlier).unwrap();
+        let value = scanner(&target, &[target.clone(), earlier.clone()]);
+
+        // A descendant can move without invalidating either bound root.
+        fs::create_dir(earlier.join("child")).unwrap();
+        fs::rename(earlier.join("child"), target.join("moved")).unwrap();
+        value.sample().unwrap();
+        value.scan().unwrap();
+
+        fs::rename(&earlier, root.path().join("saved")).unwrap();
+        for missing in [value.sample().unwrap_err(), value.scan().unwrap_err()] {
+            assert_eq!(missing.reason, "monitor_unavailable");
+            assert!(missing.detail.starts_with("stat output[1]: "), "{missing}");
+            assert!(!missing.detail.contains("private"));
+        }
+        fs::create_dir(&earlier).unwrap();
+        let replaced = value.sample().unwrap_err();
+        assert_eq!(replaced.reason, "monitor_unavailable");
+        assert_eq!(replaced.detail, "output[1] root changed during execution");
     }
 
     fn policy(accounting: &Accounting) -> Value {

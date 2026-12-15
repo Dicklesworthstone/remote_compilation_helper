@@ -650,6 +650,49 @@ fn unreadable_output_root_still_refuses_before_launch() {
 }
 
 #[test]
+fn missing_disk_root_receipts_identify_the_check_before_and_after_launch() {
+    for (field, operation, started) in [
+        ("output", "stat output[1]", false),
+        ("probe", "open probe[1]", false),
+        ("probe", "open probe[1]", true),
+    ] {
+        let fixture = Fixture::new();
+        let extra = fixture.root.join("a private name");
+        if started {
+            fs::create_dir(&extra).unwrap();
+        }
+        let (path, mut plan, mut command) = fixture.invocation(8 * MIB, 0);
+        plan[field] = json!([fixture.target, extra]);
+        command.arg(plan.to_string()).args([
+            "tracked",
+            "/bin/sh",
+            "-c",
+            "printf ready > ready; exec sleep 30",
+        ]);
+        let child = OwnedGroup::spawn(command, None);
+        let ready = fixture.target.join("ready");
+        if started {
+            child.ready(&ready);
+            fs::rename(&extra, fixture.root.join("saved")).unwrap();
+        }
+        let output = child.finish();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(ready.exists(), started);
+        let failure = receipt(&path, MARKER);
+        assert_eq!(failure["reason"], "monitor_unavailable");
+        assert_eq!(failure["started"], started);
+        let cause = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+        assert_eq!(failure["detail"], format!("{operation}: {cause}"));
+        if started {
+            assert!(failure["free_bytes"].as_u64().unwrap() > 0);
+            assert_eq!(receipt(&path, USAGE)["complete"], false);
+        } else {
+            assert_eq!(output.status.code(), Some(120));
+        }
+    }
+}
+
+#[test]
 fn runtime_unreadable_output_root_stays_fatal_with_last_known_free_space() {
     let fixture = Fixture::new();
     if !permission_checks_apply(&fixture) {
