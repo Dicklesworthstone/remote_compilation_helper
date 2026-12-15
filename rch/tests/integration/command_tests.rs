@@ -5197,7 +5197,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         | "config export" => (path, "", Success),
         "config get" => (path, "general.enabled", Success),
         "cache warm" | "cache status" | "gc" => (path, "--workers missing", Failure),
-        "cache clean" => (path, "--base cache", Report),
+        "cache clean" => (path, "--project contract-fixture", Success),
         "footprints show" | "footprints forget" => (path, "missing", Failure),
         "diagnose" => (path, "cargo build", Success),
         "why action"
@@ -5622,9 +5622,17 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
     }
     std::fs::write(
         config_dir.join("config.toml"),
-        "[general]\nenabled = true\n",
+        // --base only adds to the staging scan. Isolate the configured
+        // base too, so no dry run ever walks the build worker's real pool.
+        format!(
+            "[general]\nenabled = true\n[transfer]\nremote_base = '{}'\n",
+            cache_dir.display()
+        ),
     )
     .unwrap();
+    let staging = cache_dir.join("contract-fixture/tree");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join("artifact"), b"keep").unwrap();
     std::fs::write(
         config_dir.join("workers.toml"),
         format!(
@@ -5786,6 +5794,13 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                 serde_json::from_str(&stdout).ok()
             };
             let doc = parsed.as_ref().unwrap_or(&Value::Null);
+            if path == "cache clean" {
+                let entries = &doc["data"]["entries"];
+                assert_eq!(entries.as_array().map(Vec::len), Some(1), "{stdout}");
+                assert_eq!(entries[0]["path"], staging.to_str().unwrap(), "{stdout}");
+                assert_eq!(doc["data"]["prunable_count"], 0, "{stdout}");
+                assert_eq!(std::fs::read(staging.join("artifact")).unwrap(), b"keep");
+            }
             let (valid, exit_ok) = match contract {
                 ApiResponseEnvelope {
                     command, outcome, ..
