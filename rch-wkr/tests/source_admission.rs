@@ -375,6 +375,66 @@ fn released_contention_execs_once_and_keeps_the_same_metadata_lock() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn namespace_initial_wait_outlasts_a_seven_second_rpc_but_retries_expire() {
+    let fixture = Fixture::new();
+    let held = fixture.held_lock();
+    let mut first = fixture.admission("1");
+    first.env("RCH_NAMESPACE_LOCK_WINDOW", "initial");
+    let mut initial = OwnedChild::spawn(first);
+    initial.wait_for_lock_open(&held);
+    let started = Instant::now();
+
+    // Same lock, clock, worker and timing scale. A retry already has an
+    // absolute deadline and an older client has the original five seconds.
+    let legacy = OwnedChild::spawn(fixture.admission("1"));
+    let start = fixture
+        .command()
+        .args(["start", "500000000"])
+        .output()
+        .unwrap();
+    assert_status(&start, 0);
+    let mut retry = fixture.admission("1");
+    retry.env(
+        "RCH_NAMESPACE_LOCK_WINDOW",
+        std::str::from_utf8(&start.stdout).unwrap().trim(),
+    );
+    let retry = OwnedChild::spawn(retry).finish(Duration::from_secs(3));
+    assert_status(&retry, 76);
+    assert!(
+        String::from_utf8_lossy(&retry.stderr).contains("RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY")
+    );
+    let legacy = legacy.finish(Duration::from_secs(6));
+    assert_status(&legacy, 76);
+    assert!(
+        String::from_utf8_lossy(&legacy.stderr).contains("RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY")
+    );
+    std::thread::sleep(Duration::from_secs(7).saturating_sub(started.elapsed()));
+    assert!(!fixture.mutation.exists());
+    assert!(initial.child().try_wait().unwrap().is_none());
+    rustix::fs::flock(&held, FlockOperation::Unlock).unwrap();
+    let output = initial.finish(Duration::from_secs(4));
+    assert_status(&output, 0);
+    assert_eq!(output.stdout, b"ADMITTED\n");
+    assert_eq!(std::fs::read(&fixture.mutation).unwrap(), b"admitted");
+}
+
+#[test]
+fn namespace_retry_refuses_an_expired_or_invalid_window_even_on_a_free_lock() {
+    let fixture = Fixture::new();
+    for (window, status) in [("1", 76), ("invalid", 73), ("0", 73)] {
+        let output = fixture
+            .admission("1")
+            .env("RCH_NAMESPACE_LOCK_WINDOW", window)
+            .output()
+            .unwrap();
+        assert_status(&output, status);
+        assert!(output.stdout.is_empty());
+        assert!(!fixture.mutation.exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn scaled_lock_wait_can_accept_release_after_the_default_deadline() {
     let fixture = Fixture::new();
     let held = fixture.held_lock();

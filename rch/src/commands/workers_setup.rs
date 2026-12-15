@@ -8,13 +8,13 @@ use crate::ui::context::OutputContext;
 use crate::ui::progress::Spinner;
 use crate::ui::theme::StatusIndicator;
 use anyhow::{Context, Result};
-use rch_common::{ApiError, ApiResponse, ErrorCode, WorkerConfig};
+use rch_common::{ApiResponse, WorkerConfig};
 use serde::Serialize;
 use std::path::Path;
 use tokio::process::Command;
 use tracing::{info, warn};
 
-use super::helpers::load_workers_from_config;
+use super::helpers::setup_targets;
 use super::workers_deploy::{
     deploy_via_scp, find_local_binary, get_binary_version, get_remote_version,
 };
@@ -35,73 +35,9 @@ pub async fn workers_sync_toolchain(
 ) -> Result<()> {
     let style = ctx.theme();
 
-    if worker_id.is_none() && !all {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers sync-toolchain",
-                ApiError::new(
-                    ErrorCode::ConfigValidationError,
-                    "Specify either a worker ID or --all",
-                ),
-            ));
-        } else {
-            println!(
-                "{} Specify either {} or {}",
-                StatusIndicator::Error.display(style),
-                style.highlight("<worker-id>"),
-                style.highlight("--all")
-            );
-        }
-        return Ok(());
-    }
-
+    let target_workers = setup_targets(worker_id.as_deref(), all)?;
     // Resolve one plan for the whole fleet, including component and target requirements.
     let toolchain = detect_project_toolchain()?;
-
-    // Load workers configuration
-    let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers sync-toolchain",
-                ApiError::new(ErrorCode::ConfigNotFound, "No workers configured"),
-            ));
-        } else {
-            println!(
-                "{} No workers configured.",
-                StatusIndicator::Error.display(style)
-            );
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<&WorkerConfig> = if all {
-        workers.iter().collect()
-    } else if let Some(ref id) = worker_id {
-        workers.iter().filter(|w| w.id.0 == *id).collect()
-    } else {
-        vec![]
-    };
-
-    if target_workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers sync-toolchain",
-                ApiError::new(
-                    ErrorCode::ConfigInvalidWorker,
-                    format!("Worker '{}' not found", worker_id.unwrap_or_default()),
-                ),
-            ));
-        } else {
-            println!(
-                "{} Worker not found: {}",
-                StatusIndicator::Error.display(style),
-                worker_id.unwrap_or_default()
-            );
-        }
-        return Ok(());
-    }
 
     if !ctx.is_json() {
         println!("{}", style.format_header("Sync Rust Toolchain"));
@@ -143,7 +79,7 @@ pub async fn workers_sync_toolchain(
 
     // JSON output
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "workers sync-toolchain",
             serde_json::json!({
                 "toolchain": toolchain.channel,
@@ -152,7 +88,7 @@ pub async fn workers_sync_toolchain(
                 "dry_run": dry_run,
                 "results": results,
             }),
-        ));
+        ))?;
     } else {
         // Summary
         let success_count = results.iter().filter(|r| r.success).count();
@@ -199,71 +135,7 @@ pub async fn workers_setup(
 ) -> Result<()> {
     let style = ctx.theme();
 
-    if worker_id.is_none() && !all {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers setup",
-                ApiError::new(
-                    ErrorCode::ConfigValidationError,
-                    "Specify either a worker ID or --all",
-                ),
-            ));
-        } else {
-            println!(
-                "{} Specify either {} or {}",
-                StatusIndicator::Error.display(style),
-                style.highlight("<worker-id>"),
-                style.highlight("--all")
-            );
-        }
-        return Ok(());
-    }
-
-    // Load workers configuration
-    let workers = load_workers_from_config()?;
-    if workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers setup",
-                ApiError::new(ErrorCode::ConfigNotFound, "No workers configured"),
-            ));
-        } else {
-            println!(
-                "{} No workers configured. Run {}",
-                StatusIndicator::Error.display(style),
-                style.highlight("rch workers discover --add")
-            );
-        }
-        return Ok(());
-    }
-
-    // Filter to target workers
-    let target_workers: Vec<&WorkerConfig> = if all {
-        workers.iter().collect()
-    } else if let Some(ref id) = worker_id {
-        workers.iter().filter(|w| w.id.0 == *id).collect()
-    } else {
-        vec![]
-    };
-
-    if target_workers.is_empty() {
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::<()>::err(
-                "workers setup",
-                ApiError::new(
-                    ErrorCode::ConfigInvalidWorker,
-                    format!("Worker '{}' not found", worker_id.unwrap_or_default()),
-                ),
-            ));
-        } else {
-            println!(
-                "{} Worker not found: {}",
-                StatusIndicator::Error.display(style),
-                worker_id.unwrap_or_default()
-            );
-        }
-        return Ok(());
-    }
+    let target_workers = setup_targets(worker_id.as_deref(), all)?;
 
     // Detect project toolchain for sync
     let toolchain = if skip_toolchain {
@@ -347,7 +219,7 @@ pub async fn workers_setup(
 
     // JSON output
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "workers setup",
             serde_json::json!({
                 "toolchain": toolchain.as_ref().map(|tc| tc.channel.as_str()),
@@ -356,7 +228,7 @@ pub async fn workers_setup(
                 "dry_run": dry_run,
                 "results": all_results,
             }),
-        ));
+        ))?;
     } else {
         // Summary
         println!();

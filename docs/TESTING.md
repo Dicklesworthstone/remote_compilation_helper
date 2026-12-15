@@ -1,98 +1,120 @@
 # Testing Guide
 
-This guide covers how to run, write, and debug tests in the RCH workspace.
+Run these commands from the workspace root with the toolchain in
+[rust-toolchain.toml](../rust-toolchain.toml). The examples use RCH and
+refuse local fallback. Check `rch queue` before starting a broad run so
+another developer can share an existing result for the same revision.
 
-## Quick Start
+## Start with the affected code
+
+The first example runs a classifier unit test. The second runs the CLI
+output contract against the built binary. Check the number of tests run
+when using a name filter. Cargo can succeed with zero matches.
 
 ```bash
-# Run all unit tests (library tests)
-cargo test --workspace --lib
-
-# Run all tests (unit + integration)
-cargo test --workspace
-
-# Run with logging output
-RUST_LOG=debug cargo test test_name -- --nocapture
+rch exec --require-remote -- cargo test -p rch-common --lib test_cargo_test_lib
+rch exec --require-remote -- cargo test -p rch --test integration_suite cli_envelope_contract_test_json_and_toon_parity
 ```
 
-## Test Organization
+To debug a failure, use the affected target and filter with `--nocapture`
+and one test thread. This example checks the hook input fixture.
 
-- Unit tests: `src/*.rs` modules (`#[test]` and `#[tokio::test]`)
-- Integration tests: crate-level `tests/` directories
-  - `rch/tests/`
-  - `rchd/tests/`
-- E2E tests: `rchd/tests/e2e_*.rs` and `rch/tests/e2e_*.rs`
-- True E2E (live workers): `RCH_E2E_REQUIRE_WORKERS=1 cargo test --features true-e2e -p rch --test true_e2e -- --include-ignored --test-threads=1` (or `./scripts/run_true_e2e.sh`; live-worker tests are marked `#[ignore]` so offline runs report honest `ignored` counts)
-- Scripted E2E: `scripts/e2e_test.sh` (supports `RCH_MOCK_SSH=1`)
-
-## Test Logging Standards
-
-Use structured logging for clarity and postmortems:
-
-```rust
-info!("TEST: {}", test_name);
-info!("INPUT: {:?}", input);
-info!("EXPECTED: {:?}", expected);
-info!("ACTUAL: {:?}", actual);
-info!("PASS/FAIL: {}", result);
+```bash
+rch exec --require-remote -- env RUST_BACKTRACE=1 cargo test -p rch --test e2e_hook test_hook_input_fixture_format -- --nocapture --test-threads=1
 ```
 
-Keep logs concise, consistent, and aligned with assertions.
+## Workspace checks
 
-## Writing New Tests
+Run the formatting check locally. Offload compilation, Clippy and tests.
+The default workspace test run includes binary unit tests and integration
+tests. Adding `--lib` limits a run to library targets and misses CLI tests.
 
-### Unit Tests
+```bash
+cargo fmt --check
+rch exec --require-remote -- cargo check --workspace --all-targets
+rch exec --require-remote -- cargo clippy --workspace --all-targets -- -D warnings
+rch exec --require-remote -- cargo test --workspace
+```
 
-- Prefer `#[test]` for sync code and `#[tokio::test]` for async paths.
-- Use clear names: `test_<module>_<behavior>`.
+The [workspace manifest](../Cargo.toml) lists 18 packages. Use any name in
+this table with Cargo's `-p` option to narrow a run.
 
-### Integration & E2E Tests
+| Area | Packages |
+|---|---|
+| Dispatcher CLI and synchronous agent hook | `rch`, `rch-hook` |
+| Worker selection, daemon lifecycle and remote execution | `rchd`, `rch-wkr` |
+| Shared types, classifier, transport and telemetry | `rch-common`, `rch-telemetry` |
+| RABS wire formats, action semantics and keys | `rabs-protocol`, `rabs-action`, `rabs-key` |
+| RABS storage, isolation and scheduling | `rabs-cas`, `rabs-sandbox`, `rabs-scheduler` |
+| RABS compiler wrapper, operator tools and replay | `rabs-wrap`, `rabs-cli`, `rabs-replay` |
+| RABS runtime adapter, coordinator and worker | `rabs-asupersync`, `rabsd`, `rabs-wkr` |
 
-RCH ships an E2E harness in `rch-common`:
+## Run the live-worker suite
+
+The [rch manifest](../rch/Cargo.toml) gates the [true_e2e target](../tests/true_e2e/mod.rs)
+behind `true-e2e`. Live cases also carry `#[ignore]`. An ordinary green
+workspace run gives no evidence that those cases ran.
+
+1. Pick a trusted RCH runner with SSH access to the test workers. Substitute
+   its worker ID for `e2e-runner` below. The runner executes the test binary,
+   which opens its own SSH connections to the test fleet.
+2. On that runner, prepare a private copy of the
+   [worker configuration template](../tests/true_e2e/workers_test.toml).
+   Enable at least one real worker and verify its key, writable work directory,
+   rsync, zstd and toolchains. Keep private keys outside the source tree.
+3. In the dispatcher's shell, set `RCH_E2E_WORKERS_CONFIG` to the absolute
+   path of that copy **on the runner**. Pass the test settings after the
+   command separator so the worker receives them directly.
+
+```bash
+rch exec --require-remote --worker e2e-runner -- env RCH_E2E_WORKERS_CONFIG="$RCH_E2E_WORKERS_CONFIG" RCH_E2E_REQUIRE_WORKERS=1 cargo test -p rch --test true_e2e --features true-e2e -- --include-ignored --test-threads=1
+```
+
+`--include-ignored` runs the live cases alongside the ordinary tests.
+`RCH_E2E_REQUIRE_WORKERS=1` makes the test harness fail when a required
+worker configuration or prerequisite is missing. Inspect the test counts
+and any `prereq_missing` records before reporting results.
+
+For scripted checks, [scripts/e2e_test.sh](../scripts/e2e_test.sh) discovers
+the [shell suites](../tests/e2e/). With `RCH_MOCK_SSH=1` and no suite options
+it runs the mock pipeline. That exercises the simulated transport only.
+
+## Write a regression test
+
+Keep unit tests beside the implementation. Use `#[test]` or
+`#[tokio::test]` and cover the normal case, boundaries and failure paths.
+Put process-level checks in the owning crate's integration tests. See
+[hook behavior](../rch/tests/e2e_hook.rs) and
+[daemon lifecycle](../rchd/tests/daemon_lifecycle.rs).
+
+The [RCH test harness](../rch-common/src/e2e/harness.rs) can run the CLI
+and check both its status and stdout. The `rch-common` feature `e2e`
+provides the harness and the crate exports its macro at the root.
 
 ```rust
-use rch_common::e2e::e2e_test;
+use rch_common::e2e_test;
 
-e2e_test!(test_basic_hook, |harness| {
-    // Arrange
-    let input = harness.hook_input("cargo build");
-
-    // Act
-    let output = harness.run_hook(input)?;
-
-    // Assert
-    harness.assert_allowed(&output)?;
-    Ok(())
+e2e_test!(version_identifies_the_cli, |harness| {
+    let result = harness.exec_rch(["--version"])?;
+    harness.assert_success(&result, "rch --version")?;
+    harness.assert_stdout_contains(&result, "rch ", "CLI version")
 });
 ```
 
-See `rchd/tests/e2e_*.rs` for real examples.
+For diagnostics, include the test name, input, expected outcome and observed
+result. Keep secrets out of logs. Assert the behavior in the test itself.
 
-## Coverage
+## Coverage and releases
 
-```bash
-cargo llvm-cov --workspace --html
-open target/llvm-cov/html/index.html
-```
-
-Notes:
-- Install `cargo-llvm-cov` if missing: `cargo install cargo-llvm-cov`.
-- Coverage can be slow on large workspaces.
-
-## Debugging Failures
+Replace `coverage-runner` with the ID of a worker provisioned with
+`cargo-llvm-cov` and matching LLVM tools. Choose an unused project-relative
+output directory and use the same name for retrieval.
 
 ```bash
-# Single test with full output
-RUST_LOG=trace cargo test test_name -- --nocapture --test-threads=1
-
-# Run just one crate
-cargo test -p rch
-cargo test -p rchd
-cargo test -p rch-common
+rch exec --worker coverage-runner --require-remote --job --result-dir coverage -- cargo llvm-cov --workspace --html --output-dir coverage
 ```
 
-## CI/CD Integration
-
-- All tests run on PRs (unit + integration).
-- E2E tests use mock workers when possible.
-- Coverage reports are generated and uploaded in CI.
+Inspect the returned HTML locally. Run validation locally or through RCH.
+The project uses DSR (doodlestein_self_releaser) exclusively for CI and releases.
+Before tagging, run the [release target gate](../scripts/release_target_gate.sh)
+on the Mac release host for the exact candidate commit.

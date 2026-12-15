@@ -2886,6 +2886,14 @@ pub async fn self_test(
     dry_run: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
+    // Never let a malformed preview fall through to POST /self-test/run.
+    if dry_run && !(smoke || load) {
+        return Err(rch_common::ApiError::new(
+            rch_common::ErrorCode::ConfigValidationError,
+            "self-test --dry-run requires --smoke or --load",
+        )
+        .into());
+    }
     // Load diagnostics have separate accounting: legacy canary history is not
     // scheduler admission evidence and must never qualify a live load run.
     if smoke || load {

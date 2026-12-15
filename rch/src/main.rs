@@ -1074,14 +1074,14 @@ CHECKS PERFORMED:
         smoke: bool,
         /// Soak mode: repeat the live per-worker probe pass several times to
         /// check stability across passes (use with --smoke; a no-op on --dry-run)
-        #[arg(long)]
+        #[arg(long, requires = "smoke", conflicts_with = "load")]
         soak: bool,
         /// Load mode: launch a bounded swarm of concurrent canary builds across
         /// the fleet and gate it with the storm-control invariants (implies the
         /// smoke profile; honors --worker/--all/--timeout; --dry-run plans only)
         #[arg(long)]
         load: bool,
-        /// Plan only; do not execute scenarios (use with --smoke)
+        /// Plan only, without executing scenarios (requires --smoke or --load)
         #[arg(long)]
         dry_run: bool,
     },
@@ -1628,11 +1628,11 @@ checks; the worker accepts builds only after those checks pass."#)]
         /// Probe discovered hosts for SSH connectivity
         #[arg(long)]
         probe: bool,
-        /// Add discovered hosts to workers.toml
+        /// Select hosts to append to workers.toml without replacing existing entries
         #[arg(long)]
         add: bool,
-        /// Skip interactive confirmation when adding
-        #[arg(long)]
+        /// Import every discovered host without prompting
+        #[arg(long, requires = "add")]
         yes: bool,
     },
     /// Synchronize Rust toolchain to workers
@@ -1674,7 +1674,7 @@ checks; the worker accepts builds only after those checks pass."#)]
     /// Interactive wizard to add a new worker
     #[command(after_help = r#"EXAMPLES:
     rch workers init                # Interactive wizard to add a worker
-    rch workers init --yes          # Accept all detected defaults
+    RCH_INIT_HOST=builder.example rch workers init --yes
 
 This wizard will guide you through adding a worker:
   1. Enter hostname/IP and SSH credentials
@@ -2380,7 +2380,9 @@ async fn async_main() {
 
     CompleteEnv::with_factory(Cli::command).complete();
     let args: Vec<OsString> = env::args_os().collect();
-    let (format, label, result) = match discovery_request(&args) {
+    let discovery =
+        discovery_request(&args).or_else(|| bare_schema_path(&args).map(Discovery::Schema));
+    let (format, label, result) = match discovery {
         Some(Discovery::Help(path)) => (
             Some(OutputFormat::Json),
             "help".to_owned(),
@@ -2391,7 +2393,7 @@ async fn async_main() {
             "capabilities".to_owned(),
             handle_capabilities(),
         ),
-        None if let Some(path) = bare_schema_path(&args) => (
+        Some(Discovery::Schema(path)) => (
             Some(OutputFormat::Json),
             path.clone(),
             write_envelope_schema(&path, None),
@@ -2486,6 +2488,7 @@ async fn async_main() {
 enum Discovery {
     Help(Vec<String>),
     Capabilities,
+    Schema(String),
 }
 
 /// Ask clap who owns the first candidate flag. A trailing command can start
@@ -3341,9 +3344,7 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             });
             schema["properties"]["data"] = match command {
                 Some(Commands::SelfTest { load: true, .. }) => load,
-                Some(
-                    Commands::SelfTest { smoke: true, .. } | Commands::SelfTest { soak: true, .. },
-                ) => smoke,
+                Some(Commands::SelfTest { smoke: true, .. }) => smoke,
                 _ => json!({"anyOf":[run, smoke, load]}),
             };
             schema
@@ -3354,12 +3355,39 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
     schema["properties"]["api_version"] = json!({"const": "1.0"});
     schema["properties"]["command"] = match path {
         "cache warm" => json!({"enum":["cache warm","cache.warm"]}),
+        "agents status" => json!({"enum":["agents status","agents list"]}),
         "fleet doctor" => json!({"enum":["fleet doctor","fleet.doctor.reliability"]}),
         "self-test" => json!({"const":"self-test"}),
         _ if path.contains(' ') => json!({"const":path}),
         _ => json!({"enum":names}),
     };
     schema["required"] = json!(["api_version", "timestamp", "command", "success"]);
+    // The following views are built from dynamic records. Constrain the
+    // stable fields without freezing every worker's optional telemetry.
+    let fields = match path {
+        "queue" => json!({
+            "active_builds":{"type":"array"}, "queued_builds":{"type":"array"},
+            "queue_depth":{"type":"integer"}, "workers_total":{"type":"integer"},
+            "slots_available":{"type":"integer"}, "slots_total":{"type":"integer"}
+        }),
+        "jobs" | "jobs pending" => json!({
+            "complete":{"type":"boolean"}, "jobs":{"type":"array"}, "journal_errors":{"type":"array"}
+        }),
+        "admit" => json!({
+            "command":{"type":"string"}, "compound":{"type":"array"},
+            "is_compilation":{"type":"boolean"}, "observation":{"type":"string"}
+        }),
+        "agents list" => json!({
+            "agents":{"type":"array"}, "total":{"type":"integer"}, "detected":{"type":"integer"}
+        }),
+        _ => serde_json::Value::Null,
+    };
+    if let Some(properties) = fields.as_object() {
+        schema["properties"]["data"] = json!({
+            "type":"object", "required":properties.keys().collect::<Vec<_>>(), "properties":properties
+        });
+        schema["properties"]["command"] = json!({"const":path});
+    }
     // Load and GC failures can carry both an error and a diagnostic report.
     schema["if"] = json!({"properties":{"success":{"const":true}}});
     schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
@@ -4533,9 +4561,15 @@ Remediation workflows (machine-readable list under `remediation_workflows`):
     rch status --fleet --json
     rch fleet status --json
 
-  Force resync (stale path-dependency roots):
-    # convergence/resync is daemon-driven today; observe drift with
+  Inspect and repair stale path-dependency roots:
     rch doctor --reliability --scope convergence --json
+    rch convergence status --json
+    rch convergence dry-run <id> --json
+    # After reviewing the scope, authorize the repair on one worker.
+    rch convergence repair <id> --json
+    # Preview cache invalidation before requesting a fresh transfer.
+    rch sync --worker <id> --dry-run --json
+    rch sync --force --worker <id> --json
     rch status --remediation --json
 
   Queue attach / cancel:
@@ -4637,6 +4671,9 @@ fn remediation_workflows() -> Vec<RemediationWorkflow> {
                       cache and trigger closure re-sync."
                 .to_string(),
             commands: vec![
+                "rch convergence status --json".to_string(),
+                "rch convergence dry-run <id> --json".to_string(),
+                "rch convergence repair <id> --json".to_string(),
                 "rch sync --project . --json".to_string(),
                 "rch sync --force --worker <id> --json".to_string(),
                 "rch sync --force --all --json".to_string(),
@@ -7882,7 +7919,16 @@ fn handle_error_explain(sub: ErrorSubcommand, ctx: &OutputContext) -> Result<()>
 fn handle_completions(action: CompletionsAction, ctx: &OutputContext) -> Result<()> {
     match action {
         CompletionsAction::Generate { shell } => {
-            clap_complete::generate(shell, &mut Cli::command(), "rch", &mut std::io::stdout());
+            use std::io::Write;
+
+            // The generator expects an infallible writer. Buffer the script
+            // first so a failed stdout write cannot panic inside clap.
+            let script = completions::generate_completion_script(shell);
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(script.as_bytes())
+                .and_then(|()| stdout.flush())
+                .map_err(ui::context::OutputError::Delivery)?;
             Ok(())
         }
         CompletionsAction::Install { shell, dry_run } => {
@@ -8324,6 +8370,33 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(&args).expect("valid CLI");
             assert!(reliability_metrics_requested(&cli), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn cli_output_contract_covers_the_complete_clap_tree() {
+        fn walk(command: &clap::Command, projected: &[SubcommandHelp]) {
+            assert_eq!(command.get_subcommands().count(), projected.len());
+            for sub in command.get_subcommands() {
+                let node = projected
+                    .iter()
+                    .find(|node| node.name == sub.get_name())
+                    .unwrap_or_else(|| panic!("missing from --help-json: {}", sub.get_name()));
+                walk(sub, &node.subcommands);
+            }
+        }
+        let command = Cli::command();
+        walk(&command, &build_help_json(&command).subcommands);
+        for (group, _) in ENVELOPE_SCHEMAS {
+            assert!(command.find_subcommand(group).is_some(), "{group}");
+        }
+        for args in [
+            &["rch", "exec", "--", "printf", "--schema"][..],
+            &["rch", "--schema", "agents", "unknown"],
+            &["rch", "diagnose", "cargo", "--schema"],
+        ] {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            assert!(bare_schema_path(&args).is_none());
         }
     }
 
@@ -10990,6 +11063,7 @@ mod tests {
     #[test]
     fn cli_parses_workers_discover() {
         let _guard = test_guard!();
+        assert!(Cli::try_parse_from(["rch", "workers", "discover", "--yes"]).is_err());
         let cli = Cli::try_parse_from(["rch", "workers", "discover", "--probe", "--add"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
@@ -12858,6 +12932,151 @@ mod tests {
         assert_eq!(bad[0].1, ["rch", "agents", "detect"]);
         assert!(Cli::try_parse_from(&bad[0].1).is_err());
         assert_cli_invocations_parse("install.sh");
+    }
+
+    // Validate commands without running them. Command catalogs also use
+    // synopsis notation (e.g. "rch daemon start|stop" and "[--watch]").
+    fn documented_cli_parses(line: &str) -> bool {
+        let line = line.split(" #").next().unwrap().split(" |").next().unwrap();
+        let Ok(mut argv) = shell_words::split(line) else {
+            return false;
+        };
+        if argv.get(1).is_some_and(|s| s == "--help-json") {
+            let root = Cli::command();
+            return argv[2..]
+                .iter()
+                .flat_map(|arg| arg.split('/'))
+                .try_fold(&root, |cmd, name| cmd.find_subcommand(name))
+                .is_some();
+        }
+        let root = Cli::command();
+        let mut cmd = &root;
+        for token in argv.iter().skip(1) {
+            if token.starts_with(['-', '[', '<']) {
+                break;
+            }
+            if token.contains('|') {
+                return token
+                    .split('|')
+                    .all(|name| cmd.find_subcommand(name).is_some());
+            }
+            let Some(sub) = cmd.find_subcommand(token) else {
+                break;
+            };
+            cmd = sub;
+        }
+        if let Some(first_optional) = argv.iter().position(|arg| arg.starts_with('[')) {
+            argv.truncate(first_optional);
+        }
+        if argv.get(1).is_some_and(|arg| arg == "cancel")
+            && argv.get(2).is_some_and(|arg| arg == "<id>")
+        {
+            argv[2] = "42".to_owned();
+        }
+        match Cli::try_parse_from(&argv) {
+            Ok(_) => true,
+            Err(error) => matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayVersion | clap::error::ErrorKind::DisplayHelp
+            ),
+        }
+    }
+
+    #[test]
+    fn cli_output_contract_documented_paths_and_commands() {
+        let _guard = test_guard!();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let links = regex::Regex::new(r"\]\(([^)#\s]+)").unwrap();
+        let files = regex::Regex::new(
+            r"`(?:\./)?((?:scripts|tests|benchmarks|docs|packaging|rch[\w-]*|rabs[\w-]*)/[\w./-]+\.(?:rs|sh|py|md|json|toml))\b",
+        )
+        .unwrap();
+        let scripts = regex::Regex::new(r"^(?:(?:bash|sh) +)?(?:\./)?(scripts/[\w./-]+)").unwrap();
+        let mut failures = Vec::new();
+        for file in [
+            "README.md",
+            "docs/QUICKSTART.md",
+            "docs/TESTING.md",
+            "docs/rabs-rch-worker-cache.md",
+            "docs/rabs-canonical-cargo.md",
+            "benchmarks/GATE_LEDGER.md",
+        ] {
+            let path = root.join(file);
+            let source = std::fs::read_to_string(&path).unwrap();
+            let mut lines = source.lines().enumerate();
+            let mut fence = false;
+            let mut commands = 0;
+            let mut record = |line: usize, check: &str, ok: bool| {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({
+                        "file":file, "line":line, "check":check, "status":if ok {"pass"} else {"fail"}
+                    })
+                );
+                if !ok {
+                    failures.push(format!("{file}:{line} {check}"));
+                }
+            };
+            record(1, "DSR only", !source.contains(".github/workflows/"));
+            while let Some((index, line)) = lines.next() {
+                let line = line.trim();
+                if line.starts_with("```") {
+                    fence = !fence;
+                    continue;
+                }
+                if !fence {
+                    for link in links.captures_iter(line) {
+                        let dest = &link[1];
+                        if !dest.contains("://") && !dest.starts_with("mailto:") {
+                            record(index + 1, dest, path.parent().unwrap().join(dest).exists());
+                        }
+                    }
+                    for reference in files.captures_iter(line) {
+                        record(index + 1, &reference[1], root.join(&reference[1]).is_file());
+                    }
+                    continue;
+                }
+                let mut command = line.trim_start_matches("$ ").to_string();
+                while command.ends_with('\\') {
+                    command.pop();
+                    let (_, continuation) = lines.next().expect("unfinished shell example");
+                    command.push_str(continuation.trim_start());
+                }
+                let mut text = command.trim_start();
+                while let Some((env, rest)) = text.split_once(' ') {
+                    if !env.contains('=') || env.starts_with('#') {
+                        break;
+                    }
+                    text = rest.trim_start();
+                }
+                if let Some(reference) = scripts.captures(text) {
+                    record(index + 1, &reference[1], root.join(&reference[1]).is_file());
+                }
+                if text.starts_with("rch ") {
+                    commands += 1;
+                    record(index + 1, text, documented_cli_parses(text));
+                }
+            }
+            if matches!(file, "README.md" | "docs/QUICKSTART.md" | "docs/TESTING.md") {
+                record(1, "runnable examples", commands > 0);
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        assert!(!documented_cli_parses("rch workers install my-server"));
+        assert!(!documented_cli_parses(
+            "rch hook install --agent=claude-code"
+        ));
+        assert!(!documented_cli_parses("rch workers list|unregistered"));
+        assert!(documented_cli_parses("rch workers deploy-binary my-server"));
+        for step in remediation_workflows() {
+            if step.id == "force_resync" {
+                for example in step.commands {
+                    assert!(documented_cli_parses(&example), "{example}");
+                }
+            }
+        }
     }
 
     #[test]

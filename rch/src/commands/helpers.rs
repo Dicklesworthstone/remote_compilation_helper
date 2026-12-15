@@ -326,6 +326,34 @@ pub fn urlencoding_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn setup_targets_refuse_ambiguous_or_unavailable_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        set_test_config_dir_override(Some(dir.path().to_owned()));
+        assert!(setup_targets(None, true).is_err());
+        std::fs::write(
+            dir.path().join("workers.toml"),
+            "[[workers]]\nid='a'\nhost='one'\n[[workers]]\nid='b'\nhost='two'\n\
+             [[workers]]\nid='parked'\nhost='three'\nenabled=false\n",
+        )
+        .unwrap();
+        assert!(setup_targets(None, false).is_err());
+        assert!(setup_targets(Some("a"), true).is_err());
+        assert!(setup_targets(Some("parked"), false).is_err());
+        assert!(setup_targets(Some("absent"), false).is_err());
+        let selected = setup_targets(Some("b"), false).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].host, "two");
+        assert_eq!(setup_targets(None, true).unwrap().len(), 2);
+        std::fs::write(
+            dir.path().join("workers.toml"),
+            "[[workers]]\nid='a'\nhost='one'\n[[workers]]\nid='a'\nhost='two'\n",
+        )
+        .unwrap();
+        assert!(setup_targets(Some("a"), false).is_err());
+        set_test_config_dir_override(None);
+    }
+
     // ========================================================================
     // Version extraction tests
     // ========================================================================
@@ -699,6 +727,42 @@ pub(crate) fn set_test_config_dir_override(path: Option<PathBuf>) {
 // ============================================================================
 // Workers configuration helpers
 // ============================================================================
+
+/// Validate the entire selection before discovering toolchains, locating
+/// binaries or contacting a worker. Never broaden a single ID into --all.
+pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<WorkerConfig>> {
+    use rch_common::{ApiError, ErrorCode};
+
+    if worker_id.is_some() == all {
+        return Err(ApiError::new(
+            ErrorCode::ConfigValidationError,
+            "Specify a worker ID or --all, but not both",
+        )
+        .into());
+    }
+    let mut workers = load_workers_from_config()?;
+    if workers.is_empty() {
+        return Err(ApiError::new(
+            ErrorCode::ConfigNotFound,
+            "No enabled workers configured. Run 'rch workers discover --add' first.",
+        )
+        .into());
+    }
+    if let Some(id) = worker_id {
+        workers.retain(|worker| worker.id.as_str() == id);
+        if workers.len() != 1 {
+            return Err(ApiError::new(
+                ErrorCode::ConfigInvalidWorker,
+                format!(
+                    "Expected one enabled worker named '{id}', found {}",
+                    workers.len()
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(workers)
+}
 
 /// Load workers from configuration file.
 ///

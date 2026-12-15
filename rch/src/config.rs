@@ -3476,7 +3476,7 @@ fn default_user() -> String {
     "ubuntu".to_string()
 }
 
-fn default_identity_file() -> String {
+pub(crate) fn default_identity_file() -> String {
     detect_identity_file()
 }
 

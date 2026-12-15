@@ -1,137 +1,153 @@
 # RCH Quick Start Guide
 
-Get remote compilation working in 5 minutes.
+Configure one Linux worker, verify a remote Cargo check, then enable automatic
+offloading in Claude Code. The machine sending builds is the **dispatcher**.
 
 ## Prerequisites
 
-- macOS or Linux workstation
-- SSH access to a build server (cloud VM, powerful desktop, etc.)
-- Rust toolchain installed on both machines
-- `rsync` on both machines — rsync 3.2+ recommended. Stock macOS ships
-  *openrsync* (or rsync 2.6.9), which RCH drives in a slower compatibility
-  mode; `brew install rsync` and RCH picks it up automatically (see
-  `rch doctor`).
-- Claude Code or another supported AI coding agent
+- A macOS or Linux dispatcher and a trusted Linux worker with key-based SSH.
+- A Rust project and its toolchain on both hosts.
+- `rsync` on both hosts, preferably 3.2 or newer. On macOS, RCH can use the
+  stock version in compatibility mode. Run `brew install rsync` for zstd
+  support and `rch doctor` to see which version RCH found.
+- Claude Code for the optional hook step.
 
 Need help setting up SSH? See the [SSH setup guide](./guides/ssh-setup.md).
 
-## 1. Install RCH (30 seconds)
+## 1. Install the dispatcher
 
-**From Source (Recommended):**
+Save and review [install.sh](../install.sh). For a fresh install, run the
+saved script **outside** the source checkout so the installer looks for a
+release archive first. These options leave hook and daemon setup for later.
 
 ```bash
-git clone https://github.com/Dicklesworthstone/remote_compilation_helper.git
-cd remote_compilation_helper
-cargo build --release
-cp target/release/rch target/release/rchd ~/.local/bin/
+RCH_NO_HOOK=1 bash install.sh --local --skip-daemon --skip-skill
 ```
 
-**Or with the installer:**
+Open a new shell with the installation directory (default `~/.local/bin`) on
+`PATH`. Check that it resolves the four matching executables.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/remote_compilation_helper/main/install.sh | bash
+command -v rch rch-hook rchd rch-wkr
+rch --version
+rch-hook --version
+rchd --version
+rch-wkr --version
 ```
 
-**Or with Cargo:**
+### Alternative for source builds
+
+Use the [pinned toolchain](../rust-toolchain.toml) at the workspace root.
+The [release recipe](../packaging/dsr-split-profile.toml) separates the
+lightweight hook from the CLI to keep their Cargo features independent.
+All three profiles allow panic unwinding. With an existing RCH fleet,
+set `RCH_WORKER` to a builder that targets the intended OS and architecture
+for these three commands.
 
 ```bash
-cargo install --git https://github.com/Dicklesworthstone/remote_compilation_helper.git
+rch exec --require-remote -- cargo build --locked --profile wrapper-release -p rch --bin rch
+rch exec --require-remote -- cargo build --locked --profile hook-release -p rch-hook --bin rch-hook
+rch exec --require-remote -- cargo build --locked --profile daemon-release -p rchd -p rch-wkr --bin rchd --bin rch-wkr
 ```
 
-## 2. Add a Worker (60 seconds)
+Each executable lands under its profile name in Cargo's target directory.
+Keep all four together on `PATH` so the CLI finds its sibling `rch-hook`.
+Clear the temporary worker selection before testing a different worker.
+The installer also supports `--from-source` from the checkout.
 
-Create the worker configuration:
+## 2. Add a worker
 
-```bash
-mkdir -p ~/.config/rch
-cat > ~/.config/rch/workers.toml << 'EOF'
+Edit `workers.toml` in the dispatcher configuration directory (default
+`~/.config/rch`, overridable with `RCH_CONFIG_DIR`). Add a separate entry
+for this worker. Replace the example hostname, login, SSH key and slot
+budget with your own values before connecting.
+
+```toml
 [[workers]]
 id = "my-server"
-host = "your-server-ip-or-hostname"
-user = "your-username"
-identity_file = "~/.ssh/id_rsa"
-total_slots = 16  # Number of CPU cores available
+host = "builder.example.org"
+user = "builder"
+identity_file = "~/.ssh/id_ed25519"
+total_slots = 8
 priority = 100
-EOF
 ```
 
-Test the connection:
+Verify SSH access with the same account and key.
 
 ```bash
-# Verify SSH works
-ssh -i ~/.ssh/id_rsa your-username@your-server-ip-or-hostname "echo OK"
-
-# Install RCH on the worker
-rch workers install my-server
+ssh -o BatchMode=yes -i ~/.ssh/id_ed25519 builder@builder.example.org 'cargo --version && rsync --version'
 ```
 
-## 3. Install Claude Code Hook (30 seconds)
+If the worker can run the dispatcher's copy of `rch-wkr` (same OS,
+architecture and compatible runtime), preview and deploy it from the
+dispatcher.
 
 ```bash
-# Auto-detect and install hooks
-rch hook install
-
-# Or manually for Claude Code
-rch hook install --agent=claude-code
+rch workers deploy-binary my-server --dry-run
+rch workers deploy-binary my-server
 ```
 
-Verify the hook is installed:
+For a different target, such as a Mac dispatcher and Linux worker, run the
+reviewed installer on the **worker** under its SSH account instead.
 
 ```bash
-rch hook status
+bash install.sh --worker
+rch-wkr --version
 ```
 
-## 4. Start the Daemon (10 seconds)
+## 3. Start the daemon and verify a remote build
+
+Back on the dispatcher, run these commands from your Rust project. If the
+daemon is already running, use `rch daemon reload` to pick up worker edits.
 
 ```bash
-# Start in foreground (see logs)
-rchd
-
-# Or start in background
 rch daemon start
-
-# Check status
 rch daemon status
-```
-
-## 5. Build Something!
-
-```bash
-# In any Rust project with Claude Code:
-claude
-
-# Inside Claude Code session:
-> cargo build --release     # Automatically offloaded!
-> cargo test               # Tests run on worker
-> bun test                 # Bun tests on worker too
-```
-
-## What Just Happened?
-
-1. You typed `cargo build`
-2. RCH's hook intercepted the command
-3. The 5-tier classifier detected it's a compilation command (< 1ms)
-4. Your code was synced to the worker via rsync + zstd
-5. The build ran on the fast worker machine
-6. Results were synced back to your local `target/` directory
-7. Output appeared in your terminal as if it ran locally
-
-The agent never knew compilation ran remotely!
-
-## Verify It's Working
-
-Quick checks:
-
-```bash
-# Hook + daemon health
-rch hook status
-rch daemon status
-
-# Active and recent builds
-rch status --jobs
-
-# Worker health and slots
+rch workers probe my-server
 rch status --workers
+```
+
+Check the probe result for connectivity and missing toolchain components.
+Then preview a command and run it on the named worker. The preview reserves
+no capacity. The execution refuses local fallback.
+
+```bash
+rch admit --worker my-server --require-remote -- cargo check
+rch exec --worker my-server --require-remote -- cargo check
+rch status --jobs
+```
+
+If the check fails, inspect the diagnostic and run `rch doctor`. A successful
+check verifies this project and worker for this invocation. An ordinary
+hook invocation can still run locally when policy permits fallback.
+
+## 4. Enable automatic offloading in Claude Code
+
+Install the Claude Code hook.
+
+```bash
+rch hook install
+```
+
+Alternatively, use the agent-specific installer.
+
+```bash
+rch agents install-hook claude-code
+```
+
+Verify the registration and dispatcher readiness.
+
+```bash
+rch hook status
+rch check
+```
+
+Start a new Claude Code session and ask it to run `cargo test`. The hook
+classifies the command, and RCH selects an eligible worker, syncs sources
+and streams the result. Inspect the worker and job records on the dispatcher.
+
+```bash
+rch status --workers --jobs
 ```
 
 Need deeper verification or live monitoring? See the
@@ -140,47 +156,38 @@ Need deeper verification or live monitoring? See the
 ## Next Steps
 
 - [Configure multiple workers](./guides/workers.md)
-- [Customize classification rules](./architecture/classifier.md)
+- [Understand command classification](./architecture/classifier.md)
 - [Set up monitoring](./guides/monitoring.md)
 - [Troubleshoot issues](./TROUBLESHOOTING.md)
 
-## Performance Tips
+## Troubleshooting
 
-| Tip | Why It Matters |
-|-----|----------------|
-| Use SSD workers | Build artifact I/O is fast |
-| Low-latency network | Matters more than bandwidth for small syncs |
-| More cores = faster | Rust parallelizes well |
-| First sync is slow | Initial full copy; subsequent syncs are incremental |
+| Symptom | First check |
+|---|---|
+| Connection refused | Check `rch daemon status` and the configured socket. |
+| No eligible workers | Inspect `rch status --workers` and `rch workers probe my-server`. |
+| A command runs locally | Run `rch diagnose "cargo test"` and check `rch hook status`. |
+| SSH permission denied | Confirm the login and key match the worker entry. |
+| Slow first build | Check sync volume and disk speed. Subsequent builds can reuse the worker's cache. |
 
-## Common Issues (Quick Reference)
-
-| Issue | Quick Fix |
-|-------|-----------|
-| "Connection refused" | Start daemon: `rchd` |
-| "No workers available" | Add worker in `~/.config/rch/workers.toml` |
-| Build runs locally | Check hooks: `rch hook status` |
-| Slow first build | Normal - initial sync transfers entire project |
-| SSH permission denied | Check SSH key: `ssh -i ~/.ssh/key user@host` |
-
-For detailed troubleshooting, see [TROUBLESHOOTING.md](./TROUBLESHOOTING.md).
-
-## Environment Variables
-
-| Variable | Purpose | Default |
-|----------|---------|---------|
-| `RCH_ENABLED` | Enable/disable RCH (`false` runs everything locally) | `true` |
-| `RCH_VERBOSE` | Enable verbose logging | `false` |
-| `RCH_WORKER` | Force specific worker | (auto-select) |
-
-To keep one project's builds local, set `[general] force_local = true` in its
-`.rch/config.toml`. There is no `RCH_LOCAL_ONLY` variable.
+Set `RCH_VERBOSE=1` for verbose hook output. `RCH_WORKER` requests a worker
+subject to admission checks. To keep one project's ordinary builds local,
+set `force_local = true` under `[general]` in its `.rch/config.toml`.
 
 ## Uninstall
+
+Check `rch queue` and let active jobs finish. On a standalone dispatcher
+using the hook and manually started daemon above, run these commands before
+removing the executables.
 
 ```bash
 rch hook uninstall
 rch daemon stop
-rm ~/.local/bin/rch ~/.local/bin/rchd
-rm -rf ~/.config/rch
 ```
+
+If you also installed the Cargo shim, check `rch shim status` and restore
+Cargo with `rch shim uninstall` while the CLI is still available. The installer's
+`--uninstall` option removes `rch`, `rch-hook`, `rchd` and `rch-wkr` from its
+installation directory, removes its user service and sockets, and keeps the
+RCH configuration. Review the installation directory and any service manager
+or watchdog on that host before using it. Remote worker copies remain in place.

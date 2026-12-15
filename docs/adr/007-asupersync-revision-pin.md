@@ -9,9 +9,10 @@ A010 (upgrade bot/report)
 
 ## Context
 
-RABS adopts Asupersync as its runtime/lifecycle substrate, adapted solely
-through the `rabs-asupersync` crate (invariant I14: no Asupersync types in
-stable wire/durable/CLI schemas). The master plan's behavioral claims about
+RABS uses Asupersync for runtime and lifecycle management. The
+`rabs-asupersync` adapter, `rabsd` and `rabs-wkr` consume it directly.
+Invariant I14 keeps Asupersync types out of stable wire, storage and CLI
+schemas. The master plan's behavioral claims about
 Asupersync (regions, obligations, process groups, ATP objects/journals,
 deterministic lab, QUIC blockers §44) were verified against one exact
 revision. Risk R8 (Asupersync API churn leaking into RABS) makes floating
@@ -20,42 +21,36 @@ evidence-bearing event.
 
 ## Decision
 
-Pin `asupersync` as a git dependency at the **plan-reviewed revision**:
-
-```toml
-asupersync = { git = "https://github.com/Dicklesworthstone/asupersync.git", rev = "62d398ea17519d7e80cbdb32e062d70647cd58a4" }
-```
+Pin `asupersync` to an exact Git revision. The [current pin](#current-pin)
+applies to all three runtime consumers. The original decision used the
+revision reviewed during planning.
 
 - Reviewed revision: `62d398ea17519d7e80cbdb32e062d70647cd58a4`
   (2026-08-06; the commit the six adversarial plan passes examined).
   At synthesis time, upstream `main` was `513aa04f…`, a direct child whose
   delta was characterized as formatting-only; upstream has since advanced
-  further (`9c53f4d2e…` at pin time). **Behavioral claims remain pinned to
-  the reviewed commit until CI revalidates a newer pin** — that is the
-  plan's own rule, and we follow it literally rather than pinning whatever
-  HEAD happens to be.
+  further (`9c53f4d2e…` at pin time). **Behavioral claims apply only to
+  reviewed revisions that pass the upgrade checks below.**
 - Crate metadata at the pin: `asupersync 0.3.10`, license
   `LicenseRef-MIT-OpenAI-Anthropic-Rider` (consistent with the A016
   license-alignment work in this repo).
-- The dependency lives in `rabs-asupersync/Cargo.toml` only. The
-  dependency-direction CI (A002) forbids it everywhere else in the RABS
-  domain layer.
+- [A002](../../rabs-protocol/tests/dependency_direction.rs) prohibits
+  direct runtime dependencies in the core domain crates.
+  The [I14 boundary tests](../../rabs-protocol/tests/boundary.rs) check
+  the public surfaces of the adapter, daemon and worker.
 
 ## Upgrade procedure (binding)
 
-A pin advance is a reviewed change that must carry, in the same commit
-series:
+Each pin advance requires all four steps in the same reviewed commit series.
 
-1. the A010 upgrade report: a diff of Asupersync's public API and feature
-   graph intersected with the `rabs-asupersync` adapter surface;
-2. a green run of the A009 consumer-driven contract suite against the new
-   revision (once that suite exists; until then, a full workspace
-   fmt/check/clippy/test run is the floor);
-3. an update to this ADR's "Current pin" line with the new revision and the
-   evidence for why it is safe;
-4. no reinterpretation of durable data: if the new revision changes any
-   behavior a RABS schema depends on, the relevant schema/key epochs bump
-   per the epoch doctrine.
+1. Attach the A010 upgrade report comparing changes to the public API and
+   features used by the adapter, daemon and worker.
+2. Run the [A009 consumer contracts](../../rabs-asupersync/tests/asupersync_contracts.rs)
+   against the new revision and verify that they pass.
+3. Update this ADR's "Current pin" line with the new revision and the
+   evidence for why it is safe.
+4. Preserve the meaning of durable data. If a behavior that a RABS schema
+   depends on changes, bump the relevant schema or key epochs.
 
 ## Current pin
 
@@ -65,6 +60,22 @@ completed September 13, 2026**, using the independent evidence below.
 The preceding pin was `107adf1df8d274b37c6ed9a12471fe3da44429f2`
 (advanced via `94217a3`, bead `bd-x7y2r`); published RCH 2.0.0 retains that
 older pin and its separate release qualification.
+
+[`rabs-asupersync`](../../rabs-asupersync/Cargo.toml),
+[`rabsd`](../../rabsd/Cargo.toml) and [`rabs-wkr`](../../rabs-wkr/Cargo.toml)
+each declare the same Git source, exact version and revision.
+[`feature_profile.rs`](../../rabs-asupersync/tests/feature_profile.rs)
+checks all three production declarations and this ADR. The workspace
+[`[patch.crates-io]`](../../Cargo.toml) section also pins `asupersync`,
+`franken-kernel`, `franken-evidence` and `franken-decision` to this revision.
+Since `0f283532`, the [lockfile](../../Cargo.lock) resolves one Asupersync
+package identity, including when FrankenSQLite is enabled.
+
+[`rabs-cas`](../../rabs-cas/Cargo.toml) uses bundled SQLite via `rusqlite`
+by default. Its optional `fsqlite` feature selects `fsqlite =0.4.4` with
+`default-features = false` and `async-api`. The September 17
+[upgrade log](../../UPGRADE_LOG.md) records the storage tests and their limits.
+That update kept the admitted Asupersync revision.
 
 ### 0.5.0 consumer review (2026-09-12)
 
@@ -80,32 +91,32 @@ automation bead or satisfy requirement 2 without execution.
 | `Actor` implementation in `rabsd::coord::action_actor` | The consumed trait shape remains supported. Upstream changed cooperative yielding and graceful-drain panic handling; retain the existing actor tests and do not infer equivalent scheduling from compilation. |
 | `LabRuntime` state, scheduler, reports, virtual time and cancellation injection | Public entry points remain available. Keep all four A009 contracts and G012 cancellation tests, including the different-seed negative. Changes to upstream lab internals require fresh results, not replacement goldens. |
 | Feature profile | `default`, `proc-macros`, `tls`, `test-internals` and `tracing-integration` feature definitions match the pinned revision. `rabs-asupersync` enables `default-features = false` with `features = ["proc-macros", "tls"]` (expanded in S5 for native mutual TLS and enforced by `rabs-asupersync/tests/feature_profile.rs`), while `rabsd` and `rabs-wkr` retain `default-features = false` and `proc-macros`. |
-| `rabs-cas` FrankenSQLite adapter | Release 2.0.0 uses 0.3.18 with `async-api`, independently bringing registry Asupersync 0.4.11. The main candidate selects `fsqlite =0.4.0` with `async-api` (which enables `native`) to retain the `AsyncConnection` surface and move that graph to 0.5.0. Preserve the release's joined-worker Drop fix and lifecycle regressions. Parameter/value conversions remain applicable. Run H009 reference/candidate differential tests, migration rollback and reopen tests before admitting this storage upgrade. |
+| `rabs-cas` FrankenSQLite adapter | Release 2.0.0 used 0.3.18 with `async-api` and registry Asupersync 0.4.11. The September 12 candidate retained `AsyncConnection` and moved the runtime dependency to 0.5.0. The review required H009 differential tests, migration rollback and reopen checks, including the joined-worker Drop regression. See [Current pin](#current-pin) for the later storage update. |
 
-The Git-pinned RABS runtime and registry-backed FrankenSQLite runtime are
-separate Cargo package identities. They exchange RABS-owned SQL values,
-not runtime handles or `Cx` values. This migration changes no durable
-schema, key epoch, wire field, or stored identity; existing database
-reopen and differential tests are still required to validate that claim.
+At the September review, Cargo resolved the Git-pinned RABS runtime and
+the registry-backed FrankenSQLite runtime as separate package identities.
+Their boundary carried RABS-owned SQL values and excluded runtime handles
+and `Cx` values. The migration preserved durable schemas, key epochs, wire
+fields and stored identities. Reopen and differential tests checked that
+claim.
 
 Required remote checks include the `asupersync_contracts`,
 `feature_profile`, `nested_runtime_prohibition` and
 `g012_cancellation_every_await` integration targets in `rabs-asupersync`,
 the daemon and worker tests, and `rabs-cas` H009 plus migration/reopen
 tests. Run them through `RCH_REQUIRE_REMOTE=1 rch exec -- ...`, followed
-by the required check/clippy/fmt gates. On 2026-09-12, new remote
-executions are held because installed RCH automatically invokes cleanup
-that conflicts with the session's no-deletion instruction. No local
-Cargo fallback or GitHub Actions run is authorized by this report.
+by the required check/clippy/fmt gates. Enable `--features fsqlite` for
+the `rabs-cas` differential tests. On September 12, 2026, remote execution
+was paused because the installed RCH invoked automatic cleanup that
+conflicted with the session's no-deletion instruction.
 
 On September 13, release 2.0.0 was published from the separately qualified
 commit `3289f5e4e977e001187e48976bcd89e4cca0c752`, retaining the last admitted
-Git pin. The concurrent main candidate is not included in those artifacts.
-Its merge retains the release's rusqlite 0.40.2 and AsyncConnection adapter;
-native-only FrankenSQLite features would hide that API. The lock keeps the
-candidate's entire FrankenSQLite family at 0.4.0. Separate main-candidate
-Linux workspace check and strict Clippy passed with all targets and features
-through the user's requested RCH workflow. Formatting and the candidate
+Git pin. Those artifacts excluded the concurrent main candidate.
+The September 13 candidate retained rusqlite 0.40.2 and the AsyncConnection
+adapter and locked the FrankenSQLite family to 0.4.0 for that review.
+The candidate passed a separate Linux workspace check and strict Clippy
+with all targets and features through RCH. Formatting and the candidate
 security audit also passed. The adapter library and all six integration
 targets passed 90 tests. The database suite passed 238 tests, including both
 crash matrices, with one L1 maximum-latency failure on the busy worker. Both
@@ -147,12 +158,12 @@ onto the previously reviewed `62d398ea17519d7e80cbdb32e062d70647cd58a4` as branc
   met during the v1.0.58 release gate: `cargo fmt --check` and
   `cargo clippy --workspace --all-targets -- -D warnings` both exit 0.
 
-`94217a3` advanced the pin in all four manifests (`rabs-asupersync`,
-`rabs-wkr`, and both `rabsd` sections) without updating this ADR or the
+`94217a3` advanced the pin in four declarations (`rabs-asupersync`,
+`rabs-wkr`, and both then-current `rabsd` sections) without updating this ADR or the
 pin-drift guard in `rabs-asupersync/tests/feature_profile.rs`. The guard then
 caught the divergence during the v1.0.58 release gate — working as designed.
-This section closes requirement 3 for that advance. The guard's strictness is
-unchanged: it still asserts one exact revision, now this one.
+This section closes requirement 3 for that advance. Commit `41970726`
+later removed the unused `rabsd` development dependency.
 
 ## Consequences
 
@@ -161,7 +172,5 @@ unchanged: it still asserts one exact revision, now this one.
 - We deliberately forgo upstream fixes landed after the reviewed commit
   until a revalidated advance; if a needed fix appears upstream, the
   upgrade procedure above is the only path to it.
-- The git dependency requires network access on first fetch; the local
-  clone at `~/projects/asupersync` contains the pinned commit, and Cargo's
-  net.git-fetch-with-cli / offline vendoring remain available if fetch
-  becomes a constraint.
+- A fresh installation needs network access to fetch the pinned Git
+  source unless the exact revision is already cached or vendored.

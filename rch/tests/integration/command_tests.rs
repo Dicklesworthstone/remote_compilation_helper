@@ -3338,6 +3338,29 @@ fn test_robot_docs_guide_json_outputs_api_envelope() {
             .is_some_and(|guide| guide.contains("RCH Agent Guide"))
     );
 
+    let guide = parsed["data"]["guide"].as_str().unwrap();
+    for (group, actions) in [
+        ("convergence", &["status", "dry-run", "repair"][..]),
+        ("sync", &["--worker", "--dry-run", "--force"][..]),
+    ] {
+        let help = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .args([group, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        for action in actions {
+            assert!(help.contains(action), "{group} {action} missing from help");
+            assert!(
+                guide.lines().any(|line| {
+                    line.trim_start().starts_with(&format!("rch {group} "))
+                        && line.split_whitespace().any(|word| word == *action)
+                }),
+                "missing guidance for {group} {action}"
+            );
+        }
+    }
+
     crate::test_log!("TEST PASS: test_robot_docs_guide_json_outputs_api_envelope");
 }
 
@@ -5150,13 +5173,14 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
     use Outcome::{Failure, Report, Success};
     use OutputContract::*;
     let (command, args, outcome) = match path {
-        "init" => (path, "", Failure),
+        "init" | "workers init" => (path, "", Failure),
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
-        "workers list" | "workers capabilities" | "workers discover" => (path, "", Success),
+        "workers list" | "workers discover" => (path, "", Success),
+        "workers capabilities" => (path, "", Failure),
         "workers benchmark" | "workers probe" => (path, "missing", Failure),
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
-            (path, "missing --dry-run", Report)
+            (path, "missing --dry-run", Failure)
         }
         "status" | "queue" | "self-test status" | "self-test history" => (path, "", Failure),
         "check" => (path, "", Report),
@@ -5176,22 +5200,33 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "cache clean" => (path, "--base cache", Report),
         "footprints show" | "footprints forget" => (path, "missing", Failure),
         "diagnose" => (path, "cargo build", Success),
-        "why action" | "rabs action show" | "rabs operation show" | "rabs locate"
-        | "rabs object stat" | "rabs object verify" => (path, "missing", Failure),
+        "why action"
+        | "rabs action show"
+        | "rabs operation show"
+        | "rabs locate"
+        | "rabs object stat"
+        | "rabs object verify" => (path, "missing", Failure),
         "why miss" => (path, "--prior missing --current absent", Failure),
         "why refusal" => (path, "--outcome first-seen", Success),
-        "why fragmentation" | "advise" | "rabs gc plan" | "rabs gc history" | "rabs doctor"
-        | "rabs verify" | "rabs quarantine list" | "rabs inventory" | "rabs release-verdict show"
-        | "rabs telemetry" | "rabs mode show" | "rabs mode resolve" => (path, "", Report),
+        "why fragmentation"
+        | "advise"
+        | "rabs gc plan"
+        | "rabs gc history"
+        | "rabs doctor"
+        | "rabs verify"
+        | "rabs quarantine list"
+        | "rabs inventory"
+        | "rabs release-verdict show"
+        | "rabs telemetry"
+        | "rabs mode show"
+        | "rabs mode resolve" => (path, "", Report),
         "rabs worker reconcile" => (path, "missing", Report),
         "rabs quarantine inspect" | "rabs quarantine verify" => (path, "worker missing", Report),
         "admit" => (path, "-- printf ok", Success),
         "exec" => return Some(DocumentedCustomEnvelope("-- printf passthrough")),
         "hook test" | "hook status" | "agents list" | "shim status" => (path, "", Success),
         "agents status" => (path, "claude-code", Success),
-        "agents install-hook" | "agents uninstall-hook" => {
-            (path, "claude-code --dry-run", Success)
-        }
+        "agents install-hook" | "agents uninstall-hook" => (path, "claude-code --dry-run", Success),
         "completions generate" => return Some(DocumentedCustomEnvelope("bash")),
         "completions install" | "completions uninstall" => (path, "bash --dry-run", Success),
         "completions status" => (path, "", Success),
@@ -5200,23 +5235,45 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "doctor" => ("doctor runbook", "--runbook RCH-R002", Success),
         "self-test" => (path, "--smoke --dry-run", Success),
         "update" => ("update verify", "--verify", Success),
-        "fleet status" | "fleet verify" => (path, "--worker missing", Report),
-        "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Report),
+        "fleet status" | "fleet verify" => (path, "--worker missing", Failure),
+        "fleet deploy" | "fleet rollback" => (path, "--worker missing --dry-run", Failure),
+        "fleet drain" => (path, "missing", Failure),
         "fleet history" => (path, "", Success),
-        "fleet doctor" => ("fleet.doctor.reliability", "--reliability", Report),
+        "fleet doctor" => (
+            "fleet.doctor.reliability",
+            "--reliability --workers missing",
+            Success,
+        ),
         "speedscore" => ("speedscore history", "--all --history", Success),
         "dashboard" => return Some(DocumentedCustomEnvelope("--mock-data --dump-state")),
-        "web" => (path, "--no-open", Success),
+        "web" => (path, "--no-open --url https://dashboard.invalid", Success),
         "capabilities" | "robot-docs guide" | "schema list" => (path, "", Success),
         "schema export" => (path, "--output schemas", Success),
-        "config edit" | "workers init" => return Some(InteractiveOnly),
-        "daemon start" | "daemon stop" | "daemon restart" | "daemon reload"
-        | "daemon admission recover" | "workers drain" | "workers enable" | "workers disable"
-        | "convergence repair" | "config init" | "config set" | "config reset" | "rabs gc run"
-        | "rabs quarantine release" | "rabs release-verdict record" | "rabs mode set"
-        | "rabs canary configure" | "rabs canary evaluate" | "rabs canary peer-ack"
-        | "rabs rollback" | "hook install" | "hook uninstall" | "shim install" | "shim uninstall"
-        | "fleet drain" => {
+        "config edit" => return Some(InteractiveOnly),
+        "daemon start"
+        | "daemon stop"
+        | "daemon restart"
+        | "daemon reload"
+        | "daemon admission recover"
+        | "workers drain"
+        | "workers enable"
+        | "workers disable"
+        | "convergence repair"
+        | "config init"
+        | "config set"
+        | "config reset"
+        | "rabs gc run"
+        | "rabs quarantine release"
+        | "rabs release-verdict record"
+        | "rabs mode set"
+        | "rabs canary configure"
+        | "rabs canary evaluate"
+        | "rabs canary peer-ack"
+        | "rabs rollback"
+        | "hook install"
+        | "hook uninstall"
+        | "shim install"
+        | "shim uninstall" => {
             return Some(ApiResponseEnvelope {
                 command: path,
                 args: None,
@@ -5244,6 +5301,34 @@ fn collect_contract_paths(help: &serde_json::Value, prefix: &str, paths: &mut Ve
     }
 }
 
+// tru decodes every number as f64. Restore only exactly representable
+// nonnegative integers for comparisons with JSON and the typed schemas.
+fn normalize_toon_integral_floats(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Number(num) if num.is_f64() => {
+            if let Some(f) = num.as_f64()
+                && (0.0..9_007_199_254_740_992.0).contains(&f)
+                && f.fract() == 0.0
+            {
+                *value = Value::from(f as u64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_toon_integral_floats),
+        Value::Object(map) => map.values_mut().for_each(normalize_toon_integral_floats),
+        _ => {}
+    }
+}
+
+fn decode_toon(text: &str) -> Option<serde_json::Value> {
+    if text.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut doc = serde_json::from_str(&toon_rust::toon_to_json(text).ok()?).ok()?;
+    normalize_toon_integral_floats(&mut doc);
+    Some(doc)
+}
+
 fn valid_envelope(doc: &serde_json::Value, command: &str) -> bool {
     doc["api_version"] == "1.0"
         && doc["timestamp"].is_u64()
@@ -5257,12 +5342,265 @@ fn valid_envelope(doc: &serde_json::Value, command: &str) -> bool {
 
 #[test]
 fn cli_envelope_contract_rejects_unclassified_leaf_and_raw_payload() {
-    let planted = serde_json::json!({"subcommands":[{"name":"jobs","subcommands":[{"name":"new"}]}]});
+    let planted =
+        serde_json::json!({"subcommands":[{"name":"jobs","subcommands":[{"name":"new"}]}]});
     let mut paths = Vec::new();
     collect_contract_paths(&planted, "", &mut paths);
     assert_eq!(paths, ["jobs new"]);
     assert!(output_contract(&paths[0]).is_none());
-    assert!(!valid_envelope(&serde_json::json!({"run":{}, "results":[]}), "self-test"));
+    assert!(!valid_envelope(
+        &serde_json::json!({"run":{}, "results":[]}),
+        "self-test"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_envelope_contract_worker_imports_preserve_the_fleet() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for format in ["json", "toon"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let directory = home.join("config");
+        let workers = directory.join("workers.toml");
+        let hosts = home.join(".ssh/config");
+        std::fs::create_dir(home.join(".ssh")).unwrap();
+        let ssh = home.join("ssh");
+        // An isolated transport fixture checks the target and supplies the
+        // probe protocol. No host configuration or network access is needed.
+        std::fs::write(
+            &ssh,
+            r#"#!/bin/sh
+case "$*" in
+    *builder@single.example*CORES*) printf 'CORES:12\nARCH:x86_64\nRUST:rustc fixture\n' ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let run = |args: &str, host: &str, ok: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+            cmd.env_clear()
+                .env("HOME", home)
+                .env("USER", "builder")
+                .env("PATH", home)
+                .env("RCH_INIT_HOST", host)
+                .env("RCH_CONFIG_DIR", &directory)
+                .env("RCH_SOCKET_PATH", home.join("absent.sock"))
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .current_dir(home)
+                .arg("--no-self-healing");
+            if format == "toon" {
+                cmd.args(["--format", "toon"]);
+            } else {
+                cmd.arg("--json");
+            }
+            let output = cmd.args(args.split_whitespace()).output().unwrap();
+            let text = String::from_utf8(output.stdout).unwrap();
+            let doc = if format == "toon" {
+                decode_toon(&text).unwrap()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+            let label = args.split(" --").next().unwrap();
+            assert!(valid_envelope(&doc, label), "{args}: {doc}");
+            assert_eq!(output.status.code(), Some(i32::from(!ok)), "{args}: {doc}");
+            assert_eq!(doc["success"], ok, "{args}: {doc}");
+            doc
+        };
+        let import = "workers discover --add --yes";
+        std::fs::write(
+            &hosts,
+            "Host build-a\n HostName first.example\n User dev\n IdentityFile ~/.ssh/dev\n",
+        )
+        .unwrap();
+        run("init --yes", "", false);
+        let template = std::fs::read_to_string(&workers).unwrap();
+        let parsed: toml::Table = toml::from_str(&template).unwrap();
+        assert!(parsed.get("workers").is_none());
+        run("workers discover --add", "", false);
+        run("workers discover --probe --add --yes", "", false);
+        run("workers init --yes", "-bad", false);
+        run("workers init --yes", "unreachable.example", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), template);
+
+        let original = "# operator settings\n[[workers]]\nid='parked'\nhost='old.example'\nenabled=false\nos='windows'\n";
+        std::fs::write(&workers, original).unwrap();
+        std::fs::write(
+            &hosts,
+            "Host PARKED\n HostName different.example\nHost renamed\n HostName old.example\nHost build-a\n HostName first.example\n User dev\n IdentityFile ~/.ssh/dev\n",
+        )
+        .unwrap();
+        let report = run(import, "", true);
+        let details = &report["data"]["import"];
+        assert_eq!(details["added"], serde_json::json!(["build-a"]));
+        assert_eq!(details["already_configured"].as_array().unwrap().len(), 2);
+        let added = std::fs::read_to_string(&workers).unwrap();
+        assert!(added.starts_with(original));
+        let parsed: toml::Table = toml::from_str(&added).unwrap();
+        let entries = parsed["workers"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["user"].as_str(), Some("dev"));
+        assert_eq!(entries[1]["host"].as_str(), Some("first.example"));
+        assert_eq!(
+            entries[1]["identity_file"].as_str(),
+            home.join(".ssh/dev").to_str()
+        );
+        assert_eq!(
+            run(import, "", true)["data"]["import"]["added"],
+            serde_json::json!([])
+        );
+        std::fs::write(&hosts, "Host jump\n HostName jump.example\n Port 2222\n").unwrap();
+        run(import, "", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), added);
+
+        let initialized = run("workers init --yes", "single.example", true);
+        assert_eq!(initialized["data"]["total_slots"], 12);
+        let saved = std::fs::read_to_string(&workers).unwrap();
+        let parsed: toml::Table = toml::from_str(&saved).unwrap();
+        let entry = &parsed["workers"].as_array().unwrap()[2];
+        assert_eq!(entry["id"].as_str(), Some("single"));
+        assert_eq!(entry["total_slots"].as_integer(), Some(12));
+        run("workers init --yes", "single.example", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), saved);
+        std::fs::write(&hosts, "Host new\n HostName new.example\n").unwrap();
+        std::fs::write(&workers, "[malformed").unwrap();
+        run(import, "", false);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), "[malformed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_envelope_contract_self_test_run_and_preview() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+
+    let root = rch_common::testing::short_socket_dir();
+    let socket = root.path().join("self-test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", root.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_DAEMON_TIMEOUT_MS", "1000")
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .current_dir(root.path())
+            .arg("--no-self-healing");
+        cmd
+    };
+    let schema = cli().args(["--schema", "self-test"]).output().unwrap();
+    let schema = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for format in ["json", "toon"] {
+        let flags: &[&str] = if format == "json" {
+            &["--json"]
+        } else {
+            &["--format", "toon"]
+        };
+        let preview = cli()
+            .args(flags)
+            .args(["self-test", "--dry-run"])
+            .output()
+            .unwrap();
+        assert_eq!(preview.status.code(), Some(1));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let mut child = cli()
+            .args(flags)
+            .args(["self-test", "--worker", "fixture"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(child.try_wait().unwrap().is_none());
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("self-test socket: {e}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        assert_eq!(request, "POST /self-test/run?worker=fixture&timeout=300\n");
+        let reply = serde_json::json!({
+            "run":{"id":42,"run_type":"manual","started_at":"a","completed_at":"b",
+                "workers_tested":1,"workers_passed":1,"workers_failed":0,"duration_ms":7},
+            "results":[{"run_id":42,"worker_id":"fixture","passed":true}]
+        });
+        writeln!(stream, "{reply}").unwrap();
+        drop(stream);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let report = if format == "toon" {
+            decode_toon(&text).unwrap()
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert!(valid_envelope(&report, "self-test"));
+        assert_eq!(report["data"]["run"], reply["run"]);
+        assert_eq!(report["data"]["results"][0]["worker_id"], "fixture");
+        validator.validate(&report).unwrap();
+        assert!(!validator.is_valid(&reply));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_envelope_contract_refuses_full_stdout() {
+    let home = rch_common::testing::short_socket_dir();
+    for args in [
+        "doctor --runbook RCH-R002",
+        "workers discover",
+        "completions generate bash",
+        "completions status",
+        "completions install bash --dry-run",
+        "completions uninstall bash --dry-run",
+        "self-test --smoke --dry-run",
+        "self-test --load --dry-run",
+        "dashboard --dump-state --mock-data",
+        "--schema status",
+    ] {
+        for format in ["--json", "--format toon"] {
+            let full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+                .env_clear()
+                .env("HOME", home.path())
+                .env("RCH_SOCKET_PATH", home.path().join("absent.sock"))
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .current_dir(home.path())
+                .args(format.split_whitespace())
+                .args(args.split_whitespace())
+                .stdout(full)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args} {format}: {err}");
+            assert!(
+                err.contains("could not be delivered") && !err.contains("panicked"),
+                "{args} {format}: {err}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -5324,6 +5662,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             .env("RCH_STATE_HOME", &state_dir)
             .env("XDG_CACHE_HOME", &cache_dir)
             .env("RCH_SOCKET_PATH", home.join("unavailable.sock"))
+            .env("RCH_NO_UPDATE_CHECK", "1")
             .env("RABS_STATE_DIR", home.join("rabs"))
             .env("NO_COLOR", "1")
             .current_dir(home);
@@ -5346,10 +5685,9 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             assert!(!commands.is_empty() && !validator.is_valid(&json!({"success":true})));
         }
     }
-    for name in [
-        "status", "check", "jobs", "queue", "admit", "gc", "cache", "fleet", "shim", "agents",
-        "self-test", "doctor", "footprints", "speedscore", "update", "cancel", "completions", "init",
-    ] {
+    let required = "status check jobs queue admit gc cache fleet shim agents self-test doctor \
+                    footprints speedscore update cancel completions init";
+    for name in required.split_whitespace() {
         assert!(groups.contains(name), "missing schema for {name}");
     }
 
@@ -5364,16 +5702,52 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             (path.as_str(), contract)
         })
         .collect::<Vec<_>>();
+    use Outcome::{Failure, Success};
     for (path, command, args, outcome) in [
-        ("self-test", "self-test", "--soak --dry-run", Outcome::Success),
-        ("self-test", "self-test", "--load --dry-run", Outcome::Success),
-        ("self-test", "self-test", "--load", Outcome::Failure),
-        ("self-test", "self-test", "--worker missing", Outcome::Failure),
-        ("doctor", "doctor.runbook.list", "--runbook-list", Outcome::Success),
-        ("doctor", "doctor runbook", "--runbook RCH-R000", Outcome::Failure),
-        ("completions install", "completions install", "", Outcome::Failure),
+        (
+            "self-test",
+            "self-test",
+            "--smoke --soak --dry-run",
+            Success,
+        ),
+        ("self-test", "self-test", "--load --dry-run", Success),
+        ("self-test", "self-test", "--load", Failure),
+        ("self-test", "self-test", "--dry-run", Failure),
+        ("self-test", "self-test", "--worker missing", Failure),
+        ("doctor", "doctor.runbook.list", "--runbook-list", Success),
+        ("doctor", "doctor runbook", "--runbook RCH-R000", Failure),
+        ("agents status", "agents list", "", Success),
+        ("web", "web", "--no-open", Failure),
+        ("workers init", "workers init", "--yes", Failure),
+        ("workers discover", "workers discover", "--add", Failure),
+        (
+            "fleet deploy",
+            "fleet deploy",
+            "--worker fixture-worker,missing --dry-run",
+            Failure,
+        ),
+        (
+            "fleet drain",
+            "fleet drain",
+            "fixture-worker,missing --timeout 0",
+            Failure,
+        ),
+        (
+            "fleet drain",
+            "fleet drain",
+            "fixture-worker --all --timeout 0",
+            Failure,
+        ),
+        ("completions install", "completions install", "", Failure),
     ] {
-        cases.push((path, ApiResponseEnvelope { command, args: Some(args), outcome }));
+        cases.push((
+            path,
+            ApiResponseEnvelope {
+                command,
+                args: Some(args),
+                outcome,
+            },
+        ));
     }
     let mut failures = Vec::new();
     for (path, contract) in cases {
@@ -5381,7 +5755,10 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             ApiResponseEnvelope { args: None, .. } | InteractiveOnly => continue,
             ApiResponseEnvelope { args: Some(a), .. } | DocumentedCustomEnvelope(a) => a,
         };
-        let args = path.split_whitespace().chain(extra.split_whitespace()).collect::<Vec<_>>();
+        let args = path
+            .split_whitespace()
+            .chain(extra.split_whitespace())
+            .collect::<Vec<_>>();
         let schema = if groups.contains(args[0]) && matches!(contract, ApiResponseEnvelope { .. }) {
             let mut query = vec!["--schema"];
             query.extend_from_slice(&args);
@@ -5404,28 +5781,38 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             let output = cmd.args(&args).output().unwrap();
             let stdout = String::from_utf8(output.stdout).unwrap();
             let parsed = if format == "toon" && matches!(contract, ApiResponseEnvelope { .. }) {
-                (!stdout.trim_start().starts_with('{'))
-                    .then(|| toon_rust::toon_to_json(&stdout).ok())
-                    .flatten()
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                decode_toon(&stdout)
             } else {
                 serde_json::from_str(&stdout).ok()
             };
             let doc = parsed.as_ref().unwrap_or(&Value::Null);
             let (valid, exit_ok) = match contract {
-                ApiResponseEnvelope { command, outcome, .. } => {
+                ApiResponseEnvelope {
+                    command, outcome, ..
+                } => {
                     let exit_ok = match outcome {
                         Outcome::Success => output.status.success() && doc["success"] == true,
-                        Outcome::Failure => output.status.code() == Some(1) && doc["success"] == false,
-                        Outcome::Report => matches!(output.status.code(), Some(0..=2)),
+                        Outcome::Failure => {
+                            output.status.code() == Some(1) && doc["success"] == false
+                        }
+                        Outcome::Report => match output.status.code() {
+                            Some(0) => doc["success"] == true,
+                            Some(1) => doc["success"] == false,
+                            Some(2) => path == "check" && doc["success"] == true,
+                            _ => false,
+                        },
                     };
                     (valid_envelope(doc, command), exit_ok)
                 }
                 DocumentedCustomEnvelope(_) => (
                     match path {
-                        "dashboard" => doc["schema_version"] == 2 && doc.get("api_version").is_none(),
+                        "dashboard" => {
+                            doc["schema_version"] == 2 && doc.get("api_version").is_none()
+                        }
                         "exec" => stdout == "passthrough",
-                        "completions generate" => stdout.contains("complete") && stdout.contains("rch"),
+                        "completions generate" => {
+                            stdout.contains("complete") && stdout.contains("rch")
+                        }
                         _ => unreachable!(),
                     },
                     output.status.success(),
@@ -5433,11 +5820,14 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
                 InteractiveOnly => unreachable!(),
             };
             let schema_error = schema.as_ref().and_then(|v| v.validate(doc).err());
-            eprintln!("{}", json!({
-                "subcommand": args.join(" "), "format": format, "exit_code": output.status.code(),
-                "envelope_valid":valid, "schema_valid":schema.as_ref().map(|_| schema_error.is_none()),
-                "elapsed_ms":start.elapsed().as_millis(),
-            }));
+            eprintln!(
+                "{}",
+                json!({
+                    "subcommand": args.join(" "), "format": format, "exit_code": output.status.code(),
+                    "envelope_valid":valid, "schema_valid":schema.as_ref().map(|_| schema_error.is_none()),
+                    "elapsed_ms":start.elapsed().as_millis(),
+                })
+            );
             if !valid || !exit_ok || schema_error.is_some() {
                 failures.push(format!(
                     "{args:?} {format} exit={} schema={schema_error:?} stdout={:.320} stderr={:.320}",
@@ -5631,32 +6021,6 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         );
         serde_json::from_slice(&out.stdout).unwrap()
     };
-
-    fn normalize_toon_integral_floats(value: &mut Value) {
-        match value {
-            Value::Number(num) => {
-                if let Some(f) = num.as_f64()
-                    && f.is_finite()
-                    && f >= 0.0
-                    && f.fract() == 0.0
-                    && f <= u64::MAX as f64
-                {
-                    *value = Value::from(f as u64);
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    normalize_toon_integral_floats(item);
-                }
-            }
-            Value::Object(map) => {
-                for val in map.values_mut() {
-                    normalize_toon_integral_floats(val);
-                }
-            }
-            _ => {}
-        }
-    }
 
     let parse_toon = |out: &std::process::Output| -> Value {
         assert!(

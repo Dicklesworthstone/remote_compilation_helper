@@ -235,7 +235,7 @@ or the word `Killed` alone:
 
 | Diagnostic | Meaning and next observation |
 |---|---|
-| `RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY` | The initializer exhausted its five-second metadata-lock wait; `elapsed_ms` and `lock` identify that wait. This uses status 76 and admits no source grant. |
+| `RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY` | The initializer timed out before acquiring a source grant (status 76). Check `elapsed_ms` and `lock`. Updated clients and workers allow nine seconds on the first attempt within the same 15-second controller deadline. Overlap retries share their five-second deadline. Older clients or workers keep the five-second lock wait. These budgets scale with `RCH_TIMING_SCALE`. |
 | `RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED` | The named topology or initialization stage failed before source or execution intent. The exact admitted journal recorded the phase; retry still requires acknowledged daemon release and its exact terminal receipt. |
 | `RCH_SOURCE_SETTLEMENT_LOCK_BUSY` | Recovery could not drain the named activity or metadata lock within its bounded wait. Retain the journal and retry after the owning activity resolves. |
 | `RCH_SOURCE_CANCELLATION_FENCE` | An explicit same-token fence or an overlapping active cancelling owner caused refusal. Use the reported identity/record to find its owning journal. |

@@ -72,7 +72,11 @@ pub async fn init_wizard(yes: bool, skip_test: bool, ctx: &OutputContext) -> Res
         "{}",
         style.highlight("Step 2/8: Discover potential workers")
     );
-    workers_discover(true, false, yes, ctx).await?;
+    if yes {
+        ctx.info("Using configured workers only.");
+    } else {
+        workers_discover(false, false, false, ctx).await?;
+    }
     println!();
 
     // Step 3: Add discovered workers
@@ -87,9 +91,8 @@ pub async fn init_wizard(yes: bool, skip_test: bool, ctx: &OutputContext) -> Res
         if add_workers {
             workers_discover(false, true, false, ctx).await?;
         }
-    } else {
-        workers_discover(false, true, true, ctx).await?;
     }
+    require_configured_workers()?;
     println!();
 
     // Step 4: Probe worker connectivity
@@ -218,25 +221,9 @@ async fn unattended_setup(skip_test: bool) -> Result<InitResult> {
     };
 
     record(config_init(ctx, false, true))?;
-    // The simple config template enables an example host. Never probe or
-    // deploy to that address on an unattended first run or a retry.
-    let workers = super::load_workers_from_config()?;
-    if workers.is_empty()
-        || workers
-            .iter()
-            .any(|worker| worker.id.as_str() == "worker1" && worker.host == "192.168.1.100")
-    {
-        return Err(ApiError::new(
-            ErrorCode::ConfigInvalidWorker,
-            "Unattended setup requires an enabled worker and no enabled example worker.",
-        )
-        .with_remediation([
-            "Edit workers.toml to replace the example with your own worker, then rerun rch init --yes.",
-        ])
-        .into());
-    }
-    record(workers_discover(true, false, true, ctx).await)?;
-    record(workers_discover(false, true, true, ctx).await)?;
+    require_configured_workers()?;
+    // Only operate on the configured fleet. Unattended setup must never
+    // promote SSH aliases into deployment targets without a selection.
     record(workers_probe(None, true, None, None, ctx).await)?;
     record(workers_deploy_binary(None, true, false, false, ctx).await)?;
     record(workers_sync_toolchain(None, true, false, ctx).await)?;
@@ -251,6 +238,26 @@ async fn unattended_setup(skip_test: bool) -> Result<InitResult> {
         record(hook::hook_test(ctx).await)?;
     }
     Ok(InitResult { skip_test, steps })
+}
+
+fn require_configured_workers() -> Result<()> {
+    // Older releases wrote an enabled example to workers.toml.
+    let workers = super::load_workers_from_config()?;
+    if workers.is_empty()
+        || workers
+            .iter()
+            .any(|worker| worker.id.as_str() == "worker1" && worker.host == "192.168.1.100")
+    {
+        return Err(ApiError::new(
+            ErrorCode::ConfigInvalidWorker,
+            "Setup requires an enabled worker and no enabled example worker.",
+        )
+        .with_remediation([
+            "Configure a worker with rch workers init or replace the example in workers.toml, then rerun rch init.",
+        ])
+        .into());
+    }
+    Ok(())
 }
 
 fn read_step(output: &OutputBuffer, result: Result<()>) -> Result<InitStep> {
@@ -327,7 +334,15 @@ mod tests {
         );
         assert!(!dir.join("config.toml").exists());
         assert!(!dir.join("workers.toml").exists());
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if attempt == 1 {
+                // Older templates enabled this example by default.
+                std::fs::write(
+                    dir.join("workers.toml"),
+                    "[[workers]]\nid='worker1'\nhost='192.168.1.100'\nenabled=true\n",
+                )
+                .unwrap();
+            }
             let error = init_wizard(true, true, &ctx).await.unwrap_err();
             assert_eq!(
                 error.downcast_ref::<ApiError>().unwrap().code,
@@ -359,6 +374,11 @@ mod tests {
                 json = toon_rust::toon_to_json(&json).unwrap();
             }
             let decoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let schema = crate::envelope_schema("init", None).unwrap();
+            jsonschema::validator_for(&schema)
+                .unwrap()
+                .validate(&decoded)
+                .unwrap();
             assert_eq!(decoded["command"], "init");
             let step = &decoded["data"]["steps"][0];
             assert_eq!(step["command"], "config init");

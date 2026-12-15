@@ -2,8 +2,9 @@
 
 `rabs-cargo --worker PROFILE.json -- build --workspace` connects ordinary
 Cargo workspace builds to RABS's existing canonical worker path. The same path
-supports `check`, `clippy`, `doc`, `test`, `run`, and `bench`, with Cargo selecting the
-requested libraries, binaries, examples and test or benchmark executables.
+supports `check`, `clippy`, `doc`, `test`, `nextest run`, `run`, and `bench`.
+Cargo selects the requested libraries, binaries, examples and test or
+benchmark executables.
 `test --no-run` and `bench --no-run` compile without running those executables.
 Execution commands run on the selected worker and return Cargo's final exit status:
 
@@ -70,9 +71,8 @@ cargo rabs --rabs-canonical WORKER.json -- build --bin application
 cargo rabs --rabs-recover /absolute/cargo-OPERATION
 ```
 
-For an installation alongside the legacy launcher, add a separate `--root`
-to `cargo install` and put that root's `bin` directory first on `PATH`.
-Cargo's `--force` option explicitly replaces an existing executable instead.
+To keep an older installation intact, add a separate `--root` to `cargo install`
+and put that root's `bin` directory first on `PATH`.
 
 This source installation requires the matching native helpers. Ordinary local
 Cargo uses `rch-wkr`, selected by `CARGO_RABS_WORKER`, physical sibling or `PATH`;
@@ -121,8 +121,9 @@ input option before the Cargo command. Arguments after Cargo's program/test
 operation identity. It never submits another build. The standalone
 `rabs-recover` command continues to default to inspection.
 
-`install.sh --with-rabs` uses the native `rabs-install` operator for source,
-downloaded release, and offline archive installations. It validates all nine
+On GNU/Linux x86_64 and aarch64, `./install.sh --with-rabs` uses the native
+`rabs-install` operator for source builds, downloaded releases and offline
+archives. It validates all nine
 native tools, including the installer, and copies them into a private
 generation, checks that they launch, and activates them with one symlink switch.
 The previous generation remains available. Final installation checks use that
@@ -134,12 +135,12 @@ The installer can also be used directly against a completed split-profile build
 or an authenticated, extracted bundle:
 
 ```sh
-cargo build --locked --profile wrapper-release -p rabs-cli \
+rch exec -- cargo build --locked --profile wrapper-release -p rabs-cli \
   --features installer --bin rabs-install
 
-target/wrapper-release/rabs-install --from-build /absolute/target \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-install" --from-build /absolute/target \
   --bin-dir /absolute/bin --probe
-target/wrapper-release/rabs-install --from-bundle /absolute/bundle \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-install" --from-bundle /absolute/bundle \
   --bin-dir /absolute/bin --verify
 ```
 
@@ -159,7 +160,7 @@ source checkout or the original archive.
 
 Source-verified packaging (`--package --require-source`), retained transfer
 images (`--from-image`), and SSH fleet deployment/verification (`--ssh`) are
-owned directly by the native Rust `rabs-install` executable with zero Python.
+owned directly by the native Rust `rabs-install` executable.
 Installing the frontend does not establish a fleet rollout, compiler-cache hit
 or performance result.
 
@@ -185,23 +186,23 @@ worker modes support explicitly closed or captured file input for executing
 Build it from the same checkout as the native driver:
 
 ```sh
-cargo build --locked --profile wrapper-release -p rabs-cli --bin rabs-cargo
+rch exec -- cargo build --locked --profile wrapper-release -p rabs-cli --bin rabs-cargo
 
-target/wrapper-release/rabs-cargo --worker WORKER.json \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-cargo" --worker WORKER.json \
   --rabsd /absolute/path/to/rabsd -- build --workspace
 
-target/wrapper-release/rabs-cargo --worker WORKER.json \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-cargo" --worker WORKER.json \
   --rabsd /absolute/path/to/rabsd --stdin-file fixtures/request.bin \
   -- run --bin application
 
-target/wrapper-release/rabs-cargo --remote REMOTE.json \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-cargo" --remote REMOTE.json \
   --rabsd /absolute/path/to/rabsd --stdin closed -- run --bin application
 
-target/wrapper-release/rabs-cargo --remote REMOTE.json \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-cargo" --remote REMOTE.json \
   --rabsd /absolute/path/to/rabsd --stdin-file fixtures/request.json \
   -- run --bin application -- --mode batch
 
-target/wrapper-release/rabs-cargo --local LOCAL.json \
+"${CARGO_TARGET_DIR:-target}/wrapper-release/rabs-cargo" --local LOCAL.json \
   --rabsd /absolute/path/to/rabsd -- check --workspace --all-targets
 ```
 
@@ -235,7 +236,9 @@ executables, build-script outputs and documentation remain deliverable.
 Multiple targets also work with `check`, `clippy`, `doc`, `test` and `bench`;
 executing tests or benchmarks still requires a worker able to run their target
 executables. `run` and `nextest run` retain their single-target restriction.
-Custom JSON target specifications and the `host-tuple` alias remain unsupported.
+Custom JSON target specifications are unsupported. Direct worker profiles
+require an explicit Linux triple when selecting a target. Local profiles
+can also select `host-tuple`.
 
 ### Run nextest with captured inputs
 
@@ -449,9 +452,9 @@ start a local fallback or another build. Remote profiles may use a private
 An explicit existing `output_destination` is refused.
 
 This executable can also be installed independently with
-`cargo install --locked --path rabs-cli --bin rabs-cargo`; select the matching
-driver explicitly when it is installed elsewhere. This source-build command
-does not establish that a published release bundle contains the executable.
+`cargo install --locked --path rabs-cli --profile wrapper-release --bin rabs-cargo`.
+Select the matching driver explicitly when it is installed elsewhere. Check
+the release bundle separately for the executable.
 
 ### Direct workers and durable worker-pool jobs
 
@@ -1370,7 +1373,9 @@ broader dependency or workspace action-cache serving.
 
 ## Supported command contract
 
-The first command must be `build`, `check`, `clippy`, `doc`, `test`, `run`, or `bench`. For example:
+The first command must be `build`, `check`, `clippy`, `doc`, `test`, `nextest run`,
+`run` or `bench`. [Nextest](#run-nextest-with-captured-inputs) has separate
+runner and compilation profile options.
 
 ```sh
 cargo rabs --rabs-canonical PROFILE.json -- build --workspace
@@ -1381,6 +1386,7 @@ cargo rabs --rabs-canonical PROFILE.json -- test --workspace --no-run
 cargo rabs --rabs-canonical PROFILE.json -- test --workspace --no-fail-fast
 cargo rabs --rabs-canonical PROFILE.json -- test --test integration selected::case -- --exact --nocapture
 cargo rabs --rabs-canonical PROFILE.json -- test --doc
+cargo rabs --rabs-canonical PROFILE.json -- nextest run --workspace --test-threads 1
 cargo rabs --rabs-canonical PROFILE.json -- build -p app --bin app --release
 cargo rabs --rabs-canonical PROFILE.json -- build --workspace --profile production
 cargo rabs --rabs-canonical PROFILE.json -- test --profile ci --no-run
@@ -1391,7 +1397,7 @@ cargo rabs --rabs-canonical PROFILE.json -- bench --bench measured selected -- -
 ```
 
 `--profile NAME` and `--profile=NAME` select a captured manifest or configuration
-profile for all seven supported commands. Supply one profile, without
+profile for the seven standard Cargo commands. Supply one profile, without
 `--release` or `-r`. Names are 1–64 ASCII letters, digits, underscores or hyphens,
 starting with a letter or digit. The launcher preserves the exact arguments and
 lets Cargo resolve the profile. Warm target reuse keeps debug, release and named
@@ -1606,14 +1612,14 @@ readiness.
 
 ## Validation and remaining work
 
-The legacy scripted launcher (`scripts/cargo-rabs`) and its Python test script are
-**retired** under RULE 0.75 (Rust-only). Use the native Rust `rabs-cli` executables
-(`cargo-rabs`, `rabs-cargo`, `rabs-recover`, `rabs-install`) and their Rust tests.
+The scripted launcher and its tests are **retired**. Use the native Rust
+[`rabs-cli` executables](../rabs-cli/Cargo.toml) and their
+[Rust integration tests](../rabs-cli/tests/cargo.rs).
 Separate Rust tests call the actual source preparation API and cover exclusive paths,
 old-checkout independence, malformed specs and recovery refusal.
 
 ```sh
-rch exec -- cargo test -p rabs-cli --locked
+rch exec -- cargo test -p rabs-cli --features installer --locked
 rch exec -- cargo test -p rabsd --bin rabsd worker_exec::prepared_build --locked
 rch exec -- cargo test -p rabsd --test cargo_vendor_prepare registry:: --locked
 rch exec -- cargo test -p rabs-sandbox --lib cargo_home --locked
@@ -1877,7 +1883,9 @@ For an already vendored project, save this profile with your actual absolute pat
 rabsd --canonical-compile-local ./canonical-compile.json
 ```
 
-`command` is `check` by default, `build`, `clippy`, `doc`, `test`, `run` or `bench`.
+`command` defaults to `check`. Other choices are `build`, `clippy`, `doc`,
+`test`, `nextest`, `run` and `bench`. For `nextest`, see the
+[runner and concurrency controls](#run-nextest-with-captured-inputs).
 The profile and native entry point
 replace `canonical-check-local-v1` and `--canonical-check-local`; install matching
 tools and update saved local profiles. `manifest` defaults to `Cargo.toml`, `jobs`
@@ -1936,9 +1944,8 @@ into a private Cargo home. It does not inherit that cache's user configuration,
 credentials or unrelated expanded sources. The source, toolchain, state,
 operation and optional Cargo-cache roots must be disjoint ordinary absolute
 directories. The wrapper must be an ordinary executable outside the captured
-source and mutable state/operation roots. Commands other than `check`, `build`,
-`clippy`, `doc`, `test`, `run` and `bench` and arbitrary mount declarations are not
-profile fields.
+source and mutable state/operation roots. The profile rejects arbitrary mount
+declarations and commands outside the list above.
 
 An optional `env` object supplies literal application inputs, for example
 `"env": {"APP_VERSION": "2026.10", "SQLX_OFFLINE": "true"}`. The driver gives
@@ -3090,9 +3097,10 @@ once for each newly admitted operation; its outcome is not cached. Run and
 executing Bench return diagnostics and status without publishing an artifact
 destination. Planning still uses closed stdin independently of execution.
 
-Use these native `rabsd` entry points for the explicit stdin policy. The legacy
-`cargo rabs` launcher retains its existing profile whitelist and remote Run/Bench
-restriction. No live stdin stream is forwarded by the remote protocol.
+The native `cargo rabs` launcher accepts `--rabs-stdin closed` or
+`--rabs-stdin-file RELATIVE` before the Cargo command. These options override
+the saved policy for that invocation. The remote protocol never forwards a
+live stdin stream.
 
 #### Run with a captured input file
 
@@ -3914,14 +3922,16 @@ cargo rabs --rabs-canonical-remote ./remote-cargo.json -- check --workspace
 cargo rabs --rabs-canonical-remote ./remote-cargo.json -- build -p app --release
 cargo rabs --rabs-canonical-remote ./remote-cargo.json -- test -p app -- --test-threads=1
 cargo rabs --rabs-canonical-remote ./remote-cargo.json -- bench --no-run
+cargo rabs --rabs-canonical-remote ./remote-cargo.json --rabs-stdin closed -- run --bin app
+cargo rabs --rabs-canonical-remote ./remote-cargo.json --rabs-stdin closed -- bench --bench throughput
 ```
 
-Check, Build, Clippy, Doc, Test and nonexecuting Bench use the canonical Cargo
-selection parser, including package, target, feature and profile choices.
-Clippy requires the captured Clippy tools; Doc and executing doctests require
-the captured rustdoc executable. The legacy Cargo frontend still refuses Run and
-Bench without `--no-run` before dispatch. Use the native profile entry point with
-explicit closed stdin for those commands.
+The launcher uses the canonical Cargo selection parser for package, target,
+feature and profile choices. Clippy requires the captured Clippy tools.
+Doc and executing doctests require the captured rustdoc executable.
+Remote Run and executing Bench require explicit closed stdin or a
+[captured input file](#run-with-a-captured-input-file). Set the policy in the
+profile or supply it on the command line.
 
 The command line replaces any saved `settings.command` and
 `settings.selection`; other settings remain in effect. With no Cargo command,
@@ -4529,10 +4539,10 @@ read-only control/source mounts, retained state and output ownership, and the re
 socket's refusal of generic daemon capabilities while joining an open session:
 
 ```sh
-cargo test -p rabsd --lib coord::canonical_local --locked
-cargo test -p rabsd --test canonical_check_local --locked
-cargo test -p rabs-sandbox --lib cargo_check --locked
-cargo test -p rabs-sandbox --test cargo_check --locked -- --nocapture
+rch exec -- cargo test -p rabsd --lib coord::canonical_local --locked
+rch exec -- cargo test -p rabsd --test canonical_check_local --locked
+rch exec -- cargo test -p rabs-sandbox --lib cargo_check --locked
+rch exec -- cargo test -p rabs-sandbox --test cargo_check --locked -- --nocapture
 ```
 
 The sandbox Cargo tests invoke the actual installed nightly Cargo, rustc and Clippy.
@@ -4865,8 +4875,8 @@ that native execution, cache reuse or a performance target has been qualified.
 ### Select local Cargo units from the Cargo command line
 
 The installed `cargo-rabs` launcher accepts the same local profile and turns
-ordinary Build, Check, Clippy, Doc, Test, Run and Bench selectors into the native
-driver's typed command and selection:
+ordinary Build, Check, Clippy, Doc, Test, Nextest, Run and Bench selectors into
+the native driver's typed command and selection.
 
 ```sh
 cargo rabs --rabs-canonical-local ./canonical-compile.json -- check
@@ -4932,18 +4942,19 @@ compilation from the same selection. Run resolves its one executable target
 through captured Cargo metadata/package identity and plans that target as a
 Build, then invokes the original Run command. It requires a captured nightly
 Cargo with unit-graph support and derives the worker-only cache policy from the
-Test, Clippy, Doc, Run or Bench command or required build-script/procedural-macro units
-before exposing the cache endpoint. Selecting
+Test, Nextest, Clippy, Doc, Run or Bench command or required build-script or
+procedural-macro units before exposing the cache endpoint. Selecting
 a different target or feature set can therefore retain local metadata caching
 when those executors are inactive. Source
 preparation still captures the locked graph; these selectors do not narrow the
 approved source boundary or replace the isolated generated-input admission checks.
 
-This mode accepts `check`, `build`, `clippy`, `test`, `run` and `bench`. Arbitrary
-subcommands are not admitted. `build --tests` and `build --benches` compile only;
-`test --no-run` and `bench --no-run` also compile without executing their harnesses.
-Ordinary Test, doctest, Run and Bench bodies run on every request, even when their
-compiled inputs are fresh. Program arguments, filters and harness arguments are
+See [Nextest](#run-nextest-with-captured-inputs) for its captured runner and
+concurrency requirements. `build --tests`, `build --benches`, `test --no-run`,
+`nextest run --no-run` and `bench --no-run` compile without running test bodies.
+Ordinary Test, Nextest, doctest, Run and Bench bodies run on every execution
+request, even when their compiled inputs are fresh. Program arguments, filters
+and harness arguments are
 retained as separate typed fields; the driver appends the runtime tail after
 its own Cargo options. No argument after
 that separator can become a Cargo configuration or planning option.
@@ -4967,8 +4978,14 @@ from the profile. Release-policy configuration remains native and mandatory.
 No ordinary daemon is started, and a setup/native failure does not retry through
 Cargo, RCH or a weaker namespace.
 
-`scripts/tests/test_cargo_rabs_local.py` exercises this launcher handoff with an
-explicit executable driver fixture, including literal selections, retained
-permissions, process identity, raw streams, exit signals and refusal paths.
-Those tests establish the frontend contract. The real Cargo/compiler/cache
-qualification still requires the native integration tests above.
+On Linux, [the Rust launcher tests](../rabs-cli/tests/cargo.rs) exercise
+`cargo-rabs` and `rabs-cargo` with a subprocess driver fixture. They check
+literal selections, retained profile permissions, process identity, raw streams,
+exit signals and refusal paths. Run them from the workspace root.
+
+```sh
+rch exec -- cargo test --locked -p rabs-cli --test cargo
+```
+
+Compiler execution and cache reuse still require the native integration
+tests above.
