@@ -8,7 +8,7 @@ use crate::disk_pressure::{
 use crate::headroom::{
     FootprintBook, cold_build_footprint_gib, family_footprint_key, footprint_key,
     footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
-    unscoped_family_footprint_key, warm_footprint_key,
+    unclassified_footprint_command, unscoped_family_footprint_key, warm_footprint_key,
 };
 use crate::workers::{WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1256,6 +1256,9 @@ impl BuildHistory {
     /// Exact successful empty-baseline output can establish a small requirement.
     /// Broader families, warmed runs and legacy df deltas may raise the cold
     /// prior, never lower it without a separate retained-pool condition.
+    /// An unclassified job measured under its exact command is funded from
+    /// that history, never below the cold prior: its family pools unrelated
+    /// jobs.
     pub(crate) fn learned_footprint_gib(&self, project_id: &str, command: &str) -> Option<f64> {
         let now = Utc::now().timestamp();
         let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
@@ -1270,9 +1273,19 @@ impl BuildHistory {
     ) -> Option<f64> {
         let cold = cold_build_footprint_gib(command).unwrap_or(16.0);
         let exact_key = footprint_key(project_id, command);
+        let exact = book.admission_estimate_gib(&exact_key, now, cold);
+        if exact.is_some() && unclassified_footprint_command(command) {
+            // An unclassified job's family, like the legacy per-kind book,
+            // pools every unclassified job of the project, so its high-water
+            // is the largest of them, not this one. The job's own samples fund
+            // it even when none is complete, never below the cold prior. A job
+            // that builds into rch's warm target can still understate a cold
+            // placement: the worker stops it at this budget, and that stop's
+            // growth becomes the job's next, larger sample.
+            return exact;
+        }
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
-        let exact = book.admission_estimate_gib(&exact_key, now, cold);
         let estimate = exact
             .filter(|_| book.has_complete_observation(&exact_key, now))
             .or_else(|| {
@@ -5440,6 +5453,88 @@ mod tests {
             true,
         );
         assert_eq!(budget(&wide).max_growth_bytes, 4 * GIB);
+    }
+
+    #[tokio::test]
+    async fn unclassified_job_rows_are_funded_from_their_own_incomplete_history() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        // Seeded from `rch footprints show mtdt-gate-of-record-2d110dc5`
+        // (bead mt-wqli70). Each gate row is a `rch exec --job` script, so all
+        // narrow rows share one "other" family, whose 57 GiB high-water came
+        // from one large test row. No row had a complete exact sample, so
+        // every narrow row asked for the family's 72 GiB, a 15 GiB build too.
+        let project = "mtdt-gate-of-record-2d110dc5";
+        let row = |name: &str, args: &str| {
+            format!(
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh \
+                 scratch/gate-of-record/20261213T054445 {name} {args}"
+            )
+        };
+        let binary = row("mtdt_binary_build", "binary -j 3");
+        let fmt = row("cargo_fmt_check", "fmt -j 1");
+        let small_test = row("cargo_test_01", "cargo -j 3 test -p mtdt-cache");
+        let large_test = row("cargo_test_13", "cargo -j 3 test -p mtdt-omr-ontology");
+        let unseen = row("cargo_test_05", "cargo -j 3 test -p mtdt-lens");
+        let expired = row("cargo_test_09", "cargo -j 3 test -p mtdt-vcs");
+        let cargo = "cargo test -p mtdt-cli --test section18_cli_doors".to_owned();
+        let family = family_footprint_key(project, &binary);
+        for command in [&binary, &fmt, &small_test, &large_test, &unseen, &expired] {
+            assert!(unclassified_footprint_command(command), "{command}");
+            assert_eq!(family_footprint_key(project, command), family, "{command}");
+        }
+        assert!(!unclassified_footprint_command(&cargo));
+
+        let history = Arc::new(BuildHistory::new(20));
+        let now = Utc::now().timestamp();
+        {
+            let mut book = history.footprints.lock().unwrap();
+            for growth in [5.2, 14.0, 57.0, 20.3] {
+                book.record(&family, growth, now - 3600, false);
+            }
+            book.record(&family_footprint_key(project, &cargo), 57.0, now - 3600, false);
+            for (command, samples) in [
+                (&binary, &[3.2, 15.0, 4.0][..]),
+                (&fmt, &[5.2][..]),
+                (&small_test, &[12.0, 20.0][..]),
+                (&large_test, &[57.0, 1.0][..]),
+                (&cargo, &[2.0][..]),
+            ] {
+                for &growth in samples {
+                    book.record(&footprint_key(project, command), growth, now - 60, false);
+                }
+            }
+            // Past the retention window, this is no longer the row's history.
+            let stale = now - 31 * 24 * 60 * 60;
+            book.record(&footprint_key(project, &expired), 5.0, stale, false);
+        }
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let ask = |command: &str| {
+            let mut request = warm_test_request(project, command);
+            request.job_mode = true;
+            selector.build_disk_budget(&request).unwrap().max_growth_bytes / GIB
+        };
+        // Its own 15 GiB high-water, floored at the 16 GiB job prior, + 25%.
+        assert_eq!(history.learned_footprint_gib(project, &binary), Some(16.0));
+        assert_eq!(ask(&binary), 20, "not the family's 72 GiB");
+        assert_eq!(ask(&fmt), 20);
+        // Above the prior, the row's own high-water sets its ask.
+        assert_eq!(ask(&small_test), 25);
+        // The row that set the family's mark keeps its own large budget.
+        assert_eq!(ask(&large_test), 72);
+        // Without a valid sample of its own, a row still takes the family's.
+        assert_eq!(ask(&unseen), 72);
+        assert_eq!(ask(&expired), 72);
+        // A classified Cargo command keeps the warm-pool rule: an incomplete
+        // exact sample is only a lower bound under its family's high-water.
+        assert_eq!(ask(&cargo), 72);
+        // `rch footprints show --command` reports what admission asks.
+        let snapshot = history.footprint_snapshot(project, Some(&binary));
+        assert_eq!(snapshot.learned_gib, Some(16.0));
+        assert_eq!(snapshot.growth_budget_gib, Some(20));
     }
 
     #[tokio::test]

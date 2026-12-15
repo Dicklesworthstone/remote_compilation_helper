@@ -467,6 +467,15 @@ pub fn family_footprint_key(project_id: &str, command: &str) -> String {
     .expect("string tuple serializes")
 }
 
+/// The classifier cannot see inside an unclassified command: a script that
+/// `rch exec --job` offloads, or an isolated-source `cargo fmt --check`. All
+/// of a project's unclassified commands share one "other" family per scope,
+/// so that family's high-water belongs to the project's largest such job, and
+/// it is no evidence about this one once this one has been measured.
+pub(crate) fn unclassified_footprint_command(command: &str) -> bool {
+    rch_common::classify_command(command).kind.is_none()
+}
+
 /// Version 4's two scopes contain attributed measurements, but raw flag
 /// matching could put a wide command in either bucket. Wide work retains both
 /// high-water marks; neither bucket establishes a new narrow command's cost.
