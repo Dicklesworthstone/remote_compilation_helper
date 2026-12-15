@@ -98,6 +98,7 @@ INSTALL_DIR="${RCH_INSTALL_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${RCH_CONFIG_DIR:-$HOME/.config/rch}"
 SOCKET_PATH="$(resolve_default_socket_path)"
 LOCK_FILE="/tmp/rch-install.lock"
+LOCK_ACQUIRED=false
 RUNTIME_DIR="${RCH_RUNTIME_DIR:-}"
 
 # Binaries
@@ -441,11 +442,15 @@ acquire_lock() {
         rm -f "$LOCK_FILE"
     fi
     echo $$ > "$LOCK_FILE"
+    LOCK_ACQUIRED=true
     trap cleanup_lock EXIT
 }
 
 cleanup_lock() {
-    rm -f "$LOCK_FILE"
+    if [[ "$LOCK_ACQUIRED" == true && -f "$LOCK_FILE" && "$(cat "$LOCK_FILE")" == "$$" ]]; then
+        rm -f "$LOCK_FILE"
+        LOCK_ACQUIRED=false
+    fi
 }
 
 # ============================================================================
@@ -2874,7 +2879,7 @@ setup_shell_completions() {
             ;;
         *)
             info "Unknown shell ($current_shell), skipping completion setup"
-            info "Run 'rch completions install <shell>' manually to set up completions"
+            info "Run 'rch completions install bash' for Bash, or replace bash with zsh or fish"
             ;;
     esac
 }
@@ -3436,6 +3441,7 @@ Options:
   --verify-only        Verify existing installation
   --install-service    Enable background service without prompting
   --no-service         Skip systemd/launchd service setup
+  --skip-daemon        Stage a fresh install without service setup, daemon restart, fleet sync or doctor
   --skip-skill         Leave the Claude/Codex rch skill untouched (same as RCH_SKIP_SKILL=1)
   --uninstall          Remove RCH installation
   --no-gum             Disable Gum UI (use ANSI fallback)
@@ -3500,6 +3506,7 @@ main() {
     VERIFY_ONLY="false"
     EASY_MODE="false"
     NO_SERVICE="false"
+    SKIP_DAEMON="false"
     INSTALL_SERVICE="false"
     ENABLE_SERVICE="true"
     YES="false"
@@ -3552,6 +3559,11 @@ main() {
                 NO_SERVICE="true"
                 shift
                 ;;
+            --skip-daemon)
+                SKIP_DAEMON="true"
+                NO_SERVICE="true"
+                shift
+                ;;
             --skip-skill)
                 SKIP_SKILL="true"
                 shift
@@ -3579,6 +3591,15 @@ main() {
                 ;;
         esac
     done
+
+    if [[ "$SKIP_DAEMON" == true ]]; then
+        # Staging must never replace a client that still needs to drain its
+        # daemon, or deploy workers against a daemon we did not upgrade.
+        if [[ "$INSTALL_SERVICE" == true || -e "$INSTALL_DIR/$HOOK_BIN" ||
+              -e "$INSTALL_DIR/$DAEMON_BIN" || -S "$SOCKET_PATH" ]]; then
+            die "--skip-daemon requires a fresh installation without an active daemon or --install-service"
+        fi
+    fi
 
     # Setup UI
     setup_ui
@@ -3649,16 +3670,20 @@ main() {
 
     setup_path
     configure_dispatcher_shim
-    install_dispatcher_shim_watchdog
+    if [[ "$SKIP_DAEMON" != true ]]; then
+        install_dispatcher_shim_watchdog
+    fi
     setup_shell_completions
     verify_installation
 
     # Easy mode extras
     if [[ "$EASY_MODE" == "true" ]]; then
         detect_agents
-        restart_daemon_if_needed || die "Daemon upgrade is unconfirmed; installation stopped before worker sync"
-        harmonize_workers
-        run_doctor
+        if [[ "$SKIP_DAEMON" != true ]]; then
+            restart_daemon_if_needed || die "Daemon upgrade is unconfirmed; installation stopped before worker sync"
+            harmonize_workers
+            run_doctor
+        fi
     fi
 
     print_summary

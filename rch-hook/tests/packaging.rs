@@ -83,7 +83,12 @@ fn assert_isolated_wrappers(calls: &[Vec<String>], frontend_expected: bool) {
                 "Cargo feature graphs must stay separate"
             );
             assert_eq!(options(call, "--bin"), [binary]);
-            assert_eq!(options(call, "--profile"), ["wrapper-release"]);
+            let profile = if binary == "rch-hook" {
+                "hook-release"
+            } else {
+                "wrapper-release"
+            };
+            assert_eq!(options(call, "--profile"), [profile]);
             assert!(call.iter().any(|arg| arg == "--locked"));
         }
     }
@@ -157,7 +162,7 @@ printf 'preflight complete\n' > "$RCH_INSTALL_DIR/publication-allowed"
 }
 
 #[test]
-fn source_install_requires_the_frontend_from_the_current_wrapper_profile() {
+fn source_install_requires_the_frontend_from_the_current_hook_profile() {
     for frontend_present in [false, true] {
         let root = fixture();
         let project = root.join("project with spaces");
@@ -186,6 +191,7 @@ fn source_install_requires_the_frontend_from_the_current_wrapper_profile() {
         }
         // An old output from another profile cannot fill a missing frontend.
         executable(&target.join("release/rch-hook"), "old output");
+        executable(&target.join("wrapper-release/rch-hook"), "old wrapper");
         let source_build = format!(
             r#"
 source "$1"
@@ -219,10 +225,7 @@ build_from_source
                 !root.join("installation-calls").exists(),
                 "missing frontend must stop all installation"
             );
-            executable(
-                &target.join("wrapper-release/rch-hook"),
-                "#!/bin/sh\nexit 0\n",
-            );
+            executable(&target.join("hook-release/rch-hook"), "#!/bin/sh\nexit 0\n");
             let accepted = installer(&root, &source_build);
             assert!(accepted.status.success(), "{accepted:?}");
             assert!(
@@ -236,6 +239,47 @@ build_from_source
 }
 
 #[test]
+fn windows_source_install_builds_and_installs_only_the_native_worker() {
+    let root = fixture();
+    let target = root.join("target/x86_64-pc-windows-msvc/daemon-release");
+    std::fs::create_dir_all(root.join("installed")).unwrap();
+    executable(&target.join("rch-wkr.exe"), "windows worker");
+    executable(&target.join("rch-wkr"), "stale unix worker");
+    let script = format!(
+        r#"
+source "$1"
+MODE=worker
+LOCK_FILE="$RCH_TEST_ROOT/install.lock"
+uname() {{ case "$1" in -s) echo MINGW64_NT ;; -m) echo x86_64 ;; *) return 2 ;; esac; }}
+rustc() {{ printf 'host: x86_64-pc-windows-msvc\n'; }}
+{RECORD_CARGO}
+detect_platform
+configure_source_build_layout "$RCH_TEST_ROOT"
+build_windows_worker
+"#
+    );
+    let output = installer(&root, &script);
+    assert!(output.status.success(), "{output:?}");
+    let calls = cargo_calls(&root);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(options(&calls[0], "-p"), ["rch-wkr"]);
+    assert_eq!(options(&calls[0], "--bin"), ["rch-wkr"]);
+    assert_eq!(options(&calls[0], "--profile"), ["daemon-release"]);
+    assert_eq!(options(&calls[0], "--target"), ["x86_64-pc-windows-msvc"]);
+    assert!(calls[0].iter().any(|arg| arg == "--locked"));
+    let installed = root.join("installed");
+    assert_eq!(std::fs::read_dir(&installed).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(installed.join("rch-wkr.exe")).unwrap(),
+        b"windows worker"
+    );
+    let refused = installer(&root, &script.replace("MODE=worker", "MODE=local"));
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--worker"));
+    assert_eq!(cargo_calls(&root), calls);
+}
+
+#[test]
 fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
     use std::io::Read;
 
@@ -244,9 +288,13 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
         .unwrap()
         .join("packaging/dsr-split-profile.toml");
     let recipe: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let build = recipe["profiles"]["wrapper_release"]["build_command"]
-        .as_str()
-        .unwrap();
+    let build = ["wrapper_release", "hook_release"]
+        .map(|profile| {
+            recipe["profiles"][profile]["build_command"]
+                .as_str()
+                .unwrap()
+        })
+        .join("\n");
     let workspace_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -261,7 +309,19 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
         recipe["profiles"]["wrapper_release"]["panic"].as_str(),
         Some("unwind")
     );
-    for target in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+    assert_eq!(
+        workspace["profile"]["hook-release"]["inherits"].as_str(),
+        Some("wrapper-release")
+    );
+    assert_eq!(
+        recipe["profiles"]["hook_release"]["panic"].as_str(),
+        Some("unwind")
+    );
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+    ] {
         let root = fixture();
         let output = Command::new("bash")
             .args(["-c", &format!("{RECORD_CARGO}\n{build}")])
@@ -277,16 +337,32 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
         let calls = cargo_calls(&root);
         assert_eq!(calls.len(), 2, "{target}: {calls:?}");
         assert_isolated_wrappers(&calls, true);
+        for call in &calls {
+            if target.ends_with("linux-gnu") {
+                assert_eq!(call[0], "zigbuild");
+                assert_eq!(options(call, "--target"), [format!("{target}.2.28")]);
+            } else {
+                assert_eq!(call[0], "build");
+                assert_eq!(options(call, "--target"), [target]);
+            }
+        }
     }
     let package = recipe["packaging"]["package_command"].as_str().unwrap();
     let triple = "x86_64-unknown-linux-gnu";
     let payloads = [
         ("wrapper-release", "rch", "current CLI"),
-        ("wrapper-release", "rch-hook", "current frontend"),
+        ("hook-release", "rch-hook", "current frontend"),
         ("daemon-release", "rchd", "current daemon"),
         ("daemon-release", "rch-wkr", "current worker"),
     ];
-    for case in ["missing", "empty", "nonexecutable", "symlink", "complete"] {
+    for case in [
+        "missing",
+        "empty",
+        "nonexecutable",
+        "symlink",
+        "oversized",
+        "complete",
+    ] {
         let root = fixture();
         let target = root.join("target").join(triple);
         let dist = root.join("dist");
@@ -298,7 +374,9 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
         }
         let stale = target.join("release/rch-hook");
         executable(&stale, "stale frontend from another profile");
-        let frontend = target.join("wrapper-release/rch-hook");
+        executable(&target.join("wrapper-release/rch-hook"), "stale wrapper");
+        let frontend = target.join("hook-release/rch-hook");
+        std::fs::create_dir_all(frontend.parent().unwrap()).unwrap();
         match case {
             "empty" => executable(&frontend, ""),
             "nonexecutable" => {
@@ -307,6 +385,7 @@ fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
                     .unwrap();
             }
             "symlink" => std::os::unix::fs::symlink(stale, &frontend).unwrap(),
+            "oversized" => executable(&frontend, &"x".repeat(1_500_000)),
             "complete" => executable(&frontend, "current frontend"),
             _ => {}
         }
@@ -406,6 +485,11 @@ fn installer_dsr_parity_test() {
         .unwrap()
         .iter()
         .chain(
+            core_recipe["profiles"]["hook_release"]["binaries"]
+                .as_array()
+                .unwrap(),
+        )
+        .chain(
             core_recipe["profiles"]["daemon_release"]["binaries"]
                 .as_array()
                 .unwrap()
@@ -415,6 +499,22 @@ fn installer_dsr_parity_test() {
         .collect();
     core_bins.sort_unstable();
     assert_eq!(core_bins, ["rch", "rch-hook", "rch-wkr", "rchd"]);
+    assert!(release_gate.contains("--profile hook-release -p rch-hook"));
+    assert!(release_gate.contains("--profile hook-release --target \"$triple.2.28\""));
+    assert!(release_gate.contains("--with-rabs)"));
+    assert!(install_sh.contains("--profile hook-release -p rch-hook --bin rch-hook"));
+    assert!(!install_sh.contains("verify_sigstore_bundle"));
+    for profile in ["wrapper_release", "daemon_release"] {
+        let recipe = &rabs_recipe["profiles"][profile];
+        let name = recipe["cargo_profile"].as_str().unwrap();
+        let command = recipe["build_command"].as_str().unwrap();
+        assert!(command.contains(&format!(
+            "cargo zigbuild --locked --profile {name} --target \"${{TARGET}}.2.28\""
+        )));
+        for bin in recipe["binaries"].as_array().unwrap() {
+            assert!(release_gate.contains(&format!("--bin {}", bin.as_str().unwrap())));
+        }
+    }
     assert!(
         release_gate.contains("for bin in rch rch-hook rchd rch-wkr; do"),
         "release_target_gate.sh must gate the exact 4 core binaries"
@@ -704,6 +804,68 @@ download_binaries
             }
         }
     }
+}
+
+#[test]
+fn offline_easy_mode_detects_agents_and_reports_the_installed_frontend() {
+    let root = fixture();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    // Record the CLI boundary. The CLI's installer_cli_invocations_parse test
+    // separately submits the actual installer calls to Clap.
+    let recorder = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$RCH_TEST_ROOT/cli-calls"
+case "$*" in
+    "--version") echo "rch 2.1.44" ;;
+    "--color never config get general.role") echo worker ;;
+    "agents list") echo "Detected AI Coding Agents"; echo "Cursor detected" ;;
+    *) echo "unrecognized subcommand: $*" >&2; exit 2 ;;
+esac
+"#;
+    let version = "#!/bin/sh\ntest \"$*\" = --version || exit 2\necho 'fixture 2.1.44'\n";
+    build_tar_gz(
+        &root.join("offline.tar.gz"),
+        &[
+            ("rch", recorder),
+            ("rch-hook", version),
+            ("rchd", version),
+            ("rch-wkr", version),
+        ],
+    );
+    let output = installer(
+        &root,
+        r#"
+export VERSION=2.1.44 RCH_NO_RC=1 RCH_NO_HOOK=1 SHELL=/bin/unknown
+export RCH_SOCKET_PATH="$RCH_TEST_ROOT/daemon.sock"
+source "$1"
+LOCK_FILE="$RCH_TEST_ROOT/install.lock"
+main --offline "$RCH_TEST_ROOT/offline.tar.gz" --easy-mode --skip-daemon --skip-skill --no-gum --yes
+trap - EXIT
+"#,
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let installed = ["rch", "rch-hook", "rchd", "rch-wkr"]
+        .into_iter()
+        .filter(|name| root.join("installed").join(name).is_file())
+        .collect::<Vec<_>>();
+    let detected = stdout.contains("Cursor detected");
+    let log = serde_json::json!({
+        "test": "offline_easy_mode", "installed": installed,
+        "detected_agents": if detected { vec!["Cursor"] } else { vec![] },
+        "exit": output.status.code(), "stderr": stderr,
+    });
+    std::fs::write(root.join("install.jsonl"), format!("{log}\n")).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(installed.len(), 4);
+    assert!(
+        detected && stdout.contains("rch-hook (hook frontend)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("unrecognized subcommand"), "{stdout}");
+    assert!(!stderr.contains("unrecognized subcommand"), "{stderr}");
+    let calls = std::fs::read_to_string(root.join("cli-calls")).unwrap();
+    assert!(calls.lines().any(|call| call == "agents list"));
+    assert!(!calls.contains("daemon ") && !calls.contains("fleet "));
 }
 
 #[test]

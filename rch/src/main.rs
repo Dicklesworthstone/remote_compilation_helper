@@ -12605,6 +12605,69 @@ mod tests {
     // Agents Subcommand Tests
     // -------------------------------------------------------------------------
 
+    // Exercise the same parser as the installed binary, without executing any
+    // of the installer or documentation commands. Preserve quoted arguments.
+    fn cli_invocations(source: &str) -> Vec<(usize, Vec<String>)> {
+        let mut commands = Vec::new();
+        for (index, line) in source.lines().enumerate() {
+            let line = line.trim();
+            let mut candidates = Vec::new();
+            if let Some(args) = line.strip_prefix("rch ") {
+                candidates.push(args);
+            }
+            for quoted in ['`', '\''] {
+                for snippet in line.split(quoted).skip(1).step_by(2) {
+                    for part in snippet.split("&&") {
+                        if let Some(args) = part.trim().strip_prefix("rch ") {
+                            candidates.push(args);
+                        }
+                    }
+                }
+            }
+            // Command substitutions, subshells, direct calls and if tests.
+            if !line.starts_with('#') && !line.starts_with("for ") && !line.contains("[[") {
+                for exe in [r#""$rch_bin" "#, r#""$INSTALL_DIR/$HOOK_BIN" "#] {
+                    if let Some((_, tail)) = line.split_once(exe) {
+                        let args = tail.split(" 2>").next().unwrap();
+                        candidates.push(args.split([';', ')', '|']).next().unwrap().trim());
+                    }
+                }
+            }
+            for args in candidates {
+                let mut argv = vec![String::from("rch")];
+                argv.extend(shell_words::split(args).expect("well-quoted rch example"));
+                commands.push((index + 1, argv));
+            }
+        }
+        commands
+    }
+
+    fn assert_cli_invocations_parse(path: &str) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let source = std::fs::read_to_string(root.join(path)).unwrap();
+        let invocations = cli_invocations(&source);
+        assert!(
+            !invocations.is_empty(),
+            "no rch invocations found in {path}"
+        );
+        for (line, argv) in invocations {
+            Cli::try_parse_from(&argv)
+                .unwrap_or_else(|error| panic!("{path}:{line} {argv:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn installer_cli_invocations_parse() {
+        let _guard = test_guard!();
+        let bad = cli_invocations(r#"if output=$("$rch_bin" agents detect 2>&1); then"#);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].1, ["rch", "agents", "detect"]);
+        assert!(Cli::try_parse_from(&bad[0].1).is_err());
+        assert_cli_invocations_parse("install.sh");
+    }
+
     #[test]
     fn cli_parses_agents_list() {
         let _guard = test_guard!();

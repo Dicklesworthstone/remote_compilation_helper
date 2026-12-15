@@ -9,7 +9,8 @@
 # v2.1.39. This gate builds the four shipped binaries for all three release
 # targets at the exact commit about to be tagged. Any FAIL is NO-GO.
 #
-#   scripts/release_target_gate.sh <commit> [--linux-builder HOST] [--skip-linux] [--skip-darwin]
+#   scripts/release_target_gate.sh <commit> [--with-rabs] [--linux-builder HOST] [--skip-linux] [--skip-darwin]
+# --with-rabs also builds and verifies the nine RABS tools on both Linux targets.
 #
 # - Source is `git archive <commit>`: never the working tree, never a worktree.
 # - darwin/arm64 (run this on the Mac release host): native build with the
@@ -37,11 +38,13 @@ commit=""
 linux_builder="ts1"
 skip_linux=0
 skip_darwin=0
+with_rabs=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --linux-builder) linux_builder=${2:?--linux-builder needs a host}; shift 2 ;;
         --skip-linux) skip_linux=1; shift ;;
         --skip-darwin) skip_darwin=1; shift ;;
+        --with-rabs) with_rabs=1; shift ;;
         -h|--help) usage 0 ;;
         -*) echo "unknown option: $1" >&2; usage ;;
         *) [ -z "$commit" ] || usage; commit=$1; shift ;;
@@ -94,7 +97,10 @@ gate_darwin() {
             { [ -n "${SDKROOT:-}" ] || SDKROOT=$(xcrun --show-sdk-path 2>/dev/null); } &&
             export SDKROOT &&
             nice -n 10 "$cargo" build --locked --profile wrapper-release -p rch &&
-            nice -n 10 "$cargo" build --locked --profile wrapper-release -p rch-hook &&
+            nice -n 10 "$cargo" build --locked --profile hook-release -p rch-hook &&
+            (set -o pipefail; "$cargo" tree --locked -p rch-hook --edges normal --prefix none --format '{p}' |
+                awk '$1 == "rch-hook" { seen=1 } $1 == "tokio" || $1 == "rich_rust" { print; bad=1 }
+                     END { exit (!seen || bad) }') &&
             nice -n 10 "$cargo" build --locked --profile daemon-release "${daemon_packages[@]}" &&
             nice -n 10 "$cargo" clippy --locked -p rch-wkr --all-targets -- -D warnings
     ) >"$log" 2>&1; then
@@ -104,10 +110,12 @@ gate_darwin() {
     local bin profile
     for bin in rch rch-hook rchd rch-wkr; do
         profile=daemon-release
-        case "$bin" in rch|rch-hook) profile=wrapper-release ;; esac
+        case "$bin" in rch) profile=wrapper-release ;; rch-hook) profile=hook-release ;; esac
         version_ok "$root/target/$profile/$bin" ||
             { record darwin/arm64 FAIL "$bin --version lacks $version/$short"; return; }
     done
+    [ "$(wc -c < "$root/target/hook-release/rch-hook")" -lt 1500000 ] ||
+        { record darwin/arm64 FAIL "rch-hook must be smaller than 1500000 bytes"; return; }
     record darwin/arm64 PASS "4 binaries, split profiles, --version ok, rch-wkr clippy --all-targets clean"
 }
 
@@ -123,9 +131,9 @@ gate_linux() {
     fi
     local report
     report=$(ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 "$host" \
-        bash -s -- "$sha" "$short" "$channel" "$version" <<'REMOTE'
+        bash -s -- "$sha" "$short" "$channel" "$version" "$with_rabs" <<'REMOTE'
 set -u
-sha=$1 short=$2 channel=$3 version=$4
+sha=$1 short=$2 channel=$3 version=$4 with_rabs=$5
 root=$HOME/rch-release-gate
 tc=$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu
 cargo=$tc/bin/cargo-rch-real
@@ -139,8 +147,11 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
     if ! {
         nice -n 10 "$cargo" zigbuild --locked --profile wrapper-release --target "$triple.2.28" \
             -p rch &&
-        nice -n 10 "$cargo" zigbuild --locked --profile wrapper-release --target "$triple.2.28" \
+        nice -n 10 "$cargo" zigbuild --locked --profile hook-release --target "$triple.2.28" \
             -p rch-hook &&
+        (set -o pipefail; "$cargo" tree --locked -p rch-hook --target "$triple" --edges normal --prefix none --format '{p}' |
+            awk '$1 == "rch-hook" { seen=1 } $1 == "tokio" || $1 == "rich_rust" { print; bad=1 }
+                 END { exit (!seen || bad) }') &&
         nice -n 10 "$cargo" zigbuild --locked --profile daemon-release --target "$triple.2.28" \
             -p rchd -p rch-wkr
     } >"$log" 2>&1; then
@@ -150,9 +161,12 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
     bad=""
     for bin in rch rch-hook rchd rch-wkr; do
         profile=daemon-release
-        case "$bin" in rch|rch-hook) profile=wrapper-release ;; esac
+        case "$bin" in rch) profile=wrapper-release ;; rch-hook) profile=hook-release ;; esac
         out="$root/target/$triple/$profile"
         [ -x "$out/$bin" ] || { bad="$bin missing"; break; }
+        if [ "$bin" = rch-hook ] && ! [ "$(wc -c < "$out/$bin")" -lt 1500000 ]; then
+            bad="rch-hook must be smaller than 1500000 bytes"; break
+        fi
         if [ "$triple" = x86_64-unknown-linux-gnu ]; then
             case "$("$out/$bin" --version 2>&1)" in
                 *"$version"*"$short"*) ;;
@@ -167,7 +181,37 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
         [ "$(printf '%s\n' "$floor" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] ||
             bad="rch needs $floor (> GLIBC_2.28)"
     fi
-    if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS 4 binaries, split profiles ok"; fi
+    detail="4 binaries, split profiles ok"
+    if [ -z "$bad" ] && [ "$with_rabs" = 1 ]; then
+        if ! {
+            nice -n 10 "$cargo" zigbuild --locked --profile wrapper-release --target "$triple.2.28" \
+                -p rabs-wrap --bin rabs-wrap -p rabs-cli --features rabs-cli/installer \
+                --bin cargo-rabs --bin rabs-cargo --bin rabs-recover --bin rabs-install &&
+            nice -n 10 "$cargo" zigbuild --locked --profile daemon-release --target "$triple.2.28" \
+                -p rabsd --bin rabsd --bin rabs-delivery-cas \
+                -p rabs-wkr --bin rabs-wkr --bin rabs-cargo-root
+        } >>"$log" 2>&1; then
+            echo "$name FAIL RABS build failed: tail $log on the builder"
+            continue
+        fi
+        # A native packager can inspect both targets. Source probes execute
+        # staged binaries, so only request them for the builder's own ISA.
+        packager="$root/target/x86_64-unknown-linux-gnu/wrapper-release/rabs-install"
+        stage=$(mktemp -d "$root/rabs-$short-$triple.XXXXXXXX") || {
+            echo "$name FAIL cannot stage RABS package"; continue
+        }
+        source_args=()
+        if [ "$triple" = x86_64-unknown-linux-gnu ]; then source_args=(--require-source "$sha"); fi
+        if ! {
+            "$packager" --from-build "$root/target/$triple" --package "$stage/rabs.tar.gz" \
+                --target "$triple" "${source_args[@]}" &&
+            bash scripts/check_release_assets.sh --check-rabs-archive "$stage/rabs.tar.gz" --target "$triple"
+        } >>"$log" 2>&1; then
+            bad="RABS package or verification failed: tail $log on the builder"
+        fi
+        detail="$detail, 9 RABS binaries and archive verified"
+    fi
+    if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS $detail"; fi
 done
 REMOTE
     ) || true

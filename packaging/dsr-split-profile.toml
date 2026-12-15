@@ -82,6 +82,10 @@ for binary in rch rch-hook; do
     echo "Unusable wrapper binary: $source" >&2
     exit 1
   fi
+  if test "$binary" = rch-hook && ! test "$(wc -c < "$source")" -lt 1500000; then
+    echo "rch-hook must be smaller than 1500000 bytes" >&2
+    exit 1
+  fi
   cp -p "$source" "$stage/$binary"
 done
 for binary in rchd rch-wkr; do
