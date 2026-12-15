@@ -263,8 +263,8 @@ fn fixture_ip_and_secret_hygiene_test() {
             .unwrap_or(path)
             .display()
             .to_string();
-        // Legacy `.py` tests in `scripts/tests/` intentionally test rejecting public DNS `8.8.8.8`;
-        // still scan them for operator key markers, and scan all non-Python files for both IPv4 & keys.
+        // Legacy `.py` tests use public DNS addresses as rejection cases.
+        // Scan every file for operator key markers and the other formats for IPv4 too.
         let check_ipv4 = path.extension().and_then(|e| e.to_str()) != Some("py");
         ip_key_findings.extend(scan_text_for_violations(&rel, &content, check_ipv4));
     }
