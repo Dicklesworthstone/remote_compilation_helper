@@ -212,7 +212,7 @@ It runs eight scenarios (`daemon_reachable`, `desired_vs_live_fleet`,
 `worker_capabilities_exact_user_path`, `disk_inode_admission`, `cargo_canary`,
 `artifact_retrieval`, `queue_attach_cancel`, `proof_mode_refusal`) and emits a
 structured `SmokeProfileEvent` JSONL trace to `~/.cache/rch/smoke/<run_id>.jsonl`
-(also under `.log_path` / `.events` in `--json`). It is **non-destructive**:
+(also under `.data.log_path` / `.data.events` in `--json`). It is **non-destructive**:
 per-worker checks are read-only SSH probes plus a tiny throwaway cargo canary;
 `queue_attach_cancel` only cancels a synthetic build id and never touches a real
 in-flight build.
@@ -241,7 +241,7 @@ Attach the trace to a Beads close reason:
 
 ```bash
 rch self-test --smoke --worker hz1 --json > /tmp/smoke.json
-cp "$(jq -r .log_path /tmp/smoke.json)" docs/evidence/smoke_<bead>_<date>.jsonl
+cp "$(jq -r .data.log_path /tmp/smoke.json)" docs/evidence/smoke_<bead>_<date>.jsonl
 # cite docs/evidence/smoke_*.jsonl in `br close --reason`
 ```
 

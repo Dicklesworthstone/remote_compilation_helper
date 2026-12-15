@@ -5,6 +5,9 @@
 
 use anyhow::{Context, Result};
 use clap::CommandFactory;
+use rch_common::ApiResponse;
+use schemars::JsonSchema;
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,107 +125,106 @@ pub fn install_completions(
 ) -> Result<InstallResult> {
     let paths = get_install_paths(shell)?;
     let script_content = generate_completion_script(shell);
-
+    let already_installed = paths.script_path.exists()
+        && fs::read_to_string(&paths.script_path).is_ok_and(|existing| existing == script_content);
     let mut result = InstallResult {
-        shell,
+        shell: shell.to_string(),
+        dry_run,
         script_path: paths.script_path.clone(),
         script_written: false,
         rc_modified: false,
+        would_modify_rc: false,
         rc_file: paths.rc_file.clone(),
-        was_already_installed: false,
+        was_already_installed: already_installed,
     };
 
-    // Check if already installed
-    if paths.script_path.exists() {
-        let existing = fs::read_to_string(&paths.script_path).unwrap_or_default();
-        if existing == script_content {
-            result.was_already_installed = true;
-            if !ctx.is_quiet() {
-                println!(
-                    "Completions for {:?} already installed at {}",
-                    shell,
-                    paths.script_path.display()
-                );
+    if already_installed {
+        if !ctx.is_quiet() && !ctx.is_json() {
+            println!(
+                "Completions for {:?} already installed at {}",
+                shell,
+                paths.script_path.display()
+            );
+        }
+    } else if dry_run {
+        if !ctx.is_json() {
+            println!(
+                "Would write completion script to: {}",
+                paths.script_path.display()
+            );
+        }
+    } else {
+        if let Some(parent) = paths.script_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
+        }
+
+        fs::write(&paths.script_path, &script_content).map_err(|e| {
+            CompletionError::WriteFailed {
+                path: paths.script_path.display().to_string(),
+                source: e,
             }
-            return Ok(result);
+        })?;
+        result.script_written = true;
+
+        if !ctx.is_quiet() && !ctx.is_json() {
+            println!(
+                "Installed {:?} completions to {}",
+                shell,
+                paths.script_path.display()
+            );
         }
-    }
-
-    if dry_run {
-        println!(
-            "Would write completion script to: {}",
-            paths.script_path.display()
-        );
-        if let (Some(rc_file), Some(rc_line)) = (&paths.rc_file, &paths.rc_line)
-            && !rc_file_has_rch_setup(rc_file)?
-        {
-            println!("Would add to {}: {}", rc_file.display(), rc_line);
-        }
-        return Ok(result);
-    }
-
-    // Create parent directory if needed
-    if let Some(parent) = paths.script_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
-    }
-
-    // Write the completion script
-    fs::write(&paths.script_path, &script_content).map_err(|e| CompletionError::WriteFailed {
-        path: paths.script_path.display().to_string(),
-        source: e,
-    })?;
-    result.script_written = true;
-
-    if !ctx.is_quiet() {
-        println!(
-            "Installed {:?} completions to {}",
-            shell,
-            paths.script_path.display()
-        );
     }
 
     // Modify RC file if needed (idempotent)
-    if let (Some(rc_file), Some(rc_line)) = (&paths.rc_file, &paths.rc_line)
+    if !already_installed
+        && let (Some(rc_file), Some(rc_line)) = (&paths.rc_file, &paths.rc_line)
         && !rc_file_has_rch_setup(rc_file)?
     {
-        // Append to RC file
-        let mut content = if rc_file.exists() {
-            fs::read_to_string(rc_file)?
+        if dry_run {
+            result.would_modify_rc = true;
+            if !ctx.is_json() {
+                println!("Would add to {}: {}", rc_file.display(), rc_line);
+            }
         } else {
-            String::new()
-        };
+            let mut content = if rc_file.exists() {
+                fs::read_to_string(rc_file)?
+            } else {
+                String::new()
+            };
 
-        // Add newline separator if file doesn't end with one
-        if !content.is_empty() && !content.ends_with('\n') {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
             content.push('\n');
-        }
-        content.push('\n');
-        content.push_str(rc_line);
-        content.push('\n');
+            content.push_str(rc_line);
+            content.push('\n');
 
-        fs::write(rc_file, content)
-            .with_context(|| format!("Failed to update {}", rc_file.display()))?;
-        result.rc_modified = true;
+            fs::write(rc_file, content)
+                .with_context(|| format!("Failed to update {}", rc_file.display()))?;
+            result.rc_modified = true;
 
-        if !ctx.is_quiet() {
-            println!("Updated {} to load completions", rc_file.display());
+            if !ctx.is_quiet() && !ctx.is_json() {
+                println!("Updated {} to load completions", rc_file.display());
+            }
         }
     }
 
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("completions install", &result))?;
+    }
     Ok(result)
 }
 
 /// Result of a completion installation
-#[derive(Debug)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct InstallResult {
-    #[allow(dead_code)] // For debugging and API completeness
-    pub shell: clap_complete::Shell,
-    #[allow(dead_code)] // For debugging and API completeness
+    pub shell: String,
+    pub dry_run: bool,
     pub script_path: PathBuf,
     pub script_written: bool,
     pub rc_modified: bool,
-    #[allow(dead_code)] // For debugging and API completeness
+    pub would_modify_rc: bool,
     pub rc_file: Option<PathBuf>,
     pub was_already_installed: bool,
 }
@@ -249,6 +251,15 @@ pub fn detect_current_shell() -> Option<clap_complete::Shell> {
     None
 }
 
+#[derive(Serialize, JsonSchema)]
+pub struct UninstallResult {
+    shell: String,
+    dry_run: bool,
+    script_path: PathBuf,
+    was_installed: bool,
+    script_removed: bool,
+}
+
 /// Uninstall completions for a shell
 pub fn uninstall_completions(
     shell: clap_complete::Shell,
@@ -256,15 +267,13 @@ pub fn uninstall_completions(
     dry_run: bool,
 ) -> Result<()> {
     let paths = get_install_paths(shell)?;
+    let was_installed = paths.script_path.try_exists()?;
 
     if dry_run {
-        if paths.script_path.exists() {
+        if was_installed && !ctx.is_json() {
             println!("Would remove: {}", paths.script_path.display());
         }
-        return Ok(());
-    }
-
-    if paths.script_path.exists() {
+    } else if was_installed {
         fs::remove_file(&paths.script_path).with_context(|| {
             format!(
                 "Failed to remove completion script: {}",
@@ -272,14 +281,14 @@ pub fn uninstall_completions(
             )
         })?;
 
-        if !ctx.is_quiet() {
+        if !ctx.is_quiet() && !ctx.is_json() {
             println!(
                 "Removed {:?} completions from {}",
                 shell,
                 paths.script_path.display()
             );
         }
-    } else if !ctx.is_quiet() {
+    } else if !ctx.is_quiet() && !ctx.is_json() {
         println!(
             "No {:?} completions found at {}",
             shell,
@@ -287,10 +296,33 @@ pub fn uninstall_completions(
         );
     }
 
-    // Note: We don't remove RC file modifications to avoid breaking user configs
-    // Users can manually remove the lines if desired
-
+    // Keep RC file modifications to avoid breaking user configs.
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(
+            "completions uninstall",
+            UninstallResult {
+                shell: shell.to_string(),
+                dry_run,
+                script_path: paths.script_path,
+                was_installed,
+                script_removed: was_installed && !dry_run,
+            },
+        ))?;
+    }
     Ok(())
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ShellStatus {
+    shell: String,
+    script_path: PathBuf,
+    installed: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct CompletionsStatus {
+    current_shell: Option<String>,
+    shells: Vec<ShellStatus>,
 }
 
 /// Show installation status for all shells
@@ -305,14 +337,23 @@ pub fn show_status(ctx: &OutputContext) -> Result<()> {
         Shell::Elvish,
     ];
 
-    if !ctx.is_quiet() {
+    let current = detect_current_shell();
+    if !ctx.is_quiet() && !ctx.is_json() {
         println!("Shell completion status:");
         println!();
     }
 
-    for shell in &shells {
-        if let Ok(paths) = get_install_paths(*shell) {
-            let installed = paths.script_path.exists();
+    let mut statuses = Vec::new();
+    for shell in shells {
+        let paths = get_install_paths(shell)?;
+        let installed = paths.script_path.try_exists()?;
+        if ctx.is_json() {
+            statuses.push(ShellStatus {
+                shell: shell.to_string(),
+                script_path: paths.script_path,
+                installed,
+            });
+        } else {
             let status = if installed {
                 "installed"
             } else {
@@ -328,7 +369,15 @@ pub fn show_status(ctx: &OutputContext) -> Result<()> {
     }
 
     // Show current shell detection
-    if let Some(current) = detect_current_shell() {
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(
+            "completions status",
+            CompletionsStatus {
+                current_shell: current.map(|shell| shell.to_string()),
+                shells: statuses,
+            },
+        ))?;
+    } else if let Some(current) = current {
         println!();
         println!("Current shell: {:?}", current);
     }
@@ -339,6 +388,56 @@ pub fn show_status(ctx: &OutputContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::OutputFormat;
+    use crate::ui::test_utils::OutputContextBuilder;
+
+    #[test]
+    fn machine_completion_previews_and_status_round_trip() {
+        use clap_complete::Shell;
+
+        let shell = Shell::Bash;
+        let path = get_install_paths(shell).unwrap().script_path;
+        let installed = path.try_exists().unwrap();
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            for action in ["install", "uninstall", "status"] {
+                let capture = OutputContextBuilder::new().json().format(format).build();
+                let ctx = capture.context();
+                match action {
+                    "install" => {
+                        install_completions(shell, &ctx, true).unwrap();
+                    }
+                    "uninstall" => uninstall_completions(shell, &ctx, true).unwrap(),
+                    _ => show_status(&ctx).unwrap(),
+                }
+                let mut json = capture.stdout_string();
+                if ctx.is_toon() {
+                    json = toon_rust::toon_to_json(&json).unwrap();
+                }
+                let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(report["command"], format!("completions {action}"));
+                assert_eq!(report["success"], true);
+                let data = &report["data"];
+                if action == "status" {
+                    let shells = data["shells"].as_array().unwrap();
+                    assert_eq!(shells.len(), 5);
+                    let bash = shells.iter().find(|row| row["shell"] == "bash").unwrap();
+                    assert_eq!(bash["installed"], installed);
+                    assert_eq!(bash["script_path"], path.to_string_lossy().as_ref());
+                } else {
+                    assert_eq!(data["dry_run"], true);
+                    assert_eq!(data["shell"], "bash");
+                    assert_eq!(data["script_path"], path.to_string_lossy().as_ref());
+                    if action == "install" {
+                        assert_eq!(data["script_written"], false);
+                        assert_eq!(data["rc_modified"], false);
+                    } else {
+                        assert_eq!(data["was_installed"], installed);
+                        assert_eq!(data["script_removed"], false);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_generate_bash_completions() {
@@ -519,10 +618,12 @@ mod tests {
     #[test]
     fn test_install_result_debug() {
         let result = InstallResult {
-            shell: clap_complete::Shell::Bash,
+            shell: "bash".into(),
+            dry_run: false,
             script_path: PathBuf::from("/tmp/rch"),
             script_written: true,
             rc_modified: false,
+            would_modify_rc: false,
             rc_file: None,
             was_already_installed: false,
         };
@@ -648,10 +749,12 @@ mod tests {
     #[test]
     fn test_install_result_fields() {
         let result = InstallResult {
-            shell: clap_complete::Shell::Zsh,
+            shell: "zsh".into(),
+            dry_run: false,
             script_path: PathBuf::from("/home/user/.zfunc/_rch"),
             script_written: true,
             rc_modified: true,
+            would_modify_rc: false,
             rc_file: Some(PathBuf::from("/home/user/.zshrc")),
             was_already_installed: false,
         };

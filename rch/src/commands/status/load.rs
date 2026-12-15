@@ -24,6 +24,7 @@ use rch_common::storm_control::{
     LiveDisposition, LoadCanaryReceipt, StormConfig, StormRun, StormWorker, WorkerEligibility,
     all_passed, build_live_storm_run, check_all_invariants,
 };
+use rch_common::{ApiError, ApiResponse, ErrorCode};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -823,6 +824,31 @@ fn scheduler_evidence(qualification: Option<&LoadQualification>) -> serde_json::
     })
 }
 
+/// Keep every outcome in the same document as the failure, including when
+/// the daemon supplied only some of the required scheduler receipts.
+fn write_failed_load_report(
+    ctx: &OutputContext,
+    run_id: &str,
+    payload: serde_json::Value,
+    failed_invariants: Option<&crate::LoadStormReportFailure>,
+    problem: Option<(ErrorCode, String)>,
+) -> Result<()> {
+    let error = if let Some(failure) = failed_invariants {
+        ApiError::new(ErrorCode::WorkerSelfTestFailed, failure.to_string())
+    } else if let Some((code, detail)) = problem {
+        ApiError::new(code, detail)
+    } else {
+        ApiError::new(
+            ErrorCode::InternalDaemonProtocol,
+            "Missing daemon scheduler receipts; fleet qualification incomplete",
+        )
+    };
+    let mut response = ApiResponse::err("self-test", error.with_context("run_id", run_id));
+    response.data = Some(payload);
+    ctx.json(&response)?;
+    Ok(())
+}
+
 pub(super) async fn run_load_storm(
     run_id: &str,
     selected_worker: Option<&str>,
@@ -842,7 +868,10 @@ pub(super) async fn run_load_storm(
         Ok(workers) => (workers, None),
         Err(error) => (
             Vec::new(),
-            Some(format!("Daemon status unavailable: {error:#}")),
+            Some((
+                ErrorCode::WorkerLoadQueryFailed,
+                format!("Daemon status unavailable: {error:#}"),
+            )),
         ),
     };
     let schedulable = workers
@@ -852,8 +881,10 @@ pub(super) async fn run_load_storm(
     let (waves, concurrency) = resolve_load_params(schedulable, |key| std::env::var(key).ok())?;
     let specs = plan_load_jobs(&workers, selected_worker, waves)?;
     if specs.is_empty() && problem.is_none() {
-        problem =
-            Some("No eligible diagnostic targets matched the requested worker/fleet".to_string());
+        problem = Some((
+            ErrorCode::WorkerNoneAvailable,
+            "No eligible diagnostic targets matched the requested worker/fleet".to_string(),
+        ));
     }
     let mut trace = None;
     let mut outcomes = Vec::new();
@@ -861,10 +892,13 @@ pub(super) async fn run_load_storm(
         match LoadTrace::start(run_id, &specs) {
             Ok(started) => trace = Some(started),
             Err(error) => {
-                problem = Some(format!("Cannot retain the complete load plan: {error:#}"));
+                problem = Some((
+                    ErrorCode::InternalLoggingError,
+                    format!("Cannot retain the complete load plan: {error:#}"),
+                ));
             }
         }
-        if let Some(detail) = problem.as_ref() {
+        if let Some((_, detail)) = problem.as_ref() {
             outcomes = refuse_load_plan(&specs, detail);
         } else {
             outcomes =
@@ -887,7 +921,10 @@ pub(super) async fn run_load_storm(
     if let Some(trace) = trace.as_mut()
         && let Err(error) = trace.finish(&outcomes, &qualification)
     {
-        problem = Some(format!("Incomplete retained load trace: {error:#}"));
+        problem = Some((
+            ErrorCode::InternalLoggingError,
+            format!("Incomplete retained load trace: {error:#}"),
+        ));
     }
     // All tasks are joined and evidence synchronized before reporting/exiting.
     drop(trace);
@@ -898,45 +935,47 @@ pub(super) async fn run_load_storm(
         .filter(|inv| inv.passed)
         .count();
     let total_invariants = qualification.invariants.len();
-    let execution_kind = if qualification.qualified {
-        "live_load_qualification"
-    } else {
-        "load_preflight"
-    };
-    let payload = serde_json::json!({
-        "schema_version": 2,
-        "run_id": run_id, "bead_id": LOAD_BEAD_ID, "mode": "load",
-        "execution_kind": execution_kind,
-        "dry_run": dry_run, "daemon_reachable": daemon_reachable,
-        "diagnostic_targets": schedulable, "planned_jobs": specs.len(),
-        "waves": waves, "concurrency": concurrency,
-        "timeout_secs": timeout,
-        "executed": outcomes.iter().any(|outcome| outcome.request_attempted),
-        "qualified": qualification.qualified,
-        "passed": qualification.passed,
-        "reason_code": qualification.reason_code,
-        "problem": problem,
-        "summary": summary,
-        "invariants": qualification.invariants,
-        "outcomes": outcomes,
-        "scheduler_evidence": scheduler_evidence(Some(&qualification)),
-        "log_path": log_path,
-    });
+    let success = dry_run || (qualification.qualified && qualification.passed && problem.is_none());
+    let failed_invariants = (qualification.qualified && !qualification.passed).then_some(
+        crate::LoadStormReportFailure {
+            held,
+            total: total_invariants,
+        },
+    );
     if ctx.is_json() {
-        ctx.json(&payload)?;
-        if dry_run || (qualification.qualified && qualification.passed && problem.is_none()) {
+        let execution_kind = if qualification.qualified {
+            "live_load_qualification"
+        } else {
+            "load_preflight"
+        };
+        let payload = serde_json::json!({
+            "schema_version": 2,
+            "run_id": run_id, "bead_id": LOAD_BEAD_ID, "mode": "load",
+            "execution_kind": execution_kind,
+            "dry_run": dry_run, "daemon_reachable": daemon_reachable,
+            "diagnostic_targets": schedulable, "planned_jobs": specs.len(),
+            "waves": waves, "concurrency": concurrency,
+            "timeout_secs": timeout,
+            "executed": outcomes.iter().any(|outcome| outcome.request_attempted),
+            "qualified": qualification.qualified,
+            "passed": qualification.passed,
+            "reason_code": qualification.reason_code,
+            "problem": problem.as_ref().map(|(_, detail)| detail),
+            "summary": summary,
+            "invariants": qualification.invariants,
+            "outcomes": outcomes,
+            "scheduler_evidence": scheduler_evidence(Some(&qualification)),
+            "log_path": log_path,
+        });
+        if success {
+            ctx.json(&ApiResponse::ok("self-test", payload))?;
             return Ok(());
         }
-        if qualification.qualified && !qualification.passed {
-            return Err(anyhow::Error::new(crate::LoadStormReportFailure {
-                held,
-                total: total_invariants,
-            }));
+        write_failed_load_report(ctx, run_id, payload, failed_invariants.as_ref(), problem)?;
+        if let Some(failure) = failed_invariants {
+            return Err(failure.into());
         }
-        // Unqualified or incomplete-trace load run: JSON document already
-        // delivered; flush streams and exit 1 without appending a second envelope.
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
+        // The checked write flushed the report. Never append a second envelope.
         std::process::exit(1);
     }
     let header = if qualification.qualified && qualification.passed {
@@ -965,22 +1004,19 @@ pub(super) async fn run_load_storm(
             "  Admission identities, queue contention, slots, fairness and native artifacts: NOT OBSERVED"
         );
     }
-    if let Some(problem_msg) = problem.as_deref() {
+    if let Some((_, problem_msg)) = &problem {
         println!("  {problem_msg}");
     }
     if let Some(path) = log_path {
         println!("  retained trace: {path}");
     }
-    if dry_run || (qualification.qualified && qualification.passed && problem.is_none()) {
+    if success {
         return Ok(());
     }
-    if qualification.qualified && !qualification.passed {
-        return Err(anyhow::Error::new(crate::LoadStormReportFailure {
-            held,
-            total: total_invariants,
-        }));
+    if let Some(failure) = failed_invariants {
+        return Err(failure.into());
     }
-    if let Some(problem_msg) = problem {
+    if let Some((_, problem_msg)) = problem {
         anyhow::bail!("{problem_msg}");
     }
     anyhow::bail!(
@@ -1005,6 +1041,76 @@ fn refuse_load_plan(specs: &[LoadJobSpec], detail: &str) -> Vec<LoadOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::{OutputConfig, OutputFormat};
+
+    #[test]
+    fn failed_load_invariants_retain_outcomes_in_one_machine_report() {
+        let failure = crate::LoadStormReportFailure { held: 4, total: 5 };
+        let payload = serde_json::json!({
+            "run_id": "load-1",
+            "mode": "load",
+            "qualified": true,
+            "passed": false,
+            "outcomes": [{"submission_id": "one"}, {"submission_id": "two"}],
+        });
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let capture = crate::ui::test_utils::OutputCapture::with_config(OutputConfig {
+                json: true,
+                format,
+                ..Default::default()
+            });
+            write_failed_load_report(
+                &capture.context(),
+                "load-1",
+                payload.clone(),
+                Some(&failure),
+                None,
+            )
+            .unwrap();
+            let output = capture.stdout_string();
+            let json = match format {
+                OutputFormat::Json => output,
+                OutputFormat::Toon => toon_rust::toon_to_json(&output).unwrap(),
+            };
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(report["command"], "self-test");
+            assert_eq!(report["success"], false);
+            assert_eq!(report["error"]["code"], "RCH-E203");
+            assert_eq!(report["error"]["details"], failure.to_string());
+            assert_eq!(report["error"]["context"]["run_id"], "load-1");
+            assert_eq!(report["data"], payload);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_load_report_propagates_flush_errors() {
+        use crate::ui::context::OutputError;
+        use crate::ui::writer::OutputWriter;
+        use std::os::unix::net::UnixStream;
+
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            socket.shutdown(std::net::Shutdown::Write).unwrap();
+            // Buffer the whole report so EPIPE surfaces only on flush.
+            let stdout = std::io::BufWriter::with_capacity(64 * 1024, socket);
+            let ctx = OutputContext::with_writers(
+                OutputConfig {
+                    json: true,
+                    format,
+                    ..Default::default()
+                },
+                OutputWriter::new(stdout, false),
+                OutputWriter::stderr(),
+            );
+            let data = serde_json::json!({"run_id": "load-2", "qualified": false});
+            let error = write_failed_load_report(&ctx, "load-2", data, None, None).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<OutputError>(),
+                Some(OutputError::Delivery(cause)) if cause.kind() == std::io::ErrorKind::BrokenPipe
+            ));
+        }
+    }
 
     fn spec(id: &str) -> LoadJobSpec {
         LoadJobSpec {

@@ -75,7 +75,7 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                 "slots_total": status.daemon.slots_total,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             });
-            let _ = ctx.json(&ApiResponse::ok("queue", queue_data));
+            ctx.json(&ApiResponse::ok("queue", queue_data))?;
             return Ok(());
         }
 

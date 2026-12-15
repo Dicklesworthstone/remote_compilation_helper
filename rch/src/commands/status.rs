@@ -3136,8 +3136,8 @@ async fn self_test_run(
     let json = extract_json_body(&response).ok_or_else(|| anyhow::anyhow!("Invalid response"))?;
     let run: SelfTestRunResponseFromApi = serde_json::from_str(json)?;
 
-    ctx.json(&run)?;
     if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("self-test", &run))?;
         return Ok(());
     }
 
@@ -3834,21 +3834,21 @@ async fn self_test_smoke(
 
     let log_path = write_smoke_jsonl(&run_id, &events);
 
-    let payload = serde_json::json!({
-        "run_id": run_id,
-        "bead_id": SMOKE_BEAD_ID,
-        "mode": plan.mode,
-        "dry_run": dry_run,
-        "workers_configured": workers_configured,
-        "remote_execution_available": inputs.remote_execution_available,
-        "daemon_reachable": daemon_reachable,
-        "overall_skipped": plan.overall_skipped,
-        "plan": plan,
-        "events": events,
-        "log_path": log_path,
-    });
-    ctx.json(&payload)?;
     if ctx.is_json() {
+        let payload = serde_json::json!({
+            "run_id": run_id,
+            "bead_id": SMOKE_BEAD_ID,
+            "mode": plan.mode,
+            "dry_run": dry_run,
+            "workers_configured": workers_configured,
+            "remote_execution_available": inputs.remote_execution_available,
+            "daemon_reachable": daemon_reachable,
+            "overall_skipped": plan.overall_skipped,
+            "plan": plan,
+            "events": events,
+            "log_path": log_path,
+        });
+        ctx.json(&ApiResponse::ok("self-test", payload))?;
         return Ok(());
     }
 
@@ -4782,6 +4782,37 @@ fn check_readiness(
     (status, exit, issues)
 }
 
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct CheckResponse {
+    status: String,
+    exit_code: i32,
+    daemon: Option<DaemonCheckInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readiness: Option<rch_common::readiness::PoolReadiness>,
+    workers: WorkersCheckInfo,
+    hook: HookCheckInfo,
+    issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+struct DaemonCheckInfo {
+    running: bool,
+    pid: Option<u32>,
+    uptime_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+struct WorkersCheckInfo {
+    total: usize,
+    healthy: usize,
+    unhealthy: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+struct HookCheckInfo {
+    installed: bool,
+}
+
 /// Quick health check: "Is RCH working right now?"
 ///
 /// Returns exit codes:
@@ -4789,37 +4820,6 @@ fn check_readiness(
 /// - 1: Degraded (daemon running, some workers not healthy or warning issues)
 /// - 2: Not ready (daemon/hook missing or fatal issues)
 pub async fn check(ctx: &OutputContext) -> Result<()> {
-    #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-    struct CheckResponse {
-        status: String,
-        exit_code: i32,
-        daemon: Option<DaemonCheckInfo>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        readiness: Option<rch_common::readiness::PoolReadiness>,
-        workers: WorkersCheckInfo,
-        hook: HookCheckInfo,
-        issues: Vec<String>,
-    }
-
-    #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-    struct DaemonCheckInfo {
-        running: bool,
-        pid: Option<u32>,
-        uptime_secs: Option<u64>,
-    }
-
-    #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-    struct WorkersCheckInfo {
-        total: usize,
-        healthy: usize,
-        unhealthy: Vec<String>,
-    }
-
-    #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-    struct HookCheckInfo {
-        installed: bool,
-    }
-
     // Try to query daemon status
     let daemon_result = send_daemon_command("GET /status\n").await;
 

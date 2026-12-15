@@ -96,8 +96,8 @@ pub async fn run_tui(config: TuiConfig) -> Result<()> {
     if config.dump_state {
         let state = build_initial_state(&config).await;
         let json = state_to_json(&state);
-        println!("{}", serde_json::to_string_pretty(&json)?);
-        return Ok(());
+        // The dashboard v2 snapshot is always raw JSON, including in TOON mode.
+        return crate::write_stdout_line(&serde_json::to_string_pretty(&json)?);
     }
     if config.test_mode {
         let state = build_initial_state(&config).await;

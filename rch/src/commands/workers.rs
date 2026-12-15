@@ -1802,16 +1802,12 @@ fn format_probe_summary_line(
 
 /// Filtered worker benchmark (br-ifq7s): runs benchmarks against a
 /// single worker if `worker_id` is `Some`, otherwise against every
-/// configured worker. `force` is plumbed through for a future
-/// recency-check; today the underlying SSH-driven benchmark always
-/// runs regardless and `force` is informational (logged via
-/// `tracing::debug!`).
+/// configured worker.
 ///
 /// Non-Unix platform: unsupported (the SSH benchmark path is Unix-only).
 #[cfg(not(unix))]
 pub async fn workers_benchmark_filtered(
     _worker_id: Option<&str>,
-    _force: bool,
     _ctx: &OutputContext,
 ) -> Result<()> {
     Err(PlatformError::UnixOnly {
@@ -1822,9 +1818,8 @@ pub async fn workers_benchmark_filtered(
 /// Filtered worker benchmark (br-ifq7s).
 ///
 /// If `worker_id` is `Some`, only that worker is benchmarked; otherwise
-/// every configured worker is benchmarked sequentially. `force` is
-/// plumbed through for a future "skip if recently measured" gate; the
-/// underlying SSH benchmark always runs today regardless of the flag.
+/// every configured worker is benchmarked sequentially. This measures a
+/// fresh compile over SSH, independently of the daemon's stored SpeedScores.
 ///
 /// Errors: unknown `worker_id` returns a clear error listing every
 /// configured worker so an operator can spot a typo before any SSH
@@ -1832,7 +1827,6 @@ pub async fn workers_benchmark_filtered(
 #[cfg(unix)]
 pub async fn workers_benchmark_filtered(
     worker_id: Option<&str>,
-    force: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
     let all_workers = load_workers_from_config()?;
@@ -1867,18 +1861,8 @@ pub async fn workers_benchmark_filtered(
         target: "rch::workers::benchmark",
         worker_filter = ?worker_id,
         worker_count = workers.len(),
-        force,
         "workers.benchmark.start",
     );
-    if force {
-        // Reserved for a future recency-check; today the benchmark
-        // always runs, so --force is a no-op. We log so operators can
-        // see the flag was received.
-        tracing::debug!(
-            target: "rch::workers::benchmark",
-            "workers.benchmark.force=true (no-op today; reserved for future recency gate)",
-        );
-    }
 
     if workers.is_empty() {
         if ctx.is_json() {

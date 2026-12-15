@@ -939,7 +939,7 @@ pub struct CliStatusResponse {
 // Self-Test API Types
 // ============================================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SelfTestRunRecordFromApi {
     pub id: u64,
     pub run_type: String,
@@ -951,7 +951,7 @@ pub struct SelfTestRunRecordFromApi {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SelfTestResultRecordFromApi {
     pub run_id: u64,
     pub worker_id: String,
@@ -963,7 +963,7 @@ pub struct SelfTestResultRecordFromApi {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SelfTestStatusResponseFromApi {
     pub enabled: bool,
     pub schedule: Option<String>,
@@ -972,13 +972,13 @@ pub struct SelfTestStatusResponseFromApi {
     pub next_run: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SelfTestHistoryResponseFromApi {
     pub runs: Vec<SelfTestRunRecordFromApi>,
     pub results: Vec<SelfTestResultRecordFromApi>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SelfTestRunResponseFromApi {
     pub run: SelfTestRunRecordFromApi,
     pub results: Vec<SelfTestResultRecordFromApi>,

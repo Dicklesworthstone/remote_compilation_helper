@@ -106,7 +106,10 @@ mkdir -p "$BASE"
 # Echoes "ok" or a stable error token. Args: <expect_scenario> <expect_status>.
 validate_smoke_json() {
     jq -r --arg bead "$BEAD_ID" --arg want_scenario "$1" --arg want_status "$2" '
-        if (type != "object") or ((has("run_id") and (.bead_id == $bead)) | not) then
+        if .api_version == "1.0" and .command == "self-test" and .success == true then
+            .data
+        else null end
+        | if (type != "object") or ((has("run_id") and (.bead_id == $bead)) | not) then
             "no_run_envelope"
         elif ((.plan.scenarios // []) | length) != 8 then
             "wrong_scenario_count:" + (((.plan.scenarios // []) | length) | tostring)

@@ -48,7 +48,7 @@ pub use hook::{hook_install, hook_status, hook_test, hook_uninstall};
 pub use shim::{shim_install, shim_status, shim_uninstall};
 
 // Re-export status/diagnostics commands for backward compatibility
-pub(crate) use status::query_restart_admission;
+pub(crate) use status::{CheckResponse, query_restart_admission};
 pub use status::{
     admit, check, daemon_admission_recover, daemon_admission_status, diagnose, self_test,
     status_overview,
@@ -91,6 +91,7 @@ pub use workers_deploy::workers_deploy_binary;
 pub use workers_setup::{workers_setup, workers_sync_toolchain};
 
 // Re-export init wizard for backward compatibility
+pub(crate) use init::InitResult;
 pub use init::init_wizard;
 
 // Re-export types for backward compatibility

@@ -1502,7 +1502,8 @@ remains available for the operator to decide whether all conditions are resolved
     rch workers benchmark             # Benchmark every configured worker
     rch workers benchmark css         # Benchmark one specific worker
     rch workers benchmark --all       # Equivalent to no worker id (explicit form)
-    rch workers benchmark css --force # Re-run even if recently benchmarked"#)]
+
+Each invocation measures a fresh compile. Use 'rch workers compare' for stored SpeedScores."#)]
     Benchmark {
         /// Worker ID to benchmark. Omit (or use --all) to benchmark every
         /// configured worker.
@@ -1513,13 +1514,6 @@ remains available for the operator to decide whether all conditions are resolved
         /// worker-id positional, but explicit for scripted invocations.
         #[arg(long, conflicts_with = "worker_id")]
         all: bool,
-
-        /// Re-run the benchmark even if the worker was benchmarked
-        /// recently (the recency check is informational today; the
-        /// flag is plumbed through so a future bead can wire it to a
-        /// "skip if measured within N minutes" gate without a CLI break).
-        #[arg(long)]
-        force: bool,
     },
 
     /// Side-by-side comparison of SpeedScore data across workers (br-ifq7s)
@@ -2389,11 +2383,19 @@ async fn async_main() {
             "capabilities".to_owned(),
             handle_capabilities(),
         ),
+        None if let Some(path) = bare_schema_path(&args) => (
+            Some(OutputFormat::Json),
+            path.clone(),
+            write_envelope_schema(&path, None),
+        ),
         None => {
             let mut matches = Cli::command()
                 .try_get_matches_from(&args)
                 .unwrap_or_else(|error| exit_with_usage(error, &args));
-            let (label, leaf) = parsed_command(&matches);
+            let (mut label, leaf) = parsed_command(&matches);
+            if label == "doctor" && leaf.contains_id("runbook") {
+                label.push_str(" runbook");
+            }
             let default_export = label == "config export"
                 && leaf.value_source("format") == Some(clap::parser::ValueSource::DefaultValue);
             let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
@@ -2411,7 +2413,12 @@ async fn async_main() {
             }
             let format = top_level_machine_output_requested(&cli)
                 .then(|| resolve_output_format(cli.format.as_deref(), cli.json));
-            (format, label, run(cli).await)
+            let result = if cli.schema && envelope_commands(&label).is_some() {
+                write_envelope_schema(&label, cli.command.as_ref())
+            } else {
+                run(cli).await
+            };
+            (format, label, result)
         }
     };
 
@@ -3165,18 +3172,201 @@ fn handle_schema_command(action: SchemaAction, ctx: &OutputContext) -> Result<()
     }
 }
 
-/// These discovery flags always emit a raw JSON document. Two of them run
-/// before CLI initialization, so there's no shared output context yet.
-fn write_discovery_json(json: &str) -> Result<()> {
+/// Raw documents (including discovery before CLI initialization) must report
+/// failed writes and flushes just like OutputContext::json.
+fn write_stdout_line(document: &str) -> Result<()> {
     ui::OutputWriter::stdout()
-        .write_line_checked(json)
+        .write_line_checked(document)
         .map_err(ui::context::OutputError::Delivery)?;
     Ok(())
 }
 
+/// Groups that publish schemas for the entire machine response. Older
+/// payload-only schemas below retain their original root and definitions.
+/// The wire names include historical spellings used by existing clients.
+const ENVELOPE_SCHEMAS: &[(&str, &[&str])] = &[
+    ("init", &["init"]),
+    ("status", &["status", "status-fleet", "status-remediation"]),
+    ("check", &["check"]),
+    (
+        "jobs",
+        &[
+            "jobs",
+            "jobs pending",
+            "jobs show",
+            "jobs attach",
+            "jobs cancel",
+            "jobs forget",
+            "jobs prune",
+            "jobs recover",
+        ],
+    ),
+    ("queue", &["queue"]),
+    ("cancel", &["cancel"]),
+    ("admit", &["admit"]),
+    ("gc", &["gc"]),
+    (
+        "cache",
+        &["cache.warm", "cache warm", "cache clean", "cache status"],
+    ),
+    (
+        "fleet",
+        &[
+            "fleet deploy",
+            "fleet rollback",
+            "fleet status",
+            "fleet verify",
+            "fleet drain",
+            "fleet history",
+            "fleet doctor",
+            "fleet.doctor.reliability",
+        ],
+    ),
+    ("shim", &["shim install", "shim status", "shim uninstall"]),
+    (
+        "agents",
+        &[
+            "agents list",
+            "agents status",
+            "agents install-hook",
+            "agents uninstall-hook",
+        ],
+    ),
+    (
+        "completions",
+        &[
+            "completions install",
+            "completions uninstall",
+            "completions status",
+        ],
+    ),
+    (
+        "self-test",
+        &["self-test", "self-test status", "self-test history"],
+    ),
+    (
+        "doctor",
+        &[
+            "doctor",
+            "doctor.reliability",
+            "doctor.fleet",
+            "doctor runbook",
+            "doctor.runbook.list",
+        ],
+    ),
+    ("footprints", &["footprints show", "footprints forget"]),
+    (
+        "speedscore",
+        &["speedscore", "speedscore list", "speedscore history"],
+    ),
+    ("update", &["update", "update check", "update verify"]),
+];
+
+fn envelope_commands(path: &str) -> Option<&'static [&'static str]> {
+    ENVELOPE_SCHEMAS
+        .iter()
+        .find_map(|&(group, names)| (group == path || names.contains(&path)).then_some(names))
+}
+
+/// Permit discovery without supplying a required subcommand or operand.
+/// Only accept a literal Clap path here. In particular, never interpret
+/// a workload argument such as `rch exec -- app --schema` as discovery.
+fn bare_schema_path(args: &[OsString]) -> Option<String> {
+    let (_, args) = args.split_first()?;
+    let path = match args {
+        [flag, path @ ..] if flag == "--schema" => path,
+        [path @ .., flag] if flag == "--schema" => path,
+        _ => return None,
+    };
+    let root = Cli::command();
+    let mut cmd = &root;
+    let mut names = Vec::new();
+    for part in path {
+        cmd = cmd.find_subcommand(part.to_str()?)?;
+        names.push(cmd.get_name());
+    }
+    let path = names.join(" ");
+    envelope_commands(&path).map(|_| path)
+}
+
+fn response_schema<T: serde::Serialize + schemars::JsonSchema>() -> serde_json::Value {
+    serde_json::json!(
+        SchemaSettings::draft07()
+            .into_generator()
+            .into_root_schema_for::<ApiResponse<T>>()
+    )
+}
+
+fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let names = envelope_commands(path).ok_or_else(|| anyhow::anyhow!("No schema for {path}"))?;
+    let mut schema = match path {
+        "init" => response_schema::<commands::InitResult>(),
+        "check" => response_schema::<commands::CheckResponse>(),
+        "cache warm" => response_schema::<CacheWarmResponse>(),
+        "completions install" => response_schema::<completions::InstallResult>(),
+        "completions uninstall" => response_schema::<completions::UninstallResult>(),
+        "completions status" => response_schema::<completions::CompletionsStatus>(),
+        "doctor runbook" => response_schema::<RunbookReport>(),
+        "self-test status" => response_schema::<status_types::SelfTestStatusResponseFromApi>(),
+        "self-test history" => response_schema::<status_types::SelfTestHistoryResponseFromApi>(),
+        "self-test" => {
+            let mut schema = response_schema::<status_types::SelfTestRunResponseFromApi>();
+            let run = schema["properties"]["data"].take();
+            let smoke = json!({
+                "type":"object",
+                "required":["run_id","bead_id","mode","dry_run","plan","events","log_path"],
+                "properties":{
+                    "run_id":{"type":"string"}, "mode":{"enum":["smoke","soak"]},
+                    "dry_run":{"type":"boolean"}, "events":{"type":"array"}, "plan":{"type":"object"}
+                }
+            });
+            let load = json!({
+                "type":"object",
+                "required":["run_id","bead_id","schema_version","mode","dry_run","qualified",
+                    "passed","outcomes","summary","scheduler_evidence","log_path"],
+                "properties":{
+                    "schema_version":{"const":2}, "mode":{"const":"load"},
+                    "dry_run":{"type":"boolean"}, "qualified":{"type":"boolean"},
+                    "passed":{"type":"boolean"}, "outcomes":{"type":"array"}
+                }
+            });
+            schema["properties"]["data"] = match command {
+                Some(Commands::SelfTest { load: true, .. }) => load,
+                Some(
+                    Commands::SelfTest { smoke: true, .. } | Commands::SelfTest { soak: true, .. },
+                ) => smoke,
+                _ => json!({"anyOf":[run, smoke, load]}),
+            };
+            schema
+        }
+        _ => json!(rch_common::api::schema::generate_api_response_schema()),
+    };
+    schema["title"] = json!(format!("rch {path} response"));
+    schema["properties"]["api_version"] = json!({"const": "1.0"});
+    schema["properties"]["command"] = match path {
+        "cache warm" => json!({"enum":["cache warm","cache.warm"]}),
+        "fleet doctor" => json!({"enum":["fleet doctor","fleet.doctor.reliability"]}),
+        "self-test" => json!({"const":"self-test"}),
+        _ if path.contains(' ') => json!({"const":path}),
+        _ => json!({"enum":names}),
+    };
+    schema["required"] = json!(["api_version", "timestamp", "command", "success"]);
+    // Load and GC failures can carry both an error and a diagnostic report.
+    schema["if"] = json!({"properties":{"success":{"const":true}}});
+    schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
+    schema["else"] = json!({"required":["error"], "properties":{"error":{"type":"object"}}});
+    Ok(schema)
+}
+
+fn write_envelope_schema(path: &str, command: Option<&Commands>) -> Result<()> {
+    let schema = envelope_schema(path, command)?;
+    write_stdout_line(&serde_json::to_string_pretty(&schema)?)
+}
+
 /// Handle --schema for the requested command's JSON output format.
 fn handle_schema_request(command: &Option<Commands>) -> Result<()> {
-    write_discovery_json(&schema_json_for_command(command)?)
+    write_stdout_line(&schema_json_for_command(command)?)
 }
 
 fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
@@ -3368,6 +3558,9 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
                 eprintln!("Usage: rch --schema <command> [subcommand]");
                 eprintln!();
                 eprintln!("Available schemas:");
+                for (group, _) in ENVELOPE_SCHEMAS {
+                    eprintln!("  rch --schema {group}");
+                }
                 eprintln!("  rch --schema config lint       # ConfigLintResponse");
                 eprintln!("  rch --schema config diff       # ConfigDiffResponse");
                 eprintln!("  rch --schema config show       # ConfigShowResponse");
@@ -3464,7 +3657,7 @@ fn handle_help_json_early(subcommand_path: &[String]) -> Result<()> {
         build_help_json(current_cmd)
     };
 
-    write_discovery_json(&serde_json::to_string_pretty(&output)?)
+    write_stdout_line(&serde_json::to_string_pretty(&output)?)
 }
 
 fn build_help_json(cmd: &clap::Command) -> HelpJsonOutput {
@@ -3580,6 +3773,9 @@ struct CommandCapability {
     /// Alternate command names accepted by clap.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     aliases: Vec<String>,
+    /// Wire command names covered by this group's full --schema response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_schema_commands: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
@@ -3816,7 +4012,7 @@ fn build_capabilities_output() -> CapabilitiesOutput {
 fn handle_capabilities() -> Result<()> {
     let output = build_capabilities_output();
 
-    write_discovery_json(&serde_json::to_string_pretty(&output)?)
+    write_stdout_line(&serde_json::to_string_pretty(&output)?)
 }
 
 fn handle_capabilities_command(ctx: &OutputContext) -> Result<()> {
@@ -3863,6 +4059,8 @@ fn command_capabilities() -> Vec<CommandCapability> {
         .map(|cmd| {
             let name = cmd.get_name().to_string();
             CommandCapability {
+                response_schema_commands: envelope_commands(&name)
+                    .map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
                 description: cmd.get_about().map(|s| s.to_string()).unwrap_or_default(),
                 category: command_category(&name).to_string(),
                 aliases: cmd
@@ -4612,17 +4810,8 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
         } => {
             commands::workers_probe(worker, all, verify_disabled, min_free_gib, ctx).await?;
         }
-        WorkersAction::Benchmark {
-            worker_id,
-            all: _,
-            force,
-        } => {
-            // `--all` is the explicit form of "no worker_id"; both
-            // resolve to None here and the command runs against every
-            // configured worker. `--force` is plumbed through for a
-            // future recency-check; the underlying benchmark function
-            // always runs today regardless.
-            commands::workers_benchmark_filtered(worker_id.as_deref(), force, ctx).await?;
+        WorkersAction::Benchmark { worker_id, .. } => {
+            commands::workers_benchmark_filtered(worker_id.as_deref(), ctx).await?;
         }
         WorkersAction::Compare { worker_ids } => {
             commands::workers_compare(&worker_ids, ctx).await?;
@@ -4756,7 +4945,7 @@ async fn handle_admit(
 /// `rch cache warm` per-worker result (br-4zm6u). Emitted in the JSON
 /// envelope under `data.workers[]` so consumers can summarize per-worker
 /// success/failure programmatically without parsing the human output.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct CacheWarmWorkerResult {
     worker_id: String,
     /// Exact destination selected by the worker's transfer pipeline.
@@ -4773,7 +4962,7 @@ struct CacheWarmWorkerResult {
 /// `rch cache warm` aggregate response. Carries every per-worker entry
 /// plus a top-level summary so consumers can grep for "all-ok" without
 /// iterating the array.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct CacheWarmResponse {
     project_root: String,
     project_id: String,
@@ -4858,7 +5047,7 @@ async fn handle_cache_clean(
     let style = ctx.theme();
     if execute {
         if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::ok("cache clean", &outcome));
+            ctx.json(&ApiResponse::ok("cache clean", &outcome))?;
         } else {
             println!(
                 "Pruned {} tree(s), reclaimed {} ({} failed) across {} base(s)",
@@ -4869,7 +5058,7 @@ async fn handle_cache_clean(
             );
         }
     } else if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("cache clean", &combined));
+        ctx.json(&ApiResponse::ok("cache clean", &combined))?;
     } else {
         for base in &bases {
             println!("base {}", base.display());
@@ -7143,7 +7332,7 @@ async fn handle_cache_warm(
     };
 
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("cache.warm", &response));
+        ctx.json(&ApiResponse::ok("cache.warm", &response))?;
     } else {
         eprintln!();
         eprintln!(
@@ -7326,6 +7515,14 @@ async fn handle_doctor(
     crate::doctor::run_doctor(ctx, options).await
 }
 
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct RunbookReport {
+    code: String,
+    name: String,
+    category: String,
+    markdown: String,
+}
+
 /// `rch doctor --runbook <code>` — render the authored runbook for the
 /// given RCH-Rnnn code as Markdown on stdout. Pastes cleanly into
 /// PagerDuty / Slack / wiki pages. br-62u24.20.
@@ -7345,16 +7542,25 @@ fn handle_runbook_render(code_str: &str, ctx: &OutputContext) -> Result<()> {
         )
     })?;
     let markdown = render_runbook_markdown(code, &entry);
-    // Runbook is data, not diagnostics — emit to stdout so operators can
-    // pipe to `pbcopy` / `xclip` / a file.
-    println!("{markdown}");
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(
+            "doctor runbook",
+            RunbookReport {
+                code: code.code().to_string(),
+                name: code.name().to_string(),
+                category: code.category().as_str().to_string(),
+                markdown,
+            },
+        ))?;
+    } else {
+        write_stdout_line(&markdown)?;
+    }
     tracing::info!(
         target: "rch::doctor::runbook",
         code = code.code(),
         name = code.name(),
         "doctor.runbook.rendered",
     );
-    let _ = ctx; // ctx unused for Markdown output; reserved for --json variant
     Ok(())
 }
 
@@ -10569,16 +10775,10 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "benchmark"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action:
-                    WorkersAction::Benchmark {
-                        worker_id,
-                        all,
-                        force,
-                    },
+                action: WorkersAction::Benchmark { worker_id, all },
             }) => {
                 assert!(worker_id.is_none(), "default has no worker_id");
                 assert!(!all, "default has no --all");
-                assert!(!force, "default has no --force");
             }
             _ => fail_expected("Expected workers benchmark command"),
         }
@@ -10590,35 +10790,20 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "benchmark", "css"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action:
-                    WorkersAction::Benchmark {
-                        worker_id,
-                        all: _,
-                        force: _,
-                    },
+                action: WorkersAction::Benchmark { worker_id, .. },
             }) => assert_eq!(worker_id, Some("css".to_string())),
             _ => fail_expected("Expected workers benchmark with worker id"),
         }
     }
 
     #[test]
-    fn cli_parses_workers_benchmark_force() {
+    fn cli_rejects_workers_benchmark_force() {
         let _guard = test_guard!();
-        let cli = Cli::try_parse_from(["rch", "workers", "benchmark", "css", "--force"]).unwrap();
-        match cli.command {
-            Some(Commands::Workers {
-                action:
-                    WorkersAction::Benchmark {
-                        worker_id,
-                        all: _,
-                        force,
-                    },
-            }) => {
-                assert_eq!(worker_id, Some("css".to_string()));
-                assert!(force);
-            }
-            _ => fail_expected("Expected workers benchmark --force"),
-        }
+        let Err(error) = Cli::try_parse_from(["rch", "workers", "benchmark", "css", "--force"])
+        else {
+            panic!("benchmark accepted a no-op flag");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]
@@ -10627,12 +10812,7 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "benchmark", "--all"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action:
-                    WorkersAction::Benchmark {
-                        worker_id,
-                        all,
-                        force: _,
-                    },
+                action: WorkersAction::Benchmark { worker_id, all },
             }) => {
                 assert!(worker_id.is_none());
                 assert!(all);
