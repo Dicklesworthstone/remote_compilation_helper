@@ -10,7 +10,7 @@
  *   node tests/snapshot.mjs
  */
 import { webcrypto as crypto } from "node:crypto";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -23,6 +23,7 @@ import {
   SNAPSHOT_GZIP_LEVEL,
 } from "../tools/envelope.mjs";
 import { expandBuilds, expandHints } from "../tools/llm-view.mjs";
+import { snapshotPlaintext } from "../tools/scaling.mjs";
 import {
   allSettledBounded,
   buildProbeScript,
@@ -2647,22 +2648,36 @@ chk("a corrupt previous file refuses reuse", (await existingSalt(outPath)) === n
 
 // The collector must never leave a readable plaintext snapshot next to the
 // ciphertext: `public/` is copied verbatim into `dist/` and published.
-const liveEnvelope = JSON.parse(
-  await readFile(new URL("../public/data/fleet.enc.json", import.meta.url), "utf8"),
-);
+// The published snapshot is intentionally gitignored. A clean checkout still
+// exercises the collector's serialized envelope, in a private directory.
+// Never substitute for an explicit input, a dangling link or a release check.
+const configuredSnapshot = process.env.RCH_DASH_BUNDLED_SNAPSHOT?.trim();
+let snapshotPath = configuredSnapshot || new URL("../public/data/fleet.enc.json", import.meta.url);
+if (!configuredSnapshot && process.env.RCH_DASH_REQUIRE_SNAPSHOT !== "1") {
+  try {
+    await lstat(snapshotPath);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    snapshotPath = join(dir, "collector.enc.json");
+    const snapshot = snapshotPlaintext(10);
+    await writeFile(snapshotPath, JSON.stringify(await encrypt(snapshot, PASS)), { flag: "wx" });
+    console.log("  Checking an encrypted ten-dispatcher fixture in a clean checkout");
+  }
+}
+const liveEnvelope = JSON.parse(await readFile(snapshotPath, "utf8"));
 chk(
-  "the published file is an envelope, not plaintext",
+  "the snapshot file contains an encrypted envelope",
   liveEnvelope.format === "rch.dashboard.enc.v1" && typeof liveEnvelope.ciphertext === "string",
 );
 chk(
-  "the published envelope exposes no fleet fields",
+  "the envelope exposes no fleet fields",
   !("workers" in liveEnvelope) && !("dispatchers" in liveEnvelope) && !("totals" in liveEnvelope),
 );
 // Self-describing transport: whatever the collector applied, a reader must be
 // able to name it. An envelope that arrived here with a codec this build cannot
 // inflate is a deployment that will 401/mojibake in production.
 chk(
-  "the published envelope declares a codec this build can read",
+  "the envelope declares a codec this build can read",
   isSupportedCompression(liveEnvelope.compression),
   `compression=${JSON.stringify(liveEnvelope.compression ?? null)}`,
 );

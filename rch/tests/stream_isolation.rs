@@ -19,33 +19,45 @@ use std::process::{Command, Stdio};
 /// Marker for ANSI escape sequences.
 const ANSI_ESC: &str = "\x1b[";
 
-/// Get the path to the rch binary.
-fn rch_binary() -> String {
-    std::env::var("RCH_BINARY").unwrap_or_else(|_| env!("CARGO_BIN_EXE_rch").to_string())
+/// Resolve the release override before changing the child's working directory.
+fn rch_binary() -> std::path::PathBuf {
+    let path = std::env::var_os("RCH_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_rch").into());
+    std::path::absolute(path).expect("resolve the test executable before changing directories")
 }
 
-/// Check if binary exists.
-fn check_binary() -> bool {
-    let rch = rch_binary();
-    std::path::Path::new(&rch).exists()
-}
-
-/// Skip test if binary not available.
+/// A bad release override must fail the test, even when Cargo built a fallback.
 macro_rules! require_binary {
     () => {
-        if !check_binary() {
-            eprintln!("Skipping test: rch binary not found at {}", rch_binary());
-            eprintln!("Build with: cargo build -p rch --release");
-            return;
-        }
+        let binary = rch_binary();
+        assert!(
+            binary.is_file(),
+            "missing rch executable at {binary:?}, check RCH_BINARY"
+        );
     };
+}
+
+fn isolated_client(root: &std::path::Path) -> Command {
+    let rch = rch_binary();
+    let mut command = Command::new(&rch);
+    command
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("RCH_CONFIG_DIR", root.join("config"))
+        .env("RCH_SOCKET_PATH", root.join("absent.sock"))
+        .env("XDG_CONFIG_HOME", root.join("etc"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .env("RCH_NO_SELF_HEALING", "1")
+        .env("RCH_NO_UPDATE_CHECK", "1");
+    command
 }
 
 /// Run rch with arguments and return (exit_code, stdout, stderr).
 fn run_rch(args: &[&str]) -> (i32, String, String) {
-    let rch = rch_binary();
-
-    let output = Command::new(&rch)
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_client(home.path())
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -61,9 +73,8 @@ fn run_rch(args: &[&str]) -> (i32, String, String) {
 
 /// Run rch with environment variable and return (exit_code, stdout, stderr).
 fn run_rch_with_env(args: &[&str], env_key: &str, env_val: &str) -> (i32, String, String) {
-    let rch = rch_binary();
-
-    let output = Command::new(&rch)
+    let home = tempfile::tempdir().unwrap();
+    let output = isolated_client(home.path())
         .args(args)
         .env(env_key, env_val)
         .stdout(Stdio::piped())
@@ -80,18 +91,20 @@ fn run_rch_with_env(args: &[&str], env_key: &str, env_val: &str) -> (i32, String
 
 /// Run hook with stdin input and return (exit_code, stdout, stderr).
 fn run_hook(input: &str) -> (i32, String, String) {
-    let rch = rch_binary();
-
-    let mut child = Command::new(&rch)
+    let home = tempfile::tempdir().unwrap();
+    let mut child = isolated_client(home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("Failed to spawn rch");
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes()).ok();
-    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .expect("send hook request");
 
     let output = child.wait_with_output().expect("Failed to wait for rch");
 
@@ -153,18 +166,14 @@ fn test_status_json_outputs_to_stdout() {
     require_binary!();
 
     logger.log(TestPhase::Execute, "Running status --json");
-    let (_exit, stdout, _stderr) = run_rch(&["status", "--json"]);
+    let (exit, stdout, stderr) = run_rch(&["status", "--json"]);
 
     logger.log(TestPhase::Verify, "Checking JSON validity");
-    // stdout should be valid JSON or empty
-    if !stdout.is_empty() {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
-        assert!(
-            parsed.is_ok(),
-            "status --json stdout must be valid JSON, got: {}",
-            stdout
-        );
-    }
+    assert_eq!(exit, 1, "status with no daemon: {stdout} {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("status error envelope");
+    assert_eq!(parsed["command"], "status");
+    assert_eq!(parsed["success"], false);
+    assert!(parsed["error"]["code"].is_string());
 
     // stdout must NOT contain ANSI codes
     assert!(
@@ -183,24 +192,60 @@ fn test_workers_list_json_outputs_to_stdout() {
 
     require_binary!();
 
-    logger.log(TestPhase::Execute, "Running workers list --json");
-    let (_exit, stdout, _stderr) = run_rch(&["workers", "list", "--json"]);
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    let workers = config.join("workers.toml");
+    let list = |expected_exit| {
+        let output = isolated_client(home.path())
+            .args(["workers", "list", "--json"])
+            .output()
+            .expect("list configured workers");
+        assert_eq!(output.status.code(), Some(expected_exit), "{output:?}");
+        assert!(!output.stdout.contains(&0x1b), "{output:?}");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!("workers list expected one envelope: {error}: {output:?}")
+            });
+        assert_eq!(envelope["command"], "workers list");
+        assert_eq!(envelope["api_version"], "1.0");
+        envelope
+    };
+    logger.log(TestPhase::Execute, "Read a private workers.toml");
+    std::fs::write(
+        &workers,
+        r#"[[workers]]
+id = "atlas-west"
+host = "atlas-west.build.internal"
+user = "builder"
+identity_file = "~/.ssh/build_fleet"
+total_slots = 6
+priority = 120
+tags = ["rust", "linux"]
+"#,
+    )
+    .unwrap();
+    let success = list(0);
+    assert_eq!(success["success"], true);
+    let inventory = success["data"]["workers"].as_array().unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0]["id"], "atlas-west");
+    assert_eq!(inventory[0]["total_slots"], 6);
+    assert_eq!(inventory[0]["tags"], serde_json::json!(["rust", "linux"]));
 
-    logger.log(TestPhase::Verify, "Checking JSON validity");
-    if !stdout.is_empty() {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
-        assert!(
-            parsed.is_ok(),
-            "workers list --json stdout must be valid JSON, got: {}",
-            stdout
-        );
-    }
-
-    assert!(
-        !stdout.contains(ANSI_ESC),
-        "workers list --json stdout contains ANSI codes: {}",
-        stdout
+    logger.log(
+        TestPhase::Verify,
+        "Reject malformed policy without returning a cached inventory",
     );
+    std::fs::write(
+        workers,
+        "[[workers]]\nid = \"atlas-east\"\ntotal_slots = [\n",
+    )
+    .unwrap();
+    let failure = list(1);
+    assert_eq!(failure["success"], false);
+    assert_eq!(failure["error"]["code"], "RCH-E003");
+    assert!(failure["data"].is_null());
 
     logger.pass();
 }
@@ -209,16 +254,11 @@ fn test_workers_list_json_outputs_to_stdout() {
 fn test_config_show_json_outputs_to_stdout() {
     require_binary!();
 
-    let (_exit, stdout, _stderr) = run_rch(&["config", "show", "--json"]);
-
-    if !stdout.is_empty() {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
-        assert!(
-            parsed.is_ok(),
-            "config show --json stdout must be valid JSON, got: {}",
-            stdout
-        );
-    }
+    let (exit, stdout, stderr) = run_rch(&["config", "show", "--json"]);
+    assert_eq!(exit, 0, "config show: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("configuration envelope");
+    assert_eq!(parsed["command"], "config show");
+    assert_eq!(parsed["success"], true);
 
     assert!(
         !stdout.contains(ANSI_ESC),
@@ -236,7 +276,8 @@ fn test_hook_stdout_is_clean() {
     require_binary!();
 
     let input = r#"{"tool_name":"Bash","tool_input":{"command":"echo hello"}}"#;
-    let (_exit, stdout, _stderr) = run_hook(input);
+    let (exit, stdout, stderr) = run_hook(input);
+    assert_eq!(exit, 0, "pass-through hook: {stderr}");
 
     if !stdout.is_empty() {
         let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
@@ -258,18 +299,17 @@ fn test_hook_stdout_is_clean() {
 fn test_hook_cargo_stdout_is_clean() {
     require_binary!();
 
-    // Cargo build command
-    let input = r#"{"tool_name":"Bash","tool_input":{"command":"cargo build"}}"#;
-    let (_exit, stdout, _stderr) = run_hook(input);
-
-    if !stdout.is_empty() {
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
-        assert!(
-            parsed.is_ok(),
-            "hook stdout must be valid JSON or empty, got: {}",
-            stdout
-        );
-    }
+    let input = r#"{"tool_name":"Bash","tool_input":{"command":"cargo build --locked -p rch-common","timeout":60000}}"#;
+    let (exit, stdout, stderr) = run_hook(input);
+    assert_eq!(exit, 0, "build hook: {stderr}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout).expect("build hook decision");
+    let decision = &parsed["hookSpecificOutput"];
+    assert_eq!(decision["hookEventName"], "PreToolUse");
+    assert_eq!(
+        decision["updatedInput"]["command"],
+        "rch exec -- cargo build --locked -p rch-common"
+    );
+    assert_eq!(decision["updatedInput"]["timeout"], 60000);
 
     assert!(
         !stdout.contains(ANSI_ESC),
@@ -602,15 +642,9 @@ fn test_all_json_commands_parseable() {
     for args in json_commands {
         let (_exit, stdout, _stderr) = run_rch(&args);
 
-        if !stdout.is_empty() {
-            let parsed: Result<serde_json::Value, _> = serde_json::from_str(&stdout);
-            assert!(
-                parsed.is_ok(),
-                "{} output must be valid JSON, got: {}",
-                args.join(" "),
-                stdout
-            );
-        }
+        let parsed: serde_json::Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|error| panic!("{} requires JSON: {error}: {stdout}", args.join(" ")));
+        assert_eq!(parsed["api_version"], "1.0");
 
         assert!(
             !stdout.contains(ANSI_ESC),
@@ -659,8 +693,7 @@ fn test_stream_isolation_summary() {
     for (name, args) in json_commands {
         let (_exit, stdout, _stderr) = run_rch(&args);
 
-        let is_valid_json =
-            stdout.is_empty() || serde_json::from_str::<serde_json::Value>(&stdout).is_ok();
+        let is_valid_json = serde_json::from_str::<serde_json::Value>(&stdout).is_ok();
         let has_ansi = stdout.contains(ANSI_ESC);
 
         eprintln!(
