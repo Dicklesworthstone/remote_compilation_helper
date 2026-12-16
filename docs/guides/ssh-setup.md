@@ -144,14 +144,25 @@ Host rch-worker-1
 
 ### SSH Multiplexing (Faster Connections)
 
-```
-Host *
-  ControlMaster auto
-  ControlPath ~/.ssh/cm-%r@%h:%p
-  ControlPersist 10m
+To reuse one SSH connection per dispatch, set `ssh_control_persist_secs` in
+the `[transfer]` section of the RCH config (see
+[configuration.md](configuration.md)):
+
+```toml
+[transfer]
+ssh_control_persist_secs = 300
 ```
 
-This keeps a connection open for reuse (faster `rsync` and probes).
+Do not give worker hosts a `ControlMaster` in your own `~/.ssh/config`. A
+shared master carries every concurrent RCH session over one connection, and the
+worker's sshd refuses sessions beyond its `MaxSessions` limit (10 by default;
+the worker logs `error: no more sessions`). OpenSSH then connects directly but
+prints `mux_client_request_session: session request failed: Session open
+refused by peer` and `ControlSocket ... already exists, disabling multiplexing`
+on stderr. RCH's control-plane checks require empty stderr, so the attempt
+fails, and once retries run out the build runs locally. If you keep a shared
+master for a worker, raise `MaxSessions` in that worker's `sshd_config` well
+above your peak number of concurrent RCH sessions.
 
 RCH's own connections use private sockets under `~/.ssh/rch/rch-*/master`
 and an owned foreground SSH process. A guardian closes these connections if
