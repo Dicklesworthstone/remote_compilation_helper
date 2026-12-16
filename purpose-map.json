@@ -96,7 +96,7 @@
           }
         }
       ],
-      "gap": "The local CLI reads a real encrypted snapshot generated from the scaling workload. The browser and hosted endpoint require independent verification."
+      "gap": "The CLI and a separate Chromium run read a real encrypted snapshot generated from the scaling workload. The hosted endpoint still requires independent verification."
     }
   ]
 }

@@ -559,10 +559,14 @@ per machine — because `rchd` derates independently on each.
 
 ```sh
 npm run build                # bakes the Vite base path (RCH_DASH_BASE) into dist/
-npm run serve:dist &         # vite preview on 127.0.0.1:4174, honoring that base
-RCH_DASH_PASSPHRASE='...' npm run test:e2e
+RCH_DASH_PASSPHRASE='...' npm run test:e2e -- --preview
                              # pass RCH_DASH_BASE=/ too if you built with it
 ```
+
+The `--preview` flag serves this build on a private loopback port for the
+duration of the test. Omit it to test an existing server on
+`RCH_DASH_E2E_PORT` (default 4174). Playwright uses its bundled Chromium
+by default. Set `RCH_DASH_CHROMIUM` to use an existing Chromium executable.
 
 Drives real Chromium against a real encrypted snapshot: gate, wrong-vs-right
 passphrase, rendering, drawers, filtering, theme, cookie session, lock, mobile

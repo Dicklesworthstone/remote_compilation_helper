@@ -9,19 +9,17 @@
  *
  * Usage:
  *   npm run build
- *   python3 -m http.server 4174 --directory dist &
- *   RCH_DASH_PASSPHRASE='...' node tests/e2e.mjs
+ *   RCH_DASH_PASSPHRASE='...' npm run test:e2e -- --preview
  *
- * Set RCH_DASH_E2E_PORT to use a different port. Worth doing whenever anything
- * else on the box might already be serving 4174: a second server silently loses
- * the bind and the FIRST one answers, so the suite would happily validate a
- * stale bundle it did not build and report a pass (or a mystery timeout).
+ * --preview serves this build on a private loopback port. Omit it to test
+ * an existing server on RCH_DASH_E2E_PORT (default 4174).
  */
 
 import { createHash, webcrypto as nodeCrypto } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { chromium } from "playwright";
 
@@ -43,10 +41,17 @@ if (existsSync(`${root}/.env`)) {
 }
 
 const BASE = process.env.RCH_DASH_BASE ?? "/remote_compilation_helper/";
-const PORT = process.env.RCH_DASH_E2E_PORT ?? "4174";
+const preview = process.argv.includes("--preview")
+  ? await (await import("vite")).preview({
+      root,
+      base: BASE,
+      preview: { host: "127.0.0.1", port: 0, strictPort: true },
+    })
+  : null;
+const PORT = preview ? preview.httpServer.address().port : (process.env.RCH_DASH_E2E_PORT ?? "4174");
 const URL = `http://127.0.0.1:${PORT}${BASE}`;
 const PASS = process.env.RCH_DASH_PASSPHRASE || env.RCH_DASH_PASSPHRASE;
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.RCH_DASH_CHROMIUM || undefined });
 const page = await browser.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -94,9 +99,10 @@ check("unlocks with correct passphrase", kpis.length >= 5, kpis.join(" | "));
 // parseable. A codec mismatch that happened to inflate to valid-looking JSON
 // would pass every rendering assertion in this file. It runs its own decrypt
 // (independent of the app's code path) and compares SHA-256 against Node's.
+let inventory;
 {
   const envUrl = new global.URL("data/fleet.enc.json", URL).href;
-  const envelope = await (await fetch(envUrl)).json();
+  const envelope = await (await fetch(envUrl, { signal: AbortSignal.timeout(15000) })).json();
   const b64ToBuf = (b64) => {
     const b = Buffer.from(b64, "base64");
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
@@ -125,10 +131,18 @@ check("unlocks with correct passphrase", kpis.length >= 5, kpis.join(" | "));
   const compressed = nodePlain.length;
   if (envelope.compression === "gzip") nodePlain = gunzipSync(nodePlain);
   const nodeDigest = createHash("sha256").update(nodePlain).digest("hex");
+  try {
+    inventory = JSON.parse(nodePlain).workers;
+  } catch {
+    throw new Error("Cannot parse the decrypted fleet snapshot");
+  }
+  if (!Array.isArray(inventory) || !inventory.length) {
+    throw new Error("The browser smoke test needs a snapshot with at least one worker");
+  }
 
   const inBrowser = await page.evaluate(
     async ({ envUrl, pass }) => {
-      const env = await (await fetch(envUrl, { cache: "no-store" })).json();
+      const env = await (await fetch(envUrl, { cache: "no-store", signal: AbortSignal.timeout(15000) })).json();
       const b64 = (s) => {
         const bin = atob(s);
         const b = new Uint8Array(bin.length);
@@ -286,20 +300,39 @@ await page.keyboard.press("Escape");
 await page.waitForTimeout(300);
 check("drawer closes on Escape", (await page.locator(".drawer").count()) === 0);
 
-// filtering
-await page.fill(".search", "hz");
-await page.waitForTimeout(400);
-const filtered = await page.locator(".wcard").count();
-check("search filters", filtered > 0 && filtered < cards, `${filtered} of ${cards}`);
-check("filter persists in URL hash", page.url().includes("q=hz"), page.url());
-await page.fill(".search", "");
+// Dev cards stay visible even when the search removed every worker. Compare
+// worker identities against the decrypted input, including after a reload.
+const workersSection = page.locator(".section").filter({
+  has: page.locator(".section-head h2", { hasText: /^Workers$/ }),
+});
+const visibleIds = async () => (await workersSection.locator(".wcard .wname").allTextContents()).sort();
+const allIds = inventory.map((w) => w.id).sort();
+check("all workers render", isDeepStrictEqual(await visibleIds(), allIds));
+const query = allIds[0].toLowerCase();
+const matches = inventory.filter((w) =>
+  [w.id, w.host, ...(w.tags ?? [])].some((value) => value?.toLowerCase().includes(query)),
+).map((w) => w.id).sort();
+const search = page.getByLabel("Filter workers");
+await search.fill(query);
+await page.waitForURL((url) => new URLSearchParams(url.hash.slice(1)).get("q") === query);
+check("search shows matching workers", isDeepStrictEqual(await visibleIds(), matches));
+await page.reload({ waitUntil: "load" });
+await search.waitFor();
+check("filter survives reload", (await search.inputValue()) === query && isDeepStrictEqual(await visibleIds(), matches));
+await search.fill("no-worker-" + createHash("sha256").update(JSON.stringify(allIds)).digest("hex"));
+check("no match shows an empty worker list", (await visibleIds()).length === 0 &&
+  await workersSection.getByText("No workers match this filter.").isVisible());
+await search.fill("");
+check("clearing search restores every worker", isDeepStrictEqual(await visibleIds(), allIds));
 
-// status chip filter
-await page.locator("button.chip", { hasText: "healthy" }).first().click();
-await page.waitForTimeout(400);
-check("status chip filters", (await page.locator(".wcard").count()) > 0);
-await page.locator("button.chip", { hasText: "all" }).first().click();
-await page.waitForTimeout(300);
+const healthyIds = (await workersSection.locator(".wcard:has(.pill.healthy) .wname").allTextContents()).sort();
+const chips = workersSection.locator("button.chip");
+const healthy = chips.filter({ hasText: /^healthy\b/ });
+await healthy.click();
+check("healthy filter shows exactly the healthy workers",
+  await healthy.getAttribute("aria-pressed") === "true" && isDeepStrictEqual(await visibleIds(), healthyIds));
+await chips.filter({ hasText: /^all\b/ }).click();
+check("clearing the status filter restores every worker", isDeepStrictEqual(await visibleIds(), allIds));
 
 // theme toggle
 const before = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -532,9 +565,6 @@ check(
 }
 
 // worker drawer: slots-per-dev-machine rows cross-link to dev drawers
-const workersSection = page.locator(".section").filter({
-  has: page.locator(".section-head h2", { hasText: /^Workers$/ }),
-});
 await workersSection.locator(".wcard").first().click();
 await page.waitForSelector(".drawer", { timeout: 15000 });
 const seenByText = await page.locator(".drawer").innerText();
@@ -600,6 +630,13 @@ check(
     (await page.locator(".kpi-value").count()) > 0,
 );
 
+// Check the dashboard itself as well as the locked gate on a phone.
+await page.setViewportSize({ width: 390, height: 844 });
+const fitsViewport = () => page.evaluate(
+  () => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 2,
+);
+check("unlocked dashboard fits at 390px", await page.locator(".kpis").isVisible() && await fitsViewport());
+
 // lock clears it: gate back, nothing decrypted on screen.
 await page.locator("button.icon-btn", { hasText: "Lock" }).click();
 await page.waitForSelector(".gate-card", { timeout: 15000 });
@@ -614,16 +651,11 @@ check(
   (await page.locator(".kpis").count()) === 0 && (await page.locator(".gate-card").count()) === 1,
 );
 
-// mobile viewport
-await page.setViewportSize({ width: 390, height: 844 });
-await page.waitForTimeout(300);
-const overflow = await page.evaluate(
-  () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 2,
-);
-check("no horizontal overflow at 390px", !overflow);
+check("locked dashboard fits at 390px", await fitsViewport());
 
 check("no page errors", errors.length === 0, errors.slice(0, 2).join(" | "));
 
 await browser.close();
+await preview?.close();
 console.log(failures === 0 ? "\nALL CHECKS PASSED" : `\n${failures} CHECK(S) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

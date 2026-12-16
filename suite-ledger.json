@@ -10,6 +10,11 @@
   "default_commands": ["cargo test --workspace", "cd dashboard && npm test", "cd site && bun run test"],
   "existing_specialized_runs": [
     {
+      "command": "cd dashboard && npm run test:e2e -- --preview",
+      "requires": "Built dashboard with an encrypted multi-worker snapshot, RCH_DASH_PASSPHRASE, and Playwright Chromium or RCH_DASH_CHROMIUM.",
+      "evidence": "2026-12-16 on Chromium. The old assertions passed two broken builds that hid every worker on search or ignored the status chip. The new assertions failed on both. Both versions ran the affected branches, confirmed by loopback request logs."
+    },
+    {
       "command": "RCH_E2E_REQUIRE_WORKERS=1 scripts/run_true_e2e.sh",
       "requires": "Dedicated test worker configuration, reachable SSH targets and isolated remote paths. The two Cargo targets require true-e2e and explicit inclusion of ignored live tests."
     },
