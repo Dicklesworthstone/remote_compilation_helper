@@ -6164,6 +6164,7 @@ async fn handle_release_worker_from(
         remote_command_started,
         released_disk_budget,
         worker_endpoint,
+        admitted_disk,
     ) = if let Some(build_id) = request.build_id {
         let completion = ctx
             .history
@@ -6215,6 +6216,14 @@ async fn handle_release_worker_from(
         };
         let remote_command_started = !prelaunch_refused && state.remote_command_started();
         let released_disk_budget = state.has_disk_budget_reservation();
+        // What admission funded: the sampled free space, growth and floor.
+        let admitted_disk = state.disk_free_start_gib.map(|free_gib| {
+            (
+                free_gib,
+                u64::from(state.disk_headroom_gib),
+                state.disk_floor_gib,
+            )
+        });
         (
             WorkerId::new(state.worker_id),
             state.slots,
@@ -6222,6 +6231,7 @@ async fn handle_release_worker_from(
             remote_command_started,
             released_disk_budget,
             state.worker_endpoint,
+            admitted_disk,
         )
     } else {
         anyhow::bail!("release requires durable build_id; unowned slot release refused")
@@ -6392,6 +6402,37 @@ async fn handle_release_worker_from(
                 exit_code,
                 "Invalidated cached worker disk capacity after prelaunch RCH-E330 admission refusal"
             );
+            // The worker's ledger refused what this daemon's sample and own
+            // reservations funded. Other dispatchers' live reservations there,
+            // which no capacity probe reports, hold at least the difference;
+            // without charging it, a fresh sample sends the next build of this
+            // size to the same refusal after another full source sync. Only
+            // the client's confirmation that the command never started makes
+            // this a ledger refusal. The worker's reason is not reported, so a
+            // rare pre-launch monitor failure is held the same way.
+            if prelaunch_refused && let Some((free_gib, growth_gib, floor_gib)) = admitted_disk {
+                let withheld_gib = ctx.history.unseen_disk_reservation_gib(
+                    release_worker_id.as_str(),
+                    free_gib,
+                    growth_gib,
+                    floor_gib,
+                );
+                if worker
+                    .hold_foreign_disk_reservations(endpoint, withheld_gib)
+                    .await
+                {
+                    info!(
+                        build_id = rec.id,
+                        worker_id = %release_worker_id,
+                        withheld_gib,
+                        sampled_free_gib = free_gib,
+                        growth_gib,
+                        floor_gib,
+                        hold_secs = crate::workers::FOREIGN_DISK_HOLD_TTL.as_secs(),
+                        "Holding worker disk space other dispatchers reserve after its prelaunch RCH-E330 refusal"
+                    );
+                }
+            }
         }
 
         // Proactively refresh build-disk capacity in the background as soon as
@@ -24463,6 +24504,279 @@ mod tests {
         // Fresh capability publication restores admission cleanly.
         worker.set_capabilities(caps).await;
         assert!(worker.disk_capacity_observation().await.is_some());
+    }
+
+    /// A worker's disk ledger also holds other dispatchers' live budgets, and
+    /// no capacity probe reports them. Once the worker refuses before launch a
+    /// build this daemon's sample funded (RCH-E330), admission charges the
+    /// inferred shortfall against later samples until the hold expires: a
+    /// build of the refused size no longer syncs to the same refusal, a
+    /// smaller one still fits, and the measured sample stays unchanged.
+    #[tokio::test]
+    async fn prelaunch_e330_holds_unseen_worker_disk_reservations_until_expiry() {
+        use crate::disk_pressure::{
+            DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection,
+        };
+        use crate::workers::FOREIGN_DISK_HOLD_TTL;
+
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-held", 4)).await;
+        let worker = pool.get(&WorkerId::new("w-held")).await.unwrap();
+        let caps = rch_common::WorkerCapabilities {
+            disk_free_gb: Some(75.0),
+            disk_total_gb: Some(900.0),
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        worker.set_capabilities(caps.clone()).await;
+        let ctx = make_test_context(pool.clone());
+        // The selector's default reserve floor is 10 GiB.
+        let request = |growth_gib| SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            job_mode: false,
+            project: "proj-held".to_string(),
+            command: None,
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 1,
+            disk_headroom_gib: growth_gib,
+            preferred_workers: Vec::new(),
+            toolchain: None,
+            required_runtime: RequiredRuntime::default(),
+            classification_duration_us: None,
+            hook_pid: None,
+            required_tools: Vec::new(),
+        };
+        let release = |build_id, wrapper: &str, exit_code, worker_fault| ReleaseRequest {
+            worker_id: WorkerId::new("w-held"),
+            slots: 1,
+            build_id: Some(build_id),
+            exit_code: Some(exit_code),
+            duration_ms: Some(150),
+            bytes_transferred: None,
+            transfer: None,
+            disk_peak_output_bytes: None,
+            disk_peak_growth_bytes: None,
+            disk_observation: None,
+            local_wrapper_id: Some(wrapper.into()),
+            timing: None,
+            worker_fault,
+            worker_disk_full: false,
+            worker_disk_roots: Vec::new(),
+            worker_live_checkout_refused: false,
+            worker_source_busy: false,
+            worker_source_topology_mismatch: None,
+        };
+        let short = |required_gib| {
+            Some(DiskHeadroomRejection::Insufficient {
+                free_gib: 75,
+                required_gib,
+            })
+        };
+
+        // This daemon's own build stays live, with a larger floor, while the
+        // worker refuses the next one.
+        let own = ctx
+            .history
+            .try_start_active_build_with_waiter(
+                "proj-own".into(),
+                "w-held".into(),
+                "cargo test -p own".into(),
+                0,
+                Some("wrap-own".into()),
+                1,
+                rch_common::BuildLocation::Remote,
+                None,
+                DiskHeadroomAdmission {
+                    requested_gib: 13,
+                    floor_gib: 12,
+                    capacity: worker.admission_disk_capacity().await,
+                    warm_policy: None,
+                },
+                Some(worker.endpoint_snapshot().await),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(worker.reserve_slots(1).await);
+        let endpoint = worker.endpoint_snapshot().await;
+        let start_held = |wrapper: &'static str, capacity| {
+            ctx.history
+                .try_start_active_build_with_waiter(
+                    "proj-held".into(),
+                    "w-held".into(),
+                    "cargo build".into(),
+                    0,
+                    Some(wrapper.into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 20,
+                        floor_gib: 10,
+                        capacity,
+                        warm_policy: None,
+                    },
+                    Some(endpoint.clone()),
+                )
+                .unwrap()
+                .unwrap()
+        };
+
+        // Without the client's confirmation that the command never started,
+        // an exit-120 release proves no ledger refusal and holds nothing.
+        let unconfirmed = start_held("wrap-unconfirmed", worker.admission_disk_capacity().await);
+        assert!(worker.reserve_slots(1).await);
+        handle_release_worker(&ctx, release(unconfirmed.id, "wrap-unconfirmed", 120, true))
+            .await
+            .unwrap();
+        worker.set_capabilities(caps.clone()).await;
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-held", &request(20))
+                .await,
+            None,
+            "an unconfirmed exit-120 release holds nothing"
+        );
+        let refused = start_held("wrap-held", worker.admission_disk_capacity().await);
+        assert!(worker.reserve_slots(1).await);
+        // Own 33 GiB, 20 more and the 12 GiB floor fit in 75 GiB.
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-held", &request(20))
+                .await,
+            None
+        );
+
+        handle_release_worker_from(
+            &ctx,
+            release(refused.id, "wrap-held", 120, true),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        // The refusal invalidated the sample; publish the refreshed probe.
+        worker.set_capabilities(caps.clone()).await;
+        // Unseen: 75 + 1 - (own 13 + refused 20 + floor 12) = 31 GiB.
+        for (growth_gib, expected) in [(20, short(76)), (19, None)] {
+            assert_eq!(
+                ctx.worker_selector
+                    .disk_headroom_failure(&worker, "w-held", &request(growth_gib))
+                    .await,
+                expected,
+                "{growth_gib} GiB beside the live own build"
+            );
+        }
+        // Authoritative admission charges the same hold through the slot
+        // handoff; the request may wait for its own build, not dispatch.
+        let execution = request(20);
+        let slot = worker
+            .reserve_slots_for_endpoint(
+                1,
+                &worker.endpoint_snapshot().await,
+                &crate::admission::ExecutionRequirements::new(&execution),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            ctx.history.disk_headroom_availability(
+                "w-held",
+                &DiskHeadroomAdmission {
+                    requested_gib: 20,
+                    floor_gib: 10,
+                    capacity: slot.disk_capacity,
+                    warm_policy: None,
+                },
+            ),
+            DiskHeadroomAvailability::Reserved(DiskHeadroomRejection::Insufficient {
+                free_gib: 75,
+                required_gib: 76,
+            })
+        ));
+        worker.release_slots(1).await;
+        assert_eq!(
+            worker
+                .disk_capacity_observation()
+                .await
+                .unwrap()
+                .current_free_gib("w-held"),
+            Some(75),
+            "pressure and footprint learning keep the measured free space"
+        );
+
+        // The own build's 13 GiB and 12 GiB floor leave with it; the unseen
+        // 31 GiB stays held.
+        handle_release_worker(&ctx, release(own.id, "wrap-own", 0, false))
+            .await
+            .unwrap();
+        worker.set_capabilities(caps.clone()).await;
+        for (growth_gib, expected) in [(20, None), (34, None), (35, short(76))] {
+            assert_eq!(
+                ctx.worker_selector
+                    .disk_headroom_failure(&worker, "w-held", &request(growth_gib))
+                    .await,
+                expected,
+                "{growth_gib} GiB after the own build completed"
+            );
+        }
+        let placed = handle_select_worker(&ctx, request(35), false, None)
+            .await
+            .unwrap();
+        assert!(
+            placed.worker.is_none(),
+            "a build of the refused size must not sync to the same refusal"
+        );
+        let placed = handle_select_worker_with_wrapper(
+            &ctx,
+            request(34),
+            false,
+            None,
+            Some("wrap-placed".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            placed.worker.map(|selected| selected.id),
+            Some(WorkerId::new("w-held"))
+        );
+        let placed = placed.build_id.unwrap();
+        assert_eq!(
+            ctx.history
+                .active_build(placed)
+                .unwrap()
+                .disk_free_start_gib,
+            Some(75),
+            "a build admitted under the hold records the measured free space"
+        );
+        handle_release_worker(&ctx, release(placed, "wrap-placed", 0, false))
+            .await
+            .unwrap();
+        worker.set_capabilities(caps.clone()).await;
+
+        // Only the hold blocks 35 GiB now. It is a reservation that expires,
+        // so a queued request waits it out instead of being refused.
+        worker.age_foreign_disk_hold(FOREIGN_DISK_HOLD_TTL - Duration::from_secs(30));
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-held", &request(35))
+                .await,
+            short(76)
+        );
+        let expiring = Arc::clone(&worker);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            expiring.age_foreign_disk_hold(Duration::from_secs(30));
+        });
+        let queued = handle_select_worker(&ctx, request(35), true, Some(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            queued.worker.map(|selected| selected.id),
+            Some(WorkerId::new("w-held")),
+            "an expired hold lets one placement test the worker again"
+        );
     }
 
     /// bd-yeb9u: releasing a disk-budgeted build spawns a background capability

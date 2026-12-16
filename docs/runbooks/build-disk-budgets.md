@@ -250,6 +250,19 @@ largest active floor. Entries are retired when the recorded boot has changed
 or the process group has no executing members, not by a timeout or a partial
 directory scan. Do not remove this ledger to manufacture free capacity.
 
+No capacity probe reports the ledger's reservations, so a daemon funds a build
+from the worker's raw free space and learns about other dispatchers' budgets
+only when the worker refuses. After a confirmed refusal before launch, the
+daemon holds the least space the ledger must have held beyond its own
+reservations: the sampled free space plus 1 GiB, less its remaining
+reservations on that worker, the refused growth and the largest floor. For 10
+minutes admission charges that hold like an active reservation. A build of the
+refused size goes to another worker or waits, a smaller one can still use the
+worker, and pressure and cleanup keep the measured free space. The daemon logs
+each hold as `Holding worker disk space other dispatchers reserve`. The
+refusal's reason is not reported to the daemon, so a rare pre-launch
+`monitor_unavailable` refusal is held the same way.
+
 ## Runtime enforcement and failure handling
 
 The supervisor measures allocated blocks in the remote workspace and the managed

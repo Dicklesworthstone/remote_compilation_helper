@@ -1609,13 +1609,19 @@ impl BuildHistory {
         };
         match failure {
             DiskHeadroomRejection::Insufficient { .. }
-                if active.values().any(|state| {
-                    state.location == BuildLocation::Remote && state.worker_id == worker_id
-                }) && disk.check_after_completion(worker_id, 0, None).is_ok() =>
+                if (disk.charges_held_reservations()
+                    || active.values().any(|state| {
+                        state.location == BuildLocation::Remote && state.worker_id == worker_id
+                    }))
+                    && disk
+                        .without_held_reservations()
+                        .check_after_completion(worker_id, 0, None)
+                        .is_ok() =>
             {
                 // The real check already validated the completion cutoff. Use
                 // this request's floor: a larger competing floor retires with
-                // that owner, just like its whole growth reservation.
+                // that owner, just like its whole growth reservation. Room the
+                // worker holds for other dispatchers expires the same way.
                 DiskHeadroomAvailability::Reserved(failure)
             }
             DiskHeadroomRejection::Stale if disk.last_sample_fits_alone(worker_id) => {
@@ -1658,6 +1664,32 @@ impl BuildHistory {
             worker_id,
             reserved_disk_headroom(active, worker_id),
             completed.get(worker_id).copied(),
+        )
+    }
+
+    /// The inverse of [`Self::check_disk_headroom_locked`] for a build its
+    /// worker refused before launch: the least space the worker's own ledger
+    /// must hold beyond this daemon's reservations there (other dispatchers'
+    /// live budgets, or a larger floor) for `sampled_free_gib`, the space
+    /// admission funded the refused build from, to have been short. Call it
+    /// after the refused build left the active set.
+    pub(crate) fn unseen_disk_reservation_gib(
+        &self,
+        worker_id: &str,
+        sampled_free_gib: u64,
+        requested_gib: u64,
+        floor_gib: u64,
+    ) -> u64 {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        let floor_gib = active
+            .values()
+            .filter(|state| state.location == BuildLocation::Remote && state.worker_id == worker_id)
+            .map(|state| state.disk_floor_gib)
+            .fold(floor_gib, u64::max);
+        sampled_free_gib.saturating_add(1).saturating_sub(
+            reserved_disk_headroom(&active, worker_id)
+                .saturating_add(requested_gib)
+                .saturating_add(floor_gib),
         )
     }
 
@@ -7156,8 +7188,18 @@ mod tests {
             history.learned_footprint_gib("engine", "cargo test --test other"),
             Some(60.0)
         );
+        assert_eq!(
+            std::fs::read(&ownership_path).unwrap(),
+            ownership,
+            "a scoped forget leaves durable ownership untouched"
+        );
 
+        // Loading is a daemon restart, and a restart rewrites ownership with
+        // max(saved next_queue_id, the clock's queue epoch). Once a second
+        // has passed since `history` was built the clock wins and the bytes
+        // change, so the full forget is compared with what the restart left.
         let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        let restarted_ownership = std::fs::read(&ownership_path).unwrap();
         assert_eq!(
             restored.footprint_snapshot("engine", Some(command)).records,
             after.records
@@ -7173,7 +7215,11 @@ mod tests {
             history.learned_footprint_gib("engine-copy", command),
             Some(90.0)
         );
-        assert_eq!(std::fs::read(&ownership_path).unwrap(), ownership);
+        assert_eq!(
+            std::fs::read(&ownership_path).unwrap(),
+            restarted_ownership,
+            "a full forget leaves durable ownership untouched"
+        );
         let retained = history.active_build(active.id).unwrap();
         assert_eq!(retained.disk_headroom_gib, active.disk_headroom_gib);
         assert_eq!(retained.disk_floor_gib, active.disk_floor_gib);

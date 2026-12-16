@@ -1034,6 +1034,9 @@ pub struct WorkerState {
     capabilities: RwLock<WorkerCapabilities>,
     disk_capacity_generation: Arc<AtomicU64>,
     disk_capacity_observation: RwLock<Option<DiskCapacityObservation>>,
+    /// Space other dispatchers hold in this worker's disk ledger, inferred
+    /// from its latest prelaunch refusal; admission charges it until expiry.
+    foreign_disk_hold: std::sync::Mutex<Option<ForeignDiskHold>>,
     /// Serialize daemon-side capability requests from health, operators and selection.
     capability_probe: tokio::sync::Mutex<()>,
     /// Coalesced flag indicating a build completion/invalidation requires a
@@ -1139,6 +1142,30 @@ pub(crate) struct WorkerEndpointSnapshot {
 #[derive(Debug, Clone)]
 pub(crate) struct WorkerSlotAdmission {
     pub disk_capacity: Option<DiskCapacityObservation>,
+}
+
+/// How long admission charges space inferred to belong to other dispatchers.
+/// Each placement that ends in a worker's prelaunch disk refusal costs a full
+/// source sync first (53-342 s observed on css, 2026-12-16); after this window
+/// one placement may test the worker again.
+pub(crate) const FOREIGN_DISK_HOLD_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// A worker refused a build at prelaunch although this daemon's capacity
+/// sample and reservations said it fit. The worker's own ledger also holds the
+/// live reservations of other dispatchers, which no capacity probe reports;
+/// they take at least `withheld_gib` of the sampled free space.
+#[derive(Debug, Clone, Copy)]
+struct ForeignDiskHold {
+    withheld_gib: u64,
+    recorded_at: Instant,
+    endpoint_generation: u64,
+}
+
+impl ForeignDiskHold {
+    fn live(&self, now: Instant, endpoint_generation: u64) -> bool {
+        self.endpoint_generation == endpoint_generation
+            && now.saturating_duration_since(self.recorded_at) < FOREIGN_DISK_HOLD_TTL
+    }
 }
 
 #[derive(Debug)]
@@ -1261,6 +1288,7 @@ impl WorkerState {
             capabilities: RwLock::new(capabilities),
             disk_capacity_generation: Arc::new(AtomicU64::new(0)),
             disk_capacity_observation: RwLock::new(None),
+            foreign_disk_hold: std::sync::Mutex::new(None),
             capability_probe: tokio::sync::Mutex::new(()),
             disk_refresh_pending: AtomicBool::new(false),
             disk_refresh_runner_active: AtomicBool::new(false),
@@ -2069,7 +2097,12 @@ impl WorkerState {
         };
         let pressure = self.pressure_assessment.read().await;
         let lifecycle = self.lifecycle.read().await;
-        let disk_capacity = self.disk_capacity_observation.read().await.clone();
+        let disk_capacity = self
+            .disk_capacity_observation
+            .read()
+            .await
+            .clone()
+            .map(|sample| sample.withholding(self.foreign_disk_withheld_gib(Instant::now())));
 
         let endpoint_current = !self.endpoint_incarnation.retired.load(Ordering::Acquire)
             && endpoint
@@ -2675,6 +2708,70 @@ impl WorkerState {
 
     pub(crate) async fn disk_capacity_observation(&self) -> Option<DiskCapacityObservation> {
         self.disk_capacity_observation.read().await.clone()
+    }
+
+    /// The capacity sample as admission must use it: charged with any live
+    /// hold for space other dispatchers reserve on this worker. Pressure,
+    /// cleanup and footprint learning keep the measured sample.
+    pub(crate) async fn admission_disk_capacity(&self) -> Option<DiskCapacityObservation> {
+        let sample = self.disk_capacity_observation.read().await.clone()?;
+        Some(sample.withholding(self.foreign_disk_withheld_gib(Instant::now())))
+    }
+
+    fn foreign_disk_withheld_gib(&self, now: Instant) -> u64 {
+        let endpoint_generation = self.endpoint_incarnation.generation.load(Ordering::Acquire);
+        let held = *self
+            .foreign_disk_hold
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        held.filter(|held| held.live(now, endpoint_generation))
+            .map_or(0, |held| held.withheld_gib)
+    }
+
+    /// Charge admission with space other dispatchers hold on this endpoint,
+    /// inferred from its prelaunch refusal of a build this daemon admitted.
+    /// Both a live hold and a new one are lower bounds, so the larger stays.
+    pub(crate) async fn hold_foreign_disk_reservations(
+        &self,
+        endpoint: &WorkerEndpointSnapshot,
+        withheld_gib: u64,
+    ) -> bool {
+        if withheld_gib == 0 {
+            return false;
+        }
+        let Some(_guard) = self.lock_current_endpoint(endpoint).await else {
+            return false;
+        };
+        let now = Instant::now();
+        let endpoint_generation = self.endpoint_incarnation.generation.load(Ordering::Acquire);
+        let mut hold = self
+            .foreign_disk_hold
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if hold
+            .filter(|held| held.live(now, endpoint_generation))
+            .is_none_or(|held| withheld_gib >= held.withheld_gib)
+        {
+            *hold = Some(ForeignDiskHold {
+                withheld_gib,
+                recorded_at: now,
+                endpoint_generation,
+            });
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_foreign_disk_hold(&self, by: Duration) {
+        let mut hold = self
+            .foreign_disk_hold
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let held = hold.as_mut().expect("no foreign disk hold to age");
+        held.recorded_at = held
+            .recorded_at
+            .checked_sub(by)
+            .expect("the monotonic clock cannot go back that far");
     }
 
     /// Invalidate cached disk capacity for the active endpoint after a

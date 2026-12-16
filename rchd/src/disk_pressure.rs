@@ -176,6 +176,11 @@ pub struct DiskCapacityObservation {
     /// through the current WorkerState. Bind that shared endpoint epoch too.
     transport_generation: u64,
     current_transport_generation: Arc<AtomicU64>,
+    /// Free space that other dispatchers already hold in the worker's own
+    /// disk ledger, as inferred from that worker's latest prelaunch refusal.
+    /// Only admission charges it; footprint learning and pressure use the
+    /// measured `free_gib`.
+    withheld_gib: u64,
 }
 
 impl DiskCapacityObservation {
@@ -202,7 +207,15 @@ impl DiskCapacityObservation {
             current_generation,
             transport_generation,
             current_transport_generation,
+            withheld_gib: 0,
         })
+    }
+
+    /// The admission view of this sample while its worker holds space for
+    /// builds this daemon does not own (see `WorkerState::admission_disk_capacity`).
+    pub(crate) fn withholding(mut self, withheld_gib: u64) -> Self {
+        self.withheld_gib = withheld_gib;
+        self
     }
 
     fn generations_are_current(&self) -> bool {
@@ -339,6 +352,23 @@ impl DiskHeadroomAdmission {
             })
     }
 
+    /// Whether this request's sample is charged with room the worker holds
+    /// for other dispatchers.
+    pub(crate) fn charges_held_reservations(&self) -> bool {
+        self.capacity
+            .as_ref()
+            .is_some_and(|sample| sample.withheld_gib > 0)
+    }
+
+    /// This request against the measured sample alone. Room held for other
+    /// dispatchers expires, as this daemon's own reservations retire.
+    pub(crate) fn without_held_reservations(&self) -> Self {
+        Self {
+            capacity: self.capacity.clone().map(|sample| sample.withholding(0)),
+            ..self.clone()
+        }
+    }
+
     /// Releasing a budget does not imply its bytes became free. A new probe
     /// must start strictly after completion before its capacity can fund
     /// another build, including probes still in flight at completion.
@@ -369,9 +399,12 @@ impl DiskHeadroomAdmission {
         {
             return Err(DiskHeadroomRejection::Stale);
         }
+        // Space other dispatchers hold on the worker counts like this
+        // daemon's own active reservations.
         let required_gib = reserved_gib
             .checked_add(u64::from(self.requested_gib))
-            .and_then(|required| required.checked_add(self.floor_gib));
+            .and_then(|required| required.checked_add(self.floor_gib))
+            .and_then(|required| required.checked_add(capacity.withheld_gib));
         if required_gib.is_none_or(|required| required > capacity.free_gib) {
             return Err(DiskHeadroomRejection::Insufficient {
                 free_gib: capacity.free_gib,
