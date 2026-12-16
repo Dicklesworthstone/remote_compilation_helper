@@ -427,9 +427,6 @@ if ! rch_pair_probe=$("$RCH_WKR" source-pair probe </dev/null) \
 fi
 exec "$RCH_WKR" source-pair "$@"
 "#;
-// Exact v1 claim refusal. Recovery, invalid records and unconfirmed
-// publication have different diagnostics and must never match by substring.
-const SOURCE_PAIR_OCCUPIED: &str = "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: source pair has an unfinished owner; refusing reuse";
 const SOURCE_CLAIM_REGISTRY: &str = include_str!("source_claim_registry.sh");
 const REMOTE_SOURCE_CLAIM_REGISTRY: &str = "/var/tmp/rch-source-authority-locks/claims-v1";
 const LEGACY_SOURCE_CLAIM_REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
@@ -1803,9 +1800,13 @@ where
         .context("source pair acquisition deadline exceeds the clock range")?;
     let mut predecessor_deadline = None;
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        // A recovery or competing claimant may take the flock between
+        // probes. Do not give that second lock wait the full build timeout.
+        let remaining = predecessor_deadline
+            .unwrap_or(deadline)
+            .saturating_duration_since(tokio::time::Instant::now());
         let error = match claim(remaining).await {
-            Err(error) if format!("{error:#}").contains(SOURCE_PAIR_UNFINISHED_OWNER) => error,
+            Err(error) if error.is::<crate::transfer::SourcePairOccupied>() => error,
             result => return result,
         };
         let now = tokio::time::Instant::now();
@@ -1813,13 +1814,15 @@ where
             now.checked_add(predecessor_wait)
                 .map_or(deadline, |until| until.min(deadline))
         });
-        if now >= wait_until {
+        if now < wait_until {
+            tokio::time::sleep(SOURCE_PAIR_PREDECESSOR_POLL.min(wait_until - now)).await;
+        }
+        if tokio::time::Instant::now() >= wait_until {
             return Err(error.context(crate::transfer::SourceAuthorityBusy(format!(
                 "the previous owner of this source pair on {worker_id} did not finish \
                  retirement within the wait"
             ))));
         }
-        tokio::time::sleep(SOURCE_PAIR_PREDECESSOR_POLL.min(wait_until - now)).await;
     }
 }
 
@@ -2312,7 +2315,7 @@ async fn finish_source_authority_lock_acquisition_until(
         // Another owner still holds a lock in this closure (bd-p3kuz).
         let error = if timed_out {
             anyhow::Error::new(crate::transfer::SourceAuthorityBusy(message))
-        } else if pair_eof && stderr == SOURCE_PAIR_OCCUPIED {
+        } else if pair_eof && stderr == SOURCE_PAIR_UNFINISHED_OWNER {
             anyhow::Error::new(crate::transfer::SourcePairOccupied(message))
         } else {
             anyhow::anyhow!(message)
@@ -6836,7 +6839,9 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 Duration::from_secs(60),
                 |remaining| {
                     offered.push(remaining);
-                    std::future::ready(Err(anyhow::anyhow!(unfinished.clone())))
+                    std::future::ready(Err(anyhow::Error::new(
+                        crate::transfer::SourcePairOccupied(unfinished.clone()),
+                    )))
                 },
             )
             .await
@@ -6846,6 +6851,9 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             assert!(offered.len() > 1, "the claim must be retried while waiting");
             assert!(offered.windows(2).all(|pair| pair[1] < pair[0]));
             assert!(offered[0] <= wait_timeout);
+            assert!(offered[1] <= bound - SOURCE_PAIR_PREDECESSOR_POLL);
+            assert!(offered.iter().all(|budget| !budget.is_zero()));
+            assert!(error.is::<crate::transfer::SourcePairOccupied>());
             assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
             assert!(format!("{error:#}").contains(SOURCE_PAIR_UNFINISHED_OWNER));
         }
@@ -6859,9 +6867,9 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             (
                 "RCH_SOURCE_AUTHORITY_READY:abc123",
                 "",
-                SOURCE_PAIR_OCCUPIED,
+                SOURCE_PAIR_UNFINISHED_OWNER,
             ),
-            (pair, "WRONG", SOURCE_PAIR_OCCUPIED),
+            (pair, "WRONG", SOURCE_PAIR_UNFINISHED_OWNER),
             (
                 pair,
                 "",
@@ -6877,7 +6885,11 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 "",
                 "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: source pair has an unfinished owner or a completed release",
             ),
-            (pair, "", &format!("other failure\n{SOURCE_PAIR_OCCUPIED}")),
+            (
+                pair,
+                "",
+                &format!("other failure\n{SOURCE_PAIR_UNFINISHED_OWNER}"),
+            ),
         ] {
             let script = format!(
                 "printf '%s\\n' {} >&2; printf '%s' {}; exit 73",
