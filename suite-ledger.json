@@ -1,6 +1,7 @@
 {
   "optional_tier": {
     "command": "cd dashboard && npm run test:published",
+    "requires": "RCH_DASH_PASSPHRASE and a staged dashboard built with the encrypted collector output",
     "runs_when": "After staging dist/data and before publication in dashboard/scripts/deploy.sh and dashboard/scripts/deploy-vercel.sh",
     "review_by": "2027-03-16"
   },

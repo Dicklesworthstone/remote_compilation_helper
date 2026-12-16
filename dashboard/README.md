@@ -204,10 +204,12 @@ browser parity and endpoint checks in parallel. When no snapshot is present,
 the collector tests encrypt a ten-dispatcher fixture in a private directory.
 An explicit `RCH_DASH_BUNDLED_SNAPSHOT` must exist.
 
-After building a dashboard with a real snapshot, run `npm run test:published`.
-Both deployment scripts run this check before publishing. It checks that
-`dist/data/` contains just the collected encrypted file, with matching bytes
-and readable envelope metadata. It requires no passphrase.
+After building a dashboard with a real snapshot, run `npm run test:published`
+with `RCH_DASH_PASSPHRASE` set in the environment. Both deployment scripts
+run this check before publishing. It checks that `dist/data/` contains just
+the collected encrypted file, compares the bytes and opens the snapshot with
+the fleet CLI decoder. This also catches a passphrase change when reusing an
+old snapshot with `--no-snapshot`.
 
 ### GitHub Pages
 
