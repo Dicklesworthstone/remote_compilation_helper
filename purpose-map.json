@@ -6,7 +6,7 @@
       "id": "setup", "priority": "important", "name": "Persist user configuration",
       "door": "rch config set and get", "real_inputs": "A per-user worker disk ratio policy and a rejected override",
       "effects": "A new client reads the saved value after a rejected write",
-      "tests": [{"id":"rch::integration_suite::config_tests::disk_ratio_cap_cli_roundtrip_preserves_override_and_rejects_invalid_writes"}],
+      "tests": [{"id":"rch::integration_suite::integration::config_tests::disk_ratio_cap_cli_roundtrip_preserves_override_and_rejects_invalid_writes"}],
       "gap": "Verify source and binary installations on each release platform."
     },
     {
@@ -63,7 +63,7 @@
       "door": "rch --json workers list", "real_inputs": "A private workers configuration and a malformed configuration",
       "effects": "Parseable stdout and accurate configured worker IDs with errors separated",
       "tests": [{"id":"rch::stream_isolation::test_workers_list_json_outputs_to_stdout"}],
-      "gap": "Check returned data against a controlled configuration and fail when the executable is missing."
+      "gap": "A private workers.toml and malformed replacement exercise the CLI. Release-profile fault detection remains unproven."
     },
     {
       "id": "gc", "priority": "important", "name": "Reclaim stale worker data safely",
@@ -83,8 +83,20 @@
       "id": "fleet", "priority": "important", "name": "Read an encrypted fleet snapshot locally",
       "door": "node tools/fleet-llm.mjs --in with JSON and TOON output", "real_inputs": "A compressed encrypted multi-dispatcher snapshot, target filters and incorrect credentials",
       "effects": "The agent receives only the requested fleet data and can distinguish authentication, format and target failures",
-      "tests": [],
-      "gap": "Exercise the shipped local command in addition to the API bundle and in-process collector."
+      "tests": [
+        {
+          "id": "dashboard/tests/fleet-cli.test.mjs::test::diagnose a worker from encrypted fleet history and distinguish read failures",
+          "read_on": "2026-12-16",
+          "not_real": [],
+          "stand_ins": [],
+          "proof": {
+            "breaks": ["ignore-json-format", "wrong-passphrase-exit"],
+            "caught": ["ignore-json-format", "wrong-passphrase-exit"],
+            "report": ""
+          }
+        }
+      ],
+      "gap": "The local CLI reads a real encrypted snapshot generated from the scaling workload. The browser and hosted endpoint require independent verification."
     }
   ]
 }

@@ -199,6 +199,16 @@ fixture. Production deploys via `scripts/deploy-vercel.sh` enforce
 `RCH_DASH_REQUIRE_SNAPSHOT=1` and still refuse to publish unless a real
 encrypted `public/data/fleet.enc.json` exists.
 
+`npm test` builds the API bundle, then runs the collector, local fleet CLI,
+browser parity and endpoint checks in parallel. When no snapshot is present,
+the collector tests encrypt a ten-dispatcher fixture in a private directory.
+An explicit `RCH_DASH_BUNDLED_SNAPSHOT` must exist.
+
+After building a dashboard with a real snapshot, run `npm run test:published`.
+Both deployment scripts run this check before publishing. It checks that
+`dist/data/` contains just the collected encrypted file, with matching bytes
+and readable envelope metadata. It requires no passphrase.
+
 ### GitHub Pages
 
 ```sh

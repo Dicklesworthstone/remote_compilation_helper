@@ -73,6 +73,7 @@ echo "==> bundling /api/fleet (LLM endpoint)"
 RCH_DASH_REQUIRE_SNAPSHOT=1 npm run build:api
 
 # --- refuse to publish anything unencrypted -------------------------------
+npm run test:published
 if ! grep -q '"ciphertext"' dist/data/fleet.enc.json; then
   echo "REFUSING TO DEPLOY: dist/data/fleet.enc.json is not an encrypted envelope." >&2
   exit 1

@@ -102,6 +102,7 @@ echo "==> building"
 npm run build
 
 # Vite copies public/ into dist/, so the encrypted snapshot ships with the app.
+npm run test:published
 if [ ! -f dist/data/fleet.enc.json ]; then
   echo "build did not include dist/data/fleet.enc.json" >&2
   exit 1

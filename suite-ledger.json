@@ -1,0 +1,28 @@
+{
+  "optional_tier": {
+    "command": "cd dashboard && npm run test:published",
+    "runs_when": "After staging dist/data and before publication in dashboard/scripts/deploy.sh and dashboard/scripts/deploy-vercel.sh",
+    "review_by": "2027-03-16"
+  },
+  "entries": [],
+  "scope": "No existing test was removed or moved. The staged snapshot check is additional and requires built deployment files.",
+  "default_commands": ["cargo test --workspace", "cd dashboard && npm test", "cd site && bun run test"],
+  "existing_specialized_runs": [
+    {
+      "command": "RCH_E2E_REQUIRE_WORKERS=1 scripts/run_true_e2e.sh",
+      "requires": "Dedicated test worker configuration, reachable SSH targets and isolated remote paths. The two Cargo targets require true-e2e and explicit inclusion of ignored live tests."
+    },
+    {
+      "command": "cargo test -p rch-hook --test protocol -- incumbent_and_frontend_have_identical_wire_decisions --ignored",
+      "requires": "RCH_HOOK_REFERENCE_BIN pointing to a separate immutable incumbent."
+    }
+  ],
+  "manual_proof": {
+    "date": "2026-12-16",
+    "test": "dashboard/tests/fleet-cli.test.mjs",
+    "product": "dashboard/tools/fleet-llm.mjs",
+    "isolation": "Each change was made in a separate archive. A file append in the changed branch verified execution. Both the individual command and npm test failed for the stated reason and passed on clean code.",
+    "ignore-json-format": "Force encodeView to emit TOON. Parsing the requested JSON failed on the schema line.",
+    "wrong-passphrase-exit": "Return exit 3 after decryptToBytes fails. The wrong-key assertion observed 3 instead of 4."
+  }
+}
