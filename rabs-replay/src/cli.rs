@@ -903,16 +903,24 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
         ));
     }
     lines.push(concurrency_summary(&report.concurrency));
-    if let Some(itg) = &report.intent_to_green.intent_to_green {
-        lines.push(format!(
-            "  intent_to_green: {} completed loops (p50={}ms p90={}ms p95={}ms), {} unresolved",
-            report.intent_to_green.loops.len(),
-            itg.p50_ms,
-            itg.p90_ms,
-            itg.p95_ms,
-            report.intent_to_green.unresolved_loops
-        ));
-    }
+    // An entirely unsuccessful run still has unresolved work to report.
+    // Percentiles only describe completed loops.
+    let intent = &report.intent_to_green;
+    let latency = intent
+        .intent_to_green
+        .as_ref()
+        .map_or_else(String::new, |p| {
+            format!(
+                " (p50={}ms p90={}ms p95={}ms)",
+                p.p50_ms, p.p90_ms, p.p95_ms
+            )
+        });
+    lines.push(format!(
+        "  intent_to_green: {} completed loops{latency}, {} unresolved, unknown timing or identity={}",
+        intent.loops.len(),
+        intent.unresolved_loops,
+        intent.unknown_timing_or_identity
+    ));
     lines.push(format!(
         "  b003 coverage: {} repos, {}/{} tool contexts present",
         report.b003_audit.repos.len(),

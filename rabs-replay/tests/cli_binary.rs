@@ -11,9 +11,23 @@ fn replay_bin() -> &'static str {
 
 #[test]
 fn binary_inspect_stratify_and_pair_emit_valid_json() {
-    let base = std::env::temp_dir().join(format!("rabs-replay-bin-test-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&base);
-    fs::create_dir_all(&base).unwrap();
+    // A previous run may have left evidence under a recycled PID. Only use
+    // a directory this process created exclusively.
+    let started_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "rabs-replay-bin-test-{}-{started_ns}",
+        std::process::id()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&base).unwrap();
 
     let corpus = base.join("invocations.ndjsonl");
     let lines = [
@@ -79,6 +93,12 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(inspect_json["parsed_records"], 2);
     assert_eq!(inspect_json["malformed_lines"], 1);
     assert_eq!(inspect_json["concurrency"]["peak_overlap"], 2);
+    // Two agents in the same project overlap. The successful check cannot
+    // resolve the other agent's failed test.
+    let intent = &inspect_json["intent_to_green"];
+    assert_eq!(intent["completed_loops"], 1);
+    assert_eq!(intent["unresolved_loops"], 1);
+    assert_eq!(intent["percentiles"]["p50_ms"], 1200);
 
     let stratify_out = Command::new(replay_bin())
         .args([
@@ -106,6 +126,59 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     let mixed = base.join("mixed.ndjsonl");
     let mut legacy: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
     legacy["timing"] = serde_json::Value::Null;
+    // An untagged success cannot resolve a failed invocation. In particular
+    // an empty latency distribution must not hide the unresolved count.
+    let pending = base.join("pending.ndjsonl");
+    fs::write(&pending, format!("{}\n{legacy}\n", lines[1])).unwrap();
+    let inspect = |json: bool| {
+        let mut command = Command::new(replay_bin());
+        command.arg("inspect").arg(&pending);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&inspect(true)).unwrap();
+    assert_eq!(
+        report["intent_to_green"],
+        serde_json::json!({
+            "completed_loops": 0, "unresolved_loops": 1,
+            "unknown_timing_or_identity": 1, "percentiles": null
+        })
+    );
+    let human = inspect(false);
+    let summary = human
+        .lines()
+        .find(|line| line.contains("intent_to_green:"))
+        .unwrap_or_else(|| panic!("missing unresolved work in {human}"));
+    assert!(summary.contains("0 completed loops"), "{summary}");
+    assert!(summary.contains("1 unresolved"), "{summary}");
+    assert!(
+        summary.contains("unknown timing or identity=1"),
+        "{summary}"
+    );
+    assert!(!summary.contains("p50="), "{summary}");
+
+    // Replay the successful retry before the original failure in file order.
+    // The latency includes the idle gap between invocations.
+    let mut retry: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
+    retry["outcome_value"] = 0.into();
+    retry["timing"]["ingress_unix_ms"] = 17000.into();
+    retry["timing"]["completion_unix_ms"] = 21500.into();
+    retry["timing"]["start_ns"] = 17_000_000_000_u64.into();
+    retry["timing"]["end_ns"] = 21_500_000_000_u64.into();
+    retry["recorded_at_unix_ms"] = 21500.into();
+    fs::write(&pending, format!("{retry}\n\n{}\n{legacy}\n", lines[1])).unwrap();
+    let recovered: serde_json::Value = serde_json::from_str(&inspect(true)).unwrap();
+    let intent = &recovered["intent_to_green"];
+    assert_eq!(intent["completed_loops"], 1);
+    assert_eq!(intent["unresolved_loops"], 0);
+    assert_eq!(intent["unknown_timing_or_identity"], 1);
+    assert_eq!(intent["percentiles"]["p50_ms"], 11000);
+    assert!(inspect(false).contains("1 completed loops (p50=11000ms"));
+
     let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
     second["timing"]["clock_domain"] = 2.into();
     fs::write(&mixed, format!("{legacy}\n{}\ncorrupt\n{second}", lines[0])).unwrap();
