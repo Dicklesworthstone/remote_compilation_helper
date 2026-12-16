@@ -568,8 +568,8 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         #[arg(long)]
         apply: bool,
 
-        /// Include read-only census of retained `source-content-pair-*.retained-*`
-        /// trees (bd-psywj). Never deletes source directories even with `--apply`.
+        /// Preview retained source trees and Linux fresh job outputs.
+        /// These trees stay intact even with `--apply`.
         #[arg(long)]
         retained: bool,
 
@@ -5534,6 +5534,47 @@ async fn discover_worker_gc_roots(
     (roots, report)
 }
 
+fn retained_job_report(stdout: &str) -> serde_json::Value {
+    use rch_common::job_results::{RetainedJobInventory, RetainedJobVerdict};
+
+    match RetainedJobInventory::parse(stdout.as_bytes()) {
+        Ok(report) => {
+            let reclaimable = report
+                .trees
+                .iter()
+                .filter(|tree| tree.verdict == RetainedJobVerdict::Reclaimable)
+                .count();
+            serde_json::json!({"status": "ok", "trees": report.trees, "reclaimable": reclaimable})
+        }
+        Err(error) => serde_json::json!({"status": "error", "error": error}),
+    }
+}
+
+async fn preview_retained_jobs(
+    worker: &rch_common::WorkerConfig,
+    deadline: tokio::time::Instant,
+    output_budget: &mut u64,
+) -> serde_json::Value {
+    if matches!(
+        rch_common::declared_os(&worker.tags).as_deref(),
+        Some("windows" | "darwin")
+    ) {
+        return serde_json::json!({"status": "unsupported-platform"});
+    }
+    let command = format!(
+        "{}\nrch_wkr_locate || {{ echo RCH_JOB_RESULTS_UNAVAILABLE >&2; exit 127; }}\n\"$RCH_WKR\" source-claim-roots job-results",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL
+    );
+    match run_gc_surface_command(worker, &command, deadline, output_budget).await {
+        Ok(result) if result.success() => retained_job_report(&result.stdout),
+        Ok(result) => serde_json::json!({
+            "status": "error",
+            "error": format!("job inventory exited {}. Check rch-wkr supports source-claim-roots job-results. {}", result.exit_code, result.stderr.trim()),
+        }),
+        Err(error) => serde_json::json!({"status": "error", "error": error.to_string()}),
+    }
+}
+
 fn gc_root_discovery_failed(report: &serde_json::Value) -> bool {
     report["root_discovery"]["status"] == "error"
 }
@@ -6294,6 +6335,12 @@ async fn handle_gc(
             }),
         }};
 
+        // Job outputs are never inputs to the collection decisions above.
+        let retained_jobs = if retained {
+            preview_retained_jobs(worker, deadline, &mut output_budget).await
+        } else {
+            serde_json::json!({"status": "not-requested"})
+        };
         // Read-only retained `source-content-pair-*.retained-*` census (bd-psywj).
         // Never deletes source directories even with `--apply`.
         let retained_sources = if retained && windows {
@@ -6426,7 +6473,7 @@ async fn handle_gc(
             "inventory_only": windows,
             "inventory_upgrade_required": inventory_upgrade_required,
             "failed_root": failed_root,
-            "partial": scan_error.is_some() || root_discovery["status"] == "error" || retained_sources["status"] == "error",
+            "partial": scan_error.is_some() || root_discovery["status"] == "error" || retained_sources["status"] == "error" || retained_jobs["status"] == "error",
             "root_discovery": root_discovery,
             "scan_bases": bases,
             "rejected_roots": roots.rejected.iter().map(|root| serde_json::json!({
@@ -6454,6 +6501,7 @@ async fn handle_gc(
             "skipped": skipped,
             "gc_claims": gc_claims,
             "retained_sources": retained_sources,
+            "retained_job_results": retained_jobs,
         })
     });
     let worker_reports = collect_gc_reports(tasks, |report| {
@@ -6560,6 +6608,7 @@ async fn handle_gc(
                     }
                 }
                 if report["inventory_only"] != true || !report["dirs"].is_array() {
+                    print_retained_jobs(&report["retained_job_results"]);
                     continue;
                 }
                 if let Some(root) = report["failed_root"].as_str() {
@@ -6650,6 +6699,7 @@ async fn handle_gc(
             }
             print_gc_claims(&report["gc_claims"], style);
             print_retained_sources(&report["retained_sources"], style);
+            print_retained_jobs(&report["retained_job_results"]);
         }
     }
 
@@ -6703,6 +6753,29 @@ fn print_gc_claims(report: &serde_json::Value, style: &ui::Theme) {
             claim["age_minutes"].as_u64().unwrap_or(0) / 60,
             claim["path"].as_str().unwrap_or("?"),
         );
+    }
+}
+
+fn print_retained_jobs(report: &serde_json::Value) {
+    match report["status"].as_str() {
+        Some("ok") => {
+            println!(
+                "    retained job results ({} reclaimable, preview only)",
+                report["reclaimable"]
+            );
+            for tree in report["trees"].as_array().into_iter().flatten() {
+                println!(
+                    "      {}  {}",
+                    tree["verdict"].as_str().unwrap_or("?"),
+                    tree["path"].as_str().unwrap_or("?")
+                );
+            }
+        }
+        Some("error") => println!(
+            "    ! retained job results not checked. {}",
+            report["error"].as_str().unwrap_or("?")
+        ),
+        _ => {}
     }
 }
 
@@ -9581,6 +9654,29 @@ mod tests {
         );
         assert!(workers.is_empty());
         assert!(roots.is_empty());
+    }
+
+    #[test]
+    fn retained_job_results_report_rejects_bad_or_duplicate_paths_atomically() {
+        let path = "/repo.rch-job-results-0123456789abcdef0123456789abcdef";
+        let tree = serde_json::json!({"path": path, "verdict": "reclaimable"});
+        let other =
+            serde_json::json!({"path": format!("/other{path}"), "verdict": "keep_contents"});
+        let json = serde_json::json!({"schema_version": 1, "trees": [tree, other]});
+        let report = retained_job_report(&json.to_string());
+        assert_eq!(report["reclaimable"], 1);
+        assert_eq!(report["trees"][1], other);
+        for bad in [
+            serde_json::json!({"schema_version": 2, "trees": []}),
+            serde_json::json!({"schema_version": 1, "trees": [tree, tree]}),
+            serde_json::json!({"schema_version": 1, "trees": [tree, {"path": "/x", "verdict": "reclaimable"}]}),
+            serde_json::json!({"schema_version": 1, "trees": [{"path": path, "verdict": "unknown"}]}),
+        ] {
+            let error = retained_job_report(&bad.to_string());
+            assert_eq!(error["status"], "error");
+            assert!(error.get("trees").is_none());
+            assert!(error.get("reclaimable").is_none());
+        }
     }
 
     #[test]

@@ -1709,6 +1709,15 @@ deleted. All result paths are checked before preparation starts. A Git working
 tree is required, and paths containing tracked source, submodules, repository
 metadata, symlink ancestors, or overlapping result directories are refused.
 
+If a worker refuses CPU or disk admission after preparation, RCH reports the
+worker and the exact sibling on stderr. Run `rch gc --retained --workers ID`
+to inspect released attempts on an updated Linux worker. The
+`retained_job_results` section lists each path and its verdict. A
+`reclaimable` tree has matching preparation records, no overlapping claim
+in the snapshot, and no saved contents beyond the expected empty directory
+structure. This includes retries that moved empty outputs. Check again before
+manual cleanup. Neither the preview nor `--apply` removes these trees.
+
 The directories already exist, empty, when the command starts. An empty result
 is valid: the job's exit status determines whether its work succeeded, and RCH
 does not infer that a required report was produced. Have the job check its own

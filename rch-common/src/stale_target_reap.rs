@@ -3779,11 +3779,27 @@ exit "$TEST_CYGPATH_STATUS"
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(nested.join("output"), b"saved").unwrap();
-        for target in [".rch-target", ".rch-target-w-job-1", "rch-cargo-cache-w", "rch_target_1"] {
+        for target in [
+            ".rch-target",
+            ".rch-target-w-job-1",
+            "rch-cargo-cache-w",
+            "rch_target_1",
+        ] {
             let path = format!("{}/old/{target}", retained.display());
             assert_eq!(GcClass::from_path(&path), GcClass::Unrecognized);
+            assert!(
+                collect_target_rejection(&GcCollectTarget {
+                    path,
+                    idle_minutes: 60,
+                    trigger: "age",
+                })
+                .is_some()
+            );
         }
-        assert_eq!(GcClass::from_path(control.to_str().unwrap()), GcClass::PerJob);
+        assert_eq!(
+            GcClass::from_path(control.to_str().unwrap()),
+            GcClass::PerJob
+        );
         let script = format!("{RETAINED_SOURCE_GC_GUARD}\nrch_retained_source_gc_hold \"$1\"");
         for ignore in ["0", "1"] {
             for (path, status) in [(&enclosing, 0), (&retained, 0), (&nested, 0), (&control, 1)] {

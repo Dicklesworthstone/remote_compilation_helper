@@ -4224,7 +4224,10 @@ async fn execute_remote_compilation_inner(
     );
     let report_prelaunch_retention = || {
         if let Some(receipt) = &fresh_receipt {
-            reporter.summary(&super::fresh_job_results::refusal_summary(worker.id.as_str(), receipt));
+            reporter.summary(&super::fresh_job_results::refusal_summary(
+                worker.id.as_str(),
+                receipt,
+            ));
         }
     };
     if let Some(mut failure) = captured_cpu_failure {

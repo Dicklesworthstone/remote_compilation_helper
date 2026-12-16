@@ -5,8 +5,8 @@
 
 use super::*;
 use rch_common::job_results::{
-    JobResultsPreparationRequest, JobResultsPreparationResponse, PreviousResultDirectory, SCHEMA_VERSION,
-    retention_root_for, validate_result_dirs,
+    JobResultsPreparationRequest, JobResultsPreparationResponse, PreviousResultDirectory,
+    SCHEMA_VERSION, retention_root_for, validate_result_dirs,
 };
 
 const PREPARATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -286,13 +286,17 @@ pub(super) async fn prepare(
 /// Only used after an exact preparation receipt and retirement of an attempt
 /// whose workload provably never started. A moved directory may contain data.
 pub(super) fn refusal_summary(worker: &str, receipt: &JobResultsPreparationResponse) -> String {
-    let disposition = if receipt.results.iter().all(|result| result.previous == PreviousResultDirectory::Absent) {
-        "reclaimable at preparation (no previous outputs)"
+    let disposition = if receipt
+        .results
+        .iter()
+        .all(|result| result.previous == PreviousResultDirectory::Absent)
+    {
+        "reclaimable at preparation, no previous outputs"
     } else {
         "previous directories retained"
     };
     format!(
-        "[RCH] job refused before launch on {worker}. Fresh results at {} were {disposition}. Verify with rch gc --retained --workers {worker}",
+        "[RCH] job refused before launch on {worker}. Fresh results at {} ({disposition}). Verify with rch gc --retained --workers {worker}",
         receipt.request.retention_root
     )
 }
@@ -308,11 +312,15 @@ mod tests {
         let request = request("/repo", "/repo", &["out".into(), "reports".into()]).unwrap();
         let mut receipt = JobResultsPreparationResponse {
             schema_version: SCHEMA_VERSION,
-            results: request.result_dirs.iter().map(|dir| JobResultsPreparationResult {
-                result_dir: dir.clone(),
-                previous: PreviousResultDirectory::Absent,
-                retained_path: None,
-            }).collect(),
+            results: request
+                .result_dirs
+                .iter()
+                .map(|dir| JobResultsPreparationResult {
+                    result_dir: dir.clone(),
+                    previous: PreviousResultDirectory::Absent,
+                    retained_path: None,
+                })
+                .collect(),
             request,
         };
         receipt.validate_for(&receipt.request).unwrap();
@@ -321,7 +329,8 @@ mod tests {
         assert!(summary.contains("reclaimable"));
         assert!(summary.contains("rch gc --retained --workers builder-a"));
         receipt.results[1].previous = PreviousResultDirectory::Retained;
-        receipt.results[1].retained_path = Some(format!("{}/old/reports", receipt.request.retention_root));
+        receipt.results[1].retained_path =
+            Some(format!("{}/old/reports", receipt.request.retention_root));
         receipt.validate_for(&receipt.request).unwrap();
         let summary = refusal_summary("builder-a", &receipt);
         assert!(!summary.contains("reclaimable"));

@@ -30,6 +30,7 @@ macro_rules! retention_exclude_pattern {
         )
     };
 }
+#[cfg(feature = "full")]
 pub(crate) use retention_exclude_pattern;
 
 /// Protect exactly the sibling namespace created by this protocol.
@@ -79,6 +80,7 @@ pub struct RetainedJobInventory {
     pub trees: Vec<RetainedJobTree>,
 }
 
+#[cfg(feature = "full")]
 impl RetainedJobInventory {
     /// Validate the complete, bounded report before surfacing any verdict.
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
@@ -93,7 +95,9 @@ impl RetainedJobInventory {
         }
         let mut seen = std::collections::BTreeSet::new();
         for tree in &report.trees {
-            let (source, plan) = tree.path.rsplit_once(".rch-job-results-")
+            let (source, plan) = tree
+                .path
+                .rsplit_once(".rch-job-results-")
                 .ok_or("invalid retained job path")?;
             retention_root_for(source, plan)?;
             if !seen.insert(&tree.path) {

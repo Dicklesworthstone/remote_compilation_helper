@@ -99,7 +99,10 @@ mod discovery {
     impl Walk<'_> {
         fn candidate(&mut self, path: &Path) -> Result<bool> {
             // Explicit discovery roots can start inside a retained output.
-            if path.to_str().is_some_and(rch_common::job_results::is_retention_path) {
+            if path
+                .to_str()
+                .is_some_and(rch_common::job_results::is_retention_path)
+            {
                 return Ok(true);
             }
             if !matches(path, &self.patterns) {
@@ -236,9 +239,19 @@ mod discovery {
             for dir in [&target, &ordinary] {
                 fs::create_dir_all(dir).unwrap();
             }
-            let roots = format!("{}\n{}\n{}\n", base.display(), nested.display(), target.display());
+            let roots = format!(
+                "{}\n{}\n{}\n",
+                base.display(),
+                nested.display(),
+                target.display()
+            );
             let mut output = Vec::new();
-            run(&["3".into(), ".rch-target-*-job-*".into()], roots.as_bytes(), &mut output).unwrap();
+            run(
+                &["3".into(), ".rch-target-*-job-*".into()],
+                roots.as_bytes(),
+                &mut output,
+            )
+            .unwrap();
             assert_eq!(output, format!("{}\n", ordinary.display()).as_bytes());
         }
 
