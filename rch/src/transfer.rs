@@ -3231,7 +3231,24 @@ fn local_sync_payload_upper_bound(project_root: &Path, excludes: &[String]) -> u
         / 1_000
         * 1024
         * 1024;
+    local_selected_bytes_up_to(project_root, excludes, PAYLOAD_BYTES_AT_TIMEOUT_CAP)
+}
 
+/// Slowest rate a source upload's `--checksum` pass is expected to read the
+/// selected tree at, end to end. Measured 2026-12-16: ts2's sender hashed a
+/// 24 GB tree at about 105 MB/s while vmi1152480 read its copy at about
+/// 68 MB/s, and the dry run printed nothing for 317 s. 3 GB frankensim uploads
+/// that moved 2 MB took up to 158 s (about 20 MB/s) on loaded vmi workers.
+const CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND: u64 = 8 * 1024 * 1024;
+
+/// A silence window past the one-hour attempt cap changes nothing, so the
+/// selection walk stops at the bytes that reach it.
+const CHECKSUM_PASS_BYTES_AT_TIMEOUT_CAP: u64 =
+    TransferConfig::MAX_SYNC_TIMEOUT_MS / 1_000 * CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND;
+
+/// Logical bytes of the regular files an upload selects, counted up to `cap`.
+/// Same walk and exclusion rules as [`local_sync_payload_upper_bound`].
+fn local_selected_bytes_up_to(project_root: &Path, excludes: &[String], cap: u64) -> u64 {
     let mut total = 0_u64;
     let mut pending = vec![project_root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -3254,8 +3271,8 @@ fn local_sync_payload_upper_bound(project_root: &Path, excludes: &[String]) -> u
                 pending.push(path);
             } else if file_type.is_file() {
                 total = total.saturating_add(metadata.len());
-                if total >= PAYLOAD_BYTES_AT_TIMEOUT_CAP {
-                    return PAYLOAD_BYTES_AT_TIMEOUT_CAP;
+                if total >= cap {
+                    return cap;
                 }
             }
         }
@@ -5489,12 +5506,40 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     /// rsync emits no output at all for the configured window. `None` when the
     /// operator disabled silence detection (`source_sync_silence_timeout_secs
     /// = 0`).
-    fn source_sync_silence_policy(&self, worker: &WorkerConfig) -> Option<SyncSilencePolicy> {
+    ///
+    /// A `--checksum` upload first hashes the whole selected tree on both
+    /// ends, and rsync prints nothing for a file that turns out unchanged:
+    /// progress2 moves only with transferred files. So the window also covers
+    /// reading that tree at [`CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND`]. With the
+    /// configured window alone, a large, mostly unchanged tree "stalled" on
+    /// every worker in turn although rsync was working (bd-q39ko). rsync's own
+    /// `--timeout` keeps the configured value: its keepalives hold it off
+    /// during the pass, so a dead peer still ends the attempt within it.
+    fn source_sync_silence_policy(
+        &self,
+        worker: &WorkerConfig,
+        effective_excludes: &[String],
+    ) -> Option<SyncSilencePolicy> {
         let secs = self.transfer_config.source_sync_silence_timeout_secs;
-        (secs > 0).then(|| SyncSilencePolicy {
-            limit: std::time::Duration::from_secs(secs),
-            worker_id: worker.id.to_string(),
-            phase: "source_sync",
+        (secs > 0).then(|| {
+            let configured = std::time::Duration::from_secs(secs);
+            let limit = if self.sync_checksum {
+                let selected = local_selected_bytes_up_to(
+                    &self.project_root,
+                    effective_excludes,
+                    CHECKSUM_PASS_BYTES_AT_TIMEOUT_CAP,
+                );
+                configured.max(std::time::Duration::from_secs(
+                    selected.div_ceil(CHECKSUM_PASS_FLOOR_BYTES_PER_SECOND),
+                ))
+            } else {
+                configured
+            };
+            SyncSilencePolicy {
+                limit,
+                worker_id: worker.id.to_string(),
+                phase: "source_sync",
+            }
         })
     }
 
@@ -9374,7 +9419,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // bare-`\r` progress2 refreshes) counts as forward progress, so a
         // large-but-moving transfer is never killed while a dead channel is
         // detected within the silence window instead of the 1-hour cap.
-        let silence_policy = self.source_sync_silence_policy(worker);
+        let silence_policy = self.source_sync_silence_policy(worker, &effective_excludes);
         let mut receiver_disk_full = false;
         let result = run_command_streaming_with_retry(
             &retry_config,
@@ -17519,6 +17564,63 @@ Number of files transferred: 42
             "--timeout=1"
         );
         assert_eq!(rsync_io_timeout_arg(Duration::MAX), "--timeout=2147483647");
+    }
+
+    #[test]
+    fn checksum_upload_silence_covers_hashing_the_selected_tree() {
+        // bd-q39ko: rsync prints nothing while a --checksum upload hashes the
+        // files that turn out unchanged, so the local silence window covers
+        // reading every selected byte at the floor rate. Excluded bytes, plain
+        // uploads and the operator opt-out keep their behavior.
+        let _guard = test_guard!();
+        let worker = estimate_test_worker();
+        let dir = tempfile::tempdir().unwrap();
+        let mib = 1024 * 1024;
+        let sparse = |relative: &str, len: u64| {
+            let path = dir.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+        };
+        let excludes = ["target/".to_string()];
+        let limit = |silence_secs: u64, checksum: bool| {
+            TransferPipeline::new(
+                dir.path().to_path_buf(),
+                "silence-policy".into(),
+                "abcdef".into(),
+                TransferConfig {
+                    source_sync_silence_timeout_secs: silence_secs,
+                    ..TransferConfig::default()
+                },
+            )
+            .with_sync_checksum(checksum)
+            .source_sync_silence_policy(&worker, &excludes)
+            .map(|policy| policy.limit)
+        };
+        let configured = Duration::from_secs(120);
+
+        sparse("src/small.bin", 64 * mib);
+        assert_eq!(
+            limit(120, true),
+            Some(configured),
+            "a small tree hashes in time"
+        );
+
+        sparse("data/large.bin", 3 * 1024 * mib);
+        sparse("target/debug/excluded.bin", 40 * 1024 * mib);
+        assert_eq!(
+            limit(120, true),
+            Some(Duration::from_secs((3 * 1024 + 64) / 8)),
+            "3,136 MiB selected at 8 MiB/s; the excluded 40 GiB is not read"
+        );
+        assert_eq!(limit(120, false), Some(configured), "no checksum pass");
+        assert_eq!(limit(0, true), None, "the opt-out still disables detection");
+
+        sparse("data/huge.bin", 30 * 1024 * mib);
+        assert_eq!(
+            limit(120, true),
+            Some(Duration::from_millis(TransferConfig::MAX_SYNC_TIMEOUT_MS)),
+            "past the attempt cap the window stops growing"
+        );
     }
 
     #[test]
