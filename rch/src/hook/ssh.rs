@@ -1756,11 +1756,73 @@ pub(super) async fn acquire_clean_overlay_source_pair(
     let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
     let command =
         clean_overlay_source_pair_lock_command(&lock_path, source_root, token, &ready, &release);
-    let mut guard = spawn_source_authority_lock(worker, &command, &ready, wait_timeout).await?;
+    let mut guard = wait_for_source_pair_predecessor(
+        &worker.id,
+        wait_timeout,
+        rch_common::timing::scale_duration(SOURCE_PAIR_PREDECESSOR_WAIT),
+        |remaining| spawn_source_authority_lock(worker, &command, &ready, remaining),
+    )
+    .await?;
     guard.release_request = Some(release);
     guard.pair_root = Some(source_root.to_owned());
     Ok(guard)
 }
+
+/// rch-wkr's exact `claim` refusal for a pair whose previous owner never
+/// published `released` (rch-wkr/src/source_pair.rs).
+const SOURCE_PAIR_UNFINISHED_OWNER: &str = "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: \
+     source pair has an unfinished owner; refusing reuse";
+/// The same bound as an overlapping source owner's retirement (#105).
+const SOURCE_PAIR_PREDECESSOR_WAIT: Duration = Duration::from_secs(60);
+const SOURCE_PAIR_PREDECESSOR_POLL: Duration = Duration::from_secs(2);
+
+/// A claim refuses while the pair's previous owner is unfinished: its holder
+/// session ended before retirement (lost transport, or an attempt that failed
+/// after claiming, such as a disk refusal), and only that owner's recovery may
+/// settle the pair. Recovery usually follows within seconds. On trj a claim
+/// that had waited 58 minutes for the pair lock was refused 11 s before the
+/// previous owner's recovery released it (bd-d9w5j). So wait for that
+/// recovery like an overlapping source owner (#105), inside the caller's
+/// acquisition deadline. Every refused attempt has already dropped its remote
+/// holder, so the recovery can take the pair lock between attempts. A
+/// predecessor that outlives the wait is a busy source on this worker, not a
+/// failed build.
+async fn wait_for_source_pair_predecessor<F, Fut>(
+    worker_id: &WorkerId,
+    wait_timeout: Duration,
+    predecessor_wait: Duration,
+    mut claim: F,
+) -> anyhow::Result<RemoteSourceAuthorityLock>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<RemoteSourceAuthorityLock>>,
+{
+    use anyhow::Context as _;
+    let deadline = tokio::time::Instant::now()
+        .checked_add(wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT))
+        .context("source pair acquisition deadline exceeds the clock range")?;
+    let mut predecessor_deadline = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let error = match claim(remaining).await {
+            Err(error) if format!("{error:#}").contains(SOURCE_PAIR_UNFINISHED_OWNER) => error,
+            result => return result,
+        };
+        let now = tokio::time::Instant::now();
+        let wait_until = *predecessor_deadline.get_or_insert_with(|| {
+            now.checked_add(predecessor_wait)
+                .map_or(deadline, |until| until.min(deadline))
+        });
+        if now >= wait_until {
+            return Err(error.context(crate::transfer::SourceAuthorityBusy(format!(
+                "the previous owner of this source pair on {worker_id} did not finish \
+                 retirement within the wait"
+            ))));
+        }
+        tokio::time::sleep(SOURCE_PAIR_PREDECESSOR_POLL.min(wait_until - now)).await;
+    }
+}
+
 /// Reattach only the recorded owner; never create or steal a source pair.
 pub(super) async fn recover_clean_overlay_source_pair(
     worker: &WorkerConfig,
@@ -6646,6 +6708,147 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap(),
             "released\n"
         );
+    }
+
+    /// bd-d9w5j: the next claimant waits for the predecessor's recovery to
+    /// release the pair instead of failing on its unfinished owner record.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_pair_claim_waits_for_an_unfinished_predecessor_to_retire() {
+        let dir = source_lock_test_dir();
+        let root = dir.join("source");
+        let lock = dir.join("pair.lock");
+        let first = claim_test_source_pair(&lock, &root).await.unwrap();
+        std::fs::write(root.join("fixture"), "owned by interrupted job").unwrap();
+        // The holder session ends before retirement, as when its transport dies.
+        drop(first);
+        let predecessor = std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap();
+        let refusal = match claim_test_source_pair(&lock, &root).await {
+            Ok(_) => panic!("an unfinished owner must refuse a plain claim"),
+            Err(error) => format!("{error:#}"),
+        };
+        // The wait must recognize the worker's actual refusal text.
+        assert!(refusal.contains(SOURCE_PAIR_UNFINISHED_OWNER), "{refusal}");
+
+        let (claim_lock, claim_root) = (lock.clone(), root.clone());
+        let mut successor = tokio::spawn(async move {
+            wait_for_source_pair_predecessor(
+                &WorkerId::new("local-pair-test"),
+                TEST_LOCK_ACQUIRE_BUDGET,
+                TEST_LOCK_ACQUIRE_BUDGET,
+                |_| {
+                    let (lock, root) = (claim_lock.clone(), claim_root.clone());
+                    async move { claim_test_source_pair(&lock, &root).await }
+                },
+            )
+            .await
+        });
+        assert!(
+            timeout(Duration::from_millis(500), &mut successor)
+                .await
+                .is_err(),
+            "the successor must wait while the predecessor is unfinished"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("fixture")).unwrap(),
+            "owned by interrupted job"
+        );
+
+        // Recovery retires the predecessor's source, then releases the pair
+        // with that owner's own token while holding the pair lock.
+        std::fs::rename(&root, dir.join("first-retired")).unwrap();
+        let release = source_pair_custody_command(
+            "release",
+            lock.to_str().unwrap(),
+            root.to_str().unwrap(),
+            predecessor.trim_end(),
+        );
+        let status = Command::new("flock")
+            .arg("-x")
+            .arg(&lock)
+            .args(["sh", "-c", &release])
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+
+        let successor = timeout(TEST_LOCK_ACQUIRE_BUDGET, successor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let owner = std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap();
+        assert_ne!(owner, predecessor);
+        assert_ne!(owner, "released\n");
+        assert!(!root.join("fixture").exists());
+        std::fs::rename(&root, dir.join("second-retired")).unwrap();
+        successor.release().await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("first-retired/fixture")).unwrap(),
+            "owned by interrupted job"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap(),
+            "released\n"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_pair_predecessor_wait_retries_only_the_unfinished_owner_refusal() {
+        let mut attempts = 0;
+        let error = wait_for_source_pair_predecessor(
+            &WorkerId::new("pair-wait"),
+            Duration::from_secs(600),
+            Duration::from_secs(60),
+            |_| {
+                attempts += 1;
+                // A malformed record is not a predecessor that recovery settles.
+                std::future::ready(Err(anyhow::anyhow!(
+                    "source-authority lock on pair-wait exited before acquisition; \
+                     stderr=RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: \
+                     source pair has an unfinished owner or malformed release receipt"
+                )))
+            },
+        )
+        .await
+        .err()
+        .expect("a malformed record must refuse the claim");
+        assert_eq!(attempts, 1);
+        assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_pair_predecessor_that_never_settles_becomes_a_busy_source() {
+        let unfinished = format!(
+            "source-authority lock on pair-wait exited before acquisition; \
+             stderr={SOURCE_PAIR_UNFINISHED_OWNER}"
+        );
+        for (wait_timeout, bound) in [
+            (Duration::from_secs(600), Duration::from_secs(60)),
+            // The caller's acquisition deadline bounds the wait too.
+            (Duration::from_secs(5), Duration::from_secs(5)),
+        ] {
+            let start = tokio::time::Instant::now();
+            let mut offered = Vec::new();
+            let error = wait_for_source_pair_predecessor(
+                &WorkerId::new("pair-wait"),
+                wait_timeout,
+                Duration::from_secs(60),
+                |remaining| {
+                    offered.push(remaining);
+                    std::future::ready(Err(anyhow::anyhow!(unfinished.clone())))
+                },
+            )
+            .await
+            .err()
+            .expect("an unsettled predecessor must refuse the claim");
+            assert_eq!(start.elapsed(), bound);
+            assert!(offered.len() > 1, "the claim must be retried while waiting");
+            assert!(offered.windows(2).all(|pair| pair[1] < pair[0]));
+            assert!(offered[0] <= wait_timeout);
+            assert!(crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(format!("{error:#}").contains(SOURCE_PAIR_UNFINISHED_OWNER));
+        }
     }
 
     #[cfg(target_os = "linux")]
