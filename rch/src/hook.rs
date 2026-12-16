@@ -3517,6 +3517,51 @@ fn exhausted_retry_error(tried_workers: &[WorkerId], error: Option<&str>) -> Opt
     })
 }
 
+/// The incident for a build whose retries ran out because worker admission
+/// refused it before launch on the last tried worker (disk RCH-E330 or CPU).
+/// That build surfaces the worker's exit code and never falls back to local,
+/// so it recorded no incident: the ledger could not show how many builds were
+/// lost to fleet-wide reservations (bd-qtz55, bd-1tash, bd-yl5uv). It is
+/// RCH-I001, since no tried worker admitted it; nothing ran, here or there.
+fn build_exhausted_admission_refusal_incident(
+    command: &str,
+    refusal: ResourceRefusal,
+    exit_code: i32,
+    tried_workers: &[WorkerId],
+    last_refusal: &str,
+    strict_remote: bool,
+    now_ms: u64,
+) -> IncidentEvent {
+    let event = IncidentEvent::new(
+        IncidentEventType::Admission,
+        IncidentReasonCode::NoAdmissibleWorkers,
+        IncidentSource::Hook,
+        extract_project_name(),
+        redact_secrets(command),
+        SelectedMode::Remote,
+        false,
+        now_ms,
+    )
+    .with_detail(
+        "reason",
+        "worker admission refused before launch; remote retries exhausted",
+    )
+    .with_detail("refusal", refusal.phase())
+    .with_detail("exit_code", exit_code.to_string())
+    .with_control(ControlState {
+        strict_remote_policy: strict_remote,
+        ..ControlState::default()
+    });
+    let event = match refusal.error_code() {
+        Some(code) => event.with_detail("error_code", code),
+        None => event,
+    };
+    match exhausted_retry_error(tried_workers, Some(last_refusal)) {
+        Some(error) => event.with_detail("error", bounded_incident_error(&error)),
+        None => event,
+    }
+}
+
 /// The incident for a remote-failure local exit refused by
 /// `compilation.allow_local_fallback = false` (#114): RCH-I012 with
 /// `local_fallback_allowed = false`. The `policy` detail names the config
@@ -7283,6 +7328,17 @@ pub async fn run_exec(
                 // Terminal non-zero exit: the line explaining it must reach the
                 // agent even at stock visibility (rch#31).
                 reporter.summary_critical(&summary);
+                if let Some(refusal) = resource_refusal {
+                    record_hook_incident(&build_exhausted_admission_refusal_incident(
+                        &command,
+                        refusal,
+                        code,
+                        &tried_workers,
+                        &summary,
+                        strict_remote_for_exhausted_admission(require_remote, job),
+                        now_unix_ms(),
+                    ));
+                }
                 if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal() {
                     warn!(
                         "Failed to persist acknowledged durable lease terminal state: {}",

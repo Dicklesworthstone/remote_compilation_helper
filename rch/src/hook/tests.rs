@@ -18170,6 +18170,74 @@ fn exhausted_retry_incident_leads_with_every_tried_worker() {
     assert_eq!(super::exhausted_retry_error(&[], None), None);
 }
 
+/// bd-qtz55: a build whose retries ran out on prelaunch admission refusals
+/// surfaces the worker's exit code instead of falling back, and is recorded
+/// as RCH-I001 with every tried worker, the refusal kind and the exit code.
+#[test]
+fn exhausted_admission_refusal_records_no_admissible_worker_incident() {
+    let tried = [
+        WorkerId::new("hz4"),
+        WorkerId::new("vmi1149989"),
+        WorkerId::new("vmi1153651"),
+    ];
+    let disk = super::build_exhausted_admission_refusal_incident(
+        "cargo test -p demo",
+        super::ResourceRefusal::Disk,
+        120,
+        &tried,
+        "[RCH] remote vmi1153651 stopped [RCH-E330]: admission",
+        true,
+        1_700_000_000_013,
+    );
+    assert_eq!(disk.reason_code.code(), "RCH-I001");
+    assert!(matches!(disk.event_type, IncidentEventType::Admission));
+    assert!(matches!(disk.selected_mode, SelectedMode::Remote));
+    assert!(
+        !disk.local_fallback_allowed,
+        "an exhausted admission refusal never runs locally"
+    );
+    assert!(disk.control.strict_remote_policy);
+    let detail = |incident: &IncidentEvent, key: &str| incident.details.get(key).cloned();
+    assert_eq!(
+        detail(&disk, "refusal").as_deref(),
+        Some("disk_admission_refused")
+    );
+    assert_eq!(detail(&disk, "exit_code").as_deref(), Some("120"));
+    assert_eq!(detail(&disk, "error_code").as_deref(), Some("RCH-E330"));
+    assert_eq!(
+        detail(&disk, "error").as_deref(),
+        Some(
+            "tried workers [hz4, vmi1149989, vmi1153651]; \
+             [RCH] remote vmi1153651 stopped [RCH-E330]: admission"
+        )
+    );
+
+    let cpu = super::build_exhausted_admission_refusal_incident(
+        "cargo test -p demo",
+        super::ResourceRefusal::Cpu,
+        120,
+        &tried[..1],
+        "capacity_busy",
+        false,
+        1_700_000_000_014,
+    );
+    assert_eq!(cpu.reason_code.code(), "RCH-I001");
+    assert_eq!(
+        detail(&cpu, "refusal").as_deref(),
+        Some("cpu_admission_refused")
+    );
+    assert_eq!(
+        detail(&cpu, "error_code"),
+        None,
+        "only a disk refusal is RCH-E330"
+    );
+    assert_eq!(
+        detail(&cpu, "error").as_deref(),
+        Some("tried workers [hz4]; capacity_busy")
+    );
+    assert!(!cpu.control.strict_remote_policy);
+}
+
 #[test]
 fn remote_failure_local_policy_honours_require_remote_and_allow_local_fallback() {
     // #114: the one decision every remote-failure exit in `run_exec` uses.
