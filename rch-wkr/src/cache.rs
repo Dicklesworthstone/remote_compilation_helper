@@ -98,6 +98,10 @@ mod discovery {
 
     impl Walk<'_> {
         fn candidate(&mut self, path: &Path) -> Result<bool> {
+            // Explicit discovery roots can start inside a retained output.
+            if path.to_str().is_some_and(rch_common::job_results::is_retention_path) {
+                return Ok(true);
+            }
             if !matches(path, &self.patterns) {
                 return Ok(false);
             }
@@ -221,6 +225,22 @@ mod discovery {
         use std::fs;
         use std::os::unix::fs::symlink;
         use std::process::Command;
+
+        #[test]
+        fn retained_job_results_prune_even_explicit_discovery_roots() {
+            let base = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let name = "repo.rch-job-results-0123456789abcdef0123456789abcdef";
+            let nested = base.join(name).join("old/reports");
+            let target = nested.join(".rch-target-w-job-1");
+            let ordinary = base.join(format!("{name}z/.rch-target-w-job-2"));
+            for dir in [&target, &ordinary] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let roots = format!("{}\n{}\n{}\n", base.display(), nested.display(), target.display());
+            let mut output = Vec::new();
+            run(&["3".into(), ".rch-target-*-job-*".into()], roots.as_bytes(), &mut output).unwrap();
+            assert_eq!(output, format!("{}\n", ordinary.display()).as_bytes());
+        }
 
         #[test]
         fn overlapping_discovery_lists_each_directory_once_and_matches_find() {
@@ -554,6 +574,9 @@ mod inventory {
         output: &mut impl Write,
     ) -> Result<bool> {
         let text = protocol_path(path)?;
+        if rch_common::job_results::is_retention_path(&text) {
+            return Ok(true);
+        }
         if GcClass::from_path(&text) == GcClass::Unrecognized {
             return Ok(false);
         }

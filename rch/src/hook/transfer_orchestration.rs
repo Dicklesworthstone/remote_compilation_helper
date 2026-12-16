@@ -3845,7 +3845,7 @@ async fn execute_remote_compilation_inner(
         lock.ensure_held()?;
     }
 
-    if let Some(request) = &fresh_results_request {
+    let fresh_receipt = if let Some(request) = &fresh_results_request {
         source_authority_lock
             .as_mut()
             .context("fresh results require an exclusive source-authority grant")?
@@ -3872,7 +3872,10 @@ async fn execute_remote_compilation_inner(
             .as_mut()
             .context("fresh results lost their source-authority holder")?
             .ensure_held()?;
-    }
+        Some(receipt)
+    } else {
+        None
+    };
 
     let stamped_command = if let Some(before) = build_source_before.as_deref() {
         let after = capture_build_source_stamp(dependency_entry_root, clean_overlay).await;
@@ -4219,6 +4222,11 @@ async fn execute_remote_compilation_inner(
         !cpu_failure_conflict.get() && disk_usage.borrow().matches_exit(result.exit_code),
         crate::transfer::RemoteExecutionUnconfirmed
     );
+    let report_prelaunch_retention = || {
+        if let Some(receipt) = &fresh_receipt {
+            reporter.summary(&super::fresh_job_results::refusal_summary(worker.id.as_str(), receipt));
+        }
+    };
     if let Some(mut failure) = captured_cpu_failure {
         // Capacity is checked before the payload starts. A contradictory
         // completion or lost source owner cannot turn that claim into replay
@@ -4242,6 +4250,7 @@ async fn execute_remote_compilation_inner(
                 .await
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         }
+        report_prelaunch_retention();
         return Err(failure.into());
     }
     if let Some(cancelled) = pipeline.classify_disk_cancellation(
@@ -4292,6 +4301,9 @@ async fn execute_remote_compilation_inner(
                 .await
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         }
+        if !failure.started {
+            report_prelaunch_retention();
+        }
         return Err(failure.into());
     }
     if disk_supervised
@@ -4321,6 +4333,7 @@ async fn execute_remote_compilation_inner(
                 .retire_returned()
                 .await
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            report_prelaunch_retention();
         }
         return Err(error);
     }

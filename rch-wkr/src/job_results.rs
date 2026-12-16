@@ -57,11 +57,14 @@ fn prepare(_request: JobResultsPreparationRequest) -> Result<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::inspect_retained;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use rch_common::job_results::{
         JobResultsPreparationResponse, JobResultsPreparationResult, PreviousResultDirectory,
-        SCHEMA_VERSION,
+        RetainedJobVerdict, SCHEMA_VERSION,
     };
     use rustix::fd::OwnedFd;
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat};
@@ -316,6 +319,91 @@ mod linux {
         Ok(())
     }
 
+    fn read_seal(directory: &Directory, name: &str, limit: usize) -> Result<Vec<u8>> {
+        let before = metadata(&directory.descriptor, name)?.context("missing preparation record")?;
+        ensure!(
+            FileType::from_raw_mode(before.st_mode) == FileType::RegularFile
+                && before.st_uid == rustix::process::geteuid().as_raw()
+                && before.st_nlink == 1
+                && before.st_mode & 0o022 == 0,
+            "unexpected preparation record"
+        );
+        let file = File::from(rustix::fs::openat(
+            &directory.descriptor,
+            name,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        ensure!(same_inode(&before, &rustix::fs::fstat(&file)?), "preparation record replaced");
+        let mut bytes = Vec::new();
+        file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= limit, "oversized preparation record");
+        let after = rustix::fs::statat(&directory.descriptor, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(same_inode(&before, &after), "preparation record changed");
+        Ok(bytes)
+    }
+
+    // Visit only directories the sealed plan says were moved. A retry can
+    // move empty outputs from a previous refusal, including shared parents.
+    // Stop at the first unexpected name without opening any saved payload.
+    fn empty_layout(dir: &Arc<Directory>, expected: &[&str]) -> Result<bool> {
+        dir.require_owned()?;
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for path in expected {
+            let (name, rest) = path.split_once('/').unwrap_or((path, ""));
+            let paths = children.entry(name).or_default();
+            if !rest.is_empty() {
+                paths.push(rest);
+            }
+        }
+        for entry in Dir::read_from(&dir.descriptor)? {
+            let entry = entry?;
+            let name = entry.file_name().to_str()?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            let Some(paths) = children.remove(name) else {
+                return Ok(false);
+            };
+            if !empty_layout(&dir.child(name)?, &paths)? {
+                return Ok(false);
+            }
+        }
+        ensure!(children.is_empty(), "missing retained directory");
+        dir.verify()?;
+        Ok(true)
+    }
+
+    pub(crate) fn inspect_retained(path: &str) -> Result<RetainedJobVerdict> {
+        let (source, plan) = path.rsplit_once(".rch-job-results-").context("missing retention identity")?;
+        rch_common::job_results::retention_root_for(source, plan).map_err(anyhow::Error::msg)?;
+        let retention = Directory::absolute(path)?;
+        retention.require_owned()?;
+        for entry in Dir::read_from(&retention.descriptor)? {
+            if !matches!(entry?.file_name().to_bytes(), b"." | b".." | b"request.json" | b"outcome.json" | b"old") {
+                return Ok(RetainedJobVerdict::KeepContents);
+            }
+        }
+        let intent = read_seal(&retention, "request.json", MAX_REQUEST_BYTES)?;
+        let request = read_request(intent.as_slice())?;
+        ensure!(request.retention_root == path && intent == serde_json::to_vec(&request)?, "different preparation intent");
+        let outcome = read_seal(&retention, "outcome.json", 8 * MAX_REQUEST_BYTES)?;
+        let receipt: JobResultsPreparationResponse = serde_json::from_slice(&outcome)?;
+        receipt.validate_for(&request).map_err(anyhow::Error::msg)?;
+        let mut sealed = serde_json::to_vec(&receipt)?;
+        sealed.push(b'\n');
+        ensure!(outcome == sealed, "unexpected preparation receipt");
+        let moved = receipt.results.iter()
+            .filter(|result| result.previous == PreviousResultDirectory::Retained)
+            .map(|result| result.result_dir.as_str())
+            .collect::<Vec<_>>();
+        Ok(if empty_layout(&retention.child("old")?, &moved)? {
+            RetainedJobVerdict::Reclaimable
+        } else {
+            RetainedJobVerdict::KeepContents
+        })
+    }
+
     pub(super) fn prepare_with(
         request: JobResultsPreparationRequest,
         mut observe: impl FnMut(Observation, &str) -> Result<()>,
@@ -474,6 +562,42 @@ mod linux {
         }
 
         #[test]
+        fn retained_job_results_only_report_proven_empty_layouts() {
+            for retry in [false, true] {
+                let fixture = Fixture::new(&["reports/qa", "reports/build", "out"]);
+                if retry {
+                    for directory in ["reports/qa", "reports/build"] {
+                        fs::create_dir_all(fixture.root.join(directory)).unwrap();
+                    }
+                }
+                fixture.run().unwrap();
+                let path = &fixture.request.retention_root;
+                assert_eq!(inspect_retained(path).unwrap(), RetainedJobVerdict::Reclaimable);
+                let extra = fixture.retained(if retry { "old/reports/build/.saved" } else { "extra" });
+                fs::write(&extra, b"preserved").unwrap();
+                assert_eq!(inspect_retained(path).unwrap(), RetainedJobVerdict::KeepContents);
+                assert_eq!(fs::read(extra).unwrap(), b"preserved");
+            }
+        }
+
+        #[test]
+        fn retained_job_results_refuse_incomplete_changed_and_linked_receipts() {
+            let interrupted = Fixture::new(&["reports"]);
+            prepare_with(interrupted.request.clone(), |stage, _| {
+                ensure!(stage != Observation::BeforeOutcome, "stop before receipt");
+                Ok(())
+            }).unwrap_err();
+            assert!(inspect_retained(&interrupted.request.retention_root).is_err());
+            let other = Fixture::new(&["reports"]);
+            other.run().unwrap();
+            symlink(other.retained("outcome.json"), interrupted.retained("outcome.json")).unwrap();
+            assert!(inspect_retained(&interrupted.request.retention_root).is_err());
+            let mut outcome = fs::OpenOptions::new().append(true).open(other.retained("outcome.json")).unwrap();
+            outcome.write_all(b" ").unwrap();
+            assert!(inspect_retained(&other.request.retention_root).is_err());
+        }
+
+        #[test]
         fn fresh_results_retains_old_bytes_and_starts_every_declared_directory_empty() {
             let fixture = Fixture::new(&["out", "reports/qa", "reports/new"]);
             fs::create_dir_all(fixture.root.join("out/nested")).unwrap();
@@ -520,6 +644,7 @@ mod linux {
                 b"untouched source"
             );
             assert_eq!(fs::read(fixture.retained("outcome.json")).unwrap(), bytes);
+            assert_eq!(inspect_retained(&fixture.request.retention_root).unwrap(), RetainedJobVerdict::KeepContents);
             let intent: JobResultsPreparationRequest =
                 serde_json::from_slice(&fs::read(fixture.retained("request.json")).unwrap())
                     .unwrap();

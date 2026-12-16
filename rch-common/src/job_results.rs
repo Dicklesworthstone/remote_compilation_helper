@@ -14,19 +14,31 @@ pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_PATH_COMPONENTS: usize = 64;
 pub const MAX_REQUEST_BYTES: usize = 65_536;
 
-/// Rsync protects exactly the sibling namespace created by this protocol.
-/// Each of the eight groups below matches four lowercase hexadecimal digits.
-pub const RETENTION_EXCLUDE_PATTERN: &str = concat!(
-    "?*.rch-job-results-",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
-);
+// The final GC shell guard embeds the same literal as rsync via concat!.
+macro_rules! retention_exclude_pattern {
+    () => {
+        concat!(
+            "?*.rch-job-results-",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+            "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]",
+        )
+    };
+}
+pub(crate) use retention_exclude_pattern;
+
+/// Protect exactly the sibling namespace created by this protocol.
+pub const RETENTION_EXCLUDE_PATTERN: &str = retention_exclude_pattern!();
+
+/// A former result can contain arbitrary directory names, including GC targets.
+pub fn is_retention_path(path: &str) -> bool {
+    path.contains(".rch-job-results-") && path.split('/').any(is_retention_basename)
+}
 
 /// Recognize a retained-results sibling without claiming lookalike directories.
 pub fn is_retention_basename(name: &str) -> bool {
@@ -41,6 +53,55 @@ fn valid_plan_id(plan_id: &str) -> bool {
         && plan_id
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Read-only snapshot. No verdict grants permission for automatic collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetainedJobVerdict {
+    Reclaimable,
+    KeepClaimed,
+    KeepContents,
+    KeepUnconfirmed,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedJobTree {
+    pub path: String,
+    pub verdict: RetainedJobVerdict,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedJobInventory {
+    pub schema_version: u32,
+    pub trees: Vec<RetainedJobTree>,
+}
+
+impl RetainedJobInventory {
+    /// Validate the complete, bounded report before surfacing any verdict.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_BYTES {
+            return Err("retained job inventory exceeds the byte limit".into());
+        }
+        let report: Self = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        if report.schema_version != SCHEMA_VERSION
+            || report.trees.len() > crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS
+        {
+            return Err("unsupported or oversized retained job inventory".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for tree in &report.trees {
+            let (source, plan) = tree.path.rsplit_once(".rch-job-results-")
+                .ok_or("invalid retained job path")?;
+            retention_root_for(source, plan)?;
+            if !seen.insert(&tree.path) {
+                return Err("duplicate retained job path".into());
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

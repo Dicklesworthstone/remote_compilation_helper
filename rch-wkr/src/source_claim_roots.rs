@@ -40,16 +40,22 @@ fn run(arguments: &[String], output: impl Write) -> Result<()> {
                 writeln!(output, "{PROBE_REPLY}")?;
                 return Ok(());
             }
-            [operation] if operation == "inventory" => vec![
+            [operation] if matches!(operation.as_str(), "inventory" | "job-results") => vec![
                 rch_common::stale_target_reap::SOURCE_CLAIM_REGISTRY,
                 "/tmp/rch-source-authority-locks/claims-v1",
             ],
             [operation, registry] if operation == "inventory" => vec![registry.as_str()],
-            _ => bail!("expected probe or inventory [registry]"),
+            _ => bail!("expected probe, job-results or inventory [registry]"),
         };
-        let inventory = unix::inventory(&registries)?;
         // Do not emit any partial roots when a later record or directory fails.
-        let bytes = serde_json::to_vec(&inventory)?;
+        let bytes = if arguments[0] == "job-results" {
+            #[cfg(target_os = "linux")]
+            { serde_json::to_vec(&unix::retained_jobs(&registries)?)? }
+            #[cfg(not(target_os = "linux"))]
+            bail!("job results require a Linux worker")
+        } else {
+            serde_json::to_vec(&unix::inventory(&registries)?)?
+        };
         anyhow::ensure!(
             bytes.len() < rch_common::gc_roots::SOURCE_CLAIM_ROOTS_MAX_BYTES,
             "source-claim root inventory exceeds its output byte bound"
@@ -95,6 +101,8 @@ mod unix {
         root_bytes: usize,
         root_probes: usize,
         seen_roots: BTreeSet<String>,
+        // Only the read-only job census needs active claim overlap checks.
+        job_holds: Option<BTreeSet<String>>,
     }
 
     impl Default for Budget {
@@ -105,6 +113,7 @@ mod unix {
                 root_bytes: 0,
                 root_probes: MAX_ROOT_PROBES,
                 seen_roots: BTreeSet::new(),
+                job_holds: None,
             }
         }
     }
@@ -183,7 +192,7 @@ mod unix {
         Ok(digest)
     }
 
-    fn add_roots(bytes: &[u8], roots: &mut BTreeSet<String>, budget: &mut Budget) -> Result<()> {
+    fn add_roots(bytes: &[u8], released: bool, roots: &mut BTreeSet<String>, budget: &mut Budget) -> Result<()> {
         let text = std::str::from_utf8(bytes).context("source-claim roots are not UTF-8")?;
         ensure!(
             !text.is_empty() && text.ends_with('\n'),
@@ -194,6 +203,20 @@ mod unix {
                 is_safe_source_claim_root(root),
                 "unsafe source-claim inventory root: {root:?}"
             );
+            if let Some(holds) = &mut budget.job_holds {
+                if !released {
+                    // Treat cancelled records conservatively too. Their
+                    // publication alone cannot establish a clean retirement.
+                    holds.insert(root.to_owned());
+                    ensure!(holds.len() <= MAX_ROOT_PROBES, "too many job census holds");
+                    continue;
+                }
+                // Filter before probing. Ordinary historical source roots can
+                // exceed the output cap even on workers with very few jobs.
+                if !rch_common::job_results::is_retention_basename(root.rsplit('/').next().unwrap_or("")) {
+                    continue;
+                }
+            }
             // Historical receipts repeatedly name the same roots. Remember
             // missing paths too, so neither repetition nor retired roots can
             // cause unbounded filesystem probes under the registry lock.
@@ -209,9 +232,14 @@ mod unix {
             // Preserve the authenticated lexical spelling, including legitimate
             // /dp and Darwin /tmp aliases. The ordinary scan resolves it and
             // rechecks current ownership before considering individual targets.
-            match std::fs::metadata(root) {
+            let metadata = if budget.job_holds.is_some() {
+                std::fs::symlink_metadata(root)
+            } else {
+                std::fs::metadata(root)
+            };
+            match metadata {
                 Ok(metadata) => ensure!(
-                    metadata.is_dir(),
+                    metadata.is_dir() || budget.job_holds.is_some(),
                     "source-claim root is not a directory: {root}"
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -276,7 +304,8 @@ mod unix {
             actual == digest,
             "source-claim inventory record digest mismatch"
         );
-        add_roots(&bytes, roots, budget)
+        let released = path.parent().is_some_and(|parent| parent.ends_with("released"));
+        add_roots(&bytes, released, roots, budget)
     }
 
     fn scan_directory(
@@ -297,6 +326,9 @@ mod unix {
                 .entries
                 .checked_sub(1)
                 .context("source-claim inventory exceeds its directory-entry bound")?;
+            if budget.job_holds.is_some() && (name.to_bytes().ends_with(b".pending") || name.to_bytes().ends_with(b".cancelling")) {
+                bail!("job census refused during an unsettled claim");
+            }
             if name.to_bytes().ends_with(b".claim") {
                 let filename = name.to_str().context("non-UTF-8 source-claim name")?;
                 read_claim(
@@ -390,6 +422,30 @@ mod unix {
         inventory_with(registries, Budget::default(), |_| {})
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn retained_jobs(registries: &[&str]) -> Result<rch_common::job_results::RetainedJobInventory> {
+        use rch_common::job_results::{RetainedJobInventory, RetainedJobTree, RetainedJobVerdict, SCHEMA_VERSION};
+
+        let mut budget = Budget { job_holds: Some(BTreeSet::new()), ..Budget::default() };
+        let mut roots = BTreeSet::new();
+        for registry in registries {
+            scan_registry(registry, &mut roots, &mut budget, &mut |_| {})?;
+        }
+        // Never hold the registry lock while inspecting output or receipts.
+        let holds = budget.job_holds.context("missing job census holds")?;
+        let mut trees = Vec::new();
+        for path in roots {
+            let candidate = Path::new(&path);
+            let verdict = if holds.iter().any(|root| candidate.starts_with(root) || Path::new(root).starts_with(candidate)) {
+                RetainedJobVerdict::KeepClaimed
+            } else {
+                crate::job_results::inspect_retained(&path).unwrap_or(RetainedJobVerdict::KeepUnconfirmed)
+            };
+            trees.push(RetainedJobTree { path, verdict });
+        }
+        Ok(RetainedJobInventory { schema_version: SCHEMA_VERSION, trees })
+    }
+
     fn inventory_with(
         registries: &[&str],
         mut budget: Budget,
@@ -463,6 +519,30 @@ mod unix {
             fn inventory(&self) -> Result<SourceClaimRootsInventory> {
                 inventory(&[self.registry.to_str().unwrap()])
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn retained_job_results_require_released_records_and_respect_live_overlap() {
+            use rch_common::job_results::{RetainedJobVerdict, RetainedJobInventory};
+
+            let fixture = Fixture::new();
+            let sibling = fixture.registry.parent().unwrap().join("repo.rch-job-results-0123456789abcdef0123456789abcdef");
+            fs::create_dir(&sibling).unwrap();
+            let scan = || retained_jobs(&[fixture.registry.to_str().unwrap()]);
+            fixture.claim("released", "a", &[&fixture.source]);
+            assert!(scan().unwrap().trees.is_empty());
+            fixture.claim("released", "b", &[&sibling, &fixture.source]);
+            let report = scan().unwrap();
+            let bytes = serde_json::to_vec(&report).unwrap();
+            let decoded = RetainedJobInventory::parse(&bytes).unwrap();
+            assert_eq!(decoded.trees.len(), 1);
+            assert_eq!(decoded.trees[0].path, sibling.to_str().unwrap());
+            assert_eq!(decoded.trees[0].verdict, RetainedJobVerdict::KeepUnconfirmed);
+            fixture.claim("", "c", &[&sibling.join("old")]);
+            assert_eq!(scan().unwrap().trees[0].verdict, RetainedJobVerdict::KeepClaimed);
+            fs::write(fixture.registry.join("d.pending"), b"unfinished").unwrap();
+            assert!(scan().is_err());
         }
 
         #[test]

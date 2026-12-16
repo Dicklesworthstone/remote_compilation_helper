@@ -425,7 +425,10 @@ pub fn source_claim_gc_guard_fragment() -> String {
 /// newer marker, one at the mirror root or above it, a symlink, every
 /// `.rch-retention-v1`, a mirror where no job ran, and a worker whose `stat`
 /// cannot report birth times.
-pub const RETAINED_SOURCE_GC_GUARD: &str = r#"
+pub const RETAINED_SOURCE_GC_GUARD: &str = concat!(
+    "rch_job_results_pattern='",
+    crate::job_results::retention_exclude_pattern!(),
+    r#"'
 rch_marker_came_with_source() {
     case "$2" in "$1"/.sbh-protect) return 1;; "$1"/*/.sbh-protect) ;; *) return 1;; esac
     [ -f "$2" ] && [ ! -L "$2" ] || return 1
@@ -442,10 +445,10 @@ rch_marker_came_with_source() {
 }
 rch_inner_hold_marker() {
     if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
-        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print -quit
+        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \) -print -quit
         return
     fi
-    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' \) -print) ||
+    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \) -print) ||
         return 1
     [ -n "$rch_inner_markers" ] || return 0
     while IFS= read -r rch_inner_marker; do
@@ -467,6 +470,9 @@ rch_retained_source_gc_hold() {
     rch_retained_parent=${1%/*}
     [ -n "$rch_retained_parent" ] || rch_retained_parent=/
     while :; do
+        case "${rch_retained_parent##*/}" in
+            $rch_job_results_pattern) rch_retained_marker=$rch_retained_parent; return 0;;
+        esac
         # Look the one name up directly instead of listing the ancestor: in a
         # busy /data/tmp a sibling deleted between readdir and lstat made find
         # fail, and every candidate failed closed. An unsearchable ancestor
@@ -486,7 +492,8 @@ rch_retained_source_gc_hold() {
     done
     return 1
 }
-"#;
+"#
+);
 
 /// Generate the identical transaction for an isolated caller-owned registry.
 /// This permits local fixtures to exercise the real protocol without touching
@@ -1984,9 +1991,12 @@ pub enum GcClass {
 }
 
 impl GcClass {
-    /// Classify by basename.
+    /// Classify by basename outside the protected job results namespace.
     #[must_use]
     pub fn from_path(path: &str) -> Self {
+        if crate::job_results::is_retention_path(path) {
+            return Self::Unrecognized;
+        }
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
         if name == DEFAULT_TARGET_NAME {
             return Self::Pooled;
@@ -3754,6 +3764,39 @@ exit "$TEST_CYGPATH_STATUS"
             GcClass::from_path(&expr.replace("${RCH_CH_BASE}", "/data/tmp")),
             GcClass::CargoCache
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retained_job_results_hold_exact_siblings_ancestors_and_descendants() {
+        let base = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let enclosing = base.join(".rch-target-w-job-outer");
+        let name = "project name.rch-job-results-0123456789abcdef0123456789abcdef";
+        let retained = enclosing.join(name);
+        let nested = retained.join("old/reports/.rch-target-w-job-1");
+        let control = base.join(format!("{name}0/old/.rch-target-w-job-2"));
+        for dir in [&nested, &control] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(nested.join("output"), b"saved").unwrap();
+        for target in [".rch-target", ".rch-target-w-job-1", "rch-cargo-cache-w", "rch_target_1"] {
+            let path = format!("{}/old/{target}", retained.display());
+            assert_eq!(GcClass::from_path(&path), GcClass::Unrecognized);
+        }
+        assert_eq!(GcClass::from_path(control.to_str().unwrap()), GcClass::PerJob);
+        let script = format!("{RETAINED_SOURCE_GC_GUARD}\nrch_retained_source_gc_hold \"$1\"");
+        for ignore in ["0", "1"] {
+            for (path, status) in [(&enclosing, 0), (&retained, 0), (&nested, 0), (&control, 1)] {
+                let result = std::process::Command::new("sh")
+                    .args(["-c", &script, "sh"])
+                    .arg(path)
+                    .env("rch_ignore_synced_markers", ignore)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(status), "{path:?} {result:?}");
+            }
+        }
+        assert_eq!(std::fs::read(nested.join("output")).unwrap(), b"saved");
     }
 
     #[test]
