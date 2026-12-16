@@ -1258,7 +1258,8 @@ impl BuildHistory {
     /// prior, never lower it without a separate retained-pool condition.
     /// An unclassified job measured under its exact command is funded from
     /// that history, never below the cold prior: its family pools unrelated
-    /// jobs.
+    /// jobs. While its largest sample is the worker stopping it at its budget,
+    /// it is funded like any partial observation, from its family as well.
     pub(crate) fn learned_footprint_gib(&self, project_id: &str, command: &str) -> Option<f64> {
         let now = Utc::now().timestamp();
         let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,16 +1275,22 @@ impl BuildHistory {
         let cold = cold_build_footprint_gib(command).unwrap_or(16.0);
         let exact_key = footprint_key(project_id, command);
         let exact = book.admission_estimate_gib(&exact_key, now, cold);
-        if exact.is_some() && unclassified_footprint_command(command) {
+        if exact.is_some()
+            && unclassified_footprint_command(command)
+            && !book.high_water_budget_stopped(&exact_key, now)
+        {
             // An unclassified job's family, like the legacy per-kind book,
             // pools every unclassified job of the project, so its high-water
             // is the largest of them, not this one. The job's own samples fund
-            // it even when none is complete, never below the cold prior. A job
-            // that builds into rch's warm target can still understate a cold
-            // placement: the worker stops it at this budget, and that stop's
-            // growth becomes the job's next, larger sample.
+            // it even when none is complete, never below the cold prior.
             return exact;
         }
+        // A job whose largest sample is the worker stopping it at its budget
+        // proved only that it needs more. A quarter more would be stopped again
+        // until the budget climbed past its need, one wasted run per step (a
+        // gate row whose own history came from early-ended runs, mt-wqli70).
+        // It takes the partial-evidence rule below instead: its own high-water
+        // raised to its family's, until a larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
         let estimate = exact
@@ -1535,10 +1542,22 @@ impl BuildHistory {
             .map(|bytes| (bytes as f64 / rch_common::BuildDiskBudget::GIB as f64).max(1.0))
             .or(unshared_df);
         let complete = exit_code == 0 && cold_sample.is_some_and(|(_, complete)| complete);
+        // The worker's disk supervisor stops a build whose growth passes its
+        // reservation and reports that growth with exit 137. A floor stop
+        // caused by other writers usually ends below the reservation.
+        let budget_stopped = exit_code == 137
+            && state.disk_headroom_gib > 0
+            && disk_peak_growth_bytes.is_some_and(|bytes| {
+                bytes >= u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB
+            });
         if let Some(growth) = growth {
             let exact_key = footprint_key(&state.project_id, &state.command);
             let family_key = family_footprint_key(&state.project_id, &state.command);
-            changed |= book.record(&exact_key, growth, now, complete);
+            changed |= if budget_stopped {
+                book.record_budget_stop(&exact_key, growth, now)
+            } else {
+                book.record(&exact_key, growth, now, complete)
+            };
             changed |= book.record(&family_key, growth, now, false);
             debug!(
                 build_id = state.id,
@@ -1546,6 +1565,7 @@ impl BuildHistory {
                 worker = %state.worker_id,
                 growth_gib = growth,
                 complete,
+                budget_stopped,
                 "learned attributed remote build disk allocation"
             );
         }
@@ -5611,6 +5631,115 @@ mod tests {
         let reset = history.forget_footprints(project, Some(&binary)).unwrap();
         assert_eq!((reset.removed_entries, reset.removed_samples), (1, 2));
         assert_eq!(ask(&binary), 72);
+    }
+
+    #[tokio::test]
+    async fn a_gate_row_stopped_at_its_budget_asks_its_family_next_not_a_quarter_more() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        // cargo_test_13 changed its test list on 12-13 and that run ended
+        // early at 1 GiB, so its next run is granted the 16 GiB job prior +
+        // 25%. It needs about 57 GiB and the worker stops it at 20. Funding
+        // each stop a quarter more would take five more stopped runs (25,
+        // 32, 40, 50, 63 GiB) before one could finish (mt-wqli70).
+        let project = "mtdt-gate-of-record-2d110dc5";
+        let row = |run: &str, name: &str| {
+            format!(
+                "CARGO_INCREMENTAL=0 bash scripts/gate_of_record_job.sh \
+                 scratch/gate-of-record/{run} {name} cargo -j 3 test -p mtdt-cli"
+            )
+        };
+        let early = "20261213T093316000001Z-94033436aa4c";
+        let history = Arc::new(BuildHistory::new(20));
+        let now = Utc::now().timestamp();
+        {
+            let mut book = history.footprints.lock().unwrap();
+            let family = family_footprint_key(project, &row(early, "cargo_test_13"));
+            book.record(&family, 57.0, now - 7200, false);
+            for name in ["cargo_test_13", "cargo_test_15"] {
+                book.record(
+                    &footprint_key(project, &row(early, name)),
+                    1.0,
+                    now - 7200,
+                    false,
+                );
+            }
+        }
+        let endpoint = warm_test_endpoint().await;
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let request = |run: &str, name: &str| {
+            let mut request = warm_test_request(project, &row(run, name));
+            request.job_mode = true;
+            request
+        };
+        let budget = |request: &rch_common::SelectionRequest| {
+            selector
+                .build_disk_budget_for_endpoint(request, &endpoint)
+                .unwrap()
+        };
+        let stopped = |request: &rch_common::SelectionRequest, owner: &str, growth_gib: u64| {
+            let active =
+                warm_test_admit(&history, &endpoint, request, budget(request), owner, 400.0)
+                    .unwrap();
+            record_test_execution(&history, &active);
+            history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    BuildCompletion {
+                        disk_peak_output_bytes: Some(growth_gib * GIB),
+                        disk_peak_growth_bytes: Some(growth_gib * GIB),
+                        ..disk_budget_completion(137)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let tonight = "20261216T005159707931Z-0f143b30ce48";
+        let next = "20261216T120000000000Z-0123456789ab";
+        let last = "20261217T120000000000Z-0123456789ab";
+
+        // Tonight's run: granted 20 GiB, stopped when its growth passed it.
+        let first = request(tonight, "cargo_test_13");
+        assert_eq!(budget(&first).max_growth_bytes, 20 * GIB);
+        stopped(&first, "stopped-at-budget", 21);
+        // The next run asks the family's 57 GiB + 25%, not 21 GiB + 25%.
+        let second = request(next, "cargo_test_13");
+        assert_eq!(budget(&second).max_growth_bytes, 72 * GIB);
+        assert_eq!(
+            history.learned_footprint_gib(project, &row(next, "cargo_test_13")),
+            Some(57.0)
+        );
+        // That run finishes within its budget at 50 GiB, a larger sample than
+        // the stop, and funds the row from its own history again.
+        let active = warm_test_admit(
+            &history,
+            &endpoint,
+            &second,
+            budget(&second),
+            "finished",
+            400.0,
+        )
+        .unwrap();
+        warm_test_complete(&history, &active, 50, Some(cold_test_observation(50)), 0);
+        assert_eq!(
+            budget(&request(last, "cargo_test_13")).max_growth_bytes,
+            63 * GIB
+        );
+
+        // A floor stop forced by other writers ends below the row's budget:
+        // an ordinary partial sample, not evidence the budget was too small.
+        let floor = request(tonight, "cargo_test_15");
+        assert_eq!(budget(&floor).max_growth_bytes, 20 * GIB);
+        stopped(&floor, "floor-stop", 12);
+        assert_eq!(
+            budget(&request(next, "cargo_test_15")).max_growth_bytes,
+            20 * GIB
+        );
     }
 
     #[tokio::test]
