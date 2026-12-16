@@ -337,10 +337,10 @@ mod unix {
                 .entries
                 .checked_sub(1)
                 .context("source-claim inventory exceeds its directory-entry bound")?;
-            if budget.job_holds.is_some()
-                && (name.to_bytes().ends_with(b".pending")
-                    || name.to_bytes().ends_with(b".cancelling"))
-            {
+            // A .cancelling fence can remain permanently (including after
+            // quarantine). It cannot grant activity. Any still-live owner
+            // retains its separate .claim, which we authenticate below.
+            if budget.job_holds.is_some() && name.to_bytes().ends_with(b".pending") {
                 bail!("job census refused during an unsettled claim");
             }
             if name.to_bytes().ends_with(b".claim") {
@@ -593,7 +593,12 @@ mod unix {
             let scan = || retained_jobs(&[fixture.registry.to_str().unwrap()]);
             fixture.claim("released", "a", &[&fixture.source]);
             assert!(scan().unwrap().trees.is_empty());
-            fixture.claim("released", "b", &[&sibling, &fixture.source]);
+            let record = fixture.claim("released", "b", &[&sibling, &fixture.source]);
+            let fence = fixture
+                .registry
+                .join(record.file_name().unwrap())
+                .with_extension("cancelling");
+            fs::copy(record, fence).unwrap();
             let report = scan().unwrap();
             let bytes = serde_json::to_vec(&report).unwrap();
             let decoded = RetainedJobInventory::parse(&bytes).unwrap();
