@@ -7110,8 +7110,18 @@ mod tests {
             history.learned_footprint_gib("engine", "cargo test --test other"),
             Some(60.0)
         );
+        assert_eq!(
+            std::fs::read(&ownership_path).unwrap(),
+            ownership,
+            "a scoped forget leaves durable ownership untouched"
+        );
 
+        // Loading is a daemon restart, and a restart rewrites ownership with
+        // max(saved next_queue_id, the clock's queue epoch). Once a second
+        // has passed since `history` was built the clock wins and the bytes
+        // change, so the full forget is compared with what the restart left.
         let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        let restarted_ownership = std::fs::read(&ownership_path).unwrap();
         assert_eq!(
             restored.footprint_snapshot("engine", Some(command)).records,
             after.records
@@ -7127,7 +7137,11 @@ mod tests {
             history.learned_footprint_gib("engine-copy", command),
             Some(90.0)
         );
-        assert_eq!(std::fs::read(&ownership_path).unwrap(), ownership);
+        assert_eq!(
+            std::fs::read(&ownership_path).unwrap(),
+            restarted_ownership,
+            "a full forget leaves durable ownership untouched"
+        );
         let retained = history.active_build(active.id).unwrap();
         assert_eq!(retained.disk_headroom_gib, active.disk_headroom_gib);
         assert_eq!(retained.disk_floor_gib, active.disk_floor_gib);
