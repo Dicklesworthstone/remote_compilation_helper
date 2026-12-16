@@ -73,8 +73,9 @@ mod unix {
     use super::*;
     use anyhow::{Context as _, ensure};
     use rch_common::gc_roots::{
-        SOURCE_CLAIM_ROOTS_MAX_BYTES, SOURCE_CLAIM_ROOTS_MAX_ROOTS,
-        SOURCE_CLAIM_ROOTS_SCHEMA_VERSION, SourceClaimRootsInventory, is_safe_source_claim_root,
+        SOURCE_CLAIM_ROOTS_EXPANDED_VERSION, SOURCE_CLAIM_ROOTS_MAX_BYTES,
+        SOURCE_CLAIM_ROOTS_MAX_ROOTS, SOURCE_CLAIM_ROOTS_SCHEMA_VERSION, SourceClaimRootsInventory,
+        is_safe_source_claim_root,
     };
     use rustix::fd::{AsFd as _, OwnedFd};
     use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
@@ -257,13 +258,17 @@ mod unix {
                 }
             }
             if roots.insert(root.to_owned()) {
+                let limit = if budget.job_holds.is_some() {
+                    SOURCE_CLAIM_ROOTS_MAX_ROOTS
+                } else {
+                    rch_common::stale_target_reap::MAX_DISCOVERY_ROOTS
+                };
                 budget.root_bytes = budget
                     .root_bytes
                     .checked_add(root.len() + 3)
                     .context("source-claim inventory size overflow")?;
                 ensure!(
-                    roots.len() <= SOURCE_CLAIM_ROOTS_MAX_ROOTS
-                        && budget.root_bytes < SOURCE_CLAIM_ROOTS_MAX_BYTES,
+                    roots.len() <= limit && budget.root_bytes < SOURCE_CLAIM_ROOTS_MAX_BYTES,
                     "source-claim root inventory exceeds its root or byte bound"
                 );
             }
@@ -514,7 +519,11 @@ mod unix {
                 .with_context(|| format!("inventory registry {registry}"))?;
         }
         Ok(SourceClaimRootsInventory {
-            schema_version: SOURCE_CLAIM_ROOTS_SCHEMA_VERSION,
+            schema_version: if roots.len() > SOURCE_CLAIM_ROOTS_MAX_ROOTS {
+                SOURCE_CLAIM_ROOTS_EXPANDED_VERSION
+            } else {
+                SOURCE_CLAIM_ROOTS_SCHEMA_VERSION
+            },
             roots: roots.into_iter().collect(),
         })
     }
@@ -643,6 +652,61 @@ mod unix {
                     .roots
                     .contains(&fixture.source.parent().unwrap().display().to_string())
             );
+        }
+
+        #[test]
+        fn expanded_inventory_preserves_v1_then_round_trips_all_existing_roots() {
+            use rch_common::gc_roots::parse_source_claim_roots_inventory;
+            use rch_common::stale_target_reap::MAX_DISCOVERY_ROOTS;
+
+            let fixture = Fixture::new();
+            // Exercise the count bound independently of long worker TMPDIRs
+            // that would hit the 256 KiB serialized byte ceiling first.
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let mut paths = Vec::new();
+            for (token, count) in [
+                ("a", SOURCE_CLAIM_ROOTS_MAX_ROOTS),
+                ("b", SOURCE_CLAIM_ROOTS_MAX_ROOTS + 1),
+                ("c", MAX_DISCOVERY_ROOTS),
+                ("d", MAX_DISCOVERY_ROOTS + 1),
+            ] {
+                let start = paths.len();
+                for index in start..count {
+                    let path = directory.path().join(format!("project-{index:04}"));
+                    fs::create_dir(&path).unwrap();
+                    paths.push(path);
+                }
+                fixture.claim(
+                    "released",
+                    token,
+                    &paths[start..]
+                        .iter()
+                        .map(PathBuf::as_path)
+                        .collect::<Vec<_>>(),
+                );
+                if count > MAX_DISCOVERY_ROOTS {
+                    assert!(fixture.inventory().is_err());
+                    continue;
+                }
+                let result = fixture.inventory().unwrap();
+                assert_eq!(
+                    result.schema_version,
+                    if count == SOURCE_CLAIM_ROOTS_MAX_ROOTS {
+                        1
+                    } else {
+                        2
+                    }
+                );
+                let bytes = serde_json::to_string(&result).unwrap();
+                let decoded = parse_source_claim_roots_inventory(&bytes).unwrap();
+                assert_eq!(
+                    decoded.roots,
+                    paths
+                        .iter()
+                        .map(|p| p.to_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
+            }
         }
 
         #[test]

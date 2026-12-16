@@ -8831,6 +8831,50 @@ mod tests {
         assert_eq!(roots.scan_bases(), expected);
     }
 
+    #[test]
+    fn gc_expanded_inventory_respects_the_combined_limit_and_refuses_partial_sets() {
+        use rch_common::gc_roots::{SOURCE_CLAIM_ROOTS_EXPANDED_VERSION, derive_gc_roots};
+        use rch_common::stale_target_reap::MAX_DISCOVERY_ROOTS;
+
+        let configured = derive_gc_roots(&Default::default(), &[]);
+        let available = MAX_DISCOVERY_ROOTS - configured.scan_bases().len();
+        let mut paths = (0..available)
+            .map(|i| format!("/offroot/project-{i:04}"))
+            .collect::<Vec<_>>();
+        let report = |roots: &[String]| {
+            serde_json::json!({
+                "schema_version": SOURCE_CLAIM_ROOTS_EXPANDED_VERSION, "roots": roots
+            })
+            .to_string()
+        };
+        let mut roots = configured.clone();
+        assert_eq!(
+            merge_worker_gc_roots(&mut roots, &report(&paths)).unwrap(),
+            available
+        );
+        assert_eq!(roots.scan_bases().len(), MAX_DISCOVERY_ROOTS);
+        assert_eq!(
+            merge_worker_gc_roots(&mut roots, &report(&paths)).unwrap(),
+            0
+        );
+
+        let original = configured.scan_bases();
+        let refused = |paths: &[String]| {
+            let mut roots = configured.clone();
+            assert!(merge_worker_gc_roots(&mut roots, &report(paths)).is_err());
+            assert_eq!(roots.scan_bases(), original);
+        };
+        paths.push("/offroot/z".into());
+        refused(&paths);
+        paths.pop();
+        paths.swap(0, 1);
+        refused(&paths);
+        paths[0] = paths[1].clone();
+        refused(&paths);
+        paths[0] = "/bad/../path".into();
+        refused(&paths);
+    }
+
     /// Controlled transport proves batching and report attribution without
     /// claiming to have contacted a worker or run a filesystem census.
     #[tokio::test]

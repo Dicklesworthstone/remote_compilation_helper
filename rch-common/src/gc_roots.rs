@@ -48,8 +48,11 @@ use crate::stale_target_reap::is_safe_gc_base;
 
 /// Version of the worker's read-only source-claim root inventory.
 pub const SOURCE_CLAIM_ROOTS_SCHEMA_VERSION: u32 = 1;
-/// Bound discovery before allocating or sending an unbounded scan command.
+/// The v1 root count also bounds the independent retained job preview.
 pub const SOURCE_CLAIM_ROOTS_MAX_ROOTS: usize = 1024;
+/// V2 is only for inventories too large for v1. Older clients reject the
+/// entire report and retain their configured-only fallback on those workers.
+pub const SOURCE_CLAIM_ROOTS_EXPANDED_VERSION: u32 = 2;
 /// Includes JSON framing, not just the sum of path lengths.
 pub const SOURCE_CLAIM_ROOTS_MAX_BYTES: usize = 256 * 1024;
 
@@ -75,11 +78,24 @@ impl SourceClaimRootsInventory {
     /// Validate all paths before using any supplemental root. Wire readers
     /// additionally bound the complete JSON framing before decoding it.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema_version != SOURCE_CLAIM_ROOTS_SCHEMA_VERSION {
-            return Err("unsupported source-claim roots inventory version".into());
-        }
-        if self.roots.len() > SOURCE_CLAIM_ROOTS_MAX_ROOTS {
-            return Err("source-claim roots inventory exceeds the root limit".into());
+        match self.schema_version {
+            SOURCE_CLAIM_ROOTS_SCHEMA_VERSION => {
+                if self.roots.len() > SOURCE_CLAIM_ROOTS_MAX_ROOTS {
+                    return Err("source-claim roots inventory exceeds the root limit".into());
+                }
+            }
+            SOURCE_CLAIM_ROOTS_EXPANDED_VERSION => {
+                // Use the scanner's existing capacity only for a complete,
+                // strictly ordered set. The merged scan is independently
+                // bounded after deduplicating configured paths.
+                if self.roots.len() <= SOURCE_CLAIM_ROOTS_MAX_ROOTS
+                    || self.roots.len() > crate::stale_target_reap::MAX_DISCOVERY_ROOTS
+                    || !self.roots.windows(2).all(|pair| pair[0] < pair[1])
+                {
+                    return Err("invalid expanded source-claim roots inventory".into());
+                }
+            }
+            _ => return Err("unsupported source-claim roots inventory version".into()),
         }
         if self
             .roots

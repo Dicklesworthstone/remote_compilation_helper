@@ -1185,7 +1185,7 @@ fn candidate_discovery_preamble(
 // The scan is the union of configured roots and the independently bounded
 // worker inventory. Reusing the inventory's limit for that union rejects all
 // recorded roots when a full inventory accompanies even one configured root.
-const MAX_DISCOVERY_ROOTS: usize = 2 * crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS;
+pub const MAX_DISCOVERY_ROOTS: usize = 2 * crate::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS;
 
 fn validate_discovery_roots(bases: &[String]) -> Result<Vec<&str>, String> {
     if bases.is_empty() || bases.len() > MAX_DISCOVERY_ROOTS {

@@ -175,7 +175,7 @@ mod discovery {
             .context("invalid discovery count")?
             .parse::<usize>()?;
         ensure!(
-            (1..=2 * rch_common::gc_roots::SOURCE_CLAIM_ROOTS_MAX_ROOTS).contains(&count)
+            (1..=rch_common::stale_target_reap::MAX_DISCOVERY_ROOTS).contains(&count)
                 && (1..=5).contains(&globs.len()),
             "invalid discovery bounds"
         );
