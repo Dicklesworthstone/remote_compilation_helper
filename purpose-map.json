@@ -1,0 +1,90 @@
+{
+  "purpose": "Let agents and developers run heavy builds on eligible workers and get the right results back without losing source, duplicating execution or overloading the dispatcher.",
+  "sources": ["README.md", "AGENTS.md", "scripts/release_target_gate.sh", "bd-d9w5j and bd-rh1az, 2026-12-16", "Owner review requested, priorities provisional"],
+  "flows": [
+    {
+      "id": "setup", "priority": "important", "name": "Persist user configuration",
+      "door": "rch config set and get", "real_inputs": "A per-user worker disk ratio policy and a rejected override",
+      "effects": "A new client reads the saved value after a rejected write",
+      "tests": [{"id":"rch::integration_suite::config_tests::disk_ratio_cap_cli_roundtrip_preserves_override_and_rejects_invalid_writes"}],
+      "gap": "Verify source and binary installations on each release platform."
+    },
+    {
+      "id": "hook", "priority": "critical", "name": "Route a shell request without changing its arguments",
+      "door": "rch-hook on PreToolUse stdin", "real_inputs": "Agent Bash requests with quoted filters, non-build commands and strict policy",
+      "effects": "The caller reads one JSON decision, retains all tool fields and receives a safe rewrite or allow",
+      "tests": [{"id":"rch-hook::protocol::compilation_rewrite_preserves_all_tool_input_fields_and_literal_command"}],
+      "gap": "Require release binary evidence of rewrite, bypass and denial across real agent requests."
+    },
+    {
+      "id": "placement", "priority": "critical", "name": "Choose an eligible worker under contention",
+      "door": "rch exec --require-remote", "real_inputs": "Two workers with different available capacity and an occupied source pair",
+      "effects": "The selected host executes once and the reservation is released without violating the pin",
+      "tests": [{"id":"rchd::api::tests::source_busy_release_keeps_the_project_off_that_worker","not_real":["Uses an in-process pool and selector"]}],
+      "gap": "Observe the next real overlay placement on a second dispatcher after an interrupted build."
+    },
+    {
+      "id": "custody", "priority": "critical", "name": "Protect a source pair until the previous owner releases it",
+      "door": "rch exec --clean-overlay and rch-wkr source-pair", "real_inputs": "A retained source tree and a second job competing for its exact pool",
+      "effects": "The first tree survives holder loss and only its owner can retire and release it before the second claim",
+      "tests": [{"id":"rch::hook::ssh::tests::source_pair_claim_waits_for_an_unfinished_predecessor_to_retire","not_real":["Local lock transport replaces the dispatcher SSH connection"]}],
+      "gap": "The release soak in bd-d9w5j still needs the updated client and daemon."
+    },
+    {
+      "id": "build", "priority": "critical", "name": "Run a workspace build remotely",
+      "door": "rch exec --require-remote -- cargo build --workspace", "real_inputs": "A workspace with path dependencies and a build script",
+      "effects": "The reported worker completes the build and produces outputs for the submitted source",
+      "tests": [{"id":"rch::true_e2e::cargo_build_tests::test_cargo_build_workspace"}],
+      "gap": "Direct SSH fixture tests need isolated live workers and do not establish the entire installed CLI path."
+    },
+    {
+      "id": "return", "priority": "critical", "name": "Retrieve the right artifact",
+      "door": "rch exec with a build or result directory", "real_inputs": "A built binary and a stale previous output",
+      "effects": "The caller reads the new bytes and verifies the digest or executable result",
+      "tests": [{"id":"rch::true_e2e::artifact_tests::test_binary_artifact_integrity"}],
+      "gap": "Verify atomic publication and failure exit 102 via an isolated dispatcher."
+    },
+    {
+      "id": "failure", "priority": "critical", "name": "Preserve remote failure without local replay",
+      "door": "rch exec --require-remote -- cargo test", "real_inputs": "A failing test and a job terminated by a signal",
+      "effects": "The caller receives the original status and diagnostics and a side effect occurs only once",
+      "tests": [{"id":"rch::true_e2e::exit_code_tests::test_exit_code_signal_sigterm"}],
+      "gap": "Live signal checks alone do not prove absence of local replay."
+    },
+    {
+      "id": "recovery", "priority": "critical", "name": "Recover an interrupted job",
+      "door": "rch jobs recover and attach", "real_inputs": "A durable lease and an interrupted dispatcher",
+      "effects": "The recorded daemon confirms the terminal result and releases custody once",
+      "tests": [{"id":"rch::jobs_lifecycle::admitted_jobs_recover_and_attach_through_their_recorded_daemon"}],
+      "gap": "Verify a real daemon restart and worker recovery together."
+    },
+    {
+      "id": "diagnostics", "priority": "important", "name": "Consume machine-readable fleet status",
+      "door": "rch --json workers list", "real_inputs": "A private workers configuration and a malformed configuration",
+      "effects": "Parseable stdout and accurate configured worker IDs with errors separated",
+      "tests": [{"id":"rch::stream_isolation::test_workers_list_json_outputs_to_stdout"}],
+      "gap": "Check returned data against a controlled configuration and fail when the executable is missing."
+    },
+    {
+      "id": "gc", "priority": "important", "name": "Reclaim stale worker data safely",
+      "door": "rch gc and worker cache maintenance", "real_inputs": "Active jobs, retained results, unused staging and a large inventory",
+      "effects": "Inventory and retained file contents agree with ownership and retention policy",
+      "tests": [{"id":"rch-wkr::staging_gc::invalidation_preserves_active_pending_and_retained_recovery_trees"}],
+      "gap": "Use isolated scratch roots for destructive maintenance tests."
+    },
+    {
+      "id": "rabs", "priority": "important", "name": "Reuse validated compiler outputs",
+      "door": "cargo rabs and rabsd", "real_inputs": "Repeated builds in independent project directories with a changed dependency",
+      "effects": "Matching outputs can be reused and stale dependency metadata never serves a changed input",
+      "tests": [{"id":"rabsd::complete_output_serving::relative_dep_info_serves_two_worktrees_without_mutating_the_shared_cas_object"}],
+      "gap": "Exercise the installed sidecar with real Cargo and compare outputs to a cold build."
+    },
+    {
+      "id": "fleet", "priority": "important", "name": "Read an encrypted fleet snapshot locally",
+      "door": "node tools/fleet-llm.mjs --in with JSON and TOON output", "real_inputs": "A compressed encrypted multi-dispatcher snapshot, target filters and incorrect credentials",
+      "effects": "The agent receives only the requested fleet data and can distinguish authentication, format and target failures",
+      "tests": [],
+      "gap": "Exercise the shipped local command in addition to the API bundle and in-process collector."
+    }
+  ]
+}
