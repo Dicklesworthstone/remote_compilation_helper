@@ -281,6 +281,16 @@ Repeated builds may reuse the new definitive verdict for up to ten minutes,
 unless another explicit refresh, a changed inventory or a lifecycle change
 invalidates it first.
 
+When a build reuses a successful verdict that is more than five minutes old,
+the daemon runs the same preflight again in the background. The build does
+not wait for it. A toolchain in steady use therefore keeps a current verdict,
+and builds stop paying a preflight round trip every ten minutes. A background
+check that cannot reach the worker leaves the existing verdict alone until it
+expires, and it is not retried for at least a minute. If the check shows the
+toolchain is now broken, its failure replaces the old verdict. A toolchain no
+build has used for ten minutes still expires, and the next build checks it
+again.
+
 The daemon also publishes capabilities after every successful health check.
 That periodic refresh keeps cached toolchain verdicts while the worker reports
 the same rustc version, installed toolchains and components, so builds do not

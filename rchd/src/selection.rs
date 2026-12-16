@@ -29,6 +29,7 @@ use crate::metrics::{
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
 use crate::workers::{
     ToolchainPreflightAdmission, WorkerEndpointSnapshot, WorkerPool, WorkerState,
+    is_definitive_failure,
 };
 use rand::RngExt;
 #[cfg(test)]
@@ -59,6 +60,13 @@ const TEST_BUILD_FALLBACK_FACTOR: f64 = 0.4;
 /// long enough not to re-probe a sick worker on every request, short enough
 /// that a network blip does not exclude a healthy worker for 10 minutes.
 const TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL: Duration = Duration::from_secs(60);
+/// A positive verdict that a selection uses in the last part of its life is
+/// re-probed in the background (bd-i4koc). Without this, every verdict expired
+/// [`TOOLCHAIN_PREFLIGHT_TTL`] after it was set however often builds used it, and
+/// the next selection waited for the slowest candidate's SSH round trip: up to
+/// one preflight deadline. A key used at least once per renewal window stays
+/// current; a key left idle still expires and is probed by its next selection.
+const TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD: Duration = Duration::from_secs(300);
 const TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Balanced-score multiplier penalty for known pre-x86-64-v3 workers
 /// (bd-6qchz): strong enough that any v3-capable worker wins when one is
@@ -1766,7 +1774,7 @@ impl WorkerSelector {
         // A previous successful build cannot override a current toolchain
         // refusal. Reuse the same bounded, cached preflight as normal selection.
         if self
-            .toolchain_preflight_failure(worker.as_ref(), &requirements)
+            .toolchain_preflight_failure(&worker, &requirements)
             .await
             .is_some()
         {
@@ -2852,13 +2860,13 @@ impl WorkerSelector {
         // awaiting them one by one paid their sum inside the selection budget
         // (bd-i4koc: 8 cold probes made one 4.1 s selection). The probed set is
         // exactly the one the serial loop probed: the same workers, after the
-        // same earlier gates, with nothing spawned or detached.
+        // same earlier gates, with nothing spawned or detached. Only a verdict
+        // that passed and is in its renewal window starts a detached renewal,
+        // which this selection never waits for.
         let preflight_failures = join_in_order(
             reached_preflight
                 .iter()
-                .map(|(worker, ..)| {
-                    self.toolchain_preflight_failure(worker.as_ref(), &requirements)
-                })
+                .map(|(worker, ..)| self.toolchain_preflight_failure(worker, &requirements))
                 .collect(),
         )
         .await;
@@ -3728,7 +3736,7 @@ impl WorkerSelector {
 
     async fn toolchain_preflight_failure(
         &self,
-        worker: &WorkerState,
+        worker: &Arc<WorkerState>,
         requirements: &ExecutionRequirements<'_>,
     ) -> Option<String> {
         if let Some(reason) = requirements.preflight_requirement_error() {
@@ -3737,16 +3745,69 @@ impl WorkerSelector {
         let toolchain_name = requirements.preflight_toolchain()?;
         let cache_key = requirements.preflight_cache_key()?;
 
-        coalesced_toolchain_preflight_with(worker, cache_key, |endpoint, deadline| {
-            probe_worker_toolchain(
-                endpoint,
+        let failure =
+            coalesced_toolchain_preflight_with(worker, cache_key, |endpoint, deadline| {
+                probe_worker_toolchain(
+                    endpoint,
+                    toolchain_name,
+                    requirements.preflight_targets(),
+                    self.ssh_pool.as_ref(),
+                    deadline,
+                )
+            })
+            .await;
+        if failure.is_none() {
+            self.spawn_toolchain_refresh_ahead(
+                worker,
                 toolchain_name,
+                cache_key,
                 requirements.preflight_targets(),
-                self.ssh_pool.as_ref(),
-                deadline,
             )
-        })
-        .await
+            .await;
+        }
+        failure
+    }
+
+    /// Renew in the background a positive verdict this selection just used in
+    /// its renewal window (bd-i4koc), so a key in steady use is never expired
+    /// when the next build arrives. The renewal is detached on purpose: this
+    /// selection already has its answer and must not wait for the probe.
+    /// Unpooled selectors (unit tests, `connection_pooling = false`) do not
+    /// renew; their verdicts expire and are re-probed by the next selection.
+    async fn spawn_toolchain_refresh_ahead(
+        &self,
+        worker: &Arc<WorkerState>,
+        toolchain_name: &str,
+        cache_key: &str,
+        targets: &[RustTargetRequirement],
+    ) {
+        let Some(pool) = self.ssh_pool.clone() else {
+            return;
+        };
+        if !worker
+            .toolchain_preflight_status(cache_key)
+            .await
+            .is_some_and(|status| {
+                status.wants_refresh(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD)
+            })
+            // An inconclusive renewal is retried no sooner than a selection
+            // would retry its own transient failure.
+            || !worker
+                .claim_toolchain_renewal(cache_key, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+                .await
+        {
+            return;
+        }
+        let worker = Arc::clone(worker);
+        let toolchain_name = toolchain_name.to_owned();
+        let cache_key = cache_key.to_owned();
+        let targets = targets.to_vec();
+        tokio::spawn(async move {
+            refresh_toolchain_preflight_ahead_with(&worker, &cache_key, |endpoint, deadline| {
+                probe_worker_toolchain(endpoint, &toolchain_name, &targets, Some(&pool), deadline)
+            })
+            .await;
+        });
     }
 
     /// Priority strategy: respect worker priority first, then use cache/speed
@@ -4922,6 +4983,7 @@ where
                             toolchain_name,
                             deadline,
                             probe,
+                            PreflightPurpose::Selection,
                         ))
                         .await
                         .unwrap_or_else(|| Some(TOOLCHAIN_PREFLIGHT_SUPERSEDED.to_string()));
@@ -4950,10 +5012,59 @@ where
     let Some(deadline) = toolchain_preflight_deadline() else {
         return Some("toolchain_preflight_timeout".to_string());
     };
-    toolchain_preflight_until(worker, toolchain_name, deadline, |endpoint| {
-        probe(endpoint, deadline)
-    })
+    toolchain_preflight_until(
+        worker,
+        toolchain_name,
+        deadline,
+        |endpoint| probe(endpoint, deadline),
+        PreflightPurpose::Selection,
+    )
     .await
+}
+
+/// Renew one still-current positive verdict (bd-i4koc); see
+/// [`TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD`]. At most one renewal per toolchain
+/// key runs at a time, and it never holds the flight that selections claim.
+/// It publishes through the same ticket and epoch fences as a selection's
+/// probe, so an inventory refresh, reload, endpoint or lifecycle change
+/// discards it. Returns the probe's failure reason, if any.
+async fn refresh_toolchain_preflight_ahead_with<F, Fut>(
+    worker: &WorkerState,
+    toolchain_name: &str,
+    probe: F,
+) -> Option<String>
+where
+    F: FnOnce(rch_common::WorkerConfig, tokio::time::Instant) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let deadline = toolchain_preflight_deadline()?;
+    let ToolchainPreflightAdmission::Owner(mut owner) =
+        worker.claim_toolchain_refresh(toolchain_name).await
+    else {
+        // Another renewal of this verdict is already running.
+        return None;
+    };
+    owner
+        .run(toolchain_preflight_until(
+            worker,
+            toolchain_name,
+            deadline,
+            |endpoint| probe(endpoint, deadline),
+            PreflightPurpose::RefreshAhead,
+        ))
+        .await
+        .flatten()
+}
+
+/// Why a toolchain preflight runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreflightPurpose {
+    /// A selection needs a verdict: reuse a current one, otherwise probe.
+    Selection,
+    /// Renew a current positive verdict in its renewal window. Anything else
+    /// is left for a selection to establish, and a failure that says nothing
+    /// about the toolchain is not published over the current verdict.
+    RefreshAhead,
 }
 
 /// Drive every future to completion concurrently on the calling task and
@@ -4991,6 +5102,7 @@ async fn toolchain_preflight_until<F, Fut>(
     toolchain_name: &str,
     deadline: tokio::time::Instant,
     probe: F,
+    purpose: PreflightPurpose,
 ) -> Option<String>
 where
     F: FnOnce(rch_common::WorkerConfig) -> Fut,
@@ -5011,14 +5123,33 @@ where
             let Some(_publication) = worker.lock_network_publication(&admission).await else {
                 return Some("toolchain_preflight_lifecycle_changed".to_string());
             };
-            if let Some(cached) = worker.toolchain_preflight_status(toolchain_name).await
-                && cached.is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
-            {
-                return (!cached.usable).then(|| {
-                    cached
-                        .reason
-                        .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
-                });
+            let cached = worker.toolchain_preflight_status(toolchain_name).await;
+            match purpose {
+                PreflightPurpose::Selection => {
+                    if let Some(cached) = cached
+                        && cached
+                            .is_reusable(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL)
+                    {
+                        return (!cached.usable).then(|| {
+                            cached
+                                .reason
+                                .unwrap_or_else(|| "cached_toolchain_unusable".to_string())
+                        });
+                    }
+                }
+                PreflightPurpose::RefreshAhead => {
+                    // Renew only what is still current, positive and in its
+                    // window. A revoked, expired or failed verdict is for the
+                    // next selection to establish, under its own deadline.
+                    if !cached.is_some_and(|cached| {
+                        cached.wants_refresh(
+                            TOOLCHAIN_PREFLIGHT_TTL,
+                            TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD,
+                        )
+                    }) {
+                        return None;
+                    }
+                }
             }
             worker.begin_toolchain_preflight(toolchain_name).await
         };
@@ -5041,6 +5172,22 @@ where
             return Some("toolchain_preflight_lifecycle_changed".to_string());
         };
         let reason = result.err();
+        if purpose == PreflightPurpose::RefreshAhead
+            && reason
+                .as_deref()
+                .is_some_and(|reason| !is_definitive_failure(reason))
+        {
+            // A connect failure or timeout says nothing about the toolchain.
+            // The current verdict keeps its own expiry, after which the next
+            // selection probes for itself, exactly as without renewal.
+            debug!(
+                worker = %endpoint.config.id,
+                toolchain = %toolchain_name,
+                reason = ?reason,
+                "Toolchain verdict renewal inconclusive; keeping the current verdict"
+            );
+            return reason;
+        }
         if !worker
             .record_toolchain_preflight_before(
                 &attempt,
@@ -12217,6 +12364,232 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         }
     }
 
+    /// Wall-clock age, in milliseconds, at which a verdict enters its renewal
+    /// window, and the verdict TTL (bd-i4koc).
+    fn renewal_window_ms() -> (i64, i64) {
+        let ttl = i64::try_from(TOOLCHAIN_PREFLIGHT_TTL.as_millis()).unwrap();
+        let ahead = i64::try_from(TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD.as_millis()).unwrap();
+        (ttl - ahead, ttl)
+    }
+
+    /// bd-i4koc: only a current positive verdict in the last part of its life
+    /// asks for renewal. A younger, expired or future-dated verdict and every
+    /// failure do not.
+    #[test]
+    fn toolchain_verdict_wants_refresh_only_in_its_renewal_window() {
+        let (window, ttl) = renewal_window_ms();
+        let now = chrono::Utc::now().timestamp_millis();
+        let failure = "toolchain_preflight_command_failed:1:missing".to_owned();
+        for (label, usable, checked_at, expected) in [
+            ("just proven", true, now, false),
+            ("before the window", true, now - window + 5_000, false),
+            ("in the window", true, now - window - 5_000, true),
+            ("about to expire", true, now - ttl + 5_000, true),
+            ("expired", true, now - ttl - 5_000, false),
+            ("future-dated", true, i64::MAX, false),
+            (
+                "real failure in the window",
+                false,
+                now - window - 5_000,
+                false,
+            ),
+        ] {
+            let status = crate::workers::ToolchainPreflightStatus {
+                usable,
+                reason: (!usable).then(|| failure.clone()),
+                checked_at_unix_ms: checked_at,
+            };
+            assert_eq!(
+                status.wants_refresh(TOOLCHAIN_PREFLIGHT_TTL, TOOLCHAIN_PREFLIGHT_REFRESH_AHEAD),
+                expected,
+                "{label}"
+            );
+        }
+    }
+
+    /// bd-i4koc: a renewal probes only a current positive verdict in its
+    /// window. It publishes a success or a real failure, and keeps the
+    /// current verdict, timestamp included, when the probe proves nothing.
+    #[tokio::test]
+    async fn toolchain_refresh_ahead_renews_only_current_positive_verdicts() {
+        let (window, ttl) = renewal_window_ms();
+        let now = || chrono::Utc::now().timestamp_millis();
+        let no_probe = |_: rch_common::WorkerConfig,
+                        _: tokio::time::Instant|
+         -> std::future::Ready<Result<(), String>> {
+            panic!("a verdict outside its renewal window must not be re-probed");
+        };
+
+        let missing = make_worker("refresh-missing", 8, 50.0);
+        assert_eq!(
+            refresh_toolchain_preflight_ahead_with(&missing, "nightly", no_probe).await,
+            None
+        );
+        assert!(
+            missing
+                .toolchain_preflight_status("nightly")
+                .await
+                .is_none()
+        );
+
+        for (label, usable, checked_at) in [
+            ("just proven", true, now()),
+            ("expired", true, now() - ttl - 5_000),
+            ("real failure in the window", false, now() - window - 5_000),
+        ] {
+            let worker = make_worker("refresh-skip", 8, 50.0);
+            worker
+                .record_toolchain_preflight_at(
+                    "nightly".into(),
+                    usable,
+                    (!usable).then(|| "toolchain_preflight_command_failed:1:missing".into()),
+                    checked_at,
+                )
+                .await;
+            let before = worker.toolchain_preflight_status("nightly").await;
+            assert_eq!(
+                refresh_toolchain_preflight_ahead_with(&worker, "nightly", no_probe).await,
+                None,
+                "{label}"
+            );
+            assert_eq!(
+                worker.toolchain_preflight_status("nightly").await,
+                before,
+                "{label}"
+            );
+        }
+
+        for (outcome, published_usable) in [
+            (Ok(()), Some(true)),
+            (
+                Err("toolchain_preflight_command_failed:1:toolchain removed".to_owned()),
+                Some(false),
+            ),
+            (
+                Err("toolchain_preflight_connect_failed:connection timed out".to_owned()),
+                None,
+            ),
+            (Err("toolchain_preflight_timeout".to_owned()), None),
+        ] {
+            let worker = make_worker("refresh-window", 8, 50.0);
+            let checked_at = now() - window - 5_000;
+            worker
+                .record_toolchain_preflight_at("nightly".into(), true, None, checked_at)
+                .await;
+            let expected = outcome.clone().err();
+            let probes = std::cell::Cell::new(0);
+            let result = refresh_toolchain_preflight_ahead_with(&worker, "nightly", |_, _| {
+                probes.set(probes.get() + 1);
+                std::future::ready(outcome)
+            })
+            .await;
+            assert_eq!(probes.get(), 1, "{expected:?}");
+            assert_eq!(result, expected);
+            let current = worker.toolchain_preflight_status("nightly").await.unwrap();
+            if let Some(usable) = published_usable {
+                assert_eq!(current.usable, usable, "{expected:?}");
+                assert_eq!(current.reason, expected);
+                assert!(
+                    current.checked_at_unix_ms > checked_at,
+                    "a published renewal carries its own probe time"
+                );
+            } else {
+                assert!(current.usable, "{expected:?}");
+                assert_eq!(
+                    current.checked_at_unix_ms, checked_at,
+                    "an inconclusive renewal must neither replace nor extend the verdict"
+                );
+            }
+        }
+    }
+
+    /// bd-i4koc: renewals of one key start at most once per interval, so a
+    /// worker that cannot be reached is not re-probed on every queued poll.
+    /// Keys are independent, and a refresh or reload starts a new schedule.
+    #[tokio::test]
+    async fn toolchain_renewals_start_at_most_once_per_interval_per_key() {
+        let worker = make_worker("renewal-schedule", 8, 50.0);
+        let interval = TOOLCHAIN_PREFLIGHT_TRANSIENT_TTL;
+        assert!(worker.claim_toolchain_renewal("nightly", interval).await);
+        assert!(!worker.claim_toolchain_renewal("nightly", interval).await);
+        assert!(worker.claim_toolchain_renewal("stable", interval).await);
+        assert!(
+            worker
+                .claim_toolchain_renewal("nightly", Duration::ZERO)
+                .await,
+            "an elapsed interval admits the next renewal"
+        );
+        assert!(!worker.claim_toolchain_renewal("stable", interval).await);
+        worker.invalidate_toolchain_preflight().await;
+        assert!(worker.claim_toolchain_renewal("stable", interval).await);
+    }
+
+    /// bd-i4koc: a running renewal never holds up a selection that can use
+    /// the current verdict, a second renewal of the same key does not probe
+    /// again, and an inventory refresh discards the renewal's late result.
+    #[tokio::test(start_paused = true)]
+    async fn toolchain_refresh_ahead_runs_beside_selections_and_yields_to_refreshes() {
+        let (window, _) = renewal_window_ms();
+        for invalidate in [false, true] {
+            let worker = make_worker("refresh-beside", 8, 50.0);
+            let checked_at = chrono::Utc::now().timestamp_millis() - window - 5_000;
+            worker
+                .record_toolchain_preflight_at("nightly".into(), true, None, checked_at)
+                .await;
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let renewal =
+                refresh_toolchain_preflight_ahead_with(&worker, "nightly", |_, _| async {
+                    released.await.unwrap();
+                    Ok(())
+                });
+            tokio::pin!(renewal);
+            assert_toolchain_probe_pending(renewal.as_mut()).await;
+
+            let selection = tokio::time::timeout(
+                Duration::from_secs(1),
+                coalesced_toolchain_preflight_with(
+                    &worker,
+                    "nightly",
+                    |_, _| -> std::future::Ready<Result<(), String>> {
+                        panic!("a current verdict must be reused while its renewal runs");
+                    },
+                ),
+            )
+            .await;
+            assert_eq!(
+                selection,
+                Ok(None),
+                "a selection must not wait for a renewal"
+            );
+            assert_eq!(
+                refresh_toolchain_preflight_ahead_with(
+                    &worker,
+                    "nightly",
+                    |_, _| -> std::future::Ready<Result<(), String>> {
+                        panic!("one renewal per key at a time");
+                    },
+                )
+                .await,
+                None
+            );
+
+            if invalidate {
+                worker.invalidate_toolchain_preflight().await;
+            }
+            let _ = release.send(());
+            assert_eq!(renewal.await, None);
+            let current = worker.toolchain_preflight_status("nightly").await;
+            if invalidate {
+                assert!(
+                    current.is_none(),
+                    "a renewal started before a refresh must not restore a verdict"
+                );
+            } else {
+                assert!(current.unwrap().checked_at_unix_ms > checked_at);
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn toolchain_preflight_accepts_loaded_worker_only_within_scaled_budget() {
         for (scale, expected_usable) in [(1.0, false), (2.0, true)] {
@@ -12235,6 +12608,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                     tokio::time::sleep(Duration::from_secs(25)).await;
                     Ok(())
                 },
+                PreflightPurpose::Selection,
             )
             .await;
             assert_eq!(result.is_none(), expected_usable, "scale={scale}");
@@ -12253,14 +12627,20 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 let worker = make_worker("late-toolchain", 8, 50.0);
                 let budget = Duration::from_secs(20);
                 let deadline = tokio::time::Instant::now() + budget;
-                let probe = toolchain_preflight_until(&worker, "nightly", deadline, |_| async {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    if success {
-                        Ok(())
-                    } else {
-                        Err("toolchain_preflight_command_failed:1:old_failure".to_string())
-                    }
-                });
+                let probe = toolchain_preflight_until(
+                    &worker,
+                    "nightly",
+                    deadline,
+                    |_| async {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        if success {
+                            Ok(())
+                        } else {
+                            Err("toolchain_preflight_command_failed:1:old_failure".to_string())
+                        }
+                    },
+                    PreflightPurpose::Selection,
+                );
                 tokio::pin!(probe);
                 assert_toolchain_probe_pending(probe.as_mut()).await;
                 // The result becomes ready earlier, but the dispatcher does
@@ -12300,6 +12680,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 release.await.unwrap();
                 Ok(())
             },
+            PreflightPurpose::Selection,
         );
         tokio::pin!(probe);
         assert_toolchain_probe_pending(probe.as_mut()).await;
@@ -12328,6 +12709,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 started.set(true);
                 std::future::ready(Ok(()))
             },
+            PreflightPurpose::Selection,
         );
         tokio::pin!(probe);
         assert_toolchain_probe_pending(probe.as_mut()).await;
@@ -12348,6 +12730,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             |_| -> std::future::Ready<Result<(), String>> {
                 panic!("an expired preflight must not connect");
             },
+            PreflightPurpose::Selection,
         )
         .await;
         assert_eq!(result.as_deref(), Some("toolchain_preflight_timeout"));

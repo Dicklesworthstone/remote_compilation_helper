@@ -2727,6 +2727,41 @@ impl WorkerState {
             .claim(toolchain)
     }
 
+    /// Become the only background renewal of this toolchain's verdict, or
+    /// learn that one is already running. Selections claim `flights` and
+    /// never wait here; an inventory refresh or reload cancels renewals too.
+    pub(crate) async fn claim_toolchain_refresh(
+        &self,
+        toolchain: &str,
+    ) -> ToolchainPreflightAdmission {
+        self.toolchain_preflight
+            .read()
+            .await
+            .refreshes
+            .claim(toolchain)
+    }
+
+    /// Admit at most one background renewal of this toolchain's verdict per
+    /// `interval`, whatever its outcome. A queued build polls selection every
+    /// second, and while a worker cannot be reached each poll would otherwise
+    /// start another renewal until the verdict expires. A refresh or reload
+    /// starts a new schedule.
+    pub(crate) async fn claim_toolchain_renewal(
+        &self,
+        toolchain: &str,
+        interval: Duration,
+    ) -> bool {
+        let now = current_unix_ms();
+        let mut cache = self.toolchain_preflight.write().await;
+        if cache.renewal_attempts.get(toolchain).is_some_and(|last| {
+            (0..duration_millis_i64(interval)).contains(&now.saturating_sub(*last))
+        }) {
+            return false;
+        }
+        cache.renewal_attempts.insert(toolchain.to_owned(), now);
+        true
+    }
+
     /// Register the latest attempt for one toolchain before remote I/O.
     /// Different toolchains can probe concurrently. For the same toolchain,
     /// only the newest attempt may publish, regardless of completion order.
@@ -3145,6 +3180,11 @@ struct ToolchainPreflightCache {
     probes: HashMap<String, Arc<()>>,
     verdicts: HashMap<String, ToolchainPreflightEvidence>,
     flights: ToolchainPreflightFlights,
+    /// Background renewals of still-current verdicts. Kept apart from
+    /// `flights` so a selection never waits on a renewal it does not need.
+    refreshes: ToolchainPreflightFlights,
+    /// When each key's last renewal was admitted (Unix ms); one entry per key.
+    renewal_attempts: HashMap<String, i64>,
 }
 
 impl ToolchainPreflightCache {
@@ -3153,6 +3193,8 @@ impl ToolchainPreflightCache {
         self.probes.clear();
         self.verdicts.clear();
         self.flights.invalidate();
+        self.refreshes.invalidate();
+        self.renewal_attempts.clear();
     }
 }
 
@@ -3286,14 +3328,17 @@ impl ToolchainPreflightStatus {
     /// the toolchain. Caching those as "unusable" for the full TTL would exclude
     /// a healthy worker from every build for that toolchain for 10 minutes.
     pub fn is_definitive(&self) -> bool {
+        self.usable || self.reason.as_deref().is_some_and(is_definitive_failure)
+    }
+
+    /// Whether the next use of this still-current positive verdict should
+    /// renew it in the background: it has lived at least `ttl - ahead`.
+    /// Renewal runs the same probe again; it never extends this verdict.
+    pub fn wants_refresh(&self, ttl: Duration, ahead: Duration) -> bool {
+        let age_ms = current_unix_ms().saturating_sub(self.checked_at_unix_ms);
         self.usable
-            || self
-                .reason
-                .as_deref()
-                .and_then(|reason| reason.strip_prefix("toolchain_preflight_command_failed:"))
-                .and_then(|detail| detail.split_once(':'))
-                .and_then(|(code, _)| code.parse::<i32>().ok())
-                .is_some_and(|code| matches!(code, 1..=123 | 126..=127))
+            && self.is_fresh(ttl)
+            && age_ms >= duration_millis_i64(ttl.saturating_sub(ahead))
     }
 
     /// How long to reuse this verdict: `definitive_ttl` for a real answer,
@@ -3305,6 +3350,17 @@ impl ToolchainPreflightStatus {
             transient_ttl
         })
     }
+}
+
+/// Whether a preflight failure reason is an answer about the toolchain: the
+/// probe ran and `toolchain_preflight_command_failed` reports an ordinary
+/// command exit status. See [`ToolchainPreflightStatus::is_definitive`].
+pub(crate) fn is_definitive_failure(reason: &str) -> bool {
+    reason
+        .strip_prefix("toolchain_preflight_command_failed:")
+        .and_then(|detail| detail.split_once(':'))
+        .and_then(|(code, _)| code.parse::<i32>().ok())
+        .is_some_and(|code| matches!(code, 1..=123 | 126..=127))
 }
 
 /// Upper bound on per-worker project lanes: each lane is a full extra mirror.
