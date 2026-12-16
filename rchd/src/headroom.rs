@@ -837,6 +837,12 @@ struct FootprintSample {
     /// verified retained-pool condition.
     #[serde(default)]
     complete: bool,
+    /// The worker stopped this build when its growth passed the build's own
+    /// reservation, so the sample shows only that the build needs more than
+    /// that budget, not how much more. A daemon that predates the flag reads
+    /// such a sample as the plain incomplete lower bound it also is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    budget_stopped: bool,
 }
 
 impl FootprintSample {
@@ -866,18 +872,10 @@ impl PoolFootprint {
     }
 }
 
-fn record_footprint_sample(
-    samples: &mut VecDeque<FootprintSample>,
-    growth_gib: f64,
-    now_unix: i64,
-    complete: bool,
-) {
-    samples.retain(|sample| sample.valid_at(now_unix));
-    samples.push_back(FootprintSample {
-        growth_gib,
-        observed_unix: now_unix,
-        complete,
-    });
+/// Append one sample, observed at its own time, under the retention rule.
+fn record_footprint_sample(samples: &mut VecDeque<FootprintSample>, sample: FootprintSample) {
+    samples.retain(|retained| retained.valid_at(sample.observed_unix));
+    samples.push_back(sample);
     if samples.len() > FOOTPRINT_SAMPLES {
         let high_water = samples
             .iter()
@@ -957,12 +955,7 @@ impl FootprintBook {
             samples.sort_by_key(|sample| sample.observed_unix);
             let entry = self.entries.entry(key).or_default();
             for sample in samples {
-                record_footprint_sample(
-                    entry,
-                    sample.growth_gib,
-                    sample.observed_unix,
-                    sample.complete,
-                );
+                record_footprint_sample(entry, sample);
             }
         }
     }
@@ -1079,11 +1072,36 @@ impl FootprintBook {
 
     /// Record one observed growth. Returns whether the book changed.
     pub fn record(&mut self, key: &str, growth_gib: f64, now_unix: i64, complete: bool) -> bool {
-        if !growth_gib.is_finite() || growth_gib < FOOTPRINT_MIN_GROWTH_GIB {
+        self.record_sample(
+            key,
+            FootprintSample {
+                growth_gib,
+                observed_unix: now_unix,
+                complete,
+                budget_stopped: false,
+            },
+        )
+    }
+
+    /// Record the growth of a build the worker stopped when it passed its own
+    /// reservation. Returns whether the book changed.
+    pub fn record_budget_stop(&mut self, key: &str, growth_gib: f64, now_unix: i64) -> bool {
+        self.record_sample(
+            key,
+            FootprintSample {
+                growth_gib,
+                observed_unix: now_unix,
+                complete: false,
+                budget_stopped: true,
+            },
+        )
+    }
+
+    fn record_sample(&mut self, key: &str, sample: FootprintSample) -> bool {
+        if !sample.growth_gib.is_finite() || sample.growth_gib < FOOTPRINT_MIN_GROWTH_GIB {
             return false;
         }
-        let samples = self.entries.entry(key.to_string()).or_default();
-        record_footprint_sample(samples, growth_gib, now_unix, complete);
+        record_footprint_sample(self.entries.entry(key.to_string()).or_default(), sample);
         true
     }
 
@@ -1118,7 +1136,15 @@ impl FootprintBook {
         if matches_anchor {
             // Failed executions are lower bounds. They cannot qualify the
             // pool, but their larger allocations must survive later successes.
-            record_footprint_sample(&mut pool.samples, growth_gib, now_unix, success);
+            record_footprint_sample(
+                &mut pool.samples,
+                FootprintSample {
+                    growth_gib,
+                    observed_unix: now_unix,
+                    complete: success,
+                    budget_stopped: false,
+                },
+            );
         }
         pool.observed_unix = now_unix;
         pool.anchor = success.then_some(observation.final_pool);
@@ -1214,6 +1240,21 @@ impl FootprintBook {
                 .iter()
                 .any(|sample| sample.complete && sample.valid_at(now_unix))
         })
+    }
+
+    /// Whether this key's largest unexpired sample is a build the worker
+    /// stopped at its reservation, so the key's high-water only shows that
+    /// the command needs more than it was granted.
+    pub fn high_water_budget_stopped(&self, key: &str, now_unix: i64) -> bool {
+        self.entries
+            .get(key)
+            .and_then(|samples| {
+                samples
+                    .iter()
+                    .filter(|sample| sample.valid_at(now_unix))
+                    .max_by(|a, b| a.growth_gib.total_cmp(&b.growth_gib))
+            })
+            .is_some_and(|sample| sample.budget_stopped)
     }
 
     pub fn admission_estimate_gib(&self, key: &str, now_unix: i64, cold_gib: f64) -> Option<f64> {
@@ -2027,6 +2068,53 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_stop_marks_the_high_water_until_a_larger_sample_supersedes_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.footprints.json");
+        let row = |run: &str| {
+            format!(
+                "bash scripts/gate_of_record_job.sh scratch/gate-of-record/{run} \
+                 cargo_test_13 cargo -j 3 test -p mtdt-cli"
+            )
+        };
+        let now = 1_800_000_000;
+        // An early-ended run, then a run the worker stopped at its 20 GiB
+        // budget, both under the previous daemon's verbatim key.
+        let verbatim =
+            serde_json::to_string(&(3_u8, "p", row("20261213T093316000001Z-94033436aa4c")))
+                .unwrap();
+        let mut book = FootprintBook::default();
+        book.record(&verbatim, 1.0, now - 7200, false);
+        assert!(book.record_budget_stop(&verbatim, 21.5, now - 3600));
+        assert!(!book.record_budget_stop(&verbatim, f64::NAN, now));
+        book.persist(&path).unwrap();
+        let persisted = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(persisted.matches("\"budget_stopped\":true").count(), 1);
+        assert!(!persisted.contains("\"budget_stopped\":false"));
+
+        let mut loaded = FootprintBook::load(&path);
+        let key = footprint_key("p", &row("20261216T120000000000Z-0123456789ab"));
+        assert_eq!(loaded.estimate_gib(&key, now), Some(21.5));
+        assert!(!loaded.has_complete_observation(&key, now));
+        assert!(
+            loaded.high_water_budget_stopped(&key, now),
+            "the run-stamp merge keeps the flag"
+        );
+        // A smaller later sample leaves the stopped high-water in charge.
+        loaded.record(&key, 4.0, now - 60, false);
+        assert!(loaded.high_water_budget_stopped(&key, now));
+        // A run that grew past the stop without being stopped supersedes it.
+        loaded.record(&key, 48.0, now, false);
+        assert!(!loaded.high_water_budget_stopped(&key, now));
+        assert!(!loaded.high_water_budget_stopped("absent", now));
+        // An expired stop no longer speaks for the command.
+        let mut expired = FootprintBook::default();
+        assert!(expired.record_budget_stop("old", 30.0, now - FOOTPRINT_MAX_AGE_SECS - 1));
+        assert!(expired.high_water_budget_stopped("old", now - FOOTPRINT_MAX_AGE_SECS));
+        assert!(!expired.high_water_budget_stopped("old", now));
+    }
+
+    #[test]
     fn incomplete_expired_future_and_invalid_samples_cannot_lower_cold_estimates() {
         let now = 1_800_000_000;
         let mut book = FootprintBook::default();
@@ -2055,6 +2143,7 @@ mod tests {
                     growth_gib: growth,
                     observed_unix: observed,
                     complete: true,
+                    budget_stopped: false,
                 }]),
             );
             assert_eq!(book.admission_estimate_gib(key, now, 24.0), None);
@@ -2096,26 +2185,31 @@ mod tests {
                     growth_gib: 8.0,
                     observed_unix: now - 30,
                     complete: true,
+                    budget_stopped: false,
                 },
                 FootprintSample {
                     growth_gib: 42.0,
                     observed_unix: now - 10,
                     complete: false,
+                    budget_stopped: false,
                 },
                 FootprintSample {
                     growth_gib: 999.0,
                     observed_unix: now - FOOTPRINT_MAX_AGE_SECS - 1,
                     complete: true,
+                    budget_stopped: false,
                 },
                 FootprintSample {
                     growth_gib: 88.0,
                     observed_unix: now + 1,
                     complete: true,
+                    budget_stopped: false,
                 },
                 FootprintSample {
                     growth_gib: 0.0,
                     observed_unix: now,
                     complete: true,
+                    budget_stopped: false,
                 },
             ]
             .into(),
