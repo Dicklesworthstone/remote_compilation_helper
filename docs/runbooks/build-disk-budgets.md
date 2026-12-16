@@ -334,7 +334,10 @@ still shows the disk is safe. A free-space probe may take as long as the previou
 sample covers every protected floor and buffer at an assumed write rate of
 8 GiB/s, up to 30 seconds. An output walk may take up to five minutes while free
 space has fallen by less than the growth budget since admission, which is the
-loss that admission had already reserved. Each new free-space sample decides
+loss that admission had already reserved. It may also take that long when the
+growth proven by the last complete walk, plus everything free space lost since
+the sample taken before that walk began, stays within the budget. Other builds'
+writes before that walk then no longer cut it short. Each new free-space sample decides
 again; without that evidence, the one-second and 30-second deadlines apply.
 Deadlines before launch never stretch, because those refusals can relocate.
 
