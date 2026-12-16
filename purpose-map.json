@@ -1,6 +1,6 @@
 {
-  "purpose": "Let agents and developers run heavy builds on eligible workers and get the right results back without losing source, duplicating execution or overloading the dispatcher.",
-  "sources": ["README.md", "AGENTS.md", "scripts/release_target_gate.sh", "bd-d9w5j and bd-rh1az, 2026-12-16", "Owner review requested, priorities provisional"],
+  "purpose": "Let agents and developers run heavy builds on eligible workers, reuse verified compiler outputs through RABS and recover the right results without losing source or repeating execution.",
+  "sources": ["README.md", "AGENTS.md", "scripts/release_target_gate.sh", "bd-d9w5j, bd-rh1az and bd-97klv, 2026-12-16", "Owner requested greater emphasis on the RABS sidecar on 2026-12-16"],
   "flows": [
     {
       "id": "setup", "priority": "important", "name": "Persist user configuration",
@@ -73,11 +73,38 @@
       "gap": "Use isolated scratch roots for destructive maintenance tests."
     },
     {
-      "id": "rabs", "priority": "important", "name": "Reuse validated compiler outputs",
+      "id": "rabs", "priority": "critical", "name": "Reuse validated compiler outputs",
       "door": "cargo rabs and rabsd", "real_inputs": "Repeated builds in independent project directories with a changed dependency",
       "effects": "Matching outputs can be reused and stale dependency metadata never serves a changed input",
-      "tests": [{"id":"rabsd::complete_output_serving::relative_dep_info_serves_two_worktrees_without_mutating_the_shared_cas_object"}],
+      "tests": [{"id":"rabsd::complete_output_serving::relative_dep_info_serves_two_worktrees_without_mutating_the_shared_cas_object","not_real":["Exercises delivery from a seeded CAS without compiling through Cargo"]}],
       "gap": "Exercise the installed sidecar with real Cargo and compare outputs to a cold build."
+    },
+    {
+      "id": "rabs-recovery", "priority": "critical", "name": "Recover an interrupted compiler delivery once",
+      "door": "cargo rabs --rabs-recover and rabs-delivery-cas restore", "real_inputs": "A retained delivery, pinned worker identity, missing acknowledgment and a changed output",
+      "effects": "A fresh client restores the recorded bytes and status, rejects a corrupt tree and never resubmits the compiler action",
+      "tests": [
+        {"id":"rabs-cli::recovery::native_worker_submission_records_feed_native_recovery_without_resubmission","not_real":["The transport uses a subprocess fixture"]},
+        {"id":"rabsd::delivery_archive::real_cli_archives_then_restores_without_a_worker_or_compiler"}
+      ],
+      "gap": "Exercise a real worker disconnect and verify the installed output and execution count through native recovery."
+    },
+    {
+      "id": "rabs-store", "priority": "critical", "name": "Inspect the intended RABS store safely",
+      "door": "rch --json rabs telemetry, doctor, quarantine list and gc plan", "real_inputs": "Multiple on-disk stores, an explicit path, a state directory and an absent index",
+      "effects": "The caller reads the selected store's real object totals and a missing override fails without creating state or falling back",
+      "tests": [
+        {"id":"rch::r013_handbook_verification::rabs_telemetry_selects_the_requested_store_and_never_falls_back_on_error"},
+        {"id":"rch::r013_handbook_verification::r013_executes_incident_commands_recovery_proof_faults_and_rollback_against_packaged_rch"}
+      ],
+      "gap": "Run the packaged binary tests and confirm that selecting the wrong root or mutating metadata fails them."
+    },
+    {
+      "id": "rabs-replay", "priority": "important", "name": "Measure concurrent compiler work and unresolved runs",
+      "door": "rabs-replay inspect and stratify", "real_inputs": "Overlapping agents, a failed check, delayed retry, untagged result and malformed lines",
+      "effects": "The operator can distinguish unresolved loops from measured latency and sample only proven overlap",
+      "tests": [{"id":"rabs-replay::cli_binary::binary_inspect_stratify_and_pair_emit_valid_json"}],
+      "gap": "The previous binary hid unresolved runs in text when none reached green. Verify the new binary and compare both output formats."
     },
     {
       "id": "fleet", "priority": "important", "name": "Read an encrypted fleet snapshot locally",

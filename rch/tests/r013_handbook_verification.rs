@@ -226,6 +226,89 @@ fn serve_peer(stream: std::net::TcpStream, mode: FleetPeerMode) {
 }
 
 #[test]
+fn rabs_telemetry_selects_the_requested_store_and_never_falls_back_on_error() {
+    let home = TempDir::new().unwrap();
+    let default = home.path().join(".cache/rch/rabs-state/cas");
+    let state = home.path().join("worker state");
+    let worker = state.join("cas");
+    let missing = home.path().join("offline");
+    let payload = include_bytes!("../../Cargo.lock");
+
+    // Both stores are valid. Only the worker has a published object, so a
+    // plausible path printed above totals from the wrong store cannot pass.
+    for root in [&default, &worker] {
+        let layout = BlobStoreLayout::open(root).unwrap();
+        let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+        let mut store = SqlMetadataStore::open(engine).unwrap();
+        if root == worker.as_path() {
+            put_if_absent(
+                &layout,
+                &mut store,
+                &compute_raw_content_id(payload),
+                &mut Cursor::new(payload.as_slice()),
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+            )
+            .expect("publish worker input");
+        }
+    }
+
+    let inspect = |state_dir: Option<&Path>, cas_root: Option<&Path>, success: bool| {
+        let mut command = Command::new(rch_bin());
+        command
+            .env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_NO_SELF_HEALING", "1")
+            .args(["--json", "rabs", "telemetry"]);
+        if let Some(dir) = state_dir {
+            command.env("RABS_STATE_DIR", dir);
+        }
+        if let Some(root) = cas_root {
+            command.arg("--cas-root").arg(root);
+        }
+        let output = command.output().expect("run rch rabs telemetry");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(!success)),
+            "{output:?}"
+        );
+        let report = parse_json_stdout(&output, "rabs telemetry");
+        assert_eq!(report["command"], "rabs telemetry");
+        assert_eq!(report["success"], success);
+        report
+    };
+
+    let before = std::fs::read(worker.join("meta.sqlite")).unwrap();
+    let empty = inspect(None, None, true);
+    assert_eq!(empty["data"]["objects_total"], 0);
+    let populated = inspect(Some(&state), None, true);
+    assert_eq!(populated["data"]["objects_total"], 1);
+    assert_eq!(populated["data"]["objects_logical_bytes"], payload.len());
+    assert_eq!(populated["data"]["serving_authorization_evaluated"], false);
+    assert_eq!(
+        inspect(Some(&state), Some(&default), true)["data"],
+        empty["data"]
+    );
+
+    let refusal = inspect(Some(&state), Some(&missing), false);
+    assert!(refusal["data"].is_null());
+    assert!(
+        refusal["error"]["details"]
+            .as_str()
+            .unwrap()
+            .contains(missing.to_str().unwrap())
+    );
+    assert!(
+        !missing.exists(),
+        "inspection must not initialize a missing store"
+    );
+    assert_eq!(inspect(Some(&state), None, true)["data"], populated["data"]);
+    assert_eq!(std::fs::read(worker.join("meta.sqlite")).unwrap(), before);
+}
+
+#[test]
 fn r013_all_16_docs_native_guides_copy_parity_and_unsupported_commands_fail_closed() {
     let root = repo_root();
 
