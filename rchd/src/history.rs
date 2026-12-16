@@ -1598,13 +1598,14 @@ impl BuildHistory {
                 // that owner, just like its whole growth reservation.
                 DiskHeadroomAvailability::Reserved(failure)
             }
-            DiskHeadroomRejection::Stale
-                if disk.check_after_completion(worker_id, 0, None).is_ok() =>
-            {
-                // Without the completion fence this observation is still
-                // fresh, current-generation and sufficient for one request.
-                // Only an existing durable waiter may bridge the probe gap;
-                // neither new requests nor authoritative admission trust it.
+            DiskHeadroomRejection::Stale if disk.last_sample_fits_alone(worker_id) => {
+                // The sample is past its completion fence, age or generation,
+                // but last showed room for this request by itself. Only an
+                // existing durable waiter may wait for the next probe; neither
+                // new requests nor authoritative admission trust it. A probe
+                // that is late or failing on a worker health still lists must
+                // not refuse a request inside its own queue deadline
+                // (bd-cdlw9: 1 h 44 min queued on trj, then RCH-I001).
                 DiskHeadroomAvailability::AwaitingProbe(failure)
             }
             _ => DiskHeadroomAvailability::Unavailable(failure),
@@ -7677,7 +7678,8 @@ mod tests {
                 },
             ),
             (
-                request("worker", 100.0, Duration::from_secs(91)),
+                // Expired, and too small for this request even by itself.
+                request("worker", 51.0, Duration::from_secs(91)),
                 DiskHeadroomRejection::Stale,
             ),
             (
@@ -7698,6 +7700,25 @@ mod tests {
             );
         }
 
+        // An expired sample that last fit this request by itself lets only an
+        // existing waiter keep waiting for the next probe (bd-cdlw9). It funds
+        // no admission, with or without a competing owner.
+        let expired = request("worker", 100.0, Duration::from_secs(91));
+        let late_probe = history.disk_headroom_availability("worker", &expired);
+        assert_eq!(
+            late_probe,
+            DiskHeadroomAvailability::AwaitingProbe(DiskHeadroomRejection::Stale)
+        );
+        assert!(late_probe.can_wait(true));
+        assert!(!late_probe.can_wait(false));
+        assert_eq!(
+            history.check_disk_headroom("worker", &expired),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert!(
+            disk_budget_admit_snapshot(&history, "waiter", "worker", expired.clone()).is_none()
+        );
+
         // Cancellation/failure releases the owner's reservation, never its
         // retained bytes. An existing waiter bridges only the fresh-probe gap.
         finish_owned(&history, &owner, 130);
@@ -7713,11 +7734,11 @@ mod tests {
             Err(DiskHeadroomRejection::Stale)
         );
         assert!(disk_budget_admit_snapshot(&history, "waiter", "worker", original).is_none());
-        let expired = request("worker", 100.0, Duration::from_secs(91));
         assert_eq!(
             history.disk_headroom_availability("worker", &expired),
-            DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
+            DiskHeadroomAvailability::AwaitingProbe(DiskHeadroomRejection::Stale)
         );
+        assert!(disk_budget_admit_snapshot(&history, "waiter", "worker", expired).is_none());
         let retained = request("worker", 20.0, Duration::ZERO);
         assert!(matches!(
             history.disk_headroom_availability("worker", &retained),
@@ -7732,20 +7753,25 @@ mod tests {
         assert_eq!(history.reserved_disk_headroom_gib("worker"), 64);
     }
 
+    /// Superseded evidence never funds admission. An endpoint change also
+    /// requires a connection probe, which takes the worker out of selection,
+    /// so a superseded sample still in play describes the same endpoint: an
+    /// existing waiter may wait on it for the next probe if it last fit the
+    /// request by itself (bd-cdlw9), and is refused if it did not.
     #[tokio::test]
-    async fn disk_contention_probe_wait_never_accepts_superseded_endpoint_evidence() {
+    async fn disk_contention_probe_wait_never_admits_superseded_endpoint_evidence() {
         use crate::disk_pressure::DiskCapacityObservation;
         let history = BuildHistory::new(10);
         let generation = std::sync::Arc::new(AtomicU64::new(1));
         let transport = std::sync::Arc::new(AtomicU64::new(1));
-        let disk = DiskHeadroomAdmission {
+        let admission = |free_gb: f64| DiskHeadroomAdmission {
             requested_gib: 64,
             floor_gib: 10,
             warm_policy: None,
             capacity: DiskCapacityObservation::from_capabilities(
                 "worker".into(),
                 &rch_common::WorkerCapabilities {
-                    build_disk_free_gb: Some(100.0),
+                    build_disk_free_gb: Some(free_gb),
                     build_disk_total_gb: Some(200.0),
                     ..Default::default()
                 },
@@ -7756,24 +7782,38 @@ mod tests {
                 Instant::now(),
             ),
         };
+        let disk = admission(100.0);
+        let too_small = admission(73.0);
+        let assert_superseded = |history: &BuildHistory| {
+            for epoch in [&generation, &transport] {
+                epoch.store(2, Ordering::Release);
+                let waiting = history.disk_headroom_availability("worker", &disk);
+                assert_eq!(
+                    waiting,
+                    DiskHeadroomAvailability::AwaitingProbe(DiskHeadroomRejection::Stale)
+                );
+                assert!(waiting.can_wait(true));
+                assert!(!waiting.can_wait(false));
+                assert_eq!(
+                    history.check_disk_headroom("worker", &disk),
+                    Err(DiskHeadroomRejection::Stale)
+                );
+                assert!(
+                    disk_budget_admit_snapshot(history, "waiter", "worker", disk.clone()).is_none()
+                );
+                assert_eq!(
+                    history.disk_headroom_availability("worker", &too_small),
+                    DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
+                );
+                epoch.store(1, Ordering::Release);
+            }
+        };
         let owner = disk_budget_admit_snapshot(&history, "owner", "worker", disk.clone()).unwrap();
-        for epoch in [&generation, &transport] {
-            epoch.store(2, Ordering::Release);
-            assert_eq!(
-                history.disk_headroom_availability("worker", &disk),
-                DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
-            );
-            epoch.store(1, Ordering::Release);
-        }
+        assert_superseded(&history);
+        assert_eq!(history.reserved_disk_headroom_gib("worker"), 64);
         finish_owned(&history, &owner, 0);
-        for epoch in [&generation, &transport] {
-            epoch.store(2, Ordering::Release);
-            assert_eq!(
-                history.disk_headroom_availability("worker", &disk),
-                DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Stale)
-            );
-            epoch.store(1, Ordering::Release);
-        }
+        assert_superseded(&history);
+        assert_eq!(history.reserved_disk_headroom_gib("worker"), 0);
     }
 
     #[tokio::test]

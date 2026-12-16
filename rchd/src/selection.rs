@@ -2150,9 +2150,7 @@ impl WorkerSelector {
                     ),
                     DiskHeadroomAvailability::AwaitingProbe(_) if self.queued_disk_wait => (
                         "disk_headroom_awaiting_probe",
-                        format!(
-                            "{failure}; queued request is waiting for a post-completion capacity probe"
-                        ),
+                        format!("{failure}; queued request is waiting for a fresh capacity probe"),
                     ),
                     _ => (failure.reason_code(), failure.to_string()),
                 };
@@ -10395,6 +10393,99 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 "reuse a post-release sample; probe again after a pre-release one"
             );
             prober.await.unwrap();
+        }
+    }
+
+    /// bd-cdlw9: a request queued on its pinned worker is not refused when
+    /// that worker's capacity sample goes stale and the next probe is late or
+    /// failing (css 2026-12-15: 1 h 44 min queued on trj, then RCH-I001). The
+    /// queue poll keeps waiting, a new request is still refused, and only a
+    /// fresh sample admits either. With no SSH pool, selection cannot start a
+    /// probe of its own, which is what a timing-out worker amounts to.
+    #[tokio::test]
+    async fn queued_pinned_request_outlasts_a_late_disk_probe() {
+        fn reason_codes(result: &SelectionResult) -> Vec<String> {
+            result
+                .diagnostics
+                .as_ref()
+                .and_then(|diagnostics| {
+                    diagnostics
+                        .workers
+                        .iter()
+                        .find(|worker| worker.worker_id.as_str() == "free-small")
+                })
+                .map(|worker| worker.reason_codes.clone())
+                .unwrap_or_default()
+        }
+
+        for job_mode in [false, true] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            request.estimated_cores = 1;
+            request.job_mode = job_mode;
+            request.preferred_workers = vec![WorkerId::new("free-small")];
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            let worker = pool.get(&WorkerId::new("free-small")).await.unwrap();
+            let excluded = HashSet::new();
+            assert!(
+                selector
+                    .select_with_waiter(&pool, &request, &excluded, false)
+                    .await
+                    .worker
+                    .is_some(),
+                "job_mode={job_mode}: a fresh sample admits the pinned request"
+            );
+
+            // A same-endpoint config reload supersedes the sample, as age does
+            // while the worker's probes keep timing out.
+            let config = worker.config.read().await.clone();
+            worker.update_config(config).await;
+            assert_eq!(
+                selector
+                    .disk_headroom_failure(&worker, "free-small", &request)
+                    .await,
+                Some(DiskHeadroomRejection::Stale)
+            );
+
+            let fresh = selector
+                .select_with_waiter(&pool, &request, &excluded, false)
+                .await;
+            assert!(fresh.worker.is_none());
+            assert_ne!(fresh.reason, SelectionReason::AllWorkersBusy);
+            assert!(
+                reason_codes(&fresh).contains(&"disk_headroom_stale".to_string()),
+                "job_mode={job_mode}: {:?}",
+                fresh.diagnostics
+            );
+
+            let (queued, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &excluded, true)
+                .await;
+            assert!(queued.worker.is_none());
+            assert_eq!(
+                queued.reason,
+                SelectionReason::AllWorkersBusy,
+                "job_mode={job_mode}: the queued request must keep waiting"
+            );
+            assert!(candidates.contains("free-small"));
+            assert!(
+                reason_codes(&queued).contains(&"disk_headroom_awaiting_probe".to_string()),
+                "job_mode={job_mode}: {:?}",
+                queued.diagnostics
+            );
+            assert_eq!(worker.used_slots(), 0);
+            assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+
+            // The next published sample admits the waiter.
+            let sample = worker.capabilities().await;
+            worker.set_capabilities(sample).await;
+            let admitted = selector
+                .select_with_waiter(&pool, &request, &excluded, true)
+                .await;
+            let selected = admitted
+                .worker
+                .unwrap_or_else(|| panic!("job_mode={job_mode}: {:?}", admitted.reason));
+            assert_eq!(selected.config.read().await.id.as_str(), "free-small");
         }
     }
 

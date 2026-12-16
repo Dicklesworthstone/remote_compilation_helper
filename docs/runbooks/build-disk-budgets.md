@@ -201,13 +201,16 @@ queueing enabled, the request enters the same durable wait queue as a request
 waiting for CPU slots. It retains the original deadline and cancellation
 identity and does not hold CPU slots while waiting for disk. Other suitability
 checks still apply; Critical pressure, insufficient capacity for a single
-request, missing observations, and expired or superseded evidence remain
-refusals.
+request, and missing observations remain refusals, and so does expired or
+superseded evidence for a new request.
 
-An existing queued request can bridge the short interval between a competing
-owner's confirmed completion and the next capacity probe. This permits waiting
-only: the old observation cannot fund admission, and its ordinary age and
-generation limits still apply. When no worker is otherwise admissible, queued
+An existing queued request keeps waiting when its worker's last sample showed
+room for that request by itself but is no longer current: taken before a
+competing owner's confirmed completion, older than its age limit, or superseded
+on the same endpoint, for example while the worker's capacity probes time out.
+This permits waiting only: the old observation cannot fund admission, and the
+request still leaves the queue at its own deadline. A last sample too small for
+the request by itself is refused. When no worker is otherwise admissible, queued
 requests and new requests both trigger one bounded disk-capacity refresh pass
 per eligibility round for workers with stale capacity. A queued request does not
 depend on another build completing, a new project arriving, or a background
@@ -493,7 +496,8 @@ process ownership; do not kill a process using only an old numeric PID.
 
 `disk_headroom_reserved` identifies a request that fits alone and can wait for
 competing reservations. `disk_headroom_awaiting_probe` identifies an existing
-waiter awaiting a post-completion sample. Neither diagnostic waives disk
+waiter awaiting a fresh sample after a completion, an expired sample or a
+superseded one. Neither diagnostic waives disk
 admission or reserves CPU capacity.
 
 Callers can reduce artifact size with validated Cargo profile settings such as

@@ -323,6 +323,22 @@ impl DiskHeadroomAdmission {
         self.check_after_completion(worker_id, reserved_gib, None)
     }
 
+    /// Whether this worker's last sample, whatever its age, generation or
+    /// completion fence, showed room for this request by itself. Never
+    /// admission evidence: it only lets an existing waiter keep waiting for a
+    /// fresh probe instead of being refused while that probe is late
+    /// (bd-cdlw9).
+    pub(crate) fn last_sample_fits_alone(&self, worker_id: &str) -> bool {
+        self.capacity
+            .as_ref()
+            .filter(|sample| sample.worker_id == worker_id)
+            .is_some_and(|sample| {
+                u64::from(self.requested_gib)
+                    .checked_add(self.floor_gib)
+                    .is_some_and(|required| required <= sample.free_gib)
+            })
+    }
+
     /// Releasing a budget does not imply its bytes became free. A new probe
     /// must start strictly after completion before its capacity can fund
     /// another build, including probes still in flight at completion.
