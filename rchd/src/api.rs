@@ -18865,16 +18865,24 @@ mod tests {
 
     #[tokio::test]
     async fn source_busy_release_keeps_the_project_off_that_worker() {
-        // bd-p3kuz: (exit, flag, fenced)
-        for (exit, flag, fenced) in [(101, true, true), (0, true, false), (101, false, false)] {
+        // bd-p3kuz: (project, exit, flag, fenced)
+        let overlay = "held-project::clean-overlay::0123456789abcdef";
+        for (project, exit, flag, fenced) in [
+            ("held-project", 101, true, true),
+            ("held-project", 0, true, false),
+            ("held-project", 101, false, false),
+            (overlay, 1, true, true),
+        ] {
             let pool = WorkerPool::new();
-            pool.add_worker(make_test_worker("worker1", 8)).await;
+            let mut first = make_test_worker("worker1", 8);
+            first.priority = 200;
+            pool.add_worker(first).await;
             let ctx = make_test_context(pool.clone());
             let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
             let build = ctx
                 .history
                 .try_start_active_build_with_waiter(
-                    "held-project".into(),
+                    project.into(),
                     "worker1".into(),
                     "cargo test".into(),
                     12345,
@@ -18901,15 +18909,58 @@ mod tests {
             assert!(!request.worker_live_checkout_refused);
             handle_release_worker(&ctx, *request).await.unwrap();
             assert_eq!(
-                project_excluded_workers(&ctx, "held-project").contains("worker1"),
+                project_excluded_workers(&ctx, project).contains("worker1"),
                 fenced
             );
-            assert!(
-                ctx.history
-                    .live_checkout_fenced_workers("held-project")
-                    .is_empty()
-            );
+            assert!(ctx.history.live_checkout_fenced_workers(project).is_empty());
             assert!(project_excluded_workers(&ctx, "other-project").is_empty());
+            if project == overlay {
+                assert!(project_excluded_workers(&ctx, "held-project").is_empty());
+                pool.add_worker(make_test_worker("worker2", 8)).await;
+                let mut selector = WorkerSelector::with_config(
+                    rch_common::SelectionConfig {
+                        strategy: rch_common::SelectionStrategy::Priority,
+                        ..Default::default()
+                    },
+                    rch_common::CircuitBreakerConfig::default(),
+                );
+                selector.set_build_history(ctx.history.clone());
+                let topology = rch_common::SourceTopology {
+                    canonical_root: "/fallback/staging".into(),
+                    alias_root: "/fallback/staging".into(),
+                };
+                let query = format!(
+                    "GET /select-worker?project=held-project::clean-overlay::fedcba9876543210&cores=2&runtime=none&isolated_source=true&source_topology={}",
+                    urlencoding_encode(&serde_json::to_string(&topology).unwrap()),
+                );
+                let ApiRequest::SelectWorker { mut request, .. } = parse_request(&query).unwrap()
+                else {
+                    panic!("selection expected");
+                };
+                let excluded = project_excluded_workers(&ctx, &request.project);
+                assert!(excluded.is_empty());
+                // The next nonce sees a preference, never an ownership fence.
+                // A pin or a pool with no alternatives must still get a probe.
+                for (pinned, all_busy, expected) in [
+                    (false, false, "worker2"),
+                    (true, false, "worker1"),
+                    (false, true, "worker1"),
+                ] {
+                    if all_busy {
+                        ctx.history.fence_source_busy(overlay, "worker2");
+                    }
+                    request.preferred_workers = if pinned {
+                        vec![WorkerId::new("worker1")]
+                    } else {
+                        vec![]
+                    };
+                    let result = selector
+                        .select_with_exclusions(&pool, &request, &excluded)
+                        .await;
+                    let worker = result.worker.expect("an eligible worker remains");
+                    assert_eq!(worker.config.read().await.id.as_str(), expected);
+                }
+            }
         }
     }
 

@@ -1284,6 +1284,30 @@ impl WorkerSelector {
             };
         }
 
+        // A previous clean-overlay job can leave its pooled pair occupied
+        // across invocation IDs. Prefer an independent worker, but keep the
+        // entire admitted set available if even the last circuit probe races
+        // us. Never expand a caller's allow-set or fence the ordinary mirror.
+        let mut deferred = Vec::new();
+        if request.isolated_source
+            && eligible.len() > 1
+            && let Some(history) = &self.build_history
+        {
+            let busy = history.source_busy_overlay_workers(&request.project);
+            if !busy.is_empty() {
+                for candidate in std::mem::take(&mut eligible) {
+                    if busy.contains(candidate.0.config.read().await.id.as_str()) {
+                        deferred.push(candidate);
+                    } else {
+                        eligible.push(candidate);
+                    }
+                }
+                if eligible.is_empty() {
+                    std::mem::swap(&mut eligible, &mut deferred);
+                }
+            }
+        }
+
         // Check for affinity-pinned worker (if enabled)
         let pinned_selection = self
             .try_pinned_worker(&eligible, request, excluded_worker_ids)
@@ -1337,7 +1361,10 @@ impl WorkerSelector {
         }
 
         // Apply the configured selection strategy (with per-command priority hint).
-        while !eligible.is_empty() {
+        while !eligible.is_empty() || !deferred.is_empty() {
+            if eligible.is_empty() {
+                std::mem::swap(&mut eligible, &mut deferred);
+            }
             let selected = match self.config.strategy {
                 SelectionStrategy::Priority => {
                     self.select_by_priority(&eligible, request, cache_use).await

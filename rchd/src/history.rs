@@ -2132,6 +2132,23 @@ impl BuildHistory {
 
     /// Workers where another owner recently held `project_id`'s source.
     pub fn source_busy_fenced_workers(&self, project_id: &str) -> HashSet<String> {
+        self.source_busy_workers_matching(|project| project == project_id)
+    }
+
+    /// Clean-overlay jobs have unique ownership IDs but may reuse the same
+    /// pair. Another invocation's refusal is only a preference: the toolchain,
+    /// features or source layout could select a different pool (bd-d9w5j).
+    pub(crate) fn source_busy_overlay_workers(&self, project_id: &str) -> HashSet<String> {
+        let base = footprint_project(project_id);
+        if base == project_id {
+            return HashSet::new();
+        }
+        self.source_busy_workers_matching(|project| {
+            project != base && footprint_project(project) == base
+        })
+    }
+
+    fn source_busy_workers_matching(&self, matches: impl Fn(&str) -> bool) -> HashSet<String> {
         let mut fences = self
             .source_busy_fences
             .lock()
@@ -2139,7 +2156,7 @@ impl BuildHistory {
         fences.retain(|_, created| created.elapsed() < SOURCE_BUSY_FENCE_MAX_AGE);
         fences
             .keys()
-            .filter(|(project, _)| project == project_id)
+            .filter(|(project, _)| matches(project))
             .map(|(_, worker)| worker.clone())
             .collect()
     }
@@ -4568,6 +4585,35 @@ mod tests {
             history.source_busy_fenced_workers("mtdt"),
             HashSet::from(["vmi1293453".to_owned()])
         );
+    }
+
+    #[test]
+    fn source_busy_overlay_hint_expires_and_never_joins_mirrors_or_invalid_ids() {
+        let history = BuildHistory::new(10);
+        let first = "demo::clean-overlay::0123456789abcdef";
+        let next = "demo::clean-overlay::fedcba9876543210";
+        history.fence_source_busy(first, "occupied");
+        history.fence_source_busy("demo", "mirror");
+        history.fence_source_busy("demo::clean-overlay::short", "invalid");
+        assert!(history.source_busy_fenced_workers(next).is_empty());
+        assert_eq!(
+            history.source_busy_overlay_workers(next),
+            HashSet::from(["occupied".to_owned()])
+        );
+        for project in [
+            "demo",
+            "demo::clean-overlay::short",
+            "other::clean-overlay::fedcba9876543210",
+        ] {
+            assert!(history.source_busy_overlay_workers(project).is_empty());
+        }
+        *history
+            .source_busy_fences
+            .lock()
+            .unwrap()
+            .get_mut(&(first.to_owned(), "occupied".to_owned()))
+            .unwrap() = Instant::now() - SOURCE_BUSY_FENCE_MAX_AGE;
+        assert!(history.source_busy_overlay_workers(next).is_empty());
     }
 
     async fn source_topology_test_admission(
