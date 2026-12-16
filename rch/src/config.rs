@@ -175,7 +175,10 @@ fn config_dir_from_env_value(value: Option<&OsStr>) -> Option<PathBuf> {
 // Version 10 adds Cargo retrieval directory exclusions. Older binaries ignore
 // that key in TOML and cache a config without it, so unchanged source metadata
 // must not let an upgraded reader silently lose the configured policy.
-const CACHE_SCHEMA_VERSION: u32 = 10;
+// Version 11: a layer forcing one placement clears the other side a lower
+// layer forced (`replace_lower_placement_choice`). Unchanged sources would
+// otherwise keep the cached force_local+force_remote merge.
+const CACHE_SCHEMA_VERSION: u32 = 11;
 
 /// Bound persistent cache growth even when agents visit many temporary trees.
 const CONFIG_CACHE_SLOTS: u8 = 64;
@@ -1268,12 +1271,36 @@ fn load_config_overlay(base: RchConfig, path: &Path) -> Result<RchConfig> {
         toml::from_str(&content).with_context(|| format!("Failed to parse {:?}", path))?;
     canonicalize_config_aliases(&mut overlay)
         .with_context(|| format!("Invalid configuration aliases in {:?}", path))?;
+    replace_lower_placement_choice(&mut overlay);
     let mut merged =
         toml::Value::try_from(base).context("Failed to encode base RCH config as TOML")?;
     merge_toml_overlay(&mut merged, overlay);
     merged
         .try_into()
         .with_context(|| format!("Failed to decode merged config for {:?}", path))
+}
+
+/// `force_local` and `force_remote` are one placement choice spelled as two
+/// keys. A layer that forces one side replaces the choice of the layers below
+/// it: a project's `force_local = true` over a user-level `force_remote = true`
+/// is a local project, not "invalid config: force_local+force_remote" (309
+/// such trj fallbacks across 42 projects in six weeks). Both keys forced in one
+/// layer remain a conflict.
+fn replace_lower_placement_choice(overlay: &mut toml::Value) {
+    let Some(toml::Value::Table(general)) = overlay.get_mut("general") else {
+        return;
+    };
+    for (chosen, other) in [
+        ("force_local", "force_remote"),
+        ("force_remote", "force_local"),
+    ] {
+        if general.get(chosen).and_then(toml::Value::as_bool) == Some(true)
+            && !general.contains_key(other)
+        {
+            general.insert(other.to_owned(), toml::Value::Boolean(false));
+            return;
+        }
+    }
 }
 
 fn canonicalize_config_aliases(value: &mut toml::Value) -> Result<()> {
@@ -1914,11 +1941,19 @@ fn apply_layer(
         config.general.enabled = enabled;
         set_source(sources, "general.enabled", source.clone());
     }
-    if let Some(force_local) = layer.general.force_local {
+    // Mirror `replace_lower_placement_choice`: forcing one side clears the
+    // other side a lower layer forced.
+    let (force_local, force_remote) = match (layer.general.force_local, layer.general.force_remote)
+    {
+        (Some(true), None) => (Some(true), Some(false)),
+        (None, Some(true)) => (Some(false), Some(true)),
+        chosen => chosen,
+    };
+    if let Some(force_local) = force_local {
         config.general.force_local = force_local;
         set_source(sources, "general.force_local", source.clone());
     }
-    if let Some(force_remote) = layer.general.force_remote {
+    if let Some(force_remote) = force_remote {
         config.general.force_remote = force_remote;
         set_source(sources, "general.force_remote", source.clone());
     }
@@ -5010,6 +5045,86 @@ min_local_time_ms = 2000
         assert_eq!(
             loaded.sources.get("compilation.min_local_time_ms"),
             Some(&ConfigValueSource::ProjectConfig(project_path))
+        );
+    }
+
+    #[test]
+    fn a_layer_forcing_one_placement_replaces_the_lower_layer_choice() {
+        use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write config");
+            path
+        };
+        let remote_user = path("remote-user.toml", "[general]\nforce_remote = true\n");
+        let local_user = path("local-user.toml", "[general]\nforce_local = true\n");
+        let local_project = path("local-project.toml", "[general]\nforce_local = true\n");
+        let remote_project = path("remote-project.toml", "[general]\nforce_remote = true\n");
+        let both_project = path(
+            "both-project.toml",
+            "[general]\nforce_local = true\nforce_remote = true\n",
+        );
+        let unrelated_project = path(
+            "unrelated-project.toml",
+            "[general]\nlog_level = \"info\"\n",
+        );
+        let no_env = HashMap::new();
+        let load = |user: &Path, project: &Path| {
+            let loaded =
+                load_config_with_sources_from_paths(Some(user), Some(project), Some(&no_env))
+                    .expect("load with sources");
+            let uncached = super::load_config_uncached_from_paths(Some(user), Some(project))
+                .expect("load uncached config");
+            assert_eq!(
+                (uncached.general.force_local, uncached.general.force_remote),
+                (
+                    loaded.config.general.force_local,
+                    loaded.config.general.force_remote
+                )
+            );
+            loaded
+        };
+
+        // The trj case: a release workspace pins local under a user-level
+        // force_remote. The project's choice wins, so its builds are plainly
+        // force_local, not "invalid config: force_local+force_remote".
+        let loaded = load(&remote_user, &local_project);
+        assert!(loaded.config.general.force_local);
+        assert!(!loaded.config.general.force_remote);
+        assert_eq!(
+            config_local_policy(&loaded.config, None),
+            Some(ConfigLocalPolicy::ForceLocal)
+        );
+        for key in ["general.force_local", "general.force_remote"] {
+            assert_eq!(
+                loaded.sources.get(key),
+                Some(&ConfigValueSource::ProjectConfig(local_project.clone())),
+                "{key}"
+            );
+        }
+
+        // The mirror case: a project that forces remote under a local user.
+        let loaded = load(&local_user, &remote_project);
+        assert!(!loaded.config.general.force_local);
+        assert!(loaded.config.general.force_remote);
+        assert_eq!(config_local_policy(&loaded.config, None), None);
+
+        // A project that does not choose keeps the user's choice.
+        let loaded = load(&remote_user, &unrelated_project);
+        assert!(!loaded.config.general.force_local);
+        assert!(loaded.config.general.force_remote);
+        assert_eq!(
+            loaded.sources.get("general.force_remote"),
+            Some(&ConfigValueSource::UserConfig(remote_user.clone()))
+        );
+
+        // Forcing both sides in one layer is still a real conflict.
+        let loaded = load(&remote_user, &both_project);
+        assert_eq!(
+            config_local_policy(&loaded.config, None),
+            Some(ConfigLocalPolicy::ConflictingForceFlags)
         );
     }
 
