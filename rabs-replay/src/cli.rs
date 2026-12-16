@@ -23,7 +23,7 @@ use rabs_protocol::rolling_upgrade::parse_action_class_token;
 use crate::benchmark_report::{
     BenchmarkReport, BenchmarkTelemetry, ComparisonArmKind, CpuMemoryMetrics, MetricGroup,
     PairRatioSummary, Percentiles, SpeculationMetrics, StorageGrowthMetrics, ToolSecondsMetrics,
-    TransferMetrics, WorkloadHostCohort, percentiles,
+    TransferMetrics, WorkloadHostCohort, percentiles, percentiles_json,
 };
 use crate::intent_to_green::{self, IntentToGreenReport};
 use crate::scenario_labels::{ClockBounds, StormEvidence, parse_session_record, storm_evidence};
@@ -781,15 +781,6 @@ fn inspect_with_bounds(
 /// Serialize a [`CorpusInspectReport`] to structured JSON.
 #[must_use]
 pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
-    let pct = |p: &Option<Percentiles>| match p {
-        Some(p) => serde_json::json!({
-            "p50_ms": p.p50_ms,
-            "p90_ms": p.p90_ms,
-            "p95_ms": p.p95_ms,
-            "samples": p.samples,
-        }),
-        None => serde_json::Value::Null,
-    };
     let top_repos: Vec<serde_json::Value> = report
         .top_repos
         .iter()
@@ -853,7 +844,7 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "min": report.min_duration_ms,
             "max": report.max_duration_ms,
             "total": report.total_duration_ms,
-            "percentiles": pct(&report.duration_percentiles),
+            "percentiles": percentiles_json(report.duration_percentiles),
             "p99_ms": report.p99_duration_ms,
         },
         "concurrency": concurrency_json(&report.concurrency),
@@ -861,7 +852,8 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "completed_loops": report.intent_to_green.loops.len(),
             "unknown_timing_or_identity": report.intent_to_green.unknown_timing_or_identity,
             "unresolved_loops": report.intent_to_green.unresolved_loops,
-            "percentiles": pct(&report.intent_to_green.intent_to_green),
+            "percentiles": percentiles_json(report.intent_to_green.intent_to_green),
+            "stage_breakdown": report.intent_to_green.stage_breakdown_json(),
         },
         "b003_coverage": {
             "distinct_repos": report.b003_audit.repos.len(),
@@ -921,6 +913,25 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
         intent.unresolved_loops,
         intent.unknown_timing_or_identity
     ));
+    match &intent.stage_breakdown {
+        MetricGroup::Measured(b) => {
+            lines.push(format!(
+                "  stage_breakdown: {}/{} invocations in completed loops",
+                b.measured_invocations, b.total_invocations
+            ));
+            for (name, p) in b.stages() {
+                if let Some(p) = p {
+                    lines.push(format!(
+                        "    {name}: p50={}ms p90={}ms p95={}ms",
+                        p.p50_ms, p.p90_ms, p.p95_ms
+                    ));
+                }
+            }
+        }
+        MetricGroup::NotInstrumented { needs } => {
+            lines.push(format!("  stage_breakdown: unavailable (needs {needs})"));
+        }
+    }
     lines.push(format!(
         "  b003 coverage: {} repos, {}/{} tool contexts present",
         report.b003_audit.repos.len(),
@@ -2587,15 +2598,6 @@ fn run_pair_with_artifacts(
 /// Serialize [`PairBenchmarkReport`] to JSON.
 #[must_use]
 pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
-    let pct = |p: &Option<Percentiles>| match p {
-        Some(p) => serde_json::json!({
-            "p50_ms": p.p50_ms,
-            "p90_ms": p.p90_ms,
-            "p95_ms": p.p95_ms,
-            "samples": p.samples,
-        }),
-        None => serde_json::Value::Null,
-    };
     let iterations: Vec<serde_json::Value> = report
         .iterations
         .iter()
@@ -2627,8 +2629,8 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
         "rabs_wrap": report.rabs_wrap,
         "rabs_socket": report.rabs_socket,
         "iterations": iterations,
-        "baseline_latency": pct(&report.baseline_latency),
-        "candidate_latency": pct(&report.candidate_latency),
+        "baseline_latency": percentiles_json(report.baseline_latency),
+        "candidate_latency": percentiles_json(report.candidate_latency),
         "baseline_spread_pct": report.baseline_spread_pct,
         "candidate_spread_pct": report.candidate_spread_pct,
         "noise_floor_invalidated": report.noise_floor_invalidated,

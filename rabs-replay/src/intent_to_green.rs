@@ -19,15 +19,13 @@
 //!   green is a finding, not noise;
 //! - p50/p90/p95 come from the shared exact nearest-rank percentiles.
 //!
-//! Honest boundary: the full north-star DECOMPOSITION
-//! (queueing/capture/key/lookup/transfer/execution/materialization/
-//! notification/cancellation/retries) needs per-stage taps that do not
-//! exist yet; the whole-loop figure is computable today and the stage
-//! breakdown is typed [`MetricGroup::NotInstrumented`] naming the
-//! missing source — same discipline as the B008 report.
+//! Stage percentiles describe invocations in completed loops. The standard
+//! hook spool records only the boundaries. A corpus can additionally supply
+//! `stage_timings_ms` for every such invocation. If any are missing or
+//! incomplete we retain the whole-loop measurement and report the gap.
 
 use crate::ReplaySkip;
-use crate::benchmark_report::{MetricGroup, Percentiles, percentiles};
+use crate::benchmark_report::{MetricGroup, Percentiles, percentiles, percentiles_json};
 use crate::scenario_labels::InvocationTiming;
 
 /// Observed per-stage durations (ms) recorded by daemon/wrapper phase taps.
@@ -47,20 +45,16 @@ pub struct StageTimingsMs {
 
 impl StageTimingsMs {
     fn parse(record: &serde_json::Value) -> (Option<Self>, bool) {
-        if record
-            .get("events_truncated")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        {
+        // Older writers can omit the flags. Only a boolean false can
+        // explicitly attest that a ring is complete.
+        let incomplete = |flag: &serde_json::Value| flag.as_bool() != Some(false);
+        if record.get("events_truncated").is_some_and(incomplete) {
             return (None, true);
         }
-        let Some(stages) = record
-            .get("stage_timings_ms")
-            .and_then(serde_json::Value::as_object)
-        else {
+        let Some(stages) = record.get("stage_timings_ms") else {
             return (None, false);
         };
-        if stages.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        if stages.get("truncated").is_some_and(incomplete) {
             return (None, true);
         }
         let get = |k: &str| stages.get(k).and_then(serde_json::Value::as_u64);
@@ -97,6 +91,23 @@ pub struct StageBreakdown {
     pub notification: Option<Percentiles>,
     pub cancellation: Option<Percentiles>,
     pub retries: Option<Percentiles>,
+}
+
+impl StageBreakdown {
+    pub(crate) fn stages(&self) -> [(&'static str, Option<Percentiles>); 10] {
+        [
+            ("queueing", self.queueing),
+            ("capture", self.capture),
+            ("key", self.key),
+            ("lookup", self.lookup),
+            ("transfer", self.transfer),
+            ("execution", self.execution),
+            ("materialization", self.materialization),
+            ("notification", self.notification),
+            ("cancellation", self.cancellation),
+            ("retries", self.retries),
+        ]
+    }
 }
 
 /// One timeline event parsed from a corpus line.
@@ -286,14 +297,17 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
             cancellation: collect_pct(|s| s.cancellation_ms),
             retries: collect_pct(|s| s.retries_ms),
         })
+    } else if loops.is_empty() {
+        MetricGroup::NotInstrumented {
+            needs: "at least one completed loop",
+        }
     } else if any_stage_truncated {
         MetricGroup::NotInstrumented {
-            needs: "complete untampered per-stage telemetry rings (observed truncated/incomplete stage_timings_ms)",
+            needs: "complete stage_timings_ms (truncated or invalid telemetry)",
         }
     } else {
         MetricGroup::NotInstrumented {
-            needs: "per-stage taps (queueing/capture/key/lookup/transfer/execution/\
-                    materialization/notification/cancellation/retries)",
+            needs: "stage_timings_ms on every invocation in completed loops",
         }
     };
     IntentToGreenReport {
@@ -306,38 +320,29 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
     }
 }
 
+impl IntentToGreenReport {
+    pub(crate) fn stage_breakdown_json(&self) -> serde_json::Value {
+        match &self.stage_breakdown {
+            MetricGroup::Measured(b) => {
+                let mut value = serde_json::json!({
+                    "measured_invocations": b.measured_invocations,
+                    "total_invocations": b.total_invocations,
+                });
+                for (name, p) in b.stages() {
+                    value[name] = percentiles_json(p);
+                }
+                value
+            }
+            MetricGroup::NotInstrumented { needs } => {
+                serde_json::json!({ "not_instrumented": needs })
+            }
+        }
+    }
+}
+
 /// The machine-readable line (Q002's input format).
 #[must_use]
 pub fn report_to_ndjson(report: &IntentToGreenReport) -> String {
-    let pct_json = |p: &Option<Percentiles>| match p {
-        Some(p) => serde_json::json!({
-            "p50_ms": p.p50_ms,
-            "p90_ms": p.p90_ms,
-            "p95_ms": p.p95_ms,
-            "samples": p.samples,
-        }),
-        None => serde_json::Value::Null,
-    };
-    let latency = pct_json(&report.intent_to_green);
-    let stage = match &report.stage_breakdown {
-        MetricGroup::Measured(b) => serde_json::json!({
-            "measured_invocations": b.measured_invocations,
-            "total_invocations": b.total_invocations,
-            "queueing": pct_json(&b.queueing),
-            "capture": pct_json(&b.capture),
-            "key": pct_json(&b.key),
-            "lookup": pct_json(&b.lookup),
-            "transfer": pct_json(&b.transfer),
-            "execution": pct_json(&b.execution),
-            "materialization": pct_json(&b.materialization),
-            "notification": pct_json(&b.notification),
-            "cancellation": pct_json(&b.cancellation),
-            "retries": pct_json(&b.retries),
-        }),
-        MetricGroup::NotInstrumented { needs } => {
-            serde_json::json!({ "not_instrumented": needs })
-        }
-    };
     serde_json::json!({
         "schema": "rabs.intent-to-green",
         "schema_version": 1,
@@ -345,8 +350,8 @@ pub fn report_to_ndjson(report: &IntentToGreenReport) -> String {
         "unresolved_loops": report.unresolved_loops,
         "skipped_malformed": report.skipped_malformed,
         "unknown_timing_or_identity": report.unknown_timing_or_identity,
-        "intent_to_green": latency,
-        "stage_breakdown": stage,
+        "intent_to_green": percentiles_json(report.intent_to_green),
+        "stage_breakdown": report.stage_breakdown_json(),
     })
     .to_string()
 }
@@ -1069,6 +1074,33 @@ mod tests {
         let ndjson: serde_json::Value = serde_json::from_str(&report_to_ndjson(&report)).unwrap();
         assert_eq!(ndjson["stage_breakdown"]["measured_invocations"], 2);
         assert_eq!(ndjson["stage_breakdown"]["execution"]["p95_ms"], 150);
+        assert_eq!(ndjson["stage_breakdown"]["cancellation"]["p50_ms"], 0);
+
+        let mut record: serde_json::Value = serde_json::from_str(&complete[0]).unwrap();
+        record["events_truncated"] = false.into();
+        assert!(StageTimingsMs::parse(&record).0.is_some());
+        for (field, invalid) in [
+            ("/events_truncated", serde_json::json!("false")),
+            ("/events_truncated", serde_json::Value::Null),
+            ("/stage_timings_ms/truncated", serde_json::json!(0)),
+            ("/stage_timings_ms/truncated", serde_json::json!("true")),
+            ("/stage_timings_ms/execution_ms", serde_json::json!(-1)),
+            (
+                "/stage_timings_ms",
+                serde_json::json!({"execution_ms": 150}),
+            ),
+            ("/stage_timings_ms", serde_json::json!([])),
+        ] {
+            let mut bad = record.clone();
+            *bad.pointer_mut(field).unwrap() = invalid;
+            let partial = reconstruct(&[&bad.to_string(), &complete[1]]);
+            assert_eq!(partial.intent_to_green, report.intent_to_green);
+            assert_eq!(partial.loops, report.loops);
+            assert!(
+                matches!(partial.stage_breakdown, MetricGroup::NotInstrumented { .. }),
+                "accepted invalid telemetry at {field}: {bad}"
+            );
+        }
 
         // Negative control: truncated telemetry ring MUST stay NotInstrumented (never fabricate).
         let truncated_lines = [

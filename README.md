@@ -1484,6 +1484,20 @@ includes the time between them. Another agent's success leaves that loop
 open. Read `unresolved_loops` alongside the percentiles to see how much
 work never reached green.
 
+`rabs-replay inspect invocations.ndjsonl --json | jq .intent_to_green.stage_breakdown`
+shows per-invocation percentiles for completed loops. A failed check and its
+successful retry count as two samples. The time between them contributes
+only to the whole loop. The standard hook recorder captures invocation
+boundaries, so this field normally reports `not_instrumented`.
+
+To supply stage data, each invocation in a completed loop needs a
+`stage_timings_ms` object with nonnegative integer durations for
+`queueing_ms`, `capture_ms`, `key_ms`, `lookup_ms`, `transfer_ms`, `execution_ms`,
+`materialization_ms`, `notification_ms`, `cancellation_ms` and `retries_ms`.
+If present, `events_truncated` on the record and `truncated` on the object
+must both be `false`. A missing or incomplete sample leaves the whole-loop
+result intact and makes the stage breakdown unavailable.
+
 #### Where did a warm build spend its time?
 
 Start with the elapsed time the caller observed. Two jobs can each wait

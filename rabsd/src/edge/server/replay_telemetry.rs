@@ -336,8 +336,6 @@ struct TelemetryState {
     counters: TelemetryCounters,
     action_events: VecDeque<ActionTelemetryEvent>,
     scheduler_waits: VecDeque<SchedulerWaitEvent>,
-    action_events_evicted: u64,
-    scheduler_waits_evicted: u64,
 }
 
 impl TelemetryState {
@@ -347,8 +345,6 @@ impl TelemetryState {
             counters: TelemetryCounters::default(),
             action_events: VecDeque::new(),
             scheduler_waits: VecDeque::new(),
-            action_events_evicted: 0,
-            scheduler_waits_evicted: 0,
         }
     }
 
@@ -404,7 +400,6 @@ impl EdgeReplayTelemetry {
         }
         if state.scheduler_waits.len() >= MAX_RETAINED_EVENTS {
             let _ = state.scheduler_waits.pop_front();
-            state.scheduler_waits_evicted = state.scheduler_waits_evicted.saturating_add(1);
         }
         state.scheduler_waits.push_back(SchedulerWaitEvent {
             seq,
@@ -495,7 +490,6 @@ impl EdgeReplayTelemetry {
         }
         if state.action_events.len() >= MAX_RETAINED_EVENTS {
             let _ = state.action_events.pop_front();
-            state.action_events_evicted = state.action_events_evicted.saturating_add(1);
         }
         state.action_events.push_back(ActionTelemetryEvent {
             seq,
@@ -530,13 +524,6 @@ impl EdgeReplayTelemetry {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let earliest_action_seq = state.action_events.front().map(|e| e.seq);
-        let earliest_wait_seq = state.scheduler_waits.front().map(|e| e.seq);
-        let action_truncated = state.action_events_evicted > 0
-            && earliest_action_seq.is_some_and(|first| since_seq < first);
-        let wait_truncated = state.scheduler_waits_evicted > 0
-            && earliest_wait_seq.is_some_and(|first| since_seq < first);
 
         let filtered_outcomes: Vec<TerminalActionOutcome> = state
             .action_events
@@ -584,6 +571,12 @@ impl EdgeReplayTelemetry {
             })
             .collect();
 
+        // Every increment under this lock appends to exactly one ring. The
+        // cursor is exclusive and the other ring can fill gaps between IDs.
+        // Count the combined delta, including the empty u64::MAX cursor probe.
+        let retained = action_events.len() + scheduler_wait_events.len();
+        let events_truncated = retained as u64 != state.seq.saturating_sub(since_seq);
+
         let bounds_json = summary.bounds.map(|b| {
             json!({
                 "proven_served": b.proven_served,
@@ -603,7 +596,7 @@ impl EdgeReplayTelemetry {
             "seq": state.seq,
             "since_seq": since_seq,
             "monotonic_clock_us": now_us,
-            "events_truncated": action_truncated || wait_truncated,
+            "events_truncated": events_truncated,
             "counters": counters_json(&state.counters),
             "window_summary": {
                 "eligible_total": summary.eligible_total,
@@ -832,6 +825,56 @@ pub(super) fn classify_remote_execution_outcome(
             scheduler_wait_us,
         },
     }
+}
+
+#[test]
+fn replay_telemetry_truncation_checks_the_exclusive_cursor_across_both_rings() {
+    let telemetry = EdgeReplayTelemetry::new();
+    for _ in 0..=MAX_RETAINED_EVENTS {
+        telemetry.record_scheduler_wait("live-decision", 5, true);
+        telemetry.record_action(TerminalActionOutcome {
+            action_class: ActionClass::RustcDependencyCompile,
+            disposition: TerminalActionDisposition::Refused,
+            preliminary_hit: false,
+            materialization_failed: false,
+            compiler_skip_authorized: false,
+            publication_committed: false,
+            scheduler_wait_us: Some(5),
+        });
+    }
+
+    // Both rings have wrapped once. IDs 1 and 2 have gone, and every
+    // subsequent ID is present. Independently check the exact sequence.
+    let last = 2 * (MAX_RETAINED_EVENTS as u64 + 1);
+    for (since, truncated) in [(0, true), (1, true), (2, false), (3, false), (4, false)] {
+        let window = telemetry.snapshot_json(since);
+        assert_eq!(window["seq"], last);
+        assert_eq!(window["events_truncated"], truncated, "since {since}");
+        let mut ids: Vec<_> = ["scheduler_wait_events", "action_events"]
+            .into_iter()
+            .flat_map(|key| window[key].as_array().unwrap())
+            .map(|event| event["seq"].as_u64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq((since + 1).max(3)..=last));
+        assert_eq!(window["window_summary"]["served"], 0);
+    }
+    for since in [last, u64::MAX] {
+        let window = telemetry.snapshot_json(since);
+        assert_eq!(window["events_truncated"], false);
+        assert_eq!(window["action_events"], json!([]));
+        assert_eq!(window["scheduler_wait_events"], json!([]));
+    }
+
+    // Evict action 4 alone. Even with wait 3 still present, there is now
+    // a hole inside the previously complete window.
+    telemetry.record_action(classify_hit_install_outcome(
+        ActionClass::RustcDependencyCompile,
+        None,
+        None,
+    ));
+    assert_eq!(telemetry.snapshot_json(2)["events_truncated"], true);
+    assert_eq!(telemetry.snapshot_json(4)["events_truncated"], false);
 }
 
 #[cfg(test)]

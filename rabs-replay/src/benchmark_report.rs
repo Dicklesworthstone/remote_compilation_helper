@@ -42,6 +42,19 @@ pub struct Percentiles {
     pub samples: usize,
 }
 
+/// Keep missing samples distinct from a measured zero in every replay report.
+pub(crate) fn percentiles_json(values: Option<Percentiles>) -> serde_json::Value {
+    match values {
+        Some(p) => serde_json::json!({
+            "p50_ms": p.p50_ms,
+            "p90_ms": p.p90_ms,
+            "p95_ms": p.p95_ms,
+            "samples": p.samples,
+        }),
+        None => serde_json::Value::Null,
+    }
+}
+
 /// Nearest-rank percentile: the smallest value with at least `p`% of
 /// samples at or below it. Exact, deterministic, no interpolation.
 #[must_use]
@@ -580,17 +593,8 @@ impl BenchmarkReport {
     /// The stable machine-readable line B013's gates parse.
     #[must_use]
     pub fn to_ndjson(&self) -> String {
-        let latency = |p: &Option<Percentiles>| match p {
-            Some(p) => serde_json::json!({
-                "p50_ms": p.p50_ms,
-                "p90_ms": p.p90_ms,
-                "p95_ms": p.p95_ms,
-                "samples": p.samples,
-            }),
-            None => serde_json::Value::Null,
-        };
         let pct_group = |g: &MetricGroup<Percentiles>| match g {
-            MetricGroup::Measured(p) => latency(&Some(*p)),
+            MetricGroup::Measured(p) => percentiles_json(Some(*p)),
             MetricGroup::NotInstrumented { needs } => {
                 serde_json::json!({ "not_instrumented": needs })
             }
@@ -691,8 +695,8 @@ impl BenchmarkReport {
         serde_json::json!({
             "schema": "rabs.benchmark-report",
             "schema_version": 1,
-            "baseline_latency": latency(&self.baseline_latency),
-            "candidate_latency": latency(&self.candidate_latency),
+            "baseline_latency": percentiles_json(self.baseline_latency),
+            "candidate_latency": percentiles_json(self.candidate_latency),
             "availability": {
                 "cache_hits": self.availability.cache_hits,
                 "executed": self.availability.executed,

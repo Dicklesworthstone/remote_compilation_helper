@@ -9,6 +9,72 @@ fn replay_bin() -> &'static str {
     env!("CARGO_BIN_EXE_rabs-replay")
 }
 
+fn inspect(path: &std::path::Path, json: bool) -> String {
+    let mut command = Command::new(replay_bin());
+    command.arg("inspect").arg(path);
+    if json {
+        command.arg("--json");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn check_retry_stages(path: &std::path::Path, failure: &str, mut retry: serde_json::Value) {
+    let unstaged: serde_json::Value = serde_json::from_str(failure).unwrap();
+    let mut failed = unstaged.clone();
+    let mut unresolved = unstaged.clone();
+    unresolved["timing"]["agent"] = 3.into();
+    let stages = |execution_ms: u64| {
+        serde_json::json!({
+            "queueing_ms": 5, "capture_ms": 10, "key_ms": 3, "lookup_ms": 4,
+            "transfer_ms": 12, "execution_ms": execution_ms, "materialization_ms": 8,
+            "notification_ms": 1, "cancellation_ms": 0, "retries_ms": 0
+        })
+    };
+    failed["stage_timings_ms"] = stages(4200);
+    retry["stage_timings_ms"] = stages(1200);
+    let run = |first: &serde_json::Value| {
+        // The unresolved agent supplies no stages. Its sample must neither
+        // suppress the completed report nor count towards its denominator.
+        fs::write(path, format!("{retry}\n{unresolved}\n{first}\n")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&inspect(path, true)).unwrap();
+        let intent = &report["intent_to_green"];
+        assert_eq!(intent["completed_loops"], 1);
+        assert_eq!(intent["unresolved_loops"], 1);
+        assert_eq!(intent["percentiles"]["p50_ms"], 11000);
+        (intent["stage_breakdown"].clone(), inspect(path, false))
+    };
+    let (measured, text) = run(&failed);
+    assert_eq!(measured["measured_invocations"], 2);
+    assert_eq!(measured["total_invocations"], 2);
+    assert_eq!(
+        measured["execution"],
+        serde_json::json!({"p50_ms": 1200, "p90_ms": 4200, "p95_ms": 4200, "samples": 2})
+    );
+    assert!(text.contains("stage_breakdown: 2/2 invocations in completed loops"));
+    assert!(text.contains("execution: p50=1200ms p90=4200ms p95=4200ms"));
+    for (field, value) in stages(1200).as_object().unwrap() {
+        let name = field.strip_suffix("_ms").unwrap();
+        assert_eq!(&measured[name]["p50_ms"], value, "{name}");
+        assert!(
+            text.contains(&format!("    {name}: p50={value}ms")),
+            "{text}"
+        );
+    }
+
+    // Neither a truncated failed attempt nor an absent sample can be
+    // silently dropped to report the faster retry on its own.
+    failed["events_truncated"] = true.into();
+    for incomplete in [&failed, &unstaged] {
+        let (unavailable, text) = run(incomplete);
+        assert!(unavailable["not_instrumented"].is_string());
+        assert!(unavailable.get("execution").is_none());
+        assert!(text.contains("stage_breakdown: unavailable"));
+        assert!(!text.contains("execution: p50="));
+    }
+}
+
 #[test]
 fn binary_inspect_stratify_and_pair_emit_valid_json() {
     // A previous run may have left evidence under a recycled PID. Only use
@@ -93,7 +159,7 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(inspect_json["parsed_records"], 2);
     assert_eq!(inspect_json["malformed_lines"], 1);
     assert_eq!(inspect_json["concurrency"]["peak_overlap"], 2);
-    // Two agents in the same project overlap. The successful check cannot
+    // Two agents in different projects overlap. The successful check cannot
     // resolve the other agent's failed test.
     let intent = &inspect_json["intent_to_green"];
     assert_eq!(intent["completed_loops"], 1);
@@ -130,25 +196,16 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     // an empty latency distribution must not hide the unresolved count.
     let pending = base.join("pending.ndjsonl");
     fs::write(&pending, format!("{}\n{legacy}\n", lines[1])).unwrap();
-    let inspect = |json: bool| {
-        let mut command = Command::new(replay_bin());
-        command.arg("inspect").arg(&pending);
-        if json {
-            command.arg("--json");
-        }
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let report: serde_json::Value = serde_json::from_str(&inspect(true)).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&inspect(&pending, true)).unwrap();
     assert_eq!(
         report["intent_to_green"],
         serde_json::json!({
             "completed_loops": 0, "unresolved_loops": 1,
-            "unknown_timing_or_identity": 1, "percentiles": null
+            "unknown_timing_or_identity": 1, "percentiles": null,
+            "stage_breakdown": {"not_instrumented": "at least one completed loop"}
         })
     );
-    let human = inspect(false);
+    let human = inspect(&pending, false);
     let summary = human
         .lines()
         .find(|line| line.contains("intent_to_green:"))
@@ -171,13 +228,14 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     retry["timing"]["end_ns"] = 21_500_000_000_u64.into();
     retry["recorded_at_unix_ms"] = 21500.into();
     fs::write(&pending, format!("{retry}\n\n{}\n{legacy}\n", lines[1])).unwrap();
-    let recovered: serde_json::Value = serde_json::from_str(&inspect(true)).unwrap();
+    let recovered: serde_json::Value = serde_json::from_str(&inspect(&pending, true)).unwrap();
     let intent = &recovered["intent_to_green"];
     assert_eq!(intent["completed_loops"], 1);
     assert_eq!(intent["unresolved_loops"], 0);
     assert_eq!(intent["unknown_timing_or_identity"], 1);
     assert_eq!(intent["percentiles"]["p50_ms"], 11000);
-    assert!(inspect(false).contains("1 completed loops (p50=11000ms"));
+    assert!(inspect(&pending, false).contains("1 completed loops (p50=11000ms"));
+    check_retry_stages(&base.join("stages.ndjsonl"), &lines[1], retry);
 
     let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
     second["timing"]["clock_domain"] = 2.into();
