@@ -1097,8 +1097,26 @@ impl ScratchDir {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!("rabs-replay-{label}-{pid}-{nanos}-{seq}"));
-        fs::create_dir_all(&path)
+        // The child runs in --workdir. It must see the same target we
+        // inspect, even when the caller supplied a relative scratch base.
+        let base = std::env::var_os("RCH_TARGET_BASE")
+            .filter(|value| !value.is_empty())
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let base = std::path::absolute(&base)
+            .map_err(|e| format!("cannot resolve scratch base {}: {e}", base.display()))?;
+        fs::create_dir_all(&base)
+            .map_err(|e| format!("cannot create scratch base {}: {e}", base.display()))?;
+        let path = base.join(format!("rabs-replay-{label}-{pid}-{nanos}-{seq}"));
+        // Only take ownership of a directory we created exclusively.
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .recursive(false)
+            .create(&path)
             .map_err(|e| format!("cannot create scratch dir {}: {e}", path.display()))?;
         Ok(Self {
             path,
@@ -2197,17 +2215,40 @@ fn run_pair_with_artifacts(
     if !(1..=50).contains(&iterations) {
         return Err("iterations must be between 1 and 50".to_owned());
     }
-    if !aa_check && rabs_socket.is_some() && rabs_wrap.is_none() {
-        return Err("--rabs-socket requires --rabs-wrap".to_owned());
-    }
-    let effective_aa = aa_check || rabs_wrap.is_none();
-    let effective_arm_kind = if effective_aa {
-        ComparisonArmKind::AaSelfNoiseFloor
-    } else {
-        arm_kind_override.unwrap_or(ComparisonArmKind::StockBaseline)
+    // The configuration that drives execution also labels the samples.
+    // Cargo interprets an empty wrapper as an explicit request for stock.
+    let effective_arm_kind = match arm_kind_override {
+        Some(ComparisonArmKind::AaSelfNoiseFloor) => ComparisonArmKind::AaSelfNoiseFloor,
+        Some(_) if aa_check => return Err("--aa-check conflicts with --arm-kind".to_owned()),
+        Some(kind) => kind,
+        None if aa_check => ComparisonArmKind::AaSelfNoiseFloor,
+        None if rabs_wrap.is_some() => ComparisonArmKind::StockBaseline,
+        None if rabs_socket.is_some() => {
+            return Err("--rabs-socket requires --rabs-wrap".to_owned());
+        }
+        None => ComparisonArmKind::AaSelfNoiseFloor,
     };
-    let cand_wrap = if effective_aa { None } else { rabs_wrap };
-    let cand_socket = if effective_aa { None } else { rabs_socket };
+    let effective_aa = effective_arm_kind.is_self_comparison_not_win();
+    let (cand_wrap, socket_path) = if effective_aa {
+        (None, None)
+    } else {
+        let wrapper = rabs_wrap
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or("candidate comparison requires a nonempty --rabs-wrap")?;
+        // The probes run here and the measured process runs in --workdir.
+        // Resolve once, without requiring the daemon to be reachable.
+        let socket = rabs_socket
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    return Err("--rabs-socket requires a nonempty path".to_owned());
+                }
+                std::path::absolute(path)
+                    .map_err(|e| format!("cannot resolve socket {}: {e}", path.display()))
+            })
+            .transpose()?;
+        (Some(wrapper), socket)
+    };
+    let cand_socket = socket_path.as_deref();
     let cand_name = if effective_aa {
         "stock-aa"
     } else {
@@ -2950,6 +2991,12 @@ mod tests {
     #[test]
     fn pair_benchmark_runs_interleaved_aa_with_zero_divergences() {
         let scratch = ScratchDir::create("pair-test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&scratch.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "scratch target is visible to other users");
+        }
         let report = run_pair_benchmark(
             &scratch.path,
             None,

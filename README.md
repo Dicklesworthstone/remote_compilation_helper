@@ -976,6 +976,16 @@ much work a second checkout can reuse. For a developer editing files in
 one checkout, also time a loop that retains the target. Cargo can satisfy
 an unchanged check there without starting a compiler.
 
+Use `--aa-check` or `--arm-kind aa` to run both commands with the wrapper
+disabled. A stock or incumbent comparison requires a nonempty
+`--rabs-wrap`. The incumbent label describes the baseline you supply.
+It does not launch RCH or establish that a remote build ran. Check the
+corresponding build receipt before drawing that conclusion.
+
+Relative `--rabs-socket` paths resolve from the directory where you launch
+replay, even if `--workdir` points elsewhere. Set `RCH_TARGET_BASE` to place
+the private per-run Cargo targets on a volume with enough space.
+
 The report counts the processes it launches separately from the work
 those processes request. For example, two candidate invocations can
 produce two entries in `tool_seconds.candidate_executed_invocations` and

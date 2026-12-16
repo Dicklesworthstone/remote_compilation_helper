@@ -314,6 +314,8 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(pair_json["schema"], "rabs.replay-pair.v1");
     assert_eq!(pair_json["divergences"], 0);
     assert_eq!(pair_json["aa_mode"], true);
+    #[cfg(unix)]
+    check_pair_configuration(&base);
 
     let bad = Command::new(replay_bin())
         .arg("unknown-cmd")
@@ -322,6 +324,91 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert!(!bad.status.success());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+fn check_pair_configuration(base: &std::path::Path) {
+    let launch = base.canonicalize().unwrap();
+    let pair = |flags: &[&str]| {
+        Command::new(replay_bin())
+            .current_dir(&launch)
+            .env("RUSTC_WRAPPER", "/ambient/wrapper")
+            .env("RABS_SOCKET_PATH", "/ambient/socket")
+            .env("RCH_TARGET_BASE", "targets")
+            .env("LAUNCH_DIR", &launch)
+            .args([
+                "pair",
+                "--workdir",
+                "targets",
+                "--iterations",
+                "2",
+                "--json",
+            ])
+            .args(flags)
+            .args([
+                "--",
+                "sh",
+                "-ec",
+                r#"test -d "$CARGO_TARGET_DIR"
+                   test "${CARGO_TARGET_DIR%/*}" = "$LAUNCH_DIR/targets"
+                   if test -n "$RUSTC_WRAPPER"; then
+                       test "$RABS_SOCKET_PATH" = "$LAUNCH_DIR/peer.sock"
+                   else
+                       test -z "${RABS_SOCKET_PATH+x}"
+                   fi
+                   printf '%s' "$RUSTC_WRAPPER""#,
+            ])
+            .output()
+            .unwrap()
+    };
+    fs::create_dir(launch.join("targets")).unwrap();
+    for (kind, aa) in [("aa", true), ("stock", false)] {
+        let out = pair(&[
+            "--arm-kind",
+            kind,
+            "--rabs-wrap",
+            "/candidate/wrap",
+            "--rabs-socket",
+            "peer.sock",
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["aa_mode"], aa);
+        assert_eq!(report["self_comparison_not_win"], aa);
+        assert_eq!(report["pair_ratio_summary"]["self_comparison_not_win"], aa);
+        assert_eq!(report["rabs_wrap"].is_null(), aa);
+        assert_eq!(report["rabs_socket"].is_null(), aa);
+        if !aa {
+            assert_eq!(
+                report["rabs_socket"],
+                launch.join("peer.sock").to_str().unwrap()
+            );
+        }
+        for row in report["iterations"].as_array().unwrap() {
+            assert_eq!(row["baseline_outcome"], "exited(0)");
+            assert_eq!(row["candidate_outcome"], "exited(0)");
+            // Only a wrapped candidate prints a different stdout.
+            assert_eq!(row["diverged"], !aa);
+        }
+    }
+
+    for (flags, reason) in [
+        (&["--aa-check", "--arm-kind", "stock"][..], "conflicts"),
+        (&["--arm-kind", "incumbent"][..], "nonempty --rabs-wrap"),
+        (&["--rabs-wrap", ""][..], "nonempty --rabs-wrap"),
+        (
+            &["--rabs-wrap", "wrap", "--rabs-socket", ""][..],
+            "nonempty path",
+        ),
+    ] {
+        let out = pair(flags);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
