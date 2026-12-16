@@ -317,8 +317,13 @@ mod unix {
         inode: i128,
     }
 
-    fn inspect_topology(path: &str) -> Result<Option<TopologyEntry>> {
-        match rustix::fs::statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+    fn inspect_topology(path: &str, follow: bool) -> Result<Option<TopologyEntry>> {
+        let flags = if follow {
+            AtFlags::empty()
+        } else {
+            AtFlags::SYMLINK_NOFOLLOW
+        };
+        match rustix::fs::statat(CWD, path, flags) {
             Ok(metadata) => Ok(Some(TopologyEntry {
                 kind: FileType::from_raw_mode(metadata.st_mode),
                 device: i128::from(metadata.st_dev),
@@ -332,7 +337,7 @@ mod unix {
     fn direct_topology(
         roots: &[String],
         root: &str,
-        mut inspect: impl FnMut(&str) -> Result<Option<TopologyEntry>>,
+        mut inspect: impl FnMut(&str, bool) -> Result<Option<TopologyEntry>>,
     ) -> Result<bool> {
         // Inspect directory prefixes only. The identity map also detects
         // static bind-mount aliases below destinations that do not yet exist.
@@ -344,7 +349,9 @@ mod unix {
             .collect::<BTreeSet<_>>();
         let mut stamps = BTreeSet::new();
         for selected in &selected_roots {
-            if !inspect(selected)?.is_some_and(|metadata| metadata.kind == FileType::RegularFile) {
+            if !inspect(selected, false)?
+                .is_some_and(|metadata| metadata.kind == FileType::RegularFile)
+            {
                 let scratch = Path::new(selected).join(".rch-tmp");
                 let stamp = scratch.join(".rch-prune-stamp");
                 // Every input is a valid UTF-8 root and these suffixes are ASCII.
@@ -361,11 +368,27 @@ mod unix {
         }
         let mut identities = BTreeMap::new();
         for path in paths {
-            let Some(metadata) = inspect(&path)? else {
+            let Some(mut metadata) = inspect(&path, false)? else {
                 continue;
             };
             if metadata.kind == FileType::Symlink {
-                return Ok(false);
+                // A symlinked directory above every destination, like a Linux
+                // worker's /Users/<user>/projects -> /data/projects under a
+                // Mac dispatcher's paths, aliases no root by itself: record
+                // the directory it names, so a root spelled through that
+                // directory still collides below. Without this every upload
+                // of such a grant took exclusive activity, and its roots,
+                // queued behind each other, ran out of their own transfer
+                // deadlines (bd-eu57x). A destination, anything inside one
+                // and a link that names no directory keep exclusive activity.
+                let inside = selected_roots
+                    .iter()
+                    .any(|selected| Path::new(&path).starts_with(selected));
+                let target = if inside { None } else { inspect(&path, true)? };
+                match target {
+                    Some(target) if target.kind == FileType::Directory => metadata = target,
+                    _ => return Ok(false),
+                }
             }
             if metadata.kind != FileType::Directory {
                 // A grant may own a freshness-control file. Only a declared
@@ -740,7 +763,7 @@ mod unix {
                 !direct_topology(
                     &["/first/missing".into(), "/alias/other".into()],
                     "/first/missing",
-                    |path| inspect(&identities, path),
+                    |path, _| inspect(&identities, path),
                 )
                 .unwrap()
             );
@@ -748,7 +771,7 @@ mod unix {
                 direct_topology(
                     &["/first/missing".into(), "/first/other".into()],
                     "/first/missing",
-                    |path| inspect(&identities, path),
+                    |path, _| inspect(&identities, path),
                 )
                 .unwrap()
             );
@@ -758,10 +781,95 @@ mod unix {
                 ("/alias/.rch-tmp", 4),
             ]);
             assert!(
-                !direct_topology(&["/first".into(), "/alias".into()], "/first", |path| {
+                !direct_topology(&["/first".into(), "/alias".into()], "/first", |path, _| {
                     inspect(&identities, path)
                 },)
                 .unwrap()
+            );
+        }
+
+        #[test]
+        fn topology_follows_a_symlinked_directory_above_every_destination() {
+            // bd-eu57x: a worker's /Users/<user>/projects -> /data/projects.
+            // Each entry: (lstat identity, followed identity); 0 = symlink,
+            // None = absent. The oracle mirrors inspect_topology.
+            let entries = BTreeMap::from([
+                ("/", (Some(1), Some(1))),
+                ("/link", (Some(0), Some(2))),
+                ("/real", (Some(2), Some(2))),
+                ("/dangling", (Some(0), None)),
+                ("/top", (Some(3), Some(3))),
+                ("/top/inner", (Some(0), Some(4))),
+                ("/link/a", (Some(5), Some(5))),
+                ("/link/b", (Some(6), Some(6))),
+            ]);
+            let inspect = |path: &str, follow: bool| {
+                let entry = entries.get(path).copied().unwrap_or((None, None));
+                let inode = if follow { entry.1 } else { entry.0 };
+                Ok(inode.map(|inode| TopologyEntry {
+                    kind: if inode == 0 {
+                        FileType::Symlink
+                    } else {
+                        FileType::Directory
+                    },
+                    device: 7,
+                    inode,
+                }))
+            };
+            let direct = |roots: &[&str], root: &str| {
+                let roots = roots
+                    .iter()
+                    .map(|item| (*item).to_owned())
+                    .collect::<Vec<_>>();
+                direct_topology(&roots, root, inspect).unwrap()
+            };
+            assert!(
+                direct(&["/link/a", "/link/b"], "/link/a"),
+                "roots below one symlinked directory alias nothing"
+            );
+            assert!(
+                !direct(&["/link/a", "/real/a"], "/link/a"),
+                "a root spelled through the link's target aliases"
+            );
+            assert!(
+                !direct(&["/link"], "/link"),
+                "the destination itself is a link"
+            );
+            assert!(
+                !direct(&["/top", "/top/inner/a"], "/top/inner/a"),
+                "a link inside another destination"
+            );
+            assert!(
+                !direct(&["/dangling/a"], "/dangling/a"),
+                "a link that names no directory"
+            );
+        }
+
+        #[test]
+        fn upload_below_a_symlinked_directory_keeps_shared_activity() {
+            // bd-eu57x, on the real filesystem: disjoint roots spelled through
+            // a symlinked directory upload concurrently; a root spelled
+            // through its target as well still takes exclusive activity.
+            let mut fixture = Fixture::new(&["real/first", "real/second"]);
+            let link = fixture.base.join("link");
+            symlink(fixture.base.join("real"), &link).unwrap();
+            let first = link.join("first");
+            let second = link.join("second");
+            fixture
+                .replace_claim(format!("{}\n{}\n", first.display(), second.display()).as_bytes());
+            let held = fixture.acquire(&first).unwrap();
+            assert!(!held.locks.is_empty(), "shared activity keeps path locks");
+            let concurrent = fixture.acquire(&second).unwrap();
+            assert!(!concurrent.locks.is_empty());
+            drop((held, concurrent));
+
+            let target = fixture.base.join("real/second");
+            fixture
+                .replace_claim(format!("{}\n{}\n", first.display(), target.display()).as_bytes());
+            let aliased = fixture.acquire(&first).unwrap();
+            assert!(
+                aliased.locks.is_empty(),
+                "an alias falls back to exclusive activity"
             );
         }
 
