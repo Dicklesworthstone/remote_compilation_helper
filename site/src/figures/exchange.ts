@@ -2,7 +2,7 @@
  * The exchange with Claude Code: one PreToolUse event on rch's stdin, and the one line (or nothing) rch prints back,
  * from the `hook` export of engine/pkg/hook. That runs rch-common/src/protocol.rs (HookInput, HookOutput and
  * `to_hook_json`, which carries the agent's other tool fields through a rewrite) on the verdict of the real
- * classifier, following `process_hook_with_jobs_hint` in rch-common/src/hook_decision.rs with default configuration.
+ * classifier, following `process_hook_command_with_jobs_hint` in rch-common/src/hook_decision.rs with default configuration.
  *
  * Build time renders the first preset with the same functions; src/engine.test.ts pins what each preset shows.
  */

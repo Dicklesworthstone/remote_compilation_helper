@@ -189,7 +189,7 @@ export const exits = {
 /* ---------- The engine's `hook` export models the shared Unix hook policy with the default config ---------- */
 // The classifier and wire types are compiled unchanged. The browser has no filesystem or operator
 // configuration. Review the policy, fast path and both frontends when updating its default response.
-const HOOK_PATH_DIGEST = "f9d85dd8991a0499";
+const HOOK_PATH_DIGEST = "b72b70762bc35195";
 const hookPolicy = "rch-common/src/hook_decision.rs";
 export function verifyHookPath(source: (path: string) => string) {
   /** A top-level fn, from its signature to the closing brace at the start of a line. */
@@ -202,11 +202,20 @@ export function verifyHookPath(source: (path: string) => string) {
   const cli = source("rch/src/hook.rs");
   const frontend = source("rch-hook/src/main.rs");
   const shared = source(hookPolicy).split("\n#[cfg(test)]\nmod tests {")[0]!;
-  const route = "rch_common::hook_decision::process_hook_with_jobs_hint(";
   const process = fn(cli, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {");
   const write = fn(frontend, "rch-hook/src/main.rs", "fn write_decision(input: &str) {");
-  if (!process.includes(route) || !write.includes(route) || !shared.includes("pub fn process_hook_with_jobs_hint("))
-    fail("both Unix hook frontends must use the shared process_hook_with_jobs_hint decision");
+  // The CLI has already decoded HookInput. The lightweight frontend borrows
+  // the JSON strings. Both adapters must delegate to the same decision.
+  const command = "process_hook_command_with_jobs_hint(";
+  for (const [caller, adapter] of [
+    [process, "process_hook_with_jobs_hint("],
+    [write, "process_hook_json_with_jobs_hint("],
+  ] as const) {
+    if (!caller.includes(`rch_common::hook_decision::${adapter}`) ||
+        !fn(shared, hookPolicy, `pub fn ${adapter}`).includes(command))
+      fail("both Unix hook frontends must reach the shared process_hook_command_with_jobs_hint decision");
+  }
+  fn(shared, hookPolicy, `pub fn ${command}`);
   const followed = [
     shared,
     fn(cli, "rch/src/hook.rs", "pub fn try_fast_passthrough() -> bool {"),
