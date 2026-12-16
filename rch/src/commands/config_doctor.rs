@@ -485,6 +485,30 @@ fn check_remote_paths_with_workers(
             } else {
                 validate_doctor_remote_path(&field, remote_base, true, false, true, diagnostics);
             }
+        } else if rch_common::types::declared_os(&worker.tags).as_deref() == Some("darwin")
+            && Path::new(config.transfer.remote_base.trim()).starts_with("/data")
+        {
+            // A Mac worker without an override stages under the global base.
+            // Stock macOS has no /data, and the failure only surfaces after
+            // the source sync, as an unconfirmed completion.
+            let inherited = config.transfer.remote_base.trim();
+            diagnostics.push(DoctorDiagnostic {
+                severity: DoctorSeverity::Warning,
+                code: "DOC-W031".to_string(),
+                message: format!(
+                    "macOS worker `{}` has no `remote_base` and inherits `{inherited}`",
+                    worker.id.as_str()
+                ),
+                detail: Some(format!(
+                    "Stock macOS has no /data. Unless that Mac provides `{inherited}`, \
+                     its builds sync their sources and then fail with \
+                     `mkdir: /data: No such file or directory`."
+                )),
+                remediation: Some(format!(
+                    "Set `remote_base` for `{}` in workers.toml to a writable absolute path on that Mac.",
+                    worker.id.as_str()
+                )),
+            });
         }
     }
 }
@@ -1112,6 +1136,45 @@ mod tests {
             tilde_diags.is_empty(),
             "expected tilde config paths to pass doctor cleanly, got: {tilde_diags:?}"
         );
+    }
+
+    #[test]
+    fn check_remote_paths_warns_when_a_mac_worker_inherits_a_data_base() {
+        let worker = |id: &str, os: &str, remote_base: Option<&str>| WorkerConfig {
+            id: rch_common::WorkerId::new(id),
+            tags: vec![format!("os:{os}")],
+            remote_base: remote_base.map(str::to_string),
+            ..Default::default()
+        };
+        let warnings = |base: &str, workers: &[WorkerConfig]| {
+            let mut config = RchConfig::default();
+            config.transfer.remote_base = base.to_string();
+            let mut diagnostics = Vec::new();
+            check_remote_paths_with_workers(&config, workers, &mut diagnostics);
+            diagnostics
+                .into_iter()
+                .filter(|diagnostic| diagnostic.code == "DOC-W031")
+                .collect::<Vec<_>>()
+        };
+
+        let inherited = warnings(
+            "/data/tmp/rch",
+            &[
+                worker("mac-default", "darwin", None),
+                worker("mac-set", "darwin", Some("/Users/Shared/rch")),
+                worker("linux-default", "linux", None),
+            ],
+        );
+        assert_eq!(inherited.len(), 1, "got: {inherited:?}");
+        assert!(matches!(inherited[0].severity, DoctorSeverity::Warning));
+        assert!(inherited[0].message.contains("`mac-default`"));
+        assert!(inherited[0].message.contains("/data/tmp/rch"));
+
+        // A global base outside /data (component-wise) needs no override.
+        for base in ["/Users/Shared/rch", "/database/rch"] {
+            let none = warnings(base, &[worker("mac-default", "darwin", None)]);
+            assert!(none.is_empty(), "{base}: {none:?}");
+        }
     }
 
     #[test]
