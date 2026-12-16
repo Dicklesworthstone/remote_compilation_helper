@@ -197,9 +197,12 @@ mod unix {
         }
 
         /// An output walk may run on while free space shows that this build has
-        /// not taken more than admission reserved for it.
+        /// not taken more than admission reserved for it: either the disk has
+        /// lost less than that since admission, or since the last complete
+        /// walk began, on top of what that walk proved.
         fn scan_allowance(&self, accounting: &scan::Accounting) -> Duration {
-            if accounting.free_drop_within_budget() {
+            if accounting.free_drop_within_budget() || accounting.growth_since_walk_within_budget()
+            {
                 self.late_scan
             } else {
                 self.scan
@@ -1239,7 +1242,8 @@ mod unix {
                     move || scanner.sample(),
                 )
             };
-            let scan = |accounting: &scan::Accounting| {
+            let scan = |accounting: &mut scan::Accounting| {
+                accounting.begin_output_walk();
                 let scanner = Arc::clone(&scanner);
                 Pending::spawn(
                     timing.scan_allowance(accounting),
@@ -1248,7 +1252,7 @@ mod unix {
                 )
             };
             let mut free = sample(accounting)?;
-            let mut output = Some(scan(accounting)?);
+            let mut output = Some(scan(&mut *accounting)?);
             let mut next_scan = Instant::now() + SCAN_INTERVAL;
             let status = loop {
                 if let Some(status) = child.try_wait()? {
@@ -1280,7 +1284,7 @@ mod unix {
                     }
                 }
                 if output.is_none() && Instant::now() >= next_scan {
-                    output = Some(scan(accounting)?);
+                    output = Some(scan(&mut *accounting)?);
                     next_scan = Instant::now() + SCAN_INTERVAL;
                 }
                 thread::sleep(POLL);
@@ -1297,7 +1301,8 @@ mod unix {
                 output.allow(timing.scan_allowance(accounting));
                 accounting.observe_output(output.wait(heartbeat, signals)?)?;
             }
-            accounting.observe_output(scan(accounting)?.wait(heartbeat, signals)?)?;
+            let last_walk = scan(&mut *accounting)?.wait(heartbeat, signals)?;
+            accounting.observe_output(last_walk)?;
             // Only a new probe AFTER stopped writers and the final scan can
             // attest the terminal filesystem floor.
             let (samples, at) = sample(accounting)?.wait(heartbeat, signals)?;
@@ -1855,6 +1860,41 @@ mod unix {
                     }
                     Ok(Some(_)) => unreachable!("the walk never finished"),
                 }
+            }
+
+            // bd-q2po3: once a complete walk has proved this build's growth,
+            // the disk's earlier losses to other builds no longer cut a later
+            // walk short; losses since that walk began still do.
+            for (after_walk, late_walk) in [(7_358, true), (7_320, false)] {
+                let mut accounting =
+                    scan::Accounting::new(32 * GIB, 10 * GIB, &scanner, None, false).unwrap();
+                let started = now.checked_sub(timing.scan).unwrap();
+                accounting.admit(
+                    [(device, 7_400 * GIB)].into(),
+                    [(device, 10 * GIB)].into(),
+                    started,
+                );
+                accounting
+                    .observe_free([(device, 7_360 * GIB)].into(), now)
+                    .unwrap();
+                assert_eq!(timing.scan_allowance(&accounting), timing.scan);
+                accounting.begin_output_walk();
+                accounting.observe_output(scanner.scan().unwrap()).unwrap();
+                accounting
+                    .observe_free(
+                        [(device, after_walk * GIB)].into(),
+                        now + Duration::from_secs(10),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    timing.scan_allowance(&accounting),
+                    if late_walk {
+                        timing.late_scan
+                    } else {
+                        timing.scan
+                    },
+                    "{after_walk} GiB free after the walk"
+                );
             }
         }
     }

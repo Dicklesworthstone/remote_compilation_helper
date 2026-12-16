@@ -981,6 +981,11 @@ pub(super) struct Accounting {
     free_min: BTreeMap<u64, u64>,
     floors: BTreeMap<u64, u64>,
     previous: Option<(Instant, BTreeMap<u64, u64>)>,
+    /// Free space last observed before the running output walk began.
+    walk_start_free: Option<BTreeMap<u64, u64>>,
+    /// Growth proven by the last complete walk since admission, and the free
+    /// space observed before that walk began.
+    proven_walk: Option<(u64, BTreeMap<u64, u64>)>,
 }
 
 impl Accounting {
@@ -1022,6 +1027,8 @@ impl Accounting {
                 .map(|device| (*device, floor))
                 .collect(),
             previous: None,
+            walk_start_free: None,
+            proven_walk: None,
         };
         accounting.require_warm_pool(warm)?;
         if strict && scanner.initial.records.is_none() {
@@ -1087,6 +1094,8 @@ impl Accounting {
         self.free_min = free.clone();
         self.floors = floors;
         self.previous = Some((sampled_at, free));
+        self.walk_start_free = None;
+        self.proven_walk = None;
     }
 
     pub(super) fn observe_free(&mut self, samples: BTreeMap<u64, u64>, at: Instant) -> Result<()> {
@@ -1152,6 +1161,31 @@ impl Accounting {
         !self.free_start.is_empty() && drop.saturating_add(growth_buffer(self.budget)) < self.budget
     }
 
+    /// Mark the start of an output walk after admission. Anything this build
+    /// writes from now on can only lower free space below the last sample.
+    pub(super) fn begin_output_walk(&mut self) {
+        self.walk_start_free = (!self.free_start.is_empty()).then(|| self.free.clone());
+    }
+
+    /// Whether the growth proven by the last complete walk, plus everything
+    /// the monitored filesystems lost since the free sample taken before that
+    /// walk began, still fits this build's budget. Unlike
+    /// [`Self::free_drop_within_budget`], other builds' writes before that
+    /// walk are not charged to this one (bd-q2po3). Like it, a shortfall
+    /// can only come from space that someone else freed meanwhile.
+    pub(super) fn growth_since_walk_within_budget(&self) -> bool {
+        let Some((proven, start)) = &self.proven_walk else {
+            return false;
+        };
+        let drop = start.iter().fold(0u64, |sum, (device, start)| {
+            sum.saturating_add(start.saturating_sub(self.free[device]))
+        });
+        proven
+            .saturating_add(drop)
+            .saturating_add(growth_buffer(self.budget))
+            < self.budget
+    }
+
     pub(super) fn observe_output(&mut self, scan: OutputScan) -> Result<()> {
         self.peak_output = self.peak_output.max(scan.total);
         self.output_complete &= scan.output_complete;
@@ -1196,6 +1230,13 @@ impl Accounting {
                 self.peak_growth,
                 "allocated build output exceeded its reservation",
             ));
+        }
+        // Inaccessible output leaves its bytes unknown, so only a complete
+        // walk proves growth.
+        if let Some(start) = self.walk_start_free.take()
+            && self.output_complete
+        {
+            self.proven_walk = Some((self.peak_growth, start));
         }
         Ok(())
     }
@@ -1823,6 +1864,75 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(changed.reason, "monitor_unavailable");
+    }
+
+    /// bd-q2po3: other builds' writes before a complete walk began are not
+    /// charged to this build; everything the disk lost since then is.
+    #[test]
+    fn complete_walk_bounds_growth_by_the_drop_since_it_began() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let walk = |complete| OutputScan {
+            total: value.initial.total + GIB,
+            output_complete: complete,
+            records: None,
+            pool_state: None,
+            pool_bytes: 0,
+            added: None,
+        };
+        let admitted = |accounting: &mut Accounting| {
+            accounting.admit(
+                BTreeMap::from([(device, 7_400 * GIB)]),
+                BTreeMap::from([(device, 10 * GIB)]),
+                start,
+            );
+            // Other builds took 40 GiB, more than this build's 32 GiB budget.
+            accounting
+                .observe_free(BTreeMap::from([(device, 7_360 * GIB)]), at(10))
+                .unwrap();
+            assert!(!accounting.free_drop_within_budget());
+            assert!(!accounting.growth_since_walk_within_budget());
+        };
+
+        let mut accounting = Accounting::new(32 * GIB, 10 * GIB, &value, None, false).unwrap();
+        admitted(&mut accounting);
+        accounting.begin_output_walk();
+        accounting.observe_output(walk(true)).unwrap();
+        assert_eq!(accounting.peak_growth, GIB);
+        for (seconds, free, within) in [
+            (20, 7_358, true),
+            (30, 7_330, true),
+            (40, 7_329, false),
+            (50, 7_320, false),
+        ] {
+            accounting
+                .observe_free(BTreeMap::from([(device, free * GIB)]), at(seconds))
+                .unwrap();
+            assert!(!accounting.free_drop_within_budget(), "{free} GiB free");
+            assert_eq!(
+                accounting.growth_since_walk_within_budget(),
+                within,
+                "{free} GiB free"
+            );
+        }
+
+        // Inaccessible output proves nothing.
+        let mut incomplete = Accounting::new(32 * GIB, 10 * GIB, &value, None, false).unwrap();
+        admitted(&mut incomplete);
+        incomplete.begin_output_walk();
+        incomplete.observe_output(walk(false)).unwrap();
+        assert!(!incomplete.growth_since_walk_within_budget());
+
+        // Neither does a walk with no recorded start, nor one that began
+        // before admission sampled free space.
+        let mut unmarked = Accounting::new(32 * GIB, 10 * GIB, &value, None, false).unwrap();
+        unmarked.begin_output_walk();
+        admitted(&mut unmarked);
+        unmarked.observe_output(walk(true)).unwrap();
+        assert!(!unmarked.growth_since_walk_within_budget());
     }
 
     #[test]
