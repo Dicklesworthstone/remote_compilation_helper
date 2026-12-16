@@ -868,7 +868,7 @@ impl WorkerSelector {
                 floor_gib: budget
                     .min_free_bytes
                     .div_ceil(rch_common::BuildDiskBudget::GIB),
-                capacity: worker.disk_capacity_observation().await,
+                capacity: worker.admission_disk_capacity().await,
                 warm_policy: budget.warm_policy,
             },
         )
