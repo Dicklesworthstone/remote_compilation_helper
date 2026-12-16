@@ -1545,7 +1545,10 @@ fn print_diagnose_readiness(
 pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
     let loaded = crate::config::load_config_with_sources()?;
-    let config = loaded.config;
+    let mut config = loaded.config;
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::config::adopt_automatic_off_root(&mut config, &cwd);
+    }
     // Build the path topology policy from the loaded config so that any
     // normalization diagnostics reference the configured roots rather than
     // the compiled-in `/data/projects` + `/dp` defaults. See GitHub #9.
@@ -2680,7 +2683,10 @@ pub async fn admit(
     require_remote: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let config = crate::config::load_config()?;
+    let mut config = crate::config::load_config()?;
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::config::adopt_automatic_off_root(&mut config, &cwd);
+    }
     let caller_strict = require_remote
         || worker.is_some()
         || !require_tool.is_empty()
