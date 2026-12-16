@@ -2397,6 +2397,13 @@ export RCH_ALIAS_PROJECT_ROOT=/home/me/code
 Empty strings are treated as unset (defaults apply). See
 `docs/guides/configuration.md` (`[path_topology]`) for details.
 
+A project outside the canonical root (a git top level, or else the directory of
+its outermost `Cargo.toml`) is still offloaded: rch roots it at the project's
+parent directory, as `RCH_CANONICAL_PROJECT_ROOT` would, and workers mirror it
+under `<remote_base>/offroot/`. It builds locally instead when that parent is
+`/`, your home directory, or a directory containing your home directory or the
+canonical root.
+
 ### Loaded or High-Latency Workers
 
 Increase bounded control-operation deadlines together when healthy workers need

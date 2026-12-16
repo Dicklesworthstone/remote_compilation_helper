@@ -5431,6 +5431,11 @@ pub async fn run_exec(
             exit_with_local_fallback(&command, &reporter, "config unavailable", require_remote);
         }
     };
+    // Before anything reads the topology: a project outside the canonical
+    // root is mirrored off-root rather than compiled here.
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::config::adopt_automatic_off_root(&mut config, &cwd);
+    }
 
     // A project's `[jobs] required_tools` is a statement that its jobs cannot
     // run without those tools, so it ADDS to `--require-tool` rather than being

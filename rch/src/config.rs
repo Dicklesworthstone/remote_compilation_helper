@@ -2772,6 +2772,84 @@ fn derived_scratch_alias_root(
     Some(format!("{canonical}.rch-alias"))
 }
 
+/// Give a build outside the canonical root the off-root topology that
+/// `RCH_CANONICAL_PROJECT_ROOT=<parent of its project>` would give it, so it
+/// is mirrored under `<remote_base>/offroot/<hash>` (bd-5edh1) instead of
+/// compiling on the dispatcher (bd-raobv's local fallback). Only the build
+/// decisions call this (`rch exec`, `rch diagnose`, `rch admit`), with the
+/// directory the build runs in. An explicit `RCH_CANONICAL_PROJECT_ROOT`
+/// stays authoritative, even when the build is outside it.
+pub(crate) fn adopt_automatic_off_root(config: &mut RchConfig, cwd: &Path) {
+    if std::env::var_os("RCH_CANONICAL_PROJECT_ROOT").is_some_and(|root| !root.is_empty()) {
+        return;
+    }
+    let home = dirs::home_dir();
+    if let Some(topology) = automatic_off_root_topology(&config.path_topology, cwd, home.as_deref())
+    {
+        debug!(
+            canonical_root = ?topology.canonical_root,
+            cwd = %cwd.display(),
+            "project is outside the canonical root; mirroring it as an off-root project"
+        );
+        config.path_topology = topology;
+    }
+}
+
+/// The root is the parent of the project holding `cwd`: its git top level,
+/// or without one its outermost `Cargo.toml` directory, so sibling path
+/// dependencies stay inside it as they do for scratch roots set by hand.
+/// `None` keeps the local fallback: `cwd` is not outside the configured
+/// root, belongs to no project, or the root would be `/`, the home
+/// directory, or an ancestor of the home directory or the canonical root.
+fn automatic_off_root_topology(
+    configured: &rch_common::PathTopologyConfig,
+    cwd: &Path,
+    home: Option<&Path>,
+) -> Option<rch_common::PathTopologyConfig> {
+    use rch_common::path_topology::PathNormalizationErrorKind;
+
+    if configured.off_root {
+        return None;
+    }
+    let policy = configured.to_policy();
+    match rch_common::normalize_project_path_with_policy(cwd, &policy) {
+        Err(error) if *error.kind() == PathNormalizationErrorKind::OutsideCanonicalRoot => {}
+        _ => return None,
+    }
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let canonical = std::fs::canonicalize(policy.canonical_root()).ok()?;
+    let home = home.and_then(|home| std::fs::canonicalize(home).ok());
+    let mut outermost_manifest = None;
+    let mut project = None;
+    for directory in cwd.ancestors() {
+        if directory.parent().is_none() || home.as_deref() == Some(directory) {
+            break;
+        }
+        if directory.join(".git").exists() {
+            project = Some(directory);
+            break;
+        }
+        if directory.join("Cargo.toml").is_file() {
+            outermost_manifest = Some(directory);
+        }
+    }
+    let root = project.or(outermost_manifest)?.parent()?;
+    if root.parent().is_none()
+        || canonical.starts_with(root)
+        || home.as_deref().is_some_and(|home| home.starts_with(root))
+    {
+        return None;
+    }
+    let root = root.to_str()?;
+    let topology = rch_common::PathTopologyConfig {
+        canonical_root: Some(root.to_string()),
+        alias_root: Some(format!("{root}.rch-alias")),
+        off_root: true,
+    };
+    rch_common::normalize_project_path_with_policy(&cwd, &topology.to_policy()).ok()?;
+    Some(topology)
+}
+
 /// Timing overrides are fallible: malformed values must never silently change
 /// a remote safety deadline. This runs after each cache read, not when writing it.
 fn apply_timing_env_overrides(
@@ -6006,6 +6084,107 @@ canonical_root = "/from/toml"
             unset.config.path_topology.alias_root.as_deref(),
             Some("/dp")
         );
+    }
+
+    /// `home` is the fixture root in these cases, which also stops the walk
+    /// for markers there: on workers TMPDIR lies inside a repo mirror.
+    fn off_root_fixture() -> (tempfile::TempDir, PathBuf, rch_common::PathTopologyConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        std::fs::create_dir_all(base.join("projects")).expect("canonical root");
+        let configured = rch_common::PathTopologyConfig {
+            canonical_root: Some(base.join("projects").to_string_lossy().into_owned()),
+            alias_root: Some(base.join("dp").to_string_lossy().into_owned()),
+            off_root: false,
+        };
+        (dir, base, configured)
+    }
+
+    fn project_at(path: &Path) {
+        std::fs::create_dir_all(path).expect("project dir");
+        std::fs::write(path.join("Cargo.toml"), "[package]\nname = \"p\"\n").expect("manifest");
+    }
+
+    #[test]
+    fn projects_outside_the_canonical_root_get_the_scratch_root_topology() {
+        let (_dir, base, configured) = off_root_fixture();
+        // An exported workspace (no .git) built from a member directory: the
+        // root is the parent of the outermost manifest, as a hand-set
+        // RCH_CANONICAL_PROJECT_ROOT=<scratch> would be.
+        let clone = base.join("scratch/clone");
+        project_at(&clone);
+        project_at(&clone.join("crates/member"));
+        let cwd = clone.join("crates/member");
+        let topology =
+            automatic_off_root_topology(&configured, &cwd, Some(&base)).expect("off-root topology");
+        let root = base.join("scratch").to_string_lossy().into_owned();
+        assert_eq!(topology.canonical_root.as_deref(), Some(root.as_str()));
+        assert_eq!(
+            topology.alias_root.as_deref(),
+            Some(format!("{root}.rch-alias").as_str())
+        );
+        let policy = topology.to_policy();
+        assert!(policy.is_off_root());
+        let normalized =
+            rch_common::normalize_project_path_with_policy(&cwd, &policy).expect("normalizes");
+        assert_eq!(normalized.canonical_path(), cwd.as_path());
+        let worker_root = policy
+            .offroot_worker_canonical_root("/data/tmp/rch")
+            .expect("worker root");
+        assert!(
+            worker_root.starts_with("/data/tmp/rch/offroot"),
+            "{worker_root:?}"
+        );
+
+        // A git top level bounds the project even below an unrelated manifest.
+        project_at(&base.join("outer"));
+        let repo = base.join("outer/repo");
+        std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+        project_at(&repo.join("sub"));
+        let topology = automatic_off_root_topology(&configured, &repo.join("sub"), Some(&base))
+            .expect("git-rooted topology");
+        let outer = base.join("outer").to_string_lossy().into_owned();
+        assert_eq!(topology.canonical_root.as_deref(), Some(outer.as_str()));
+    }
+
+    #[test]
+    fn automatic_off_root_keeps_the_local_fallback_where_no_safe_root_exists() {
+        let (_dir, base, configured) = off_root_fixture();
+        let local = |config: &rch_common::PathTopologyConfig, cwd: &Path| {
+            automatic_off_root_topology(config, cwd, Some(&base)).is_none()
+        };
+        let inside = base.join("projects/app");
+        project_at(&inside);
+        assert!(local(&configured, &inside));
+
+        let loose = base.join("scratch/loose");
+        std::fs::create_dir_all(&loose).expect("loose dir");
+        assert!(
+            local(&configured, &loose),
+            "a directory with no project markers is not a project"
+        );
+
+        // A project directly in the home directory would claim all of it.
+        let in_home = base.join("app");
+        project_at(&in_home);
+        assert!(local(&configured, &in_home));
+
+        // A root that contains the canonical root would shadow it.
+        let nested = rch_common::PathTopologyConfig {
+            canonical_root: Some(base.join("x/projects").to_string_lossy().into_owned()),
+            ..configured.clone()
+        };
+        std::fs::create_dir_all(base.join("x/projects")).expect("nested canonical root");
+        project_at(&base.join("x/foo"));
+        assert!(local(&nested, &base.join("x/foo")));
+
+        // An explicit off-root topology stays in charge.
+        let explicit = rch_common::PathTopologyConfig {
+            off_root: true,
+            ..configured
+        };
+        project_at(&base.join("scratch/other"));
+        assert!(local(&explicit, &base.join("scratch/other")));
     }
 
     #[test]

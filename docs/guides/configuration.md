@@ -353,6 +353,16 @@ Environment variable overrides:
 - `RCH_CANONICAL_PROJECT_ROOT`
 - `RCH_ALIAS_PROJECT_ROOT`
 
+A build outside the canonical root (a scratch clone, an exported tree on
+another volume) is still offloaded when `RCH_CANONICAL_PROJECT_ROOT` is not
+set. `rch exec`, `rch diagnose` and `rch admit` treat the parent of its
+project as the root, as if that variable named it: the project is its git
+top level, or without one the directory of its outermost `Cargo.toml`.
+Workers keep such mirrors under `<remote_base>/offroot/<hash>`. The build
+runs locally when no project marker is found, or when that root would be
+`/`, your home directory, or a directory that contains your home directory
+or the canonical root.
+
 Example (macOS):
 
 ```toml
