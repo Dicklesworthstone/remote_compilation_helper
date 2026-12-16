@@ -1869,17 +1869,20 @@ struct PrelaunchDiskRefusal {
 /// that instant must not turn it into a lost build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
-    /// The worker's own live checkout refuses every build of this project, so
-    /// the refusal spends no attempt. A busy source does: it can free up.
-    live_checkout: bool,
+    /// A live checkout or an unfinished pair owner rules out this placement
+    /// before the build. A lock timeout still spends a retry attempt.
+    preserve_attempt: bool,
     allow_queue_on_busy: bool,
 }
 
 impl PlacementRefusal {
     fn from_error(error: &anyhow::Error, allow_queue_on_busy: bool) -> Option<Self> {
+        if requires_recovery_before_release(error) {
+            return None;
+        }
         let live_checkout = crate::transfer::sync_refused_by_live_checkout(error);
         (live_checkout || crate::transfer::source_authority_busy(error)).then_some(Self {
-            live_checkout,
+            preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
             allow_queue_on_busy,
         })
     }
@@ -1955,7 +1958,7 @@ impl RemoteRetryBudget {
             RemoteFaultExhaustAction::RefuseSourceTopology { .. }
         ) || fault
             .placement_refusal
-            .is_some_and(|refusal| refusal.live_checkout)
+            .is_some_and(|refusal| refusal.preserve_attempt)
         {
             return Some(self.attempt);
         }

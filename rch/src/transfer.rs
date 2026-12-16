@@ -1639,12 +1639,19 @@ impl std::fmt::Display for SourceAuthorityBusy {
 
 impl std::error::Error for SourceAuthorityBusy {}
 
+/// The claimant acquired the pair flock, but an earlier durable owner still
+/// prevents reuse. Waiting for the flock again cannot resolve that ownership.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SourcePairOccupied(pub(crate) String);
+
 /// The attempt failed because another owner held this worker's source.
 pub(crate) fn source_authority_busy(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<SourceAuthorityBusy>().is_some()
+    error.is::<SourceAuthorityBusy>()
+        || error.is::<SourcePairOccupied>()
         || error
             .chain()
-            .any(|cause| cause.downcast_ref::<SourceAuthorityBusy>().is_some())
+            .any(|cause| cause.is::<SourceAuthorityBusy>() || cause.is::<SourcePairOccupied>())
 }
 
 /// The safety check's failure as an error, typed when its stderr carries the

@@ -10592,7 +10592,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 ///
 /// bd-1tash: a worker that refuses the source before granting it must not cost
 /// the build because every other worker is busy at that instant, so the retry
-/// waits once. A live checkout spends no attempt, not even the last one.
+/// waits once. A live checkout or an occupied pair spends no attempt.
 /// Nothing waits when the caller disabled it or after other failures.
 #[cfg(unix)]
 #[tokio::test]
@@ -10623,6 +10623,12 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         ))
         .context("source namespace initialization refused")
     };
+    let occupied_pair = || {
+        anyhow::Error::new(crate::transfer::SourcePairOccupied(
+            "source pair has an unfinished owner; refusing reuse".into(),
+        ))
+        .context("clean-overlay pair acquisition failed")
+    };
     let dropped = || anyhow::anyhow!("rsync error");
     let full_worker = |name, error| Case {
         name,
@@ -10641,6 +10647,24 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             attempt: 3,
             placed: Some(("b", 3)),
             ..full_worker("live checkout on the last attempt", live_checkout())
+        },
+        Case {
+            attempt: 3,
+            placed: Some(("b", 3)),
+            ..full_worker("occupied pair on the last attempt", occupied_pair())
+        },
+        Case {
+            queue_when_busy: false,
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker("occupied pair without queueing", occupied_pair())
+        },
+        Case {
+            pin: &["refused-a", "b"],
+            others: &[("b", 0, 3), ("unrequested", 0, 8)],
+            exchanges: &[("b cores=4", "refused")],
+            placed: None,
+            ..full_worker("occupied pair keeps pins and cores", occupied_pair())
         },
         Case {
             attempt: 2,
@@ -10846,6 +10870,40 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             _ => panic!("{name}: unexpected retry outcome"),
         }
     }
+}
+
+#[test]
+fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence() {
+    let worker = WorkerId::new("held-source-worker");
+    let error = anyhow::Error::new(crate::transfer::SourcePairOccupied(
+        "source pair has an unfinished owner; refusing reuse".into(),
+    ))
+    .context("pair acquisition failed");
+    let fault = RetryableRemoteFault {
+        placement_refusal: PlacementRefusal::from_error(&error, true),
+        ..retry_budget_test_fault(worker.as_str(), false)
+    };
+    let budget = RemoteRetryBudget {
+        attempt: 3,
+        max_attempts: 3,
+        source_content_receipt: true,
+    };
+    assert_eq!(budget.next_attempt(&fault), None);
+    let result = Err(error);
+    let report = remote_release_faults(&result, &worker);
+    assert!(report.source_busy);
+    assert!(!report.live_checkout_refused);
+    assert!(!report.worker_fault);
+    assert!(!report.worker_disk_full);
+    let uncertain =
+        result.map_err(|error| error.context(crate::transfer::RemoteExecutionUnconfirmed));
+    assert!(!remote_release_faults(&uncertain, &worker).source_busy);
+    let error = uncertain.as_ref().unwrap_err();
+    assert!(PlacementRefusal::from_error(error, true).is_none());
+    assert_eq!(
+        classify_remote_pipeline_failure(error),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
 }
 
 #[test]

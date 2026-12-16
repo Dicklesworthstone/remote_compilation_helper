@@ -427,6 +427,9 @@ if ! rch_pair_probe=$("$RCH_WKR" source-pair probe </dev/null) \
 fi
 exec "$RCH_WKR" source-pair "$@"
 "#;
+// Exact v1 claim refusal. Recovery, invalid records and unconfirmed
+// publication have different diagnostics and must never match by substring.
+const SOURCE_PAIR_OCCUPIED: &str = "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: source pair has an unfinished owner; refusing reuse";
 const SOURCE_CLAIM_REGISTRY: &str = include_str!("source_claim_registry.sh");
 const REMOTE_SOURCE_CLAIM_REGISTRY: &str = "/var/tmp/rch-source-authority-locks/claims-v1";
 const LEGACY_SOURCE_CLAIM_REGISTRY: &str = "/tmp/rch-source-authority-locks/claims-v1";
@@ -2192,11 +2195,15 @@ async fn finish_source_authority_lock_acquisition_until(
         Ok::<((), usize), std::io::Error>(((), read))
     };
     let mut timed_out = false;
+    let mut pair_eof = false;
     let failure = match control_timeout_at(deadline, acquisition).await {
-        Ok(Ok(((), 0))) => Some(format!(
-            "source-authority lock on {} exited before acquisition",
-            guard.worker_id
-        )),
+        Ok(Ok(((), 0))) => {
+            pair_eof = ready_marker.starts_with("RCH_SOURCE_PAIR_READY:");
+            Some(format!(
+                "source-authority lock on {} exited before acquisition",
+                guard.worker_id
+            ))
+        }
         Ok(Ok(((), _)))
             if observed
                 .strip_suffix('\n')
@@ -2243,6 +2250,8 @@ async fn finish_source_authority_lock_acquisition_until(
         // Another owner still holds a lock in this closure (bd-p3kuz).
         let error = if timed_out {
             anyhow::Error::new(crate::transfer::SourceAuthorityBusy(message))
+        } else if pair_eof && stderr == SOURCE_PAIR_OCCUPIED {
+            anyhow::Error::new(crate::transfer::SourcePairOccupied(message))
         } else {
             anyhow::anyhow!(message)
         };
@@ -6495,7 +6504,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         root: &Path,
     ) -> anyhow::Result<RemoteSourceAuthorityLock> {
         let token = uuid::Uuid::new_v4().to_string();
-        let ready = format!("ready:{token}");
+        let ready = format!("RCH_SOURCE_PAIR_READY:{token}");
         let release = format!("RCH_SOURCE_PAIR_RELEASE:{token}");
         let script = clean_overlay_source_pair_lock_command(
             lock.to_str().unwrap(),
@@ -6624,6 +6633,11 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             Err(error) => error,
         };
         assert!(error.to_string().contains("unfinished owner"), "{error:#}");
+        assert!(
+            error.is::<crate::transfer::SourcePairOccupied>(),
+            "{error:#}"
+        );
+        assert!(crate::transfer::source_authority_busy(&error));
         assert_eq!(
             std::fs::read_to_string(root.join("fixture")).unwrap(),
             "owned by interrupted job"
@@ -6632,6 +6646,56 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap(),
             "released\n"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn source_pair_occupied_requires_exact_claim_refusal_before_readiness() {
+        let pair = "RCH_SOURCE_PAIR_READY:abc123";
+        for (marker, stdout, stderr) in [
+            (
+                "RCH_SOURCE_AUTHORITY_READY:abc123",
+                "",
+                SOURCE_PAIR_OCCUPIED,
+            ),
+            (pair, "WRONG", SOURCE_PAIR_OCCUPIED),
+            (
+                pair,
+                "",
+                "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: source pair has an unfinished owner or malformed release receipt",
+            ),
+            (
+                pair,
+                "",
+                "RCH_SOURCE_PAIR_PUBLICATION_UNCONFIRMED stage=publication: source pair has an unfinished owner; refusing reuse",
+            ),
+            (
+                pair,
+                "",
+                "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: source pair has an unfinished owner or a completed release",
+            ),
+            (pair, "", &format!("other failure\n{SOURCE_PAIR_OCCUPIED}")),
+        ] {
+            let script = format!(
+                "printf '%s\\n' {} >&2; printf '%s' {}; exit 73",
+                shell_escape::escape(stderr.into()),
+                shell_escape::escape(stdout.into()),
+            );
+            let (child, bootstrap) = local_source_lock_transport(WorkerPlatform::Posix, &script);
+            let error = finish_source_authority_lock_acquisition(
+                child,
+                WorkerId::new("local-pair-test"),
+                marker,
+                bootstrap.as_deref(),
+                TEST_LOCK_ACQUIRE_BUDGET,
+                false,
+            )
+            .await
+            .err()
+            .expect("bad holder must not grant ownership");
+            assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(error.to_string().contains(stderr), "{error:#}");
+        }
     }
 
     #[cfg(target_os = "linux")]
