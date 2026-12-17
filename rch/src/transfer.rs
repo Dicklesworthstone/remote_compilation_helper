@@ -10929,7 +10929,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // The source can already have been retired by its owner. Avoid even
         // invoking removal in that case. A bounded owned SSH child also keeps
         // cleanup from holding a source-pair lease indefinitely on a lost link.
-        let deadline = Duration::from_secs(120);
+        let deadline = Self::tree_retirement_deadline(
+            crate::commands::jobs::job_deadline(),
+            std::time::Instant::now(),
+        );
         tokio::time::timeout(
             deadline,
             self.run_remote_sh(
@@ -10963,6 +10966,22 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         command.kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(20), command.output()).await??;
         parse_remote_path_probe(&output, &token)
+    }
+
+    /// Retirement is one remote `rm -rf`, killed with its SSH child at this
+    /// deadline. The in-line post-build path keeps a fixed 120 s. A same-id
+    /// job command extends it to the caller's --timeout-secs budget, and
+    /// never shortens it: a large paired tree (a fuzz corpus at ~90 unlinks a
+    /// second on a loaded btrfs worker) took several recovers when every
+    /// attempt stopped at 120 s, holding its pair lease meanwhile (bd-xjgfy).
+    fn tree_retirement_deadline(
+        job_deadline: Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> Duration {
+        const IN_LINE: Duration = Duration::from_secs(120);
+        job_deadline.map_or(IN_LINE, |deadline| {
+            deadline.saturating_duration_since(now).max(IN_LINE)
+        })
     }
 
     fn remote_tree_retirement_command(root: &str) -> String {
@@ -25284,6 +25303,33 @@ func main() {
         );
         assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 1);
         assert_eq!(std::fs::read_link(&control).unwrap(), foreign);
+    }
+
+    #[test]
+    fn tree_retirement_deadline_extends_to_the_job_budget_and_never_shortens() {
+        // bd-xjgfy: `rch jobs recover --timeout-secs 600` still stopped the
+        // remote removal at 120 s.
+        let now = std::time::Instant::now();
+        let in_line = Duration::from_secs(120);
+        assert_eq!(
+            TransferPipeline::tree_retirement_deadline(None, now),
+            in_line
+        );
+        assert_eq!(
+            TransferPipeline::tree_retirement_deadline(Some(now + Duration::from_secs(600)), now),
+            Duration::from_secs(600)
+        );
+        for short in [Duration::ZERO, Duration::from_secs(30), in_line] {
+            assert_eq!(
+                TransferPipeline::tree_retirement_deadline(Some(now + short), now),
+                in_line
+            );
+        }
+        // A job deadline already behind `now` keeps the in-line bound.
+        assert_eq!(
+            TransferPipeline::tree_retirement_deadline(Some(now), now + Duration::from_secs(5)),
+            in_line
+        );
     }
 
     #[cfg(unix)]

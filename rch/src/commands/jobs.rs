@@ -726,6 +726,27 @@ fn job_deadline_error(detail: String) -> anyhow::Error {
     error.into()
 }
 
+#[cfg(unix)]
+tokio::task_local! {
+    /// The caller's same-id job deadline (`--timeout-secs`), set only around
+    /// a recover, attach or cancel operation. Spawned tasks do not inherit it.
+    static JOB_DEADLINE: Instant;
+}
+
+/// The deadline of the same-id job command running this task, if any. Worker
+/// cleanup with its own fixed bound may extend that bound to this deadline,
+/// so the recovery hint's larger --timeout-secs reaches it (bd-xjgfy).
+pub(crate) fn job_deadline() -> Option<Instant> {
+    #[cfg(unix)]
+    {
+        JOB_DEADLINE.try_with(|deadline| *deadline).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Bound the whole observation/recovery operation, not each IPC request
 /// independently. An expired deadline must not even poll a mutating future.
 #[cfg(unix)]
@@ -739,6 +760,7 @@ async fn within_job_deadline<T>(
             "same-id job deadline elapsed before {operation}; journal retained; no command replayed"
         )));
     }
+    let future = JOB_DEADLINE.scope(deadline, future);
     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), future).await {
         Ok(result) => result,
         Err(_elapsed) => Err(job_deadline_error(format!(
@@ -3099,6 +3121,20 @@ mod tests {
         })
         .await;
         assert_eq!(error.unwrap_err().to_string(), "identity mismatch");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_deadline_is_visible_only_inside_the_bounded_operation() {
+        // bd-xjgfy: tree retirement reads it so --timeout-secs reaches the
+        // remote removal instead of a fixed 120 s.
+        assert_eq!(job_deadline(), None);
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let seen = within_job_deadline(deadline, "recovery", async { Ok(job_deadline()) })
+            .await
+            .unwrap();
+        assert_eq!(seen, Some(deadline));
+        assert_eq!(job_deadline(), None);
     }
 
     #[cfg(unix)]
