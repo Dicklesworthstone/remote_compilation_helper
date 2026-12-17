@@ -6229,13 +6229,25 @@ mkdir -p {source}
             // out of those: every other exclude, a project's `.rchignore`
             // included, goes first, so naming a tracked `docs/build/` there
             // still drops it.
-            let (build_output, other): (Vec<&String>, Vec<&String>) = effective_excludes
-                .iter()
-                .partition(|pattern| is_build_output_exclude(pattern));
+            let tracked = tracked_input_dir_includes(&self.project_root, effective_excludes);
+            // Merging the lists deduplicates a project's explicit "build/"
+            // against the default. Recover that distinction only when an
+            // include could override it. Never readmit on an unreadable policy.
+            let explicit = (!tracked.is_empty())
+                .then(|| parse_rchignore(&self.project_root.join(".rchignore")));
+            let (build_output, other): (Vec<&String>, Vec<&String>) =
+                effective_excludes.iter().partition(|pattern| {
+                    is_build_output_exclude(pattern)
+                        && match &explicit {
+                            None => true,
+                            Some(Ok(project)) => !project.contains(pattern),
+                            Some(Err(error)) => error.kind() == std::io::ErrorKind::NotFound,
+                        }
+                });
             for pattern in other {
                 cmd.arg("--exclude").arg(pattern);
             }
-            for pattern in tracked_input_dir_includes(&self.project_root, effective_excludes) {
+            for pattern in tracked {
                 cmd.arg("--include").arg(pattern);
             }
             for pattern in build_output {
@@ -8003,9 +8015,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             .arg("-e")
             .arg(ssh_command);
 
-        for pattern in &effective_excludes {
-            cmd.arg("--exclude").arg(pattern);
-        }
+        self.append_sync_filter_args(&mut cmd, &effective_excludes);
 
         let remote_path = self.remote_path();
         let destination = self.rsync_remote_spec(worker, &remote_path);
@@ -30584,6 +30594,105 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 !selected.iter().any(|p| p == dropped),
                 "{dropped} selected despite .rchignore: {selected:?}"
             );
+        }
+    }
+
+    // bd-1hy8k: allow the real rsync sender to decide both byte counts. Only
+    // the destination operand changes, so neither command needs SSH.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transfer_estimate_and_upload_agree_on_tracked_inputs_and_project_excludes() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let tracked = [
+            "build/root",
+            "crates/build/input",
+            "tools/target/Cargo.toml",
+            "src/target_cache/mod.rs",
+            "docs/coverage/report",
+            ".ntm-fixtures/data",
+        ];
+        let excluded = [
+            ".ntm/state",
+            "nested/.beads-recovery/state",
+            "crates/build/.env",
+            ".mtdt/state",
+        ];
+        for path in tracked.iter().chain(&excluded) {
+            let file = source.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, path.as_bytes()).unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(source.join("crates/build/input"))
+            .unwrap()
+            .set_len(2 * 1024 * 1024)
+            .unwrap();
+        for args in [&["init", "-q"][..], &["add", "-f", "."][..]] {
+            let mut git = Command::new("git");
+            configure_clean_git_command(&mut git);
+            assert!(
+                git.current_dir(&source)
+                    .args(args)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut config = TransferConfig::default();
+        config.exclude_patterns.push("target_*/".into());
+        let pipeline =
+            TransferPipeline::new(source.clone(), "fixture".into(), "hash".into(), config)
+                .with_owned_source_materialization();
+        let worker = estimate_test_worker();
+        for (case, rules) in [
+            ("defaults", ".mtdt/\n"),
+            ("project", ".mtdt/\nbuild/\ntarget/\ntarget_*/\n"),
+        ] {
+            std::fs::write(source.join(".rchignore"), rules).unwrap();
+            let receiver = root.path().join(case);
+            std::fs::create_dir_all(receiver.join(".ntm")).unwrap();
+            std::fs::write(receiver.join(".ntm/state"), b"retained").unwrap();
+            let planned = pipeline.build_estimate_command(&worker);
+            let mut args = command_args(&planned);
+            *args.last_mut().unwrap() = format!("{}/", receiver.display());
+            let (mut local, _) = pipeline.rsync_command();
+            let estimate = local.args(args).output().await.unwrap();
+            assert!(estimate.status.success(), "{estimate:?}");
+            assert!(!receiver.join(".rchignore").exists());
+            let uploaded = pipeline
+                .local_source_sync_for_test(&worker, &receiver)
+                .output()
+                .await
+                .unwrap();
+            assert!(uploaded.status.success(), "{uploaded:?}");
+            let mut expected = rules.len() as u64;
+            for path in tracked {
+                let keep = case == "defaults"
+                    || matches!(path, "docs/coverage/report" | ".ntm-fixtures/data");
+                assert_eq!(receiver.join(path).exists(), keep, "{case} {path}");
+                if keep {
+                    expected += source.join(path).metadata().unwrap().len();
+                }
+            }
+            assert_eq!(
+                std::fs::read(receiver.join(".ntm/state")).unwrap(),
+                b"retained"
+            );
+            for path in &excluded[1..] {
+                assert!(!receiver.join(path).exists(), "{case} {path}");
+            }
+            assert_eq!(expected > 1024 * 1024, case == "defaults");
+            for output in [estimate, uploaded] {
+                assert_eq!(
+                    parse_rsync_total_size(&String::from_utf8_lossy(&output.stdout)),
+                    Some(expected),
+                    "{case} {output:?}"
+                );
+            }
         }
     }
 
