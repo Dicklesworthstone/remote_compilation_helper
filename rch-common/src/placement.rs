@@ -795,14 +795,27 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             next_action,
         );
     }
-    if facts.draining_or_drained || !facts.reachable {
+    if facts.draining_or_drained {
+        // A drain closes the worker to every new job, a pinned one included
+        // (GH #156), so say so rather than leave "wait for it to return" to
+        // read as a transient outage.
         return RequestedWorkerOutcome::refused(
             RequestedWorkerStatus::Unavailable,
             IncidentReasonCode::NoAdmissibleWorkers,
             true,
             format!(
-                "'{id}' is draining/unreachable; wait for it to return or {DROP_WORKER_REQUEST}"
+                "'{id}' is draining: a drained worker takes no new job, including one that \
+                 requests it by name; wait for an operator to reopen it (`rch workers enable \
+                 {id}`) or {DROP_WORKER_REQUEST}"
             ),
+        );
+    }
+    if !facts.reachable {
+        return RequestedWorkerOutcome::refused(
+            RequestedWorkerStatus::Unavailable,
+            IncidentReasonCode::NoAdmissibleWorkers,
+            true,
+            format!("'{id}' is unreachable; wait for it to return or {DROP_WORKER_REQUEST}"),
         );
     }
     if facts.temporarily_bypassed {
@@ -1543,6 +1556,34 @@ mod tests {
         let leave = next.find(DROP_WORKER_REQUEST);
         let operator = next.find("operator's decision");
         assert!(leave.is_some() && leave < operator, "{next}");
+    }
+
+    /// GH #156: a drain refuses a job pinned to the worker too, and the
+    /// refusal says so instead of reading like an outage.
+    #[test]
+    fn evaluate_draining_refusal_names_the_drain_gh156() {
+        let facts = RequestedWorkerFacts {
+            draining_or_drained: true,
+            ..RequestedWorkerFacts::admissible("css")
+        };
+        let out = evaluate_requested_worker(&facts);
+        assert_eq!(out.status, RequestedWorkerStatus::Unavailable);
+        assert_eq!(out.reason_code.as_deref(), Some("RCH-I001"));
+        let next = out.next_action.as_deref().unwrap();
+        assert!(next.contains("'css' is draining"), "{next}");
+        assert!(next.contains("requests it by name"), "{next}");
+        assert!(next.contains("rch workers enable css"), "{next}");
+        assert!(next.contains(DROP_WORKER_REQUEST), "{next}");
+        assert!(!next.contains("unreachable"), "{next}");
+
+        let facts = RequestedWorkerFacts {
+            reachable: false,
+            ..RequestedWorkerFacts::admissible("css")
+        };
+        let next = evaluate_requested_worker(&facts).next_action.unwrap();
+        assert!(next.contains("'css' is unreachable"), "{next}");
+        assert!(next.contains(DROP_WORKER_REQUEST), "{next}");
+        assert!(!next.contains("draining"), "{next}");
     }
 
     #[test]

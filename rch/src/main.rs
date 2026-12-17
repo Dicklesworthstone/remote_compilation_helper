@@ -1541,14 +1541,19 @@ Each invocation measures a fresh compile. Use 'rch workers compare' for stored S
 
     /// Drain a worker (stop accepting new jobs, finish current ones)
     ///
-    /// A drained worker will complete any active builds but won't accept new ones.
-    /// Use this before maintenance or when you want to gracefully stop a worker.
-    /// Use 'rch workers enable' to resume normal operation.
+    /// A drained worker will complete any active builds but won't accept new ones,
+    /// including jobs that request it by name (RCH_WORKER=<id>): those are
+    /// refused, not queued. Use this before maintenance or when you want to
+    /// gracefully stop a worker. Use 'rch workers enable' to resume normal operation.
     #[command(after_help = r#"EXAMPLES:
     rch workers drain css     # Drain worker 'css' (completes active builds)
 
 The worker will transition: HEALTHY → DRAINING → DRAINED (when jobs finish)
-Use 'rch workers list' to monitor the drain progress."#)]
+Use 'rch workers list' to monitor the drain progress.
+
+A drain closes the worker to every new job, pinned ones included, so a
+"drain, then run one pinned job on it" sequence is refused. Enable the
+worker before running a job that must land on it."#)]
     Drain {
         /// Worker ID to drain
         worker: String,

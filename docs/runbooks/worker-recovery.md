@@ -524,8 +524,9 @@ rch fleet verify
 
 If a worker cannot be recovered:
 
-1. **Temporary (reversible):** drain so nothing routes to it — it rejoins on
-   `enable`:
+1. **Temporary (reversible):** drain so nothing routes to it — not even a job
+   that requests it by name (`RCH_WORKER`), which is refused — and it rejoins
+   on `enable`:
    ```bash
    rch workers drain <worker-id> -y     # or: rch fleet drain <worker-id>
    ```

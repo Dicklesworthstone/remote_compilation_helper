@@ -86,6 +86,11 @@ State model (operator-visible):
 - `HEALTHY`: accepting jobs
 - `DRAINING`: finishing active jobs, no new jobs
 - `DRAINED`: idle and not accepting jobs
+
+A drain refuses new jobs that name the worker too (`RCH_WORKER=<worker>`):
+they are refused with `RCH-I001`, not queued. "Drain, then run one pinned job
+on it" therefore cannot work; enable the worker before a job that must land
+on it.
 - `DISABLED`: explicitly offline from scheduler (**admin-disabled**; never probed)
 
 Daemon-side lifecycle on top of that:
