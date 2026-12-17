@@ -2392,63 +2392,108 @@ pub fn run_operation(action: OperationAction, ctx: &OutputContext) -> anyhow::Re
     if ctx.is_json() || ctx.is_toon() {
         ctx.json(&ApiResponse::ok("rabs operation show", &receipt))?;
     } else {
-        println!(
-            "operation {}: recorded={} events={} listed={} truncated={}",
+        use std::fmt::Write as _;
+        let mut report = String::new();
+        writeln!(
+            report,
+            "operation {}  recorded={} events={} listed={} truncated={}",
             receipt.operation_id,
             receipt.observed,
             receipt.total_events,
             receipt.events.len(),
             receipt.events_truncated
-        );
+        )?;
         if !receipt.observed {
-            println!(
-                "  no retained request history; absence does not establish whether execution occurred"
-            );
+            writeln!(
+                report,
+                "  No retained request history. Execution is unknown."
+            )?;
+        } else if receipt.events_truncated {
+            writeln!(
+                report,
+                "  Showing the earliest events. Later outcomes may be missing."
+            )?;
         }
         for event in &receipt.events {
-            println!(
-                "  seq={} {} outcome={:?} reason={:?}",
-                event.seq, event.phase, event.outcome, event.reason_code
-            );
-            println!(
-                "    action={:?} manifest={:?} worker={:?}",
-                event.action_key, event.manifest_key, event.worker_id
-            );
-            println!(
-                "    scheduler_wait_us={:?} compiler_skip_authorized={:?} materialization_succeeded={:?}",
-                event.scheduler_wait_us,
-                event.compiler_skip_authorized,
-                event.materialization_succeeded
-            );
+            writeln!(
+                report,
+                "  seq={} {} outcome={} reason={}",
+                event.seq,
+                event.phase,
+                event.outcome.as_deref().unwrap_or("unknown"),
+                event.reason_code.as_deref().unwrap_or("unknown")
+            )?;
+            writeln!(
+                report,
+                "    request={} build={} worker={}",
+                event.request_id.as_deref().unwrap_or("unknown"),
+                event.build_id.as_deref().unwrap_or("unknown"),
+                event.worker_id.as_deref().unwrap_or("unknown")
+            )?;
+            writeln!(
+                report,
+                "    action={} manifest={}",
+                event.action_key.as_deref().unwrap_or("unknown"),
+                event.manifest_key.as_deref().unwrap_or("unknown")
+            )?;
+            writeln!(
+                report,
+                "    scheduler_wait_us={} compiler_skip_authorized={} materialization_succeeded={}",
+                event
+                    .scheduler_wait_us
+                    .map_or_else(|| "unknown".into(), |n| n.to_string()),
+                event
+                    .compiler_skip_authorized
+                    .map_or_else(|| "unknown".into(), |b| b.to_string()),
+                event
+                    .materialization_succeeded
+                    .map_or_else(|| "unknown".into(), |b| b.to_string())
+            )?;
         }
-        println!(
-            "  current linked actions: total={} listed={} truncated={}",
+        writeln!(
+            report,
+            "  Current linked actions  total={} listed={} truncated={}",
             receipt.current_actions.total,
             receipt.current_actions.items.len(),
             receipt.current_actions.truncated
-        );
+        )?;
         for action in &receipt.current_actions.items {
-            println!("    {}: {}", action.action_key, action.code);
+            writeln!(report, "    {}  {}", action.action_key, action.code)?;
         }
-        println!(
-            "  current linked objects: total={} listed={} truncated={}",
+        writeln!(
+            report,
+            "  Current linked objects  total={} listed={} truncated={}",
             receipt.current_objects.total,
             receipt.current_objects.items.len(),
             receipt.current_objects.truncated
-        );
+        )?;
         for object in &receipt.current_objects.items {
-            println!(
-                "    {} size={:?} quarantined={} replicas={} children={}",
+            writeln!(
+                report,
+                "    {} size={} quarantined={} replicas={}/{} children={}/{}",
                 object.object_key,
-                object.logical_size,
+                object
+                    .logical_size
+                    .map_or_else(|| "unknown".into(), |s| s.to_string()),
                 object.quarantined,
+                object.locations.items.len(),
                 object.locations.total,
+                object.children.items.len(),
                 object.children.total
-            );
+            )?;
+            for location in &object.locations.items {
+                writeln!(
+                    report,
+                    "      replica {:?} encoding={:?} durable={} quarantined={}",
+                    location.store_path, location.encoding, location.durable, location.quarantined
+                )?;
+            }
+            for child in &object.children.items {
+                writeln!(report, "      child {child}")?;
+            }
         }
-        println!(
-            "  links describe current metadata for exact references in listed events; unknown historical facts remain unset"
-        );
+        report.push_str("  Links reflect current metadata for the listed events. Serving authorization was not evaluated.");
+        ctx.write_document(&report)?;
     }
     Ok(())
 }
@@ -3574,8 +3619,27 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn invoke_rabs(root: &Path, args: &[&str]) -> anyhow::Result<serde_json::Value> {
+        let output =
+            invoke_rabs_output(root, args, Some(crate::ui::context::OutputFormat::Json)).await?;
+        Ok(serde_json::from_str(&output)?)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn invoke_rabs_output(
+        root: &Path,
+        args: &[&str],
+        format: Option<crate::ui::context::OutputFormat>,
+    ) -> anyhow::Result<String> {
         use clap::Parser as _;
-        let mut argv = vec!["rch".to_owned(), "--json".to_owned(), "rabs".to_owned()];
+        let mut argv = vec!["rch".to_owned()];
+        if let Some(format) = format {
+            argv.extend([
+                "--json".to_owned(),
+                "--format".to_owned(),
+                format.to_string(),
+            ]);
+        }
+        argv.push("rabs".to_owned());
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
         argv.extend(["--cas-root".to_owned(), root.to_str().unwrap().to_owned()]);
         let cli = crate::Cli::try_parse_from(argv)?;
@@ -3583,7 +3647,9 @@ mod tests {
         let stderr = crate::ui::writer::SharedOutputBuffer::new();
         let ctx = std::sync::Arc::new(OutputContext::with_writers(
             crate::ui::context::OutputConfig {
-                json: true,
+                json: format.is_some(),
+                format: format.unwrap_or_default(),
+                color: crate::ui::context::ColorChoice::Never,
                 ..Default::default()
             },
             stdout.as_writer(false),
@@ -3605,7 +3671,7 @@ mod tests {
             })?;
         receiver.await??;
         assert!(stderr.to_string_lossy().is_empty());
-        Ok(serde_json::from_str(&stdout.to_string_lossy())?)
+        Ok(stdout.to_string_lossy())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3621,10 +3687,23 @@ mod tests {
         let id = "edge-request:authority:7";
         let key = format!("rabs.action-key.sha256.v1:{}", "ab".repeat(32));
         let mut store = test_index(root);
-        let admitted = OperationEventRecord::new(id, OperationPhase::Admitted);
+        let mut admitted = OperationEventRecord::new(id, OperationPhase::Admitted);
+        admitted.build_id = Some("build-7".to_owned());
+        admitted.request_id = Some("request-42".to_owned());
         record_operation_event(&mut store, 1, &admitted).unwrap();
+        let manifest = digest(81);
+        let child = digest(82);
+        let manifest_key = rabs_cas::metadata_store::digest_key(&manifest);
+        let child_key = rabs_cas::metadata_store::digest_key(&child);
+        store.record_object(&manifest, 123).unwrap();
+        store.record_object(&child, 11).unwrap();
+        store.add_object_edge(&manifest, &child, "output").unwrap();
+        store
+            .add_location(&manifest, "blobs/manifest", Some(1), "raw", true)
+            .unwrap();
         let mut terminal = OperationEventRecord::new(id, OperationPhase::Terminal);
         terminal.action_key = Some(key.clone());
+        terminal.manifest_key = Some(manifest_key.clone());
         terminal.outcome = Some("serve-failed".to_owned());
         terminal.compiler_skip_authorized = Some(false);
         terminal.materialization_succeeded = Some(false);
@@ -3662,6 +3741,39 @@ mod tests {
             key
         );
         assert_eq!(shown["data"]["serving_authorization_evaluated"], false);
+        let object = &shown["data"]["current_objects"]["items"][0];
+        assert_eq!(object["object_key"], manifest_key);
+        assert_eq!(
+            object["locations"]["items"][0]["store_path"],
+            "blobs/manifest"
+        );
+        assert_eq!(object["children"]["items"][0], child_key);
+        let args = ["operation", "show", id];
+        let toon = invoke_rabs_output(root, &args, Some(crate::ui::context::OutputFormat::Toon))
+            .await
+            .unwrap();
+        let decoded: serde_json::Value =
+            serde_json::from_str(&toon_rust::toon_to_json(&toon).unwrap()).unwrap();
+        for field in [
+            "operation_id",
+            "events",
+            "current_objects",
+            "events_truncated",
+        ] {
+            assert_eq!(decoded["data"][field], shown["data"][field], "{field}");
+        }
+        let plain = invoke_rabs_output(root, &args, None).await.unwrap();
+        for fact in [
+            "request=request-42 build=build-7 worker=unknown",
+            "request=unknown build=unknown worker=unknown",
+            "materialization_succeeded=false",
+            "replicas=1/1 children=1/1",
+            "replica \"blobs/manifest\" encoding=\"raw\" durable=true quarantined=false",
+            &manifest_key,
+            &child_key,
+        ] {
+            assert!(plain.contains(fact), "missing {fact} in {plain}");
+        }
         let limited = invoke_rabs(root, &["operation", "show", id, "--limit", "1"])
             .await
             .unwrap();
@@ -3669,11 +3781,38 @@ mod tests {
         assert_eq!(limited["data"]["events_truncated"], true);
         assert_eq!(limited["data"]["events"].as_array().unwrap().len(), 1);
         assert_eq!(limited["data"]["current_actions"]["total"], 0);
+        assert_eq!(limited["data"]["current_objects"]["total"], 0);
+        let clipped = invoke_rabs_output(root, &["operation", "show", id, "--limit", "1"], None)
+            .await
+            .unwrap();
+        assert!(clipped.contains("Showing the earliest events"));
+        assert!(!clipped.contains("blobs/manifest"));
+        assert!(!clipped.contains(&child_key));
         let unknown = invoke_rabs(root, &["operation", "show", "never-recorded"])
             .await
             .unwrap();
         assert_eq!(unknown["data"]["observed"], false);
         assert_eq!(unknown["data"]["total_events"], 0);
+        let (output, closed) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(closed);
+        let ctx = OutputContext::with_writers(
+            crate::ui::context::OutputConfig {
+                force_mode: Some(crate::ui::context::OutputMode::Plain),
+                ..Default::default()
+            },
+            crate::ui::OutputWriter::new(output, false),
+            crate::ui::writer::SharedOutputBuffer::new().as_writer(false),
+        );
+        let error = run_operation(
+            OperationAction::Show {
+                id: id.into(),
+                cas_root: Some(root.into()),
+                limit: 64,
+            },
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(crate::output_delivery_failed(&error));
         let action = invoke_rabs(root, &["action", "show", &key]).await.unwrap();
         assert_eq!(action["command"], "rabs action show");
         assert_eq!(action["data"]["action_key"], key);

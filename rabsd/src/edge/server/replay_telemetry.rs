@@ -236,45 +236,80 @@ fn protocol_code(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn observed_digest(value: &Value, field: &str, domain: &str) -> Option<String> {
-    let key = value.get(field)?.as_str()?;
-    let (observed_domain, hex) = key.rsplit_once(':')?;
-    (observed_domain == domain
-        && hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then(|| key.to_owned())
+const TERMINAL_IDENTITY_MISMATCH: &str = "terminal-identity-mismatch";
+
+// An omitted key can refer to an earlier offer. An invalid key cannot.
+fn valid_reply_identity(value: &Value) -> bool {
+    [
+        ("action_key", "rabs.action-key.sha256.v1"),
+        ("manifest_key", "rabs.object.sha256.v1"),
+    ]
+    .into_iter()
+    .all(|(field, domain)| {
+        value.get(field).is_none_or(|key| {
+            key.as_str()
+                .and_then(|key| key.rsplit_once(':'))
+                .is_some_and(|(observed, hex)| {
+                    observed == domain
+                        && hex.len() == 64
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+        })
+    })
+}
+
+fn complete_reply_identity(value: &Value) -> bool {
+    value.get("action_key").is_some()
+        && value.get("manifest_key").is_some()
+        && valid_reply_identity(value)
+}
+
+fn hit_delivery_confirmed(value: &Value) -> bool {
+    // Both installers return the action. Only metadata delivery repeats
+    // the manifest, which is already bound to the preliminary offer.
+    value["kind"] == "rustc-decision"
+        && value["decision"] == "served"
+        && value["compiler_skip_authorized"] == true
+        && value.get("action_key").is_some()
+        && valid_reply_identity(value)
+}
+
+fn remote_delivery_confirmed(value: &Value) -> bool {
+    value["kind"] == "rustc-decision"
+        && value["decision"] == "remote-complete"
+        && value["remote_protocol"] == 1
+        && value["writer_returned"] == true
+        && value["compiler_skip_authorized"] == true
+        && complete_reply_identity(value)
 }
 
 fn observe_reply(record: &mut OperationEventRecord, reply: &str, terminal: bool) {
     let Ok(value) = serde_json::from_str::<Value>(reply) else {
         return;
     };
-    let action = observed_digest(&value, "action_key", "rabs.action-key.sha256.v1");
-    let manifest = observed_digest(&value, "manifest_key", "rabs.object.sha256.v1");
-    if action.as_ref().is_some_and(|key| {
-        record
-            .action_key
-            .as_ref()
-            .is_some_and(|recorded| recorded != key)
-    }) || manifest.as_ref().is_some_and(|key| {
-        record
-            .manifest_key
-            .as_ref()
-            .is_some_and(|recorded| recorded != key)
-    }) {
+    let action = value.get("action_key").and_then(Value::as_str);
+    let manifest = value.get("manifest_key").and_then(Value::as_str);
+    if !valid_reply_identity(&value)
+        || action
+            .zip(record.action_key.as_deref())
+            .is_some_and(|(a, b)| a != b)
+        || manifest
+            .zip(record.manifest_key.as_deref())
+            .is_some_and(|(a, b)| a != b)
+    {
         record.outcome = Some("unknown".to_owned());
-        record.reason_code = Some("terminal-identity-mismatch".to_owned());
+        record.reason_code = Some(TERMINAL_IDENTITY_MISMATCH.to_owned());
         record.compiler_skip_authorized = None;
         record.materialization_succeeded = None;
         return;
     }
-    if action.is_some() {
-        record.action_key = action;
+    if let Some(action) = action {
+        record.action_key = Some(action.to_owned());
     }
-    if manifest.is_some() {
-        record.manifest_key = manifest;
+    if let Some(manifest) = manifest {
+        record.manifest_key = Some(manifest.to_owned());
     }
     let code = value
         .get("outcome")
@@ -296,7 +331,13 @@ fn observe_reply(record: &mut OperationEventRecord, reply: &str, terminal: bool)
         .and_then(Value::as_bool);
     if terminal {
         record.materialization_succeeded = match code {
-            Some("served" | "remote-complete") => Some(true),
+            Some("served") if hit_delivery_confirmed(&value) => Some(true),
+            Some("remote-complete") if remote_delivery_confirmed(&value) => Some(true),
+            Some("remote-complete" | "served") => {
+                record.outcome = Some("unknown".to_owned());
+                record.compiler_skip_authorized = None;
+                None
+            }
             Some("serve-failed") => Some(false),
             // A remote failure can precede the installer entirely. Do not
             // turn a settled compiler or connection failure into delivery.
@@ -430,10 +471,17 @@ impl EdgeReplayTelemetry {
 
     fn record_action_for(
         &self,
-        outcome: TerminalActionOutcome,
+        mut outcome: TerminalActionOutcome,
         operation: Option<&OperationEventRecord>,
         history_recorded: bool,
     ) {
+        if operation.and_then(|record| record.reason_code.as_deref())
+            == Some(TERMINAL_IDENTITY_MISMATCH)
+        {
+            outcome.disposition = TerminalActionDisposition::Unknown;
+            outcome.publication_committed = false;
+            outcome.materialization_failed = false;
+        }
         let now_us = self.monotonic_us();
         let mut state = self
             .state
@@ -672,58 +720,22 @@ pub(super) fn classify_hit_install_outcome(
     reply: Option<&str>,
     scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
-    let Some(text) = reply else {
-        return TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: true,
-            materialization_failed: true,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        };
-    };
-    let parsed = serde_json::from_str::<Value>(text).ok();
-    let decision = parsed
-        .as_ref()
-        .and_then(|v| v.get("decision"))
-        .and_then(Value::as_str);
-    let skip_ok = parsed
-        .as_ref()
-        .and_then(|v| v.get("compiler_skip_authorized"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    match decision {
-        Some("served") if skip_ok => TerminalActionOutcome::from_delivery(
-            action_class,
-            true,
-            false,
-            true,
-            false,
-            false,
-            false,
-            scheduler_wait_us,
-        ),
-        Some("serve-failed" | "remote-failed") => TerminalActionOutcome::from_delivery(
-            action_class,
-            true,
-            true,
-            false,
-            false,
-            true,
-            false,
-            scheduler_wait_us,
-        ),
-        _ => TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: true,
-            materialization_failed: true,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        },
-    }
+    let parsed = reply.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    // A disconnected subscriber leaves installation unknown. Only the
+    // installer's explicit failure proves a failed materialization.
+    let failed = parsed.as_ref().is_some_and(|v| {
+        v["kind"] == "rustc-decision" && v["decision"] == "serve-failed" && valid_reply_identity(v)
+    });
+    TerminalActionOutcome::from_delivery(
+        action_class,
+        true,
+        failed,
+        parsed.as_ref().is_some_and(hit_delivery_confirmed),
+        false,
+        failed,
+        false,
+        scheduler_wait_us,
+    )
 }
 
 /// Classify a terminal reply from `complete_on_lane` (or `None` on lost completion).
@@ -732,42 +744,26 @@ pub(super) fn classify_execute_completion_outcome(
     reply: Option<&str>,
     scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
-    let Some(text) = reply else {
-        return TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: false,
-            materialization_failed: false,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        };
-    };
-    let parsed = serde_json::from_str::<Value>(text).ok();
+    let parsed = reply.and_then(|text| serde_json::from_str::<Value>(text).ok());
     let outcome = parsed
         .as_ref()
+        .filter(|v| v["kind"] == "rustc-completion" && complete_reply_identity(v))
         .and_then(|v| v.get("outcome"))
         .and_then(Value::as_str);
-    let committed = matches!(outcome, Some("committed" | "verified"));
-    if outcome == Some("unconfirmed") {
-        return TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: false,
-            materialization_failed: false,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        };
-    }
+    // A malformed completion and a rejected capture both reach this lane.
+    // Only the post-capture reply binds the attempt to the exact output.
+    let executed = matches!(
+        outcome,
+        Some("committed" | "verified" | "quarantined" | "refused" | "not-published")
+    );
     TerminalActionOutcome::from_delivery(
         action_class,
         false,
         false,
         false,
-        true,
+        executed,
         false,
-        committed,
+        matches!(outcome, Some("committed" | "verified")),
         scheduler_wait_us,
     )
 }
@@ -778,53 +774,25 @@ pub(super) fn classify_remote_execution_outcome(
     reply: Option<&str>,
     scheduler_wait_us: Option<u64>,
 ) -> TerminalActionOutcome {
-    let Some(text) = reply else {
-        return TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: false,
-            materialization_failed: false,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        };
-    };
-    let parsed = serde_json::from_str::<Value>(text).ok();
-    let decision = parsed
-        .as_ref()
-        .and_then(|v| v.get("decision"))
-        .and_then(Value::as_str);
-    match decision {
-        Some("served") => TerminalActionOutcome::from_delivery(
-            action_class,
-            false,
-            false,
-            false,
-            true,
-            false,
-            true,
-            scheduler_wait_us,
-        ),
-        Some("remote-failed" | "serve-failed") => TerminalActionOutcome::from_delivery(
-            action_class,
-            false,
-            true,
-            false,
-            true,
-            false,
-            false,
-            scheduler_wait_us,
-        ),
-        _ => TerminalActionOutcome {
-            action_class,
-            disposition: TerminalActionDisposition::Unknown,
-            preliminary_hit: false,
-            materialization_failed: false,
-            compiler_skip_authorized: false,
-            publication_committed: false,
-            scheduler_wait_us,
-        },
-    }
+    let parsed = reply.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    // Both remote owners and shared subscribers receive remote-complete.
+    // It proves a remote result, not a local hit or a new publication.
+    // Even execution_finished=true on a failure can mean the execution
+    // lane refused to start work. It only settles ownership.
+    TerminalActionOutcome::from_delivery(
+        action_class,
+        false,
+        false,
+        false,
+        parsed.as_ref().is_some_and(remote_delivery_confirmed),
+        parsed.as_ref().is_some_and(|v| {
+            v["kind"] == "rustc-decision"
+                && v["decision"] == "pass-through"
+                && v["reason"] == "edge-capacity"
+        }),
+        false,
+        scheduler_wait_us,
+    )
 }
 
 #[test]
@@ -1019,7 +987,158 @@ mod operation_history_tests {
             r#"{"decision":"remote-complete","compiler_skip_authorized":true}"#,
             true,
         );
+        assert_eq!(record.materialization_succeeded, None);
+        let complete = json!({
+            "kind": "rustc-decision", "decision": "remote-complete",
+            "remote_protocol": 1, "compiler_skip_authorized": true, "writer_returned": true,
+            "action_key": action('a'), "manifest_key": manifest('b'),
+        });
+        observe_reply(&mut record, &complete.to_string(), true);
         assert_eq!(record.materialization_succeeded, Some(true));
+        for (field, invalid) in [
+            ("writer_returned", json!(false)),
+            ("compiler_skip_authorized", json!(false)),
+            ("remote_protocol", json!(2)),
+            ("decision", json!("served")),
+            ("manifest_key", json!(null)),
+        ] {
+            let mut reply = complete.clone();
+            reply[field] = invalid;
+            let outcome = classify_remote_execution_outcome(
+                ActionClass::RustcDependencyCompile,
+                Some(&reply.to_string()),
+                None,
+            );
+            assert_eq!(
+                outcome.disposition,
+                TerminalActionDisposition::Unknown,
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_needs_captured_outputs_to_credit_local_execution() {
+        let classify = |reply: Option<&str>| {
+            classify_execute_completion_outcome(ActionClass::RustcDependencyCompile, reply, Some(9))
+        };
+        for reply in [
+            None,
+            Some("truncated"),
+            Some(r#"{"kind":"rustc-completion","outcome":"not-published"}"#),
+            Some(r#"{"kind":"rustc-completion","outcome":"verified"}"#),
+        ] {
+            let outcome = classify(reply);
+            assert_eq!(outcome.disposition, TerminalActionDisposition::Unknown);
+            assert!(!outcome.publication_committed);
+            assert_eq!(outcome.scheduler_wait_us, Some(9));
+        }
+        for (code, published) in [
+            ("committed", true),
+            ("verified", true),
+            ("quarantined", false),
+            ("not-published", false),
+            ("refused", false),
+        ] {
+            let reply = json!({
+                "kind": "rustc-completion", "outcome": code,
+                "action_key": action('a'), "manifest_key": manifest('b'),
+            });
+            let outcome = classify(Some(&reply.to_string()));
+            assert_eq!(outcome.disposition, TerminalActionDisposition::Executed);
+            assert_eq!(outcome.publication_committed, published);
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_hit_proves_a_skip_and_only_a_refusal_proves_failure() {
+        let telemetry = EdgeReplayTelemetry::new();
+        let served = json!({
+            "kind": "rustc-decision", "decision": "served",
+            "action_key": action('a'), "compiler_skip_authorized": true,
+        });
+        for reply in [
+            Some(served.to_string()),
+            Some(json!({
+                "kind": "rustc-decision", "decision": "serve-failed",
+                "action_key": action('a'), "compiler_skip_authorized": false,
+            }).to_string()),
+            Some(json!({
+                "kind": "rustc-decision", "decision": "served", "compiler_skip_authorized": true,
+            }).to_string()),
+            Some(json!({
+                "decision": "served", "action_key": action('a'), "compiler_skip_authorized": true,
+            }).to_string()),
+            Some("truncated".to_owned()),
+            None,
+        ] {
+            let mut record = observation();
+            record.action_key = Some(action('a'));
+            record.manifest_key = Some(manifest('b'));
+            if let Some(frame) = &reply {
+                observe_reply(&mut record, frame, true);
+            }
+            let outcome = classify_hit_install_outcome(
+                ActionClass::RustcDependencyCompile, reply.as_deref(), None,
+            );
+            assert_eq!(record.manifest_key, Some(manifest('b')));
+            assert_eq!(record.materialization_succeeded, match outcome.disposition {
+                TerminalActionDisposition::Served => Some(true),
+                TerminalActionDisposition::Refused => Some(false),
+                _ => None,
+            });
+            telemetry.record_action_for(outcome, Some(&record), true);
+        }
+        let summary = &telemetry.snapshot_json(0)["window_summary"];
+        assert_eq!(summary["preliminary_hits_offered"], 6);
+        assert_eq!(summary["compiler_skips_proven"], 1);
+        assert_eq!(summary["preliminary_hits_failed_materialization"], 1);
+        assert_eq!(summary["unknown"], 4);
+    }
+
+    #[test]
+    fn invalid_or_conflicting_identities_cannot_certify_an_offered_hit() {
+        let telemetry = EdgeReplayTelemetry::new();
+        for (field, key) in [
+            ("manifest_key", json!("private/untyped")),
+            ("manifest_key", json!(action('b'))),
+            ("action_key", json!(action('d'))),
+            ("action_key", json!(action('A'))),
+            ("action_key", json!(null)),
+        ] {
+            let mut record = observation();
+            record.action_key = Some(action('a'));
+            record.manifest_key = Some(manifest('b'));
+            let mut frame = json!({
+                "kind": "rustc-decision", "decision": "served", "compiler_skip_authorized": true,
+                "action_key": action('a'), "manifest_key": manifest('b'),
+            });
+            frame[field] = key;
+            let reply = frame.to_string();
+            observe_reply(&mut record, &reply, true);
+            assert_eq!(record.outcome.as_deref(), Some("unknown"));
+            assert_eq!(record.action_key, Some(action('a')));
+            assert_eq!(record.manifest_key, Some(manifest('b')));
+            assert_eq!(record.materialization_succeeded, None);
+            assert_eq!(record.compiler_skip_authorized, None);
+            telemetry.record_action_for(
+                classify_hit_install_outcome(
+                    ActionClass::RustcDependencyCompile,
+                    Some(&reply),
+                    None,
+                ),
+                Some(&record),
+                true,
+            );
+        }
+        let snapshot = telemetry.snapshot_json(0);
+        assert_eq!(snapshot["window_summary"]["unknown"], 5);
+        assert_eq!(
+            snapshot["window_summary"]["preliminary_hits_failed_materialization"],
+            0
+        );
+        assert_eq!(snapshot["counters"]["compiler_skips_proven"], 0);
+        assert!(!snapshot.to_string().contains("private/untyped"));
     }
 
     #[test]

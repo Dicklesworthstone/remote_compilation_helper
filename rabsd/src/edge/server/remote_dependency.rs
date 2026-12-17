@@ -291,6 +291,15 @@ fn bind_installed_manifest(reply: String, manifest: &str) -> String {
     }
 }
 
+fn completed_reply(key: &str, stderr: &str) -> String {
+    json!({
+        "kind":"rustc-decision", "decision":"remote-complete", "remote_protocol":1,
+        "action_key":key, "stderr_hex":stderr, "writer_returned":true,
+        "compiler_skip_authorized":true,
+    })
+    .to_string()
+}
+
 fn installed_reply(live: Arc<LiveEdge>, key: &str, result: InstallResult) -> String {
     match result {
         InstallResult::Served {
@@ -313,12 +322,7 @@ fn installed_reply(live: Arc<LiveEdge>, key: &str, result: InstallResult) -> Str
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
-            json!({
-                "kind":"rustc-decision", "decision":"remote-complete", "remote_protocol":1,
-                "action_key":key, "stderr_hex":stderr, "writer_returned":true,
-                "compiler_skip_authorized":true,
-            })
-            .to_string()
+            completed_reply(key, &stderr)
         }
         InstallResult::Declined(reason) | InstallResult::Fault(reason) => {
             super::log_line(
@@ -355,6 +359,44 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
+
+    #[test]
+    fn replay_recognizes_the_installer_reply_without_claiming_a_hit_or_publication() {
+        use super::super::replay_telemetry::{
+            EdgeReplayTelemetry, classify_remote_execution_outcome,
+        };
+        use rabs_protocol::descriptor::ActionClass;
+
+        let key = format!("rabs.action-key.sha256.v1:{}", "ab".repeat(32));
+        let manifest = format!("rabs.object.sha256.v1:{}", "cd".repeat(32));
+        let reply = bind_installed_manifest(completed_reply(&key, "ff"), &manifest);
+        let telemetry = EdgeReplayTelemetry::new();
+        for frame in [
+            reply,
+            failure(&key, "declined before launch", true),
+            failure(&key, "lost connection", false),
+            backpressure::capacity_reply(true, "remote-execution"),
+        ] {
+            telemetry.record_action(classify_remote_execution_outcome(
+                ActionClass::RustcDependencyCompile,
+                Some(&frame),
+                Some(71),
+            ));
+        }
+        let snapshot = telemetry.snapshot_json(0);
+        let events = &snapshot["action_events"];
+        assert_eq!(events[0]["disposition"], "executed");
+        assert_eq!(events[0]["scheduler_wait_us"], 71);
+        assert_eq!(events[1]["disposition"], "unknown");
+        assert_eq!(events[2]["disposition"], "unknown");
+        assert_eq!(events[3]["disposition"], "refused");
+        let summary = &snapshot["window_summary"];
+        assert_eq!(summary["eligible_total"], 4);
+        assert_eq!(summary["executed"], 1);
+        assert_eq!(summary["served"], 0);
+        assert_eq!(summary["compiler_skips_proven"], 0);
+        assert_eq!(summary["publications_committed"], 0);
+    }
 
     #[derive(Clone, Copy)]
     enum InstallationPeerAction {

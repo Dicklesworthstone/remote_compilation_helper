@@ -257,7 +257,7 @@ pub struct OutputContext {
     stdout: OutputWriter,
     /// Thread-safe stderr writer.
     stderr: OutputWriter,
-    /// Once a partial machine document escapes, no later write can repair it.
+    /// Once a partial document escapes, no later write can repair it.
     delivery_failure: std::sync::OnceLock<std::io::ErrorKind>,
 }
 
@@ -651,7 +651,7 @@ impl OutputContext {
             .map(|kind| OutputError::Delivery((*kind).into()))
     }
 
-    fn write_document(&self, output: &str) -> Result<(), OutputError> {
+    pub(crate) fn write_document(&self, output: &str) -> Result<(), OutputError> {
         if let Some(error) = self.delivery_failure() {
             return Err(error);
         }

@@ -1201,6 +1201,24 @@ pins. `telemetry` reports durable state. For a particular object, use
 is quarantined, `rch rabs quarantine inspect location STORE_PATH` explains
 that copy's status. Pass the same `--cas-root` to both commands.
 
+When the daemon returns an `operation_id`, inspect that exact request on
+the same store. Use the complete keys from its events to follow the action
+and output manifest.
+
+```bash
+rch rabs operation show "$operation_id"
+rch --json rabs operation show "$operation_id" --limit 256
+rch rabs action show "$action_key"
+rch rabs object stat "$manifest_key"
+rch rabs object verify "$manifest_key"
+```
+
+The report starts with the earliest retained events. If it is truncated,
+a terminal result may be outside the window. Replica paths, quarantine flags
+and child objects describe the store at inspection time. Missing historical
+fields stay unknown. A remote completion indicates a remote execution result.
+Only a delivered cache hit counts as a proven compiler skip in replay.
+
 For a release decision, compare the live coordinator's standing with the
 verdict for **that coordinator's build**. Without `--build` the inspection
 defaults to the identity derived by the inspecting CLI. Use the same
