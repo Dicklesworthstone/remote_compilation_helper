@@ -779,23 +779,12 @@ impl HealthMonitor {
                 );
             }
 
-            // Circuit breaker opened notification
-            if previous_circuit_state != CircuitState::Open
-                && new_circuit_state == CircuitState::Open
-            {
-                alert_mgr.handle_circuit_open(&worker_id);
-            }
-
-            // Circuit breaker closing notification (bd-3ogaz):
-            // mark the open-alert as cleared so UIs can grey it
-            // out and auto-evict it after the retention window.
-            // Without this, a transient circuit-open warning
-            // persists on `rch status` long after recovery.
-            if previous_circuit_state == CircuitState::Open
-                && new_circuit_state != CircuitState::Open
-            {
-                alert_mgr.handle_circuit_closed(&worker_id);
-            }
+            notify_circuit_alert(
+                alert_mgr,
+                &worker_id,
+                previous_circuit_state,
+                new_circuit_state,
+            );
         }
         let consecutive_failures = health.circuit_stats().consecutive_failures();
         drop(states);
@@ -1226,6 +1215,33 @@ struct HealthProbeError {
     retryable: bool,
     stage: ProbeStage,
     registry_storage_pressure: Option<RegistryStoragePressure>,
+}
+
+/// Raise or clear a worker's circuit-open alert from the circuit state a
+/// probe ended with.
+///
+/// The alert is raised when this probe opened the circuit. It is cleared
+/// whenever the circuit is no longer open, whatever it was when the probe
+/// started (bd-3ogaz, GH #163): the authoritative circuit also leaves `Open`
+/// outside this loop (the cooldown moves it to half-open on its own, and a
+/// successful build closes it), so waiting to see `Open` -> not `Open` here
+/// left "Circuit opened" on `rch status` for a worker that was healthy and
+/// being selected. Clearing is idempotent.
+fn notify_circuit_alert(
+    alert_mgr: &AlertManager,
+    worker_id: &str,
+    previous: CircuitState,
+    new: CircuitState,
+) {
+    if new == CircuitState::Open {
+        if previous != CircuitState::Open {
+            alert_mgr.handle_circuit_open(worker_id);
+        }
+    } else {
+        // Marks the alert cleared so UIs grey it out and evict it after the
+        // retention window.
+        alert_mgr.handle_circuit_closed(worker_id);
+    }
 }
 
 async fn record_probe_circuit_outcome(
@@ -3699,6 +3715,42 @@ mod tests {
 
         // Verify panel is attached
         assert!(monitor.status_panel.is_some());
+    }
+
+    #[test]
+    fn circuit_alert_clears_when_the_circuit_left_open_elsewhere_gh163() {
+        let _guard = test_guard!();
+        let manager = AlertManager::new(crate::alerts::AlertConfig::default());
+        let states = |manager: &AlertManager| {
+            manager
+                .active_alerts()
+                .iter()
+                .map(|alert| alert.state.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // This probe opened the circuit.
+        notify_circuit_alert(&manager, "w1", CircuitState::Closed, CircuitState::Open);
+        assert_eq!(states(&manager), ["active"]);
+        // Still open: nothing changes.
+        notify_circuit_alert(&manager, "w1", CircuitState::Open, CircuitState::Open);
+        assert_eq!(states(&manager), ["active"]);
+
+        // The cooldown moved it to half-open and a build closed it between
+        // probes, so this probe never saw it open. The alert still clears.
+        notify_circuit_alert(&manager, "w1", CircuitState::HalfOpen, CircuitState::Closed);
+        assert_eq!(states(&manager), ["cleared_pending_clean"]);
+
+        // Reopened from half-open: the same incident is active again.
+        notify_circuit_alert(&manager, "w1", CircuitState::HalfOpen, CircuitState::Open);
+        assert_eq!(states(&manager), ["active"]);
+        // Closed before the probe started.
+        notify_circuit_alert(&manager, "w1", CircuitState::Closed, CircuitState::Closed);
+        assert_eq!(states(&manager), ["cleared_pending_clean"]);
+
+        // A worker that never opened gets no alert.
+        notify_circuit_alert(&manager, "w2", CircuitState::Closed, CircuitState::HalfOpen);
+        assert_eq!(manager.active_alerts().len(), 1);
     }
 
     #[test]
