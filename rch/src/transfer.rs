@@ -7099,13 +7099,21 @@ fi
             "disk supervisor did not publish a complete receipt; execution cannot be replayed",
             true,
         )));
+        let unwritable = escape(Cow::Owned(self.disk_failure_line(
+            "worker could not write this attempt's disk receipt (temporary storage full or over quota); nothing was started",
+            false,
+        )));
         // Claim this exact attempt before creating any process. Noclobber also
-        // prevents a reused pipeline/nonce from replaying an older receipt.
+        // prevents a reused pipeline/nonce from replaying an older receipt, so
+        // a failed create stays started:true. Once this attempt has created the
+        // file, a failed marker write (a full or over-quota /tmp, hz2
+        // 2026-12-16) precedes every process: refuse it as not started.
         // The outer shell survives group termination and forwards diagnostics
         // after noisy workload stderr can no longer delay stopping writers.
         format!(
             "mkdir -p {directory} && {{ \
-if ! (umask 077; set -C; printf '%s\\n' {marker} > {receipt}); then printf '\\n%s\\n' {fallback} >&2; exit 120; fi; \
+if ! (umask 077; set -C; : > {receipt}); then printf '\\n%s\\n' {fallback} >&2; exit 120; fi; \
+if ! (printf '%s\\n' {marker} >> {receipt}); then printf '\\n%s\\n' {unwritable} >&2; exit 120; fi; \
 if ( {execution} ); then __rch_disk_status=0; else __rch_disk_status=$?; fi; \
 if [ -f {receipt} ] && [ ! -L {receipt} ] && [ \"$(wc -c < {receipt})\" -le 8192 ] && \
 {{ grep -F -q -- {failure_prefix} {receipt} || grep -F -q -- {usage_prefix} {receipt} || grep -F -q -- {cpu_prefix} {receipt}; }}; then \
@@ -15911,6 +15919,79 @@ Number of files transferred: 42
             .unwrap();
         assert!(!refusal.started, "{error:#}");
         assert!(result.stderr.contains("script-fd-v1 support"));
+    }
+
+    /// bd-94p7t: hz2's over-quota /tmp let the receipt be created but not
+    /// written. That attempt never started, so it must be a retryable
+    /// started:false refusal. A receipt that already existed (a reused nonce)
+    /// still proves nothing about an earlier attempt and stays started:true.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unwritable_disk_receipt_refuses_before_start_but_a_reused_one_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let pipeline = disk_budget_test_pipeline(root.path(), None, 20);
+        let receipt = PathBuf::from(pipeline.remote_disk_receipt_path().unwrap());
+        let run_dir = receipt.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let artifact = root.path().join("payload-started");
+        let script = root.path().join("command.sh");
+        std::fs::write(
+            &script,
+            pipeline.with_disk_receipt_replay(format!(
+                "printf started > {}",
+                escape(artifact.to_string_lossy())
+            )),
+        )
+        .unwrap();
+        async fn run(script: &Path, home: &Path) -> CommandResult {
+            let output = Command::new("sh")
+                .arg(script)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", home)
+                .output()
+                .await
+                .unwrap();
+            assert_eq!(output.status.code(), Some(120), "{output:?}");
+            CommandResult {
+                exit_code: 120,
+                stdout: String::from_utf8(output.stdout).unwrap(),
+                stderr: String::from_utf8(output.stderr).unwrap(),
+                duration_ms: 0,
+            }
+        }
+
+        // Noclobber opens an existing non-regular file, so creation succeeds
+        // and every write fails with ENOSPC, as on hz2.
+        std::os::unix::fs::symlink("/dev/full", &receipt).unwrap();
+        let result = run(&script, root.path()).await;
+        assert!(!artifact.exists(), "the workload ran: {result:?}");
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let refusal = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert!(!refusal.started, "{error:#}");
+        assert_eq!(refusal.reason, "monitor_unavailable");
+        assert_eq!(refusal.growth_bytes, 0);
+        assert!(!refusal.is_missing_receipt_fallback(), "{error:#}");
+        assert!(refusal.detail.contains("nothing was started"), "{error:#}");
+
+        std::fs::remove_file(&receipt).unwrap();
+        std::fs::write(&receipt, "older attempt\n").unwrap();
+        let result = run(&script, root.path()).await;
+        assert!(!artifact.exists(), "the workload ran: {result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&receipt).unwrap(),
+            "older attempt\n"
+        );
+        let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+        let fallback = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert!(fallback.started, "{error:#}");
+        assert!(fallback.is_missing_receipt_fallback(), "{error:#}");
+
+        std::fs::remove_dir_all(&run_dir).unwrap();
     }
 
     #[test]
