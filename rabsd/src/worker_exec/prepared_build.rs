@@ -9,6 +9,7 @@ use super::{
     run_tls_operation, run_tls_operation_inner,
 };
 use crate::prepared_jobs::ClientDeadline;
+use rabs_cas::daemon_paths::state_directory;
 use rabsd::coord::delivery_recovery::{InstalledOutputs, install_delivery_outputs};
 use rabsd::coord::prepared_operation::DiagnosticSnapshot;
 use rabsd::coord::secure_worker_delivery::{PinnedWorkerAdmission, parse_worker_pin};
@@ -311,7 +312,7 @@ impl PreparedBuild<'_> {
         &self,
         source: &str,
         specification: &str,
-        state: &Path,
+        state: Option<&Path>,
         live_stderr: bool,
     ) -> io::Result<Option<ReservedWorkerAdmission>> {
         self.validate_preparation(source)?;
@@ -341,9 +342,13 @@ impl PreparedBuild<'_> {
                 let pin = self.pin.ok_or_else(|| {
                     invalid("request allocation requires combined pinned TLS preparation")
                 })?;
-                self.validate_allocation_state(state, source, specification)?;
+                let state = match state {
+                    Some(path) => path.to_owned(),
+                    None => state_directory()?,
+                };
+                self.validate_allocation_state(&state, source, specification)?;
                 let allocation =
-                    ReservedWorkerAdmission::open(state, self.worker, parse_worker_pin(pin)?)?;
+                    ReservedWorkerAdmission::open(&state, self.worker, parse_worker_pin(pin)?)?;
                 specification["request_id"] = json!(allocation.request_id);
                 reserved = Some(allocation);
                 Ok(())
@@ -873,12 +878,7 @@ fn run(args: &[String], tls: bool) -> i32 {
         resume_from,
     };
     let reserved = if let Some((source, specification)) = preparation {
-        match build.prepare_from(
-            source,
-            specification,
-            &super::worker_admission_state(),
-            live_stderr,
-        ) {
+        match build.prepare_from(source, specification, None, live_stderr) {
             Ok(reserved) => reserved,
             Err(error) => {
                 crate::prepared_jobs::report_client_error(
@@ -959,7 +959,7 @@ pub fn execute_prepared_operation(
     let reserved = if claim.needs_request_allocation() {
         let mut allocate = || -> io::Result<ReservedWorkerAdmission> {
             let spec = claim.spec();
-            let state = super::worker_admission_state();
+            let state = state_directory()?;
             let build = PreparedBuild {
                 address: &spec.address,
                 worker: &spec.worker,
@@ -1888,7 +1888,7 @@ mod tests {
             .prepare_from(
                 source.to_str().unwrap(),
                 specification.to_str().unwrap(),
-                &state,
+                Some(&state),
                 true,
             )
             .unwrap_err();
@@ -1935,7 +1935,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     specification.to_str().unwrap(),
-                    &root.join("state"),
+                    Some(&root.join("state")),
                     false,
                 )
                 .unwrap()
@@ -1958,7 +1958,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     specification.to_str().unwrap(),
-                    &root.join("state"),
+                    Some(&root.join("state")),
                     false,
                 )
                 .is_err()
@@ -1987,7 +1987,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     specification.to_str().unwrap(),
-                    &root.join("state"),
+                    Some(&root.join("state")),
                     false,
                 )
                 .unwrap_err();
@@ -2022,7 +2022,7 @@ mod tests {
                     .prepare_from(
                         missing.to_str().unwrap(),
                         "not-read.json",
-                        &root.join("state"),
+                        Some(&root.join("state")),
                         false,
                     )
                     .is_err()
@@ -2049,7 +2049,7 @@ mod tests {
             .prepare_from(
                 source.to_str().unwrap(),
                 specification.to_str().unwrap(),
-                &root.join("state"),
+                Some(&root.join("state")),
                 false,
             )
             .unwrap_err();
@@ -2077,7 +2077,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     specification.to_str().unwrap(),
-                    &root.join("state"),
+                    Some(&root.join("state")),
                     false,
                 )
                 .is_err()
@@ -2360,7 +2360,7 @@ mod tests {
             .prepare_from(
                 source.to_str().unwrap(),
                 spec.to_str().unwrap(),
-                &state,
+                Some(&state),
                 false,
             )
             .unwrap()
@@ -2409,7 +2409,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     spec.to_str().unwrap(),
-                    &state,
+                    Some(&state),
                     false,
                 )
                 .unwrap()
@@ -2448,7 +2448,7 @@ mod tests {
             .prepare_from(
                 source.to_str().unwrap(),
                 spec.to_str().unwrap(),
-                &state,
+                Some(&state),
                 false,
             )
             .unwrap()
@@ -2505,7 +2505,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     spec.to_str().unwrap(),
-                    &state,
+                    Some(&state),
                     false
                 )
                 .is_err()
@@ -2570,7 +2570,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     spec.to_str().unwrap(),
-                    &state,
+                    Some(&state),
                     false
                 )
                 .is_err()
@@ -2611,7 +2611,7 @@ mod tests {
                 .prepare_from(
                     source.to_str().unwrap(),
                     spec.to_str().unwrap(),
-                    &state,
+                    Some(&state),
                     false
                 )
                 .unwrap()
@@ -2681,7 +2681,7 @@ mod tests {
                     .prepare_from(
                         source.to_str().unwrap(),
                         spec.to_str().unwrap(),
-                        &state,
+                        Some(&state),
                         false
                     )
                     .is_err()
@@ -2700,7 +2700,7 @@ mod tests {
                     .prepare_from(
                         source.to_str().unwrap(),
                         spec.to_str().unwrap(),
-                        &alias,
+                        Some(&alias),
                         false
                     )
                     .is_err()

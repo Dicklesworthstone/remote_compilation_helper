@@ -364,31 +364,39 @@ const fn mode_str(mode: GcMode) -> &'static str {
 /// `~/.cache/rch/rabs-state/cas` (mirrors rabsd's boot layout).
 ///
 /// # Errors
-/// Only environmental oddities (unreadable HOME fallback is `/tmp`).
+/// Refuses an empty flag or an ambiguous implicit state directory.
 pub fn resolve_cas_root(flag: Option<&Path>) -> anyhow::Result<PathBuf> {
-    if let Some(p) = flag {
-        return Ok(p.to_path_buf());
+    if let Some(path) = flag {
+        return explicit_root(path, "--cas-root");
     }
-    if let Ok(state) = std::env::var("RABS_STATE_DIR") {
-        return Ok(PathBuf::from(state).join("cas"));
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    Ok(Path::new(&home).join(".cache/rch/rabs-state/cas"))
+    Ok(resolve_rabs_state_dir(None)?.join("cas"))
 }
 
-/// Resolve `rabsd`'s state root directory (`--state-dir` -> `$RABS_STATE_DIR` -> `~/.cache/rch/rabs-state`).
-#[must_use]
-pub fn resolve_rabs_state_dir(flag: Option<&Path>) -> PathBuf {
-    if let Some(p) = flag {
-        return p.to_path_buf();
+fn resolve_rabs_state_dir(flag: Option<&Path>) -> anyhow::Result<PathBuf> {
+    if let Some(path) = flag {
+        return explicit_root(path, "--state-dir");
     }
-    if let Ok(state) = std::env::var("RABS_STATE_DIR")
-        && !state.trim().is_empty()
-    {
-        return PathBuf::from(state);
+    Ok(rabs_cas::daemon_paths::state_directory().map_err(|error| ApiError {
+        message: error.to_string(),
+        remediation: vec![
+            "Set RABS_STATE_DIR to the daemon's absolute state directory, or unset it and use an absolute HOME".into(),
+        ],
+        ..ApiError::from_code(ErrorCode::ConfigValidationError)
+    })?)
+}
+
+fn explicit_root(path: &Path, flag: &str) -> anyhow::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(ApiError {
+            message: format!("{flag} must not be empty"),
+            remediation: vec![format!(
+                "Pass a directory to {flag} or omit it to use the daemon default"
+            )],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
+        }
+        .into());
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    Path::new(&home).join(".cache/rch/rabs-state")
+    Ok(path.to_owned())
 }
 
 /// Pin a single inspection snapshot. No migrations, repairs or journal changes.
@@ -2579,7 +2587,7 @@ pub async fn run_mode(action: ModeAction, ctx: &OutputContext) -> anyhow::Result
 
     match action {
         ModeAction::Show { state_dir } => {
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let loaded = store.load_optional()?;
             let (configured, cfg) = match loaded {
@@ -2610,7 +2618,7 @@ pub async fn run_mode(action: ModeAction, ctx: &OutputContext) -> anyhow::Result
                 Some(s) => Some(FeatureModeScope::parse_token(&s).map_err(|e| anyhow::anyhow!(e))?),
                 None => None,
             };
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let (cfg, res) = store.set_mode(
                 parsed_scope,
@@ -2645,7 +2653,7 @@ pub async fn run_mode(action: ModeAction, ctx: &OutputContext) -> anyhow::Result
                 .ok_or_else(|| anyhow::anyhow!("unknown action class `{action_class}`"))?;
             let parsed_tier = parse_trust_tier_token(&trust_tier)
                 .ok_or_else(|| anyhow::anyhow!("unknown trust tier `{trust_tier}`"))?;
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let loaded = store.load_optional()?;
             let (configured, cfg) = match loaded {
@@ -2843,7 +2851,7 @@ pub async fn run_canary(action: CanaryAction, ctx: &OutputContext) -> anyhow::Re
             expected_revision,
             state_dir,
         } => {
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let (cfg, res) = store.configure_canary(
                 coordinator,
@@ -2894,7 +2902,7 @@ pub async fn run_canary(action: CanaryAction, ctx: &OutputContext) -> anyhow::Re
                 ownership_preserved: true,
                 duplicate_work_detected: false,
             };
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let (cfg, outcome) = store.evaluate_matched_canary(
                 &cohort,
@@ -2963,7 +2971,7 @@ pub async fn run_canary(action: CanaryAction, ctx: &OutputContext) -> anyhow::Re
         } => {
             let parsed_status = PeerRolloutStatus::from_token(&status)
                 .ok_or_else(|| anyhow::anyhow!("unknown peer status `{status}`"))?;
-            let root = resolve_rabs_state_dir(state_dir.as_deref());
+            let root = resolve_rabs_state_dir(state_dir.as_deref())?;
             let store = FleetRolloutStore::new(&root);
             let (_, summary) = store.record_peer_ack(PeerRolloutAck {
                 peer_id: peer,
@@ -3012,7 +3020,7 @@ pub async fn run_rollback(
     use rabs_cas::rollout_config::FleetRolloutStore;
     use rabs_protocol::rolling_upgrade::{RolloutApplyResult, RolloutDrainReceipt};
 
-    let root = resolve_rabs_state_dir(state_dir.as_deref());
+    let root = resolve_rabs_state_dir(state_dir.as_deref())?;
     let store = FleetRolloutStore::new(&root);
     let drain = RolloutDrainReceipt {
         in_flight_drained: drained_in_flight,

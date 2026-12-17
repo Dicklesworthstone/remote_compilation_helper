@@ -1075,6 +1075,18 @@ checks authorization again when serving. Give concurrently running builds
 with different daemon policies separate `RABS_STATE_DIR` and
 `RABS_SOCKET_PATH` values.
 
+Run `rabsd --check-config` in the daemon's environment to check the effective
+policy before startup. `RABS_CONFIG` selects a file in place of
+`$HOME/.config/rch/config.toml`. A missing file uses the defaults, including
+advisory authorization. An empty override, a dangling file symlink or an
+unreadable or invalid file stops startup. Check that the reported
+`release_authorization` matches the policy you intended.
+
+`rch doctor --fleet` looks for the same local coordinator as `rabsd`. The
+`RABS_SOCKET_PATH` environment variable takes priority over `socket_path`
+in the `[rabs]` table. The usual default is `$HOME/.cache/rch/rabsd.sock`.
+Use `--fleet-manifest` to probe explicitly named endpoints instead.
+
 **A socket pathname can outlive a process.** After setup the worker checks
 the socket again and passes the peer PID, device, inode and change time to
 the wrapper in the internal `RABS_WORKER_ENDPOINT` variable. The Linux
@@ -1129,21 +1141,25 @@ Start by identifying the storage you care about. `rch cache status` and
 content-addressed store (CAS) **on the machine running the command**. For a
 worker-local cache, log in to that worker as the account running `rabsd` and
 use a matching `rch` CLI there. The CAS root is the directory containing
-`meta.sqlite`. An explicit `--cas-root` wins over `$RABS_STATE_DIR/cas`,
-which in turn takes precedence over `$HOME/.cache/rch/rabs-state/cas`.
+`meta.sqlite`. The daemon and CLI use `$RABS_STATE_DIR/cas` when
+`RABS_STATE_DIR` is set. Otherwise they use `$HOME/.cache/rch/rabs-state/cas`.
+The selected environment path must be absolute. Unset an empty
+`RABS_STATE_DIR` to use the home default. To choose another store for one
+command, pass `--cas-root` explicitly. Rollout commands take `--state-dir`
+for the parent directory. These flags take precedence and accept relative
+paths from the current directory.
 
 The following session inspects an existing store. The `jq` examples select
 fields from JSON so you can see the totals without a long list of paths.
 
 ```bash
-cas="${RABS_STATE_DIR:-$HOME/.cache/rch/rabs-state}/cas"
-rch --json rabs inventory --cas-root "$cas"
-rch --json rabs doctor --cas-root "$cas"
-rch --json rabs telemetry --cas-root "$cas"
-rch --json rabs quarantine list --cas-root "$cas"
-rch --json rabs gc plan --cas-root "$cas" --budget 32 --max-listed 0 |
+rch --json rabs inventory
+rch --json rabs doctor
+rch --json rabs telemetry
+rch --json rabs quarantine list
+rch --json rabs gc plan --budget 32 --max-listed 0 |
   jq '.data | {seq, budget, reclaim_total, protected_total, truncated, reason_counts}'
-rch --json rabs gc history --cas-root "$cas" --limit 5 |
+rch --json rabs gc history --limit 5 |
   jq '.data.entries[] | {seq, planned, reclaimed, skipped, unaccounted}'
 ```
 
@@ -1158,11 +1174,11 @@ that copy's status. Pass the same `--cas-root` to both commands.
 For a release decision, compare the live coordinator's standing with the
 verdict for **that coordinator's build**. Without `--build` the inspection
 defaults to the identity derived by the inspecting CLI. Use the same
-worker environment and `cas` variable as above.
+worker environment as above.
 
 ```bash
 build=$(rabsd --coord-status | jq -er '.build_identity') &&
-  rch --json rabs release-verdict show --cas-root "$cas" --build "$build"
+  rch --json rabs release-verdict show --build "$build"
 ```
 
 If the coordinator uses a nonzero clock epoch, supply it with `--clock-epoch`.
@@ -1205,7 +1221,7 @@ the preview and the eventual run. A preview creates no durable reservation.
 To see the full keys of the first ten candidates, request detail rows.
 
 ```bash
-rch --json rabs gc plan --cas-root "$cas" --max-listed 10 |
+rch --json rabs gc plan --max-listed 10 |
   jq -r '.data.reclaim[] | [.object_key, .store_path] | @tsv'
 ```
 

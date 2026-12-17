@@ -4,6 +4,9 @@
 //! binary (CARGO_BIN_EXE): no harness shortcuts.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -112,6 +115,150 @@ fn unknown_config_keys_refuse_loudly() {
     assert_eq!(code, 1);
     assert!(stderr.contains("typo_key"), "{stderr}");
     assert!(stderr.contains("known keys"), "{stderr}");
+}
+
+fn private_daemon(root: &Path) -> Command {
+    let mut command = rabsd();
+    command
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("RABS_SOCKET_PATH", root.join("daemon.sock"))
+        .env("RABS_BOOT_MARKER", root.join("daemon.boot"))
+        .env("RABS_STATE_DIR", root.join("state"));
+    command
+}
+
+fn assert_config_refusal(command: &mut Command, expected: &str) {
+    let output = command.output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{command:?}: {output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected), "{command:?}: {stderr}");
+    assert!(!stderr.contains("rabsd-boot"), "{stderr}");
+}
+
+#[test]
+fn config_unreadable_policy_never_becomes_advisory_or_probes_a_default_socket() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let damaged = dir.join("damaged.toml");
+    let dangling = dir.join("policy.link");
+    std::fs::write(
+        &damaged,
+        b"[rabs]\nrelease_authorization = \"required\"\n#\xff\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(dir.join("missing.toml"), &dangling).unwrap();
+    for path in [damaged.as_path(), dangling.as_path(), dir] {
+        for args in [
+            &["--check-config"][..],
+            &["--run-for-ms", "5"],
+            &["--doctor"],
+            &["--coord-status"],
+        ] {
+            assert_config_refusal(
+                private_daemon(dir).env("RABS_CONFIG", path).args(args),
+                "cannot read RABS config",
+            );
+        }
+    }
+    assert_config_refusal(
+        private_daemon(dir)
+            .env("RABS_CONFIG", "")
+            .arg("--check-config"),
+        "RABS_CONFIG",
+    );
+    assert_config_refusal(
+        private_daemon(dir).env("HOME", ".").arg("--check-config"),
+        "HOME",
+    );
+    assert_config_refusal(
+        private_daemon(dir)
+            .env("RABS_SOCKET_PATH", "")
+            .arg("--check-config"),
+        "RABS_SOCKET_PATH",
+    );
+    for key in ["RABS_SOCKET_PATH", "RABS_LIVE_DEPENDENCY"] {
+        assert_config_refusal(
+            private_daemon(dir)
+                .env(key, OsStr::from_bytes(b"bad-\xff"))
+                .arg("--check-config"),
+            key,
+        );
+    }
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
+fn config_native_policy_path_and_unset_defaults_preserve_authorization_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let policy = dir.join(OsStr::from_bytes(b"policy-\xff.toml"));
+    std::fs::write(&policy, "[rabs]\nrelease_authorization = \"required\"\n").unwrap();
+    let check = |command: &mut Command, mode: &str| {
+        let output = command.arg("--check-config").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["v"], 1);
+        assert_eq!(report["kind"], "rabsd-config");
+        assert_eq!(report["release_authorization"], mode);
+    };
+    check(private_daemon(dir).env_remove("RABS_STATE_DIR"), "advisory");
+    let output = private_daemon(dir)
+        .env_remove("RABS_SOCKET_PATH")
+        .env("XDG_RUNTIME_DIR", dir)
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["socket_path"],
+        dir.join(".cache/rch/rabsd.sock").to_str().unwrap()
+    );
+    check(
+        private_daemon(dir).env("RABS_CONFIG", dir.join("absent.toml")),
+        "advisory",
+    );
+    check(private_daemon(dir).env("RABS_CONFIG", &policy), "required");
+    check(
+        private_daemon(dir)
+            .env("RABS_CONFIG", &policy)
+            .env("RABS_RELEASE_AUTHORIZATION", "advisory"),
+        "advisory",
+    );
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn state_directory_is_checked_before_boot_diagnostics_and_offline_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    for args in [
+        &["--check-config"][..],
+        &["--run-for-ms", "5"],
+        &["--doctor"],
+        &["--shadow-report"],
+        &["--incident-list", "--offline"],
+        &["--incident-bundle", "example", "--offline"],
+    ] {
+        for value in ["", "relative"] {
+            assert_config_refusal(
+                private_daemon(dir).env("RABS_STATE_DIR", value).args(args),
+                "RABS_STATE_DIR",
+            );
+        }
+    }
+    // Avoid booting against the old shared /tmp fallback even on regression.
+    assert_config_refusal(
+        private_daemon(dir)
+            .env_remove("RABS_STATE_DIR")
+            .env_remove("HOME")
+            .arg("--check-config"),
+        "HOME",
+    );
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }
 
 #[test]

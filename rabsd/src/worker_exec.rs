@@ -667,12 +667,6 @@ fn coordinator_tls_files() -> io::Result<rabs_asupersync::worker_transport::TlsF
     })
 }
 
-fn worker_admission_state() -> PathBuf {
-    std::env::var_os("RABS_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(crate::default_under_home(".cache/rch/rabs-state")))
-}
-
 struct TlsOperationControl<'a> {
     cancellation: OperationCancellation,
     preview: Option<rabsd::coord::secure_worker_delivery::WorkerOutputObserver>,
@@ -740,9 +734,11 @@ fn accept_tls_worker(
     // with our own still-held store lock. Recovery never allocates an ID.
     let admission = match reserved {
         Some(reserved) => reserved.into_admission(worker, pin, request_id)?,
-        None => {
-            PinnedWorkerAdmission::open(&worker_admission_state(), worker, parse_worker_pin(pin)?)?
-        }
+        None => PinnedWorkerAdmission::open(
+            &rabs_cas::daemon_paths::state_directory()?,
+            worker,
+            parse_worker_pin(pin)?,
+        )?,
     };
     let runtime = RuntimeBuilder::current_thread()
         .build()

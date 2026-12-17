@@ -27,6 +27,7 @@ use rabs_protocol::schema_registry::registry_fingerprint;
 use serde_json::{Value, json};
 use std::io::{BufRead as _, BufReader, Cursor, Write as _};
 use std::net::{SocketAddr, TcpListener};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
@@ -59,11 +60,17 @@ fn run_rch(args: &[&str], env_overrides: &[(&str, &str)]) -> Output {
 }
 
 fn parse_json_stdout(output: &Output, context: &str) -> Value {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    serde_json::from_str(&stdout).unwrap_or_else(|err| {
-        panic!("{context}: invalid JSON stdout ({err})\nstdout:\n{stdout}\nstderr:\n{stderr}")
-    })
+    // Validate the wire bytes. Lossy decoding could turn an invalid path
+    // inside a JSON string into a different, apparently valid one.
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| {
+            format!(
+                "{context}: {error}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .expect("packaged rch must emit a single UTF-8 JSON document")
 }
 
 fn td(domain: &'static str, seed: u8) -> TypedDigest {
@@ -225,6 +232,185 @@ fn serve_peer(stream: std::net::TcpStream, mode: FleetPeerMode) {
     }
 }
 
+fn isolated_cli(cwd: &Path) -> Command {
+    let mut command = Command::new(rch_bin());
+    command
+        .env_clear()
+        .current_dir(cwd)
+        .env("HOME", cwd)
+        .env("XDG_CONFIG_HOME", cwd.join(".config"))
+        .env("XDG_CACHE_HOME", cwd.join("cli-cache"))
+        .env("RCH_NO_UPDATE_CHECK", "1")
+        .env("RCH_NO_SELF_HEALING", "1")
+        .arg("--json");
+    command
+}
+
+#[test]
+fn rabs_state_fleet_doctor_selects_the_daemon_socket_before_probing() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let decoy = std::os::unix::net::UnixListener::bind(root.join("rabsd.sock")).unwrap();
+    decoy.set_nonblocking(true).unwrap();
+    let doctor = || {
+        let mut command = isolated_cli(root);
+        command.env("XDG_RUNTIME_DIR", root).args([
+            "doctor",
+            "--fleet",
+            "--fleet-timeout-ms",
+            "100",
+        ]);
+        command
+    };
+    let probe = |command: &mut Command, socket: &Path| {
+        let output = command.output().unwrap();
+        let report = parse_json_stdout(&output, "fleet coordinator");
+        assert_eq!(report["command"], "doctor.fleet");
+        assert_eq!(
+            report["data"]["coordinator"]["endpoint"],
+            format!("unix://{}", socket.display())
+        );
+        assert_eq!(report["data"]["healthy"], false);
+    };
+    probe(&mut doctor(), &root.join(".cache/rch/rabsd.sock"));
+    let policy = root.join(std::ffi::OsStr::from_bytes(b"policy-\xff.toml"));
+    let socket = root.join("configured.sock");
+    std::fs::write(
+        &policy,
+        format!("[rabs]\nsocket_path = {:?}\n", socket.to_str().unwrap()),
+    )
+    .unwrap();
+    probe(doctor().env("RABS_CONFIG", &policy), &socket);
+    let override_path = root.join("override.sock");
+    probe(
+        doctor()
+            .env("RABS_CONFIG", &policy)
+            .env("RABS_SOCKET_PATH", &override_path),
+        &override_path,
+    );
+    for contents in [
+        b"[rabs]\n#\xff".as_slice(),
+        b"[rabs",
+        b"[rabs]\nsocket_path = 42",
+    ] {
+        std::fs::write(&policy, contents).unwrap();
+        let output = doctor().env("RABS_CONFIG", &policy).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report = parse_json_stdout(&output, "invalid coordinator config");
+        assert_eq!(report["success"], false);
+        assert_eq!(report["error"]["code"], "RCH-E004");
+        assert!(report["data"].is_null());
+    }
+    assert_eq!(
+        decoy.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn rabs_state_refuses_ambiguous_defaults_before_inspection_or_mutation() {
+    let dir = TempDir::new().unwrap();
+    let cwd = dir.path();
+    let default = cwd.join(".cache/rch/rabs-state");
+    // Both old fallbacks are real, writable stores. A zero-budget GC run
+    // still records a new sequence number in whichever one it selects.
+    let stores = [cwd.join("cas"), default.join("cas")];
+    for root in &stores {
+        BlobStoreLayout::open(root).unwrap();
+        let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+        SqlMetadataStore::open(engine).unwrap();
+    }
+    let snapshot = || {
+        stores.each_ref().map(|root| {
+            let output = isolated_cli(cwd)
+                .args(["rabs", "gc", "history", "--cas-root"])
+                .arg(root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let history = parse_json_stdout(&output, "explicit history");
+            assert_eq!(history["data"]["count"], 0);
+            std::fs::read(root.join("meta.sqlite")).unwrap()
+        })
+    };
+    let before = snapshot();
+    for (variable, value) in [
+        ("RABS_STATE_DIR", Some("")),
+        ("RABS_STATE_DIR", Some(".")),
+        ("HOME", Some("")),
+        ("HOME", Some("relative")),
+        ("HOME", None),
+    ] {
+        for args in [
+            &["telemetry"][..],
+            &["doctor"],
+            &["gc", "run", "--budget", "0"],
+            &["mode", "show"],
+            &["mode", "set", "record-only"],
+        ] {
+            // A regression with no HOME could reach a shared /tmp store.
+            // Check that case with a non-mutating command only.
+            if value.is_none() && args != ["mode", "show"] {
+                continue;
+            }
+            let mut command = isolated_cli(cwd);
+            match value {
+                Some(path) => command.env(variable, path),
+                None => command.env_remove(variable),
+            };
+            let output = command.arg("rabs").args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+            let report = parse_json_stdout(&output, "ambiguous state");
+            assert_eq!(report["success"], false);
+            assert!(report["data"].is_null());
+            assert_eq!(report["error"]["code"], "RCH-E004", "{report}");
+            assert!(
+                report["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(variable),
+                "{report}"
+            );
+        }
+    }
+    assert!(
+        snapshot() == before,
+        "refused command changed a CAS database"
+    );
+    for root in [cwd, default.as_path()] {
+        assert!(
+            !root
+                .join(rabs_cas::rollout_config::ROLLOUT_CONFIG_FILE_NAME)
+                .exists()
+        );
+    }
+    assert!(!cwd.join("relative/.cache/rch/rabs-state").exists());
+
+    // Only an explicit operator flag may select a relative store.
+    for args in [
+        ["gc", "history", "--cas-root", "cas"],
+        ["mode", "show", "--state-dir", "."],
+    ] {
+        let output = isolated_cli(cwd)
+            .env("RABS_STATE_DIR", "")
+            .arg("rabs")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(parse_json_stdout(&output, "explicit root")["success"], true);
+    }
+    for args in [
+        ["gc", "history", "--cas-root", ""],
+        ["mode", "show", "--state-dir", ""],
+    ] {
+        let output = isolated_cli(cwd).arg("rabs").args(args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let report = parse_json_stdout(&output, "empty explicit root");
+        assert_eq!(report["error"]["code"], "RCH-E004");
+    }
+}
+
 #[test]
 fn rabs_telemetry_selects_the_requested_store_and_never_falls_back_on_error() {
     let home = TempDir::new().unwrap();
@@ -254,14 +440,8 @@ fn rabs_telemetry_selects_the_requested_store_and_never_falls_back_on_error() {
     }
 
     let inspect = |state_dir: Option<&Path>, cas_root: Option<&Path>, success: bool| {
-        let mut command = Command::new(rch_bin());
-        command
-            .env_clear()
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("RCH_NO_UPDATE_CHECK", "1")
-            .env("RCH_NO_SELF_HEALING", "1")
-            .args(["--json", "rabs", "telemetry"]);
+        let mut command = isolated_cli(home.path());
+        command.args(["rabs", "telemetry"]);
         if let Some(dir) = state_dir {
             command.env("RABS_STATE_DIR", dir);
         }
@@ -303,6 +483,15 @@ fn rabs_telemetry_selects_the_requested_store_and_never_falls_back_on_error() {
     assert!(
         !missing.exists(),
         "inspection must not initialize a missing store"
+    );
+    let native = home
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"absent-\xff"));
+    inspect(Some(&native), None, false);
+    assert!(!native.exists());
+    assert_eq!(
+        inspect(Some(&native), Some(&default), true)["data"],
+        empty["data"]
     );
     assert_eq!(inspect(Some(&state), None, true)["data"], populated["data"]);
     assert_eq!(std::fs::read(worker.join("meta.sqlite")).unwrap(), before);

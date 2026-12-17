@@ -49,6 +49,7 @@ pub mod collision_policy;
 pub mod compression_policy;
 #[cfg(feature = "experimental-unwired-models")]
 pub mod crash_matrix;
+pub mod daemon_paths;
 pub mod dependency_snapshot;
 pub mod digest_set;
 pub mod filesystem_inventory;

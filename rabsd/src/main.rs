@@ -27,6 +27,7 @@
 use rabs_asupersync::daemon_runtime::{
     DaemonRunOptions, LiveObligationTracker, SubsystemWork, run_daemon,
 };
+use rabs_cas::daemon_paths;
 use rabsd::coord::prepared_operation::PreparedConcurrency;
 use std::time::{Duration, Instant};
 
@@ -53,10 +54,10 @@ struct RabsConfig {
     release_authorization: rabs_protocol::release_authorization::ReleaseAuthorizationMode,
 }
 
-impl Default for RabsConfig {
-    fn default() -> Self {
+impl RabsConfig {
+    fn for_socket(socket_path: String) -> Self {
         Self {
-            socket_path: default_under_home(".cache/rch/rabsd.sock"),
+            socket_path,
             log_level: "info".to_string(),
             prepared_concurrency: PreparedConcurrency::default(),
             live_dependency: false,
@@ -67,8 +68,8 @@ impl Default for RabsConfig {
     }
 }
 
-fn default_under_home(rel: &str) -> String {
-    std::env::var("HOME").map_or_else(|_| format!("/tmp/{rel}"), |h| format!("{h}/{rel}"))
+fn default_under_home(rel: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(rel)
 }
 
 /// Direct daemon and doctor startup must create the same private state root as
@@ -111,19 +112,19 @@ fn parse_prepared_concurrency(raw: &str, source: &str) -> Result<PreparedConcurr
 /// Parse the `[rabs]` table. Unknown keys refuse loudly.
 fn parse_config(text: &str) -> Result<RabsConfig, String> {
     let value: toml::Table = text.parse().map_err(|e| format!("config parse: {e}"))?;
-    let mut config = RabsConfig::default();
-    if let Some(rabs) = value.get("rabs") {
-        let table = rabs
-            .as_table()
-            .ok_or_else(|| "[rabs] must be a table".to_string())?;
+    let table = value
+        .get("rabs")
+        .map(|rabs| rabs.as_table().ok_or("[rabs] must be a table"))
+        .transpose()?;
+    let configured = table
+        .and_then(|table| table.get("socket_path"))
+        .map(|entry| entry.as_str().ok_or("rabs.socket_path must be a string"))
+        .transpose()?;
+    let mut config = RabsConfig::for_socket(daemon_paths::socket_path(configured)?);
+    if let Some(table) = table {
         for (key, entry) in table {
             match key.as_str() {
-                "socket_path" => {
-                    config.socket_path = entry
-                        .as_str()
-                        .ok_or_else(|| "rabs.socket_path must be a string".to_string())?
-                        .to_string();
-                }
+                "socket_path" => {} // Resolved above, including the environment override.
                 "log_level" => {
                     config.log_level = entry
                         .as_str()
@@ -175,15 +176,7 @@ fn parse_config(text: &str) -> Result<RabsConfig, String> {
 }
 
 fn load_config() -> Result<RabsConfig, String> {
-    let path = std::env::var("RABS_CONFIG")
-        .unwrap_or_else(|_| default_under_home(".config/rch/config.toml"));
-    let mut config = match std::fs::read_to_string(&path) {
-        Ok(text) => parse_config(&text)?,
-        Err(_) => RabsConfig::default(), // absent config = defaults (fail-open)
-    };
-    if let Ok(socket) = std::env::var("RABS_SOCKET_PATH") {
-        config.socket_path = socket;
-    }
+    let mut config = parse_config(&daemon_paths::read_config()?.unwrap_or_default())?;
     if let Ok(level) = std::env::var("RABS_LOG_LEVEL") {
         config.log_level = level;
     }
@@ -205,7 +198,10 @@ fn load_config() -> Result<RabsConfig, String> {
                 "RABS_LIVE_DEPENDENCY={other:?}: expected one of 1/true/on/0/false/off"
             ));
         }
-        Err(_) => {}
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("RABS_LIVE_DEPENDENCY must be valid UTF-8".into());
+        }
     }
     if let Some(build_id) = std::env::var_os("RABS_BUILD_ID") {
         let trimmed = build_id
@@ -225,6 +221,15 @@ fn load_config() -> Result<RabsConfig, String> {
         )?;
     }
     Ok(config)
+}
+
+/// Only stateful entry points require the implicit root. Standalone tools
+/// and profile-driven operations have their own inputs.
+fn state_directory_or_exit() -> std::path::PathBuf {
+    daemon_paths::state_directory().unwrap_or_else(|error| {
+        report_canonical_error(format_args!("rabsd: config error: {error}"));
+        std::process::exit(1)
+    })
 }
 
 fn log_line(kind: &str, fields: &[(&str, &str)]) {
@@ -271,7 +276,14 @@ fn write_shutdown_receipt(line: &str) -> std::io::Result<()> {
 /// RABS is catastrophically misconfigured), 1 on any Fail check.
 fn run_doctor() -> i32 {
     use rabsd::doctor::{DoctorFacts, Severity, diagnose, overall, to_ndjson};
-    let config = load_config().unwrap_or_default();
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(error) => {
+            report_canonical_error(format_args!("rabsd: config error: {error}"));
+            return 1;
+        }
+    };
+    let state_dir = state_directory_or_exit();
     let socket = std::path::Path::new(&config.socket_path);
 
     let socket_present = socket.exists();
@@ -286,17 +298,16 @@ fn run_doctor() -> i32 {
     // Liveness probe: connect + hello + status.
     let daemon_responsive = socket_present && probe_daemon(&config.socket_path);
 
-    let breaker_path = std::env::var("RABS_BREAKER_FILE")
-        .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-breaker"));
+    let breaker_path = std::env::var_os("RABS_BREAKER_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| default_under_home(".cache/rch/rabs-breaker"));
     let breaker_bytes = std::fs::read(&breaker_path).ok();
     let breaker_present = breaker_bytes.is_some();
     let breaker_open = breaker_bytes
         .and_then(|b| rabs_protocol::wrapper_breaker::decode_state(&b))
         .is_some_and(|s| matches!(s, rabs_protocol::wrapper_breaker::BreakerState::Open { .. }));
 
-    let state_dir = std::env::var("RABS_STATE_DIR")
-        .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
-    let state_dir_writable = probe_state_directory(std::path::Path::new(&state_dir)).is_ok();
+    let state_dir_writable = probe_state_directory(&state_dir).is_ok();
 
     let support = rabs_sandbox::canonical_namespace::HostIsolationSupport::probe();
     let missing_facets: Vec<String> = support
@@ -1012,7 +1023,13 @@ fn main() {
         }
         Some("--coord-status") => {
             // Live query over the real socket: connect, hello, status.
-            let config = load_config().unwrap_or_default();
+            let config = match load_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    report_canonical_error(format_args!("rabsd: config error: {error}"));
+                    std::process::exit(1);
+                }
+            };
             match daemon_json_exchange(&config.socket_path, &serde_json::json!({"kind": "status"}))
             {
                 Ok(reply) => {
@@ -1164,9 +1181,7 @@ fn main() {
             }
         }
         Some("--shadow-report") => {
-            let state_dir = std::env::var("RABS_STATE_DIR")
-                .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
-            match rabsd::edge::shadow::shadow_report(std::path::Path::new(&state_dir)) {
+            match rabsd::edge::shadow::shadow_report(&state_directory_or_exit()) {
                 Ok(report) => {
                     println!("{report}");
                     return;
@@ -1269,10 +1284,8 @@ fn main() {
                 idx += 1;
             }
             if offline {
-                let state_dir = std::env::var("RABS_STATE_DIR")
-                    .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
                 let store = match rabsd::edge::incident::IncidentStore::open_read_only(
-                    std::path::Path::new(&state_dir),
+                    &state_directory_or_exit(),
                 ) {
                     Ok(store) => store,
                     Err(error) => {
@@ -1348,10 +1361,8 @@ fn main() {
                 idx += 1;
             }
             if offline {
-                let state_dir = std::env::var("RABS_STATE_DIR")
-                    .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state"));
                 let store = match rabsd::edge::incident::IncidentStore::open_read_only(
-                    std::path::Path::new(&state_dir),
+                    &state_directory_or_exit(),
                 ) {
                     Ok(store) => store,
                     Err(error) => {
@@ -1397,6 +1408,7 @@ fn main() {
         }
         Some("--check-config") => match load_config() {
             Ok(config) => {
+                state_directory_or_exit();
                 let release_mode = match config.release_authorization {
                     rabs_protocol::release_authorization::ReleaseAuthorizationMode::Advisory => {
                         "advisory"
@@ -1450,6 +1462,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let state_dir = state_directory_or_exit();
     log_line(
         "rabsd-boot",
         &[
@@ -1468,13 +1481,9 @@ fn main() {
         ],
     );
 
-    let marker = std::env::var("RABS_BOOT_MARKER")
-        .unwrap_or_else(|_| default_under_home(".cache/rch/rabsd.boot"));
-    let state_dir = std::path::PathBuf::from(
-        std::env::var("RABS_STATE_DIR")
-            .unwrap_or_else(|_| default_under_home(".cache/rch/rabs-state")),
-    );
-
+    let marker = std::env::var_os("RABS_BOOT_MARKER")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| default_under_home(".cache/rch/rabsd.boot"));
     // W1 (bd-hfhq2 / bd-epyez): mount the on-disk rabs-cas store ONCE,
     // before the regions exist, because two regions need the same handle:
     // the janitor owns its lifetime, and the coordinator — the only role
@@ -1541,7 +1550,7 @@ fn main() {
     let options = DaemonRunOptions {
         boot_started_at,
         run_for,
-        boot_marker: Some(std::path::PathBuf::from(marker)),
+        boot_marker: Some(marker),
         edge_work: Some(rabsd::edge::server::edge_work(
             rabsd::edge::server::EdgeServerConfig {
                 socket_path: std::path::PathBuf::from(&config.socket_path),

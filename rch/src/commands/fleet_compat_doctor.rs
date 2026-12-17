@@ -13,7 +13,7 @@ use rabs_protocol::compat_doctor::{
 };
 use rabs_protocol::release_authorization::default_build_identity;
 use rabs_protocol::version_negotiation::{VersionHello, VersionRange};
-use rch_common::{ApiResponse, WorkerConfig};
+use rch_common::{ApiError, ApiResponse, ErrorCode, WorkerConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -286,7 +286,14 @@ pub async fn run_fleet_compat_doctor(
             .with_context(|| format!("parse fleet doctor manifest {}", path.display()))?;
         collect_and_diagnose_manifest(manifest, timeout).await
     } else {
-        collect_and_diagnose_configured_fleet(timeout).await
+        let socket = resolve_rabsd_socket_path().map_err(|message| ApiError {
+            message,
+            remediation: vec![
+                "Check RABS_CONFIG and RABS_SOCKET_PATH with rabsd --check-config".into(),
+            ],
+            ..ApiError::from_code(ErrorCode::ConfigValidationError)
+        })?;
+        collect_and_diagnose_configured_fleet(timeout, socket).await
     };
 
     let payload = report_to_json(&report, timeout_ms);
@@ -337,11 +344,13 @@ pub async fn collect_and_diagnose_manifest(
 }
 
 /// Collect and diagnose the locally configured RCH/RABS fleet read-only.
-async fn collect_and_diagnose_configured_fleet(timeout: Duration) -> FleetDoctorReport {
+async fn collect_and_diagnose_configured_fleet(
+    timeout: Duration,
+    rabsd_socket: PathBuf,
+) -> FleetDoctorReport {
     let default_hello = current_node_report(0).hello;
 
     // 1. Coordinator baseline: local rabsd socket (RABS_SOCKET_PATH or [rabs].socket_path or default).
-    let rabsd_socket = resolve_rabsd_socket_path();
     let coord_spec = FleetPeerSpec {
         name: "rabsd-coordinator".to_owned(),
         role: "coordinator".to_owned(),
@@ -431,37 +440,21 @@ fn locate_sibling_or_path_binary(name: &str) -> Option<PathBuf> {
     which::which(name).ok()
 }
 
-fn resolve_rabsd_socket_path() -> PathBuf {
-    if let Ok(path) = std::env::var("RABS_SOCKET_PATH")
-        && !path.trim().is_empty()
-    {
-        return PathBuf::from(path);
-    }
-    let config_path = std::env::var("RABS_CONFIG")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".config/rch/config.toml")));
-    if let Some(cfg_path) = config_path
-        && let Ok(text) = std::fs::read_to_string(&cfg_path)
-        && let Ok(table) = text.parse::<toml::Table>()
-        && let Some(sock) = table
-            .get("rabs")
-            .and_then(toml::Value::as_table)
-            .and_then(|t| t.get("socket_path"))
-            .and_then(toml::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-    {
-        return PathBuf::from(sock);
-    }
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.trim().is_empty()
-    {
-        return PathBuf::from(runtime_dir).join("rabsd.sock");
-    }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".cache/rch/rabsd.sock")
+fn resolve_rabsd_socket_path() -> Result<PathBuf, String> {
+    use rabs_cas::daemon_paths;
+    let text = daemon_paths::read_config()?.unwrap_or_default();
+    let config = text
+        .parse::<toml::Table>()
+        .map_err(|e| format!("config parse: {e}"))?;
+    let table = config
+        .get("rabs")
+        .map(|rabs| rabs.as_table().ok_or("[rabs] must be a table"))
+        .transpose()?;
+    let configured = table
+        .and_then(|table| table.get("socket_path"))
+        .map(|entry| entry.as_str().ok_or("rabs.socket_path must be a string"))
+        .transpose()?;
+    daemon_paths::socket_path(configured).map(PathBuf::from)
 }
 
 // ============================================================================
