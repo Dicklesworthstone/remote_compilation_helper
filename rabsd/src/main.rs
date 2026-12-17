@@ -355,15 +355,14 @@ enum OperatorReply {
         reason: String,
     },
     SpeculationStatus {
-        #[serde(rename = "default_on_permitted")]
-        _permitted: bool,
+        default_on_posture: String,
+        default_on_permitted: bool,
         #[serde(rename = "runs_count")]
         _runs: u64,
     },
     SpeculationGateResult {
         posture: String,
-        #[serde(rename = "default_on_permitted")]
-        _permitted: bool,
+        default_on_permitted: bool,
     },
     GitPrewarmResult {
         event_id: String,
@@ -412,9 +411,10 @@ impl OperatorReply {
     // Match the request using the same redacted identifiers as IncidentStore.
     // Retain the original frame for delivery, including additive peer fields.
     fn answers(&self, request: &serde_json::Value) -> bool {
+        use rabs_protocol::dashboards::SpeculationDefaultOnPosture;
         use rabs_protocol::incident_bundle::{
-            BundleSchemaCompatibility, INCIDENT_BUNDLE_SCHEMA_VERSION, sanitize_incident_identifier,
-            validate_bundle_schema_version,
+            BundleSchemaCompatibility, INCIDENT_BUNDLE_SCHEMA_VERSION, IncidentClass,
+            sanitize_incident_identifier, validate_bundle_schema_version,
         };
         let matches_field = |field: &str, actual: &str| {
             !actual.is_empty() && request[field].as_str() == Some(actual)
@@ -422,59 +422,119 @@ impl OperatorReply {
         let identifier = |field: &str| {
             request[field]
                 .as_str()
-                .map(|value| sanitize_incident_identifier(value, std::env::var("HOME").ok().as_deref()))
+                .map(|value| {
+                    sanitize_incident_identifier(value, std::env::var("HOME").ok().as_deref())
+                })
                 .filter(|value| !value.is_empty())
         };
         match (request["kind"].as_str(), self) {
-            (Some("status"), Self::CoordStatus { v: 1, .. })
-            | (Some("speculation-status"), Self::SpeculationStatus { .. }) => true,
-            (Some("speculation-gate"), Self::SpeculationGateResult { posture, .. }) => {
-                !posture.is_empty()
+            (Some("status"), Self::CoordStatus { v: 1, .. }) => true,
+            (
+                Some("speculation-status"),
+                Self::SpeculationStatus {
+                    default_on_posture: posture,
+                    default_on_permitted,
+                    ..
+                },
+            )
+            | (
+                Some("speculation-gate"),
+                Self::SpeculationGateResult {
+                    posture,
+                    default_on_permitted,
+                },
+            ) => [
+                SpeculationDefaultOnPosture::DefaultOff,
+                SpeculationDefaultOnPosture::DefaultOn,
+            ]
+            .into_iter()
+            .any(|mode| {
+                mode.token() == posture && mode.permits_default_on() == *default_on_permitted
+            }),
+            (
+                Some("git-prewarm"),
+                Self::GitPrewarmResult {
+                    event_id,
+                    head_commit_oid,
+                    ..
+                },
+            ) => {
+                matches_field("event_id", event_id)
+                    && matches_field("head_commit_oid", head_commit_oid)
             }
-            (Some("git-prewarm"), Self::GitPrewarmResult { event_id, head_commit_oid, .. }) => {
-                matches_field("event_id", event_id) && matches_field("head_commit_oid", head_commit_oid)
-            }
-            (Some("ci-prewarm-promote"), Self::CiPrewarmPromoteResult {
-                commit_oid, profile_name, action_key, ..
-            }) => {
+            (
+                Some("ci-prewarm-promote"),
+                Self::CiPrewarmPromoteResult {
+                    commit_oid,
+                    profile_name,
+                    action_key,
+                    ..
+                },
+            ) => {
                 matches_field("commit_oid", commit_oid)
                     && matches_field("profile_name", profile_name)
                     && action_key.len() == 64
                     && action_key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    && request["claim"]["action_key_hex"].as_str()
+                    && request["claim"]["action_key_hex"]
+                        .as_str()
                         .is_some_and(|key| action_key.eq_ignore_ascii_case(key))
             }
-            (Some("incident-record"), Self::IncidentRecorded {
-                incident_id, namespace, class, ..
-            }) => {
+            (
+                Some("incident-record"),
+                Self::IncidentRecorded {
+                    incident_id,
+                    namespace,
+                    class,
+                    ..
+                },
+            ) => {
                 identifier("incident_id").as_deref() == Some(incident_id.as_str())
                     && identifier("namespace").as_deref().unwrap_or("default") == namespace
-                    && matches_field("class", class)
+                    && request["class"]
+                        .as_str()
+                        .and_then(IncidentClass::from_str_id)
+                        .is_some_and(|expected| expected.as_str() == class)
             }
-            (Some("incident-bundle"), Self::IncidentBundle {
-                incident_id, namespace, v, schema_version, is_advisory_only,
-                claims_completed_containment, claims_completed_recovery,
-            }) => {
+            (
+                Some("incident-bundle"),
+                Self::IncidentBundle {
+                    incident_id,
+                    namespace,
+                    v,
+                    schema_version,
+                    is_advisory_only,
+                    claims_completed_containment,
+                    claims_completed_recovery,
+                },
+            ) => {
                 v == schema_version
+                    && !namespace.is_empty()
                     && identifier("incident_id").as_deref() == Some(incident_id.as_str())
                     && identifier("namespace").is_none_or(|ns| ns == *namespace)
+                    && (!*is_advisory_only
+                        || (!*claims_completed_containment && !*claims_completed_recovery))
                     && match validate_bundle_schema_version(*v) {
                         Ok(BundleSchemaCompatibility::CurrentV2) => true,
-                        Ok(BundleSchemaCompatibility::LegacyV1Advisory) => {
-                            *is_advisory_only && !claims_completed_containment && !claims_completed_recovery
-                        }
+                        Ok(BundleSchemaCompatibility::LegacyV1Advisory) => *is_advisory_only,
                         Err(_) => false,
                     }
             }
-            (Some("incident-list"), Self::IncidentList {
-                v, total_incidents, truncated, incidents,
-            }) => {
+            (
+                Some("incident-list"),
+                Self::IncidentList {
+                    v,
+                    total_incidents,
+                    truncated,
+                    incidents,
+                },
+            ) => {
                 let namespace = identifier("namespace");
                 *v == INCIDENT_BUNDLE_SCHEMA_VERSION
                     && *total_incidents >= incidents.len()
                     && *truncated == (*total_incidents > incidents.len())
                     && incidents.iter().all(|row| {
-                        !row.incident_id.is_empty() && !row.namespace.is_empty()
+                        !row.incident_id.is_empty()
+                            && !row.namespace.is_empty()
                             && namespace.as_ref().is_none_or(|ns| ns == &row.namespace)
                     })
             }
@@ -488,8 +548,13 @@ impl OperatorReply {
 /// replies cannot establish that the configured daemon responded.
 fn probe_daemon(socket_path: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
-    daemon_json_exchange(socket_path, &serde_json::json!({"kind":"status"}), deadline, 128 * 1024)
-        .is_ok_and(|reply| !reply.refused)
+    daemon_json_exchange(
+        socket_path,
+        &serde_json::json!({"kind":"status"}),
+        deadline,
+        128 * 1024,
+    )
+    .is_ok_and(|reply| !reply.refused)
 }
 
 struct OperatorFrame {
@@ -516,7 +581,10 @@ fn daemon_json_exchange(
     };
     let mut payload = serde_json::to_vec(request)?;
     if payload.len() >= rabsd::edge::server::MAX_FRAME_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request exceeds daemon frame size limit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "request exceeds daemon frame size limit",
+        ));
     }
     payload.push(b'\n');
     let stream = UnixStream::from(rustix::net::socket(
@@ -578,10 +646,12 @@ fn daemon_json_exchange(
             frame.extend_from_slice(&bytes[..count]);
             peer.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
-                let line = String::from_utf8(frame)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply encoding"))?;
-                let reply = serde_json::from_str(&line)
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply"))?;
+                let line = String::from_utf8(frame).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply encoding")
+                })?;
+                let reply = serde_json::from_str(&line).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply")
+                })?;
                 remaining()?;
                 return Ok((line, reply));
             }
@@ -589,15 +659,27 @@ fn daemon_json_exchange(
     };
     let hello = b"{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
     let (line, reply) = match exchange(hello, 64 * 1024)? {
-        (_, OperatorReply::HelloOk { transport: 1, application: 1 }) => {
-            exchange(&payload, reply_limit)?
-        }
+        (
+            _,
+            OperatorReply::HelloOk {
+                transport: 1,
+                application: 1,
+            },
+        ) => exchange(&payload, reply_limit)?,
         refusal @ (_, OperatorReply::Refusal { .. }) => refusal,
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "incompatible daemon hello")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incompatible daemon hello",
+            ));
+        }
     };
     let refused = matches!(&reply, OperatorReply::Refusal { reason } if !reason.trim().is_empty());
     if !refused && !reply.answers(request) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon reply does not match request"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon reply does not match request",
+        ));
     }
     Ok(OperatorFrame { line, refused })
 }
@@ -623,78 +705,34 @@ fn read_bounded_cli_json(path: &std::path::Path) -> Result<serde_json::Value, St
     serde_json::from_slice(&bytes).map_err(|error| format!("parse {}: {error}", path.display()))
 }
 
-fn daemon_json_exchange(socket_path: &str, request: &serde_json::Value) -> Result<String, String> {
-    use std::io::{BufReader, Write};
-    const MAX_REPLY_BYTES: usize = 256 * 1024;
-
-    let payload =
-        serde_json::to_string(request).map_err(|error| format!("encode request: {error}"))?;
-    if payload.len() >= rabsd::edge::server::MAX_FRAME_BYTES {
-        return Err("request exceeds daemon frame size limit".to_owned());
-    }
-    let stream = std::os::unix::net::UnixStream::connect(socket_path)
-        .map_err(|error| format!("no daemon at {socket_path}: {error}"))?;
-    let timeout = Some(Duration::from_secs(10));
-    let _ = stream.set_read_timeout(timeout);
-    let _ = stream.set_write_timeout(timeout);
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|error| format!("clone daemon socket: {error}"))?,
-    );
-    let mut writer = stream;
-
-    let hello = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
-    writer
-        .write_all(hello.as_bytes())
-        .map_err(|error| format!("write hello: {error}"))?;
-    let hello_line = read_bounded_line(&mut reader, 64 * 1024)?;
-    let hello_reply: serde_json::Value = serde_json::from_str(&hello_line)
-        .map_err(|error| format!("invalid hello reply: {error}"))?;
-    if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok")
-        || hello_reply
-            .get("transport")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-        || hello_reply
-            .get("application")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-    {
-        return Err(format!("daemon rejected hello: {hello_line}"));
-    }
-
-    writer
-        .write_all(payload.as_bytes())
-        .and_then(|()| writer.write_all(b"\n"))
-        .map_err(|error| format!("write request: {error}"))?;
-    read_bounded_line(&mut reader, MAX_REPLY_BYTES)
+fn client_error(code: i32, message: std::fmt::Arguments<'_>) -> ! {
+    prepared_jobs::report_client_error(message);
+    std::process::exit(code)
 }
 
-fn read_bounded_line(
-    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
-    limit: usize,
-) -> Result<String, String> {
-    use std::io::BufRead as _;
-    let mut frame = Vec::new();
-    loop {
-        let bytes = reader
-            .fill_buf()
-            .map_err(|error| format!("read daemon reply: {error}"))?;
-        if bytes.is_empty() {
-            return Err("incomplete daemon reply (unexpected EOF)".to_owned());
-        }
-        let newline = bytes.iter().position(|byte| *byte == b'\n');
-        let count = newline.unwrap_or(bytes.len());
-        if frame.len() + count >= limit {
-            return Err("daemon reply exceeds frame size bound".to_owned());
-        }
-        frame.extend_from_slice(&bytes[..count]);
-        reader.consume(count + usize::from(newline.is_some()));
-        if newline.is_some() {
-            return String::from_utf8(frame)
-                .map_err(|error| format!("daemon reply is not valid UTF-8: {error}"));
-        }
+fn deliver_reply(reply: impl std::fmt::Display) {
+    if let Err(error) = prepared_jobs::write_client_reply(reply) {
+        client_error(1, format_args!("rabsd: cannot deliver reply: {error}"));
+    }
+}
+
+fn run_operator(request: &serde_json::Value) {
+    let config = load_config()
+        .unwrap_or_else(|error| client_error(1, format_args!("rabsd: config error: {error}")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let frame = daemon_json_exchange(&config.socket_path, request, deadline, 256 * 1024)
+        .unwrap_or_else(|error| {
+            client_error(
+                1,
+                format_args!(
+                    "rabsd: no valid reply from {}: {error}. Check daemon state before retrying.",
+                    config.socket_path
+                ),
+            )
+        });
+    deliver_reply(frame.line);
+    if frame.refused {
+        std::process::exit(1);
     }
 }
 
@@ -864,24 +902,24 @@ fn main() {
         "rabsd",
         std::env::args_os().skip(1),
     ) {
-        println!("{info}");
+        deliver_reply(info);
         return;
     }
     if let Some(compat) =
         rabs_protocol::compat_doctor::compat_info_for_args("rabsd", std::env::args_os().skip(1))
     {
-        println!("{compat}");
+        deliver_reply(compat);
         return;
     }
     let boot_started_at = Instant::now();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
-            println!("rabsd {VERSION}");
+            deliver_reply(format_args!("rabsd {VERSION}"));
             return;
         }
         Some("--help") => {
-            println!(
+            deliver_reply(format_args!(
                 "rabsd {VERSION} — RABS edge+coordinator daemon\n\
                  \n\
                  USAGE: rabsd [--version|--help|--check-config|--run-for-ms N]\n\
@@ -970,6 +1008,7 @@ fn main() {
                  prepared_concurrency = 4 controls 1..32 owned execution/recovery slots.\n\
                  env: RABS_SOCKET_PATH, RABS_LOG_LEVEL, RABS_PREPARED_CONCURRENCY, RABS_CI_PREWARM_POLICY.\n\
                  SPECULATION / PREWARM:\n\
+                   --coord-status                      Query live coordinator availability and authority\n\
                    --speculation-status                Query live pressure, ROI panel, and default-on posture\n\
                    --speculation-gate [request.json]   Record latency/pressure sample and evaluate default-on gate\n\
                    --git-prewarm <event.json>          Trigger post-checkout/post-merge/CI-push critical-path prewarm\n\
@@ -981,7 +1020,7 @@ fn main() {
                    --incident-advisory <class>         Emit an explicit advisory-only template (never claims containment)\n\
                    --incident-list [--namespace <ns>] [--offline]\n\
                                                        List recorded incidents scoped to a namespace"
-            );
+            ));
             return;
         }
         Some(
@@ -1178,245 +1217,90 @@ fn main() {
             let code = run_doctor();
             std::process::exit(code);
         }
-        Some("--coord-status") => {
-            // Live query over the real socket: connect, hello, status.
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    report_canonical_error(format_args!("rabsd: config error: {error}"));
-                    std::process::exit(1);
-                }
-            };
-            match daemon_json_exchange(&config.socket_path, &serde_json::json!({"kind": "status"}))
-            {
-                Ok(reply) => {
-                    println!("{reply}");
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("--speculation-status") => {
+        Some(flag @ ("--coord-status" | "--speculation-status")) => {
             if args.len() != 1 {
-                eprintln!("usage: rabsd --speculation-status");
-                std::process::exit(2);
+                client_error(2, format_args!("usage: rabsd {flag}"));
             }
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
-            match daemon_json_exchange(
-                &config.socket_path,
-                &serde_json::json!({"kind": "speculation-status"}),
-            ) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some("--speculation-gate") => {
-            if args.len() > 2 {
-                eprintln!("usage: rabsd --speculation-gate [request.json]");
-                std::process::exit(2);
-            }
-            let mut request = if let Some(path) = args.get(1) {
-                match read_bounded_cli_json(std::path::Path::new(path)) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        eprintln!("rabsd --speculation-gate: {error}");
-                        std::process::exit(2);
-                    }
-                }
+            let kind = if flag == "--coord-status" {
+                "status"
             } else {
-                serde_json::json!({})
+                "speculation-status"
             };
-            let Some(map) = request.as_object_mut() else {
-                eprintln!("rabsd --speculation-gate: request JSON must be an object");
-                std::process::exit(2);
-            };
-            map.insert("kind".to_owned(), serde_json::json!("speculation-gate"));
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
-            match daemon_json_exchange(&config.socket_path, &request) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
+            run_operator(&serde_json::json!({"kind": kind}));
+            return;
         }
-        Some(trigger @ ("--git-prewarm" | "--ci-prewarm-promote")) => {
-            if args.len() != 2 {
-                eprintln!("usage: rabsd {trigger} <payload.json>");
-                std::process::exit(2);
-            }
-            let mut request = match read_bounded_cli_json(std::path::Path::new(&args[1])) {
-                Ok(value) => value,
-                Err(error) => {
-                    eprintln!("rabsd {trigger}: {error}");
-                    std::process::exit(2);
+        Some(
+            flag @ ("--speculation-gate"
+            | "--git-prewarm"
+            | "--ci-prewarm-promote"
+            | "--incident-record"),
+        ) => {
+            let mut request = match &args[1..] {
+                [] if flag == "--speculation-gate" => serde_json::json!({}),
+                [path] => read_bounded_cli_json(std::path::Path::new(path))
+                    .unwrap_or_else(|error| client_error(2, format_args!("rabsd {flag}: {error}"))),
+                _ => {
+                    let usage = match flag {
+                        "--speculation-gate" => "[request.json]",
+                        "--incident-record" => "<event.json>",
+                        _ => "<payload.json>",
+                    };
+                    client_error(2, format_args!("usage: rabsd {flag} {usage}"))
                 }
             };
             let Some(map) = request.as_object_mut() else {
-                eprintln!("rabsd {trigger}: payload JSON must be an object");
-                std::process::exit(2);
+                client_error(
+                    2,
+                    format_args!("rabsd {flag}: payload JSON must be an object"),
+                );
             };
-            let kind = if trigger == "--git-prewarm" {
-                "git-prewarm"
-            } else {
-                "ci-prewarm-promote"
-            };
-            map.insert("kind".to_owned(), serde_json::json!(kind));
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
-            match daemon_json_exchange(&config.socket_path, &request) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
+            map.insert(
+                "kind".to_owned(),
+                serde_json::json!(flag.trim_start_matches("--")),
+            );
+            run_operator(&request);
+            return;
         }
         Some("--shadow-report") => {
             match rabsd::edge::shadow::shadow_report(&state_directory_or_exit()) {
                 Ok(report) => {
-                    println!("{report}");
+                    deliver_reply(report);
                     return;
                 }
                 Err(error) => {
-                    eprintln!("rabsd: shadow report: {error}");
-                    std::process::exit(1);
+                    client_error(1, format_args!("rabsd: shadow report: {error}"));
                 }
             }
         }
         Some("--incident-advisory") => {
             if args.len() != 2 {
-                eprintln!("usage: rabsd --incident-advisory <incident-class>");
-                std::process::exit(2);
+                client_error(
+                    2,
+                    format_args!("usage: rabsd --incident-advisory <incident-class>"),
+                );
             }
             let Some(class) = rabs_protocol::incident_bundle::IncidentClass::from_str_id(&args[1])
             else {
-                eprintln!("rabsd: unknown incident class '{}'", args[1]);
-                std::process::exit(2);
+                client_error(
+                    2,
+                    format_args!("rabsd: unknown incident class '{}'", args[1]),
+                );
             };
-            println!(
-                "{}",
-                rabsd::edge::incident::advisory_bundle_json(class, 0, Vec::new())
-            );
+            deliver_reply(rabsd::edge::incident::advisory_bundle_json(
+                class,
+                0,
+                Vec::new(),
+            ));
             return;
-        }
-        Some("--incident-record") => {
-            if args.len() != 2 {
-                eprintln!("usage: rabsd --incident-record <event.json>");
-                std::process::exit(2);
-            }
-            let mut request = match read_bounded_cli_json(std::path::Path::new(&args[1])) {
-                Ok(value) => value,
-                Err(error) => {
-                    eprintln!("rabsd: --incident-record: {error}");
-                    std::process::exit(2);
-                }
-            };
-            let Some(map) = request.as_object_mut() else {
-                eprintln!("rabsd: --incident-record payload must be a JSON object");
-                std::process::exit(2);
-            };
-            map.insert("kind".to_owned(), serde_json::json!("incident-record"));
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
-            match daemon_json_exchange(&config.socket_path, &request) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
         }
         Some("--incident-bundle") => {
             if args.len() < 2 {
-                eprintln!(
-                    "usage: rabsd --incident-bundle <incident-id> [--namespace <ns>] [--offline]"
+                client_error(
+                    2,
+                    format_args!(
+                        "usage: rabsd --incident-bundle <incident-id> [--namespace <ns>] [--offline]"
+                    ),
                 );
-                std::process::exit(2);
             }
             let incident_id = args[1].clone();
             let mut namespace: Option<String> = None;
@@ -1427,15 +1311,16 @@ fn main() {
                     "--namespace" => {
                         idx += 1;
                         let Some(val) = args.get(idx) else {
-                            eprintln!("rabsd: --namespace requires a value");
-                            std::process::exit(2);
+                            client_error(2, format_args!("rabsd: --namespace requires a value"));
                         };
                         namespace = Some(val.clone());
                     }
                     "--offline" => offline = true,
                     other => {
-                        eprintln!("rabsd: unknown --incident-bundle option '{other}'");
-                        std::process::exit(2);
+                        client_error(
+                            2,
+                            format_args!("rabsd: unknown --incident-bundle option '{other}'"),
+                        );
                     }
                 }
                 idx += 1;
@@ -1446,54 +1331,26 @@ fn main() {
                 ) {
                     Ok(store) => store,
                     Err(error) => {
-                        eprintln!("rabsd: incident store: {error}");
-                        std::process::exit(1);
+                        client_error(1, format_args!("rabsd: incident store: {error}"));
                     }
                 };
                 match store.collect_bundle(&incident_id, namespace.as_deref()) {
                     Ok(bundle) => {
-                        println!("{bundle}");
+                        deliver_reply(bundle);
                         return;
                     }
                     Err(error) => {
-                        eprintln!("rabsd: {error}");
-                        std::process::exit(1);
+                        client_error(1, format_args!("rabsd: {error}"));
                     }
                 }
             }
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
             let request = serde_json::json!({
                 "kind": "incident-bundle",
                 "incident_id": incident_id,
                 "namespace": namespace,
             });
-            match daemon_json_exchange(&config.socket_path, &request) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
+            run_operator(&request);
+            return;
         }
         Some("--incident-list") => {
             let mut namespace: Option<String> = None;
@@ -1504,15 +1361,16 @@ fn main() {
                     "--namespace" => {
                         idx += 1;
                         let Some(val) = args.get(idx) else {
-                            eprintln!("rabsd: --namespace requires a value");
-                            std::process::exit(2);
+                            client_error(2, format_args!("rabsd: --namespace requires a value"));
                         };
                         namespace = Some(val.clone());
                     }
                     "--offline" => offline = true,
                     other => {
-                        eprintln!("rabsd: unknown --incident-list option '{other}'");
-                        std::process::exit(2);
+                        client_error(
+                            2,
+                            format_args!("rabsd: unknown --incident-list option '{other}'"),
+                        );
                     }
                 }
                 idx += 1;
@@ -1523,45 +1381,18 @@ fn main() {
                 ) {
                     Ok(store) => store,
                     Err(error) => {
-                        eprintln!("rabsd: incident store: {error}");
-                        std::process::exit(1);
+                        client_error(1, format_args!("rabsd: incident store: {error}"));
                     }
                 };
-                println!("{}", store.list_incidents(namespace.as_deref()));
+                deliver_reply(store.list_incidents(namespace.as_deref()));
                 return;
             }
-            let config = match load_config() {
-                Ok(config) => config,
-                Err(error) => {
-                    eprintln!("rabsd: config error: {error}");
-                    std::process::exit(1);
-                }
-            };
             let request = serde_json::json!({
                 "kind": "incident-list",
                 "namespace": namespace,
             });
-            match daemon_json_exchange(&config.socket_path, &request) {
-                Ok(reply) => {
-                    println!("{reply}");
-                    let refused = serde_json::from_str::<serde_json::Value>(&reply)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("kind")
-                                .and_then(serde_json::Value::as_str)
-                                .map(|k| k == "refusal")
-                        })
-                        .unwrap_or(false);
-                    if refused {
-                        std::process::exit(1);
-                    }
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("rabsd: {error}");
-                    std::process::exit(1);
-                }
-            }
+            run_operator(&request);
+            return;
         }
         Some("--check-config") => match load_config() {
             Ok(config) => {
@@ -1574,24 +1405,20 @@ fn main() {
                         "required"
                     }
                 };
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "v": 1,
-                        "kind": "rabsd-config",
-                        "socket_path": config.socket_path,
-                        "log_level": config.log_level,
-                        "prepared_concurrency": config.prepared_concurrency.get(),
-                        "live_dependency": config.live_dependency,
-                        "build_identity": config.build_identity,
-                        "release_authorization": release_mode,
-                    })
-                );
+                deliver_reply(serde_json::json!({
+                    "v": 1,
+                    "kind": "rabsd-config",
+                    "socket_path": config.socket_path,
+                    "log_level": config.log_level,
+                    "prepared_concurrency": config.prepared_concurrency.get(),
+                    "live_dependency": config.live_dependency,
+                    "build_identity": config.build_identity,
+                    "release_authorization": release_mode,
+                }));
                 return;
             }
             Err(error) => {
-                eprintln!("rabsd: config error: {error}");
-                std::process::exit(1);
+                client_error(1, format_args!("rabsd: config error: {error}"));
             }
         },
         _ => {}
@@ -1821,6 +1648,84 @@ mod doctor_probe_tests {
             });
             probe_daemon(path.to_str().unwrap())
         })
+    }
+
+    #[test]
+    fn operator_requires_the_promoted_action_profile_and_commit() {
+        let request = serde_json::json!({
+            "kind":"ci-prewarm-promote", "commit_oid":"head", "profile_name":"check",
+            "claim":{"action_key_hex":"AB".repeat(32)}
+        });
+        let receipt = serde_json::json!({
+            "kind":"ci-prewarm-promote-result", "commit_oid":"head", "profile_name":"check",
+            "action_key":"ab".repeat(32), "receipt_seq":5
+        });
+        let answers = |reply| {
+            serde_json::from_value::<OperatorReply>(reply)
+                .unwrap()
+                .answers(&request)
+        };
+        assert!(answers(receipt.clone()));
+        for (field, wrong) in [
+            ("commit_oid", "other".to_owned()),
+            ("profile_name", "build".to_owned()),
+            ("action_key", "ba".repeat(32)),
+        ] {
+            let mut changed = receipt.clone();
+            changed[field] = wrong.into();
+            assert!(!answers(changed), "{field}");
+        }
+    }
+
+    #[test]
+    fn legacy_incident_replies_can_only_convey_advice() {
+        let request = serde_json::json!({
+            "kind":"incident-bundle", "incident_id":"prior", "namespace":"legacy-v1"
+        });
+        let bundle = serde_json::json!({
+            "kind":"incident-bundle", "incident_id":"prior", "namespace":"legacy-v1",
+            "v":1, "schema_version":1, "is_advisory_only":true,
+            "claims_completed_containment":false, "claims_completed_recovery":false
+        });
+        let answers = |reply| {
+            serde_json::from_value::<OperatorReply>(reply)
+                .unwrap()
+                .answers(&request)
+        };
+        assert!(answers(bundle.clone()));
+        for (field, wrong) in [
+            ("namespace", serde_json::json!("unrelated")),
+            ("schema_version", serde_json::json!(2)),
+            ("is_advisory_only", serde_json::json!(false)),
+            ("claims_completed_containment", serde_json::json!(true)),
+            ("claims_completed_recovery", serde_json::json!(true)),
+        ] {
+            let mut changed = bundle.clone();
+            changed[field] = wrong;
+            assert!(!answers(changed), "{field}");
+        }
+        let mut future = bundle;
+        future["v"] = 99.into();
+        future["schema_version"] = 99.into();
+        assert!(!answers(future));
+    }
+
+    #[test]
+    fn stalled_hello_exhausts_the_exchange_deadline() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("sock");
+        // A listening socket accepts a connection into its backlog but
+        // nobody reads the hello or responds to it.
+        let _listener = UnixListener::bind(&path).unwrap();
+        let result = daemon_json_exchange(
+            path.to_str().unwrap(),
+            &serde_json::json!({"kind":"status"}),
+            Instant::now() + Duration::from_millis(50),
+            1024,
+        );
+        assert!(matches!(result, Err(error) if matches!(
+            error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        )));
     }
 
     #[test]
