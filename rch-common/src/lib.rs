@@ -436,8 +436,8 @@ pub use testing::{TestLogEntry, TestLogger, TestPhase, TestResult};
 
 // Config module re-exports
 pub use config::{
-    ConfigSource, ConfigValueSource, ConfigWarning, EnvError, EnvParser, Profile, Severity,
-    Sourced, validate_config,
+    ConfigSource, ConfigValueSource, ConfigWarning, EnvError, EnvParser, Severity, Sourced,
+    validate_config,
 };
 
 // Discovery module re-exports
