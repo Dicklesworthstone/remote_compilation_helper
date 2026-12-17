@@ -1888,6 +1888,13 @@ if [ -d "$rch_destination" ]; then
     # CARGO_HOME or target dir is no checkout to protect. Searching them
     # fenced the mirror for good (bd-t54h4). -mindepth 1 still inspects a
     # destination that is itself named like one.
+    # -mindepth 1 also skips the old depth-0 `-name .git`, which caught a
+    # destination named .git, such as a symlink into a separate git dir
+    # that the physical ancestor walk resolves away. Keep refusing it.
+    rch_leaf=${{rch_destination%"${{rch_destination##*[!/]}}"}}
+    case "${{rch_leaf##*/}}" in
+        .git) rch_sync_refuse "nested Git checkout at $rch_destination";;
+    esac
     rch_nested=$(find -H "$rch_destination" -mindepth 1 \( -name .rch-tmp -o -name .rch-target -o -name '.rch-target-*' -o -name .rch-go \) -prune -o -name .git -print -quit) || rch_sync_refuse 'cannot inspect destination'
     [ -z "$rch_nested" ] || rch_sync_refuse "nested Git checkout at $rch_nested"
 fi
@@ -18021,7 +18028,16 @@ Number of files transferred: 42
         std::fs::create_dir_all(lookalike.join(".rch-tmpx/.git")).unwrap();
         let named = directory.path().join("outer/.rch-tmp");
         std::fs::create_dir_all(named.join("repo/.git")).unwrap();
-        for destination in [&vendored, &lookalike, &named] {
+        // -mindepth 1 must not admit a destination that is itself a .git: a
+        // symlink into a separate git dir has no .git on its physical path.
+        let git_dir = directory.path().join("store/project-gitdir");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir(directory.path().join("worktree")).unwrap();
+        let git_link = directory.path().join("worktree/.git");
+        std::os::unix::fs::symlink(&git_dir, &git_link).unwrap();
+        let git_link_slash = PathBuf::from(format!("{}/", git_link.display()));
+        for destination in [&vendored, &lookalike, &named, &git_link, &git_link_slash] {
             let output = guard(destination);
             assert_eq!(
                 output.status.code(),
