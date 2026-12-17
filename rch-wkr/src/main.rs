@@ -336,11 +336,14 @@ enum Commands {
         staging_root: Option<String>,
     },
 
-    /// Clean up old project caches
+    /// Collect explicitly named idle RCH target and Cargo cache directories (Unix).
     Cleanup {
-        /// Maximum age in hours
+        /// Minimum idle hours (at least 1 for per-job targets, 24 for shared caches).
         #[arg(long, default_value = "168")]
         max_age_hours: u64,
+        /// Absolute paths to managed caches. Use rch gc to preview the fleet.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
     },
 
     /// Collect a telemetry snapshot
@@ -652,7 +655,23 @@ fn main() -> Result<()> {
         paths,
     } = &cli.command
     {
-        return cache::collect_idle_caches(*per_job, *idle_minutes, paths);
+        let scope = if *per_job {
+            cache::CacheScope::TransferJobs
+        } else {
+            cache::CacheScope::TransferCaches
+        };
+        return cache::collect_idle_caches(scope, *idle_minutes, paths);
+    }
+    #[cfg(unix)]
+    if let Commands::Cleanup {
+        max_age_hours,
+        paths,
+    } = &cli.command
+    {
+        let minutes = max_age_hours
+            .checked_mul(60)
+            .context("cache age overflows minutes")?;
+        return cache::collect_idle_caches(cache::CacheScope::Explicit, minutes, paths);
     }
     if let Commands::ForceResync { arguments } = &cli.command {
         std::process::exit(staging_gc::force_resync_main(arguments));
@@ -971,8 +990,9 @@ async fn run_worker(cli: Cli) -> Result<()> {
                 command
             };
 
-            // Touch the project cache to prevent cleanup
-            cache::touch_project(std::path::Path::new(&workdir));
+            if let Err(error) = cache::touch_project(std::path::Path::new(&workdir)) {
+                tracing::warn!(%workdir, %error, "Could not refresh working directory mtime");
+            }
 
             let result = if disk_budget.is_some() {
                 executor::execute_with_disk_budget(&workdir, &final_command, disk_budget).await
@@ -1014,7 +1034,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
             println!("{}", serde_json::to_string(&capabilities)?);
             Ok(())
         }
-        Commands::Cleanup { max_age_hours } => cache::cleanup(max_age_hours).await,
+        Commands::Cleanup { .. } => anyhow::bail!("cleanup requires the Unix worker GC guards"),
         Commands::Telemetry {
             format,
             sample_ms,
@@ -4538,11 +4558,18 @@ mod tests {
     fn test_cli_parses_cleanup_default_age() -> Result<()> {
         let _guard = test_guard!();
         println!("TEST START: test_cli_parses_cleanup_default_age");
-        let cli = Cli::try_parse_from(["rch-wkr", "cleanup"]).expect("cli parse should succeed");
-        let Commands::Cleanup { max_age_hours } = cli.command else {
+        assert!(Cli::try_parse_from(["rch-wkr", "cleanup"]).is_err());
+        let target = "/work/project/.rch-target-w-pool-abc";
+        let cli = Cli::try_parse_from(["rch-wkr", "cleanup", target])?;
+        let Commands::Cleanup {
+            max_age_hours,
+            paths,
+        } = cli.command
+        else {
             anyhow::bail!("expected cleanup command");
         };
         assert_eq!(max_age_hours, 168);
+        assert_eq!(paths, [target]);
         println!("TEST PASS: test_cli_parses_cleanup_default_age");
         Ok(())
     }

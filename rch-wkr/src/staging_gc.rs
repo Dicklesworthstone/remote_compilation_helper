@@ -342,6 +342,10 @@ mod native {
         };
         require(!project.as_bytes().starts_with(b"source-content-"))?;
         require(claimed == witness.canonical_base.join(project).join(hash))?;
+        require(!rch_common::stale_target_reap::is_shared_state_path(path))?;
+        require(!rch_common::stale_target_reap::is_shared_state_path(
+            claimed,
+        ))?;
         require(base.canonicalize()? == witness.canonical_base)?;
         let base_descriptor =
             rustix::fs::open(&witness.canonical_base, DIRECTORY_FLAGS, Mode::empty())?;

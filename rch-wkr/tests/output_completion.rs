@@ -495,6 +495,88 @@ mod unix_impl {
         assert_eq!(err, expected);
     }
 
+    fn test_execute_keeps_caller_files_intact_and_refreshes_only_the_directory() {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, symlink};
+        let home = tempfile::tempdir().unwrap();
+        let run = |workdir: &Path| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_rch-wkr"));
+            command
+                .args(["execute", "--workdir"])
+                .arg(workdir)
+                .args(["--command", "printf executed"])
+                .env("HOME", home.path())
+                .env("XDG_CACHE_HOME", home.path().join(".cache"))
+                .env("RUST_LOG", "off")
+                .env("TOKIO_WORKER_THREADS", "2");
+            RunningProcess::spawn(command).collect(Duration::from_secs(5))
+        };
+        let missing = home.path().join("missing");
+        let (status, out, _) = run(&missing);
+        assert!(!status.success());
+        assert!(out.is_empty() && !missing.exists());
+        let outside = home.path().join("caller");
+        fs::write(&outside, b"private").unwrap();
+        for kind in ["absent", "file", "symlink", "hardlink", "fifo"] {
+            let workdir = home.path().join(kind);
+            fs::create_dir(&workdir).unwrap();
+            let marker = workdir.join(".rch_last_used");
+            match kind {
+                "absent" => {}
+                "file" => fs::write(&marker, b"existing").unwrap(),
+                "symlink" => symlink(&outside, &marker).unwrap(),
+                "hardlink" => fs::hard_link(&outside, &marker).unwrap(),
+                "fifo" => {
+                    #[cfg(target_vendor = "apple")]
+                    assert!(
+                        Command::new("/usr/bin/mkfifo")
+                            .arg(&marker)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    #[cfg(not(target_vendor = "apple"))]
+                    rustix::fs::mkfifoat(
+                        rustix::fs::CWD,
+                        &marker,
+                        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = marker
+                .symlink_metadata()
+                .ok()
+                .map(|m| (m.ino(), m.ctime(), m.len()));
+            let directory = fs::File::open(&workdir).unwrap();
+            directory.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let (status, out, err) = run(&workdir);
+            assert!(
+                status.success(),
+                "{kind}: {status} {}",
+                String::from_utf8_lossy(&err)
+            );
+            assert_eq!(out, b"executed");
+            assert!(directory.metadata().unwrap().modified().unwrap() > std::time::UNIX_EPOCH);
+            assert_eq!(
+                marker
+                    .symlink_metadata()
+                    .ok()
+                    .map(|m| (m.ino(), m.ctime(), m.len())),
+                before
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"private");
+            match kind {
+                "absent" => assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0),
+                "fifo" => assert!(marker.symlink_metadata().unwrap().file_type().is_fifo()),
+                "file" => assert_eq!(fs::read(marker).unwrap(), b"existing"),
+                "symlink" => assert_eq!(fs::read_link(marker).unwrap(), outside),
+                "hardlink" => assert_eq!(fs::read(marker).unwrap(), b"private"),
+                _ => unreachable!(),
+            }
+        }
+    }
+
     fn test_ordinary_exit_is_preserved() {
         let mut fixture = Fixture::new();
         fixture.start("complete", 42, false);
@@ -642,6 +724,10 @@ mod unix_impl {
         }
 
         let tests: &[(&str, fn())] = &[
+            (
+                "execute_keeps_caller_files_intact_and_refreshes_only_the_directory",
+                test_execute_keeps_caller_files_intact_and_refreshes_only_the_directory,
+            ),
             (
                 "retained_stdout_cannot_hang_a_successful_command",
                 test_retained_stdout_cannot_hang_a_successful_command,

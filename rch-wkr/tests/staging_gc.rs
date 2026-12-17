@@ -72,6 +72,89 @@ fn transfer_cache_gc_preserves_active_descendants_through_a_project_alias() {
     assert!(!run(&["1440"], &[link]).status.success());
     assert!(physical.join(link).is_symlink());
     assert!(physical.join(pool).join("deps/artifact").is_file());
+
+    let cleanup = |hours: &str, paths: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .args(["cleanup", "--max-age-hours", hours])
+            .args(paths.iter().map(|name| alias.join(name)))
+            .env("TMPDIR", root.path())
+            .output()
+            .unwrap()
+    };
+    let mixed = cleanup("24", &[pool, cache, job]);
+    assert!(mixed.status.success(), "{mixed:?}");
+    let stdout = String::from_utf8(mixed.stdout).unwrap();
+    for (name, trigger) in [(pool, "pooled-ttl"), (cache, "cache-ttl"), (job, "ttl")] {
+        let path = physical.join(name).canonicalize().unwrap();
+        assert!(
+            stdout.contains(&format!("RCH_GC_SKIP {trigger} active {}", path.display())),
+            "{stdout}"
+        );
+        assert_eq!(
+            fs::read(path.join("deps/artifact")).unwrap(),
+            b"current build"
+        );
+    }
+    assert!(stdout.contains("RCH_WORKER_REAP_METRICS removed=0"));
+    for (hours, names) in [
+        ("23", vec![job, pool]),
+        ("0", vec![job]),
+        ("18446744073709551615", vec![job]),
+        ("168", vec![pool, link]),
+    ] {
+        let refused = cleanup(hours, &names);
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(
+            refused.stdout.is_empty(),
+            "batch started before validation: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn cleanup_never_infers_disposable_hashes_from_shared_cache_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let shared = root.path().join(".cache/rch");
+    let empty = shared.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let run = |paths: &[&Path]| {
+        Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .arg("cleanup")
+            .args(paths)
+            .env("HOME", root.path())
+            .env("XDG_CACHE_HOME", root.path().join(".cache"))
+            .output()
+            .unwrap()
+    };
+    let mut inputs = Vec::new();
+    for name in [
+        "rabs-state/cas",
+        "rabs-state/prepared-operations",
+        "recovery/abc123",
+        "private/.rch-target",
+        "project/0123456789abcdef",
+    ] {
+        let dir = shared.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("evidence");
+        fs::write(&input, name).unwrap();
+        for path in [&input, &dir] {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        inputs.push((dir, name));
+    }
+    let bare = run(&[]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("<PATH>"));
+    for (dir, name) in inputs {
+        let requested = run(&[&dir]);
+        assert!(!requested.status.success(), "{requested:?}");
+        assert_eq!(fs::read_to_string(dir.join("evidence")).unwrap(), name);
+    }
+    assert!(empty.is_dir());
 }
 
 struct Fixture {
@@ -146,6 +229,22 @@ impl Fixture {
         );
         assert!(!self.root.join("absent").exists());
     }
+}
+
+#[test]
+fn native_staging_gc_refuses_a_store_with_matching_directory_identities() {
+    let mut fixture = Fixture::new();
+    fixture.tree = fixture.base.join("rabs-state/cas");
+    fs::create_dir_all(&fixture.tree).unwrap();
+    fs::write(
+        fixture.tree.join("input"),
+        b"retain unless fully authorized",
+    )
+    .unwrap();
+    let preview = fixture.run(&fixture.arguments("preview"));
+    assert!(preview.status.success(), "{preview:?}");
+    assert_eq!(preview.stdout, b"changed\n");
+    fixture.assert_retained();
 }
 
 #[test]

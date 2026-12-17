@@ -713,6 +713,19 @@ to read the latest N receipts across both modes (default 50, maximum 1,000).
 The [store inspection guide](#inspecting-a-rabs-store) shows how to select
 the right store and interpret the counts.
 
+Use a dedicated staging directory outside the shared RCH cache. Cleanup
+preserves `~/.cache/rch`, `~/Library/Caches/rch`, the configured XDG cache
+for RCH and RABS state. The latter includes the CAS and prepared operations.
+Use `rch gc` to preview managed build targets before applying a fleet cleanup.
+
+On an updated Unix worker, `rch-wkr cleanup [--max-age-hours 168] PATH...`
+collects the named absolute target or Cargo cache directories immediately
+after checking age, active use, retention and ownership. Each per-job target
+needs at least one idle hour. Shared targets and Cargo caches need at least
+24 hours. An invalid path or shorter window rejects the batch. Retire any
+scheduled bare `rch-wkr cleanup` calls before upgrading. Older workers can
+sweep unrelated user state there, and updated workers require explicit paths.
+
 On macOS, daemon autostarts defer to a registered `com.rch.daemon` launchd
 service without restarting its running process. The managed daemon waits if
 another daemon still owns its socket. A private daemon bypasses this service

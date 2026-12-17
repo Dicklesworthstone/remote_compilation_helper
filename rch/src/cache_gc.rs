@@ -18,6 +18,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rch_common::stale_target_reap::is_shared_state_path;
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,6 +132,14 @@ fn is_source_container(path: &Path, base: &Path) -> bool {
         })
 }
 
+fn shared_state(path: &Path, base: &Path, witness: Option<&StagingWitness>) -> bool {
+    is_shared_state_path(path)
+        || witness.is_some_and(|observed| {
+            path.strip_prefix(base)
+                .is_ok_and(|relative| is_shared_state_path(&observed.canonical_base.join(relative)))
+        })
+}
+
 /// Decide, per tree, whether to prune — pure, no filesystem access.
 ///
 /// An old legacy staging tree under `base` becomes a proposal. Source-content
@@ -154,6 +163,11 @@ pub fn plan_staging_gc(
             (
                 GcAction::KeepUnsafePath,
                 "path is not a safe reap path under the staging root".to_string(),
+            )
+        } else if shared_state(&tree.path, base, tree.witness.as_ref()) {
+            (
+                GcAction::KeepSourceCustody,
+                "shared RCH or RABS state is outside staging cleanup".to_string(),
             )
         } else if is_source_container(&tree.path, base) {
             (
@@ -419,7 +433,10 @@ fn execute_staging_gc_with_registry(
 }
 
 fn inspect_or_collect(entry: &StagingGcEntry, base: &Path, registry: &str, apply: bool) -> String {
-    if !is_prunable_path(&entry.path, base) || is_source_container(Path::new(&entry.path), base) {
+    if !is_prunable_path(&entry.path, base)
+        || is_source_container(Path::new(&entry.path), base)
+        || shared_state(Path::new(&entry.path), base, entry.witness.as_ref())
+    {
         return "source-ownership".into();
     }
     let Some(witness) = &entry.witness else {
@@ -969,6 +986,47 @@ mod tests {
         let path = registry.join(format!("{}.{}.claim", "a".repeat(32), digest));
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn staging_gc_preserves_shared_cache_even_through_a_base_alias() {
+        let root = retained_fixture("staging-gc-shared-");
+        let shared = root.join(".cache/rch");
+        let alias = root.join("staging");
+        let registry = root.join("claims");
+        for name in [
+            "rabs-state/cas",
+            "rabs-state/prepared-operations",
+            "recovery/receipt",
+        ] {
+            let dir = shared.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("data"), name).unwrap();
+        }
+        std::os::unix::fs::symlink(&shared, &alias).unwrap();
+        for base in [&shared, &alias] {
+            let plan = proposed(base);
+            assert_eq!(plan.entries.len(), 3);
+            assert_eq!(plan.prunable_count, 0);
+            for entry in &plan.entries {
+                assert_eq!(entry.action, GcAction::KeepSourceCustody, "{entry:?}");
+                assert!(entry.witness.is_some());
+                assert_eq!(
+                    inspect_or_collect(entry, base, registry.to_str().unwrap(), true),
+                    "source-ownership"
+                );
+                let path = Path::new(&entry.path);
+                assert_eq!(
+                    std::fs::read_to_string(path.join("data")).unwrap(),
+                    path.strip_prefix(base).unwrap().to_str().unwrap()
+                );
+            }
+        }
+        assert!(!registry.exists());
+        let control = root.join(".cache/rch-other");
+        std::fs::create_dir_all(control.join("project/hash")).unwrap();
+        assert_eq!(proposed(&control).prunable_count, 1);
     }
 
     #[cfg(target_os = "linux")]

@@ -205,6 +205,18 @@ pub use crate::path_topology::{
     is_safe_reap_token,
 };
 
+/// Shared application state has no project/hash ownership contract. Check
+/// both the requested path and the physical path on the collecting host.
+/// The shell gate also recognizes configured stores and durable store locks.
+#[must_use]
+pub fn is_shared_state_path(path: &std::path::Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        ancestor.ends_with("rabs-state")
+            || ancestor.ends_with(".cache/rch")
+            || ancestor.ends_with("Library/Caches/rch")
+    })
+}
+
 /// Floor (in hours) below which the idle threshold is never allowed to drop,
 /// regardless of configuration — so a misconfiguration can never reap a live
 /// incremental cache. Mirrors the hook's `stale_target_reap_idle_hours` floor.
@@ -445,10 +457,12 @@ rch_marker_came_with_source() {
 }
 rch_inner_hold_marker() {
     if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
-        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \) -print -quit
+        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \
+            -o -name 'rabs-state' -o -name '.mount.lock' -o -name '.operations.lock' \) -print -quit
         return
     fi
-    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \) -print) ||
+    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \
+        -o -name 'rabs-state' -o -name '.mount.lock' -o -name '.operations.lock' \) -print) ||
         return 1
     [ -n "$rch_inner_markers" ] || return 0
     while IFS= read -r rch_inner_marker; do
@@ -461,6 +475,21 @@ RCH_INNER_MARKERS
 }
 rch_retained_source_gc_hold() {
     case "$1" in /*) ;; *) return 2;; esac
+    # A configured staging base can overlap the shared cache. Guard the
+    # physical candidate even if the caller used an alias to reach it.
+    case "$1/" in
+        */.cache/rch/*|*/Library/Caches/rch/*|*/rabs-state/*) rch_retained_marker=$1; return 0;;
+    esac
+    for rch_state_root in "${RABS_STATE_DIR:-}" "${XDG_CACHE_HOME:+$XDG_CACHE_HOME/rch}" \
+        "${HOME:+$HOME/.cache/rch}" "${HOME:+$HOME/Library/Caches/rch}"; do
+        case "$rch_state_root" in /*) ;; *) continue;; esac
+        if [ -d "$rch_state_root" ]; then
+            rch_state_root=$(CDPATH= cd -P -- "$rch_state_root" && pwd -P) || return 2
+        fi
+        rch_retained_marker=$rch_state_root
+        case "$1/" in "${rch_state_root%/}/"*) return 0;; esac
+        case "$rch_state_root/" in "$1/"*) return 0;; esac
+    done
     if rch_retained_marker=$(rch_inner_hold_marker "$1"); then
         if [ -n "$rch_retained_marker" ]; then return 0; fi
     else
@@ -481,6 +510,11 @@ rch_retained_source_gc_hold() {
         if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
         rch_retained_marker=${rch_retained_parent%/}/.sbh-protect
         if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
+        # A daemon with a custom store need not share our environment.
+        for rch_state_lock in .mount.lock .operations.lock cas/.mount.lock prepared-operations/.operations.lock; do
+            rch_retained_marker=${rch_retained_parent%/}/$rch_state_lock
+            if [ -e "$rch_retained_marker" ] || [ -L "$rch_retained_marker" ]; then return 0; fi
+        done
         if [ ! -d "$rch_retained_parent" ] || [ ! -x "$rch_retained_parent" ]; then
             printf 'RCH_CLEANUP_RETENTION_UNKNOWN dir=%s ancestor=%s\n' \
                 "$1" "$rch_retained_parent" >&2
@@ -1991,10 +2025,12 @@ pub enum GcClass {
 }
 
 impl GcClass {
-    /// Classify by basename outside the protected job results namespace.
+    /// Classify by basename outside protected state and job results.
     #[must_use]
     pub fn from_path(path: &str) -> Self {
-        if crate::job_results::is_retention_path(path) {
+        if crate::job_results::is_retention_path(path)
+            || is_shared_state_path(std::path::Path::new(path))
+        {
             return Self::Unrecognized;
         }
         let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
@@ -3813,6 +3849,78 @@ exit "$TEST_CYGPATH_STATUS"
             }
         }
         assert_eq!(std::fs::read(nested.join("output")).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_state_is_retained_with_or_without_the_daemon_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let target = ".rch-target-w-job-123";
+        let shared = base.join(".cache/rch/private").join(target);
+        let mac = base.join("Library/Caches/rch/project").join(target);
+        let store = base.join("rabs-state/cas").join(target);
+        let custom = base.join("custom store");
+        let configured = base.join("previous store");
+        let alias = base.join("configured alias");
+        let xdg = base.join("user cache");
+        let control = base.join(".cache/rch-other/project").join(target);
+        let ordinary = base.join("rabs-state-backup").join(target);
+        let state_sibling = custom.join("recovery").join(target);
+        let old_cache = configured.join("cas").join(target);
+        let xdg_data = xdg.join("rch/receipts");
+        for dir in [
+            &shared,
+            &mac,
+            &store,
+            &control,
+            &ordinary,
+            &state_sibling,
+            &old_cache,
+            &xdg_data,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::create_dir(custom.join("cas")).unwrap();
+        std::fs::write(custom.join("cas/.mount.lock"), b"").unwrap();
+        std::os::unix::fs::symlink(&configured, &alias).unwrap();
+
+        for path in [&shared, &mac, &store] {
+            assert_eq!(
+                GcClass::from_path(path.to_str().unwrap()),
+                GcClass::Unrecognized
+            );
+        }
+        assert_eq!(
+            GcClass::from_path(control.to_str().unwrap()),
+            GcClass::PerJob
+        );
+        let script = format!("{RETAINED_SOURCE_GC_GUARD}\nrch_retained_source_gc_hold \"$1\"");
+        for ignore in ["0", "1"] {
+            for (path, status) in [
+                (&shared, 0),
+                (&mac, 0),
+                (&store, 0),
+                (&base, 0),
+                (&custom, 0),
+                (&state_sibling, 0),
+                (&old_cache, 0),
+                (&xdg_data, 0),
+                (&control, 1),
+                (&ordinary, 1),
+            ] {
+                let result = std::process::Command::new("sh")
+                    .args(["-uc", &script, "sh"])
+                    .arg(path)
+                    .env("HOME", &base)
+                    .env("RABS_STATE_DIR", &alias)
+                    .env("XDG_CACHE_HOME", &xdg)
+                    .env("rch_ignore_synced_markers", ignore)
+                    .output()
+                    .unwrap();
+                assert_eq!(result.status.code(), Some(status), "{path:?} {result:?}");
+            }
+        }
     }
 
     #[test]
