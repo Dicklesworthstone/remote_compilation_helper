@@ -1724,6 +1724,117 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
 // Fleet GC Failure-Path Tests
 // =============================================================================
 
+#[cfg(target_os = "linux")]
+#[test]
+fn mirror_state_keeps_complete_reports_and_rejects_failed_or_misaddressed_scans() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let home = temp.path();
+    let ssh = home.join("ssh");
+    // Restrict the fixture to the read-only request. Do not execute arbitrary
+    // shell fragments supplied by the dispatcher.
+    std::fs::write(&ssh, r#"#!/bin/sh
+while [ "$#" -gt 2 ]; do shift; done
+request=$2
+if [ "$request" = 'sh -s' ]; then request=$(cat); fi
+case "$request" in
+    *rch_wkr_locate*'cache-inventory mirror-state /data/projects'*) ;;
+    *) exit 98 ;;
+esac
+case "$1" in
+    fixture@ok.invalid) root=/data/projects ;;
+    fixture@wrong.invalid) root=/different ;;
+    fixture@old.invalid) root=/data/projects ;;
+    *) exit 99 ;;
+esac
+printf '{"schema_version":1,"root":"%s","observed_at_unix":172801,"projects_scanned":1,"entries":[{"project":"crate","name":".ntm","allocated_bytes":8192,"newest_change_unix":1,"git_marker":true,"sbh_protected":false}]}\n' "$root"
+if [ "$1" = fixture@old.invalid ]; then exit 74; fi
+"#).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut workers = String::new();
+    for id in ["ok", "wrong", "old"] {
+        workers.push_str(&format!(
+            "[[workers]]\nid = '{id}'\nhost = '{id}.invalid'\nuser = 'fixture'\nidentity_file = 'missing'\n"
+        ));
+    }
+    std::fs::write(home.join("workers.toml"), workers).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[path_topology]\ncanonical_root = '/data/projects'\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rch"))
+            .current_dir(home)
+            .env_clear()
+            .env("HOME", home)
+            .env("RCH_CONFIG_DIR", home)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    home,
+                    std::path::Path::new("/usr/bin"),
+                    std::path::Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .args(["--no-self-healing", "workers", "stale-mirror-state"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let plain = run(&["ok"]);
+    assert!(plain.status.success(), "{plain:?}");
+    let text = String::from_utf8(plain.stdout).unwrap();
+    for field in [
+        "8192 bytes",
+        "2d",
+        "crate/.ntm",
+        ".git=true",
+        ".sbh-protect=false",
+    ] {
+        assert!(text.contains(field), "{text}");
+    }
+    for args in [
+        &["ok", "--json"][..],
+        &["ok", "--format", "toon"],
+        &["--all", "--json"],
+        &["--all", "--format", "toon"],
+    ] {
+        let output = run(args);
+        let partial = args.contains(&"--all");
+        assert_eq!(output.status.code(), Some(i32::from(partial)), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let doc = if args.contains(&"toon") {
+            decode_toon(&text).unwrap()
+        } else {
+            serde_json::from_str(&text).unwrap()
+        };
+        assert!(valid_envelope(&doc, "workers stale-mirror-state"), "{doc}");
+        assert_eq!(doc["success"], !partial);
+        assert_eq!(doc["data"]["partial"], partial);
+        assert_eq!(doc["data"]["inventory_only"], true);
+        let workers = doc["data"]["workers"].as_array().unwrap();
+        assert_eq!(workers.len(), if partial { 3 } else { 1 });
+        let complete = workers.iter().find(|row| row["id"] == "ok").unwrap();
+        assert_eq!(complete["ok"], true);
+        assert_eq!(complete["inventory"]["entries"][0]["allocated_bytes"], 8192);
+        if partial {
+            for (id, message) in [("wrong", "inventory header"), ("old", "exited 74")] {
+                let result = workers.iter().find(|row| row["id"] == id).unwrap();
+                assert_eq!(result["ok"], false);
+                assert!(result["inventory"].is_null());
+                assert!(result["error"].as_str().unwrap().contains(message));
+            }
+        }
+    }
+}
+
 /// Controlled SSH replies exercise the real CLI and both inventory reports.
 /// A helper can write rows before failing. Only a completed root is usable.
 #[cfg(target_os = "linux")]
@@ -5177,7 +5288,9 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
         "workers list" | "workers discover" => (path, "", Success),
         "workers capabilities" => (path, "", Failure),
-        "workers benchmark" | "workers probe" => (path, "missing", Failure),
+        "workers benchmark" | "workers probe" | "workers stale-mirror-state" => {
+            (path, "missing", Failure)
+        }
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
             (path, "missing --dry-run", Failure)

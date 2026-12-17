@@ -46,6 +46,98 @@
 use crate::remediation_config::PooledTargetConfig;
 use crate::stale_target_reap::is_safe_gc_base;
 
+/// Historical sources of persistent state in project mirrors (bd-7442e).
+/// A name match carries no information about ownership or current excludes.
+pub const MIRROR_STATE_NAMES: [&str; 3] = [".beads-recovery", ".mtdt", ".ntm"];
+pub const MIRROR_STATE_MAX_ENTRIES: usize = 4096;
+pub const MIRROR_STATE_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorStateEntry {
+    pub project: String,
+    pub name: String,
+    pub allocated_bytes: u64,
+    pub newest_change_unix: u64,
+    pub git_marker: bool,
+    pub sbh_protected: bool,
+}
+
+/// One complete, read-only measurement. Ages use the clock of the worker
+/// that measured the files, including on machines ahead of the dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorStateInventory {
+    pub schema_version: u32,
+    pub root: String,
+    pub projects_scanned: u64,
+    pub observed_at_unix: u64,
+    pub entries: Vec<MirrorStateEntry>,
+}
+
+impl MirrorStateInventory {
+    #[must_use]
+    pub fn valid_project(project: &str) -> bool {
+        !matches!(project, "" | "." | ".." | ".git")
+            && project.len() <= 255
+            && !project.contains('/')
+            && !project.chars().any(char::is_control)
+            && !project.starts_with(".rch-")
+            && !crate::job_results::is_retention_basename(project)
+    }
+
+    #[must_use]
+    pub fn valid_root(root: &str) -> bool {
+        is_safe_gc_base(root) && !crate::job_results::is_retention_path(root)
+    }
+
+    pub fn validate(&self, requested_root: &str) -> Result<(), String> {
+        if self.schema_version != MIRROR_STATE_VERSION
+            || self.root != requested_root
+            || !Self::valid_root(&self.root)
+            || self.observed_at_unix == 0
+            || self.entries.len() > MIRROR_STATE_MAX_ENTRIES
+        {
+            return Err("invalid mirror state inventory header or entry limit".into());
+        }
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut projects: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for entry in &self.entries {
+            if !Self::valid_project(&entry.project)
+                || !MIRROR_STATE_NAMES.contains(&entry.name.as_str())
+                || !projects
+                    .entry(&entry.project)
+                    .or_default()
+                    .insert(&entry.name)
+                || !entry.allocated_bytes.is_multiple_of(512)
+            {
+                return Err("invalid or duplicate mirror state entry".into());
+            }
+        }
+        if projects.len() as u64 > self.projects_scanned {
+            return Err("inconsistent mirror state project count".into());
+        }
+        Ok(())
+    }
+
+    pub fn parse(stdout: &str, requested_root: &str) -> Result<Self, String> {
+        if stdout.len() > 8 * 1024 * 1024 {
+            return Err("mirror state inventory exceeds the byte limit".into());
+        }
+        let inventory: Self = serde_json::from_str(stdout)
+            .map_err(|error| format!("invalid mirror state inventory: {error}"))?;
+        inventory.validate(requested_root)?;
+        Ok(inventory)
+    }
+
+    #[must_use]
+    pub fn age_days(&self, entry: &MirrorStateEntry) -> u64 {
+        self.observed_at_unix
+            .saturating_sub(entry.newest_change_unix)
+            / 86_400
+    }
+}
+
 /// Version of the worker's read-only source-claim root inventory.
 pub const SOURCE_CLAIM_ROOTS_SCHEMA_VERSION: u32 = 1;
 /// The v1 root count also bounds the independent retained job preview.
@@ -626,6 +718,61 @@ pub fn derive_windows_gc_roots(pooled: &PooledTargetConfig, cli_roots: &[String]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirror_state_requires_one_complete_inventory_for_the_requested_root() {
+        let root = "/data/project mirrors";
+        let entry = MirrorStateEntry {
+            project: "user's crate".into(),
+            name: ".ntm".into(),
+            allocated_bytes: 4096,
+            newest_change_unix: 1,
+            git_marker: true,
+            sbh_protected: false,
+        };
+        let mut report = MirrorStateInventory {
+            schema_version: MIRROR_STATE_VERSION,
+            root: root.into(),
+            projects_scanned: 1,
+            observed_at_unix: 86_401,
+            entries: vec![entry.clone()],
+        };
+        let json = serde_json::to_string(&report).unwrap();
+        assert_eq!(MirrorStateInventory::parse(&json, root).unwrap(), report);
+        assert_eq!(report.age_days(&entry), 1);
+        report.observed_at_unix = 86_400;
+        assert_eq!(report.age_days(&entry), 0);
+        report.entries[0].newest_change_unix = u64::MAX;
+        assert_eq!(report.age_days(&report.entries[0]), 0);
+        assert!(MirrorStateInventory::parse(&json, "/different").is_err());
+        assert!(MirrorStateInventory::parse(&format!("{json}{json}"), root).is_err());
+        for (field, invalid) in [
+            ("schema_version", serde_json::json!(2)),
+            ("projects_scanned", serde_json::json!(0)),
+            ("observed_at_unix", serde_json::json!(0)),
+            ("unexpected", serde_json::json!(false)),
+        ] {
+            let mut value = serde_json::to_value(&report).unwrap();
+            value[field] = invalid;
+            assert!(MirrorStateInventory::parse(&value.to_string(), root).is_err());
+        }
+        report.entries.push(entry);
+        assert!(report.validate(root).is_err());
+        report.entries[1].name = ".mtdt".into();
+        assert!(report.validate(root).is_ok());
+        report.entries[1].name = ".ntm.old".into();
+        assert!(report.validate(root).is_err());
+        for project in [
+            "..",
+            ".git",
+            "a/b",
+            "line\nbreak",
+            ".rch-target",
+            "p.rch-job-results-0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!MirrorStateInventory::valid_project(project));
+        }
+    }
 
     fn cfg() -> PooledTargetConfig {
         PooledTargetConfig::default()

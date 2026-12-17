@@ -771,6 +771,30 @@ and a 10 MiB output budget per worker across all roots. Set
 workers and roots remain in the report if another scan fails; a timeout exits
 nonzero, with one final JSON/TOON error response retaining those results.
 
+#### Measuring state left in project mirrors
+
+When a project starts excluding a directory from sync, an older copy can
+remain on the worker. To inspect common cases on Linux, run
+`rch workers stale-mirror-state builder-1` or
+`rch workers stale-mirror-state --all --json`. The command is read-only.
+Each worker needs an `rch-wkr` that supports `cache-inventory mirror-state`.
+An unsupported worker, failed scan or timeout exits nonzero and keeps the
+other workers' results. The default SSH deadline is 150 seconds per worker.
+Use `--worker-timeout=60` for a shorter wait.
+
+The report lists `.ntm`, `.beads-recovery` and `.mtdt` immediately inside
+each project under the configured canonical root, largest first per worker.
+An off-root project uses its mapped worker staging root. Sizes count
+allocated blocks, counting hard links once within each tree. The scan skips
+symlink targets and retained job siblings. Age in days uses the newest
+content or metadata change in the tree and the worker's clock. JSON and TOON
+include both Unix timestamps.
+
+The markers show `.git` at the project and `.sbh-protect` at the scan root,
+project or measured directory. A directory can contain active work or saved
+outputs even when both markers are absent. Check the project's current sync
+rules and ownership before interpreting a size as reclaimable space.
+
 Windows cache status and GC inspect the same `C:/rch` base as the tar transport,
 plus the worker's resolved Cargo cache root. Every Windows directory remains
 kept until native process/handle ownership checks are available; `--apply`

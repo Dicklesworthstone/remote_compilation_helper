@@ -33,7 +33,7 @@ mod discovery {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
-    const DIRECTORY: OFlags = OFlags::RDONLY
+    pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
@@ -68,7 +68,7 @@ mod discovery {
         })
     }
 
-    fn open_root(path: &Path) -> Result<(rustix::fd::OwnedFd, (u64, u64))> {
+    pub(super) fn open_root(path: &Path) -> Result<(rustix::fd::OwnedFd, (u64, u64))> {
         let fd = fs::openat2(
             CWD,
             path,
@@ -213,7 +213,7 @@ mod discovery {
         Ok(walk.directories)
     }
 
-    fn reopen(path: &Path, expected: (u64, u64)) -> Result<rustix::fd::OwnedFd> {
+    pub(super) fn reopen(path: &Path, expected: (u64, u64)) -> Result<rustix::fd::OwnedFd> {
         let (fd, identity) = open_root(path)?;
         ensure!(identity == expected, "discovery root changed");
         Ok(fd)
@@ -420,6 +420,206 @@ mod inventory {
             // an unbounded in-memory inventory or worker scratch files.
             output.flush()?;
             Ok(())
+        }
+    }
+
+    /// Project state is never a GC candidate. Keep these records separate
+    /// from the target inventory, even on a worker with no active builds.
+    #[cfg(target_os = "linux")]
+    mod mirror_state {
+        use super::super::discovery::{DIRECTORY, open_root, reopen};
+        use super::Budget;
+        use anyhow::{Context as _, Result, ensure};
+        use rch_common::gc_roots::{
+            MIRROR_STATE_MAX_ENTRIES, MIRROR_STATE_NAMES, MIRROR_STATE_VERSION, MirrorStateEntry,
+            MirrorStateInventory,
+        };
+        use rustix::fd::{AsFd as _, BorrowedFd, OwnedFd};
+        use rustix::fs::{self, AtFlags, Dir, FileType, Mode, ResolveFlags, Stat};
+        use rustix::io::Errno;
+        use std::collections::HashSet;
+        use std::io::Write;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn optional(parent: BorrowedFd<'_>, name: &str) -> Result<Option<Stat>> {
+            match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => Ok(None),
+                result => Ok(Some(result?)),
+            }
+        }
+
+        fn directory(info: &Stat) -> bool {
+            FileType::from_raw_mode(info.st_mode) == FileType::Directory
+        }
+
+        fn verify(before: &Stat, after: &Stat) -> Result<()> {
+            ensure!(
+                (before.st_dev, before.st_ino) == (after.st_dev, after.st_ino),
+                "mirror directory changed during inventory"
+            );
+            Ok(())
+        }
+
+        fn child(
+            parent: BorrowedFd<'_>,
+            name: impl rustix::path::Arg,
+            expected: &Stat,
+        ) -> Result<OwnedFd> {
+            let fd = fs::openat2(
+                parent,
+                name,
+                DIRECTORY,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )?;
+            verify(expected, &fs::fstat(&fd)?)?;
+            Ok(fd)
+        }
+
+        #[derive(Default)]
+        struct Usage {
+            bytes: u64,
+            newest: u64,
+            links: HashSet<u64>,
+        }
+
+        impl Usage {
+            fn count(&mut self, info: &Stat) -> Result<()> {
+                if !directory(info) && info.st_nlink > 1 && !self.links.insert(info.st_ino) {
+                    return Ok(());
+                }
+                let bytes = u64::try_from(info.st_blocks)?
+                    .checked_mul(512)
+                    .context("invalid allocated block count")?;
+                self.bytes = self
+                    .bytes
+                    .checked_add(bytes)
+                    .context("mirror size overflow")?;
+                self.newest = self
+                    .newest
+                    .max(u64::try_from(info.st_mtime.max(info.st_ctime)).unwrap_or_default());
+                Ok(())
+            }
+
+            fn walk(&mut self, fd: OwnedFd, budget: &mut Budget, depth: usize) -> Result<()> {
+                ensure!(depth <= 128, "mirror state depth bound exceeded");
+                let before = fs::fstat(&fd)?;
+                self.count(&before)?;
+                let mut dir = Dir::new(fd)?;
+                while let Some(entry) = dir.next() {
+                    budget.entry()?;
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    if matches!(name.to_bytes(), b"." | b"..") {
+                        continue;
+                    }
+                    let parent = dir.fd()?;
+                    let info = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                    ensure!(
+                        info.st_dev == before.st_dev,
+                        "mirror state crosses filesystems"
+                    );
+                    if directory(&info) {
+                        self.walk(child(parent, name, &info)?, budget, depth + 1)?;
+                        verify(&info, &fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?)?;
+                    } else {
+                        self.count(&info)?;
+                    }
+                }
+                let after = fs::fstat(dir.fd()?)?;
+                ensure!(
+                    (before.st_ctime, before.st_ctime_nsec)
+                        == (after.st_ctime, after.st_ctime_nsec),
+                    "mirror state contents changed during inventory"
+                );
+                Ok(())
+            }
+        }
+
+        pub(super) fn run(root: &Path, output: &mut impl Write, budget: &mut Budget) -> Result<()> {
+            let requested = root.to_str().context("mirror root is not UTF-8")?;
+            ensure!(
+                MirrorStateInventory::valid_root(requested),
+                "invalid mirror root"
+            );
+            budget.check()?;
+            let (fd, identity) = open_root(root)?;
+            let mut projects = Dir::new(fd)?;
+            let protected = optional(projects.fd()?, ".sbh-protect")?.is_some();
+            let mut projects_scanned = 0;
+            let mut entries = Vec::new();
+            while let Some(entry) = projects.next() {
+                budget.entry()?;
+                let entry = entry?;
+                let name = entry.file_name();
+                if matches!(name.to_bytes(), b"." | b".." | b".git") {
+                    continue;
+                }
+                let parent = projects.fd()?;
+                let info = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+                if !directory(&info) {
+                    continue;
+                }
+                let project = name.to_str()?;
+                if project.starts_with(".rch-")
+                    || rch_common::job_results::is_retention_basename(project)
+                {
+                    continue;
+                }
+                ensure!(
+                    MirrorStateInventory::valid_project(project),
+                    "invalid project name"
+                );
+                let project_fd = child(parent, name, &info)?;
+                let base = project_fd.as_fd();
+                projects_scanned += 1;
+                for state in MIRROR_STATE_NAMES {
+                    let Some(tree) = optional(base, state)?.filter(directory) else {
+                        continue;
+                    };
+                    ensure!(
+                        entries.len() < MIRROR_STATE_MAX_ENTRIES,
+                        "too many mirror state directories"
+                    );
+                    let state_fd = child(base, state, &tree)?;
+                    let sbh_protected = protected
+                        || optional(base, ".sbh-protect")?.is_some()
+                        || optional(state_fd.as_fd(), ".sbh-protect")?.is_some();
+                    let mut usage = Usage::default();
+                    usage
+                        .walk(state_fd, budget, 0)
+                        .with_context(|| format!("measuring {project}/{state}"))?;
+                    verify(&tree, &fs::statat(base, state, AtFlags::SYMLINK_NOFOLLOW)?)?;
+                    entries.push(MirrorStateEntry {
+                        project: project.to_owned(),
+                        name: state.to_owned(),
+                        allocated_bytes: usage.bytes,
+                        newest_change_unix: usage.newest,
+                        git_marker: optional(base, ".git")?.is_some(),
+                        sbh_protected,
+                    });
+                }
+                verify(&info, &fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?)?;
+            }
+            reopen(root, identity)?;
+            entries.sort_unstable_by(|a, b| {
+                b.allocated_bytes
+                    .cmp(&a.allocated_bytes)
+                    .then(a.project.cmp(&b.project))
+                    .then(a.name.cmp(&b.name))
+            });
+            let inventory = MirrorStateInventory {
+                schema_version: MIRROR_STATE_VERSION,
+                root: requested.into(),
+                projects_scanned,
+                observed_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                entries,
+            };
+            inventory.validate(requested).map_err(anyhow::Error::msg)?;
+            let mut record = serde_json::to_string(&inventory)?;
+            record.push('\n');
+            budget.emit(output, &record)
         }
     }
 
@@ -673,6 +873,12 @@ mod inventory {
         if arguments == [OsString::from("probe")] {
             return budget.emit(output, PROBE);
         }
+        #[cfg(target_os = "linux")]
+        if let [operation, root] = arguments
+            && operation == "mirror-state"
+        {
+            return mirror_state::run(Path::new(root), output, budget);
+        }
         let (root, temp) = match arguments {
             [operation, root] if operation == "scan" => (Path::new(root), None),
             [operation, root, temp] if operation == "scan" => {
@@ -749,6 +955,147 @@ mod inventory {
             let mut output = Vec::new();
             run(&arguments(root, temp), &mut output).unwrap();
             String::from_utf8(output).unwrap()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn mirror_state_counts_physical_blocks_and_stays_inside_named_trees() {
+            use rch_common::gc_roots::MirrorStateInventory;
+            use std::os::unix::fs::{MetadataExt as _, symlink};
+            let fixture = fixture();
+            let root = fixture.path().join("projects");
+            let project = root.join("my crate");
+            let state = project.join(".ntm");
+            let nested = state.join("data");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(project.join(".git"), "gitdir: elsewhere").unwrap();
+            fs::write(state.join(".sbh-protect"), "").unwrap();
+            let file = nested.join("artifact");
+            fs::write(&file, [1; 8192]).unwrap();
+            fs::hard_link(&file, state.join("alias")).unwrap();
+            let sparse = nested.join("sparse");
+            fs::File::create_new(&sparse)
+                .unwrap()
+                .set_len(1 << 30)
+                .unwrap();
+            let outside = fixture.path().join("outside");
+            fs::create_dir_all(outside.join(".ntm")).unwrap();
+            fs::write(outside.join(".ntm/unrelated"), [9; 16384]).unwrap();
+            symlink(&outside, root.join("alias")).unwrap();
+            symlink(&outside, project.join(".mtdt")).unwrap();
+            symlink(&outside, nested.join("link")).unwrap();
+            for decoy in [
+                "my crate/.ntm.old",
+                "my crate/deep/.ntm",
+                ".rch-target/.ntm",
+                "p.rch-job-results-0123456789abcdef0123456789abcdef/.ntm",
+            ] {
+                fs::create_dir_all(root.join(decoy)).unwrap();
+            }
+            fs::create_dir_all(root.join("other/.beads-recovery")).unwrap();
+            let args = ["mirror-state".into(), root.as_os_str().to_owned()];
+            let mut output = Vec::new();
+            run(&args, &mut output).unwrap();
+            let inventory = MirrorStateInventory::parse(
+                std::str::from_utf8(&output).unwrap(),
+                root.to_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(inventory.projects_scanned, 2);
+            assert_eq!(inventory.entries.len(), 2);
+            let first = &inventory.entries[0];
+            assert_eq!(
+                (first.project.as_str(), first.name.as_str()),
+                ("my crate", ".ntm")
+            );
+            assert!(first.git_marker && first.sbh_protected);
+            let stats = [
+                &state,
+                &nested,
+                &file,
+                &sparse,
+                &nested.join("link"),
+                &state.join(".sbh-protect"),
+            ]
+            .map(|path| fs::symlink_metadata(path).unwrap());
+            assert_eq!(
+                first.allocated_bytes,
+                stats.iter().map(|m| m.blocks() * 512).sum::<u64>()
+            );
+            assert_eq!(
+                first.newest_change_unix,
+                stats
+                    .iter()
+                    .map(|m| m.ctime().max(m.mtime()) as u64)
+                    .max()
+                    .unwrap()
+            );
+            let other = &inventory.entries[1];
+            assert_eq!(other.name, ".beads-recovery");
+            assert!(!other.git_marker && !other.sbh_protected);
+            fs::write(root.join(".sbh-protect"), "").unwrap();
+            let mut protected = Vec::new();
+            run(&args, &mut protected).unwrap();
+            let protected = MirrorStateInventory::parse(
+                std::str::from_utf8(&protected).unwrap(),
+                root.to_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(protected.entries.len(), 2);
+            assert!(protected.entries.iter().all(|tree| tree.sbh_protected));
+            assert_eq!(fs::read(&file).unwrap(), [1; 8192]);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn mirror_state_refuses_changed_scope_and_exhausted_scans_without_partial_json() {
+            use std::os::unix::fs::symlink;
+            let fixture = fixture();
+            let root = fixture.path().join("projects");
+            let tree = root.join("project/.mtdt");
+            fs::create_dir_all(&tree).unwrap();
+            let alias = fixture.path().join("alias");
+            symlink(&root, &alias).unwrap();
+            for invalid in [
+                alias,
+                root.join("missing"),
+                root.join(".."),
+                PathBuf::from("/"),
+            ] {
+                let mut output = Vec::new();
+                assert!(
+                    run(
+                        &["mirror-state".into(), invalid.into_os_string()],
+                        &mut output
+                    )
+                    .is_err()
+                );
+                assert!(output.is_empty());
+            }
+            let args = ["mirror-state".into(), root.into_os_string()];
+            for mut budget in [
+                Budget {
+                    deadline: Instant::now(),
+                    ..Default::default()
+                },
+                Budget {
+                    entries_left: 1,
+                    ..Default::default()
+                },
+                Budget {
+                    output_left: 1,
+                    ..Default::default()
+                },
+            ] {
+                let mut output = Vec::new();
+                assert!(run_with_budget(&args, &mut output, &mut budget).is_err());
+                assert!(output.is_empty());
+            }
+            assert!(run(&args, &mut &mut [0_u8; 1][..]).is_err());
+            fs::create_dir_all(tree.join("d/".repeat(129))).unwrap();
+            let mut output = Vec::new();
+            assert!(run(&args, &mut output).is_err());
+            assert!(output.is_empty());
         }
 
         #[test]

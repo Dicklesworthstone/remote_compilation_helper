@@ -1471,6 +1471,18 @@ enum WorkersAction {
         #[arg(long)]
         speedscore: bool,
     },
+    /// Measure .ntm, .mtdt and .beads-recovery in Linux project mirrors (read-only)
+    StaleMirrorState {
+        /// Worker ID to inspect
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        worker: Option<String>,
+        /// Inspect every configured worker
+        #[arg(long)]
+        all: bool,
+        /// Deadline per worker, in seconds
+        #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u64).range(1..))]
+        worker_timeout: u64,
+    },
     /// Show worker runtime capabilities
     Capabilities {
         /// Refresh cached capabilities by probing workers now
@@ -1697,6 +1709,7 @@ impl WorkersAction {
     fn as_str(&self) -> &'static str {
         match self {
             WorkersAction::List { .. } => "list",
+            WorkersAction::StaleMirrorState { .. } => "stale-mirror-state",
             WorkersAction::Capabilities { .. } => "capabilities",
             WorkersAction::Probe { .. } => "probe",
             WorkersAction::Benchmark { .. } => "benchmark",
@@ -4851,6 +4864,13 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
         WorkersAction::List { speedscore } => {
             commands::workers_list(speedscore, ctx).await?;
         }
+        WorkersAction::StaleMirrorState {
+            worker,
+            worker_timeout,
+            ..
+        } => {
+            handle_mirror_state(worker.as_slice(), worker_timeout, ctx).await?;
+        }
         WorkersAction::Capabilities { refresh, command } => {
             commands::workers_capabilities(command, refresh, ctx).await?;
         }
@@ -5259,6 +5279,144 @@ fn selected_reap_workers(worker_filter: &[String]) -> Result<Vec<rch_common::Wor
         .into_iter()
         .filter(|w| worker_filter.iter().any(|id| id == w.id.as_str()))
         .collect())
+}
+
+fn mirror_state_root(
+    worker: &rch_common::WorkerConfig,
+    policy: &rch_common::path_topology::PathTopologyPolicy,
+    transfer: &rch_common::TransferConfig,
+) -> Result<String> {
+    use rch_common::gc_roots::MirrorStateInventory;
+
+    if rch_common::declared_os(&worker.tags).is_some_and(|os| os != "linux") {
+        anyhow::bail!("mirror state inventory requires a Linux worker");
+    }
+    let path = if policy.is_off_root() {
+        let staging = staging_transfer_config_for_worker(worker, transfer)?;
+        policy
+            .offroot_worker_canonical_root(&staging.remote_base)
+            .map_err(anyhow::Error::msg)?
+    } else {
+        policy.canonical_root().to_owned()
+    };
+    let Some(root) = path
+        .to_str()
+        .filter(|root| MirrorStateInventory::valid_root(root))
+    else {
+        anyhow::bail!("invalid worker mirror root");
+    };
+    Ok(root.to_owned())
+}
+
+async fn worker_mirror_inventory(
+    worker: &rch_common::WorkerConfig,
+    root: &str,
+    deadline: tokio::time::Instant,
+) -> Result<rch_common::gc_roots::MirrorStateInventory> {
+    let command = format!(
+        "{}\nrch_wkr_locate || {{ echo RCH_MIRROR_STATE_UNAVAILABLE >&2; exit 127; }}\n\"$RCH_WKR\" cache-inventory mirror-state {}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        shell_escape::escape(root.into())
+    );
+    let mut budget = GC_OUTPUT_LIMIT;
+    let result = run_gc_surface_command(worker, &command, deadline, &mut budget).await?;
+    if !result.success() {
+        anyhow::bail!(
+            "mirror inventory exited {}. Check rch-wkr supports cache-inventory mirror-state. {}",
+            result.exit_code,
+            result.stderr.trim()
+        );
+    }
+    rch_common::gc_roots::MirrorStateInventory::parse(&result.stdout, root)
+        .map_err(anyhow::Error::msg)
+}
+
+async fn handle_mirror_state(
+    filter: &[String],
+    worker_timeout: u64,
+    ctx: &OutputContext,
+) -> Result<()> {
+    const COMMAND: &str = "workers stale-mirror-state";
+    let workers = selected_reap_workers(filter)?;
+    let config = config::load_config().map_err(|error| anyhow::anyhow!("load config: {error}"))?;
+    let policy = config.path_topology.to_policy();
+    let deadline = gc_deadline(worker_timeout)?;
+    let tasks = workers.iter().map(|worker| {
+        let root = mirror_state_root(worker, &policy, &config.transfer);
+        async move { worker_mirror_inventory(worker, &root?, deadline).await }
+    });
+    let results = futures::future::join_all(tasks).await;
+    let mut reports = Vec::with_capacity(workers.len());
+    let mut failed = Vec::new();
+    let mut timeout = false;
+    for (worker, result) in workers.iter().zip(results) {
+        let id = worker.id.as_str();
+        match result {
+            Ok(inventory) => {
+                if !ctx.is_json() {
+                    write_stdout_line(&format!(
+                        "{id}  {}  {} projects scanned, {} state directories (read-only)",
+                        inventory.root,
+                        inventory.projects_scanned,
+                        inventory.entries.len()
+                    ))?;
+                    for entry in &inventory.entries {
+                        write_stdout_line(&format!(
+                            "  {:>14} bytes  {:>5}d  .git={}  .sbh-protect={}  {}/{}",
+                            entry.allocated_bytes,
+                            inventory.age_days(entry),
+                            entry.git_marker,
+                            entry.sbh_protected,
+                            entry.project,
+                            entry.name
+                        ))?;
+                    }
+                }
+                reports.push(serde_json::json!({"id": id, "ok": true, "inventory": inventory}));
+            }
+            Err(error) => {
+                let timed_out = error
+                    .downcast_ref::<GcCommandError>()
+                    .is_some_and(|e| e.timed_out);
+                timeout |= timed_out;
+                failed.push(id);
+                if !ctx.is_json() {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr().lock(), "[rch] {id}: {error}");
+                }
+                reports.push(serde_json::json!({
+                    "id": id, "ok": false, "timed_out": timed_out, "error": error.to_string()
+                }));
+            }
+        }
+    }
+    let data = serde_json::json!({
+        "workers": reports, "inventory_only": true, "partial": !failed.is_empty(),
+        "worker_timeout_secs": worker_timeout,
+    });
+    if !failed.is_empty() {
+        let mut api_error = ApiError::from_code(if timeout {
+            ErrorCode::SshTimeout
+        } else {
+            ErrorCode::WorkerSelfTestFailed
+        });
+        api_error.message = format!("Mirror state inventory incomplete on {}", failed.join(", "));
+        api_error.remediation = vec![
+            "Check each failed worker's error, Linux rch-wkr version and mirror root access."
+                .into(),
+        ];
+        return Err(GcFailure {
+            command: COMMAND,
+            data,
+            api_error,
+            format: ctx.format(),
+        }
+        .into());
+    }
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok(COMMAND, &data))?;
+    }
+    Ok(())
 }
 
 /// The scan roots + per-class idle policy every reap surface operates on.
@@ -10825,6 +10983,38 @@ mod tests {
     // -------------------------------------------------------------------------
     // Workers Subcommand Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn mirror_state_requires_an_explicit_scope_and_uses_the_worker_staging_override() {
+        let _guard = test_guard!();
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["rch", "workers", "stale-mirror-state"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["one", "--all"]).is_err());
+        assert!(parse(&["one", "--apply"]).is_err());
+        assert!(parse(&["--all", "--worker-timeout", "0"]).is_err());
+        assert!(parse(&["--all"]).is_ok());
+        let policy = rch_common::path_topology::PathTopologyPolicy::default();
+        let mut worker = rch_common::WorkerConfig {
+            remote_base: Some("/mnt/builds/rch".into()),
+            ..Default::default()
+        };
+        let transfer = rch_common::TransferConfig::default();
+        assert_eq!(
+            mirror_state_root(&worker, &policy, &transfer).unwrap(),
+            policy.canonical_root().to_str().unwrap()
+        );
+        let policy = policy.with_off_root(true);
+        let root = mirror_state_root(&worker, &policy, &transfer).unwrap();
+        assert!(root.starts_with("/mnt/builds/rch/offroot/"));
+        worker.tags.push("os:windows".into());
+        assert!(mirror_state_root(&worker, &policy, &transfer).is_err());
+    }
 
     #[test]
     fn cli_parses_workers_list() {
