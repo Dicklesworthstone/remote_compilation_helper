@@ -301,6 +301,21 @@ fn operator_rejects_mismatched_list_bundle_and_mutation_receipts() {
     for (args, kind, reply) in cases {
         reject(args, kind, format!("{reply}\n").as_bytes());
     }
+    let prewarm = root.path().join("prewarm.json");
+    let request = json!({
+        "event_id":"hook-1", "event_kind":"branch-checkout", "workspace_root":root.path(),
+        "head_commit_oid":"test-parent", "worktree_id":"wt-main"
+    });
+    std::fs::write(&prewarm, request.to_string()).unwrap();
+    let other_event = json!({
+        "kind":"git-prewarm-result", "event_id":"hook-2",
+        "head_commit_oid":"test-parent", "receipt_seq":5
+    });
+    reject(
+        &["--git-prewarm", prewarm.to_str().unwrap()],
+        "git-prewarm",
+        format!("{other_event}\n").as_bytes(),
+    );
 }
 
 fn assert_config_refusal(command: &mut Command, expected: &str) {
@@ -310,6 +325,70 @@ fn assert_config_refusal(command: &mut Command, expected: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(expected), "{command:?}: {stderr}");
     assert!(!stderr.contains("rabsd-boot"), "{stderr}");
+}
+
+#[test]
+fn operator_rejects_named_pipes_before_contacting_the_daemon() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let dir = root.path();
+    let fifo = dir.join("request");
+    let link = dir.join("request.link");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+    let reject = |command: &mut Command, code| {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{command:?} hung or returned the wrong status: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("regular file"),
+            "{out:?}"
+        );
+    };
+    for path in [&fifo, &link] {
+        for flag in [
+            "--incident-record",
+            "--speculation-gate",
+            "--git-prewarm",
+            "--ci-prewarm-promote",
+        ] {
+            reject(private_daemon(dir).arg(flag).arg(path), 2);
+        }
+        for flag in ["--coord-status", "--check-config"] {
+            reject(private_daemon(dir).env("RABS_CONFIG", path).arg(flag), 1);
+        }
+    }
+    // A special file that reads as empty must not downgrade authorization.
+    reject(
+        private_daemon(dir)
+            .env("RABS_CONFIG", "/dev/null")
+            .arg("--check-config"),
+        1,
+    );
+    assert!(!dir.join("state").exists());
+    assert!(!dir.join("daemon.boot").exists());
 }
 
 #[test]
@@ -403,6 +482,30 @@ fn config_native_policy_path_and_unset_defaults_preserve_authorization_precedenc
         "advisory",
     );
     assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    let linked = dir.join("managed-policy.toml");
+    std::os::unix::fs::symlink(&policy, &linked).unwrap();
+    check(private_daemon(dir).env("RABS_CONFIG", &linked), "required");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
+fn daemon_boot_preserves_the_build_identity_in_one_event() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let identity = "a\"\nb\\c";
+    let out = private_daemon(root.path())
+        .env("RABS_BUILD_ID", identity)
+        .args(["--run-for-ms", "20"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stderr).unwrap();
+    let boot = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["kind"] == "rabsd-boot")
+        .collect::<Vec<_>>();
+    assert_eq!(boot.len(), 1, "{log}");
+    assert_eq!(boot[0]["build_identity"], identity);
 }
 
 #[test]

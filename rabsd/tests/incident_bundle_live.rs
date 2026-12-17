@@ -197,7 +197,9 @@ fn operator_refusals_stay_on_one_line_and_valid_receipts_survive_normalization()
         "head_commit_oid":"test-parent", "worktree_id":"wt-main"
     });
     std::fs::write(&payload, event.to_string()).unwrap();
-    let out = rabsd_cli(root, &["--git-prewarm", payload.to_str().unwrap()]);
+    let linked = root.join("prewarm.link");
+    std::os::unix::fs::symlink(&payload, &linked).unwrap();
+    let out = rabsd_cli(root, &["--git-prewarm", linked.to_str().unwrap()]);
     assert!(out.status.success(), "{out:?}");
     let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(receipt["kind"], "git-prewarm-result");

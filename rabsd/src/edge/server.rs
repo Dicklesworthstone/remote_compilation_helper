@@ -310,7 +310,7 @@ pub struct EdgeServerConfig {
 /// One NDJSON event on stderr. Values are JSON-encoded, so a reason that
 /// quotes a path or an OS error with backslashes or newlines stays one
 /// parseable line instead of silently dropping out of the decision trail.
-pub(crate) fn log_line(kind: &str, fields: &[(&str, &str)]) {
+pub fn log_line(kind: &str, fields: &[(&str, &str)]) {
     report_log_line(&render_log_line(kind, fields));
 }
 
@@ -2136,10 +2136,10 @@ fn serve_reply(coord: &crate::coord::live::EdgeSubscriber, value: &serde_json::V
                 "compiler_skip_authorized": false,
             }).to_string()
         }
-        Ok(ServeOutcome::NotServable(decision)) => format!(
-            "{{\"kind\":\"serve-result\",\"outcome\":\"not-servable\",\"reason\":\"{}\"}}",
-            format!("{decision:?}").replace('"', "'")
-        ),
+        Ok(ServeOutcome::NotServable(decision)) => serde_json::json!({
+            "kind": "serve-result", "outcome": "not-servable", "reason": format!("{decision:?}"),
+        })
+        .to_string(),
         Ok(ServeOutcome::NoCommit) => {
             "{\"kind\":\"serve-result\",\"outcome\":\"no-commit\"}".to_string()
         }
@@ -2159,28 +2159,18 @@ fn serve_reply(coord: &crate::coord::live::EdgeSubscriber, value: &serde_json::V
             "{{\"kind\":\"serve-result\",\"outcome\":\"release-unauthorized\",\"standing\":\"{}\"}}",
             standing.token()
         ),
-        Ok(ServeOutcome::ManifestUnavailable { key }) => format!(
-            "{{\"kind\":\"serve-result\",\"outcome\":\"manifest-unavailable\",\"key\":\"{}\"}}",
-            key.replace('"', "'")
-        ),
+        Ok(ServeOutcome::ManifestUnavailable { key }) => serde_json::json!({
+            "kind": "serve-result", "outcome": "manifest-unavailable", "key": key,
+        })
+        .to_string(),
         Ok(ServeOutcome::OutputSetMismatch {
             missing,
             unexpected,
-        }) => {
-            let quote = |items: &[String]| {
-                items
-                    .iter()
-                    .map(|p| format!("\"{}\"", p.replace('"', "'")))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            format!(
-                "{{\"kind\":\"serve-result\",\"outcome\":\"output-set-mismatch\",\
-                 \"missing\":[{}],\"unexpected\":[{}]}}",
-                quote(&missing),
-                quote(&unexpected)
-            )
-        }
+        }) => serde_json::json!({
+            "kind": "serve-result", "outcome": "output-set-mismatch",
+            "missing": missing, "unexpected": unexpected,
+        })
+        .to_string(),
         Err(error) => serve_error_reply(&error),
     }
 }

@@ -240,6 +240,23 @@ fn the_running_daemon_serves_a_committed_hit_over_the_socket() {
     );
     assert!(!dir.path().join("mismatch").exists());
 
+    // A caller-supplied path must survive intact and must never manufacture
+    // another frame on this same connection.
+    let unusual = "out/quoted\"\\line\nbreak.rmeta";
+    let mismatch = round_trip(
+        &mut stream,
+        &serde_json::json!({
+            "kind": "serve", "action_key": key, "destination_root": dir.path().join("mismatch"),
+            "expected_outputs": [unusual]
+        })
+        .to_string(),
+    );
+    let refusal: serde_json::Value = serde_json::from_str(&mismatch).unwrap();
+    assert_eq!(refusal["outcome"], "output-set-mismatch");
+    assert_eq!(refusal["missing"], serde_json::json!([unusual]));
+    assert_eq!(refusal["unexpected"], serde_json::json!(["out/lib.rlib"]));
+    assert!(!dir.path().join("mismatch").exists());
+
     // Stating the RIGHT set serves.
     let matched = round_trip(
         &mut stream,

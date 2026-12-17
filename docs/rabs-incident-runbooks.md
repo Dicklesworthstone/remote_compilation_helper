@@ -62,6 +62,10 @@ recorded the change. The client never resubmits it automatically. Check
 `rabsd --incident-bundle <id> --namespace <ns>` for the event before submitting
 it again. If the daemon has stopped, add `--offline` to read the same journal.
 
+Use ordinary files for `RABS_CONFIG` and request JSON. Symlinks to ordinary
+files work. Named pipes and devices such as `/dev/null` are rejected. For
+an intentionally empty configuration, use an empty regular file.
+
 **Read recorded action state**
 
 Both action command forms read the daemon's existing metadata directly through

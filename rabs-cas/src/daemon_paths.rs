@@ -2,8 +2,8 @@
 //! Resolving a path never creates a directory, mounts a store or contacts a peer.
 
 use std::env;
-use std::io;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
 
 fn home() -> io::Result<Option<PathBuf>> {
     let path = env::var_os("HOME").map(PathBuf::from);
@@ -42,6 +42,35 @@ pub fn state_directory() -> io::Result<PathBuf> {
         })
 }
 
+/// Open a daemon configuration or operator payload. Follow links to ordinary
+/// files, including managed configuration links. Check the actual descriptor
+/// before reading so a replacement cannot introduce a pipe or device.
+///
+/// # Errors
+/// Returns the open error or rejects a nonregular input.
+pub fn open_operator_input(path: &Path) -> io::Result<std::fs::File> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file");
+    // A blocking open of a FIFO would wait for a writer before we could
+    // inspect its type. These are the platforms with a rustix dependency.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        std::fs::File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let file = {
+        if !path.metadata()?.is_file() {
+            return Err(invalid());
+        }
+        std::fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+
 /// Read the optional configuration before applying environment overrides.
 /// Profile-driven commands can run without HOME or a daemon configuration.
 ///
@@ -57,8 +86,13 @@ pub fn read_config() -> Result<Option<String>, String> {
             None => return Ok(None),
         },
     };
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(Some(text)),
+    let config_error = |error| format!("cannot read RABS config {}: {error}", path.display());
+    match open_operator_input(&path) {
+        Ok(mut file) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(config_error)?;
+            Ok(Some(text))
+        }
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 && std::fs::symlink_metadata(&path)
@@ -66,10 +100,7 @@ pub fn read_config() -> Result<Option<String>, String> {
         {
             Ok(None)
         }
-        Err(error) => Err(format!(
-            "cannot read RABS config {}: {error}",
-            path.display()
-        )),
+        Err(error) => Err(config_error(error)),
     }
 }
 

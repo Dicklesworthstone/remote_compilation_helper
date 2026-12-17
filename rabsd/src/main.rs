@@ -29,6 +29,7 @@ use rabs_asupersync::daemon_runtime::{
 };
 use rabs_cas::daemon_paths;
 use rabsd::coord::prepared_operation::PreparedConcurrency;
+use rabsd::edge::server::log_line;
 use std::time::{Duration, Instant};
 
 mod prepared_jobs;
@@ -230,15 +231,6 @@ fn state_directory_or_exit() -> std::path::PathBuf {
         report_canonical_error(format_args!("rabsd: config error: {error}"));
         std::process::exit(1)
     })
-}
-
-fn log_line(kind: &str, fields: &[(&str, &str)]) {
-    let mut line = format!("{{\"v\":1,\"kind\":\"{kind}\"");
-    for (key, value) in fields {
-        line.push_str(&format!(",\"{}\":\"{}\"", key, value.replace('"', "'")));
-    }
-    line.push('}');
-    report_canonical_error(format_args!("{line}"));
 }
 
 fn report_canonical_error(message: std::fmt::Arguments<'_>) {
@@ -687,14 +679,8 @@ fn daemon_json_exchange(
 fn read_bounded_cli_json(path: &std::path::Path) -> Result<serde_json::Value, String> {
     use std::io::Read as _;
     const LIMIT: u64 = 64 * 1024;
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|error| format!("stat {}: {error}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} must be a regular file", path.display()));
-    }
+    let file = daemon_paths::open_operator_input(path)
+        .map_err(|error| format!("open {}: {error}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(LIMIT + 1)
         .read_to_end(&mut bytes)
