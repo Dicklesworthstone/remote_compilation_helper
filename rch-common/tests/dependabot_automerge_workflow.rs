@@ -189,18 +189,28 @@ fn dsr_only_no_gha_workflow_debt_is_strictly_bounded() {
 fn dsr_only_no_active_tests_or_scripts_enforce_or_dispatch_github_actions() {
     let root = repo_root();
     let mut candidates = Vec::new();
-    for subdir in [
-        "rch-common/tests",
-        "rch/tests",
-        "rchd/tests",
-        "rch-telemetry/tests",
-        "rch-wkr/tests",
-        "rch-hook/tests",
-        "tests/true_e2e",
-        "scripts",
-    ] {
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml"))
+        .expect("workspace manifest")
+        .parse::<toml::Table>()
+        .expect("valid workspace manifest");
+    let members = manifest["workspace"]["members"]
+        .as_array()
+        .expect("workspace members");
+    for member in members {
+        let package = root.join(member.as_str().expect("member path"));
+        assert!(
+            package.join("Cargo.toml").is_file(),
+            "unresolved member {member}"
+        );
+        collect_files_recursive(&package.join("tests"), &["rs", "sh"], &mut candidates);
+    }
+    for subdir in ["tests/true_e2e", "scripts"] {
         collect_files_recursive(&root.join(subdir), &["rs", "sh"], &mut candidates);
     }
+    assert!(
+        candidates.contains(&root.join("rabs-protocol/tests/license_metadata.rs")),
+        "the RABS release metadata gate must be covered"
+    );
     candidates.sort();
 
     let mut all_violations = Vec::new();
@@ -249,7 +259,7 @@ fn dsr_only_guard_rejects_planted_gha_dispatch_and_new_workflow_file() {
     // Planted negative control 2: active Rust test enforcing `.github/workflows/ci.yml`.
     let bad_test = "fn check() {\n    let p = root.join(\".github/workflows/ci.yml\");\n}\n";
     let test_violations =
-        scan_text_for_active_gha_usage("rch-common/tests/planted_ci.rs", bad_test);
+        scan_text_for_active_gha_usage("rabs-protocol/tests/planted_ci.rs", bad_test);
     assert_eq!(
         test_violations.len(),
         1,

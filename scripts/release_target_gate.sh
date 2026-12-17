@@ -11,6 +11,7 @@
 #
 #   scripts/release_target_gate.sh <commit> [--with-rabs] [--linux-builder HOST] [--skip-linux] [--skip-darwin]
 # --with-rabs also builds and verifies the nine RABS tools on both Linux targets.
+# Syft and DSR generate and check both source SBOMs at the selected commit.
 #
 # - Source is `git archive <commit>`: never the working tree, never a worktree.
 # - darwin/arm64 (run this on the Mac release host): native build with the
@@ -30,7 +31,7 @@
 set -u
 
 usage() {
-    sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,28p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-2}"
 }
 
@@ -66,6 +67,44 @@ status=0
 record() { # target verdict detail
     results+=("$(printf '%-14s %-4s %s' "$1" "$2" "$3")")
     [ "$2" = PASS ] || status=1
+}
+
+# Scan one fresh archive before any compiler runs. Keep documents outside the
+# input tree so the second format cannot include the first as a dependency.
+gate_source_sbom() {
+    local root=${RCH_GATE_DARWIN_ROOT:-/Users/Shared/rch-release-gate}
+    local stage
+    if ! mkdir -p "$root" || ! stage=$(mktemp -d "$root/sbom-$short.XXXXXXXX"); then
+        record source/sbom FAIL "cannot create SBOM stage under $root"
+        return
+    fi
+    if ! (set -o pipefail; mkdir "$stage/source" &&
+        git -C "$repo" archive "$sha" | tar -x -C "$stage/source"); then
+        record source/sbom FAIL "cannot archive $sha in $stage"
+        return
+    fi
+    if ! SYFT_CHECK_FOR_APP_UPDATE=false syft scan "dir:$stage/source" \
+        --source-name "remote_compilation_helper@$sha" --source-version "$version" \
+        -o "spdx-json=$stage/sbom.spdx.json" -o "cyclonedx-json=$stage/sbom.cdx.json" ||
+        ! dsr sbom verify "$stage/sbom.spdx.json" --format spdx ||
+        ! dsr sbom verify "$stage/sbom.cdx.json" --format cyclonedx; then
+        record source/sbom FAIL "source SBOM generation or verification failed in $stage"
+        return
+    fi
+    # A syntactically valid, empty inventory passes document verification.
+    # Require both the core and sidecar from this workspace in each format.
+    if ! jq -es --arg version "$version" --arg source "remote_compilation_helper@$sha" '
+        def has_crates:
+            [.[] | select((.versionInfo // .version) == $version) | .name] |
+            index("rch") != null and index("rabsd") != null;
+        length == 2 and .[0].name == $source and
+        .[1].metadata.component.name == $source and .[1].metadata.component.version == $version and
+        (.[0].packages | has_crates) and (.[1].components | has_crates)
+    ' "$stage/sbom.spdx.json" "$stage/sbom.cdx.json" >/dev/null; then
+        record source/sbom FAIL "wrong source identity or missing rch/rabsd $version in $stage"
+        return
+    fi
+    record source/sbom PASS "SPDX and CycloneDX for $sha in $stage"
 }
 
 # --version must name this release and this commit.
@@ -238,6 +277,7 @@ REMOTE
 }
 
 echo "release target gate: v$version at $sha (toolchain $channel)"
+gate_source_sbom
 [ "$skip_darwin" = 1 ] || gate_darwin
 [ "$skip_linux" = 1 ] || gate_linux
 echo

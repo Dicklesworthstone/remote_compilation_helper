@@ -118,3 +118,14 @@ Inspect the returned HTML locally. Run validation locally or through RCH.
 The project uses DSR (doodlestein_self_releaser) exclusively for CI and releases.
 Before tagging, run the [release target gate](../scripts/release_target_gate.sh)
 on the Mac release host for the exact candidate commit.
+Keep Syft, DSR and jq on the release host's PATH. The gate scans a fresh
+archive of that commit, verifies the SPDX and CycloneDX documents with DSR
+and checks that both list `rch` and `rabsd` at the workspace version. The
+`source/sbom` result names the directory holding both documents. These
+describe source dependencies. The release host still needs to verify the
+target binaries and packages.
+
+To check the source inventories alone, set `RCH_GATE_DARWIN_ROOT` to a
+writable staging directory and pass both `--skip-darwin` and `--skip-linux`.
+Even with a passing `source/sbom` result, the skipped builds give a partial
+result with exit code 1. Only a complete run can approve a tag.

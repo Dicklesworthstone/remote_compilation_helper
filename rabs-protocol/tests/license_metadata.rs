@@ -4,8 +4,9 @@
 //! in the repo may advertise the project as ordinary OSI MIT. This gate
 //! pins every metadata surface to the rider-bearing representation:
 //!
-//! - workspace Cargo metadata uses the `LicenseRef` form (syft-derived
-//!   SBOMs inherit it from here);
+//! - workspace Cargo metadata uses the `LicenseRef` form. Syft can report
+//!   NOASSERTION for workspace members, so check the manifest directly;
+//! - the pre-tag gate generates and validates both source inventories;
 //! - every member crate inherits `license.workspace = true` — no crate
 //!   can drift back to plain `MIT`;
 //! - the LICENSE file itself still names the rider and carries the
@@ -152,7 +153,7 @@ struct LicenseConformanceInputs {
     member_crates: Vec<MemberCrateLicenseSnapshot>,
     root_license: String,
     readme: String,
-    release_workflow: String,
+    release_gate: String,
     installer_script: String,
     dashboard_package_json: String,
 }
@@ -169,9 +170,9 @@ enum LicenseConformanceViolation {
     ReadmeCarriesPlainMitBadge,
     ReadmeMissingRiderDisclosure,
     ReadmeMissingSpdxLicenseRef,
-    ReleaseWorkflowMissingSpdxSbomGeneration,
-    ReleaseWorkflowMissingCycloneDxSbomGeneration,
-    ReleaseWorkflowOverridesSpdxWithPlainMit,
+    ReleaseGateMissingSpdxSbom,
+    ReleaseGateMissingCycloneDxSbom,
+    ReleaseGateOverridesSpdxWithPlainMit,
     InstallerClaimsPlainMit,
     DashboardClaimsPlainMit,
 }
@@ -181,7 +182,7 @@ fn load_live_conformance_inputs() -> LicenseConformanceInputs {
     let workspace_cargo_toml = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     let root_license = fs::read_to_string(root.join("LICENSE")).unwrap();
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let release_workflow = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let release_gate = fs::read_to_string(root.join("scripts/release_target_gate.sh")).unwrap();
     let installer_script = fs::read_to_string(root.join("install.sh")).unwrap();
     let dashboard_package_json = fs::read_to_string(root.join("dashboard/package.json")).unwrap();
 
@@ -218,7 +219,7 @@ fn load_live_conformance_inputs() -> LicenseConformanceInputs {
         member_crates,
         root_license,
         readme,
-        release_workflow,
+        release_gate,
         installer_script,
         dashboard_package_json,
     }
@@ -301,17 +302,40 @@ fn evaluate_license_conformance(
         violations.push(LicenseConformanceViolation::ReadmeMissingSpdxLicenseRef);
     }
 
-    if !inputs.release_workflow.contains("spdx-json") {
-        violations.push(LicenseConformanceViolation::ReleaseWorkflowMissingSpdxSbomGeneration);
+    // The pre-tag script checks real documents. Here pin the connection to
+    // that check, including the invocation and the matching DSR verifier.
+    let active = inputs
+        .release_gate
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'));
+    let scans_source = active.clone().any(|line| line == "gate_source_sbom")
+        && active
+            .clone()
+            .any(|line| line.contains(r#"syft scan "dir:$stage/source""#));
+    for (format, suffix, violation) in [
+        (
+            "spdx",
+            "spdx",
+            LicenseConformanceViolation::ReleaseGateMissingSpdxSbom,
+        ),
+        (
+            "cyclonedx",
+            "cdx",
+            LicenseConformanceViolation::ReleaseGateMissingCycloneDxSbom,
+        ),
+    ] {
+        let output = format!(r#"-o "{format}-json=$stage/sbom.{suffix}.json""#);
+        let verify = format!(r#"dsr sbom verify "$stage/sbom.{suffix}.json" --format {format}"#);
+        if !scans_source
+            || !active.clone().any(|line| line.contains(&output))
+            || !active.clone().any(|line| line.contains(&verify))
+        {
+            violations.push(violation);
+        }
     }
-    if !inputs.release_workflow.contains("cyclonedx-json") {
-        violations.push(LicenseConformanceViolation::ReleaseWorkflowMissingCycloneDxSbomGeneration);
-    }
-    if inputs
-        .release_workflow
-        .contains("SPDX-License-Identifier: MIT")
-    {
-        violations.push(LicenseConformanceViolation::ReleaseWorkflowOverridesSpdxWithPlainMit);
+    if inputs.release_gate.contains("SPDX-License-Identifier: MIT") {
+        violations.push(LicenseConformanceViolation::ReleaseGateOverridesSpdxWithPlainMit);
     }
 
     if inputs
@@ -414,15 +438,37 @@ fn s017_conformance_gate_turns_red_on_every_seeded_mismatch() {
         ])
     );
 
-    // 6. Seeded SPDX/SBOM workflow regression.
+    // 6. A missing invocation, a missing verifier or a mislabeled document
+    // must each fail even when both format names remain in the script.
     let mut seeded_sbom = baseline.clone();
-    seeded_sbom.release_workflow = "# SPDX-License-Identifier: MIT\nname: Release\n".to_owned();
+    seeded_sbom.release_gate = baseline.release_gate.replace(
+        "\ngate_source_sbom\n",
+        "\n# gate_source_sbom\n# SPDX-License-Identifier: MIT\n",
+    );
     assert_eq!(
         evaluate_license_conformance(&seeded_sbom),
         Err(vec![
-            LicenseConformanceViolation::ReleaseWorkflowMissingSpdxSbomGeneration,
-            LicenseConformanceViolation::ReleaseWorkflowMissingCycloneDxSbomGeneration,
-            LicenseConformanceViolation::ReleaseWorkflowOverridesSpdxWithPlainMit,
+            LicenseConformanceViolation::ReleaseGateMissingSpdxSbom,
+            LicenseConformanceViolation::ReleaseGateMissingCycloneDxSbom,
+            LicenseConformanceViolation::ReleaseGateOverridesSpdxWithPlainMit,
+        ])
+    );
+    seeded_sbom.release_gate = baseline
+        .release_gate
+        .replace("--format spdx", "--format cyclonedx");
+    assert_eq!(
+        evaluate_license_conformance(&seeded_sbom),
+        Err(vec![
+            LicenseConformanceViolation::ReleaseGateMissingSpdxSbom
+        ])
+    );
+    seeded_sbom.release_gate = baseline
+        .release_gate
+        .replace("cyclonedx-json=", "spdx-json=");
+    assert_eq!(
+        evaluate_license_conformance(&seeded_sbom),
+        Err(vec![
+            LicenseConformanceViolation::ReleaseGateMissingCycloneDxSbom
         ])
     );
 
