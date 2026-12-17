@@ -13034,7 +13034,15 @@ mod tests {
             // Command substitutions, subshells, direct calls and if tests.
             if !line.starts_with('#') && !line.starts_with("for ") && !line.contains("[[") {
                 for exe in [r#""$rch_bin" "#, r#""$INSTALL_DIR/$HOOK_BIN" "#] {
-                    if let Some((_, tail)) = line.split_once(exe) {
+                    if let Some((head, tail)) = line.split_once(exe) {
+                        // An element of an array literal (name=(...), name+=(...))
+                        // is a value, not a call.
+                        if head
+                            .rfind("=(")
+                            .is_some_and(|open| !head[open..].contains(')'))
+                        {
+                            continue;
+                        }
                         let args = tail.split(" 2>").next().unwrap();
                         candidates.push(args.split([';', ')', '|']).next().unwrap().trim());
                     }
@@ -13072,6 +13080,17 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].1, ["rch", "agents", "detect"]);
         assert!(Cli::try_parse_from(&bad[0].1).is_err());
+        // The hook binary named inside an array literal is a value, wherever it
+        // sits; a direct call of it is still scanned.
+        for array in [
+            r#"binaries=("$INSTALL_DIR/$HOOK_BIN" "$INSTALL_DIR/$DAEMON_BIN")"#,
+            r#"binaries+=("$INSTALL_DIR/$WORKER_BIN" "$INSTALL_DIR/$HOOK_BIN" "$x")"#,
+        ] {
+            assert!(cli_invocations(array).is_empty(), "{array}");
+        }
+        let direct = cli_invocations(r#"out=$("$INSTALL_DIR/$HOOK_BIN" agents detect 2>&1)"#);
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].1, ["rch", "agents", "detect"]);
         assert_cli_invocations_parse("install.sh");
     }
 

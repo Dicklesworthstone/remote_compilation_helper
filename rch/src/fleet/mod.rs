@@ -1368,9 +1368,18 @@ mod tests {
             assert_eq!(json["success"], false);
             assert_eq!(json["error"]["code"], "RCH-E206");
             assert_eq!(json["data"]["status"], "Failed");
-            assert_eq!(json["data"]["deployed"], 2);
-            assert_eq!(json["data"]["skipped"], 1);
-            assert_eq!(json["data"]["failed"], 1);
+            // toon_rust decodes every number as f64: require the exact integer
+            // in JSON and an exactly integral f64 of the same value in TOON.
+            let count = |field: &str| match format {
+                OutputFormat::Json => json["data"][field].as_u64(),
+                OutputFormat::Toon => json["data"][field]
+                    .as_f64()
+                    .filter(|value| value.fract() == 0.0 && *value >= 0.0)
+                    .map(|value| value as u64),
+            };
+            assert_eq!(count("deployed"), Some(2), "{format:?}");
+            assert_eq!(count("skipped"), Some(1), "{format:?}");
+            assert_eq!(count("failed"), Some(1), "{format:?}");
             assert_eq!(json["data"]["failed_workers"][0], "broken");
         }
         for outcome in [
