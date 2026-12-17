@@ -149,6 +149,10 @@ int main(int argc, char **argv) {
                 "PATH".to_owned(),
                 format!("{}:/usr/bin:/bin", root.display()),
             );
+            // rch exports the dispatcher's timing scale into remote builds
+            // (timing::shell_prefix). The outer test deadlines are fixed, so
+            // run the protocol at the unscaled budgets they were written for.
+            env.insert("RCH_TIMING_SCALE".to_owned(), "1".to_owned());
             env.insert(
                 "RCH_CONTROL_TEST_ROOT".to_owned(),
                 root.to_string_lossy().into_owned(),
@@ -845,6 +849,9 @@ printf '%s\n' "$value"
                 "PATH".to_owned(),
                 format!("{}:/usr/bin:/bin", root.display()),
             );
+            // The recovery budget and the fake clocks below assume the
+            // unscaled budget; see ControlFixture::new.
+            env.insert("RCH_TIMING_SCALE".to_owned(), "1".to_owned());
             env.insert(
                 "RCH_CENSUS_ROOT".to_owned(),
                 root.to_string_lossy().into_owned(),
