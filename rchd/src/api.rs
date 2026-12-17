@@ -4081,6 +4081,9 @@ async fn handle_select_worker_request_inner(
                                 Some(rch_common::BuildDiskBudget {
                                     max_growth_bytes: u64::from(state.disk_headroom_gib)
                                         * rch_common::BuildDiskBudget::GIB,
+                                    uncapped_growth_bytes: disk_budget
+                                        .filter(|budget| budget.max_growth_bytes == u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB)
+                                        .and_then(|budget| budget.uncapped_growth_bytes),
                                     min_free_bytes: state
                                         .disk_floor_gib
                                         .saturating_mul(rch_common::BuildDiskBudget::GIB),
@@ -4100,6 +4103,7 @@ async fn handle_select_worker_request_inner(
                                     ) * rch_common::BuildDiskBudget::GIB,
                                     min_free_bytes: disk_budget
                                         .map_or(0, |budget| budget.min_free_bytes),
+                                    uncapped_growth_bytes: None,
                                     warm_policy: None,
                                 })
                             } else {
@@ -10456,6 +10460,93 @@ mod tests {
             "failed growth cannot bypass the cold allowance and protected free-space floor"
         );
         assert!(ctx.history.active_builds().is_empty());
+    }
+
+    #[tokio::test]
+    async fn worker_growth_cap_matches_socket_preview_and_two_durable_admissions() {
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        // 60 GiB free with a 10 GiB floor can fund one 40 GiB cold job,
+        // or two 20 GiB capped ones, even with an explicit larger request.
+        for (cap, requested, accepted) in [
+            (None, 0, 1),
+            (Some(80), 0, 1),
+            (Some(20), 0, 2),
+            (Some(20), 48, 2),
+        ] {
+            let dir = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("history.jsonl");
+            let pool = WorkerPool::new();
+            let mut config = make_test_worker("small", 8);
+            rch_common::types::set_worker_growth_cap(
+                &mut config.tags,
+                cap.and_then(std::num::NonZeroU32::new),
+            );
+            pool.add_worker(config).await;
+            set_test_build_disk(&pool, "small", 60.0).await;
+            let mut ctx = make_test_context(pool);
+            replace_test_history(
+                &mut ctx,
+                BuildHistory::new(10).with_persistence(path.clone()),
+            );
+            let estimate = 40_u32.max(requested);
+            let allowance = estimate.min(cap.unwrap_or(u32::MAX));
+            for attempt in 0..=accepted {
+                let preview: rch_common::admission_preview::PreviewRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "protocol_version": 1, "project": format!("cap-{attempt}"),
+                        "command":"cargo test --workspace", "estimated_cores":1,
+                        "disk_headroom_gib":requested, "preferred_workers":["small"],
+                        "required_runtime":"none"
+                    }))
+                    .unwrap();
+                let observed = send_socket_request(&ctx, &preview.request_line().unwrap()).await;
+                let selection = &observed["selection"];
+                assert!(selection["build_id"].is_null());
+                assert_eq!(ctx.history.active_builds().len(), attempt);
+                let actual = handle_select_worker_with_wrapper(
+                    &ctx,
+                    preview.into_selection().unwrap(),
+                    false,
+                    None,
+                    Some(format!("rchw-cap-{attempt}")),
+                )
+                .await
+                .unwrap();
+                if attempt == accepted {
+                    assert!(selection["worker"].is_null(), "{observed}");
+                    assert!(actual.worker.is_none(), "must not spend the floor");
+                    assert!(actual.build_id.is_none());
+                    break;
+                }
+                let budget = actual.worker.unwrap().disk_budget.unwrap();
+                assert_eq!(
+                    selection["worker"]["disk_budget"],
+                    serde_json::to_value(budget).unwrap()
+                );
+                assert_eq!(budget.max_growth_bytes, u64::from(allowance) * gib);
+                assert_eq!(
+                    budget.uncapped_growth_bytes,
+                    (allowance < estimate).then_some(u64::from(estimate) * gib)
+                );
+                assert_eq!(budget.min_free_bytes, 10 * gib);
+                assert_eq!(
+                    ctx.history
+                        .active_build(actual.build_id.unwrap())
+                        .unwrap()
+                        .disk_headroom_gib,
+                    allowance
+                );
+            }
+            let expected = u64::from(allowance) * accepted as u64;
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("small"), expected);
+            let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+            assert_eq!(restored.reserved_disk_headroom_gib("small"), expected);
+            assert_eq!(restored.active_builds().len(), accepted);
+        }
     }
 
     #[tokio::test]

@@ -448,6 +448,10 @@ pub struct WorkerEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
 
+    /// Maximum additional allocation per job in GiB, including cold retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_build_growth_gib: Option<std::num::NonZeroU32>,
+
     /// Worker-local staging base for isolated/off-root source namespaces.
     #[serde(
         default,
@@ -467,6 +471,7 @@ impl From<WorkerEntry> for WorkerConfig {
         // the declaration rides the tag vector every downstream path already
         // carries, instead of a parallel field.
         let mut tags = entry.tags;
+        rch_common::types::set_worker_growth_cap(&mut tags, entry.max_build_growth_gib);
         if let Some(os) = entry
             .os
             .as_deref()
@@ -984,6 +989,7 @@ enabled = true
             tags: vec!["rust".to_string()],
             tools: Vec::new(),
             os: None,
+            max_build_growth_gib: None,
             remote_base: None,
             enabled: true,
         };
@@ -1532,6 +1538,7 @@ tags = ["rust"]
             tags: vec!["tag1".to_string(), "tag2".to_string()],
             tools: Vec::new(),
             os: None,
+            max_build_growth_gib: None,
             remote_base: Some("/srv/worker-staging".into()),
             enabled: true,
         };

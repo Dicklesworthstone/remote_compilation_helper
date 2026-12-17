@@ -9973,6 +9973,7 @@ fn clean_overlay_disk_budget_diagnostic_survives_saturated_ui_and_unconfirmed_co
 
     let budget = rch_common::BuildDiskBudget {
         max_growth_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+        uncapped_growth_bytes: None,
         min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
         warm_policy: None,
     };
@@ -10994,6 +10995,7 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         project_lane: 0,
         disk_budget: Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 3 * gib,
+            uncapped_growth_bytes: None,
             min_free_bytes: 10 * gib,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 105 * gib,

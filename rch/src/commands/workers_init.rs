@@ -390,9 +390,15 @@ fn upsert_worker_entry(existing: Option<&str>, worker: &WorkerConfig) -> Result<
             .filter(|slot| slot.get("id").and_then(toml::Value::as_str) == Some(worker.id.as_str()))
         {
             // Re-initialising a worker must not re-enable one an operator
-            // parked, nor drop its declared tool requirements or OS fence.
+            // parked, nor drop its tool requirements, OS fence or disk policy.
             let mut replacement = entry.clone();
-            for key in ["enabled", "tools", "os", "remote_base"] {
+            for key in [
+                "enabled",
+                "tools",
+                "os",
+                "remote_base",
+                "max_build_growth_gib",
+            ] {
                 if let (Some(kept), Some(fields)) = (slot.get(key), replacement.as_table_mut()) {
                     fields.insert(key.to_owned(), kept.clone());
                 }
@@ -459,14 +465,14 @@ fn serialize_workers_config(workers: &[WorkerConfig]) -> Result<String> {
                 identity_file: worker.identity_file.clone(),
                 total_slots: worker.total_slots,
                 priority: worker.priority,
-                // Lift the declaration back out of the reserved tag so the
-                // rewritten file keeps the `os = "..."` key an operator wrote,
-                // and does not leak `os:windows` into the visible tag list.
+                // Render reserved tags as the operator's typed declarations.
                 os: rch_common::declared_os(&worker.tags),
+                max_build_growth_gib: rch_common::types::worker_growth_cap(&worker.tags),
                 tags: worker
                     .tags
                     .iter()
                     .filter(|tag| !tag.starts_with(rch_common::OS_TAG_PREFIX))
+                    .filter(|tag| !tag.starts_with(rch_common::types::GROWTH_CAP_TAG_PREFIX))
                     .cloned()
                     .collect(),
                 tools: worker.tools.clone(),
@@ -883,6 +889,7 @@ id = "mac-builder"
 host = "old.example"
 os = "darwin"
 remote_base = "/Volumes/Build Disk/rch"
+max_build_growth_gib = 9
 enabled = false
 tools = [{ name = "xcode", command = ["/Applications/Xcode Beta.app/Contents/Developer/usr/bin/xcodebuild", "-version"] }]
 "#;
@@ -894,7 +901,34 @@ tools = [{ name = "xcode", command = ["/Applications/Xcode Beta.app/Contents/Dev
         assert_eq!(after.workers[0].tools, before.workers[0].tools);
         assert_eq!(after.workers[0].os.as_deref(), Some("darwin"));
         assert_eq!(after.workers[0].remote_base, before.workers[0].remote_base);
+        assert_eq!(after.workers[0].max_build_growth_gib.unwrap().get(), 9);
         assert!(!after.workers[0].enabled);
+    }
+
+    #[test]
+    fn serialize_workers_config_roundtrips_only_explicit_max_build_growth_gib() {
+        let _guard = test_guard!();
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let prefix = rch_common::types::GROWTH_CAP_TAG_PREFIX;
+        let fleet = format!(
+            "[[workers]]\nid='limited'\nhost='a.example'\ntags=['fast','{prefix}1']\n\
+             max_build_growth_gib=12\n\
+             [[workers]]\nid='ordinary'\nhost='b.example'\ntags=['{prefix}2']\n"
+        );
+        std::fs::write(directory.path().join("workers.toml"), fleet).unwrap();
+        super::super::helpers::set_test_config_dir_override(Some(directory.path().to_path_buf()));
+        let loaded = super::super::helpers::load_workers_from_config();
+        super::super::helpers::set_test_config_dir_override(None);
+        let rewritten = serialize_workers_config(&loaded.unwrap()).unwrap();
+        let after: WorkersConfig = toml::from_str(&rewritten).unwrap();
+        assert_eq!(after.workers.len(), 2);
+        assert_eq!(after.workers[0].max_build_growth_gib.unwrap().get(), 12);
+        assert_eq!(after.workers[0].tags, ["fast"]);
+        assert!(after.workers[1].max_build_growth_gib.is_none());
+        assert!(after.workers[1].tags.is_empty());
     }
 
     #[test]
@@ -1097,6 +1131,7 @@ tools = [{ name = "xcode", command = ["/Applications/Xcode Beta.app/Contents/Dev
         let raw: toml::Value = toml::from_str(&rendered).unwrap();
         assert!(raw["workers"][0].get("tools").is_none());
         assert!(raw["workers"][0].get("os").is_none());
+        assert!(raw["workers"][0].get("max_build_growth_gib").is_none());
         let parsed: WorkersConfig = toml::from_str(&rendered).unwrap();
         assert!(parsed.workers[0].tools.is_empty());
         assert!(parsed.workers[0].os.is_none());

@@ -754,6 +754,7 @@ mod tests {
                     tools: Vec::new(),
                     remote_base: None,
                     os: None,
+                    max_build_growth_gib: None,
                     enabled: true,
                 },
                 config::WorkerEntry {
@@ -767,6 +768,7 @@ mod tests {
                     tools: Vec::new(),
                     remote_base: None,
                     os: None,
+                    max_build_growth_gib: None,
                     enabled: true,
                 },
             ],
@@ -793,6 +795,7 @@ mod tests {
                 tools: Vec::new(),
                 remote_base: None,
                 os: None,
+                max_build_growth_gib: None,
                 enabled: true,
             }],
         };
@@ -1363,6 +1366,7 @@ enabled = true
                 tools: Vec::new(),
                 remote_base: None,
                 os: None,
+                max_build_growth_gib: None,
                 enabled: false,
             }],
         };
@@ -1389,6 +1393,7 @@ enabled = true
                 tools: Vec::new(),
                 remote_base: None,
                 os: None,
+                max_build_growth_gib: None,
                 enabled: true,
             }],
         };
@@ -1459,6 +1464,7 @@ enabled = true
             workers: vec![crate::config::WorkerEntry {
                 id: "worker;rm -rf /".to_string(),
                 os: None,
+                max_build_growth_gib: None,
                 enabled: true,
                 host: "1.2.3.4".to_string(),
                 user: "ubuntu".to_string(),
@@ -1983,6 +1989,58 @@ enabled = true
         assert!(busy.reserve_slots(1).await);
         busy.add_cached_project("retained-project".to_owned()).await;
         pool
+    }
+
+    #[tokio::test]
+    async fn worker_growth_cap_reload_binds_only_new_snapshots_and_rejects_zero() {
+        let _guard = test_guard!();
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("workers.toml");
+        let inventory = "[[workers]]\nid='cap'\nhost='worker.example'\ntags=['fast','max_build_growth_gib:1']\n";
+        std::fs::write(&path, inventory).unwrap();
+        let pool = WorkerPool::new();
+        assert_eq!(
+            reload_workers(&pool, Some(&path), true)
+                .await
+                .unwrap()
+                .added,
+            1
+        );
+        let worker = pool.get(&WorkerId::new("cap")).await.unwrap();
+        let original = worker.endpoint_snapshot().await;
+        assert_eq!(original.config.tags, ["fast"]);
+        let cap = |snapshot: &crate::workers::WorkerEndpointSnapshot| {
+            rch_common::types::worker_growth_cap(&snapshot.config.tags)
+                .map(std::num::NonZeroU32::get)
+        };
+        std::fs::write(&path, format!("{inventory}max_build_growth_gib=12\n")).unwrap();
+        assert_eq!(
+            reload_workers(&pool, Some(&path), true)
+                .await
+                .unwrap()
+                .updated,
+            1
+        );
+        let limited = worker.endpoint_snapshot().await;
+        assert_eq!(cap(&limited), Some(12));
+        assert_eq!(cap(&original), None);
+        assert!(!original.source_was_retargeted());
+        std::fs::write(&path, format!("{inventory}max_build_growth_gib=0\n")).unwrap();
+        assert!(reload_workers(&pool, Some(&path), false).await.is_err());
+        assert_eq!(cap(&worker.endpoint_snapshot().await), Some(12));
+        std::fs::write(&path, inventory).unwrap();
+        assert_eq!(
+            reload_workers(&pool, Some(&path), true)
+                .await
+                .unwrap()
+                .updated,
+            1
+        );
+        assert_eq!(cap(&worker.endpoint_snapshot().await), None);
+        assert_eq!(cap(&limited), Some(12));
     }
 
     #[tokio::test]

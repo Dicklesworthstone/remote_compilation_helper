@@ -6707,6 +6707,7 @@ mod tests {
         });
         let budget = rch_common::BuildDiskBudget {
             max_growth_bytes: 4 * GIB,
+            uncapped_growth_bytes: None,
             min_free_bytes: 10 * GIB,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 20 * GIB,
@@ -6788,6 +6789,7 @@ mod tests {
         let total_peaks = [81, 84, 95];
         let unguarded_fixture = rch_common::BuildDiskBudget {
             max_growth_bytes: 0,
+            uncapped_growth_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         };
@@ -7003,6 +7005,7 @@ mod tests {
             &request,
             rch_common::BuildDiskBudget {
                 max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                 warm_policy: None,
             },
@@ -7171,6 +7174,7 @@ mod tests {
             let request = warm_test_request("legacy-cold", "cargo check");
             let cold = rch_common::BuildDiskBudget {
                 max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                 warm_policy: None,
             };

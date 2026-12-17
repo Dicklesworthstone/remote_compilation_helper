@@ -904,6 +904,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let budget = Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
+            uncapped_growth_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         });
@@ -972,6 +973,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let budget = Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
+            uncapped_growth_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         });
@@ -1005,6 +1007,7 @@ mod tests {
             "printf started > output",
             Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 1 << 62,
                 warm_policy: None,
             }),
@@ -1026,16 +1029,22 @@ mod tests {
             return;
         }
         let directory = tempfile::tempdir().unwrap();
+        // The output would fit the original 4 MiB allowance. Only the
+        // effective 1 MiB cap must reach the worker's allocation monitor.
+        let capped = rch_common::BuildDiskBudget {
+            max_growth_bytes: 4 << 20,
+            uncapped_growth_bytes: None,
+            min_free_bytes: 1 << 20,
+            warm_policy: None,
+        }
+        .with_growth_cap(1 << 20);
+        assert_eq!(capped.max_growth_bytes, 1 << 20);
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             execute_with_disk_budget(
                 directory.path().to_str().unwrap(),
                 "head -c 2097152 /dev/zero > outside-target; sleep 20",
-                Some(rch_common::BuildDiskBudget {
-                    max_growth_bytes: 1 << 20,
-                    min_free_bytes: 1 << 20,
-                    warm_policy: None,
-                }),
+                Some(capped),
             ),
         )
         .await

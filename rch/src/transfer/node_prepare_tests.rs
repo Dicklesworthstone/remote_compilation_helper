@@ -51,6 +51,7 @@ fn qualified_preparation_keeps_disk_guard_inside_the_source_activity_group() {
     pipeline.source_authority_prefix = Some("env".to_owned());
     pipeline.disk_budget = Some(rch_common::BuildDiskBudget {
         max_growth_bytes: 1 << 30,
+        uncapped_growth_bytes: None,
         min_free_bytes: 0,
         warm_policy: None,
     });

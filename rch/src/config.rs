@@ -1679,6 +1679,15 @@ pub fn validate_workers_config_file(path: &Path) -> FileValidation {
             validation.error(format!("workers[{}].host cannot be empty", index));
         }
 
+        if let Some(cap) = table.get("max_build_growth_gib")
+            && cap.clone().try_into::<std::num::NonZeroU32>().is_err()
+        {
+            validation.error(format!(
+                "workers[{index}].max_build_growth_gib must be an integer from 1 to {}",
+                u32::MAX
+            ));
+        }
+
         if let Some(base) = table.get("remote_base") {
             match base.as_str() {
                 Some(base) => {
@@ -3580,6 +3589,9 @@ pub struct WorkerEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub remote_base: Option<String>,
+    /// Optional per-build disk growth cap on this worker, in GiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_build_growth_gib: Option<std::num::NonZeroU32>,
     /// Whether this worker is enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -3945,6 +3957,45 @@ tools = [
             let reparsed: WorkersConfig = toml::from_str(&rewritten).unwrap();
             assert!(reparsed.workers[0].tools.is_empty());
             assert!(reparsed.workers[0].os.is_none());
+        }
+    }
+
+    #[test]
+    fn workers_max_build_growth_gib_roundtrips_and_rejects_invalid_caps() {
+        let _guard = test_guard!();
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = root.path().join("workers.toml");
+        let entry = "[[workers]]\nid='worker'\nhost='worker.example'\nuser='builder'\n";
+        for cap in [1, 16, u32::MAX] {
+            let original = format!("{entry}max_build_growth_gib = {cap}\n");
+            std::fs::write(&path, original).unwrap();
+            let parsed = load_workers_config(Some(&path)).unwrap();
+            let validation = validate_workers_config_file(&path);
+            assert!(
+                !validation
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("max_build_growth_gib")),
+                "{cap}"
+            );
+            let rewritten = toml::to_string_pretty(&parsed).unwrap();
+            let reparsed: WorkersConfig = toml::from_str(&rewritten).unwrap();
+            assert_eq!(reparsed.workers[0].max_build_growth_gib.unwrap().get(), cap);
+        }
+        for bad in ["0", "-1", "4294967296", "1.5", "'10'"] {
+            std::fs::write(&path, format!("{entry}max_build_growth_gib = {bad}\n")).unwrap();
+            assert!(load_workers_config(Some(&path)).is_err(), "{bad}");
+            let validation = validate_workers_config_file(&path);
+            assert!(
+                validation
+                    .errors
+                    .iter()
+                    .any(|error| error.contains("workers[0].max_build_growth_gib")),
+                "{bad}"
+            );
         }
     }
 

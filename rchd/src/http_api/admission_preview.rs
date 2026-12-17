@@ -510,6 +510,7 @@ mod tests {
             selected.disk_budget,
             Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 20 * rch_common::BuildDiskBudget::GIB,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                 warm_policy: None,
             })
@@ -1093,6 +1094,7 @@ mod tests {
                 selected.disk_budget,
                 Some(rch_common::BuildDiskBudget {
                     max_growth_bytes: 4 * rch_common::BuildDiskBudget::GIB,
+                    uncapped_growth_bytes: None,
                     min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                     warm_policy: None,
                 })

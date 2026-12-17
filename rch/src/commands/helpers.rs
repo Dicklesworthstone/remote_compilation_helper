@@ -900,6 +900,14 @@ fn read_workers(for_setup: bool) -> Result<Vec<WorkerConfig>> {
                 tags.push(tag);
             }
         }
+        let growth_cap = entry
+            .get("max_build_growth_gib")
+            .map(|value| value.clone().try_into::<std::num::NonZeroU32>())
+            .transpose()
+            .with_context(|| {
+                format!("Invalid max_build_growth_gib for worker {id:?} in {config_path:?}")
+            })?;
+        rch_common::types::set_worker_growth_cap(&mut tags, growth_cap);
         let tools = entry
             .get("tools")
             .map(|value| {

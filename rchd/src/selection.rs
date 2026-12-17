@@ -785,6 +785,7 @@ impl WorkerSelector {
         };
         Some(rch_common::BuildDiskBudget {
             max_growth_bytes: u64::from(growth_gib) * rch_common::BuildDiskBudget::GIB,
+            uncapped_growth_bytes: None,
             min_free_bytes: floor_gib.saturating_mul(rch_common::BuildDiskBudget::GIB),
             warm_policy: None,
         })
@@ -799,22 +800,36 @@ impl WorkerSelector {
         endpoint: &WorkerEndpointSnapshot,
     ) -> Option<rch_common::BuildDiskBudget> {
         let cold = self.build_disk_budget(request)?;
+        let estimate = self.warm_budget(request, endpoint, cold).unwrap_or(cold);
+        Some(
+            match rch_common::types::worker_growth_cap(&endpoint.config.tags) {
+                Some(cap) => estimate
+                    .with_growth_cap(u64::from(cap.get()) * rch_common::BuildDiskBudget::GIB),
+                None => estimate,
+            },
+        )
+    }
+
+    fn warm_budget(
+        &self,
+        request: &SelectionRequest,
+        endpoint: &WorkerEndpointSnapshot,
+        cold: rch_common::BuildDiskBudget,
+    ) -> Option<rch_common::BuildDiskBudget> {
         if request.disk_observation_version != rch_common::BuildDiskObservation::VERSION
             || endpoint.source_was_retargeted()
             || u64::from(request.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB
                 >= cold.max_growth_bytes
         {
-            return Some(cold);
+            return None;
         }
-        let Some((growth, pools)) = request.command.as_deref().and_then(|command| {
+        let (growth, pools) = request.command.as_deref().and_then(|command| {
             self.build_history.as_ref()?.learned_warm_footprint(
                 &request.project,
                 command,
                 &crate::workers::WorkerEndpointIdentity::from_config(&endpoint.config),
             )
-        }) else {
-            return Some(cold);
-        };
+        })?;
         let max_growth_bytes = u64::from(
             rch_common::BuildDiskBudget::growth_budget_gib(growth).max(request.disk_headroom_gib),
         ) * rch_common::BuildDiskBudget::GIB;
@@ -823,7 +838,7 @@ impl WorkerSelector {
             pools,
         };
         if !policy.valid_for_budget(max_growth_bytes) {
-            return Some(cold);
+            return None;
         }
         Some(rch_common::BuildDiskBudget {
             max_growth_bytes,

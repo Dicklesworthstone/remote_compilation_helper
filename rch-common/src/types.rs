@@ -889,6 +889,10 @@ impl BuildDiskWarmPolicy {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct BuildDiskBudget {
     pub max_growth_bytes: u64,
+    /// Original job allowance when this endpoint's cap reduced it. Only
+    /// max_growth_bytes is reserved and enforced, even on older workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncapped_growth_bytes: Option<u64>,
     pub min_free_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_policy: Option<BuildDiskWarmPolicy>,
@@ -896,6 +900,24 @@ pub struct BuildDiskBudget {
 
 impl BuildDiskBudget {
     pub const GIB: u64 = 1 << 30;
+
+    /// Apply the operator limit last, including to a conditional cold retry.
+    /// Once the same allowance funds both cases, the pool scan is unnecessary.
+    #[must_use]
+    pub fn with_growth_cap(mut self, cap_bytes: u64) -> Self {
+        if self.max_growth_bytes > cap_bytes {
+            self.uncapped_growth_bytes
+                .get_or_insert(self.max_growth_bytes);
+            self.max_growth_bytes = cap_bytes;
+        }
+        if let Some(policy) = &mut self.warm_policy {
+            policy.cold_growth_bytes = policy.cold_growth_bytes.min(cap_bytes);
+            if policy.cold_growth_bytes <= self.max_growth_bytes {
+                self.warm_policy = None;
+            }
+        }
+        self
+    }
 
     /// Keep learned command families aligned with the cold estimator's scope.
     /// Workspace/all-target builds must not set a narrow package's prior.
@@ -1015,6 +1037,7 @@ impl BuildDiskBudget {
         let footprint = Self::cold_growth_gib(command)?;
         Some(Self {
             max_growth_bytes: u64::from(Self::growth_budget_gib(f64::from(footprint))) * Self::GIB,
+            uncapped_growth_bytes: None,
             min_free_bytes: 10 * Self::GIB,
             warm_policy: None,
         })
@@ -1378,6 +1401,23 @@ fn default_priority() -> u32 {
 
 /// Tag prefix reserved for the operator-declared host OS.
 pub const OS_TAG_PREFIX: &str = "os:";
+
+/// Carries the validated workers.toml limit through endpoint snapshots and
+/// reloads alongside the declared OS. Raw tags cannot set the policy.
+pub const GROWTH_CAP_TAG_PREFIX: &str = "max_build_growth_gib:";
+
+pub fn set_worker_growth_cap(tags: &mut Vec<String>, cap: Option<std::num::NonZeroU32>) {
+    tags.retain(|tag| !tag.starts_with(GROWTH_CAP_TAG_PREFIX));
+    if let Some(cap) = cap {
+        tags.push(format!("{GROWTH_CAP_TAG_PREFIX}{cap}"));
+    }
+}
+
+#[must_use]
+pub fn worker_growth_cap(tags: &[String]) -> Option<std::num::NonZeroU32> {
+    tags.iter()
+        .find_map(|tag| tag.strip_prefix(GROWTH_CAP_TAG_PREFIX)?.parse().ok())
+}
 
 /// The host OS an operator declared for a worker, from its tags.
 ///
@@ -6905,6 +6945,32 @@ retry_max = 2
         assert!(!policy.valid_for_budget(warm));
         policy.pools[0] = Some(pool);
         assert!(policy.valid_for_budget(warm));
+        let gib = BuildDiskBudget::GIB;
+        let budget = BuildDiskBudget {
+            max_growth_bytes: warm,
+            uncapped_growth_bytes: None,
+            min_free_bytes: 10 * gib,
+            warm_policy: Some(policy),
+        };
+        assert_eq!(budget.with_growth_cap(120 * gib), budget);
+        let smaller_retry = budget.with_growth_cap(8 * gib);
+        assert_eq!(smaller_retry.max_growth_bytes, warm);
+        assert_eq!(smaller_retry.uncapped_growth_bytes, None);
+        let retry = smaller_retry.warm_policy.unwrap();
+        assert!(retry.valid_for_budget(warm));
+        assert_eq!(retry.cold_growth_bytes, 8 * gib);
+        assert!(budget.with_growth_cap(warm).warm_policy.is_none());
+        let capped = budget.with_growth_cap(2 * gib);
+        assert!(capped.warm_policy.is_none());
+        assert_eq!(capped.max_growth_bytes, 2 * gib);
+        assert_eq!(capped.uncapped_growth_bytes, Some(warm));
+        assert_eq!(capped.min_free_bytes, 10 * gib);
+        let legacy = serde_json::to_value(budget).unwrap();
+        assert!(legacy.get("uncapped_growth_bytes").is_none());
+        assert_eq!(
+            serde_json::from_value::<BuildDiskBudget>(legacy).unwrap(),
+            budget
+        );
         assert!(!policy.valid_for_budget(0));
         assert!(!policy.valid_for_budget(policy.cold_growth_bytes));
         assert!(!policy.valid_for_budget(u64::MAX));

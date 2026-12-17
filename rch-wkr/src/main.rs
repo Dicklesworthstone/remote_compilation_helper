@@ -965,6 +965,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
                 (Some(max_growth_bytes), Some(min_free_bytes)) => {
                     Some(rch_common::BuildDiskBudget {
                         max_growth_bytes,
+                        uncapped_growth_bytes: None,
                         min_free_bytes,
                         warm_policy: None,
                     })

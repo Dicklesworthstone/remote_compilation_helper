@@ -659,6 +659,7 @@ fn generate_workers_toml(workers: &[WizardWorker]) -> Result<String> {
                 // worker a candidate for any job, which is the safe default.
                 os: None,
                 remote_base: None,
+                max_build_growth_gib: None,
                 enabled: true,
             })
             .collect(),
@@ -945,6 +946,7 @@ mod tests {
         assert_eq!(parsed.workers[0].identity_file, "/tmp/key\\with\"quote");
         assert!(parsed.workers[0].tools.is_empty());
         assert!(parsed.workers[0].os.is_none());
+        assert!(parsed.workers[0].max_build_growth_gib.is_none());
     }
 
     #[test]

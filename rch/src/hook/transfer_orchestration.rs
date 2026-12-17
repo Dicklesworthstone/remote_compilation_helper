@@ -1345,6 +1345,7 @@ fn admitted_execution_disk_budget(
         if admitted_headroom_gib > 0 {
             Some(BuildDiskBudget {
                 max_growth_bytes: u64::from(admitted_headroom_gib) * BuildDiskBudget::GIB,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 0,
                 warm_policy: None,
             })
@@ -5715,6 +5716,7 @@ mod tests {
         )
         .with_disk_budget(Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
+            uncapped_growth_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }));
@@ -6606,6 +6608,7 @@ mod tests {
         let returned = super::admitted_execution_disk_budget(
             Some(BuildDiskBudget {
                 max_growth_bytes: 80 * gib,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 30 * gib,
                 warm_policy: None,
             }),
@@ -6652,6 +6655,7 @@ mod tests {
         };
         let warm = BuildDiskBudget {
             max_growth_bytes: 3 * gib,
+            uncapped_growth_bytes: None,
             min_free_bytes: 10 * gib,
             warm_policy: Some(BuildDiskWarmPolicy {
                 cold_growth_bytes: 103 * gib,

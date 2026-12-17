@@ -7202,6 +7202,12 @@ exit \"$__rch_disk_status\"; }}"
         {
             return None;
         }
+        if let Some(original) = budget.uncapped_growth_bytes {
+            failure.detail.push_str(&format!(
+                " (worker max_build_growth_gib={} capped the allowance from {original} bytes)",
+                budget.max_growth_bytes / rch_common::BuildDiskBudget::GIB
+            ));
+        }
         failure.roots = vec![
             self.disk_source_root
                 .clone()
@@ -13991,6 +13997,7 @@ esac
             if let Some(min_free_bytes) = refusal_floor {
                 pipeline = pipeline.with_disk_budget(Some(rch_common::BuildDiskBudget {
                     max_growth_bytes: 8 << 20,
+                    uncapped_growth_bytes: None,
                     min_free_bytes,
                     warm_policy: None,
                 }));
@@ -15810,6 +15817,7 @@ Number of files transferred: 42
         .with_build_id(build_id)
         .with_disk_budget(Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
+            uncapped_growth_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }))
@@ -16367,6 +16375,32 @@ Number of files transferred: 42
     }
 
     #[test]
+    fn worker_growth_cap_detail_comes_from_the_admitted_budget_after_receipt_validation() {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let pipeline = disk_budget_test_pipeline(Path::new("/tmp/capped-job"), Some(1), 20)
+            .with_disk_budget(Some(
+                rch_common::BuildDiskBudget {
+                    max_growth_bytes: 30 * gib,
+                    uncapped_growth_bytes: None,
+                    min_free_bytes: 10 * gib,
+                    warm_policy: None,
+                }
+                .with_growth_cap(8 * gib),
+            ));
+        let refusal = serde_json::json!({
+            "reason":"growth", "started":true, "growth_bytes":9*gib,
+            "free_bytes":50*gib, "max_growth_bytes":8*gib, "min_free_bytes":10*gib,
+            "detail":"allocation limit exceeded"
+        });
+        let marker = format!("{}_DISK_BUDGET:{refusal}\n", pipeline.deadline_marker);
+        let failure = pipeline.parse_disk_budget_marker(&marker).unwrap();
+        assert!(failure.detail.contains("allocation limit exceeded"));
+        assert!(failure.detail.contains("max_build_growth_gib=8"));
+        assert!(failure.detail.contains(&(30 * gib).to_string()));
+        assert!(!failure.is_prelaunch_admission_refusal());
+    }
+
+    #[test]
     fn disk_budget_receipts_require_exact_nonce_budget_completion_and_status() {
         let pipeline = disk_budget_test_pipeline(Path::new("/tmp/disk-marker-test"), Some(1), 20);
         let other = disk_budget_test_pipeline(Path::new("/tmp/disk-marker-test"), Some(1), 20);
@@ -16645,6 +16679,7 @@ Number of files transferred: 42
         let pipeline = disk_budget_test_pipeline(Path::new("/tmp/warm-disk-marker"), Some(1), 20)
             .with_disk_budget(Some(BuildDiskBudget {
                 max_growth_bytes: 3 << 30,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 10 << 30,
                 warm_policy: Some(policy),
             }));
@@ -16756,6 +16791,7 @@ Number of files transferred: 42
                 .with_remote_cargo_target_dir_override(pool.to_str().unwrap())
                 .with_disk_budget(Some(BuildDiskBudget {
                     max_growth_bytes: 8 << 20,
+                    uncapped_growth_bytes: None,
                     min_free_bytes: 1 << 20,
                     warm_policy,
                 }))
@@ -16839,6 +16875,7 @@ Number of files transferred: 42
         // A separate cold reservation and a fresh attempt can now execute.
         let cold = make_pipeline(704, None).with_disk_budget(Some(BuildDiskBudget {
             max_growth_bytes: 64 << 20,
+            uncapped_growth_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }));
@@ -16952,6 +16989,7 @@ Number of files transferred: 42
         let pipeline = disk_budget_test_pipeline(&directory, Some(7), 15).with_disk_budget(Some(
             rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 1 << 20,
                 warm_policy: None,
             },
@@ -17002,6 +17040,7 @@ Number of files transferred: 42
             .with_disk_source_root(source.to_str().unwrap().to_owned())
             .with_disk_budget(Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
+                uncapped_growth_bytes: None,
                 min_free_bytes: 1 << 20,
                 warm_policy: None,
             }));
@@ -17049,6 +17088,7 @@ Number of files transferred: 42
             let pipeline = disk_budget_test_pipeline(&directory, build_id, 15).with_disk_budget(
                 Some(rch_common::BuildDiskBudget {
                     max_growth_bytes: 1 << 20,
+                    uncapped_growth_bytes: None,
                     min_free_bytes: 1 << 62,
                     warm_policy: None,
                 }),
@@ -18398,6 +18438,7 @@ Number of files transferred: 42
     fn warm_source_upload_test_budget() -> rch_common::BuildDiskBudget {
         rch_common::BuildDiskBudget {
             max_growth_bytes: 3 << 30,
+            uncapped_growth_bytes: None,
             min_free_bytes: 10 << 30,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 103 << 30,

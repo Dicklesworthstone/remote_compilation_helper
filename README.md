@@ -2775,6 +2775,19 @@ worker reserve floors and active reservations are accounted for separately.
 Recent high-water measurements are retained for 30 days in
 `history.footprints.json` beside the build history.
 
+On a worker where you have measured smaller builds, set `max_build_growth_gib = 12`
+in its `[[workers]]` entry in `workers.toml` to limit each new job to 12 GiB of
+additional allocation. Use a positive whole number. Omit the field for the
+normal estimate. Run `rch daemon reload` to apply changes to new admissions.
+Existing reservations keep their original limits.
+
+The cap applies after the learned or cold estimate and any explicit
+`disk_headroom_gib` request. It also limits cold retries. The protected
+free-space floor still applies. A low cap can cause the worker to stop a
+build with `RCH-E330`. When the cap reduces the allowance, `rch --json admit`
+shows the original `uncapped_growth_bytes` alongside the enforced
+`max_growth_bytes` in `data.selection.worker.disk_budget`.
+
 Use the exact project ID from `rch queue --json` to inspect the retained
 evidence and the cold admission budget for a command:
 
