@@ -462,6 +462,12 @@ reports that it manages an installed `rch` skill, or when you pass
 `--skip-skill` (or set `RCH_SKIP_SKILL=1`, which suits unattended updaters).
 Skipping the skill never affects the binaries, the hook or the daemon.
 
+On a dispatcher with configured workers, online `--easy-mode` also deploys
+`rch-wkr` and verifies the fleet. If either step fails, the installer runs
+diagnostics and exits 1. The local binaries remain installed. Set
+`RCH_SKIP_FLEET_SYNC=1` to manage worker upgrades separately. Offline
+installation skips both fleet sync and the online doctor check.
+
 Choose the installation by the job each host performs.
 
 | Host | Installer option | What to check |
@@ -2417,6 +2423,18 @@ If deployment fails after the dispatcher update, the command exits nonzero
 and reports the installed version, backup path and affected worker IDs.
 Some workers may already have updated. Verify the affected workers before
 retrying them individually.
+
+Fleet commands validate enabled SSH destinations before contacting workers.
+Each enabled entry needs a unique ID and an explicit host. Review the
+selection with `rch fleet deploy --dry-run`. Canary percentages range from
+1 to 100.
+
+`rch fleet deploy` and `rch fleet verify` exit 1 if any targeted worker
+fails. JSON and TOON keep the results in `data` with `success=false`.
+Check the worker IDs and issues in `rch fleet verify --json`, then retry
+`rch fleet deploy --worker ID --verify` from a compatible host. Verification
+checks the worker tools and the version reported by the active `rch-wkr`.
+An older installation can pass those checks even after a failed deployment.
 
 #### Reading the terminal dashboard
 

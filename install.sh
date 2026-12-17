@@ -3098,7 +3098,7 @@ harmonize_workers() {
     local rch_bin="$INSTALL_DIR/$HOOK_BIN"
     if [[ ! -x "$rch_bin" ]]; then
         warn "Cannot sync workers: rch binary not found"
-        return 0
+        return 1
     fi
 
     local workers_config="$CONFIG_DIR/workers.toml"
@@ -3107,13 +3107,20 @@ harmonize_workers() {
         return 0
     fi
 
-    if ! grep -q '^\s*\[\[workers\]\]' "$workers_config"; then
+    local header_status=0
+    grep -Eq '^[[:space:]]*\[\[[[:space:]]*workers[[:space:]]*\]\]' "$workers_config" || header_status=$?
+    if [[ "$header_status" -eq 1 ]]; then
         warn "No workers defined in $workers_config; skipping fleet sync"
         return 0
+    elif [[ "$header_status" -ne 0 ]]; then
+        warn "Cannot read workers from $workers_config"
+        return 1
     fi
 
+    local deployed=false
     info "Upgrading worker fleet (rch-wkr)..."
     if "$rch_bin" fleet deploy --yes --verify 2>&1; then
+        deployed=true
         success "Worker fleet deployed"
     else
         warn "Fleet deploy failed (workers may be offline or misconfigured)"
@@ -3121,16 +3128,21 @@ harmonize_workers() {
 
     info "Verifying worker fleet..."
     if "$rch_bin" fleet verify 2>&1; then
+        if [[ "$deployed" != true ]]; then
+            warn "Existing workers passed verification but deployment failed"
+            return 1
+        fi
         success "Worker fleet verified"
         return 0
     fi
 
-    warn "Fleet verify failed; falling back to workers probe"
+    warn "Fleet verification failed. Probing connectivity for diagnostics."
     if "$rch_bin" workers probe --all 2>&1; then
         success "Worker probe passed"
     else
         warn "Worker probe reported issues"
     fi
+    return 1
 }
 
 # ============================================================================
@@ -3783,8 +3795,12 @@ main() {
             if [[ -n "$OFFLINE_TARBALL" ]]; then
                 info "Offline installation: skipping fleet sync and doctor"
             else
-                harmonize_workers
+                local fleet_ok=true
+                harmonize_workers || fleet_ok=false
                 run_doctor
+                if [[ "$fleet_ok" != true ]]; then
+                    die "Local binaries installed, but fleet sync is incomplete. Check 'rch fleet verify' and retry 'rch fleet deploy --worker ID --verify' for affected workers."
+                fi
             fi
         fi
     fi

@@ -29,17 +29,9 @@ pub(crate) struct FleetUpdatePlan {
 impl FleetUpdatePlan {
     pub(crate) fn load() -> Result<Self> {
         let workers = setup_targets(None, true)?;
-        let mut ids = std::collections::HashSet::new();
         let local_os = std::env::consts::OS;
         for worker in &workers {
             let id = worker.id.as_str();
-            if !ids.insert(id) {
-                return Err(ApiError::new(
-                    ErrorCode::ConfigInvalidWorker,
-                    format!("More than one enabled worker has ID {id:?}"),
-                )
-                .into());
-            }
             let os = rch_common::declared_os(&worker.tags);
             if !worker_os_matches_local(os.as_deref(), local_os)
                 || worker
@@ -470,14 +462,14 @@ pub(super) async fn get_remote_version(worker: &WorkerConfig) -> Result<Option<S
     remote_worker_version(&output.stdout)
 }
 
-fn remote_worker_version(stdout: &[u8]) -> Result<Option<String>> {
+pub(crate) fn remote_worker_version(stdout: &[u8]) -> Result<Option<String>> {
     if stdout == b"RCH_WKR_NOT_INSTALLED\n" {
         return Ok(None);
     }
     worker_version(stdout).map(Some)
 }
 
-fn worker_version_command() -> String {
+pub(crate) fn worker_version_command() -> String {
     format!(
         "{}\nif rch_wkr_locate; then exec \"$RCH_WKR\" --version; fi\n\
          [ -z \"${{RCH_WKR_BIN-}}\" ] || exit 127\n\

@@ -3,9 +3,9 @@
 //! Verifies fleet deploy, rollback, status, and concurrent operations
 //! using the shared E2E test harness.
 //!
-//! **Note:** These tests require pre-built binaries (rch, rchd, rch-wkr).
-//! They are skipped in regular `cargo test` and only run when the
-//! `true-e2e` feature is enabled (e.g., in the e2e CI job).
+//! Build rch-wkr alongside rch before running with `true-e2e`. A local
+//! transport simulates remote staging in independent worker homes and
+//! runs the real binary for version, health and capabilities.
 
 // Skip these tests unless true-e2e feature is enabled
 #![cfg(feature = "true-e2e")]
@@ -19,58 +19,79 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-#[allow(dead_code)]
-struct FleetEnv {
-    config_home: PathBuf,
-    data_home: PathBuf,
-    workers_path: PathBuf,
-}
-
 fn create_fleet_harness(test_name: &str) -> HarnessResult<TestHarness> {
-    // Respect CARGO_TARGET_DIR if set, otherwise use default target/debug
-    let target_dir = if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        PathBuf::from(target_dir).join("debug")
-    } else {
-        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        let project_root = manifest_dir.parent().unwrap_or(&manifest_dir);
-        project_root.join("target/debug")
-    };
-
-    ensure_rch_wkr_binary(&target_dir)?;
+    let rch = Path::new(env!("CARGO_BIN_EXE_rch"));
+    let worker = rch.with_file_name("rch-wkr");
+    if !worker.is_file() {
+        return Err(HarnessError::SetupFailed(format!(
+            "Build rch-wkr alongside rch before running the fleet suite (missing {})",
+            worker.display()
+        )));
+    }
 
     TestHarnessBuilder::new(test_name)
         .cleanup_on_success(true)
         .cleanup_on_failure(false)
         .default_timeout(Duration::from_secs(30))
-        .rch_binary(target_dir.join("rch"))
-        .rchd_binary(target_dir.join("rchd"))
-        .rch_wkr_binary(target_dir.join("rch-wkr"))
+        .rch_binary(rch)
+        .rch_wkr_binary(worker)
         .build()
 }
 
-fn ensure_rch_wkr_binary(target_dir: &Path) -> HarnessResult<()> {
-    let binary_path = target_dir.join("rch-wkr");
-    if binary_path.exists() {
-        return Ok(());
-    }
+// Never evaluate commands sent by the CLI. Accept only the fixture hosts,
+// staged worker files and operations this suite exercises. Exact remote
+// installation scripts have separate coverage in fleet::executor.
+const TRANSPORT: &str = r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 2 ]; do shift; done
+case "${0##*/}" in
+    ssh) target=$1 ;;
+    scp) target=${2%%:*} ;;
+    *) exit 91 ;;
+esac
+case "$target" in fixture@worker[1-9].invalid) ;; *) exit 92 ;; esac
+worker=${target#*@}
+export HOME="${FLEET_ROOT:?}/${worker%.invalid}"
+bin="$HOME/.local/bin/rch-wkr"
+cd "$HOME"
+if [ "${0##*/}" = ssh ]; then
+    case "$2" in
+        true) exit 0 ;;
+        'uname -s; uname -m') uname -s; uname -m ;;
+        "printf %s \"\$HOME\"") printf %s "$HOME" ;;
+        'mkdir -p '*.local/bin*) mkdir -p "$HOME/.local/bin" ;;
+        'set -e; '*'.rch-wkr.tmp.'*'checksum mismatch:'*)
+            [ ! -e "$bin" ]
+            set -- "$HOME"/.local/bin/.rch-wkr.tmp.*
+            [ "$#" = 1 ] && [ -f "$1" ] && [ ! -L "$1" ] || exit 95
+            "$1" --version && cp "$1" "$bin" ;;
+        'chmod +x '*) test -x "$bin" ;;
+        *'SHADOW_CLEAR:'*) test -x "$bin" && echo "SHADOW_CLEAR:$bin" ;;
+        *' health') exec "$bin" health ;;
+        *' capabilities') exec "$bin" capabilities ;;
+        *'--version'*'RCH_WKR_NOT_INSTALLED'*)
+            if [ ! -x "$bin" ]; then echo RCH_WKR_NOT_INSTALLED; exit 0; fi
+            exec "$bin" --version ;;
+        *'rch-wkr'*'--version'*) exec "$bin" --version ;;
+        'df -Pm '*) df -Pm /tmp | tail -1 | awk '{print $4}' ;;
+        'command -v rsync') command -v rsync ;;
+        'command -v zstd') command -v zstd ;;
+        'command -v rustup') command -v rustup ;;
+        'rsync --version'*) rsync --version ;;
+        'zstd --version'*) zstd --version ;;
+        'rustc --version'*) rustc --version ;;
+        *) exit 96 ;;
+    esac
+    exit
+fi
+dest=${2#*:}
+case "${dest%/*}" in "$HOME/.local/bin") ;; *) exit 93 ;; esac
+case "${dest##*/}" in .rch-wkr.tmp.*) ;; *) exit 94 ;; esac
+[ ! -e "$dest" ]
+exec cp "$1" "$dest"
+"#;
 
-    std::fs::create_dir_all(target_dir)?;
-    std::fs::write(&binary_path, b"#!/bin/sh\nexit 0\n")?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&binary_path)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&binary_path, perms)?;
-    }
-
-    Ok(())
-}
-
-fn setup_fleet_env(harness: &mut TestHarness, worker_count: usize) -> HarnessResult<FleetEnv> {
+fn setup_fleet_env(harness: &mut TestHarness, worker_count: usize) -> HarnessResult<()> {
     let config_home = harness.test_dir().join("xdg_config");
     let data_home = harness.test_dir().join("xdg_data");
 
@@ -91,10 +112,31 @@ fn setup_fleet_env(harness: &mut TestHarness, worker_count: usize) -> HarnessRes
         "XDG_DATA_HOME".to_string(),
         data_home.to_string_lossy().to_string(),
     );
-    harness
-        .config
-        .env_vars
-        .insert("RCH_MOCK_SSH".to_string(), "1".to_string());
+    let root = harness.test_dir().canonicalize()?;
+    let transport = root.join("transport");
+    std::fs::create_dir(&transport)?;
+    for name in ["ssh", "scp"] {
+        let path = transport.join(name);
+        std::fs::write(&path, TRANSPORT)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let env = &mut harness.config.env_vars;
+    env.insert("RCH_MOCK_SSH".into(), "0".into());
+    env.insert("FLEET_ROOT".into(), root.display().to_string());
+    env.insert("HOME".into(), root.display().to_string());
+    env.insert("XDG_RUNTIME_DIR".into(), root.display().to_string());
+    env.insert(
+        "RCH_SOCKET_PATH".into(),
+        root.join("rch.sock").display().to_string(),
+    );
+    env.insert(
+        "PATH".into(),
+        format!("{}:{}", transport.display(), std::env::var("PATH").unwrap()),
+    );
     harness
         .config
         .env_vars
@@ -103,7 +145,12 @@ fn setup_fleet_env(harness: &mut TestHarness, worker_count: usize) -> HarnessRes
     let rch_config_dir = config_home.join("rch");
     std::fs::create_dir_all(&rch_config_dir)?;
 
-    let workers = WorkersFixture::mock_local(worker_count);
+    let mut workers = WorkersFixture::mock_local(worker_count);
+    for worker in &mut workers.workers {
+        worker.host = format!("{}.invalid", worker.id);
+        worker.user = "fixture".into();
+        std::fs::create_dir(root.join(&worker.id))?;
+    }
     let workers_path = rch_config_dir.join("workers.toml");
     std::fs::write(&workers_path, workers.to_toml())?;
 
@@ -114,11 +161,35 @@ fn setup_fleet_env(harness: &mut TestHarness, worker_count: usize) -> HarnessRes
         vec![("workers".to_string(), worker_count.to_string())],
     );
 
-    Ok(FleetEnv {
-        config_home,
-        data_home,
-        workers_path,
-    })
+    Ok(())
+}
+
+fn worker_binary(harness: &TestHarness, id: &str) -> PathBuf {
+    harness.test_dir().join(id).join(".local/bin/rch-wkr")
+}
+
+fn provision(harness: &TestHarness, id: &str) {
+    let path = worker_binary(harness, id);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::copy(&harness.config.rch_wkr_binary, path).unwrap();
+}
+
+fn assert_installed(harness: &TestHarness, workers: &[&str]) {
+    let digest = |path: &Path| {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_reader(std::fs::File::open(path).unwrap())
+            .unwrap();
+        hasher.finalize()
+    };
+    let expected = digest(&harness.config.rch_wkr_binary);
+    for worker in workers {
+        assert_eq!(
+            digest(&worker_binary(harness, worker)),
+            expected,
+            "{worker}"
+        );
+    }
 }
 
 fn parse_json(harness: &TestHarness, output: &str, context: &str) -> HarnessResult<Value> {
@@ -141,7 +212,7 @@ fn assert_json_success(harness: &TestHarness, json: &Value, context: &str) -> Ha
 fn test_fleet_deploy_all_workers() {
     let _guard = test_guard!();
     let mut harness = create_fleet_harness("fleet_deploy_all_workers").unwrap();
-    let _env = setup_fleet_env(&mut harness, 3).unwrap();
+    setup_fleet_env(&mut harness, 3).unwrap();
 
     harness
         .logger
@@ -171,6 +242,7 @@ fn test_fleet_deploy_all_workers() {
         )
         .unwrap();
 
+    assert_installed(&harness, &["worker1", "worker2", "worker3"]);
     harness
         .logger
         .info("TEST PASS: test_fleet_deploy_all_workers");
@@ -181,7 +253,7 @@ fn test_fleet_deploy_all_workers() {
 fn test_fleet_partial_deploy() {
     let _guard = test_guard!();
     let mut harness = create_fleet_harness("fleet_partial_deploy").unwrap();
-    let _env = setup_fleet_env(&mut harness, 3).unwrap();
+    setup_fleet_env(&mut harness, 3).unwrap();
 
     harness.logger.info("TEST START: test_fleet_partial_deploy");
 
@@ -203,29 +275,95 @@ fn test_fleet_partial_deploy() {
         )
         .unwrap();
 
+    assert_installed(&harness, &["worker1", "worker3"]);
+    assert!(!worker_binary(&harness, "worker2").exists());
     harness.logger.info("TEST PASS: test_fleet_partial_deploy");
     harness.mark_passed();
+}
+
+#[test]
+fn failed_worker_retains_the_other_deployments_and_canary_stops_promotion() {
+    let _guard = test_guard!();
+    for (name, broken) in [
+        ("fleet_one_failed", "worker2"),
+        ("fleet_canary_failed", "worker1"),
+    ] {
+        let mut harness = create_fleet_harness(name).unwrap();
+        setup_fleet_env(&mut harness, 3).unwrap();
+        let blocker = harness.test_dir().join(broken).join(".local");
+        std::fs::write(&blocker, b"preserve").unwrap();
+        let mut args = vec!["fleet", "deploy", "--json"];
+        if broken == "worker1" {
+            args.extend(["--canary", "25", "--canary-wait", "0"]);
+        }
+        let result = harness.exec_rch(args).unwrap();
+        assert_eq!(result.exit_code, 1, "{result:?}");
+        let report = parse_json(&harness, &result.stdout, "fleet deploy").unwrap();
+        assert_eq!(report["success"], false);
+        assert!(
+            report["error"]["details"]
+                .as_str()
+                .unwrap()
+                .contains(broken)
+        );
+        assert_eq!(std::fs::read(blocker).unwrap(), b"preserve");
+        if broken == "worker1" {
+            assert_eq!(report["data"]["status"], "CanaryFailed");
+            for worker in ["worker2", "worker3"] {
+                assert!(!harness.test_dir().join(worker).join(".local").exists());
+            }
+        } else {
+            assert_eq!(report["data"]["status"], "Failed");
+            assert_eq!(
+                report["data"]["failed_workers"],
+                serde_json::json!([broken])
+            );
+            assert_eq!(report["data"]["deployed"], 2);
+            assert_installed(&harness, &["worker1", "worker3"]);
+            let verify = harness.exec_rch(["fleet", "verify", "--json"]).unwrap();
+            assert_eq!(verify.exit_code, 1, "{verify:?}");
+            let verification = parse_json(&harness, &verify.stdout, "fleet verify").unwrap();
+            assert_eq!(verification["success"], false);
+            assert_eq!(
+                verification["data"][0]["current_version"],
+                env!("CARGO_PKG_VERSION")
+            );
+            assert_eq!(verification["data"][1]["worker_id"], broken);
+            assert_eq!(verification["data"][1]["issues"][0]["check"], "rch-wkr");
+            assert_eq!(
+                verification["data"][2]["current_version"],
+                env!("CARGO_PKG_VERSION")
+            );
+
+            let status = harness.exec_rch(["fleet", "status", "--json"]).unwrap();
+            assert_eq!(status.exit_code, 0, "{status:?}");
+            let inventory = parse_json(&harness, &status.stdout, "fleet status").unwrap();
+            assert_eq!(inventory["data"][1]["worker_id"], broken);
+            assert_eq!(inventory["data"][1]["reachable"], true);
+            assert_eq!(inventory["data"][1]["healthy"], false);
+            assert_eq!(inventory["data"][0]["healthy"], true);
+            assert_eq!(inventory["data"][2]["healthy"], true);
+        }
+        harness.mark_passed();
+    }
 }
 
 #[test]
 fn test_fleet_rollback_no_backup() {
     let _guard = test_guard!();
     let mut harness = create_fleet_harness("fleet_rollback_to_version").unwrap();
-    let _env = setup_fleet_env(&mut harness, 2).unwrap();
+    setup_fleet_env(&mut harness, 2).unwrap();
 
     harness
         .logger
         .info("TEST START: test_fleet_rollback_no_backup");
 
-    // In mock mode, no backups exist - verify rollback correctly reports this
     let result = harness.exec_rch(["fleet", "rollback", "--json"]).unwrap();
-    harness
-        .assert_success(&result, "rch fleet rollback --json")
-        .unwrap();
+    assert_eq!(result.exit_code, 1, "{result:?}");
 
     let json = parse_json(&harness, &result.stdout, "fleet rollback").unwrap();
-    // Overall command succeeds (it doesn't fail hard when no backups)
-    assert_json_success(&harness, &json, "fleet rollback success").unwrap();
+    assert_eq!(json["success"], false);
+    assert_eq!(json["error"]["code"], "RCH-E206");
 
     let data = json
         .get("data")
@@ -239,7 +377,7 @@ fn test_fleet_rollback_no_backup() {
         )
         .unwrap();
 
-    // In mock mode without actual backups, entries should report no backup found
+    // Both worker outcomes must survive the command failure.
     for entry in data {
         harness
             .assert(
@@ -269,7 +407,9 @@ fn test_fleet_rollback_no_backup() {
 fn test_fleet_status_health() {
     let _guard = test_guard!();
     let mut harness = create_fleet_harness("fleet_status_health").unwrap();
-    let _env = setup_fleet_env(&mut harness, 2).unwrap();
+    setup_fleet_env(&mut harness, 2).unwrap();
+    provision(&harness, "worker1");
+    provision(&harness, "worker2");
 
     harness.logger.info("TEST START: test_fleet_status_health");
 
@@ -291,6 +431,7 @@ fn test_fleet_status_health() {
         .unwrap();
 
     for entry in data {
+        assert_eq!(entry["version"], env!("CARGO_PKG_VERSION"));
         harness
             .assert(
                 entry.get("healthy").and_then(|v| v.as_bool()) == Some(true),
@@ -307,7 +448,9 @@ fn test_fleet_status_health() {
 fn test_fleet_concurrent_operations() {
     let _guard = test_guard!();
     let mut harness = create_fleet_harness("fleet_concurrent_ops").unwrap();
-    let _env = setup_fleet_env(&mut harness, 2).unwrap();
+    setup_fleet_env(&mut harness, 2).unwrap();
+    provision(&harness, "worker1");
+    provision(&harness, "worker2");
 
     harness
         .logger
@@ -401,6 +544,12 @@ fn test_fleet_concurrent_operations() {
 
     assert_json_success(&harness, &status_json, "fleet status success").unwrap();
     assert_json_success(&harness, &verify_json, "fleet verify success").unwrap();
+    let checks = verify_json["data"].as_array().unwrap();
+    assert_eq!(checks.len(), 2);
+    for row in checks {
+        assert_eq!(row["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(row["issues"], serde_json::json!([]));
+    }
 
     harness
         .logger

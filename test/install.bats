@@ -24,6 +24,7 @@ setup() {
     unset RCH_INSTALLER_LIB RCH_SKIP_FLEET_SYNC RCH_RABS_INSTALL_DIR RCH_OFFLINE_RABS_TARBALL VERSION
     unset RCH_REQUIRED_PLATFORMS RCH_OPTIONAL_PLATFORMS
     unset TEST_CORE_VERSION TEST_RABS_VERSION
+    unset TEST_FLEET_LOG TEST_DEPLOY_EXIT TEST_VERIFY_EXIT TEST_PROBE_EXIT RCH_SKIP_DOCTOR
     export RCH_NO_HOOK=1 RCH_NO_RC=1 RCH_SKIP_SKILL=1
     export NO_GUM=1
 
@@ -61,6 +62,14 @@ echo "RCH installer test fixture: ${0##*/}" >&2
 case "$*" in
     --version) echo "${0##*/} ${TEST_CORE_VERSION:-0.1.0-test} (commit abc123)" ;;
     "--color never config get general.role") echo worker ;;
+    "fleet deploy --yes --verify"|"fleet verify"|"workers probe --all"|doctor)
+        [ -n "${TEST_FLEET_LOG:-}" ] && [ "${0##*/}" = rch ] || exit 97
+        echo "$*" >> "$TEST_FLEET_LOG"
+        case "$1 $2" in
+            "fleet deploy") exit "${TEST_DEPLOY_EXIT:-0}" ;;
+            "fleet verify") exit "${TEST_VERIFY_EXIT:-0}" ;;
+            "workers probe") exit "${TEST_PROBE_EXIT:-0}" ;;
+        esac ;;
     *) exit 97 ;;
 esac
 EOF
@@ -220,6 +229,73 @@ run_rabs_archive() {
         [[ "$status" -ne 0 && "$output" == *"rch-wkr:"* ]]
         [[ "$output" != *"Installation verified"* ]]
     done
+}
+
+# ============================================================================
+# Easy mode fleet outcomes
+# ============================================================================
+
+run_easy_fleet() {
+    export TEST_FLEET_LOG="$TEST_DIR/fleet-log" RCH_SKIP_DAEMON_RESTART=1
+    export VERSION=0.1.0-test
+    write_core_fixture "$TEST_DIR/core" rch rchd rch-wkr rch-hook
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        LOCK_FILE="$TEST_DIR/install.lock"
+        systemctl() { return 0; }
+        launchctl() { return 0; }
+        install_binaries() { cp "$TEST_DIR/core/"* "$INSTALL_DIR/"; }
+        main --easy-mode --yes --no-service
+    '
+}
+
+@test "easy mode checks deployment and verification before announcing completion" {
+    printf '[[workers]]\nid = "fixture"\n' > "$CONFIG_DIR/workers.toml"
+    run_easy_fleet
+    [[ "$status" -eq 0 && "$output" == *"Installation Complete!"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == $'fleet deploy --yes --verify\nfleet verify\ndoctor' ]]
+}
+
+@test "easy mode preserves a deploy failure even when existing workers verify" {
+    printf '[[workers]]\nid = "fixture"\n' > "$CONFIG_DIR/workers.toml"
+    export TEST_DEPLOY_EXIT=1
+    run_easy_fleet
+    [[ "$status" -eq 1 && "$output" == *"fleet sync is incomplete"* ]]
+    [[ "$output" != *"Installation Complete!"* && "$output" != *"Worker fleet deployed"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == $'fleet deploy --yes --verify\nfleet verify\ndoctor' ]]
+}
+
+@test "easy mode cannot substitute a successful probe for failed verification" {
+    printf '[[workers]]\nid = "fixture"\n' > "$CONFIG_DIR/workers.toml"
+    export TEST_VERIFY_EXIT=1
+    run_easy_fleet
+    [[ "$status" -eq 1 && "$output" == *"fleet sync is incomplete"* ]]
+    [[ "$output" != *"Installation Complete!"* && "$output" != *"Worker fleet verified"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == $'fleet deploy --yes --verify\nfleet verify\nworkers probe --all\ndoctor' ]]
+}
+
+@test "easy mode detects spaced worker headers and keeps diagnostics after multiple failures" {
+    printf '  [[ workers ]]\nid = "fixture"\n' > "$CONFIG_DIR/workers.toml"
+    export TEST_DEPLOY_EXIT=1 TEST_VERIFY_EXIT=1 TEST_PROBE_EXIT=1
+    run_easy_fleet
+    [[ "$status" -eq 1 && "$output" == *"fleet sync is incomplete"* ]]
+    [[ "$output" == *"Worker probe reported issues"* && "$output" != *"Installation Complete!"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == $'fleet deploy --yes --verify\nfleet verify\nworkers probe --all\ndoctor' ]]
+}
+
+@test "easy mode leaves fleet sync optional for local-only setup" {
+    printf '[[workers]]\nid = "fixture"\n' > "$CONFIG_DIR/workers.toml"
+    export RCH_SKIP_FLEET_SYNC=1 TEST_DEPLOY_EXIT=1 TEST_VERIFY_EXIT=1
+    run_easy_fleet
+    [[ "$status" -eq 0 && "$output" == *"Installation Complete!"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == doctor ]]
+}
+
+@test "easy mode ignores the commented worker examples on first install" {
+    run_easy_fleet
+    [[ "$status" -eq 0 && "$output" == *"Installation Complete!"* ]]
+    [[ "$(cat "$TEST_FLEET_LOG")" == doctor ]]
 }
 
 # ============================================================================

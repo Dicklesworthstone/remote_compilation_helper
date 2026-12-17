@@ -53,11 +53,18 @@ static STAGED_BINARY_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum FleetResult {
-    /// Deployment completed (possibly with some failures).
+    /// Deployment completed. Keep the failed count for existing readers.
     Success {
         deployed: usize,
         skipped: usize,
         failed: usize,
+    },
+    /// At least one targeted worker failed during rollout.
+    Failed {
+        deployed: usize,
+        skipped: usize,
+        failed: usize,
+        failed_workers: Vec<String>,
     },
     /// Canary deployment failed validation.
     CanaryFailed { reason: String },
@@ -119,6 +126,10 @@ impl FleetExecutor {
         mut plan: DeploymentPlan,
         ctx: &OutputContext,
     ) -> Result<FleetResult> {
+        // A deserialized plan can bypass DeploymentPlan::new. Reject an
+        // out-of-range batch before spawning any deployment tasks.
+        plan.strategy.validate()?;
+        anyhow::ensure!(!plan.workers.is_empty(), "no workers in deployment plan");
         let style = ctx.theme();
 
         // Log deployment start
@@ -209,12 +220,16 @@ impl FleetExecutor {
                         progress.clone(),
                     )
                     .await?;
-                let canary_failed = canary_results.iter().filter(|(_, s)| !s).count();
+                let canary_failed: Vec<_> = canary_results
+                    .iter()
+                    .filter(|(_, success)| !success)
+                    .map(|(idx, _)| plan.workers[*idx].worker_id.as_str())
+                    .collect();
 
-                if canary_failed > 0 {
+                if !canary_failed.is_empty() {
                     progress.finish();
                     return Ok(FleetResult::CanaryFailed {
-                        reason: format!("{} canary worker(s) failed", canary_failed),
+                        reason: format!("Canary failed on {}", canary_failed.join(", ")),
                     });
                 }
 
@@ -339,7 +354,19 @@ impl FleetExecutor {
         // Finish progress display
         progress.finish();
 
-        if let Some(remaining) = canary_pending_remaining {
+        if failed > 0 {
+            Ok(FleetResult::Failed {
+                deployed,
+                skipped,
+                failed,
+                failed_workers: plan
+                    .workers
+                    .iter()
+                    .filter(|worker| worker.status == DeploymentStatus::Failed)
+                    .map(|worker| worker.worker_id.clone())
+                    .collect(),
+            })
+        } else if let Some(remaining) = canary_pending_remaining {
             Ok(FleetResult::CanaryPending {
                 promoted: deployed,
                 remaining,
@@ -2446,6 +2473,18 @@ mod tests {
                 deployed: 10,
                 skipped: 2,
                 failed: 1,
+            },
+            FleetResult::Failed {
+                deployed: 2,
+                skipped: 1,
+                failed: 1,
+                failed_workers: vec!["broken".to_owned()],
+            },
+            FleetResult::CanaryPending {
+                promoted: 1,
+                remaining: 3,
+                skipped: 0,
+                failed: 0,
             },
             FleetResult::CanaryFailed {
                 reason: "test failure".to_string(),

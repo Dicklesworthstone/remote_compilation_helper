@@ -1,6 +1,7 @@
 //! Preflight checks for worker deployments.
 
-use crate::fleet::ssh::SshExecutor;
+use crate::commands::{remote_worker_version, worker_version_command};
+use crate::fleet::ssh::{CommandRunner, SshExecutor};
 use crate::ui::context::OutputContext;
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
@@ -87,13 +88,16 @@ pub struct WorkerStatus {
     pub issues: Vec<String>,
 }
 
-/// The version from `rch-wkr --version` output: the token after the program
-/// name. Current binaries print `rch-wkr 2.1.12 (commit bbe0aa61f20c)`; taking
-/// the LAST token yielded `bbe0aa61f20c)`, which `fleet status` showed as
-/// `(bbe0aa61f20c))` and which never equals a deploy's target version, so
-/// `rch fleet deploy` redeployed every already-current worker.
-fn wkr_version_from_output(stdout: &str) -> Option<String> {
-    stdout.split_whitespace().nth(1).map(str::to_owned)
+/// Query the binary the runtime would use, including a configured override.
+/// A failed invocation must never fall through to a different copy on PATH.
+async fn probe_worker_version(ssh: &impl CommandRunner) -> Result<Option<String>> {
+    let output = ssh.run_command(&worker_version_command()).await?;
+    anyhow::ensure!(
+        output.success(),
+        "rch-wkr version probe exited {}",
+        output.exit_code
+    );
+    remote_worker_version(output.stdout.as_bytes())
 }
 
 pub async fn run_preflight(
@@ -210,7 +214,7 @@ pub async fn run_preflight(
                                         mb, config.min_disk_space_mb
                                     ),
                                     remediation: Some(format!(
-                                        "Free up disk space on {}: rm -rf /tmp/rch-* or expand volume",
+                                        "Review disk usage on {} or expand the volume",
                                         worker.host
                                     )),
                                 });
@@ -405,29 +409,19 @@ pub async fn run_preflight(
             }
         }
 
-        // Check rch-wkr version if rustup is available (worker can compile)
-        debug!(worker = %worker.id, "Checking rch-wkr version");
-        let version = if let Ok(output) = ssh_executor
-            .run_command(
-                "~/.local/bin/rch-wkr --version 2>/dev/null || rch-wkr --version 2>/dev/null",
-            )
-            .await
-        {
-            if output.success() && !output.stdout.trim().is_empty() {
-                let version = wkr_version_from_output(&output.stdout);
-                info!(
-                    worker = %worker.id,
-                    version = ?version,
-                    "rch-wkr version detected"
-                );
-                version
-            } else {
-                debug!(worker = %worker.id, "rch-wkr not installed (will be deployed)");
+        // Absence is normal before a first deployment. Verification of an
+        // existing installation requires a positive identity check.
+        let version = match probe_worker_version(&ssh_executor).await {
+            Ok(version) => version,
+            Err(error) => {
+                issues.push(PreflightIssue {
+                    severity: Severity::Error,
+                    check: "rch-wkr".to_owned(),
+                    message: format!("Cannot verify rch-wkr: {error}"),
+                    remediation: Some("Check the active rch-wkr binary and RCH_WKR_BIN".to_owned()),
+                });
                 None
             }
-        } else {
-            debug!(worker = %worker.id, "rch-wkr not installed (will be deployed)");
-            None
         };
 
         info!(
@@ -519,17 +513,12 @@ async fn query_worker_inner(worker: &WorkerConfig, config: &FleetConfig) -> Work
     let mut healthy = reachable;
 
     if reachable {
-        // Check rch-wkr version
-        if let Ok(output) = ssh_executor
-            .run_command(
-                "~/.local/bin/rch-wkr --version 2>/dev/null || rch-wkr --version 2>/dev/null",
-            )
-            .await
-            && output.success()
-            && !output.stdout.trim().is_empty()
-        {
-            version = wkr_version_from_output(&output.stdout);
+        match probe_worker_version(&ssh_executor).await {
+            Ok(Some(installed)) => version = Some(installed),
+            Ok(None) => issues.push("rch-wkr is not installed".to_owned()),
+            Err(error) => issues.push(format!("Cannot verify rch-wkr: {error}")),
         }
+        healthy = version.is_some();
 
         // Check disk space
         let disk_cmd = "df -Pm /tmp 2>/dev/null | tail -1 | awk '{print $4}'";
@@ -737,18 +726,34 @@ pub const SSH_CONNECT_TIMEOUT_SECS: u64 = 5;
 mod tests {
     use super::*;
 
-    #[test]
-    fn wkr_version_is_the_token_after_the_program_name() {
-        assert_eq!(
-            wkr_version_from_output("rch-wkr 2.1.12 (commit bbe0aa61f20c)\n").as_deref(),
-            Some("2.1.12")
-        );
-        assert_eq!(
-            wkr_version_from_output("rch-wkr 1.0.0").as_deref(),
-            Some("1.0.0")
-        );
-        assert_eq!(wkr_version_from_output("rch-wkr"), None);
-        assert_eq!(wkr_version_from_output("  \n"), None);
+    #[tokio::test]
+    async fn worker_probe_requires_the_named_binary_and_a_successful_exit() {
+        use crate::fleet::{MockCommandResult, MockSshExecutor};
+        let probe = |result| MockSshExecutor::new().with_command(worker_version_command(), result);
+        for (reply, expected) in [
+            ("rch-wkr 2.1.12 (commit bbe0aa61f20c)\n", Some("2.1.12")),
+            ("rch-wkr 1.0.0", Some("1.0.0")),
+            ("RCH_WKR_NOT_INSTALLED\n", None),
+        ] {
+            let ssh = probe(MockCommandResult::ok(reply));
+            assert_eq!(
+                probe_worker_version(&ssh).await.unwrap().as_deref(),
+                expected
+            );
+        }
+        for reply in [
+            "rch-wkr",
+            "  \n",
+            "rch 2.1.12",
+            "rch-wkr unknown",
+            "rch-wkr 2.1.12\nerror",
+        ] {
+            let ssh = probe(MockCommandResult::ok(reply));
+            assert!(probe_worker_version(&ssh).await.is_err(), "{reply:?}");
+        }
+        let mut failed = MockCommandResult::ok("rch-wkr 2.1.12");
+        failed.exit_code = 1;
+        assert!(probe_worker_version(&probe(failed)).await.is_err());
     }
 
     // ========================

@@ -351,6 +351,7 @@ mod tests {
         )
         .unwrap();
         assert!(setup_targets(Some("a"), false).is_err());
+        assert!(setup_targets(None, true).is_err());
     }
 
     // ========================================================================
@@ -753,7 +754,7 @@ pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<Wo
         )
         .into());
     }
-    let mut workers = read_workers(true)?;
+    let mut workers = load_setup_workers()?;
     if workers.is_empty() {
         return Err(ApiError::new(
             ErrorCode::ConfigNotFound,
@@ -770,6 +771,25 @@ pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<Wo
                     "Expected one enabled worker named '{id}', found {}",
                     workers.len()
                 ),
+            )
+            .into());
+        }
+    }
+    Ok(workers)
+}
+
+/// Validate SSH destinations before building any plan. The fleet executor
+/// indexes its connections by worker ID, so a duplicate would silently route
+/// both entries to the last host. Only enabled entries participate.
+pub(crate) fn load_setup_workers() -> Result<Vec<WorkerConfig>> {
+    let workers = read_workers(true)?;
+    let mut ids = std::collections::HashSet::new();
+    for worker in &workers {
+        let id = worker.id.as_str();
+        if !ids.insert(id) {
+            return Err(rch_common::ApiError::new(
+                rch_common::ErrorCode::ConfigInvalidWorker,
+                format!("More than one enabled worker has ID {id:?}"),
             )
             .into());
         }

@@ -29,6 +29,7 @@ impl DeploymentPlan {
         strategy: DeploymentStrategy,
         options: DeployOptions,
     ) -> anyhow::Result<Self> {
+        strategy.validate()?;
         let target_version = options
             .target_version
             .clone()
@@ -71,6 +72,18 @@ pub enum DeploymentStrategy {
         /// Seconds to wait between batches.
         wait_between: u64,
     },
+}
+
+impl DeploymentStrategy {
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        if let Self::Canary { percent, .. } = self {
+            anyhow::ensure!(
+                (1..=100).contains(percent),
+                "canary percentage must be between 1 and 100"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Options controlling deployment behavior.
@@ -442,6 +455,19 @@ mod tests {
         let json = serde_json::to_string(&strategy).unwrap();
         assert!(json.contains("AllAtOnce"));
         assert!(json.contains("4"));
+    }
+
+    #[test]
+    fn deployment_plan_rejects_empty_or_oversized_canary_percentages() {
+        for percent in [0, 1, 50, 100, 101, u8::MAX] {
+            let strategy = DeploymentStrategy::Canary {
+                percent,
+                wait_secs: 0,
+                auto_promote: true,
+            };
+            let plan = DeploymentPlan::new(&[], strategy, DeployOptions::default());
+            assert_eq!(plan.is_ok(), matches!(percent, 1 | 50 | 100), "{percent}");
+        }
     }
 
     #[test]

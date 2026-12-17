@@ -85,8 +85,8 @@ pub use sync::sync_force;
 pub use workers_init::{workers_discover, workers_init};
 
 // Re-export workers deploy command for backward compatibility
-pub(crate) use workers_deploy::FleetUpdatePlan;
 pub use workers_deploy::workers_deploy_binary;
+pub(crate) use workers_deploy::{FleetUpdatePlan, remote_worker_version, worker_version_command};
 
 // Re-export workers setup commands for backward compatibility
 pub use workers_setup::{workers_setup, workers_sync_toolchain};
@@ -99,6 +99,7 @@ pub use init::init_wizard;
 pub use types::*;
 
 // Re-export config helpers from helpers module (single source of truth)
+pub(crate) use helpers::load_setup_workers;
 #[cfg(test)]
 pub(crate) use helpers::{TestConfigDirGuard, set_test_config_dir_override};
 pub use helpers::{config_dir, load_workers_from_config};

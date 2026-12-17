@@ -17,7 +17,7 @@ pub mod ssh;
 
 pub use lock::{FleetLockGuard, RCH_FLEET_WAIT_SECS_ENV};
 
-use crate::commands::load_workers_from_config;
+use crate::commands::load_setup_workers;
 use crate::config::load_config;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
@@ -71,7 +71,7 @@ pub async fn deploy(
     use dialoguer::Confirm;
     let style = ctx.theme();
 
-    let workers = load_workers_from_config()?;
+    let workers = fleet_workers(ctx, "fleet deploy")?;
     let target_workers = fleet_targets(ctx, "fleet deploy", &workers, worker.as_deref())?;
 
     // Determine deployment strategy
@@ -258,15 +258,21 @@ pub async fn deploy(
     re_enable_workers(&drained_for_deploy).await;
     let result = result?;
 
-    // Output results
+    let response = deploy_response(&result);
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok("fleet deploy", &result))?;
+        ctx.json(&response)?;
     } else {
-        match result {
+        match &result {
             FleetResult::Success {
                 deployed,
                 skipped,
                 failed,
+            }
+            | FleetResult::Failed {
+                deployed,
+                skipped,
+                failed,
+                ..
             } => {
                 println!();
                 println!(
@@ -274,12 +280,19 @@ pub async fn deploy(
                     style.muted("Summary:"),
                     style.success(&deployed.to_string()),
                     style.muted(&skipped.to_string()),
-                    if failed > 0 {
+                    if *failed > 0 {
                         style.error(&failed.to_string())
                     } else {
                         style.muted("0")
                     }
                 );
+                if let FleetResult::Failed { failed_workers, .. } = &result {
+                    println!(
+                        "  {} {}",
+                        style.error("Failed workers:"),
+                        failed_workers.join(", ")
+                    );
+                }
             }
             FleetResult::CanaryPending {
                 promoted,
@@ -295,7 +308,7 @@ pub async fn deploy(
                     style.success(&promoted.to_string()),
                     style.highlight(&remaining.to_string()),
                     style.muted(&skipped.to_string()),
-                    if failed > 0 {
+                    if *failed > 0 {
                         style.error(&failed.to_string())
                     } else {
                         style.muted("0")
@@ -326,7 +339,39 @@ pub async fn deploy(
         }
     }
 
+    if !response.success {
+        return Err(crate::doctor::DoctorExit(1).into());
+    }
     Ok(())
+}
+
+fn deploy_response(result: &FleetResult) -> ApiResponse<&FleetResult> {
+    let message = match result {
+        FleetResult::Success { failed: 0, .. } | FleetResult::CanaryPending { failed: 0, .. } => {
+            return ApiResponse::ok("fleet deploy", result);
+        }
+        FleetResult::Failed { failed_workers, .. } => {
+            format!("Deployment failed on {}", failed_workers.join(", "))
+        }
+        FleetResult::CanaryFailed { reason } | FleetResult::Aborted { reason } => reason.clone(),
+        // Older reports could label a partial deployment as Success.
+        FleetResult::Success { failed, .. } | FleetResult::CanaryPending { failed, .. } => {
+            format!("Deployment failed on {failed} worker(s)")
+        }
+    };
+    let mut response = ApiResponse::err("fleet deploy", fleet_failure(message));
+    response.data = Some(result);
+    response
+}
+
+// A worker-side failure does not establish a problem with the local daemon.
+fn fleet_failure(details: String) -> ApiError {
+    let mut error = ApiError::new(ErrorCode::WorkerStateError, details);
+    error.remediation = vec![
+        "Inspect each failed worker with rch fleet verify --worker ID".into(),
+        "After resolving the reported issues, retry rch fleet deploy --worker ID --verify from a compatible host".into(),
+    ];
+    error
 }
 
 /// Rollback workers to a previous version.
@@ -346,7 +391,7 @@ pub async fn rollback(
 
     let style = ctx.theme();
 
-    let workers = load_workers_from_config()?;
+    let workers = fleet_workers(ctx, "fleet rollback")?;
     let target_workers = fleet_targets(ctx, "fleet rollback", &workers, worker.as_deref())?;
 
     if !ctx.is_json() {
@@ -478,6 +523,27 @@ pub async fn rollback(
     Ok(())
 }
 
+fn fleet_workers(ctx: &OutputContext, command: &str) -> Result<Vec<rch_common::WorkerConfig>> {
+    match load_setup_workers() {
+        Ok(workers) => Ok(workers),
+        Err(error) => {
+            let error = error.downcast::<ApiError>().unwrap_or_else(|error| {
+                ApiError::new(ErrorCode::ConfigInvalidWorker, error.to_string())
+            });
+            reject_fleet(ctx, command, error)
+        }
+    }
+}
+
+fn reject_fleet<T>(ctx: &OutputContext, command: &str, error: ApiError) -> Result<T> {
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::<()>::err(command, error))?;
+    } else {
+        println!("{} {}", StatusIndicator::Error.display(ctx.theme()), error);
+    }
+    Err(crate::doctor::DoctorExit(1).into())
+}
+
 /// Resolve the entire selection before taking a lock or contacting any worker.
 /// A typo in one ID must never silently narrow a fleet operation.
 fn fleet_targets<'a>(
@@ -486,14 +552,7 @@ fn fleet_targets<'a>(
     workers: &'a [rch_common::WorkerConfig],
     requested: Option<&str>,
 ) -> Result<Vec<&'a rch_common::WorkerConfig>> {
-    let reject = |error: ApiError| {
-        if ctx.is_json() {
-            ctx.json(&ApiResponse::<()>::err(command, error))?;
-        } else {
-            println!("{} {}", StatusIndicator::Error.display(ctx.theme()), error);
-        }
-        Err(crate::doctor::DoctorExit(1).into())
-    };
+    let reject = |error| reject_fleet(ctx, command, error);
     if workers.is_empty() {
         return reject(ApiError::new(
             ErrorCode::ConfigNotFound,
@@ -549,7 +608,7 @@ fn rollback_response(
 /// Show fleet deployment status.
 pub async fn status(ctx: &OutputContext, worker: Option<String>, watch: bool) -> Result<()> {
     let style = ctx.theme();
-    let workers = load_workers_from_config()?;
+    let workers = fleet_workers(ctx, "fleet status")?;
     let target_workers = fleet_targets(ctx, "fleet status", &workers, worker.as_deref())?;
 
     // Load configuration for fleet operations
@@ -622,10 +681,67 @@ pub async fn status(ctx: &OutputContext, worker: Option<String>, watch: bool) ->
 
 const FLEET_STATUS_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[derive(serde::Serialize)]
+struct WorkerVerification {
+    worker_id: String,
+    #[serde(flatten)]
+    checks: PreflightResult,
+}
+
+impl WorkerVerification {
+    fn new(worker_id: &str, mut checks: PreflightResult) -> Self {
+        if checks.ssh_ok
+            && checks.current_version.is_none()
+            && !checks.issues.iter().any(|issue| issue.check == "rch-wkr")
+        {
+            checks.issues.push(PreflightIssue {
+                severity: Severity::Error,
+                check: "rch-wkr".to_owned(),
+                message: "rch-wkr is not installed".to_owned(),
+                remediation: Some(format!(
+                    "Run rch fleet deploy --worker {worker_id} --verify"
+                )),
+            });
+        }
+        Self {
+            worker_id: worker_id.to_owned(),
+            checks,
+        }
+    }
+
+    fn passed(&self) -> bool {
+        let checks = &self.checks;
+        checks.ssh_ok
+            && checks.disk_ok
+            && checks.rsync_ok
+            && checks.zstd_ok
+            && checks.rustup_ok
+            && checks.current_version.is_some()
+            && checks.issues.is_empty()
+    }
+}
+
+fn verify_response(results: &[WorkerVerification]) -> ApiResponse<&[WorkerVerification]> {
+    let failed: Vec<_> = results
+        .iter()
+        .filter(|row| !row.passed())
+        .map(|row| row.worker_id.as_str())
+        .collect();
+    let mut response = ApiResponse::ok("fleet verify", results);
+    if !failed.is_empty() {
+        response.success = false;
+        response.error = Some(fleet_failure(format!(
+            "Verification failed on {}",
+            failed.join(", ")
+        )));
+    }
+    response
+}
+
 /// Verify worker installations.
 pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
     let style = ctx.theme();
-    let workers = load_workers_from_config()?;
+    let workers = fleet_workers(ctx, "fleet verify")?;
     let target_workers = fleet_targets(ctx, "fleet verify", &workers, worker.as_deref())?;
 
     // Load configuration for fleet operations
@@ -638,15 +754,15 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
     }
 
     // Run preflight checks on each worker
-    let mut all_ok = true;
     let mut results = Vec::new();
 
     for w in &target_workers {
-        let result = preflight::run_preflight(w, ctx, fleet_config).await?;
-        let ok = result.ssh_ok && result.disk_ok && result.rsync_ok && result.issues.is_empty();
+        let checks = preflight::run_preflight(w, ctx, fleet_config).await?;
+        let row = WorkerVerification::new(w.id.as_str(), checks);
 
         if !ctx.is_json() {
-            let status_icon = if ok {
+            let result = &row.checks;
+            let status_icon = if row.passed() {
                 StatusIndicator::Success.display(style)
             } else {
                 StatusIndicator::Error.display(style)
@@ -659,7 +775,7 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
                 if let Some(ref ver) = result.current_version {
                     style.muted(&format!("v{}", ver))
                 } else {
-                    style.muted("(not installed)")
+                    style.muted("(unverified)")
                 }
             );
 
@@ -675,17 +791,15 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
             }
         }
 
-        if !ok {
-            all_ok = false;
-        }
-        results.push(result);
+        results.push(row);
     }
 
+    let response = verify_response(&results);
     if ctx.is_json() {
-        ctx.json(&ApiResponse::ok("fleet verify", &results))?;
+        ctx.json(&response)?;
     } else {
         println!();
-        if all_ok {
+        if response.success {
             println!(
                 "  {} All {} workers verified successfully",
                 StatusIndicator::Success.display(style),
@@ -699,6 +813,9 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
         }
     }
 
+    if !response.success {
+        return Err(crate::doctor::DoctorExit(1).into());
+    }
     Ok(())
 }
 
@@ -738,7 +855,7 @@ pub async fn drain(
         return Err(crate::doctor::DoctorExit(1).into());
     }
 
-    let workers = load_workers_from_config()?;
+    let workers = fleet_workers(ctx, "fleet drain")?;
     let target_workers = if all {
         // Explicit --all is an idempotent no-op for an empty fleet.
         workers.iter().collect()
@@ -1237,6 +1354,95 @@ mod tests {
     }
 
     #[test]
+    fn deployment_reports_keep_counts_and_reject_failed_or_aborted_rollouts() {
+        let failed = FleetResult::Failed {
+            deployed: 2,
+            skipped: 1,
+            failed: 1,
+            failed_workers: vec!["broken".to_owned()],
+        };
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let (ctx, out) = machine_ctx(format);
+            ctx.json(&deploy_response(&failed)).unwrap();
+            let json = parse_output(&out, format);
+            assert_eq!(json["success"], false);
+            assert_eq!(json["error"]["code"], "RCH-E206");
+            assert_eq!(json["data"]["status"], "Failed");
+            assert_eq!(json["data"]["deployed"], 2);
+            assert_eq!(json["data"]["skipped"], 1);
+            assert_eq!(json["data"]["failed"], 1);
+            assert_eq!(json["data"]["failed_workers"][0], "broken");
+        }
+        for outcome in [
+            FleetResult::CanaryFailed {
+                reason: "refused".into(),
+            },
+            FleetResult::Aborted {
+                reason: "interrupted".into(),
+            },
+            FleetResult::Success {
+                deployed: 1,
+                skipped: 0,
+                failed: 1,
+            },
+        ] {
+            let response = deploy_response(&outcome);
+            assert!(!response.success);
+            assert!(response.error.is_some());
+        }
+        for outcome in [
+            FleetResult::Success {
+                deployed: 1,
+                skipped: 2,
+                failed: 0,
+            },
+            FleetResult::CanaryPending {
+                promoted: 1,
+                remaining: 2,
+                skipped: 0,
+                failed: 0,
+            },
+        ] {
+            assert!(deploy_response(&outcome).success);
+        }
+    }
+
+    #[test]
+    fn verification_keeps_healthy_workers_and_explains_a_missing_installation() {
+        let checks = PreflightResult {
+            ssh_ok: true,
+            disk_space_mb: 50000,
+            disk_ok: true,
+            rsync_ok: true,
+            zstd_ok: true,
+            rustup_ok: true,
+            current_version: Some("2.1.44".into()),
+            issues: Vec::new(),
+        };
+        let good = WorkerVerification::new("ready", checks.clone());
+        assert!(verify_response(std::slice::from_ref(&good)).success);
+        let missing = WorkerVerification::new(
+            "missing",
+            PreflightResult {
+                current_version: None,
+                ..checks
+            },
+        );
+        let rows = [good, missing];
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let (ctx, out) = machine_ctx(format);
+            ctx.json(&verify_response(&rows)).unwrap();
+            let json = parse_output(&out, format);
+            assert_eq!(json["success"], false);
+            assert_eq!(json["data"][0]["worker_id"], "ready");
+            assert_eq!(json["data"][0]["current_version"], "2.1.44");
+            assert_eq!(json["data"][1]["worker_id"], "missing");
+            assert_eq!(json["data"][1]["issues"][0]["check"], "rch-wkr");
+            assert_eq!(json["error"]["code"], "RCH-E206");
+        }
+    }
+
+    #[test]
     fn rollback_response_reports_partial_failure_without_losing_worker_outcomes() {
         let succeeded = rollback::RollbackResult {
             worker_id: "healthy".to_string(),
@@ -1345,6 +1551,48 @@ mod tests {
         assert_eq!(value["data"]["dry_run"], true);
         assert_eq!(value["data"]["worker_count"], 1);
         assert_eq!(value["data"]["workers"][0], "one");
+    }
+
+    #[tokio::test]
+    async fn deployment_preview_rejects_bad_destinations_before_planning() {
+        for invalid in [
+            "id='missing-host'",
+            "id='one'\nhost='duplicate.invalid'",
+            "id='bad'\nhost='bad.invalid'\nenabled='false'",
+            "id='worker1'\nhost='192.0.2.10'",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let _guard = crate::commands::TestConfigDirGuard::new(dir.path().to_owned());
+            std::fs::write(
+                dir.path().join("workers.toml"),
+                format!("[[workers]]\nid='one'\nhost='one.invalid'\n[[workers]]\n{invalid}\n"),
+            )
+            .unwrap();
+            for format in [OutputFormat::Json, OutputFormat::Toon] {
+                let (ctx, out) = machine_ctx(format);
+                let error = deploy_dry_run(&ctx, None).await.unwrap_err();
+                assert_rejected(
+                    error,
+                    &out,
+                    format,
+                    "fleet deploy",
+                    ErrorCode::ConfigInvalidWorker,
+                );
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = crate::commands::TestConfigDirGuard::new(dir.path().to_owned());
+        std::fs::write(
+            dir.path().join("workers.toml"),
+            "[[workers]]\nid='one'\nhost='one.invalid'\n[[workers]]\nenabled=false\n",
+        )
+        .unwrap();
+        let (ctx, out) = machine_ctx(OutputFormat::Json);
+        deploy_dry_run(&ctx, None).await.unwrap();
+        let response = parse_output(&out, OutputFormat::Json);
+        let predictions = response["data"]["predictions"].as_array().unwrap();
+        assert_eq!(predictions.len(), 1);
+        assert_eq!(predictions[0]["worker_id"], "one");
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! `rch fleet drain` against a scripted daemon (bd-bddpd).
+//! `rch fleet` command outcomes against isolated config and transport.
 //!
 //! The command used to print success without draining anything. These tests
 //! run the real `rch` binary in an isolated environment whose daemon socket is
@@ -116,6 +116,76 @@ fn fleet_drain_with(
         )
     });
     (output.status.code(), json)
+}
+
+#[test]
+fn missing_ssh_fails_verify_deploy_and_canary_in_every_output_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::write(dir.join("workers.toml"), TWO_WORKERS).unwrap();
+    // Let local artifact discovery succeed even in a package-only test run.
+    // No executable named ssh or scp exists on this private PATH, so no
+    // transfer, activation or connection can occur.
+    let bin = env!("CARGO_BIN_EXE_rch");
+    std::os::unix::fs::symlink(bin, dir.join("rch-wkr")).unwrap();
+    for (args, expected) in [
+        (&["verify"][..], "verify"),
+        (&["deploy", "--yes", "--verify"][..], "Failed"),
+        (
+            &["deploy", "--yes", "--canary", "50", "--canary-wait", "0"][..],
+            "CanaryFailed",
+        ),
+    ] {
+        for format in ["plain", "json", "toon"] {
+            let mut command = Command::new(bin);
+            command
+                .current_dir(dir)
+                .env_clear()
+                .env("HOME", dir)
+                .env("PATH", dir)
+                .env("RCH_CONFIG_DIR", dir)
+                .env("XDG_RUNTIME_DIR", dir)
+                .env("RCH_SOCKET_PATH", dir.join("unavailable.sock"));
+            if format != "plain" {
+                command.args(["--format", format]);
+            }
+            let output = command.arg("fleet").args(args).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{args:?} {format}: {output:?}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            if format == "plain" {
+                assert!(stdout.contains("w1"), "{stdout}");
+                continue;
+            }
+            let json = if format == "toon" {
+                toon_rust::toon_to_json(&stdout).unwrap()
+            } else {
+                stdout
+            };
+            let report: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(report["success"], false);
+            assert_eq!(report["error"]["code"], "RCH-E206");
+            let data = &report["data"];
+            if expected == "verify" {
+                assert_eq!(data[0]["worker_id"], "w1");
+                assert_eq!(data[0]["ssh_ok"], false);
+                assert_eq!(data[0]["issues"][0]["check"], "ssh");
+                assert_eq!(data[1]["worker_id"], "w2");
+            } else {
+                assert_eq!(data["status"], expected);
+                if expected == "Failed" {
+                    assert_eq!(data["failed_workers"], serde_json::json!(["w1", "w2"]));
+                    assert_eq!(data["failed"], 2);
+                    assert_eq!(data["deployed"], 0);
+                } else {
+                    assert!(data["reason"].as_str().unwrap().contains("w1"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
