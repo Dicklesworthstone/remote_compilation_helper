@@ -39,9 +39,9 @@ Options:
   --target TARGET            Target triple for --package (x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu)
   --require-source SHA       Verify all 9 native --rabs-build-info stamps match this 40-hex commit
   --bin-dir DIR              Destination; defaults to $HOME/.local/bin
-  --probe                    Check staged launchers before atomic activation
+  --probe                    Check all nine tool identities and launchers before activation
   --verify                   Read-only comparison against the selected trusted bytes
-  --probe-installed          Validate and launch-check the active managed generation
+  --probe-installed          Check active files, tool identities and launchers
   --ssh HOST                 Deploy or verify over authenticated SSH (repeatable)
   --ssh-timeout SECONDS      Per-worker SSH deadline (1..=3600, default 600)
   --ssh-jobs N               Parallel SSH worker count (1..=8, default 1)
@@ -55,8 +55,9 @@ All nine native tools, including rabs-install, activate together.
 Existing generations, failed installation stages, and sealed SSH transfer images
 are retained. Unmanaged entries are never replaced. No service is started and no
 Cargo configuration is changed. --verify never executes installed tools.
-Launch checks have a ten-second deadline per tool and clean up their owned
-process groups.
+Each build-info and launch probe has a ten-second deadline and cleans up its
+owned process group. All nine names must match their roles and agree on the
+version, build identity and compiled source. Local builds may lack a source stamp.
 ";
 
 fn run(arguments: &[OsString]) -> Result<bool, String> {

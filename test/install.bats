@@ -23,6 +23,7 @@ setup() {
     export RCH_CONFIG_DIR="$CONFIG_DIR"
     unset RCH_INSTALLER_LIB RCH_SKIP_FLEET_SYNC RCH_RABS_INSTALL_DIR RCH_OFFLINE_RABS_TARBALL VERSION
     unset RCH_REQUIRED_PLATFORMS RCH_OPTIONAL_PLATFORMS
+    unset TEST_CORE_VERSION TEST_RABS_VERSION
     export RCH_NO_HOOK=1 RCH_NO_RC=1 RCH_SKIP_SKILL=1
     export NO_GUM=1
 
@@ -58,7 +59,7 @@ write_core_fixture() {
 #!/bin/sh
 echo "RCH installer test fixture: ${0##*/}" >&2
 case "$*" in
-    --version) echo "${0##*/} 0.1.0-test (commit abc123)" ;;
+    --version) echo "${0##*/} ${TEST_CORE_VERSION:-0.1.0-test} (commit abc123)" ;;
     "--color never config get general.role") echo worker ;;
     *) exit 97 ;;
 esac
@@ -67,10 +68,22 @@ EOF
     done
 }
 
+write_rabs_fixture() {
+    cat > "$1/rabs-install" <<'EOF'
+#!/bin/sh
+case "$1" in
+    --version) echo "rabs-install ${TEST_RABS_VERSION:-0.1.0-test}" ;;
+    --from-archive|--from-build) echo "$2" > "${RELEASE_DIR:-$TEST_DIR}/activated" ;;
+    --probe-installed) echo "$3" > "$TEST_DIR/probed" ;;
+    *) exit 97 ;;
+esac
+EOF
+    chmod +x "$1/rabs-install"
+}
+
 make_rabs_archive() {
     local pkg="$TEST_DIR/pkg"
-    printf '%s\n' '#!/bin/sh' 'touch "$TEST_DIR/activated"' > "$pkg/rabs-install"
-    chmod +x "$pkg/rabs-install"
+    write_rabs_fixture "$pkg"
     tar -czf "$TEST_DIR/core.tar.gz" -C "$pkg" rch rchd rch-wkr rch-hook rabs-install
 }
 
@@ -292,14 +305,63 @@ run_rabs_archive() {
     [[ -x "$INSTALL_DIR/rch-wkr" && -x "$INSTALL_DIR/rch-hook" ]]
 }
 
+@test "offline and split source installs reject a different RABS version before activation" {
+    export TEST_RABS_VERSION=2.1.41
+    write_core_fixture "$TEST_DIR/pkg" rch rchd rch-wkr rch-hook
+    make_rabs_archive
+    echo retained > "$INSTALL_DIR/rch"
+    run_rabs_archive
+    [[ "$status" -ne 0 && "$output" == *"rabs-install: version 2.1.41 does not match 0.1.0-test"* ]]
+    [[ ! -e "$TEST_DIR/activated" && "$(cat "$INSTALL_DIR/rch")" == retained ]]
+    write_core_fixture "$TEST_DIR/daemon-release" rchd rch-wkr
+    write_core_fixture "$TEST_DIR/wrapper-release" rch
+    write_core_fixture "$TEST_DIR/hook-release" rch-hook
+    write_rabs_fixture "$TEST_DIR/wrapper-release"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=local WITH_RABS=true SOURCE_HAS_HOOK_FRONTEND=true TARGET_DIR="$TEST_DIR"
+        validate_split_binaries
+        install_rabs_toolset "$TARGET_DIR/wrapper-release/rabs-install" --from-build "$TARGET_DIR"
+    '
+    [[ "$status" -ne 0 && "$output" == *"rabs-install: version 2.1.41 does not match 0.1.0-test"* ]]
+    [[ ! -e "$TEST_DIR/activated" && "$(cat "$INSTALL_DIR/rch")" == retained ]]
+}
+
+@test "worker verification checks the separate RABS install directory before probing launchers" {
+    export RCH_RABS_INSTALL_DIR="$TEST_DIR/sidecar"
+    mkdir "$RCH_RABS_INSTALL_DIR"
+    write_core_fixture "$INSTALL_DIR" rch-wkr
+    write_rabs_fixture "$RCH_RABS_INSTALL_DIR"
+    export TEST_RABS_VERSION=2.1.41
+    local probe='
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=worker WITH_RABS=true
+        verify_installation
+    '
+    run bash -euc "$probe"
+    [[ "$status" -ne 0 && "$output" == *"rabs-install: version 2.1.41 does not match"* ]]
+    [[ ! -e "$TEST_DIR/probed" ]]
+    unset TEST_RABS_VERSION
+    run bash -euc "$probe"
+    [[ "$status" -eq 0 && "$(cat "$TEST_DIR/probed")" == "$RCH_RABS_INSTALL_DIR" ]]
+}
+
 @test "signed split archives require both valid signatures and the correct worker identity" {
     command -v minisign >/dev/null || skip "requires minisign"
     local core=rch-v2.1.43-x86_64-unknown-linux-gnu.tar.gz
     local sidecar=rabs-v2.1.43-x86_64-unknown-linux-gnu.tar.gz
     local scenario asset
     minisign -G -W -p "$TEST_DIR/test.pub" -s "$TEST_DIR/test.key" >/dev/null
-    for scenario in wrong-worker bad-signature valid; do
+    for scenario in wrong-worker wrong-tag wrong-sidecar bad-signature valid; do
         export RELEASE_DIR="$TEST_DIR/$scenario"
+        export TEST_CORE_VERSION=2.1.43 TEST_RABS_VERSION=2.1.43
+        if [[ "$scenario" == wrong-tag ]]; then
+            export TEST_CORE_VERSION=2.1.42 TEST_RABS_VERSION=2.1.42
+        elif [[ "$scenario" == wrong-sidecar ]]; then
+            export TEST_RABS_VERSION=2.1.42
+        fi
         write_core_fixture "$RELEASE_DIR" rch rch-hook rchd
         if [[ "$scenario" == wrong-worker ]]; then
             printf '%s\n' '#!/bin/sh' 'echo "rch 0.1.0-test"' > "$RELEASE_DIR/rch-wkr"
@@ -307,8 +369,7 @@ run_rabs_archive() {
         else
             write_core_fixture "$RELEASE_DIR" rch-wkr
         fi
-        printf '%s\n' '#!/bin/sh' 'echo "$2" > "$RELEASE_DIR/activated"' > "$RELEASE_DIR/rabs-install"
-        chmod +x "$RELEASE_DIR/rabs-install"
+        write_rabs_fixture "$RELEASE_DIR"
         tar -czf "$RELEASE_DIR/$core" -C "$RELEASE_DIR" rch rch-hook rchd rch-wkr
         tar -czf "$RELEASE_DIR/$sidecar" -C "$RELEASE_DIR" rabs-install
         for asset in "$core" "$sidecar"; do
@@ -347,6 +408,10 @@ run_rabs_archive() {
             [[ "$status" -ne 0 && ! -e "$RELEASE_DIR/activated" && ! -e "$INSTALL_DIR/rchd" ]]
             if [[ "$scenario" == wrong-worker ]]; then
                 [[ "$output" == *"rch-wkr: unexpected --version response"* ]]
+            elif [[ "$scenario" == wrong-tag ]]; then
+                [[ "$output" == *"rchd: version 2.1.42 does not match 2.1.43"* ]]
+            elif [[ "$scenario" == wrong-sidecar ]]; then
+                [[ "$output" == *"rabs-install: version 2.1.42 does not match 2.1.43"* ]]
             else
                 [[ "$output" == *"Minisign signature verification failed for $sidecar"* ]]
             fi

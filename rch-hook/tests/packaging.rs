@@ -663,6 +663,7 @@ fn prebuilt_with_rabs_downloads_separate_rabs_archive_and_enforces_minisign() {
     let pinned_key = "RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO";
 
     let mock_rabs_install = r#"#!/bin/sh
+if [ "$*" = --version ]; then echo "rabs-install 2.1.43"; exit 0; fi
 printf '%s\n' "$@" > "$RCH_TEST_ROOT/rabs-install-argv.txt"
 exit 0
 "#;
@@ -924,6 +925,7 @@ trap - EXIT
 #[test]
 fn offline_with_rabs_supports_combined_and_companion_split_archives() {
     let mock_rabs_install = r#"#!/bin/sh
+if [ "$*" = --version ]; then echo "rabs-install 2.1.43"; exit 0; fi
 printf '%s\n' "$@" > "$RCH_TEST_ROOT/offline-rabs-argv.txt"
 exit 0
 "#;

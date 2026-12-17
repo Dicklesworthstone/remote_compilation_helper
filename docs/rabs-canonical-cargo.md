@@ -145,14 +145,26 @@ rch exec -- cargo build --locked --profile wrapper-release -p rabs-cli \
 ```
 
 `--verify` compares the selected expected toolset with the installed generation
-without executing tools or changing the installation. `--probe-installed --bin-dir ...`
-validates the managed generation and performs bounded launch checks. Unmanaged
+without executing tools or changing the installation. `--probe` checks the
+staged generation before activation. `--probe-installed --bin-dir ...` checks
+the current managed generation in place. Both probes read `--rabs-build-info`
+from the nine executables in one generation, then run their launch checks.
+Each executable must report its own tool name. All nine must agree on version,
+build identity and compiled source. Local builds can consistently report a
+null source. Packaging with `--require-source` still requires the exact full
+commit on every executable. These reports cannot authenticate a publisher.
+
+If a probe fails, check the named tool with `--rabs-build-info` and install a
+complete matching bundle. A failed staged probe leaves the previous generation
+active. Each identity and launch probe has a ten-second deadline. Unmanaged
 destination entries, incomplete toolsets, invalid executable headers, and unsafe
 archives are refused. Source builds select wrapper/operator tools from
 `wrapper-release` and daemon/worker tools from `daemon-release`.
 
-Release archives used with `install.sh --with-rabs` must contain the complete
-nine-tool native inventory, including `rabs-install`. Build the installer with
+The RABS archive used with `install.sh --with-rabs` must contain the complete
+nine-tool native inventory, including `rabs-install`. Its installer version
+must match the selected core binaries. For downloads, the core version must
+also match the requested release tag. Build the installer with
 `--features rabs-cli/installer` in the wrapper profile. Existing eight-tool
 bundles are refused before activation. The installed generation contains its own
 native validator, so `install.sh --verify-only --with-rabs` works without a

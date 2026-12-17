@@ -10,6 +10,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/installer_probe.rs"]
+mod installer_probe;
+
 const TOOLS: [&str; 9] = [
     "cargo-rabs",
     "rabs-wrap",
@@ -60,7 +63,7 @@ impl Fixture {
             if name == "rabs-install" {
                 fs::copy(env!("CARGO_BIN_EXE_rabs-install"), &path).unwrap();
             } else {
-                fs::write(&path, &bytes).unwrap();
+                fs::write(&path, installer_probe::executable()).unwrap();
             }
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -313,6 +316,64 @@ fn source_helper_launch_failure_preserves_generation_without_legacy_fallback() {
     );
     assert!(!fixture.temporary.path().join("unexpected-command").exists());
     assert!(String::from_utf8_lossy(&output.stderr).contains("launch check failed"));
+}
+
+#[test]
+fn identity_failures_keep_the_previous_generation_and_fail_installed_probes() {
+    let fixture = Fixture::new();
+    let install = || {
+        let mut command = fixture.native();
+        command
+            .arg("--from-build")
+            .arg(&fixture.build)
+            .arg("--bin-dir")
+            .arg(&fixture.root);
+        command
+    };
+    success(&install().arg("--probe").output().unwrap());
+    let current = fixture.root.join(".rabs-current");
+    let previous = fs::read_link(&current).unwrap();
+    let different_release = serde_json::json!({
+        "schema": 1, "kind": "rabs-build-info", "tool": "rabs-recover",
+        "version": "0.0.1-test", "build_identity": "rabs-0.0.1-test",
+        "compiled_source": null
+    });
+    let mixed = install()
+        .env(
+            "INSTALLER_FIXTURE_RECOVER_INFO",
+            different_release.to_string(),
+        )
+        .arg("--probe")
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("toolset: rabs-recover"));
+    assert_eq!(fs::read_link(&current).unwrap(), previous);
+
+    // Both genuine binaries exit successfully on --help. The role stamp
+    // distinguishes them even with exactly the same package version.
+    let recovery = Fixture::tool(&fixture.build, "rabs-recover");
+    fs::copy(env!("CARGO_BIN_EXE_rabs-cargo"), &recovery).unwrap();
+    success(&Command::new(&recovery).arg("--help").output().unwrap());
+    let refused = install().arg("--probe").output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("failed for rabs-recover"));
+    assert_eq!(fs::read_link(&current).unwrap(), previous);
+    // Simulate a pre-upgrade installation. Byte verification alone must
+    // still compare exactly what was supplied without executing it.
+    success(&install().output().unwrap());
+    success(&install().arg("--verify").output().unwrap());
+    let swapped = fs::read_link(&current).unwrap();
+    let checked = fixture
+        .native()
+        .arg("--probe-installed")
+        .arg("--bin-dir")
+        .arg(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(!checked.status.success());
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("failed for rabs-recover"));
+    assert_eq!(fs::read_link(&current).unwrap(), swapped);
 }
 
 #[test]

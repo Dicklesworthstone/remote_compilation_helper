@@ -131,7 +131,13 @@ fn is_valid_semver(version: &str) -> bool {
                 })
         })
     };
-    valid_core && valid_ext(pre) && valid_ext(build)
+    valid_core
+        && valid_ext(pre)
+        && pre.is_none_or(|s| {
+            s.split('.')
+                .all(|id| !id.bytes().all(|b| b.is_ascii_digit()) || valid_num(id))
+        })
+        && valid_ext(build)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1213,6 +1219,11 @@ fn external_true() -> io::Result<PathBuf> {
 
 fn probe_launchers(directory: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    // Several tools accept the same --help or --version invocation. Establish
+    // every role before running even the first tool-specific command.
+    verify_toolset_identity(directory, None).map_err(|error| {
+        io::Error::new(error.kind(), format!("native launch check failed: {error}"))
+    })?;
     let true_program = external_true()?;
     // Resolve every executable through the held generation, never through a
     // public symlink which might select a different set between two launches.
@@ -1283,42 +1294,59 @@ fn probe_command_stdout(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .process_group(0);
-    let mut child = command.spawn()?;
-    let mut stdout = child
+    let mut probe = ProbeChild {
+        child: command.spawn()?,
+        owned: true,
+    };
+    let mut stdout = probe
+        .child
         .stdout
         .take()
-        .ok_or_else(|| invalid("package source probe stdout pipe unavailable"))?;
-    let reader = std::thread::spawn(move || -> io::Result<Vec<u8>> {
-        let mut buffer = Vec::new();
-        (&mut stdout)
-            .take((max_bytes as u64) + 1)
-            .read_to_end(&mut buffer)?;
-        Ok(buffer)
-    });
-    let mut probe = ProbeChild { child, owned: true };
+        .ok_or_else(|| invalid("build-info probe stdout pipe unavailable"))?;
+    // A descendant can inherit the pipe after the leader exits. Bound the
+    // drain as well as the child wait, including when a writer leaves the group.
+    let flags = rustix::fs::fcntl_getfl(&stdout)?;
+    rustix::fs::fcntl_setfl(&stdout, flags | OFlags::NONBLOCK)?;
+    let mut output = Vec::new();
+    let mut buffer = [0; 4096];
+    let mut finished = false;
+    let mut eof = false;
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        if probe.waitable()? {
-            break probe.finish()?;
-        }
+    while !finished || !eof {
         if Instant::now() >= deadline {
-            let _ = probe.finish();
-            let _ = reader.join();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "package source probe exceeded its deadline",
+                "build-info probe exceeded its deadline",
             ));
         }
+        if !finished && probe.waitable()? {
+            require(
+                probe.finish()?.success(),
+                "build-info probe returned failure",
+            )?;
+            finished = true;
+        }
+        if !eof {
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    eof = true;
+                    continue;
+                }
+                Ok(n) => {
+                    require(
+                        n <= max_bytes - output.len(),
+                        "build-info probe exceeded its output byte limit",
+                    )?;
+                    output.extend_from_slice(&buffer[..n]);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
         std::thread::sleep(Duration::from_millis(5));
-    };
-    let output = reader
-        .join()
-        .map_err(|_| invalid("package source probe reader thread panicked"))??;
-    require(status.success(), "package source probe returned failure")?;
-    require(
-        output.len() <= max_bytes,
-        "package source probe exceeded its output byte limit",
-    )?;
+    }
     Ok(output)
 }
 
@@ -1350,74 +1378,87 @@ fn parse_unique_json(bytes: &[u8]) -> io::Result<BTreeMap<String, Value>> {
     Ok(map)
 }
 
-fn verify_package_source(snapshot_dir: &File, required_source: &str) -> io::Result<Value> {
-    use std::os::fd::AsRawFd;
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct ToolsetIdentity {
+    commit: Option<String>,
+    version: String,
+    build_identity: String,
+}
+
+fn reported_identity(name: &str, raw: &[u8]) -> io::Result<ToolsetIdentity> {
+    let fields = parse_unique_json(raw)?;
     require(
-        is_commit_sha(required_source),
-        "--require-source must be a full, clean, lowercase Git commit ID",
+        fields.len() == 6
+            && fields.get("schema").and_then(Value::as_u64) == Some(1)
+            && fields.get("kind").and_then(Value::as_str) == Some("rabs-build-info")
+            && fields.get("tool").and_then(Value::as_str) == Some(name),
+        "unexpected build-info schema or tool name",
     )?;
-    let expected_fields: BTreeSet<&str> = [
-        "schema",
-        "kind",
-        "tool",
-        "version",
-        "build_identity",
-        "compiled_source",
-    ]
-    .into_iter()
-    .collect();
-    let mut shared_version: Option<String> = None;
-    let mut shared_identity: Option<String> = None;
+    let version = fields
+        .get("version")
+        .and_then(Value::as_str)
+        .filter(|value| is_valid_semver(value))
+        .ok_or_else(|| invalid("invalid build-info version"))?;
+    let build_identity = fields
+        .get("build_identity")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("missing build identity"))?;
+    let commit = match fields.get("compiled_source") {
+        Some(Value::String(source)) if is_commit_sha(source) => Some(source.as_str()),
+        Some(Value::Null) => None,
+        _ => return Err(invalid("invalid or missing compiled_source")),
+    };
+    // A local build may have a short, dirty or overlay stamp in its normal
+    // identity. Only compiled_source can prove an exact packaging commit.
+    let base = format!("rabs-{version}");
+    let stamp = commit.or_else(|| build_identity.strip_prefix(&base)?.strip_prefix('+'));
+    require(
+        rabs_protocol::release_authorization::format_build_identity(version, stamp)
+            == build_identity,
+        "build identity does not match version or source",
+    )?;
+    Ok(ToolsetIdentity {
+        commit: commit.map(str::to_owned),
+        version: version.to_owned(),
+        build_identity: build_identity.to_owned(),
+    })
+}
+
+fn verify_toolset_identity(
+    snapshot_dir: &File,
+    required_source: Option<&str>,
+) -> io::Result<ToolsetIdentity> {
+    use std::os::fd::AsRawFd;
+    let mut shared = None;
     for name in TOOLS {
         let executable =
             PathBuf::from(format!("/proc/self/fd/{}", snapshot_dir.as_raw_fd())).join(name);
         let mut command = Command::new(executable);
         command.arg("--rabs-build-info");
-        let raw =
-            probe_command_stdout(&mut command, PROBE_TIMEOUT, 64 * 1024).map_err(|error| {
+        let identity = probe_command_stdout(&mut command, PROBE_TIMEOUT, 64 * 1024)
+            .and_then(|raw| reported_identity(name, &raw))
+            .map_err(|error| {
                 io::Error::new(
                     error.kind(),
-                    format!("package build-info probe failed for {name}: {error}"),
+                    format!("build-info probe failed for {name}: {error}"),
                 )
             })?;
-        let fields = parse_unique_json(&raw)?;
-        let keys: BTreeSet<&str> = fields.keys().map(String::as_str).collect();
-        let schema_ok = fields.get("schema").and_then(Value::as_u64) == Some(1);
-        let kind_ok = fields.get("kind").and_then(Value::as_str) == Some("rabs-build-info");
-        let tool_ok = fields.get("tool").and_then(Value::as_str) == Some(name);
-        let version = fields
-            .get("version")
-            .and_then(Value::as_str)
-            .filter(|v| is_valid_semver(v))
-            .ok_or_else(|| invalid(format!("invalid package build-info report: {name}")))?;
-        let compiled_source = fields
-            .get("compiled_source")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(format!("invalid package build-info report: {name}")))?;
-        let build_identity = fields
-            .get("build_identity")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(format!("invalid package build-info report: {name}")))?;
-        require(
-            keys == expected_fields && schema_ok && kind_ok && tool_ok,
-            format!("invalid package build-info report: {name}"),
-        )?;
-        let expected_identity = format!("rabs-{version}+{required_source}");
-        require(
-            compiled_source == required_source && build_identity == expected_identity,
-            format!("package build identity differs from required source: {name}"),
-        )?;
-        if let Some(prev) = &shared_version {
-            require(prev == version, "package build-info versions differ")?;
+        if let Some(required) = required_source {
+            require(
+                identity.commit.as_deref() == Some(required),
+                format!("package build identity differs from required source: {name}"),
+            )?;
         }
-        shared_version = Some(version.to_owned());
-        shared_identity = Some(build_identity.to_owned());
+        if let Some(previous) = &shared {
+            require(
+                previous == &identity,
+                format!("build identity differs from the rest of the toolset: {name}"),
+            )?;
+        } else {
+            shared = Some(identity);
+        }
     }
-    Ok(json!({
-        "commit": required_source,
-        "version": shared_version.unwrap_or_default(),
-        "build_identity": shared_identity.unwrap_or_default(),
-    }))
+    shared.ok_or_else(|| invalid("empty toolset"))
 }
 
 fn copy_staged_tools(sources: &mut Sources, directory: &File) -> io::Result<()> {
@@ -1566,7 +1607,7 @@ fn package_archive(sources: &mut Sources, opts: &PackageOptions) -> io::Result<V
         copy_staged_tools(sources, &inputs_dir)?;
 
         let source_identity = if let Some(required) = &opts.require_source {
-            let identity = verify_package_source(&inputs_dir, required)?;
+            let identity = verify_toolset_identity(&inputs_dir, Some(required))?;
             verify_staged_tools(&inputs_dir, &sources.expected)?;
             Some(identity)
         } else {

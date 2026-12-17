@@ -118,6 +118,8 @@ SOURCE_HAS_HOOK_FRONTEND=false
 # A source installation keeps its freshly built native installer through the
 # final launch checks. Release archives still select their bundled installer.
 RABS_NATIVE_INSTALLER=""
+# Filled only after all selected core executables agree on their version.
+RABS_CORE_VERSION=""
 # Expand arrays that may be empty as ${a[@]+"${a[@]}"}: under `set -u`, macOS's
 # /bin/bash 3.2 treats an empty "${a[@]}" as an unbound variable and exits.
 PROXY_ARGS=()
@@ -741,12 +743,14 @@ validate_binary_destination() {
 
 # Require the intended program to execute successfully. Accept the release
 # and source-build forms, including the optional commit printed by rch-common.
-verify_core_binaries() {
+verify_binary_versions() {
+    local expected="$1"
+    shift
     if [[ $# -eq 0 ]]; then
         error "No core binaries selected for verification"
         return 1
     fi
-    local path binary output version expected=""
+    local path binary output version
     local version_pattern='^([0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+-]+)?)( \(commit [[:alnum:]._-]+\))?$'
     local runner=()
     if command_exists timeout; then
@@ -779,6 +783,7 @@ verify_core_binaries() {
         fi
         success "$binary: $version"
     done
+    RABS_CORE_VERSION="$expected"
 }
 
 # Validate the entire selected toolset before replacing the daemon, worker or
@@ -816,7 +821,7 @@ validate_archive_binaries() {
         selected+=("$source_path")
     done
     if [[ "${WITH_RABS:-false}" == "true" ]]; then
-        verify_core_binaries ${selected[@]+"${selected[@]}"} || return 1
+        verify_binary_versions "${2:-}" ${selected[@]+"${selected[@]}"} || return 1
     fi
 }
 
@@ -891,7 +896,7 @@ validate_split_binaries() {
         selected+=("$source_path")
     done
     if [[ "${WITH_RABS:-false}" == "true" ]]; then
-        verify_core_binaries ${selected[@]+"${selected[@]}"} || return 1
+        verify_binary_versions "" ${selected[@]+"${selected[@]}"} || return 1
     fi
 }
 
@@ -930,6 +935,10 @@ install_rabs_toolset() {
     local bin_dir="${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"
     if [[ ! -f "$installer" || -L "$installer" || ! -x "$installer" ]]; then
         die "Requested native RABS installer is missing or not an ordinary executable: $installer; use a Linux GNU release containing rabs-install"
+    fi
+    if [[ -n "$RABS_CORE_VERSION" ]]; then
+        verify_binary_versions "$RABS_CORE_VERSION" "$installer" ||
+            die "RABS installer does not match the selected core release. No generation activated."
     fi
     info "Installing the complete native RABS toolset into $bin_dir..."
     # The native owner captures and verifies archive/build bytes, probes the
@@ -1243,7 +1252,7 @@ download_binaries() {
         fi
     fi
 
-    validate_archive_binaries "$TEMP_DIR" || return 1
+    validate_archive_binaries "$TEMP_DIR" "${tag_name#v}" || return 1
     install_prebuilt_rabs_archive "$tag_name" "$matched_target" "$TEMP_DIR/$asset_name" || return 1
 
     if [[ "$MODE" == "worker" ]]; then
@@ -3246,7 +3255,7 @@ verify_installation() {
         if [[ "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
             # A local-only archive may leave a previous worker in place.
             if [[ -e "$INSTALL_DIR/$WORKER_BIN" || -L "$INSTALL_DIR/$WORKER_BIN" ]]; then
-                verify_core_binaries "$INSTALL_DIR/$WORKER_BIN" || die "Installation verification failed"
+                verify_binary_versions "" "$INSTALL_DIR/$WORKER_BIN" || die "Installation verification failed"
             else
                 warn "$WORKER_BIN: not installed (fleet sync disabled)"
             fi
@@ -3255,7 +3264,10 @@ verify_installation() {
         fi
         [[ -f "$CONFIG_DIR/daemon.toml" ]] || die "Daemon config not found"
     fi
-    verify_core_binaries "${binaries[@]}" || die "Installation verification failed"
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        binaries+=("${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}/rabs-install")
+    fi
+    verify_binary_versions "" "${binaries[@]}" || die "Installation verification failed"
 
     if [[ "${WITH_RABS:-false}" == "true" ]]; then
         if ! check_rabs_launchers "" --installed "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"; then

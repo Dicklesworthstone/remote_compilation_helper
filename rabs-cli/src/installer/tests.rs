@@ -3,6 +3,9 @@ use flate2::{Compression, write::GzEncoder};
 use std::io::Cursor;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
+#[path = "../../tests/support/installer_probe.rs"]
+mod installer_probe;
+
 struct Fixture {
     temporary: tempfile::TempDir,
     bundle: PathBuf,
@@ -34,6 +37,14 @@ impl Fixture {
 
     fn sources(&self) -> Sources {
         Source::Bundle(self.bundle.clone()).capture().unwrap()
+    }
+
+    fn with_probe_tools() -> Self {
+        let fixture = Self::new();
+        for name in TOOLS {
+            write_executable(&fixture.bundle.join(name), installer_probe::executable());
+        }
+        fixture
     }
 
     fn install(&self) -> Value {
@@ -568,13 +579,14 @@ fn truncated_overexpanded_and_symlink_archives_leave_current_generation_unchange
 
 #[test]
 fn failed_native_launch_check_retains_stage_without_activating_it() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_probe_tools();
     fixture.install();
     let previous = fs::read_link(fixture.root.join(CURRENT)).unwrap();
     // A header is sufficient for architecture inspection, but cannot execute.
     write_executable(&fixture.bundle.join("rabsd"), &fixture.native[..64]);
     let mut sources = fixture.sources();
-    assert!(install(&mut sources, &fixture.root, true).is_err());
+    let error = install(&mut sources, &fixture.root, true).unwrap_err();
+    assert!(error.to_string().contains("failed for rabsd"), "{error}");
     assert_eq!(fs::read_link(fixture.root.join(CURRENT)).unwrap(), previous);
     assert_eq!(
         fs::read_dir(fixture.root.join(VERSIONS)).unwrap().count(),
@@ -592,7 +604,7 @@ fn failed_native_launch_check_retains_stage_without_activating_it() {
 
 #[test]
 fn successful_staged_and_installed_probes_do_not_start_services_or_change_configuration() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_probe_tools();
     let result = install(&mut fixture.sources(), &fixture.root, true).unwrap();
     assert_eq!(result["services_started"], false);
     let before = snapshot(&fixture.root);
@@ -604,7 +616,7 @@ fn successful_staged_and_installed_probes_do_not_start_services_or_change_config
 
 #[test]
 fn byte_verification_does_not_execute_an_unlaunchable_native_image() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_probe_tools();
     write_executable(&fixture.bundle.join("rabsd"), &fixture.native[..64]);
     let mut sources = fixture.sources();
     install(&mut sources, &fixture.root, false).unwrap();
@@ -614,7 +626,84 @@ fn byte_verification_does_not_execute_an_unlaunchable_native_image() {
         "verified"
     );
     assert_eq!(snapshot(&fixture.root), before);
-    assert!(probe_installed(&fixture.root).is_err());
+    let error = probe_installed(&fixture.root).unwrap_err();
+    assert!(error.to_string().contains("failed for rabsd"), "{error}");
+}
+
+#[test]
+fn build_info_requires_the_exact_tool_schema_and_consistent_source() {
+    let sha = "1".repeat(40);
+    let mut report = json!({
+        "schema": 1, "kind": "rabs-build-info", "tool": "rabsd",
+        "version": "2.1.44", "build_identity": "rabs-2.1.44", "compiled_source": null
+    });
+    let parse = |value: &Value| reported_identity("rabsd", &serde_json::to_vec(value).unwrap());
+    assert_eq!(parse(&report).unwrap().commit, None);
+    for (key, value) in [
+        ("schema", json!(2)),
+        ("kind", json!("other")),
+        ("tool", json!("rabs-wkr")),
+        ("version", json!("2.1.43")),
+        ("compiled_source", json!("abcdef0")),
+        ("compiled_source", json!(42)),
+        ("compiled_source", json!(sha)),
+        ("build_identity", json!("rabs-2.1.44+invalid")),
+        ("extra", json!(true)),
+    ] {
+        let mut bad = report.clone();
+        bad[key] = value;
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+    let duplicate = format!(r#"{{"tool":"rabsd",{}"#, &report.to_string()[1..]);
+    assert!(reported_identity("rabsd", duplicate.as_bytes()).is_err());
+    assert!(reported_identity("rabsd", format!("{report}\n{report}").as_bytes()).is_err());
+    report["build_identity"] = json!("rabs-2.1.44+abcdef0-dirty");
+    assert_eq!(parse(&report).unwrap().commit, None);
+    report["build_identity"] = json!(format!("rabs-2.1.44+{sha}"));
+    // A legacy alias may look like a full hash but cannot supply compiled_source.
+    assert_eq!(parse(&report).unwrap().commit, None);
+    report["compiled_source"] = json!(sha);
+    assert_eq!(parse(&report).unwrap().commit, Some(sha));
+}
+
+#[test]
+fn ordinary_probe_success_cannot_substitute_for_the_required_packaging_commit() {
+    let fixture = Fixture::with_probe_tools();
+    let directory = File::open(&fixture.bundle).unwrap();
+    let identity = verify_toolset_identity(&directory, None).unwrap();
+    let zero = "0".repeat(40);
+    let other = if identity.commit.as_deref() == Some(zero.as_str()) {
+        "1".repeat(40)
+    } else {
+        zero
+    };
+    let error = verify_toolset_identity(&directory, Some(&other)).unwrap_err();
+    assert!(error.to_string().contains("required source"), "{error}");
+    if let Some(commit) = identity.commit.as_deref() {
+        assert_eq!(
+            verify_toolset_identity(&directory, Some(commit)).unwrap(),
+            identity
+        );
+    }
+}
+
+#[test]
+fn build_info_reader_enforces_exit_output_and_time_limits() {
+    let read = |value: &str, limit| {
+        probe_command_stdout(
+            Command::new("printf").args(["%s", value]),
+            Duration::from_secs(2),
+            limit,
+        )
+    };
+    assert_eq!(read("abcd", 4).unwrap(), b"abcd");
+    assert!(read("abcde", 4).is_err());
+    let mut failing = Command::new("/bin/false");
+    assert!(probe_command_stdout(&mut failing, Duration::from_secs(2), 4).is_err());
+    let mut command = Command::new("/bin/sleep");
+    command.arg("30");
+    let error = probe_command_stdout(&mut command, Duration::from_millis(30), 4).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 
 #[test]
@@ -880,6 +969,7 @@ fn semver_validation_enforces_strict_semver2_rules() {
         "1.2.3-",
         "1.2.3+",
         "1.2.3-alpha..1",
+        "1.2.3-alpha.01",
         "1.2.3+build..1",
         "1.2.3-.alpha",
         "1.2.3+build_meta",
