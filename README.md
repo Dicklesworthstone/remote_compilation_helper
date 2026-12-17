@@ -1051,15 +1051,19 @@ RABS_LIVE_DEPENDENCY=1 rabsd --check-config |
   jq '{v, socket_path, build_identity, live_dependency, release_authorization}'
 rabsd --coord-status |
   jq '{v, build_identity, live_dependency, available, authority_held,
-       authority_term, cas_mounted, release_mode, release_standing}'
+       authority_term, cas_mounted, cas_mount_v1, release_mode, release_standing}'
+stat -Lc 'dev=%d ino=%i' "${RABS_STATE_DIR-$HOME/.cache/rch/rabs-state}/cas"
 ```
 
 For startup and reuse, the worker checks the socket owner and peer
 credentials, negotiates version 1 for both transport and application, and
 compares the build identity exactly. The coordinator must be available,
-serve live dependencies, hold authority and have its store mounted. A
-requested dependency pool must also match. If these conditions hold, the
-release policy determines whether preparation can continue.
+serve live dependencies, hold authority and have the requested store mounted.
+On Linux, the two numbers from `stat` must match `dev` and `ino` in
+`cas_mount_v1`. A missing or null identity prevents attachment. Check the
+running daemon's version and the store's mount lock before retrying. If you
+specified a dependency pool, it must match too. The worker applies the
+release policy shown below.
 
 | Requested policy | Running daemon | Admission condition |
 |---|---|---|

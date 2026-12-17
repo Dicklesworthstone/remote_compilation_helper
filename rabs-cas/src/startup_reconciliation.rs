@@ -127,6 +127,20 @@ impl MountLock {
         Ok(guard)
     }
 
+    /// Identify the directory we actually locked, even if a pathname is
+    /// replaced between verification and the caller publishing its status.
+    ///
+    /// # Errors
+    /// Refuses a changed mount or an unreadable directory descriptor.
+    #[cfg(unix)]
+    pub fn verified_directory_identity(&self, root: &Path) -> Result<(u64, u64), String> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        self.verify(root)?;
+        let held = self.directory.0.metadata().map_err(|e| e.to_string())?;
+        Ok((held.dev(), held.ino()))
+    }
+
     /// Revalidate the retained identities before committing a maintenance pass.
     pub fn verify(&self, root: &Path) -> Result<(), String> {
         #[cfg(unix)]

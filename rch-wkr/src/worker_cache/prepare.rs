@@ -97,11 +97,21 @@ fn prepare(outer_deadline: u64, no_start: bool) -> Result<Prepared> {
         .entry("RABS_REUSE_CARGO_LAYOUT".into())
         .or_insert_with(|| "1".into());
     let checked = checked_config(&daemon, &daemon_env, deadline)?;
-    let state = match original.get(OsStr::new("RABS_STATE_DIR")) {
+    daemon_env.insert("RABS_SOCKET_PATH".into(), checked.socket.as_os_str().into());
+    daemon_env.insert("RABS_STATE_DIR".into(), checked.state.as_os_str().into());
+    let peer = ensure_daemon(&daemon, &checked, &daemon_env, deadline, no_start)?;
+    Ok(Prepared {
+        wrapper,
+        socket: checked.socket,
+        peer,
+    })
+}
+
+fn requested_state(env: &Environment) -> Result<PathBuf> {
+    let state = match env.get(OsStr::new("RABS_STATE_DIR")) {
         Some(value) => PathBuf::from(value),
         None => PathBuf::from(
-            original
-                .get(OsStr::new("HOME"))
+            env.get(OsStr::new("HOME"))
                 .context("an absolute HOME or RABS_STATE_DIR is required")?,
         )
         .join(".cache/rch/rabs-state"),
@@ -110,14 +120,7 @@ fn prepare(outer_deadline: u64, no_start: bool) -> Result<Prepared> {
         state.is_absolute(),
         "RABS_STATE_DIR must be an absolute directory"
     );
-    daemon_env.insert("RABS_SOCKET_PATH".into(), checked.socket.as_os_str().into());
-    daemon_env.insert("RABS_STATE_DIR".into(), state.as_os_str().into());
-    let peer = ensure_daemon(&daemon, &checked, &state, &daemon_env, deadline, no_start)?;
-    Ok(Prepared {
-        wrapper,
-        socket: checked.socket,
-        peer,
-    })
+    Ok(state)
 }
 
 fn remaining(deadline: u64) -> Result<Duration> {
@@ -240,6 +243,7 @@ impl Drop for ConfigChild {
 
 struct CheckedDaemon {
     socket: PathBuf,
+    state: PathBuf,
     build: String,
     require_release: bool,
     remote: Option<Value>,
@@ -338,6 +342,7 @@ fn parse_config(config: &Value, env: &Environment) -> Result<CheckedDaemon> {
     }
     Ok(CheckedDaemon {
         socket: PathBuf::from(path),
+        state: requested_state(env)?,
         build: build.to_owned(),
         require_release: mode == "required",
         remote: requested_dependency_worker(env)?,
@@ -741,6 +746,22 @@ fn admit(checked: &CheckedDaemon, status: &Value) -> Result<()> {
             return Err(RemoteMismatch.into());
         }
     }
+    // The configuration helper is a different process. A resident daemon
+    // can match its build and policy while serving a different store. Follow
+    // aliases just as rabsd does on mount, without creating any startup state.
+    let mount = &status["cas_mount_v1"];
+    let (dev, ino) = mount["dev"].as_u64().zip(mount["ino"].as_u64()).context(
+        "connected RABS daemon cannot confirm its CAS mount (check rabsd version and storage)",
+    )?;
+    let requested = checked
+        .state
+        .join("cas")
+        .metadata()
+        .context("cannot verify the requested RABS_STATE_DIR/cas")?;
+    ensure!(
+        requested.is_dir() && (requested.dev(), requested.ino()) == (dev, ino),
+        "connected RABS daemon serves a different CAS than the requested RABS_STATE_DIR"
+    );
     Ok(())
 }
 
@@ -1252,7 +1273,6 @@ fn process_exited(pid: u32, recorded: Option<&ProcessIdentity>) -> Result<bool> 
 fn ensure_daemon(
     daemon: &Path,
     checked: &CheckedDaemon,
-    state: &Path,
     env: &Environment,
     deadline: u64,
     no_start: bool,
@@ -1270,7 +1290,7 @@ fn ensure_daemon(
         !no_start,
         "no RABS daemon is listening and --no-start was requested"
     );
-    let mut lock = StartupLock::new(state, socket)?;
+    let mut lock = StartupLock::new(&checked.state, socket)?;
     if let Some(peer) = lock.acquire(checked, deadline)? {
         return Ok(peer);
     }
@@ -1559,15 +1579,20 @@ mod tests {
     fn checked(socket: &Path) -> CheckedDaemon {
         CheckedDaemon {
             socket: socket.to_owned(),
+            state: socket.parent().unwrap().join("state"),
             build: "candidate".to_owned(),
             require_release: false,
             remote: None,
         }
     }
 
-    fn ready_status() -> Value {
+    fn ready_status(request: &CheckedDaemon) -> Value {
+        let cas = request.state.join("cas");
+        std::fs::create_dir_all(&cas).unwrap();
+        let directory = cas.metadata().unwrap();
         json!({"v":1, "kind":"coord-status", "live_dependency":true,
             "available":true, "cas_mounted":true, "authority_held":true,
+            "cas_mount_v1":{"dev":directory.dev(), "ino":directory.ino()},
             "build_identity":"candidate", "release_mode":"advisory",
             "release_standing":"absent", "remote_dependency":null})
     }
@@ -1578,7 +1603,14 @@ mod tests {
             "socket_path":"/tmp/test.sock", "build_identity":"candidate",
             "release_authorization":"required"});
         let mut env = Environment::new();
-        assert!(parse_config(&config, &env).unwrap().require_release);
+        assert!(parse_config(&config, &env).is_err());
+        env.insert("HOME".into(), "/home/worker".into());
+        let request = parse_config(&config, &env).unwrap();
+        assert!(request.require_release);
+        assert_eq!(
+            request.state,
+            Path::new("/home/worker/.cache/rch/rabs-state")
+        );
         for field in config.as_object().unwrap().keys() {
             let mut partial = config.clone();
             partial.as_object_mut().unwrap().remove(field);
@@ -1601,7 +1633,7 @@ mod tests {
         ] {
             env.insert(name.into(), value.into());
             assert!(parse_config(&config, &env).is_err(), "{name}");
-            env.clear();
+            env.remove(OsStr::new(name));
         }
         env.insert("RABS_BUILD_ID".into(), " candidate ".into());
         assert_eq!(parse_config(&config, &env).unwrap().build, "candidate");
@@ -1609,7 +1641,8 @@ mod tests {
 
     #[test]
     fn cache_prepare_checks_resident_policy_and_current_standing() {
-        let mut request = checked(Path::new("/test.sock"));
+        let directory = rch_common::testing::short_socket_dir();
+        let mut request = checked(&directory.path().join("test.sock"));
         for (required, resident, standing, allowed) in [
             (false, "advisory", "absent", true),
             (false, "advisory", "expired", true),
@@ -1625,7 +1658,7 @@ mod tests {
             (true, "future", "authorized", false),
         ] {
             request.require_release = required;
-            let mut status = ready_status();
+            let mut status = ready_status(&request);
             status["release_mode"] = json!(resident);
             status["release_standing"] = json!(standing);
             assert_eq!(
@@ -1636,7 +1669,7 @@ mod tests {
         }
 
         request.require_release = true;
-        let mut ready = ready_status();
+        let mut ready = ready_status(&request);
         ready["release_mode"] = json!("required");
         ready["release_standing"] = json!("authorized");
         ready["remote_dependency"] = json!({"workers":[{"worker_id":"a"}]});
@@ -1653,6 +1686,16 @@ mod tests {
             ("authority_held", json!(false)),
             ("available", json!(false)),
             ("cas_mounted", json!(false)),
+            ("cas_mount_v1", Value::Null),
+            ("cas_mount_v1", json!({"dev":ready["cas_mount_v1"]["dev"]})),
+            (
+                "cas_mount_v1",
+                json!({"dev":-1, "ino":ready["cas_mount_v1"]["ino"]}),
+            ),
+            (
+                "cas_mount_v1",
+                json!({"dev":ready["cas_mount_v1"]["dev"], "ino":"1"}),
+            ),
             ("remote_dependency", json!({"workers":[{"worker_id":"b"}]})),
         ] {
             let mut bad = ready.clone();
@@ -1667,9 +1710,9 @@ mod tests {
         let socket = directory.path().join("ready.sock");
         let expected = json!({"listen":"127.0.0.1:1234", "worker_id":"one", "worker_spki_sha256":"a".repeat(64),
             "remote_protocol":1,"dependency_context":"dependency-exec-v8"});
-        let mut status = ready_status();
-        status["remote_dependency"] = expected.clone();
         let mut request = checked(&socket);
+        let mut status = ready_status(&request);
+        status["remote_dependency"] = expected.clone();
         request.remote = Some(expected);
         let server = reply_server(private_listener(&socket), status);
         let Probe::Connected(peer, Ok(())) =
@@ -1702,8 +1745,8 @@ mod tests {
     fn cache_prepare_remote_mismatch_and_disabled_lane_cannot_attach() {
         let directory = rch_common::testing::short_socket_dir();
         let socket = directory.path().join("mismatch.sock");
-        let server = reply_server(private_listener(&socket), ready_status());
         let mut request = checked(&socket);
+        let server = reply_server(private_listener(&socket), ready_status(&request));
         request.remote = Some(json!({"worker_id":"required"}));
         assert!(matches!(
             probe(&request, deadline(), None).unwrap(),
@@ -1711,7 +1754,7 @@ mod tests {
         ));
         server.join().unwrap();
         let disabled = directory.path().join("disabled.sock");
-        let mut status = ready_status();
+        let mut status = ready_status(&request);
         status["live_dependency"] = json!(false);
         let server = reply_server(private_listener(&disabled), status);
         assert!(matches!(

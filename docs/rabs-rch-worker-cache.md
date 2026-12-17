@@ -137,6 +137,14 @@ caller uses the default. The coordinator checks authorization again when
 serving. Use separate `RABS_STATE_DIR` and `RABS_SOCKET_PATH` values to run
 different builds or policies concurrently.
 
+The worker compares the device and inode of `$RABS_STATE_DIR/cas` (by default
+`$HOME/.cache/rch/rabs-state/cas`) with `cas_mount_v1` from the resident
+daemon's `--coord-status`. Aliases of the mounted directory work. A different
+or missing store, a replaced mount lock, or an older daemon that cannot
+identify its mount causes setup to fail. The worker leaves the resident
+daemon running. During a rolling upgrade, update and restart `rabsd` before
+enabling the new worker check to avoid falling back to stock Cargo.
+
 Upgrade `rch-wkr`, `rabsd` and `rabs-wrap` together for the connection checks.
 The worker sets the internal `RABS_WORKER_ENDPOINT` value for Cargo. The
 matching wrapper checks the authenticated peer PID and socket identity before

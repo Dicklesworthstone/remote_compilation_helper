@@ -270,6 +270,8 @@ fn coord_singleflight_leader_follower_and_status() {
 
 #[test]
 fn live_socket_status_advertises_the_actual_dependency_lane() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
@@ -303,6 +305,15 @@ fn live_socket_status_advertises_the_actual_dependency_lane() {
     assert_eq!(status["release_mode"], "advisory");
     assert_eq!(status["live_dependency"], true);
     assert_eq!(status["cas_mounted"], true);
+    let cas = marker
+        .with_extension("state")
+        .join("cas")
+        .metadata()
+        .unwrap();
+    assert_eq!(
+        status["cas_mount_v1"],
+        serde_json::json!({"dev":cas.dev(), "ino":cas.ino()})
+    );
 }
 
 #[test]

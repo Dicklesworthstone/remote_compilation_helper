@@ -72,6 +72,17 @@ impl LiveCas {
     pub(super) fn verify_mount_path(&self) -> Result<(), String> {
         self._mount_lock.verify(&self.cas_root)
     }
+
+    /// A worker may attach only to a reconciled store with intact fencing.
+    #[cfg(unix)]
+    pub(crate) fn mount_identity(&self) -> Option<(u64, u64)> {
+        if self.serving_refused {
+            return None;
+        }
+        self._mount_lock
+            .verified_directory_identity(&self.cas_root)
+            .ok()
+    }
 }
 
 impl std::fmt::Debug for LiveCas {
@@ -299,6 +310,43 @@ mod tests {
         assert!(mount_and_reconcile(&alias).is_err());
         drop(mounted);
         assert_eq!(mount_and_reconcile(&alias).unwrap().cas_root(), root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_identity_requires_the_original_directory_and_fence() {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let dir = private_tempdir();
+        let root = dir.path().join("cas");
+        let mut mounted = mount_and_reconcile(&root).unwrap();
+        let original = root.metadata().unwrap();
+        let expected = Some((original.dev(), original.ino()));
+        assert_eq!(mounted.mount_identity(), expected);
+        mounted.serving_refused = true;
+        assert_eq!(mounted.mount_identity(), None);
+        mounted.serving_refused = false;
+
+        let lock = root.join(MOUNT_LOCK);
+        let retained = dir.path().join("retained");
+        std::fs::rename(&lock, &retained).unwrap();
+        let replacement = std::fs::File::options()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&lock)
+            .unwrap();
+        assert_eq!(mounted.mount_identity(), None);
+        drop(replacement);
+        std::fs::rename(&lock, dir.path().join("replacement")).unwrap();
+        std::fs::rename(&retained, &lock).unwrap();
+        assert_eq!(mounted.mount_identity(), expected);
+
+        let previous = dir.path().join("previous");
+        std::fs::rename(&root, &previous).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::rename(previous.join(MOUNT_LOCK), &lock).unwrap();
+        assert_eq!(mounted.mount_identity(), None);
     }
 
     #[cfg(unix)]

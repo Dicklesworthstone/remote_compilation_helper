@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -418,11 +418,64 @@ fn warm_daemon_rejects_downgrade_and_build_skew_without_restart_or_duplicate_exe
 }
 
 #[test]
+fn warm_daemon_requires_the_requested_store_and_preserves_its_owner() {
+    let fixture = Fixture::new();
+    let args = opaque_arguments();
+    let output = run(&mut fixture.command_with_policy(&args, &["--require-daemon"]));
+    fixture.assert_cargo(&output, &args, 1);
+    let daemon = fixture.daemon();
+    let pin = fixture.fields()[6].clone();
+    let state = fixture.root.join("state");
+    let receipt = state.join("cargo-launcher/daemon-owner.json");
+    let owner = fs::read(&receipt).unwrap();
+    let other = fixture.root.join("other");
+    let missing = fixture.root.join("missing");
+    fs::create_dir_all(other.join("cas")).unwrap();
+    for (path, reason) in [(&other, "different CAS"), (&missing, "RABS_STATE_DIR/cas")] {
+        let output = run(fixture
+            .command_with_policy(&args, &["--no-start", "--require-daemon"])
+            .env("RABS_STATE_DIR", path));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(diagnostic.contains(reason), "{diagnostic}");
+        assert!(diagnostic.contains("Cargo was not run"), "{diagnostic}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            fs::read(fixture.root.join("cargo.calls")).unwrap(),
+            b"cargo\n"
+        );
+    }
+
+    let output = run(fixture.command(&args).env("RABS_STATE_DIR", &other));
+    fixture.assert_cargo(&output, &args, 2);
+    fixture.assert_stock();
+    assert_eq!(fixture.fields()[6], b"disabled");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("different CAS"));
+    assert!(!missing.exists());
+    assert!(!other.join("cargo-launcher").exists());
+    let alias = fixture.root.join(OsStr::from_bytes(b"alias-\xff"));
+    symlink(&state, &alias).unwrap();
+    let output = run(fixture
+        .command_with_policy(&args, &["--no-start", "--require-daemon"])
+        .env("RABS_STATE_DIR", alias));
+    fixture.assert_cargo(&output, &args, 3);
+    assert_eq!(fixture.fields()[6], pin);
+    assert_eq!(fs::read(&receipt).unwrap(), owner);
+    assert_eq!(
+        fs::read(fixture.root.join("daemon.calls")).unwrap(),
+        b"daemon\n"
+    );
+    assert!(!daemon.dead());
+}
+
+#[test]
 fn fresh_daemon_must_pass_the_same_policy_before_cargo_runs() {
     for (mode, reason) in [
         ("wrong-build", "build identity"),
         ("downgrade", "downgrade"),
         ("expired", "no current release authorization"),
+        ("legacy", "cannot confirm its CAS mount"),
+        ("wrong-store", "different CAS"),
     ] {
         let fixture = Fixture::new();
         let output = run(fixture
@@ -907,6 +960,9 @@ fn fixture_config(root: &Path) {
 
 fn fixture_daemon(root: &Path) {
     let socket = PathBuf::from(std::env::var_os("RABS_SOCKET_PATH").unwrap());
+    let cas = PathBuf::from(std::env::var_os("RABS_STATE_DIR").unwrap()).join("cas");
+    fs::create_dir_all(&cas).unwrap();
+    let mounted = cas.metadata().unwrap();
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -945,7 +1001,7 @@ fn fixture_daemon(root: &Path) {
     let until = Instant::now() + Duration::from_secs(30);
     while Instant::now() < until && !root.join("daemon.stop").exists() {
         match listener.accept() {
-            Ok((stream, _)) => serve_fixture(stream, root),
+            Ok((stream, _)) => serve_fixture(stream, root, &mounted),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(5))
             }
@@ -954,7 +1010,7 @@ fn fixture_daemon(root: &Path) {
     }
 }
 
-fn serve_fixture(mut stream: UnixStream, root: &Path) {
+fn serve_fixture(mut stream: UnixStream, root: &Path, mounted: &fs::Metadata) {
     stream
         .set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
@@ -988,6 +1044,7 @@ fn serve_fixture(mut stream: UnixStream, root: &Path) {
     assert_eq!(request["kind"], "status");
     let mut status = json!({"v":1, "kind":"coord-status", "live_dependency":true,
         "available":true, "authority_held":true, "cas_mounted":true,
+        "cas_mount_v1":{"dev":mounted.dev(), "ino":mounted.ino()},
         "build_identity":std::env::var("RABS_BUILD_ID").unwrap_or_else(|_| "first".into()),
         "release_mode":std::env::var("RABS_RELEASE_AUTHORIZATION").unwrap_or_else(|_| "advisory".into()),
         "release_standing":"absent"});
@@ -995,6 +1052,15 @@ fn serve_fixture(mut stream: UnixStream, root: &Path) {
         Ok("wrong-build") => status["build_identity"] = json!("other"),
         Ok("downgrade") => status["release_mode"] = json!("advisory"),
         Ok("expired") => status["release_standing"] = json!("expired"),
+        Ok("legacy") => {
+            status["release_standing"] = json!("authorized");
+            status.as_object_mut().unwrap().remove("cas_mount_v1");
+        }
+        Ok("wrong-store") => {
+            status["release_standing"] = json!("authorized");
+            let other = root.metadata().unwrap();
+            status["cas_mount_v1"] = json!({"dev":other.dev(), "ino":other.ino()});
+        }
         _ => (),
     }
     let _ = writeln!(stream, "{status}");

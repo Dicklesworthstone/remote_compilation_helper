@@ -5613,14 +5613,28 @@ impl CoordLive {
             self.arbiter.lock().is_ok(),
         );
         let authority = self.authority();
+        // Keep v1 readers compatible. Linux worker preparation needs proof
+        // of which local store is mounted, without exposing its native path.
+        #[cfg(unix)]
+        let cas_mount = self
+            .cas
+            .as_ref()
+            .and_then(|cas| cas.mount_identity())
+            .map_or(
+                serde_json::Value::Null,
+                |(dev, ino)| serde_json::json!({"dev": dev, "ino": ino}),
+            );
+        #[cfg(not(unix))]
+        let cas_mount = serde_json::Value::Null;
         format!(
             "{{\"v\":1,\"kind\":\"coord-status\",\"available\":{},\"open_flights\":{open_flights},\
              \"lease_registry_mounted\":{lease_holders},\"destination_arbiter_mounted\":{reservations},\
-             \"cas_mounted\":{},\"authority_held\":{},\"authority_term\":{},\
+             \"cas_mounted\":{},\"cas_mount_v1\":{},\"authority_held\":{},\"authority_term\":{},\
              \"closed_prior_authority_generations\":{},\
              \"build_identity\":{},\"release_mode\":\"{}\",\"release_standing\":\"{}\"}}",
             self.available(),
             self.cas.is_some(),
+            cas_mount,
             authority.is_some(),
             authority.map_or(0, |a| a.term),
             self.closed_prior_generations(),
