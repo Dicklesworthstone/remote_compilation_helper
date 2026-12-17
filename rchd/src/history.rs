@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard, mpsc};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -106,8 +106,8 @@ pub enum WrapperCancellation {
 const MAX_CANCELLED_WRAPPERS: usize = 100_000;
 /// Queue IDs occupy a separate numeric namespace from daemon build IDs.
 const QUEUE_ID_NAMESPACE: u64 = 1 << 63;
-/// Heartbeat progress is advisory. It is made durable this often (identity
-/// and phase changes at once), so a restart sees it at most this stale.
+/// Checkpoint advisory progress at this interval when the writer is available.
+/// Identity and phase changes always require a durable acknowledgement.
 const HEARTBEAT_PERSIST_INTERVAL: Duration = Duration::from_secs(30);
 /// Terminal receipts answer a live or briefly restarted wrapper; recovery
 /// reads the worker's own completion receipt. Bound them so each ownership
@@ -538,6 +538,202 @@ struct QueueHold {
 /// A hold not refreshed for this long is ignored (its waiter polls every second).
 const QUEUE_HOLD_STALE: Duration = Duration::from_secs(30);
 
+// Sequence numbers order snapshots within this daemon only. The durable
+// schema version and restart high-water marks are independent of them.
+struct OwnershipWrite {
+    sequence: u64,
+    path: PathBuf,
+    snapshot: DurableOwnership,
+    #[cfg(test)]
+    fail_after_rename: bool,
+}
+
+#[derive(Default)]
+struct OwnershipProgress {
+    submitted: u64,
+    durable: u64,
+    // A snapshot is complete. A newer pending snapshot subsumes the old one.
+    pending: Option<OwnershipWrite>,
+}
+
+#[cfg(test)]
+type OwnershipStep = (u64, mpsc::Sender<()>);
+
+#[derive(Default)]
+struct OwnershipWriter {
+    progress: Mutex<OwnershipProgress>,
+    changed: Condvar,
+    failure: OnceLock<String>,
+    #[cfg(test)]
+    before_write: Mutex<Option<mpsc::Sender<OwnershipStep>>>,
+}
+
+impl OwnershipWriter {
+    fn fail(&self, reason: String) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        self.failure.get_or_init(|| reason);
+        progress.pending = None;
+        self.changed.notify_all();
+    }
+
+    fn run(&self, wake: mpsc::Receiver<()>) {
+        while wake.recv().is_ok() {
+            let Some(write) = self
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending
+                .take()
+            else {
+                continue;
+            };
+            // No state or progress lock may span serialization or filesystem I/O.
+            #[cfg(test)]
+            if let Some(notify) = self.before_write.lock().unwrap().clone() {
+                let (resume, paused) = mpsc::channel();
+                if notify.send((write.sequence, resume)).is_ok() {
+                    let _ = paused.recv_timeout(Duration::from_secs(30));
+                }
+            }
+            let sequence = write.sequence;
+            if let Err(error) = write.commit() {
+                self.fail(error.to_string());
+                return;
+            }
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            progress.durable = sequence;
+            self.changed.notify_all();
+        }
+    }
+}
+
+/// Existing handlers transfer slots and circuit permits without an async
+/// cancellation point. Hand Tokio's executor thread back while synchronously
+/// waiting for the journal. Startup and synchronous callers have no runtime.
+fn wait_for_ownership<T>(wait: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(wait)
+    } else {
+        wait()
+    }
+}
+
+#[derive(Default)]
+struct OwnershipJournal {
+    // A queue move or terminal receipt is a projection until committed. Keep
+    // later mutations from snapshotting the old membership in that interval.
+    // Readers and ordinary progress heartbeats never wait on this mutex.
+    edit: Mutex<()>,
+    writer: Arc<OwnershipWriter>,
+    // Only the history owns the sender. Dropping it drains the last pending
+    // write and terminates the worker, even with no further mutations.
+    service: OnceLock<std::io::Result<OwnershipService>>,
+}
+
+struct OwnershipService {
+    wake: mpsc::SyncSender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Drop for OwnershipJournal {
+    fn drop(&mut self) {
+        if let Some(Ok(service)) = self.service.take() {
+            // An advisory checkpoint can outlive its caller. Drain it before
+            // a new history is allowed to reuse this path and temporary file.
+            drop(service.wake);
+            let _ = service.thread.join();
+        }
+    }
+}
+
+impl OwnershipJournal {
+    fn edit(&self) -> MutexGuard<'_, ()> {
+        self.edit.try_lock().unwrap_or_else(|_| {
+            wait_for_ownership(|| self.edit.lock().unwrap_or_else(|e| e.into_inner()))
+        })
+    }
+
+    /// Called in snapshot order under the active lock. Only the wakeup is
+    /// sent through the channel, so a busy writer never blocks a publisher.
+    fn submit(&self, mut write: OwnershipWrite) -> std::io::Result<u64> {
+        let service = self.service.get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let writer = Arc::clone(&self.writer);
+            let thread = std::thread::Builder::new()
+                .name("rch-ownership".into())
+                .spawn(move || {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        writer.run(receiver)
+                    }))
+                    .is_err()
+                    {
+                        writer.fail("ownership writer panicked".into());
+                    }
+                })?;
+            Ok(OwnershipService {
+                wake: sender,
+                thread,
+            })
+        });
+        let service = service.as_ref().map_err(|error| {
+            self.writer.fail(error.to_string());
+            std::io::Error::other(error.to_string())
+        })?;
+        let mut progress = self
+            .writer
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = self.writer.failure.get() {
+            return Err(std::io::Error::other(reason.clone()));
+        }
+        let Some(sequence) = progress.submitted.checked_add(1) else {
+            drop(progress);
+            self.writer.fail("ownership sequence exhausted".into());
+            return Err(std::io::Error::other("ownership sequence exhausted"));
+        };
+        progress.submitted = sequence;
+        write.sequence = sequence;
+        progress.pending = Some(write);
+        #[cfg(test)]
+        self.writer.changed.notify_all();
+        drop(progress);
+        if let Err(mpsc::TrySendError::Disconnected(())) = service.wake.try_send(()) {
+            self.writer.fail("ownership writer stopped".into());
+            return Err(std::io::Error::other("ownership writer stopped"));
+        }
+        Ok(sequence)
+    }
+
+    fn wait(&self, sequence: u64) -> std::io::Result<()> {
+        if sequence == 0 {
+            return Ok(());
+        }
+        wait_for_ownership(|| {
+            let mut progress = self
+                .writer
+                .progress
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while progress.durable < sequence {
+                if let Some(reason) = self.writer.failure.get() {
+                    return Err(std::io::Error::other(reason.clone()));
+                }
+                progress = self
+                    .writer
+                    .changed
+                    .wait(progress)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            Ok(())
+        })
+    }
+}
+
+type ActiveWrite<'a> = RwLockWriteGuard<'a, HashMap<u64, ActiveBuildState>>;
+
 /// Build history manager.
 ///
 /// Thread-safe ring buffer of recent builds with optional persistence.
@@ -593,15 +789,14 @@ pub struct BuildHistory {
     terminal: RwLock<HashMap<u64, TerminalOwnership>>,
     /// Never evict an intent while a delayed same-identity admission can arrive.
     cancelled_wrappers: RwLock<HashSet<String>>,
-    /// When each active build's heartbeat was last made durable.
+    /// When each active build's heartbeat was last submitted for persistence.
     heartbeat_persisted: Mutex<HashMap<u64, Instant>>,
     /// Learned per-project build-disk growth (bd-wv746). Advisory only.
     footprints: Mutex<FootprintBook>,
     /// A duplicate release may resume a fault, but never race the first
     /// completion's slot release or its quarantine acknowledgment.
     release_lock: tokio::sync::Mutex<()>,
-    ownership_failed: std::sync::atomic::AtomicBool,
-    ownership_error: Mutex<Option<String>>,
+    journal: OwnershipJournal,
     #[cfg(test)]
     fail_after_ownership_rename: std::sync::atomic::AtomicBool,
 }
@@ -646,8 +841,7 @@ impl BuildHistory {
             heartbeat_persisted: Mutex::new(HashMap::new()),
             footprints: Mutex::new(FootprintBook::default()),
             release_lock: tokio::sync::Mutex::new(()),
-            ownership_failed: std::sync::atomic::AtomicBool::new(false),
-            ownership_error: Mutex::new(None),
+            journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
         }
@@ -670,22 +864,22 @@ impl BuildHistory {
         self
     }
     pub fn ownership_failed(&self) -> bool {
-        self.ownership_failed.load(Ordering::SeqCst)
+        self.journal.writer.failure.get().is_some()
+    }
+
+    /// Pause after taking a specific snapshot, before touching the file.
+    /// The caller can inspect concurrent readers and resume the real commit.
+    #[cfg(test)]
+    pub(crate) fn pause_ownership_writes(&self) -> mpsc::Receiver<OwnershipStep> {
+        let (notify, paused) = mpsc::channel();
+        *self.journal.writer.before_write.lock().unwrap() = Some(notify);
+        paused
     }
 
     /// The original persistence failure stays distinct from maintenance
     /// ownership. Releasing or recovering a maintenance lease cannot clear it.
     pub fn ownership_failure_reason(&self) -> Option<String> {
-        if !self.ownership_failed() {
-            return None;
-        }
-        Some(
-            self.ownership_error
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone()
-                .unwrap_or_else(|| "durable ownership uncertain; restart required".into()),
-        )
+        self.journal.writer.failure.get().cloned()
     }
 
     /// Get the next build ID.
@@ -820,9 +1014,10 @@ impl BuildHistory {
             recovered: false,
         };
 
+        let edit = self.journal.edit();
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         active.insert(id, state.clone());
-        self.persist_ownership(&active, None)
+        self.persist_ownership(active, edit)
             .expect("persist active build before exposing ownership");
         state
     }
@@ -1016,6 +1211,7 @@ impl BuildHistory {
             recovered: false,
         };
 
+        let edit = self.journal.edit();
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed() {
             return Ok(ActiveBuildAdmission::Rejected);
@@ -1153,13 +1349,15 @@ impl BuildHistory {
         }
         active.insert(id, state.clone());
         if let Some(claim) = waiter {
-            let mut queue = self.queued.write().unwrap_or_else(|e| e.into_inner());
-            let mut remaining = queue.clone();
+            let mut remaining = self
+                .queued
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             remaining.retain(|row| row.id != claim.queue_id);
-            self.persist_ownership_with_queue(&active, None, &remaining)?;
-            *queue = remaining;
+            self.commit_queue(active, remaining, None)?;
         } else {
-            self.persist_ownership(&active, None)?;
+            self.persist_ownership(active, edit)?;
         }
         Ok(ActiveBuildAdmission::Admitted(Box::new(state)))
     }
@@ -1724,6 +1922,17 @@ impl BuildHistory {
         &self,
         heartbeat: BuildHeartbeatRequest,
     ) -> Option<ActiveBuildState> {
+        self.update_heartbeat(heartbeat, self.journal.edit.try_lock().ok())
+    }
+
+    fn update_heartbeat(
+        &self,
+        heartbeat: BuildHeartbeatRequest,
+        edit: Option<MutexGuard<'_, ()>>,
+    ) -> Option<ActiveBuildState> {
+        if self.ownership_failed() {
+            return None;
+        }
         let now = Instant::now();
         let now_rfc3339 = Utc::now().to_rfc3339();
 
@@ -1779,6 +1988,13 @@ impl BuildHistory {
                 .as_ref()
                 .filter(|path| !path.trim().is_empty())
                 .is_some_and(|path| state.remote_pgid_file.as_ref() != Some(path));
+        // A new execution phase or process identity transfers recovery
+        // evidence. Revalidate it after a concurrent terminal/queue move.
+        // Ordinary progress never waits for the move or the writer.
+        if edit.is_none() && (identity_changed || state.heartbeat_phase != heartbeat.phase) {
+            drop(active);
+            return self.update_heartbeat(heartbeat, Some(self.journal.edit()));
+        }
         if let Some(local_wrapper_id) = heartbeat.local_wrapper_id {
             state.local_wrapper_id = Some(local_wrapper_id);
         }
@@ -1836,26 +2052,39 @@ impl BuildHistory {
         }
 
         let updated = state.clone();
-        // Rewriting and fsyncing the whole ownership file on every heartbeat,
-        // under the active lock, stalled admission and completion behind it.
+        let Some(edit) = edit else {
+            return Some(updated);
+        };
         let mut persisted = self
             .heartbeat_persisted
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         persisted.retain(|id, _| active.contains_key(id));
-        // A failed ownership store must keep surfacing on every heartbeat.
         let due = identity_changed
             || phase_changed
-            || self.ownership_failed()
             || persisted
                 .get(&heartbeat.build_id)
                 .is_none_or(|at| now.duration_since(*at) >= HEARTBEAT_PERSIST_INTERVAL);
         if due {
-            if let Err(error) = self.persist_ownership(&active, None) {
+            persisted.insert(heartbeat.build_id, now);
+            drop(persisted);
+            let result = if identity_changed || phase_changed {
+                self.persist_ownership(active, edit)
+            } else {
+                // This checkpoint changes no authority. The writer will
+                // close admission and surface any failure on the next beat.
+                self.snapshot_ownership(
+                    &active,
+                    None,
+                    &self.queued.read().unwrap_or_else(|e| e.into_inner()),
+                    None,
+                )
+                .map(|_| ())
+            };
+            if let Err(error) = result {
                 warn!("Unable to persist build heartbeat: {error}");
                 return None;
             }
-            persisted.insert(heartbeat.build_id, now);
         }
         Some(updated)
     }
@@ -1872,6 +2101,7 @@ impl BuildHistory {
             return Ok(());
         };
         let incidents: HashSet<String> = serde_json::from_str(json)?;
+        let _edit = self.journal.edit();
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = Vec::new();
         for owner in active.values_mut() {
@@ -1883,9 +2113,11 @@ impl BuildHistory {
                 changed.push(owner.id);
             }
         }
-        if !changed.is_empty()
-            && let Err(error) = self.persist_ownership(&active, None)
-        {
+        if changed.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.commit_in_place(active) {
+            let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
             for id in changed {
                 active
                     .get_mut(&id)
@@ -2233,6 +2465,7 @@ impl BuildHistory {
         mismatch
             .validate()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let _edit = self.journal.edit();
         let mut active = self
             .active
             .write()
@@ -2302,7 +2535,7 @@ impl BuildHistory {
             // completion and duplicate release, without granting new authority
             // to exclude any mapping or endpoint.
             state.source_topology_mismatch = Some(mismatch.clone());
-            return self.persist_ownership(&active, None);
+            return self.commit_in_place(active);
         }
         let endpoint = state.worker_endpoint.as_ref().ok_or_else(|| {
             std::io::Error::new(
@@ -2316,7 +2549,7 @@ impl BuildHistory {
             // restart can lose that evidence, so completion and duplicate
             // release stay truthful without excluding a replacement endpoint.
             state.source_topology_mismatch = Some(mismatch.clone());
-            return self.persist_ownership(&active, None);
+            return self.commit_in_place(active);
         }
         let fence = SourceTopologyFence {
             endpoint: WorkerEndpointIdentity::from_config(&endpoint.config),
@@ -2335,7 +2568,9 @@ impl BuildHistory {
                 *previous = fence;
             } else {
                 if fences.len() >= SOURCE_FENCE_LIMIT {
-                    self.ownership_failed.store(true, Ordering::SeqCst);
+                    self.journal
+                        .writer
+                        .fail("source topology refusal capacity exhausted".into());
                     return Err(std::io::Error::other(
                         "source topology refusal capacity exhausted",
                     ));
@@ -2346,7 +2581,7 @@ impl BuildHistory {
         state.source_topology_mismatch = Some(mismatch.clone());
         // A failed commit closes admission through ownership_failed. Keeping
         // the conservative in-memory fence never claims disk publication.
-        self.persist_ownership(&active, None)
+        self.commit_in_place(active)
     }
 
     pub(crate) fn source_topology_fences(&self) -> Vec<SourceTopologyFence> {
@@ -2371,6 +2606,7 @@ impl BuildHistory {
         &self,
         observed: &[SourceTopologyFence],
     ) -> std::io::Result<()> {
+        let _edit = self.journal.edit();
         let active = self
             .active
             .write()
@@ -2387,7 +2623,7 @@ impl BuildHistory {
                 .unwrap_or_else(|error| error.into_inner());
             fences.retain(|fence| !observed.contains(fence));
         }
-        self.persist_ownership(&active, None)
+        self.commit_in_place(active)
     }
 
     // =========================================================================
@@ -2407,6 +2643,7 @@ impl BuildHistory {
     /// A bounded full journal refuses new cancellation rather than forgetting an
     /// identity that might still be delivered by a disconnected wrapper.
     pub fn cancel_wrapper(&self, wrapper: &str) -> std::io::Result<WrapperCancellation> {
+        let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed() {
             return Err(std::io::Error::other(
@@ -2435,23 +2672,28 @@ impl BuildHistory {
             return Ok(WrapperCancellation::NotQueued);
         }
         if !already_cancelled {
-            let mut cancelled = self
+            let cancelled = self
                 .cancelled_wrappers
-                .write()
+                .read()
                 .unwrap_or_else(|e| e.into_inner());
             if cancelled.len() >= MAX_CANCELLED_WRAPPERS {
                 return Err(std::io::Error::other(
                     "queued cancellation journal is full; intent not accepted",
                 ));
             }
-            cancelled.insert(wrapper.to_owned());
         }
         if !already_cancelled || queued {
             // An older completion is not a fence against a delayed retry.
             // Persist the cancellation before acknowledging either a queued
             // no-start or an already-completed attempt. Existing terminal
             // receipts remain exact and do not release any resources again.
-            self.persist_ownership(&active, None)?;
+            let mut remaining = self
+                .queued
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            remaining.retain(|row| row.local_wrapper_id.as_deref() != Some(wrapper));
+            self.commit_queue(active, remaining, Some(wrapper))?;
         }
         if queued {
             Ok(WrapperCancellation::BeforeStart)
@@ -2472,6 +2714,7 @@ impl BuildHistory {
         queue_id: u64,
         wrapper: Option<&str>,
     ) -> std::io::Result<bool> {
+        let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed() {
             return Err(std::io::Error::other(
@@ -2479,7 +2722,7 @@ impl BuildHistory {
             ));
         }
         let cancelled = wrapper.is_some_and(|id| self.wrapper_cancelled(id));
-        let mut queue = self.queued.write().unwrap_or_else(|e| e.into_inner());
+        let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = queue.iter().find(|state| state.id == queue_id) {
             if state.local_wrapper_id.as_deref() != wrapper {
                 return Err(std::io::Error::new(
@@ -2489,8 +2732,8 @@ impl BuildHistory {
             }
             let mut remaining = queue.clone();
             remaining.retain(|state| state.id != queue_id);
-            self.persist_ownership_with_queue(&active, None, &remaining)?;
-            *queue = remaining;
+            drop(queue);
+            self.commit_queue(active, remaining, None)?;
         }
         Ok(cancelled)
     }
@@ -2561,6 +2804,7 @@ impl BuildHistory {
         local_wrapper_id: Option<String>,
         selection_contract: Option<QueueSelectionContract>,
     ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
+        let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed()
             || local_wrapper_id
@@ -2569,7 +2813,7 @@ impl BuildHistory {
         {
             return None;
         }
-        let mut queue = self.queued.write().unwrap_or_else(|e| e.into_inner());
+        let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
         if let Some(wrapper) = local_wrapper_id.as_deref()
             && (wrapper.is_empty()
                 || queue
@@ -2632,15 +2876,13 @@ impl BuildHistory {
         // mark are durable. A post-rename failure may leave the row on disk;
         // admission stays closed until restart resolves that uncertainty.
         let mut pending = queue.clone();
+        drop(queue);
         pending.push_back(state.clone());
-        self.persist_ownership_with_queue(&active, None, &pending)
-            .ok()?;
-        *queue = pending;
+        let position = pending.len();
+        self.commit_queue(active, pending, None).ok()?;
         debug!(
             "Build queued: id={}, position={}, project={}",
-            id,
-            queue.len(),
-            state.project_id
+            id, position, state.project_id
         );
 
         Some((
@@ -2660,6 +2902,7 @@ impl BuildHistory {
         hook_pid: u32,
         digest: &[u8; 32],
     ) -> std::io::Result<(QueuedBuildState, QueuedWaiterClaim)> {
+        let _edit = self.journal.edit();
         let _active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let refused = || {
             std::io::Error::new(
@@ -2818,17 +3061,17 @@ impl BuildHistory {
         &self,
         matches: impl Fn(&QueuedBuildState) -> bool,
     ) -> Option<QueuedBuildState> {
+        let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if self.ownership_failed() {
             return None;
         }
-        let mut queue = self.queued.write().unwrap_or_else(|e| e.into_inner());
+        let queue = self.queued.read().unwrap_or_else(|e| e.into_inner());
         let pos = queue.iter().position(matches)?;
         let mut remaining = queue.clone();
+        drop(queue);
         let removed = remaining.remove(pos)?;
-        self.persist_ownership_with_queue(&active, None, &remaining)
-            .ok()?;
-        *queue = remaining;
+        self.commit_queue(active, remaining, None).ok()?;
         Some(removed)
     }
 
@@ -3473,8 +3716,7 @@ impl BuildHistory {
             heartbeat_persisted: Mutex::new(HashMap::new()),
             footprints: Mutex::new(FootprintBook::load(&footprint_path(path))),
             release_lock: tokio::sync::Mutex::new(()),
-            ownership_failed: std::sync::atomic::AtomicBool::new(false),
-            ownership_error: Mutex::new(None),
+            journal: OwnershipJournal::default(),
             #[cfg(test)]
             fail_after_ownership_rename: std::sync::atomic::AtomicBool::new(false),
         };
@@ -3485,10 +3727,9 @@ impl BuildHistory {
         // with heavy writeback that fsync stalled startup for 10+ seconds while
         // the bound socket accepted connections nobody answered.
         if ownership_existed {
-            history.persist_ownership(
-                &history.active.read().unwrap_or_else(|e| e.into_inner()),
-                None,
-            )?;
+            let edit = history.journal.edit();
+            let active = history.active.write().unwrap_or_else(|e| e.into_inner());
+            history.persist_ownership(active, edit)?;
         }
         Ok(history)
     }
@@ -3739,6 +3980,7 @@ impl BuildHistory {
         incident_id: &str,
         archive: bool,
     ) -> std::io::Result<()> {
+        let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let mut receipt = self
             .terminal
@@ -3762,7 +4004,7 @@ impl BuildHistory {
         if archive {
             receipt.unapplied_disk_fault = fault;
         }
-        self.persist_ownership(&active, Some(&receipt))?;
+        let _active = self.commit_receipt(active, &receipt)?;
         self.terminal
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -3838,7 +4080,8 @@ impl BuildHistory {
             timing,
             cancellation,
         } = completion;
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let edit = self.journal.edit();
+        let active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let Some(state) = active.get(&build_id) else {
             let terminal = self.terminal.read().unwrap_or_else(|e| e.into_inner());
             if terminal.get(&build_id).is_some_and(|receipt| {
@@ -3978,7 +4221,10 @@ impl BuildHistory {
             Utc::now(),
             &queue_predecessors,
         );
-        self.persist_ownership(&active, Some(&receipt))?;
+        let mut active = self.commit_receipt(active, &receipt)?;
+        let state = active
+            .remove(&build_id)
+            .expect("edit gate retains the owner until durable");
         self.terminal
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -3999,7 +4245,8 @@ impl BuildHistory {
             }
             fences.push(fence);
         }
-        let state = active.remove(&build_id).expect("locked ownership exists");
+        drop(active);
+        drop(edit);
         if !prelaunch_refused {
             self.learn_footprint(
                 &state,
@@ -4022,75 +4269,113 @@ impl BuildHistory {
         Ok(Some((state, record)))
     }
 
-    /// Atomically commit ownership before admitting or acknowledging a job.
-    /// An identity-bound queue-to-active or queue-to-cancelled transition must
-    /// not leave a second queued copy in the durable file, even if the daemon
-    /// dies before its API handler performs the old explicit queue removal.
+    /// Keep the caller's edit gate across rollback-sensitive updates.
+    fn commit_in_place(&self, active: ActiveWrite<'_>) -> std::io::Result<()> {
+        let version = self.snapshot_ownership(
+            &active,
+            None,
+            &self.queued.read().unwrap_or_else(|e| e.into_inner()),
+            None,
+        )?;
+        drop(active);
+        self.journal.wait(version)
+    }
+
+    /// An in-place change (e.g. reserving a new lane) is already present in
+    /// the next snapshot. Release the edit gate as well as the active lock
+    /// before waiting, so independent writes can supersede each other.
     fn persist_ownership(
         &self,
-        active: &HashMap<u64, ActiveBuildState>,
-        completed: Option<&TerminalOwnership>,
+        active: ActiveWrite<'_>,
+        edit: MutexGuard<'_, ()>,
     ) -> std::io::Result<()> {
-        let mut queued = self.queued.write().unwrap_or_else(|e| e.into_inner());
-        if queued.is_empty() {
-            return self.persist_ownership_with_queue(active, completed, &queued);
+        let queued = self.queued.read().unwrap_or_else(|e| e.into_inner());
+        if !queued.is_empty() {
+            let occupied = occupied_wrapper_ids(
+                &active,
+                &self
+                    .cancelled_wrappers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            let mut remaining = queued.clone();
+            remaining.retain(|state| {
+                state
+                    .local_wrapper_id
+                    .as_deref()
+                    .is_none_or(|wrapper| !occupied.contains(wrapper))
+            });
+            if remaining.len() != queued.len() {
+                drop(queued);
+                return self.commit_queue(active, remaining, None);
+            }
         }
-        let occupied = occupied_wrapper_ids(
-            active,
-            &self
-                .cancelled_wrappers
-                .read()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
-        let mut remaining = queued.clone();
-        remaining.retain(|state| {
-            state
-                .local_wrapper_id
-                .as_deref()
-                .is_none_or(|wrapper| !occupied.contains(wrapper))
-        });
-        self.persist_ownership_with_queue(active, completed, &remaining)?;
-        *queued = remaining;
+        let version = self.snapshot_ownership(&active, None, &queued, None)?;
+        drop(queued);
+        drop(active);
+        drop(edit);
+        self.journal.wait(version)
+    }
+
+    /// The caller holds the edit gate through publication. A failed write
+    /// must leave the original queue visible, even after an uncertain rename.
+    fn commit_queue(
+        &self,
+        active: ActiveWrite<'_>,
+        queued: VecDeque<QueuedBuildState>,
+        cancel: Option<&str>,
+    ) -> std::io::Result<()> {
+        let version = self.snapshot_ownership(&active, None, &queued, cancel)?;
+        drop(active);
+        self.journal.wait(version)?;
+        let _active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(wrapper) = cancel {
+            self.cancelled_wrappers
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(wrapper.to_owned());
+        }
+        *self.queued.write().unwrap_or_else(|e| e.into_inner()) = queued;
         Ok(())
     }
 
-    /// Commit a projected queue while its caller holds `active` then `queued`.
-    /// Separating this from persist_ownership avoids recursively locking the
-    /// queue in enqueue/departure paths. No memory rollback claims disk success.
-    fn persist_ownership_with_queue(
+    /// The original owner and its disk reservation stay visible while the
+    /// terminal write is outstanding. The edit gate excludes a second commit
+    /// of that owner until the caller finishes applying the durable receipt.
+    fn commit_receipt(
+        &self,
+        active: ActiveWrite<'_>,
+        receipt: &TerminalOwnership,
+    ) -> std::io::Result<ActiveWrite<'_>> {
+        let version = self.snapshot_ownership(
+            &active,
+            Some(receipt),
+            &self.queued.read().unwrap_or_else(|e| e.into_inner()),
+            None,
+        )?;
+        drop(active);
+        self.journal.wait(version)?;
+        Ok(self.active.write().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn snapshot_ownership(
         &self,
         active: &HashMap<u64, ActiveBuildState>,
         completed: Option<&TerminalOwnership>,
         queued: &VecDeque<QueuedBuildState>,
-    ) -> std::io::Result<()> {
+        cancel: Option<&str>,
+    ) -> std::io::Result<u64> {
         if self.ownership_failed() {
             return Err(std::io::Error::other(
                 "durable ownership uncertain; restart required",
             ));
         }
-        let result = self.write_ownership(active, completed, queued);
-        if let Err(error) = &result {
-            *self
-                .ownership_error
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(error.to_string());
-            self.ownership_failed.store(true, Ordering::SeqCst);
-        }
-        result
-    }
-
-    fn write_ownership(
-        &self,
-        active: &HashMap<u64, ActiveBuildState>,
-        completed: Option<&TerminalOwnership>,
-        queued: &VecDeque<QueuedBuildState>,
-    ) -> std::io::Result<()> {
         let Some(path) = &self.persistence_path else {
-            return Ok(());
+            return Ok(0);
         };
         let path = path.with_extension("ownership.json");
         let terminal = self.terminal.read().unwrap_or_else(|e| e.into_inner());
-        let snapshot = DurableOwnership {
+        let mut snapshot = DurableOwnership {
             // Old loaders ignore unknown ActiveBuildState fields, so the
             // version must fence them before a warm proof can be discarded.
             version: 3,
@@ -4118,6 +4403,22 @@ impl BuildHistory {
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
         };
+        if let Some(wrapper) = cancel {
+            snapshot.cancelled_wrappers.insert(wrapper.to_owned());
+        }
+        self.journal.submit(OwnershipWrite {
+            sequence: 0,
+            path,
+            snapshot,
+            #[cfg(test)]
+            fail_after_rename: self.fail_after_ownership_rename.load(Ordering::SeqCst),
+        })
+    }
+}
+
+impl OwnershipWrite {
+    fn commit(self) -> std::io::Result<()> {
+        let path = self.path;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -4129,15 +4430,13 @@ impl BuildHistory {
             .create(true)
             .truncate(true)
             .open(&temporary)?;
-        // Unbuffered, serde_json issues one write(2) per JSON token (~50k for
-        // a 280 KB snapshot) while the caller holds the `active` write lock.
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer(&mut writer, &snapshot)?;
+        serde_json::to_writer(&mut writer, &self.snapshot)?;
         let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         std::fs::rename(&temporary, &path)?;
         #[cfg(test)]
-        if self.fail_after_ownership_rename.load(Ordering::SeqCst) {
+        if self.fail_after_rename {
             return Err(std::io::Error::other(
                 "injected post-rename ownership failure",
             ));
@@ -10362,9 +10661,10 @@ mod tests {
             build_id: u64,
             identity: Option<String>,
         ) {
+            let edit = history.journal.edit();
             let mut active = history.active.write().unwrap();
             active.get_mut(&build_id).unwrap().hook_process_identity = identity;
-            history.persist_ownership(&active, None).unwrap();
+            history.persist_ownership(active, edit).unwrap();
         }
 
         fn assert_unchanged(history: &BuildHistory, before: &ActiveBuildState) {
@@ -12106,6 +12406,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ownership_writer_coalesces_pending_admissions_and_wakes_only_covered_versions() {
+        for fail_first in [false, true] {
+            let dir = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("history.jsonl");
+            let history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+            let writes = history.pause_ownership_writes();
+            let start = |project: &'static str| {
+                let history = Arc::clone(&history);
+                std::thread::spawn(move || {
+                    history.try_start_active_build_with_wrapper(
+                        project.into(),
+                        "worker".into(),
+                        "cargo check".into(),
+                        0,
+                        Some(project.into()),
+                        1,
+                        BuildLocation::Remote,
+                    )
+                })
+            };
+            history
+                .fail_after_ownership_rename
+                .store(fail_first, Ordering::SeqCst);
+            let first = start("first");
+            let timeout = Duration::from_secs(5);
+            let (sequence, resume) = writes.recv_timeout(timeout).unwrap();
+            assert_eq!(sequence, 1);
+            let second = start("second");
+            let third = start("third");
+            let writer = &history.journal.writer;
+            {
+                let (progress, _) = writer
+                    .changed
+                    .wait_timeout_while(writer.progress.lock().unwrap(), timeout, |state| {
+                        state.submitted < 3
+                    })
+                    .unwrap();
+                assert_eq!(progress.submitted, 3);
+                assert_eq!(progress.durable, 0);
+                assert_eq!(progress.pending.as_ref().unwrap().snapshot.active.len(), 3);
+            }
+            assert!(!first.is_finished() && !second.is_finished() && !third.is_finished());
+            resume.send(()).unwrap();
+            if fail_first {
+                for task in [first, second, third] {
+                    assert!(task.join().unwrap().is_err());
+                }
+                assert!(history.ownership_failed());
+                assert!(writes.try_recv().is_err());
+                let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+                assert_eq!(restored.active_builds().len(), 1);
+                assert_eq!(restored.active_builds()[0].project_id, "first");
+            } else {
+                let (sequence, resume) = writes.recv_timeout(timeout).unwrap();
+                assert_eq!(sequence, 3, "the middle snapshot was superseded");
+                let owner = first.join().unwrap().unwrap().unwrap();
+                assert!(!second.is_finished() && !third.is_finished());
+                let disk: DurableOwnership = serde_json::from_slice(
+                    &std::fs::read(path.with_extension("ownership.json")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(disk.active.len(), 1);
+                assert_eq!(disk.active[0].id, owner.id);
+                resume.send(()).unwrap();
+                assert!(second.join().unwrap().unwrap().is_some());
+                assert!(third.join().unwrap().unwrap().is_some());
+                let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+                assert_eq!(restored.active_builds().len(), 3);
+                assert!(restored.active_build(owner.id).is_some());
+            }
+        }
+    }
+
     /// Kill the process using the real ownership writer without orderly
     /// shutdown. This is a storage crash test, not a client reconnect test.
     #[cfg(unix)]
@@ -12115,7 +12492,8 @@ mod tests {
         const TEST: &str = "history::tests::durable_queue_survives_process_kill_before_shutdown";
         if let Some(root) = std::env::var_os(ROOT) {
             let root = PathBuf::from(root);
-            let history = BuildHistory::new(10).with_persistence(root.join("history.jsonl"));
+            let history =
+                Arc::new(BuildHistory::new(10).with_persistence(root.join("history.jsonl")));
             let ids: Vec<_> = (0..4)
                 .map(|i| {
                     history
@@ -12130,9 +12508,34 @@ mod tests {
                         .id
                 })
                 .collect();
+            // Acknowledged ownership must survive a crash even if the writer
+            // has already taken a newer snapshot. Keep the four queue rows
+            // above intact and stop the fifth enqueue before its file write.
+            let owner = history.start_active_build_with_wrapper(
+                "finished".into(),
+                "worker".into(),
+                "cargo test".into(),
+                0,
+                Some("released".into()),
+                1,
+                BuildLocation::Remote,
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            finish_owned(&history, &owner, 0);
+            let writes = history.pause_ownership_writes();
+            let pending = Arc::clone(&history);
+            let enqueue = std::thread::spawn(move || {
+                pending.enqueue_build("unacknowledged".into(), "cargo test".into(), 0, 1, None)
+            });
+            let (_, _resume) = writes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(!enqueue.is_finished());
+            assert_eq!(history.queue_depth(), 4);
             std::fs::write(
                 root.join("ready.pending"),
-                serde_json::to_vec(&ids).unwrap(),
+                serde_json::to_vec(&(ids, owner.id)).unwrap(),
             )
             .unwrap();
             std::fs::rename(root.join("ready.pending"), root.join("ready.json")).unwrap();
@@ -12170,7 +12573,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        let ids: Vec<u64> =
+        let (ids, released): (Vec<u64>, u64) =
             serde_json::from_slice(&std::fs::read(root.path().join("ready.json")).unwrap())
                 .unwrap();
         child.0.kill().unwrap();
@@ -12180,6 +12583,13 @@ mod tests {
         let path = root.path().join("history.jsonl");
         let recovered = BuildHistory::load_from_file(&path, 1).unwrap();
         assert!(recovered.active_builds().is_empty());
+        assert_eq!(
+            recovered
+                .terminal_build(released, "released")
+                .unwrap()
+                .exit_code,
+            0
+        );
         assert_eq!(
             recovered
                 .queued_builds()

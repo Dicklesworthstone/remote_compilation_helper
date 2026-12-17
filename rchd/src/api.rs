@@ -8828,6 +8828,20 @@ mod tests {
         ctx.history = history;
     }
 
+    async fn send_socket_request(ctx: &DaemonContext, payload: &str) -> serde_json::Value {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+        client.write_all(payload.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
+            .await
+            .expect("socket response deadline")
+            .unwrap();
+        task.await.unwrap().unwrap();
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
     async fn set_test_build_disk(pool: &WorkerPool, worker_id: &str, free_gib: f64) {
         let worker = pool.get(&WorkerId::new(worker_id)).await.unwrap();
         let mut capabilities = worker.capabilities().await;
@@ -15530,10 +15544,12 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     impl LeaseWrapper {
         fn start() -> Self {
+            // The test only needs an observable child that lives while we
+            // hold its input open. There is no command language to interpret.
             Self(
-                std::process::Command::new("/bin/sh")
-                    .args(["-c", "read -r gate"])
+                std::process::Command::new("/bin/cat")
                     .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
                     .spawn()
                     .unwrap(),
             )
@@ -20961,6 +20977,83 @@ mod tests {
         assert_eq!(worker.available_slots().await, 6);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn ownership_writer_slow_release_keeps_status_preview_and_heartbeat_responsive() {
+        let _guard = test_guard!();
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("history.jsonl");
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 120.0).await;
+        let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
+        assert!(worker.reserve_slots(4).await);
+        let mut ctx = make_test_context(pool);
+        replace_test_history(
+            &mut ctx,
+            BuildHistory::new(10).with_persistence(path.clone()),
+        );
+        let owner = ctx.history.start_active_build_with_wrapper(
+            "finishing".into(),
+            "worker1".into(),
+            "cargo test".into(),
+            0,
+            Some("owner".into()),
+            4,
+            BuildLocation::Remote,
+        );
+        observe_test_execution(&ctx, owner.id);
+        let preview: rch_common::admission_preview::PreviewRequest = serde_json::from_value(
+            serde_json::json!({"protocol_version": 1, "project": "next", "command": "cargo check", "estimated_cores": 1})
+        ).unwrap();
+        let query = preview.request_line().unwrap();
+        let before = send_socket_request(&ctx, &query).await;
+        let writes = ctx.history.pause_ownership_writes();
+        let handler = ctx.clone();
+        let release = format!(
+            "POST /release-worker?worker=worker1&slots=4&build_id={}&local_wrapper_id=owner&exit_code=0\n\n",
+            owner.id
+        );
+        let pending = tokio::spawn(async move { send_socket_request(&handler, &release).await });
+        let (_, resume) = writes.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // The only runtime worker must be available to serve these actual
+        // socket requests even while the release awaits its own snapshot.
+        let heartbeat = serde_json::json!({
+            "build_id":owner.id, "worker_id":"worker1", "local_wrapper_id":"owner",
+            "phase":"execute", "progress_counter":7,
+        });
+        let beat =
+            send_socket_request(&ctx, &format!("POST /build-heartbeat\n{heartbeat}\n")).await;
+        assert_eq!(beat["status"], "ok");
+        let status = send_socket_request(&ctx, "GET /status\n").await;
+        assert_eq!(status["active_builds"][0]["id"], owner.id);
+        assert_eq!(status["active_builds"][0]["heartbeat_counter"], 7);
+        let during = send_socket_request(&ctx, &query).await;
+        assert_eq!(during["protocol_version"], 1);
+        assert_eq!(during["selection"]["reason"], before["selection"]["reason"]);
+        assert!(!during.to_string().contains("admission_preview_timed_out"));
+        assert!(during["selection"]["build_id"].is_null());
+        assert_eq!(worker.available_slots().await, 4);
+        assert!(!ctx.history.has_terminal_build(owner.id));
+        assert!(!pending.is_finished());
+        resume.send(()).unwrap();
+        assert_eq!(pending.await.unwrap(), serde_json::json!({}));
+        assert_eq!(worker.available_slots().await, 8);
+        assert!(ctx.history.active_build(owner.id).is_none());
+        let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+        assert!(restored.active_build(owner.id).is_none());
+        assert_eq!(
+            restored
+                .terminal_build(owner.id, "owner")
+                .unwrap()
+                .exit_code,
+            0
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_handle_release_worker_concurrent_duplicates_claim_build_once() {
         let _guard = test_guard!();
@@ -23437,20 +23530,6 @@ mod tests {
                 BuildLocation::Remote,
             )
             .id;
-
-        async fn send_socket_request(ctx: &DaemonContext, payload: &str) -> serde_json::Value {
-            let (mut client, server) = UnixStream::pair().unwrap();
-            let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
-            let task = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
-            client.write_all(payload.as_bytes()).await.unwrap();
-            let mut response = String::new();
-            tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut response))
-                .await
-                .expect("socket response deadline")
-                .unwrap();
-            task.await.unwrap().unwrap();
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
-        }
 
         let required = vec![
             "/data/projects/app".to_string(),
