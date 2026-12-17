@@ -2113,7 +2113,11 @@ impl WorkerState {
             && same_endpoint(&config, &endpoint.config)
             // Changing storage placement does not erase old physical-root
             // fences, but a new reservation must use its captured placement.
-            && config.remote_base == endpoint.config.remote_base;
+            && config.remote_base == endpoint.config.remote_base
+            // A cap-only reload also leaves the physical endpoint intact.
+            // Retry selection before spending slots under an obsolete limit.
+            && rch_common::types::worker_growth_cap(&config.tags)
+                == rch_common::types::worker_growth_cap(&endpoint.config.tags);
         if !endpoint_current
             || !permit.map_or(circuit.state() == CircuitState::Closed, |permit| {
                 circuit.allows_selection(permit)
@@ -5517,6 +5521,40 @@ mod tests {
                 .is_none()
         );
         assert_eq!(worker.used_slots(), 3);
+    }
+
+    #[tokio::test]
+    async fn worker_growth_cap_reload_invalidates_pending_reservations_only() {
+        let mut config = recovered_worker_config("cap-race", 8);
+        let worker = WorkerState::new(config.clone());
+        assert!(worker.reserve_slots(1).await);
+        let request = execution_request(RequiredRuntime::None);
+        let requirements = ExecutionRequirements::new(&request);
+        for limit in [Some(12), Some(5), None] {
+            let previous = worker.endpoint_snapshot().await;
+            rch_common::types::set_worker_growth_cap(
+                &mut config.tags,
+                limit.and_then(std::num::NonZeroU32::new),
+            );
+            worker.update_config(config.clone()).await;
+            assert!(!previous.source_was_retargeted());
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &previous, &requirements)
+                    .await
+                    .is_none()
+            );
+            assert_eq!(worker.used_slots(), 1);
+            let current = worker.endpoint_snapshot().await;
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(1, &current, &requirements)
+                    .await
+                    .is_some()
+            );
+            worker.release_slots(1).await;
+        }
+        assert_eq!(worker.used_slots(), 1);
     }
 
     #[tokio::test]
