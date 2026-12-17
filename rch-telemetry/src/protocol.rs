@@ -145,6 +145,34 @@ impl std::fmt::Display for TelemetrySummary {
     }
 }
 
+/// Best evidence available for a returned test command. These labels do
+/// not authorize a retry or alter the exit-code statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestRunReason {
+    Passed,
+    TestsFailed,
+    BuildFailed,
+    WorkerRefused,
+    TimedOut,
+    Killed,
+    Failed,
+}
+
+impl TestRunReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::TestsFailed => "tests_failed",
+            Self::BuildFailed => "build_failed",
+            Self::WorkerRefused => "worker_refused",
+            Self::TimedOut => "timed_out",
+            Self::Killed => "killed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// Record of a completed test run for telemetry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestRunRecord {
@@ -158,6 +186,12 @@ pub struct TestRunRecord {
     pub kind: String,
     /// Exit code from the test run.
     pub exit_code: i32,
+    /// Older senders do not provide evidence about the failing phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<TestRunReason>,
+    /// Worker refusal code only. Never include a diagnostic or path here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rch_code: Option<String>,
     /// Duration in milliseconds.
     pub duration_ms: u64,
     /// When the test run completed.
@@ -180,6 +214,13 @@ impl TestRunRecord {
             command,
             kind: compilation_kind_label(kind),
             exit_code,
+            reason: Some(match exit_code {
+                0 => TestRunReason::Passed,
+                124 => TestRunReason::TimedOut,
+                129..=192 | -64..=-1 => TestRunReason::Killed,
+                _ => TestRunReason::Failed,
+            }),
+            rch_code: None,
             duration_ms,
             completed_at: Utc::now(),
         }
@@ -605,6 +646,29 @@ mod tests {
     // ========================
 
     #[test]
+    fn test_run_legacy_record_preserves_unknown_outcome_and_wire_labels() {
+        let legacy = serde_json::json!({
+            "project_id":"p", "worker_id":"w", "command":"cargo test", "kind":"cargo_test",
+            "exit_code":101, "duration_ms":42, "completed_at":"2026-12-17T00:00:00Z"
+        });
+        let record = TestRunRecord::from_json(&legacy.to_string()).unwrap();
+        assert_eq!(record.reason, None);
+        assert_eq!(record.rch_code, None);
+        assert_eq!(serde_json::to_value(record).unwrap(), legacy);
+        for reason in [
+            TestRunReason::Passed,
+            TestRunReason::TestsFailed,
+            TestRunReason::BuildFailed,
+            TestRunReason::WorkerRefused,
+            TestRunReason::TimedOut,
+            TestRunReason::Killed,
+            TestRunReason::Failed,
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), reason.as_str());
+        }
+    }
+
+    #[test]
     fn test_run_record_serialization_roundtrip() {
         let record = TestRunRecord {
             project_id: "my-project".to_string(),
@@ -612,6 +676,8 @@ mod tests {
             command: "cargo test --release".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 12345,
             completed_at: Utc::now(),
         };
@@ -656,6 +722,8 @@ mod tests {
             command: "cmd".to_string(),
             kind: "test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 100,
             completed_at: Utc::now(),
         };
@@ -703,6 +771,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 1000,
             completed_at: Utc::now(),
         };
@@ -726,6 +796,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 101, // Cargo command failure; phase unknown
+            reason: None,
+            rch_code: None,
             duration_ms: 500,
             completed_at: Utc::now(),
         };
@@ -747,6 +819,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 1, // Command failure; phase unknown
+            reason: None,
+            rch_code: None,
             duration_ms: 200,
             completed_at: Utc::now(),
         };
@@ -768,6 +842,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 137, // SIGKILL
+            reason: None,
+            rch_code: None,
             duration_ms: 300,
             completed_at: Utc::now(),
         };
@@ -791,6 +867,8 @@ mod tests {
                 command: "cargo test".to_string(),
                 kind: "cargo_test".to_string(),
                 exit_code: 0,
+                reason: None,
+                rch_code: None,
                 duration_ms: duration,
                 completed_at: Utc::now(),
             };
@@ -815,6 +893,8 @@ mod tests {
                 command: "cmd".to_string(),
                 kind: kind.to_string(),
                 exit_code: 0,
+                reason: None,
+                rch_code: None,
                 duration_ms: 100,
                 completed_at: Utc::now(),
             };

@@ -192,8 +192,9 @@ impl TelemetryStorage {
         let conn = self.conn.lock().expect("telemetry db lock");
         conn.execute(
             "INSERT INTO test_runs (
-                project_id, worker_id, command, kind, exit_code, duration_ms, completed_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                project_id, worker_id, command, kind, exit_code, duration_ms, completed_at,
+                reason, rch_code
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 record.project_id,
                 record.worker_id,
@@ -202,6 +203,8 @@ impl TelemetryStorage {
                 record.exit_code,
                 duration_ms,
                 record.completed_at.timestamp(),
+                record.reason.map(crate::protocol::TestRunReason::as_str),
+                record.rch_code,
             ],
         )?;
         Ok(())
@@ -316,9 +319,31 @@ impl TelemetryStorage {
     }
 
     fn run_migrations(&self) -> Result<()> {
-        let conn = self.conn.lock().expect("telemetry db lock");
-        conn.execute_batch(schema::SCHEMA)
+        let mut conn = self.conn.lock().expect("telemetry db lock");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(
+            version <= schema::SCHEMA_VERSION,
+            "unsupported telemetry schema {version}"
+        );
+        tx.execute_batch(schema::SCHEMA)
             .context("Failed to apply telemetry schema")?;
+        // v1 did not stamp user_version. Fresh databases also start at zero,
+        // but the CREATE above has already given them both nullable columns.
+        if version < 2 {
+            let columns = tx
+                .prepare("SELECT name FROM pragma_table_info('test_runs')")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !columns.iter().any(|name| name == "reason") {
+                tx.execute_batch("ALTER TABLE test_runs ADD COLUMN reason TEXT")?;
+            }
+            if !columns.iter().any(|name| name == "rch_code") {
+                tx.execute_batch("ALTER TABLE test_runs ADD COLUMN rch_code TEXT")?;
+            }
+            tx.pragma_update(None, "user_version", schema::SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -563,6 +588,108 @@ mod tests {
     }
 
     #[test]
+    fn test_run_migration_preserves_v1_rows_and_new_outcomes_across_reopen() {
+        use crate::protocol::TestRunReason;
+        // The shipping v1 never wrote user_version. Also handle stores
+        // explicitly stamped v1 and interrupted upgrades with one column.
+        for (version, partial) in [(0, false), (1, false), (1, true)] {
+            let dir = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = dir.path().join("telemetry.db");
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE test_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL,
+                    worker_id TEXT NOT NULL, command TEXT NOT NULL, kind TEXT NOT NULL,
+                    exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL, completed_at INTEGER NOT NULL
+                 );
+                 INSERT INTO test_runs VALUES(7,'legacy','w','cargo test','cargo_test',101,23,123);"
+            ).unwrap();
+            old.pragma_update(None, "user_version", version).unwrap();
+            if partial {
+                old.execute_batch("ALTER TABLE test_runs ADD COLUMN reason TEXT")
+                    .unwrap();
+            }
+            drop(old);
+            let db = TelemetryStorage::new(&path, 30, 24, 365, 0).unwrap();
+            let mut record = TestRunRecord::new(
+                "new".into(),
+                "w".into(),
+                "cargo test".into(),
+                rch_common::CompilationKind::CargoTest,
+                120,
+                45,
+            );
+            record.reason = Some(TestRunReason::WorkerRefused);
+            record.rch_code = Some("RCH-E330".into());
+            db.insert_test_run(&record).unwrap();
+            drop(db);
+
+            let reopened = TelemetryStorage::new(&path, 30, 24, 365, 0).unwrap();
+            let stats = reopened.test_run_stats().unwrap();
+            assert_eq!(
+                (stats.total_runs, stats.failed_runs, stats.avg_duration_ms),
+                (2, 2, 34)
+            );
+            let db = reopened.conn.lock().unwrap();
+            let version: u32 = db
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 2);
+            let rows = db
+                .prepare(
+                    "SELECT id, project_id, exit_code, reason, rch_code FROM test_runs ORDER BY id",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i32>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                rows,
+                vec![
+                    (7, "legacy".into(), 101, None, None),
+                    (
+                        8,
+                        "new".into(),
+                        120,
+                        Some("worker_refused".into()),
+                        Some("RCH-E330".into())
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn test_run_migration_leaves_a_newer_schema_intact() {
+        let db = TelemetryStorage::new_in_memory().unwrap();
+        db.conn
+            .lock()
+            .unwrap()
+            .pragma_update(None, "user_version", 3)
+            .unwrap();
+        assert!(db.run_migrations().is_err());
+        let version: u32 = db
+            .conn
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+    }
+
+    #[test]
     fn test_insert_test_run_and_stats() {
         let storage = TelemetryStorage::new_in_memory().expect("storage");
         let record = TestRunRecord {
@@ -571,6 +698,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 1234,
             completed_at: Utc::now(),
         };
@@ -817,6 +946,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 1000,
             completed_at: Utc::now(),
         };
@@ -861,6 +992,8 @@ mod tests {
                 command: format!("cargo {}", kind),
                 kind: kind.to_string(),
                 exit_code: 0,
+                reason: None,
+                rch_code: None,
                 duration_ms: 1000,
                 completed_at: Utc::now(),
             };
@@ -886,6 +1019,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: 1000,
             completed_at: Utc::now(),
         };
@@ -942,6 +1077,8 @@ mod tests {
                     command: kind.replace('_', " "),
                     kind: kind.to_string(),
                     exit_code,
+                    reason: None,
+                    rch_code: None,
                     duration_ms: 1000,
                     completed_at: Utc::now(),
                 };
@@ -990,6 +1127,8 @@ mod tests {
                     command: "cargo test".to_string(),
                     kind: "cargo_test".to_string(),
                     exit_code: 0,
+                    reason: None,
+                    rch_code: None,
                     duration_ms,
                     completed_at: Utc::now(),
                 };
@@ -1012,6 +1151,8 @@ mod tests {
             command: "cargo test".to_string(),
             kind: "cargo_test".to_string(),
             exit_code: 0,
+            reason: None,
+            rch_code: None,
             duration_ms: u64::MAX,
             completed_at: Utc::now(),
         };

@@ -1053,6 +1053,92 @@ async fn send_telemetry(
     Ok(())
 }
 
+/// Observe both streams before the bounded UI and SSH previews can discard
+/// the final harness summary. No command output is retained in telemetry.
+#[derive(Default)]
+struct TestRunEvidence {
+    tests_failed: bool,
+    build_failed: bool,
+    refusal: Option<String>,
+}
+
+impl TestRunEvidence {
+    fn observe(&mut self, line: &str) {
+        let plain = ::console::strip_ansi_codes(line);
+        let line = plain.trim();
+        if line.starts_with("test result: FAILED")
+            || (line.starts_with("Summary [")
+                && line.split_once(" run:").is_some_and(|(_, counts)| {
+                    counts.split(',').any(|entry| {
+                        let mut words = entry.split_whitespace();
+                        words
+                            .next()
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .is_some_and(|n| n > 0)
+                            && words.next() == Some("failed")
+                    })
+                }))
+        {
+            self.tests_failed = true;
+        } else if line.starts_with("error: could not compile ")
+            || line.strip_prefix("error[E").is_some_and(|text| {
+                text.as_bytes()
+                    .get(..4)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+                    && text.as_bytes().get(4..6) == Some(b"]:")
+            })
+        {
+            self.build_failed = true;
+        } else if self.refusal.is_none() {
+            let diagnostic = line.strip_prefix("[RCH] ").unwrap_or(line);
+            let token = diagnostic
+                .split([':', ' ', '\t'])
+                .next()
+                .unwrap_or_default();
+            if (token.starts_with("RCH-E3")
+                && token.len() == 8
+                && token.as_bytes()[6..].iter().all(u8::is_ascii_digit))
+                || (token.starts_with("RCH_SOURCE_")
+                    && token.len() <= 96
+                    && token.bytes().all(|c| c.is_ascii_uppercase() || c == b'_')
+                    && [
+                        "_REFUSED",
+                        "_PRESSURE",
+                        "_BUSY",
+                        "_UNAVAILABLE",
+                        "_FAILED",
+                        "_ERROR",
+                        "_INVALID",
+                        "_MISMATCH",
+                    ]
+                    .iter()
+                    .any(|suffix| token.ends_with(suffix)))
+            {
+                self.refusal = Some(token.to_owned());
+            }
+        }
+    }
+
+    fn apply(&self, record: &mut TestRunRecord, deadline: bool) {
+        use rch_telemetry::protocol::TestRunReason;
+        if record.exit_code == 0 {
+            return;
+        }
+        if deadline {
+            record.reason = Some(TestRunReason::TimedOut);
+        } else if record.reason == Some(TestRunReason::Failed) {
+            if self.tests_failed {
+                record.reason = Some(TestRunReason::TestsFailed);
+            } else if self.build_failed {
+                record.reason = Some(TestRunReason::BuildFailed);
+            } else if let Some(code) = &self.refusal {
+                record.reason = Some(TestRunReason::WorkerRefused);
+                record.rch_code = Some(code.clone());
+            }
+        }
+    }
+}
+
 async fn send_test_run(socket_path: &str, record: &TestRunRecord) -> anyhow::Result<()> {
     if !Path::new(socket_path).exists() {
         return Ok(());
@@ -4020,6 +4106,10 @@ async fn execute_remote_compilation_inner(
         session.verify_publication_suitability().await?;
         session.starting_execution()?;
     }
+    let test_evidence =
+        is_test_kind(kind).then(|| Rc::new(RefCell::new(TestRunEvidence::default())));
+    let test_stdout = test_evidence.clone();
+    let test_stderr = test_evidence.clone();
     // Heap-pinned: the streaming execution future is large (bd-uz82c).
     let result = Box::pin(pipeline.execute_remote_streaming(
         &worker_config,
@@ -4032,6 +4122,9 @@ async fn execute_remote_compilation_inner(
             if line.trim() == PIGGYBACK_MARKER {
                 suppress_telemetry = true;
                 return;
+            }
+            if let Some(evidence) = &test_stdout {
+                evidence.borrow_mut().observe(line);
             }
             if let Some(state) = heartbeat_state_stdout.as_ref() {
                 mark_heartbeat_progress(state);
@@ -4141,6 +4234,9 @@ async fn execute_remote_compilation_inner(
             }
             if let Some(state) = heartbeat_state_stderr.as_ref() {
                 mark_heartbeat_progress(state);
+            }
+            if let Some(evidence) = &test_stderr {
+                evidence.borrow_mut().observe(line);
             }
             // Write stderr lines to stderr and capture for analysis
             ui_state_stderr.borrow_mut().capture_stderr(
@@ -5026,10 +5122,8 @@ async fn execute_remote_compilation_inner(
         warn!("Failed to forward telemetry to daemon: {}", e);
     }
 
-    if is_test_kind(kind)
-        && let Some(kind) = kind
-    {
-        let record = TestRunRecord::new(
+    if let (Some(evidence), Some(kind)) = (test_evidence, kind) {
+        let mut record = TestRunRecord::new(
             project_id.clone(),
             worker_config.id.as_str().to_string(),
             command.to_string(),
@@ -5037,6 +5131,9 @@ async fn execute_remote_compilation_inner(
             result.exit_code,
             result.duration_ms,
         );
+        evidence
+            .borrow()
+            .apply(&mut record, deadline_triggered.get());
         if let Err(e) = send_test_run(socket_path, &record).await {
             warn!("Failed to forward test run telemetry: {}", e);
         }
@@ -5447,6 +5544,94 @@ async fn execute_remote_compilation_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_run_reason_uses_returned_evidence_and_never_guesses_from_cargo_101() {
+        use super::*;
+        use rch_telemetry::protocol::TestRunReason::*;
+
+        for (exit, deadline, lines, expected, code) in [
+            (0, false, "error[E0425]: ignored example", Passed, None),
+            (
+                101,
+                false,
+                "test result: FAILED. 3 passed; 1 failed; 0 ignored",
+                TestsFailed,
+                None,
+            ),
+            (
+                100,
+                false,
+                "  Summary [   0.081s] 4 tests run: 3 passed, 1 failed, 0 skipped",
+                TestsFailed,
+                None,
+            ),
+            (
+                101,
+                false,
+                "\x1b[1m\x1b[91merror[E0425]\x1b[0m: cannot find value `n` in this scope",
+                BuildFailed,
+                None,
+            ),
+            (
+                101,
+                false,
+                "error: could not compile `app` (lib test) due to 1 previous error",
+                BuildFailed,
+                None,
+            ),
+            (
+                74,
+                false,
+                "RCH_SOURCE_FRESHNESS_UNAVAILABLE: worker requires update",
+                WorkerRefused,
+                Some("RCH_SOURCE_FRESHNESS_UNAVAILABLE"),
+            ),
+            (
+                120,
+                false,
+                "[RCH] RCH-E330: admission",
+                WorkerRefused,
+                Some("RCH-E330"),
+            ),
+            (124, false, "", TimedOut, None),
+            (137, true, "", TimedOut, None),
+            (137, false, "", Killed, None),
+            (143, false, "", Killed, None),
+            (
+                101,
+                false,
+                "Summary [0.20s] 5 tests run: 5 passed, 0 failed\nRCH_SOURCE_RETAINED",
+                Failed,
+                None,
+            ),
+            (
+                101,
+                false,
+                "error: test failed\nRCH-E3300: unknown\nexample RCH-E301",
+                Failed,
+                None,
+            ),
+            (255, false, "", Failed, None),
+        ] {
+            let mut observed = TestRunEvidence::default();
+            for line in lines.lines() {
+                observed.observe(line);
+            }
+            let mut record = TestRunRecord::new(
+                "p".into(),
+                "w".into(),
+                "cargo test".into(),
+                CompilationKind::CargoTest,
+                exit,
+                5,
+            );
+            observed.apply(&mut record, deadline);
+            let parsed = TestRunRecord::from_json(&record.to_json().unwrap()).unwrap();
+            assert_eq!(parsed.reason, Some(expected), "{lines}");
+            assert_eq!(parsed.rch_code.as_deref(), code, "{lines}");
+        }
+    }
+
     #[test]
     fn source_only_success_requires_every_original_root_and_mode() {
         use super::*;

@@ -1,8 +1,7 @@
 //! SQLite schema for telemetry persistence.
 
 /// Current schema version for migrations.
-#[cfg(test)]
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS telemetry_snapshots (
@@ -86,7 +85,9 @@ CREATE TABLE IF NOT EXISTS test_runs (
     kind TEXT NOT NULL,
     exit_code INTEGER NOT NULL,
     duration_ms INTEGER NOT NULL,
-    completed_at INTEGER NOT NULL
+    completed_at INTEGER NOT NULL,
+    reason TEXT,
+    rch_code TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_test_runs_time
@@ -106,8 +107,22 @@ mod tests {
     // ========================
 
     #[test]
-    fn schema_version_is_one() {
-        assert_eq!(SCHEMA_VERSION, 1);
+    fn schema_version_two_accepts_legacy_inserts() {
+        assert_eq!(SCHEMA_VERSION, 2);
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO test_runs(project_id, worker_id, command, kind, exit_code, duration_ms, completed_at)
+             VALUES ('p','w','cargo test','cargo_test',101,42,123);"
+        ).unwrap();
+        assert!(
+            conn.query_row(
+                "SELECT reason IS NULL AND rch_code IS NULL FROM test_runs",
+                [],
+                |row| row.get::<_, bool>(0)
+            )
+            .unwrap()
+        );
     }
 
     // ========================
