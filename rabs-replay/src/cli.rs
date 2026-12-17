@@ -17,7 +17,7 @@ use rabs_protocol::dashboards::{
     TerminalActionDisposition, TerminalActionOutcome, terminal_served_telemetry_from_outcomes,
 };
 use rabs_protocol::invocation_record::NormalizedOutcome;
-use rabs_protocol::redaction::{REDACTED, correlation_hash};
+use rabs_protocol::redaction::REDACTED;
 use rabs_protocol::rolling_upgrade::parse_action_class_token;
 
 use crate::benchmark_report::{
@@ -1724,46 +1724,144 @@ fn scan_target_directory(
     (files, bytes, has_new_rmeta, earliest_rmeta)
 }
 
-fn strip_ansi_csi(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for seq_ch in chars.by_ref() {
-                if ('@'..='~').contains(&seq_ch) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+#[derive(Default)]
+enum EscapeState {
+    #[default]
+    Text,
+    Escape,
+    Csi,
 }
 
-fn line_looks_like_diagnostic(line: &str) -> bool {
-    let cleaned = strip_ansi_csi(line);
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+/// Retain only incomplete UTF-8, ANSI state and a short visible suffix.
+/// A match is provisional until the whole line has proved valid UTF-8.
+#[derive(Default)]
+struct DiagnosticLine {
+    input: Vec<u8>,
+    visible: String,
+    escape: EscapeState,
+    continued: bool,
+    matched: bool,
+    invalid: bool,
+}
+
+impl DiagnosticLine {
+    fn push(&mut self, bytes: &[u8]) {
+        if self.invalid {
+            return;
+        }
+        self.input.extend_from_slice(bytes);
+        let text = match std::str::from_utf8(&self.input) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                // A code point straddles two pipe reads.
+                std::str::from_utf8(&self.input[..error.valid_up_to()])
+                    .expect("validated UTF-8 prefix")
+            }
+            Err(_) => {
+                self.invalid = true;
+                self.input.clear();
+                return;
+            }
+        };
+        if !self.matched {
+            if matches!(self.escape, EscapeState::Text) && !text.contains('\x1b') {
+                self.visible.push_str(text);
+            } else {
+                for ch in text.chars() {
+                    match self.escape {
+                        EscapeState::Csi => {
+                            if ('@'..='~').contains(&ch) {
+                                self.escape = EscapeState::Text;
+                            }
+                            continue;
+                        }
+                        EscapeState::Escape if ch == '[' => {
+                            self.escape = EscapeState::Csi;
+                            continue;
+                        }
+                        EscapeState::Escape => self.visible.push('\x1b'),
+                        EscapeState::Text => {}
+                    }
+                    self.escape = if ch == '\x1b' {
+                        EscapeState::Escape
+                    } else {
+                        self.visible.push(ch);
+                        EscapeState::Text
+                    };
+                }
+            }
+            if !self.continued {
+                let spaces = self.visible.len() - self.visible.trim_start().len();
+                self.visible.drain(..spaces);
+            }
+            self.matched = visible_diagnostic(&self.visible, !self.continued);
+            // Longer than any diagnostic marker, including Cargo JSON.
+            let drop = self.visible.floor_char_boundary(self.visible.len().saturating_sub(32));
+            if drop > 0 {
+                self.visible.drain(..drop);
+                self.continued = true;
+            }
+        }
+        self.input.drain(..text.len());
+    }
+
+    fn finish(&mut self) -> bool {
+        let detected = self.matched && !self.invalid && self.input.is_empty();
+        self.input.clear();
+        self.visible.clear();
+        self.escape = EscapeState::Text;
+        self.continued = false;
+        self.matched = false;
+        self.invalid = false;
+        detected
+    }
+}
+
+fn visible_diagnostic(text: &str, at_start: bool) -> bool {
+    if !text.contains([':', '[']) {
         return false;
     }
-    if trimmed.contains("\"reason\":\"compiler-message\"")
-        || trimmed.contains("\"reason\": \"compiler-message\"")
+    if text.contains("\"reason\":\"compiler-message\"")
+        || text.contains("\"reason\": \"compiler-message\"")
     {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("error:")
+    let lower = text.to_ascii_lowercase();
+    (at_start && (lower.starts_with("error:")
         || lower.starts_with("error[")
         || lower.starts_with("warning:")
         || lower.starts_with("warning[")
-        || lower.starts_with("fatal error:")
+        || lower.starts_with("fatal error:")))
         || lower.contains(": error:")
         || lower.contains(": error[")
         || lower.contains(": warning:")
         || lower.contains(": warning[")
         || lower.contains(": fatal error:")
+}
+
+fn observe_pipe(
+    pipe: impl std::io::Read,
+    started: Instant,
+) -> std::io::Result<(crate::StreamSummary, Option<u64>)> {
+    let mut line = DiagnosticLine::default();
+    let mut first = None;
+    let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let summary = crate::read_replay_stream(pipe, |chunk| {
+        if first.is_some() {
+            return;
+        }
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            line.push(part);
+            if part.ends_with(b"\n") && line.finish() {
+                first = Some(elapsed());
+                break;
+            }
+        }
+    })?;
+    if first.is_none() && line.finish() {
+        first = Some(elapsed());
+    }
+    Ok((summary, first))
 }
 
 fn infer_tool_label(command: &[String]) -> String {
@@ -1914,51 +2012,8 @@ fn run_one_arm(
 
     let (stdout_res, stderr_res, status_res, duration_ms, watcher_out) =
         std::thread::scope(|scope| {
-            let out_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
-                let mut reader = BufReader::new(stdout_pipe);
-                let mut all = Vec::new();
-                let mut line = Vec::new();
-                let mut first_diag: Option<u64> = None;
-                loop {
-                    line.clear();
-                    let n = reader.read_until(b'\n', &mut line)?;
-                    if n == 0 {
-                        break;
-                    }
-                    if first_diag.is_none()
-                        && let Ok(text) = std::str::from_utf8(&line)
-                        && line_looks_like_diagnostic(text)
-                    {
-                        first_diag =
-                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    }
-                    all.extend_from_slice(&line);
-                }
-                Ok((all, first_diag))
-            });
-
-            let err_handle = scope.spawn(move || -> std::io::Result<(Vec<u8>, Option<u64>)> {
-                let mut reader = BufReader::new(stderr_pipe);
-                let mut all = Vec::new();
-                let mut line = Vec::new();
-                let mut first_diag: Option<u64> = None;
-                loop {
-                    line.clear();
-                    let n = reader.read_until(b'\n', &mut line)?;
-                    if n == 0 {
-                        break;
-                    }
-                    if first_diag.is_none()
-                        && let Ok(text) = std::str::from_utf8(&line)
-                        && line_looks_like_diagnostic(text)
-                    {
-                        first_diag =
-                            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                    }
-                    all.extend_from_slice(&line);
-                }
-                Ok((all, first_diag))
-            });
+            let out_handle = scope.spawn(move || observe_pipe(stdout_pipe, started));
+            let err_handle = scope.spawn(move || observe_pipe(stderr_pipe, started));
 
             let done_ref = &done;
             let stop_lock_ref = &stop_lock;
@@ -2134,7 +2189,7 @@ fn run_one_arm(
             }
         };
 
-    let stream_bytes = u64::try_from(stdout.len().saturating_add(stderr.len())).unwrap_or(u64::MAX);
+    let stream_bytes = stdout.bytes.saturating_add(stderr.bytes);
 
     #[cfg(unix)]
     let outcome = {
@@ -2154,8 +2209,8 @@ fn run_one_arm(
             // other clients and cannot prove that this command was skipped.
             availability: Availability::Executed,
             outcome: Some(outcome),
-            stdout_digest: correlation_hash(&stdout),
-            stderr_digest: correlation_hash(&stderr),
+            stdout_digest: stdout.digest,
+            stderr_digest: stderr.digest,
             duration_ms,
         },
         first_diagnostic_ms,
@@ -3600,6 +3655,9 @@ mod tests {
 
     #[test]
     fn diagnostic_detector_and_tool_label_ignore_noise() {
+        let line_looks_like_diagnostic = |text: &str| {
+            observe_pipe(text.as_bytes(), Instant::now()).unwrap().1.is_some()
+        };
         assert!(!line_looks_like_diagnostic("   Compiling thiserror v2.0.0"));
         assert!(!line_looks_like_diagnostic(
             "    Finished `dev` profile [unoptimized]"
