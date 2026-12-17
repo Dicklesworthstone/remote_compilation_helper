@@ -1201,11 +1201,15 @@ pins. `telemetry` reports durable state. For a particular object, use
 is quarantined, `rch rabs quarantine inspect location STORE_PATH` explains
 that copy's status. Pass the same `--cas-root` to both commands.
 
-When the daemon returns an `operation_id`, inspect that exact request on
-the same store. Use the complete keys from its events to follow the action
-and output manifest.
+Use the daemon's `operation_id` to inspect an exact request on the same
+store. If you missed the reply, `operation list` shows the last recorded
+observation for each distinct ID in the newest 4,096 receipts of all kinds.
+It defaults to 20 IDs. Several builds can share a store, so check the
+recorded identifiers before following the action and output manifest.
 
 ```bash
+rch rabs operation list
+rch --json rabs operation list --limit 50
 rch rabs operation show "$operation_id"
 rch --json rabs operation show "$operation_id" --limit 256
 rch rabs action show "$action_key"
@@ -1213,7 +1217,7 @@ rch rabs object stat "$manifest_key"
 rch rabs object verify "$manifest_key"
 ```
 
-The report starts with the earliest retained events. If it is truncated,
+`operation show` starts with the earliest retained events. If it is truncated,
 a terminal result may be outside the window. Replica paths, quarantine flags
 and child objects describe the store at inspection time. Missing historical
 fields stay unknown. A remote completion indicates a remote execution result.

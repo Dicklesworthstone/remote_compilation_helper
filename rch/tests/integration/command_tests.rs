@@ -5206,6 +5206,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         | "rabs locate"
         | "rabs object stat"
         | "rabs object verify" => (path, "missing", Failure),
+        "rabs operation list" => (path, "--cas-root missing", Failure),
         "why miss" => (path, "--prior missing --current absent", Failure),
         "why refusal" => (path, "--outcome first-seen", Success),
         "why fragmentation"

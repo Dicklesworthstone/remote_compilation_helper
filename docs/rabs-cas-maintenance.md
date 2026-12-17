@@ -93,13 +93,31 @@ Authenticated compiler requests expose an `operation_id` in their daemon replies
 and replay telemetry when coordinator authority is available. The daemon mints
 each identity from its actual authority and causal sequence. Repeating a caller
 label or restarting the daemon does not reuse an earlier request's identity.
-Use that exact value to inspect the durable observations:
+If you don't have the reply, look for the ID on the same store. Check the
+recorded identifiers before selecting an operation. Adjacent receipts can
+belong to different builds.
 
 ```bash
+rch rabs operation list --cas-root "$cas"
+rch --json rabs operation list --cas-root "$cas" --limit 50 |
+  jq '.data | {older_receipts, listing_truncated, latest_observations}'
 rch --json rabs operation show "$operation_id" --cas-root "$cas"
 rch --json rabs operation show "$operation_id" --cas-root "$cas" --limit 256
 rch --json rabs action show "$action_key" --cas-root "$cas"
 ```
+
+`operation list` reads up to 4,096 receipts of all kinds in reverse append
+order. It works after a coordinator restart. The `rch.rabs-operation-list.v1`
+report gives the count of distinct operations in that window. Each entry
+in `latest_observations` contains the last appended event for one ID.
+Unknown fields stay empty even when an earlier event has a value.
+Use `operation show` for the event history.
+
+`older_receipts` means the store contains receipts outside the search
+window. They may include additional operations. `listing_truncated` means
+the display limit omitted known IDs within the window. The default is 20
+IDs and `--limit` accepts 1–256. An empty list leaves execution unknown.
+An exact ID can still be inspected outside the search window.
 
 `action show` uses the same read-only action inspector as `rch why action`.
 `operation show` returns admitted, decided and terminal observations in causal

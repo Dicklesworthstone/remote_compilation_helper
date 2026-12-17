@@ -39,6 +39,8 @@ pub const FRAGMENTATION_WINDOW_MAX_LIMIT: usize = 4_096;
 pub const OPERATION_RECEIPT_KIND: &str = "rabs-operation-event-v1";
 pub const OPERATION_RECEIPT_SCHEMA_VERSION: u32 = 1;
 pub const OPERATION_EVENT_MAX_LIMIT: usize = 256;
+/// Bound the work even on a busy store with no operation history.
+const OPERATION_RECEIPT_SCAN_LIMIT: usize = 4_096;
 const MAX_OPERATION_ID_BYTES: usize = 256;
 const MAX_OPERATION_CODE_BYTES: usize = 128;
 
@@ -181,6 +183,17 @@ pub fn try_record_operation_event(
 pub struct OperationEventInspection {
     pub seq: u64,
     pub record: OperationEventRecord,
+}
+
+/// One observation per distinct operation in the tail of the append-only
+/// receipt table. Sequence numbers are local to the observation source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationWindow {
+    pub schema_version: u32,
+    pub receipts_scanned: usize,
+    pub older_receipts: bool,
+    pub distinct_operations: usize,
+    pub latest: Vec<OperationEventInspection>,
 }
 
 /// A bounded set of current metadata linked by the returned event window.
@@ -627,6 +640,76 @@ pub fn record_operation_event(
     )
 }
 
+fn operation_event(
+    row: &Row<'_>,
+    operation_id: &str,
+) -> Result<OperationEventInspection, InspectionError> {
+    let seq = unsigned(row, 0, "operation event sequence")?;
+    let phase = text(row, 1, "operation event phase")?;
+    let record = decode_operation_event(&text(row, 2, "operation event payload")?)?;
+    if record.operation_id != operation_id || record.phase.as_str() != phase {
+        return Err(invalid(
+            "operation payload disagrees with its receipt identity",
+        ));
+    }
+    Ok(OperationEventInspection { seq, record })
+}
+
+/// Discover exact IDs even when the caller no longer has the daemon reply.
+/// Walk the table backwards in append order. Filtering by kind before LIMIT
+/// could walk the entire database on a legacy store. The extra row indicates
+/// older receipts of any kind, without claiming they include more operations.
+pub fn recent_operations(
+    database: &Path,
+    limit: usize,
+) -> Result<OperationWindow, InspectionError> {
+    if !(1..=OPERATION_EVENT_MAX_LIMIT).contains(&limit) {
+        return Err(InspectionError::InvalidOperationLimit);
+    }
+    with_snapshot(database, |transaction, schema_version| {
+        let mut statement = transaction.prepare(
+            "SELECT seq, CASE WHEN kind = ?1 THEN decision END, \
+             CASE WHEN kind = ?1 THEN reason END, CASE WHEN kind = ?1 THEN subject END, kind \
+             FROM decision_receipts ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let mut rows = statement.query(rusqlite::params![
+            OPERATION_RECEIPT_KIND,
+            OPERATION_RECEIPT_SCAN_LIMIT + 1
+        ])?;
+        let mut seen = BTreeSet::new();
+        let mut latest = Vec::with_capacity(limit);
+        let mut receipts_scanned = 0;
+        let mut older_receipts = false;
+        while let Some(row) = rows.next()? {
+            if receipts_scanned == OPERATION_RECEIPT_SCAN_LIMIT {
+                older_receipts = true;
+                break;
+            }
+            receipts_scanned += 1;
+            let kind = text(row, 4, "receipt kind")?;
+            if kind != OPERATION_RECEIPT_KIND {
+                if kind.starts_with("rabs-operation-event-v") {
+                    return Err(invalid("operation has an unsupported receipt kind"));
+                }
+                continue;
+            }
+            let id = text(row, 3, "operation ID")?;
+            // Validate even duplicates and rows omitted from the display.
+            let event = operation_event(row, &id)?;
+            if seen.insert(id) && latest.len() < limit {
+                latest.push(event);
+            }
+        }
+        Ok(OperationWindow {
+            schema_version,
+            receipts_scanned,
+            older_receipts,
+            distinct_operations: seen.len(),
+            latest,
+        })
+    })
+}
+
 /// Inspect one exact daemon-assigned operation ID in an existing local store.
 /// The first `limit` events are returned in sequence order. Current linked
 /// metadata refers only to that event window and is not event-time evidence.
@@ -703,21 +786,14 @@ fn inspect_operation_snapshot(
     let mut action_keys = BTreeSet::new();
     let mut object_keys = BTreeSet::new();
     while let Some(row) = rows.next()? {
-        let seq = unsigned(row, 0, "operation event sequence")?;
-        let phase = text(row, 1, "operation event phase")?;
-        let record = decode_operation_event(&text(row, 2, "operation event payload")?)?;
-        if record.operation_id != operation_id || record.phase.as_str() != phase {
-            return Err(invalid(
-                "operation payload disagrees with its receipt identity",
-            ));
-        }
-        if let Some(key) = &record.action_key {
+        let event = operation_event(row, operation_id)?;
+        if let Some(key) = &event.record.action_key {
             action_keys.insert(key.clone());
         }
-        if let Some(key) = &record.manifest_key {
+        if let Some(key) = &event.record.manifest_key {
             object_keys.insert(key.clone());
         }
-        events.push(OperationEventInspection { seq, record });
+        events.push(event);
     }
     let current_actions = inspect_operation_links(action_keys, |key| {
         inspect_snapshot(transaction, key, schema_version)
@@ -1678,6 +1754,10 @@ mod tests {
             .unwrap();
         let path = directory.path().join("meta.sqlite");
         let before = std::fs::read(&path).unwrap();
+        let empty = recent_operations(&path, 1).unwrap();
+        assert!(empty.latest.is_empty());
+        assert_eq!(empty.receipts_scanned, 0);
+        assert!(!empty.older_receipts);
         for id in ["unknown-operation".to_owned(), "12".repeat(16)] {
             let unknown = inspect_operation(&path, &id, 1).unwrap();
             assert!(!unknown.observed);
@@ -1696,12 +1776,80 @@ mod tests {
         ));
         for limit in [0, OPERATION_EVENT_MAX_LIMIT + 1, usize::MAX] {
             assert!(matches!(
+                recent_operations(&absent, limit),
+                Err(InspectionError::InvalidOperationLimit)
+            ));
+            assert!(matches!(
                 inspect_operation(&absent, "valid-id", limit),
                 Err(InspectionError::InvalidOperationLimit)
             ));
         }
         assert!(inspect_operation(&absent, "valid-id", 1).is_err());
+        assert!(recent_operations(&absent, 1).is_err());
         assert!(!absent.exists());
+    }
+
+    #[test]
+    fn recent_operations_use_append_order_and_never_fill_gaps_from_another_event() {
+        let (directory, writer) = database();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        let mut first = OperationEventRecord::new("authority:1:9", OperationPhase::Admitted);
+        first.build_id = Some("build-7".into());
+        let second = OperationEventRecord::new("authority:2:1", OperationPhase::Admitted);
+        let last = OperationEventRecord::new("authority:1:9", OperationPhase::Terminal);
+        insert_operation_event(&writer, 90, &first);
+        insert_operation_event(&writer, 1, &second);
+        insert_operation_event(&writer, 91, &last);
+        let path = directory.path().join("meta.sqlite");
+        let clipped = recent_operations(&path, 1).unwrap();
+        assert_eq!(clipped.receipts_scanned, 3);
+        assert_eq!(clipped.distinct_operations, 2);
+        assert!(!clipped.older_receipts);
+        assert_eq!(clipped.latest.len(), 1);
+        assert_eq!(clipped.latest[0].record, last);
+        let third = OperationEventRecord::new("authority:2:2", OperationPhase::Decided);
+        insert_operation_event(&writer, 2, &third);
+        let all = recent_operations(&path, OPERATION_EVENT_MAX_LIMIT).unwrap();
+        assert_eq!(all.receipts_scanned, 4);
+        assert_eq!(all.distinct_operations, 3);
+        assert_eq!(
+            all.latest
+                .into_iter()
+                .map(|event| event.record)
+                .collect::<Vec<_>>(),
+            [third, last, second]
+        );
+    }
+
+    #[test]
+    fn recent_operations_limit_all_receipts_before_filtering_by_kind() {
+        let (directory, writer) = database();
+        let path = directory.path().join("meta.sqlite");
+        let event = OperationEventRecord::new("authority:1:1", OperationPhase::Terminal);
+        insert_operation_event(&writer, 1, &event);
+        writer.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO decision_receipts SELECT 'other', 'subject', i, 'decision', 'detail' FROM n",
+            [OPERATION_RECEIPT_SCAN_LIMIT - 1],
+        ).unwrap();
+        let edge = recent_operations(&path, 1).unwrap();
+        assert!(!edge.older_receipts);
+        assert_eq!(edge.receipts_scanned, OPERATION_RECEIPT_SCAN_LIMIT);
+        assert_eq!(edge.latest[0].record, event);
+        writer.execute(
+            "INSERT INTO decision_receipts VALUES ('other', 'subject', 0, 'decision', zeroblob(8192))",
+            [],
+        ).unwrap();
+        let outside = recent_operations(&path, 1).unwrap();
+        assert!(outside.older_receipts);
+        assert_eq!(outside.receipts_scanned, OPERATION_RECEIPT_SCAN_LIMIT);
+        assert_eq!(outside.distinct_operations, 0);
+        assert!(outside.latest.is_empty());
+        assert!(
+            inspect_operation(&path, &event.operation_id, 1)
+                .unwrap()
+                .observed
+        );
     }
 
     #[test]
@@ -1926,6 +2074,9 @@ mod tests {
                     params![OPERATION_RECEIPT_KIND, operation_id, phase, payload],
                 )
                 .unwrap();
+            let newer = OperationEventRecord::new("authority:1:5", OperationPhase::Admitted);
+            insert_operation_event(&connection, 2, &newer);
+            assert!(recent_operations(&directory.path().join("meta.sqlite"), 1).is_err());
             assert!(
                 inspect_operation(&directory.path().join("meta.sqlite"), operation_id, 1).is_err()
             );
@@ -1955,6 +2106,7 @@ mod tests {
                     ],
                 )
                 .unwrap();
+            assert!(recent_operations(&directory.path().join("meta.sqlite"), 1).is_err());
             assert!(
                 inspect_operation(&directory.path().join("meta.sqlite"), operation_id, 1).is_err()
             );

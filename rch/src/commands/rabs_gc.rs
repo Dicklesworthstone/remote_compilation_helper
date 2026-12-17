@@ -2262,6 +2262,40 @@ struct JsonOperationEvent {
     materialization_succeeded: Option<bool>,
 }
 
+impl From<rabs_cas::action_inspection::OperationEventInspection> for JsonOperationEvent {
+    fn from(event: rabs_cas::action_inspection::OperationEventInspection) -> Self {
+        let record = event.record;
+        Self {
+            seq: event.seq,
+            schema_version: record.schema_version,
+            operation_id: record.operation_id,
+            phase: record.phase.as_str(),
+            request_id: record.request_id,
+            build_id: record.build_id,
+            action_key: record.action_key,
+            manifest_key: record.manifest_key,
+            worker_id: record.worker_id,
+            outcome: record.outcome,
+            reason_code: record.reason_code,
+            scheduler_wait_us: record.scheduler_wait_us,
+            compiler_skip_authorized: record.compiler_skip_authorized,
+            materialization_succeeded: record.materialization_succeeded,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct JsonOperationList {
+    schema: &'static str,
+    metadata_path: String,
+    schema_version: u32,
+    receipts_scanned: usize,
+    older_receipts: bool,
+    distinct_operations: usize,
+    listing_truncated: bool,
+    latest_observations: Vec<JsonOperationEvent>,
+}
+
 #[derive(Debug, Serialize)]
 struct JsonOperationLocation {
     store_path: String,
@@ -2310,29 +2344,7 @@ fn operation_receipt(root: &Path, id: &str, limit: usize) -> anyhow::Result<Json
         event_window: "earliest-recorded-events",
         link_scope: "exact-references-in-returned-events",
         serving_authorization_evaluated: false,
-        events: inspection
-            .events
-            .into_iter()
-            .map(|event| {
-                let record = event.record;
-                JsonOperationEvent {
-                    seq: event.seq,
-                    schema_version: record.schema_version,
-                    operation_id: record.operation_id,
-                    phase: record.phase.as_str(),
-                    request_id: record.request_id,
-                    build_id: record.build_id,
-                    action_key: record.action_key,
-                    manifest_key: record.manifest_key,
-                    worker_id: record.worker_id,
-                    outcome: record.outcome,
-                    reason_code: record.reason_code,
-                    scheduler_wait_us: record.scheduler_wait_us,
-                    compiler_skip_authorized: record.compiler_skip_authorized,
-                    materialization_succeeded: record.materialization_succeeded,
-                }
-            })
-            .collect(),
+        events: inspection.events.into_iter().map(Into::into).collect(),
         current_actions: JsonOperationLinks {
             total: inspection.current_actions.total,
             truncated: inspection.current_actions.truncated,
@@ -2380,15 +2392,76 @@ fn operation_receipt(root: &Path, id: &str, limit: usize) -> anyhow::Result<Json
     })
 }
 
-/// Inspect one admitted request without creating or changing its store.
+fn list_operations(root: &Path, limit: usize, ctx: &OutputContext) -> anyhow::Result<()> {
+    use std::fmt::Write as _;
+    let database = root.join("meta.sqlite");
+    let window = rabs_cas::action_inspection::recent_operations(&database, limit)?;
+    let list = JsonOperationList {
+        schema: "rch.rabs-operation-list.v1",
+        metadata_path: database.display().to_string(),
+        schema_version: window.schema_version,
+        receipts_scanned: window.receipts_scanned,
+        older_receipts: window.older_receipts,
+        distinct_operations: window.distinct_operations,
+        listing_truncated: window.latest.len() < window.distinct_operations,
+        latest_observations: window.latest.into_iter().map(Into::into).collect(),
+    };
+    if ctx.is_json() || ctx.is_toon() {
+        ctx.json(&ApiResponse::ok("rabs operation list", &list))?;
+        return Ok(());
+    }
+    let mut report = format!(
+        "Latest recorded observations, newest receipt first. Showing {}/{} operations in {} receipts.\n",
+        list.latest_observations.len(),
+        list.distinct_operations,
+        list.receipts_scanned
+    );
+    if list.older_receipts {
+        writeln!(report, "Older receipts were outside the search window.")?;
+    }
+    if list.listing_truncated {
+        writeln!(
+            report,
+            "Additional IDs in this window were omitted by --limit."
+        )?;
+    }
+    if list.latest_observations.is_empty() {
+        report.push_str("No operation IDs in this window. Execution is unknown.");
+    } else {
+        for event in &list.latest_observations {
+            writeln!(
+                report,
+                "{}  {} outcome={} build={} worker={} action={}",
+                event.operation_id,
+                event.phase,
+                event.outcome.as_deref().unwrap_or("unknown"),
+                event.build_id.as_deref().unwrap_or("unknown"),
+                event.worker_id.as_deref().unwrap_or("unknown"),
+                event.action_key.as_deref().unwrap_or("unknown"),
+            )?;
+        }
+        report.push_str("Inspect an exact ID with rch rabs operation show ID on the same store.");
+    }
+    ctx.write_document(&report)?;
+    Ok(())
+}
+
+/// Inspect admitted requests without creating or changing their store.
 pub fn run_operation(action: OperationAction, ctx: &OutputContext) -> anyhow::Result<()> {
-    let OperationAction::Show {
-        id,
-        cas_root,
-        limit,
-    } = action;
-    let root = resolve_cas_root(cas_root.as_deref())?;
-    let receipt = operation_receipt(&root, &id, limit as usize)?;
+    let receipt = match action {
+        OperationAction::List { cas_root, limit } => {
+            let root = resolve_cas_root(cas_root.as_deref())?;
+            return list_operations(&root, limit as usize, ctx);
+        }
+        OperationAction::Show {
+            id,
+            cas_root,
+            limit,
+        } => {
+            let root = resolve_cas_root(cas_root.as_deref())?;
+            operation_receipt(&root, &id, limit as usize)?
+        }
+    };
     if ctx.is_json() || ctx.is_toon() {
         ctx.json(&ApiResponse::ok("rabs operation show", &receipt))?;
     } else {
@@ -3103,9 +3176,18 @@ pub enum ActionAction {
     },
 }
 
-/// Read-only history of one admitted compiler request.
+/// Read-only history of admitted compiler requests.
 #[derive(Debug, Subcommand)]
 pub enum OperationAction {
+    /// Find operation IDs in the last 4096 durable receipts, newest first
+    List {
+        /// Existing CAS root directory
+        #[arg(long, value_name = "DIR")]
+        cas_root: Option<PathBuf>,
+        /// Maximum distinct IDs to display from this window
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=256))]
+        limit: u32,
+    },
     /// Show durable request events and their exact action/object references
     Show {
         /// Exact operation_id returned by the edge daemon
@@ -3675,6 +3757,34 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    async fn assert_operation_toon(root: &Path, args: &[&str], expected: &serde_json::Value) {
+        // tru returns f64 for every number. These fixtures contain only small
+        // unsigned integers, so require exact, lossless equality for all fields.
+        fn expected_numbers(value: &mut serde_json::Value) {
+            use serde_json::Value;
+            match value {
+                Value::Number(number) => {
+                    let exact = u32::try_from(number.as_u64().unwrap()).unwrap();
+                    *value = Value::from(f64::from(exact));
+                }
+                Value::Array(values) => values.iter_mut().for_each(expected_numbers),
+                Value::Object(map) => map.values_mut().for_each(expected_numbers),
+                _ => {}
+            }
+        }
+        let toon = invoke_rabs_output(root, args, Some(crate::ui::context::OutputFormat::Toon))
+            .await
+            .unwrap();
+        let decoded: serde_json::Value =
+            serde_json::from_str(&toon_rust::toon_to_json(&toon).unwrap()).unwrap();
+        assert_eq!(decoded["command"], expected["command"]);
+        assert_eq!(decoded["success"], true);
+        let mut data = expected["data"].clone();
+        expected_numbers(&mut data);
+        assert_eq!(decoded["data"], data);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "current_thread")]
     async fn operation_show_dispatch_preserves_history_unknowns_and_read_only_store() {
         use rabs_cas::action_inspection::{
@@ -3691,6 +3801,8 @@ mod tests {
         admitted.build_id = Some("build-7".to_owned());
         admitted.request_id = Some("request-42".to_owned());
         record_operation_event(&mut store, 1, &admitted).unwrap();
+        let other = OperationEventRecord::new("edge-request:other:1", OperationPhase::Admitted);
+        record_operation_event(&mut store, 90, &other).unwrap();
         let manifest = digest(81);
         let child = digest(82);
         let manifest_key = rabs_cas::metadata_store::digest_key(&manifest);
@@ -3719,7 +3831,36 @@ mod tests {
         };
         let before_names = names();
 
-        let shown = invoke_rabs(root, &["operation", "show", id]).await.unwrap();
+        let list_args = ["operation", "list", "--limit", "1"];
+        let list = invoke_rabs(root, &list_args).await.unwrap();
+        assert_eq!(list["command"], "rabs operation list");
+        assert_eq!(list["data"]["schema"], "rch.rabs-operation-list.v1");
+        assert_eq!(list["data"]["distinct_operations"], 2);
+        assert_eq!(list["data"]["older_receipts"], false);
+        assert_eq!(list["data"]["listing_truncated"], true);
+        let entries = list["data"]["latest_observations"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let discovered = entries[0]["operation_id"].as_str().unwrap();
+        assert_eq!(discovered, id);
+        assert_eq!(entries[0]["phase"], "terminal");
+        assert_eq!(entries[0]["action_key"], key);
+        assert_eq!(entries[0]["build_id"], serde_json::Value::Null);
+        assert_operation_toon(root, &list_args, &list).await;
+        let plain_list = invoke_rabs_output(root, &list_args, None).await.unwrap();
+        assert!(plain_list.contains("edge-request:authority:7  terminal outcome=serve-failed"));
+        assert!(plain_list.contains("omitted by --limit"));
+        assert!(!plain_list.contains(&other.operation_id));
+        for invalid in ["0", "257"] {
+            assert!(
+                invoke_rabs(root, &["operation", "list", "--limit", invalid])
+                    .await
+                    .is_err()
+            );
+        }
+        let shown = invoke_rabs(root, &["operation", "show", discovered])
+            .await
+            .unwrap();
+        assert_eq!(shown["data"]["events"][1], entries[0]);
         assert_eq!(shown["command"], "rabs operation show");
         assert_eq!(shown["data"]["schema"], "rch.rabs-operation.v1");
         assert_eq!(shown["data"]["total_events"], 2);
@@ -3749,19 +3890,7 @@ mod tests {
         );
         assert_eq!(object["children"]["items"][0], child_key);
         let args = ["operation", "show", id];
-        let toon = invoke_rabs_output(root, &args, Some(crate::ui::context::OutputFormat::Toon))
-            .await
-            .unwrap();
-        let decoded: serde_json::Value =
-            serde_json::from_str(&toon_rust::toon_to_json(&toon).unwrap()).unwrap();
-        for field in [
-            "operation_id",
-            "events",
-            "current_objects",
-            "events_truncated",
-        ] {
-            assert_eq!(decoded["data"][field], shown["data"][field], "{field}");
-        }
+        assert_operation_toon(root, &args, &shown).await;
         let plain = invoke_rabs_output(root, &args, None).await.unwrap();
         for fact in [
             "request=request-42 build=build-7 worker=unknown",
@@ -3793,26 +3922,30 @@ mod tests {
             .unwrap();
         assert_eq!(unknown["data"]["observed"], false);
         assert_eq!(unknown["data"]["total_events"], 0);
-        let (output, closed) = std::os::unix::net::UnixStream::pair().unwrap();
-        drop(closed);
-        let ctx = OutputContext::with_writers(
-            crate::ui::context::OutputConfig {
-                force_mode: Some(crate::ui::context::OutputMode::Plain),
-                ..Default::default()
-            },
-            crate::ui::OutputWriter::new(output, false),
-            crate::ui::writer::SharedOutputBuffer::new().as_writer(false),
-        );
-        let error = run_operation(
+        for action in [
             OperationAction::Show {
                 id: id.into(),
                 cas_root: Some(root.into()),
                 limit: 64,
             },
-            &ctx,
-        )
-        .unwrap_err();
-        assert!(crate::output_delivery_failed(&error));
+            OperationAction::List {
+                cas_root: Some(root.into()),
+                limit: 20,
+            },
+        ] {
+            let (output, closed) = std::os::unix::net::UnixStream::pair().unwrap();
+            drop(closed);
+            let ctx = OutputContext::with_writers(
+                crate::ui::context::OutputConfig {
+                    force_mode: Some(crate::ui::context::OutputMode::Plain),
+                    ..Default::default()
+                },
+                crate::ui::OutputWriter::new(output, false),
+                crate::ui::writer::SharedOutputBuffer::new().as_writer(false),
+            );
+            let error = run_operation(action, &ctx).unwrap_err();
+            assert!(crate::output_delivery_failed(&error));
+        }
         let action = invoke_rabs(root, &["action", "show", &key]).await.unwrap();
         assert_eq!(action["command"], "rabs action show");
         assert_eq!(action["data"]["action_key"], key);
