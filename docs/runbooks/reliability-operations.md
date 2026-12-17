@@ -999,22 +999,19 @@ rch status --json | jq '.data.daemon.workers[] | select(.pressure_state == "crit
 ssh <user>@<host> 'df -h / /tmp'
 ```
 
-**Remediation:** reclaim safely. The daemon's stale-target reaper removes only
-idle remote dirs (active builds are always kept); local staging trees are reaped
-via `rch cache clean`, which is **dry-run by default**:
+**Remediation** — Preview idle local staging trees and remote build targets.
+Review the listed paths and get approval before applying either cleanup.
 ```bash
 rch cache clean --older 1h                 # preview reclaimable local staging trees
 rch cache clean --older 1h --execute       # reclaim idle trees
-# Reclaim incremental build state without nuking a whole target tree:
-ssh <user>@<host> 'cargo clean --manifest-path /tmp/rch/<project>/Cargo.toml'
-# Manual removal is a last resort — verify the candidate is inactive FIRST:
-ssh <user>@<host> 'sudo lsof +D /tmp/rch_target_<name>'   # empty ⇒ inactive
-ssh <user>@<host> 'rm -rf /tmp/rch_target_<name>'         # only if lsof was empty
+rch gc --dry-run --workers <worker-id> --json
+rch gc --apply --workers <worker-id> --json
 ```
 
-**Risk:** Reclaim removes cached build artifacts; subsequent builds are slower
-until caches rebuild. Blind `rm -rf` of an active dir can corrupt a live build —
-hence the lsof guard and active-build-protected reaper.
+**Risk** — Reclaiming cached artifacts slows subsequent builds. A successful
+`lsof` listing can omit another user's open files. If a Linux worker reports
+`gates.open_descriptors` as false, [check its process reader](worker-recovery.md#abandoned-gc-claims-on-non-root-linux-workers)
+before retrying. Preserve active or retained directories.
 
 ### Repo Convergence Failed
 

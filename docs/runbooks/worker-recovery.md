@@ -116,14 +116,13 @@ rch cache clean --older 1h                 # DRY-RUN: shows reclaimable local st
 rch cache clean --older 1h --execute       # actually reclaim (idle trees only)
 rch doctor --reliability --scope pressure  # disk-pressure diagnosis for the fleet
 ```
-Remote worker target dirs are reaped automatically by the daemon's
-**stale-target reaper**, which only removes dirs idle past the threshold
-(active builds touch their dir continuously and are always kept). If you must
-clean a worker dir by hand, verify it is inactive first and only then remove it:
+The daemon reaps idle remote targets. To inspect a specific worker, review
+the proposed paths and each directory's `open_handles` and `live_process`.
+An empty `lsof` listing can miss builds owned by another user.
 ```bash
-ssh worker "sudo lsof +D /tmp/rch_target_<name>"   # empty output ⇒ inactive
-# only if empty, and with operator intent:
-ssh worker "rm -rf /tmp/rch_target_<name>"
+rch gc --dry-run --workers <worker-id> --json
+# Only after reviewing the scope and obtaining approval for collection
+rch gc --apply --workers <worker-id> --json
 ```
 
 **Memory exhausted / runaway builds** — cancel through RCH so cleanup is tracked,
@@ -374,6 +373,18 @@ pass and its absence from the dispatcher queue does not prove remote termination
 
 A worker can retire an abandoned claim only after checking every process's working directory, root, open descriptors and command line. `incomplete-handles` means the claim remains in place. On Linux, an ordinary login often cannot inspect descriptors held by other users, including root.
 
+Target GC, local staging cleanup and upload scratch pruning also need reliable
+process visibility. On Linux they use the system reader below when present.
+Without it, the worker's native census must succeed. A denied read, a broken
+reader link or a failed snapshot leaves the handle check unavailable.
+Run these checks as the worker login on a host **without** the system reader.
+The first must print `rch-wkr proc-references v1` and both must exit zero.
+
+```sh
+rch-wkr control-capture proc-references-probe
+rch-wkr control-capture proc-references >/dev/null
+```
+
 For workers that need this census, an administrator can build the optional reader from the same revision as the worker:
 
 ```sh
@@ -391,7 +402,7 @@ getcap /usr/local/libexec/rch/gc-proc-references-v1
 
 Grant these capabilities only to this single-purpose reader. It accepts no arguments, reads procfs, and streams paths to the existing unprivileged snapshot writer. The ordinary worker controls claim retirement. Reapply and verify the file capabilities when replacing the reader. Filesystems that disable file capabilities, restricted procfs mounts, and security policies can still deny the census.
 
-As the worker login, run `/usr/local/libexec/rch/gc-proc-references-v1 >/dev/null` and check its exit status. Then use `rch gc --dry-run --workers <worker-id> --json` from the dispatcher to verify the claims report. An installed reader that fails, times out, or produces an empty snapshot leaves claims held.
+As the worker login, run `/usr/local/libexec/rch/gc-proc-references-v1 >/dev/null` and check its exit status. Then use `rch gc --dry-run --workers <worker-id> --json` from the dispatcher to verify the claims report and confirm `gates.open_descriptors` and `gates.processes` are true. Check each candidate separately for active use. An installed reader that fails, times out, or produces an empty snapshot leaves claims held.
 
 ### Inspecting Windows build and Cargo caches
 
@@ -455,7 +466,7 @@ rch workers probe --all                    # breakers self-heal; no manual reset
 
 ```bash
 rch cache clean --older 1h --execute       # reclaim idle local staging trees
-# remote: the stale-target reaper handles idle dirs; for manual cleanup, lsof-guard first (see §4)
+rch gc --dry-run --workers <worker-id> --json
 ssh worker "df -h / /tmp"
 rch fleet verify --worker <worker-id>
 ```

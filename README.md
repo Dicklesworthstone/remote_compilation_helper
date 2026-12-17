@@ -718,6 +718,12 @@ preserves `~/.cache/rch`, `~/Library/Caches/rch`, the configured XDG cache
 for RCH and RABS state. The latter includes the CAS and prepared operations.
 Use `rch gc` to preview managed build targets before applying a fleet cleanup.
 
+On Linux, check each worker's `gates.open_descriptors` in the JSON preview.
+If it is false, RCH could not verify which files are open. A successful
+`lsof` listing can omit other users' builds. Check the worker's
+[process reader](docs/runbooks/worker-recovery.md#abandoned-gc-claims-on-non-root-linux-workers)
+before retrying. This check also protects local staging and upload scratch.
+
 On an updated Unix worker, `rch-wkr cleanup [--max-age-hours 168] PATH...`
 collects the named absolute target or Cargo cache directories immediately
 after checking age, active use, retention and ownership. Each per-job target

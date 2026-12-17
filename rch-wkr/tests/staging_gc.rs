@@ -175,6 +175,58 @@ fn scratch_prune_refuses_stamp_aliases_shared_state_and_other_directory_names() 
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn scratch_prune_protects_a_live_descriptor_even_when_lsof_would_miss_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let scratch = root.path().join(".rch-tmp");
+    fs::create_dir(&scratch).unwrap();
+    let live = scratch.join("active transfer");
+    let idle = scratch.join("idle transfer");
+    for path in [&live, &idle] {
+        fs::write(path, b"still needed").unwrap();
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let guard = fs::File::open(&live).unwrap();
+    // A partial listing can include the worker's own open directory and
+    // still omit the test process's live artifact.
+    let lsof = root.path().join("lsof");
+    fs::write(
+        &lsof,
+        b"#!/bin/sh\necho invoked >> \"$HOME/attempts\"\nprintf 'p1\\000\\nn%s\\000\\n' \"$HOME/.rch-tmp\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&lsof, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+        .args(["prune-scratch", "--"])
+        .arg(&scratch)
+        .env("HOME", root.path())
+        .env("PATH", root.path())
+        .env("RABS_STATE_DIR", root.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(!root.path().join("attempts").exists(), "{output:?}");
+    assert!(scratch.join(".rch-prune-stamp").is_file(), "{output:?}");
+    assert_eq!(
+        live.metadata().unwrap().ino(),
+        guard.metadata().unwrap().ino()
+    );
+    assert_eq!(fs::read(&live).unwrap(), b"still needed");
+    if output.status.success() {
+        assert!(!idle.exists(), "{output:?}");
+    } else {
+        // A login without cross-user visibility must retain both entries.
+        assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_SCRATCH_PRUNE_REFUSED"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_CONTROL_CAPTURE_REFUSED"));
+        assert_eq!(fs::read(idle).unwrap(), b"still needed");
+    }
+}
+
 #[test]
 fn cleanup_never_infers_disposable_hashes_from_shared_cache_layout() {
     let root = tempfile::tempdir().unwrap();

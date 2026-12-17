@@ -347,13 +347,17 @@ mod native {
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         let helper = Path::new("/usr/local/libexec/rch/gc-proc-references-v1");
-        let lsof = if cfg!(target_os = "linux") && helper.try_exists()? {
-            capture.arg(helper);
-            false
-        } else if cfg!(target_os = "linux") && rustix::process::geteuid().is_root() {
-            capture
-                .arg(&worker)
-                .args(["control-capture", "proc-references"]);
+        let lsof = if cfg!(target_os = "linux") {
+            // A successful unprivileged lsof can include our own descriptor
+            // while omitting every root-owned build. Match the GC gate even
+            // when the system reader is a dangling symlink (bd-2cdie).
+            match helper.symlink_metadata() {
+                Ok(_) => capture.arg(helper),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => capture
+                    .arg(&worker)
+                    .args(["control-capture", "proc-references"]),
+                Err(e) => return Err(e.into()),
+            };
             false
         } else {
             capture.args(["lsof", "-w", "-n", "-P", "-F0n"]);

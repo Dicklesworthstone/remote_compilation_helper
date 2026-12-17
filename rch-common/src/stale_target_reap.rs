@@ -829,8 +829,38 @@ __gc_capture() {
   # The supervising shell retains its metadata flock. Inventory producers
   # must not inherit that witness and keep the registry locked after it exits.
   "$__gc_snapshot_worker" control-capture snapshot 30000 "$@" 8>&-
+};
+__gc_linux_references() {
+  [ -d /proc/self/fd ] || return 1
+  # Never downgrade a failed or dangling system reader. An ordinary login
+  # can get a successful lsof listing that omits every other user's files.
+  if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ] || [ -L /usr/local/libexec/rch/gc-proc-references-v1 ]; then
+    __gc_capture "$1" /usr/local/libexec/rch/gc-proc-references-v1 && [ -s "$1" ] || return 1
+    __hsrc=reader
+  elif rch_wkr_locate && __proc_version=$("$RCH_WKR" control-capture proc-references-probe 8>&- 2>/dev/null) &&
+    [ "$__proc_version" = 'rch-wkr proc-references v1' ]; then
+    __gc_capture "$1" "$RCH_WKR" control-capture proc-references && [ -s "$1" ] || return 1
+    __hsrc=proc
+  elif [ "$2" = claims ]; then
+    # Preserve the older claim-recovery protocol during a rolling upgrade.
+    __gc_capture "$1" find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 -printf '%l\n' && [ -s "$1" ] || return 1
+  else
+    printf '%s\n' 'RCH_GC_CENSUS_UNAVAILABLE: deploy rch-wkr with proc-references v1' >&2
+    return 1
+  fi
 }; "#
 );
+
+const GC_HANDLE_SNAPSHOT: &str = r#"
+__held=""; __held_ok=0; __hsrc=none;
+if __held=$(rch_gc_mktemp); then
+  if [ -d /proc/self/fd ]; then
+    if __gc_linux_references "$__held" targets; then __held_ok=1; fi
+  elif __gc_os=$(uname -s 2>/dev/null) && [ "$__gc_os" = Darwin ] &&
+    __gc_capture "$__held" lsof -w -n -P -F n && [ -s "$__held" ]; then
+    __hsrc=lsof; __held_ok=1
+  fi
+fi; "#;
 
 /// Shell fragment that builds the two GATE SNAPSHOTS every collection of a
 /// pooled/cache dir is required to clear, plus the `__gc_gates_ok` helper that
@@ -840,14 +870,12 @@ __gc_capture() {
 /// `lsof +D` walks the whole tree, and a warm pool holds millions of inodes):
 ///
 /// * `$__held` — every path currently open anywhere on the worker: each
-///   process's cwd plus every open file descriptor. An installed census
+///   process's cwd, root and open file descriptors. An installed census
 ///   reader (`/usr/local/libexec/rch/gc-proc-references-v1`, file
 ///   capabilities on non-root workers) is the only source when present, since
-///   it alone sees other users' processes; a failed reader is unknown, never
-///   a fallback (bd-2cdie). Otherwise read straight from
-///   `/proc/<pid>/{cwd,fd}` with one GNU `find -printf '%l'` (no fork per
-///   pid); if `/proc` is unusable it falls back to a single system-wide
-///   `lsof -F n`. `$__held_ok` is 1 only when a snapshot was actually
+///   it can see other users' processes. Without it Linux requires the native
+///   worker census, which refuses hidden or unreadable processes (bd-2cdie).
+///   Only macOS uses `lsof -F n`. `$__held_ok` is 1 only when a snapshot was actually
 ///   produced by a successful command and checked writer. Raw lsof records
 ///   are filtered during matching, after capture has proved completion.
 /// * `$__proc` — every process's full command line (`ps -ww -eo args=`), so a
@@ -869,24 +897,7 @@ __gc_capture() {
 /// later read is unknown, never evidence that a directory is free.
 fn gate_snapshot_fragment() -> String {
     let snapshots = concat!(
-        "__held=\"\"; __held_ok=0; __hsrc=none; __proc=\"\"; __proc_ok=0; ",
-        "if __held=$(rch_gc_mktemp); then ",
-        // An installed census reader sees every process; a non-root `find`
-        // fails on root's /proc entries and lsof silently omits them
-        // (bd-2cdie). Like the claims census, never downgrade a failed
-        // reader to a partial listing.
-        "  if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then ",
-        "    if [ -d /proc/self/fd ] && ",
-        "      __gc_capture \"$__held\" /usr/local/libexec/rch/gc-proc-references-v1 && ",
-        "      [ -s \"$__held\" ]; then __hsrc=reader; __held_ok=1; fi; ",
-        "  elif [ -d /proc/self/fd ] && ",
-        "    __gc_capture \"$__held\" find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -printf '%l\\n' && ",
-        "    [ -s \"$__held\" ]; then __hsrc=proc; __held_ok=1; ",
-        "  elif command -v lsof >/dev/null 2>&1 && ",
-        "    __gc_capture \"$__held\" lsof -w -n -P -F n && ",
-        "    [ -s \"$__held\" ]; then __hsrc=lsof; __held_ok=1; ",
-        "  fi; ",
-        "fi; ",
+        "__proc=\"\"; __proc_ok=0; ",
         // The sweep's OWN process chain is excluded from the command-line
         // snapshot. `collect_paths_command` embeds the paths it is about to
         // remove into the script, so the shell running it has every one of
@@ -931,7 +942,7 @@ fn gate_snapshot_fragment() -> String {
         "printf 'RCH_GC_GATES handles=%s handles_source=%s procs=%s\\n' \"$__held_ok\" \"$__hsrc\" \"$__proc_ok\"; ",
     );
     format!(
-        "{}{GC_SNAPSHOT_CAPTURE}{snapshots}",
+        "{}{GC_SNAPSHOT_CAPTURE}{GC_HANDLE_SNAPSHOT}{snapshots}",
         crate::recovery_reserve::GC_SHELL_HELPERS,
     )
 }
@@ -2626,21 +2637,9 @@ refs=$(rch_gc_mktemp) && args=$(rch_gc_mktemp) || exit 1;
 trap 'rm -f -- "$refs" "$args"' EXIT;
 # A nonempty prefix is not a complete inventory. Avoid pipelines that mask
 # producer errors and refuse retirement if either capture could be partial.
-# An operator may install the single-purpose census reader with file
-# capabilities on a non-root worker. Only this fixed system path is used.
-# The unprivileged snapshot writer still owns the file, deadline and flock boundary.
-if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then
-  __gc_capture "$refs" /usr/local/libexec/rch/gc-proc-references-v1 && __refs_ok=1 || __refs_ok=0;
-elif rch_wkr_locate && __proc_version=$("$RCH_WKR" control-capture proc-references-probe 8>&- 2>/dev/null) \
-  && [ "$__proc_version" = 'rch-wkr proc-references v1' ]; then
-  __gc_capture "$refs" "$RCH_WKR" control-capture proc-references && __refs_ok=1 || __refs_ok=0;
-else
-  # Older workers retain the checked producer. Never downgrade a failed native
-  # census or interpret a partial lsof listing as absence of other users' fds.
-  __gc_capture "$refs" find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 -printf '%l\n' \
-    && __refs_ok=1 || __refs_ok=0;
+if ! __gc_linux_references "$refs" claims; then
+  printf 'RCH_GC_CLAIMS incomplete-handles\n'; exit 0;
 fi;
-if [ "$__refs_ok" != 1 ] || [ ! -s "$refs" ]; then printf 'RCH_GC_CLAIMS incomplete-handles\n'; exit 0; fi;
 if __gc_capture "$args" ps -ww -eo pid=,args= && [ -s "$args" ]; then :;
 else printf 'RCH_GC_CLAIMS incomplete-processes\n'; exit 0; fi;
 printf 'RCH_GC_CLAIMS ok\n';
@@ -4274,23 +4273,21 @@ exit "$TEST_CYGPATH_STATUS"
         assert!(cmd.contains("[ \"$(__gc_procs \"$1\")\" = free ] || return 1"));
         assert!(cmd.contains("__held_ok\" -ne 1 ]; then printf unknown"));
         assert!(cmd.contains("__proc_ok\" -ne 1 ]; then printf unknown"));
-        // bd-2cdie: an installed census reader is the only handle source, and
-        // a failed one leaves the gate unknown instead of falling through to
-        // a find or lsof listing that cannot see other users' processes.
+        // The collector uses the same checked census as the preview. Only
+        // the claim-recovery protocol may request the legacy producer.
         let reader = cmd
-            .find("if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]; then")
+            .find("if [ -e /usr/local/libexec/rch/gc-proc-references-v1 ]")
             .expect("reader-first handle snapshot");
-        let find = cmd
-            .find("elif [ -d /proc/self/fd ] &&")
-            .expect("find fallback");
-        let lsof = cmd.find("lsof -w -n -P -F n").expect("lsof fallback");
-        assert!(reader < find && find < lsof);
-        assert!(cmd.contains("then __hsrc=reader; __held_ok=1; fi; "));
+        let native = cmd.find("proc-references-probe").expect("native probe");
+        let targets = cmd
+            .find("__gc_linux_references \"$__held\" targets")
+            .expect("target census");
+        let mac = cmd.find("[ \"$__gc_os\" = Darwin ]").expect("macOS gate");
+        let lsof = cmd.find("lsof -w -n -P -F n").expect("macOS listing");
+        assert!(reader < native && native < targets && targets < mac && mac < lsof);
     }
 
-    /// bd-2cdie, executed: where the census reader is installed (every
-    /// non-root Linux fleet worker but omarchy), the real gate takes its handle
-    /// snapshot from it rather than from a partial `find`/lsof listing.
+    /// Where the census reader is installed the real gate must use it.
     #[cfg(target_os = "linux")]
     #[test]
     fn gate_handle_snapshot_uses_the_installed_census_reader() {
@@ -4320,7 +4317,8 @@ exit "$TEST_CYGPATH_STATUS"
             assert_eq!(source, "reader", "{gates}");
             assert!(gates.contains("handles=1"), "{gates}");
         } else {
-            assert_ne!(source, "reader", "{gates}");
+            assert!(matches!(source, "proc" | "none"), "{gates}");
+            assert_eq!(source == "proc", gates.contains("handles=1"), "{gates}");
         }
     }
 
@@ -4765,7 +4763,7 @@ exit "$TEST_CYGPATH_STATUS"
     /// process holds a descriptor into reports `held` and survives `--apply`.
     ///
     /// Linux-only: the descriptor snapshot reads `/proc/<pid>/fd`, and the
-    /// `lsof` fallback would scan every open file on the host — fine on a
+    /// macOS `lsof` would scan every open file on the host — fine on a
     /// worker, not something to make a unit test wait for on a dev Mac.
     #[cfg(target_os = "linux")]
     #[test]

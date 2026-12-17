@@ -1155,19 +1155,30 @@ fn snapshot_replacement_during_capture_is_never_successful_evidence() {
 
 /// Feed real GC shell fragments through the native collector. Only the OS
 /// inventory producers are fixtures; snapshot writing and gate decisions use
-/// the product implementation, including the fallback from find to lsof.
+/// the product implementation. Forward the probes and the snapshot writer
+/// to the real binary. Only the proc-references payload is a fixture.
 fn gc_shell(fixture: &Fixture, producers: &str) -> Command {
     use std::os::unix::fs::PermissionsExt as _;
 
     let bin = fixture.directory.path().join("producers");
     std::fs::create_dir(&bin).unwrap();
-    for name in ["find", "lsof", "ps"] {
+    let worker = bin.join("rch-wkr");
+    std::fs::write(
+        &worker,
+        b"#!/bin/sh\n\
+          if [ \"$*\" = 'control-capture proc-references' ]; then exec references \"$@\"; fi\n\
+          exec \"$RCH_TEST_REAL_WORKER\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["find", "references", "lsof", "ps"] {
         let executable = bin.join(name);
         std::fs::write(
             &executable,
             format!(
                 "#!/bin/sh\n\
                  find() {{ printf '/unrelated/file\\n'; }}\n\
+                 references() {{ printf '/unrelated/file\\n'; }}\n\
                  lsof() {{ printf 'p999999\\nn/unrelated/file\\n'; }}\n\
                  ps() {{ if [ \"$1\" = -o ]; then printf '1\\n'; else printf '999999 unrelated\\n'; fi; }}\n\
                  {producers}\n{name} \"$@\"\n"
@@ -1180,7 +1191,8 @@ fn gc_shell(fixture: &Fixture, producers: &str) -> Command {
     command
         .env_clear()
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .env("RCH_WKR_BIN", WORKER)
+        .env("RCH_WKR_BIN", worker)
+        .env("RCH_TEST_REAL_WORKER", WORKER)
         .env("TMPDIR", fixture.directory.path())
         .env("RCH_GC_SCRATCH", fixture.directory.path())
         .env("TOKIO_WORKER_THREADS", "0");
@@ -1210,8 +1222,11 @@ fn gc_gate_script(setup: &str, after_capture: &str) -> String {
 
 fn run_gc_gates(producers: &str, setup: &str, after_capture: &str, worker: &str) -> Output {
     let fixture = Fixture::new();
-    gc_shell(&fixture, producers)
-        .env("RCH_WKR_BIN", worker)
+    let mut command = gc_shell(&fixture, producers);
+    if worker != WORKER {
+        command.env("RCH_WKR_BIN", worker);
+    }
+    command
         .args(["-c", &gc_gate_script(setup, after_capture)])
         .output()
         .unwrap()
@@ -1222,7 +1237,7 @@ fn gc_shell_requires_complete_native_snapshots_before_collection() {
     for (producers, after_capture, expected) in [
         ("", "", "handles=free\nprocesses=free\ncollect=yes\n"),
         (
-            "find() { printf '/unrelated/file\\n'; return 1; }; lsof() { return 1; };",
+            "references() { printf '/unrelated/file\\n'; return 1; }; lsof() { return 1; };",
             "",
             "handles=unknown\nprocesses=free\ncollect=no\n",
         ),
@@ -1237,17 +1252,12 @@ fn gc_shell_requires_complete_native_snapshots_before_collection() {
             "handles=free\nprocesses=unknown\ncollect=no\n",
         ),
         (
-            "find() { return 0; }; lsof() { return 1; }; ps() { return 0; };",
+            "references() { return 0; }; lsof() { return 1; }; ps() { return 0; };",
             "",
             "handles=unknown\nprocesses=unknown\ncollect=no\n",
         ),
         (
-            "find() { return 1; }; lsof() { printf 'p999999\\nn/candidate/pool/artifact.o\\n'; };",
-            "",
-            "handles=held\nprocesses=free\ncollect=no\n",
-        ),
-        (
-            "find() { printf '/candidate/pool/artifact.o\\n'; }; lsof() { printf 'n/candidate/pool/artifact.o\\n'; };",
+            "references() { printf '/candidate/pool/artifact.o\\n'; }; lsof() { printf 'n/candidate/pool/artifact.o\\n'; };",
             "",
             "handles=held\nprocesses=free\ncollect=no\n",
         ),
@@ -1277,6 +1287,107 @@ fn gc_shell_requires_complete_native_snapshots_before_collection() {
         assert!(
             String::from_utf8_lossy(&output.stdout).ends_with(expected),
             "{producers}, {after_capture}: {output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_shell_never_certifies_an_incomplete_linux_census_with_a_partial_listing() {
+    for (references, setup) in [
+        ("printf '/unrelated/file\\n'; return 125", ""),
+        ("return 0", ""),
+        (
+            "printf '/unrelated/file\\n'",
+            "ln -s missing \"$TMPDIR/census-reader\"",
+        ),
+    ] {
+        // Both old fallbacks would report success without the other user's
+        // descriptor. Even trying them after a failure is a regression.
+        let producers = format!(
+            "references() {{ {references}; }}; \
+             find() {{ echo fallback >> \"$TMPDIR/attempts\"; printf '/unrelated/file\\n'; }}; \
+             lsof() {{ echo fallback >> \"$TMPDIR/attempts\"; printf 'p1\\nn/unrelated/file\\n'; }};"
+        );
+        let output = run_gc_gates(
+            &producers,
+            setup,
+            "[ ! -e \"$TMPDIR/attempts\" ] || exit 31;",
+            WORKER,
+        );
+        assert!(output.status.success(), "{references}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("handles=0 handles_source=none"),
+            "{output:?}"
+        );
+        assert!(
+            stdout.ends_with("handles=unknown\nprocesses=free\ncollect=no\n"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn gc_shell_only_uses_lsof_on_a_confirmed_mac_without_procfs() {
+    for (uname, expected) in [
+        ("printf Darwin", "held"),
+        ("printf Linux", "unknown"),
+        ("printf Darwin; return 1", "unknown"),
+        ("return 1", "unknown"),
+    ] {
+        let fixture = Fixture::new();
+        let script = gc_gate_script(&format!("uname() {{ {uname}; }}"), "")
+            .replace("[ -d /proc/self/fd ]", "false");
+        let output = gc_shell(
+            &fixture,
+            "lsof() { printf 'p999999\\nn/candidate/pool/artifact.o\\n'; };",
+        )
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{uname}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .ends_with(&format!("handles={expected}\nprocesses=free\ncollect=no\n")),
+            "{uname}: {output:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_shell_requires_a_successful_exact_census_probe_even_with_a_working_writer() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for probe in [
+        "exit 125",
+        "echo 'rch-wkr proc-references v2'; exit 0",
+        "echo 'rch-wkr proc-references v1'; exit 17",
+    ] {
+        let fixture = Fixture::new();
+        let worker = fixture.directory.path().join("old-worker");
+        std::fs::write(
+            &worker,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'control-capture proc-references-probe') {probe} ;;\n\
+                 'control-capture proc-references') echo /unrelated/file ;;\n\
+                 *) exec \"$RCH_TEST_REAL_WORKER\" \"$@\" ;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = run_gc_gates("", "", "", worker.to_str().unwrap());
+        assert!(output.status.success(), "{probe}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .ends_with("handles=unknown\nprocesses=free\ncollect=no\n"),
+            "{probe}: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("RCH_GC_CENSUS_UNAVAILABLE"),
+            "{probe}: {output:?}"
         );
     }
 }
@@ -1376,7 +1487,7 @@ fn gc_shell_protects_a_real_open_artifact() {
     // Read an actual stable kernel descriptor, avoiding unrelated /proc races
     // caused by parallel test processes starting and exiting during find.
     let producers = format!(
-        "find() {{ /usr/bin/find /proc/{}/fd/{} -maxdepth 0 -printf '%l\\n'; }};",
+        "references() {{ /usr/bin/find /proc/{}/fd/{} -maxdepth 0 -printf '%l\\n'; }};",
         std::process::id(),
         held.as_raw_fd(),
     );
@@ -1557,7 +1668,10 @@ fn gc_abandoned_claims_keep_long_live_processes_and_release_the_metadata_witness
         registry.to_str().unwrap(),
         0,
     );
-    command.env("COLUMNS", "80").args(["-c", &script]);
+    command
+        .env("RCH_WKR_BIN", WORKER)
+        .env("COLUMNS", "80")
+        .args(["-c", &script]);
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -1618,7 +1732,7 @@ fn gc_shell_rejects_real_enospc_even_if_the_producer_succeeds() {
         let producers = if mode == "partial-processes" {
             format!("ps() {{ if [ \"$1\" = -o ]; then printf '1\\n'; else {bulk} fi; }};")
         } else {
-            format!("find() {{ {bulk} }}; lsof() {{ {bulk} }};")
+            format!("references() {{ {bulk} }}; lsof() {{ {bulk} }};")
         };
         let script = gc_gate_script(
             "",
