@@ -23,8 +23,9 @@ mod command_parsing;
 pub(crate) use command_parsing::{
     cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
     exec_requires_remote, extract_project_name, extract_project_name_with_policy,
-    job_estimate_is_default, local_fallback_forbidden, preferred_workers,
-    project_topology_local_reason, role_requires_remote,
+    job_estimate_is_default, join_exec_command, lease_command_fingerprint,
+    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
+    role_requires_remote,
 };
 
 /// Install the fail-open hook-mode panic handler.

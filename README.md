@@ -2149,6 +2149,19 @@ nothing about whether a command finished.
 
 #### Finding jobs after losing a receipt
 
+If a worker lost contact during completion or release, run `rch diagnose`
+in the original project with the same command and arguments. For example,
+`rch diagnose -- cargo build --locked` can identify the worker, build ID
+and `rch jobs show` command for that attempt. Machine output includes
+`data.readiness_evidence.ownership_incidents` when the latest 16 matching
+incidents contain a complete identity for that exact command.
+
+These are historical observations. A worker can report a CPU or disk
+refusal while ownership remains uncertain, and the daemon can settle the
+job later. Check the current journal and match both the worker and build
+ID before deciding what happened. A reported refusal alone gives no
+permission to replay the command.
+
 Use `rch jobs pending` on the dispatcher where you submitted the command. It
 lists wrappers that lack an acknowledged terminal state, including submissions
 that never received a build ID. Each row has the same fields as `jobs show`.

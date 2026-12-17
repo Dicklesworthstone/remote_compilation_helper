@@ -615,10 +615,43 @@ pub struct DiagnoseReadinessEvidence {
     /// Corrupt/unparseable JSONL lines skipped when reading the incident ledger.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub incident_ledger_skipped_lines: usize,
+    /// Historical observations in the same window as the incident chain.
+    /// Read the original wrapper's journal to determine its present state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ownership_incidents: Vec<DiagnoseOwnershipIncident>,
     /// Current live readiness summary (`ready`, `not_ready:<blocker>`, `local_policy`, `unobserved`).
     pub current_status: String,
     /// Historical incident summary (`none`, `latest_artifact_miss`, `recent_incidents`).
     pub historical_status: String,
+}
+
+/// Identity of an attempt that lacked a completion or release acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct DiagnoseOwnershipIncident {
+    pub occurred_at_unix_ms: u64,
+    pub worker_id: String,
+    /// Decimal text, like `rch jobs show`, to preserve the full daemon ID.
+    pub remote_build_id: String,
+    pub local_wrapper_id: String,
+    pub reason: OwnershipIncidentReason,
+    /// The worker's report alone cannot authorize another execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_refusal: Option<ReportedAdmissionRefusal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnershipIncidentReason {
+    RemoteCompletionUnconfirmed,
+    DaemonReleaseUnconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub enum ReportedAdmissionRefusal {
+    #[serde(rename = "cpu_admission_refused")]
+    Cpu,
+    #[serde(rename = "disk_admission_refused")]
+    Disk,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

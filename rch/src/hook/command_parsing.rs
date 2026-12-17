@@ -9,10 +9,9 @@
 //! are `pub(super)` for the test suite. The numeric `parse_*` helpers stay
 //! module-private.
 //!
-//! Also hosts two more pure helpers that both the Unix hook and the non-Unix
-//! stub need verbatim: project identity extraction (canonical path + short
-//! blake3 suffix) and preferred-worker selection (`RCH_WORKER(S)` merged with
-//! project `.rch/config.toml` `[routing] preferred_workers`).
+//! Both backends share command fingerprints, project identity extraction
+//! (canonical path + short blake3 suffix) and preferred-worker selection
+//! (`RCH_WORKER(S)` merged with project `.rch/config.toml` `[routing] preferred_workers`).
 //!
 //! NOTHING in this module may depend on daemon/socket/SSH state or on a
 //! specific parent module: it is included verbatim (`#[path]`) by the
@@ -1268,6 +1267,54 @@ pub(super) fn dedupe_worker_ids(workers: Vec<WorkerId>) -> Vec<WorkerId> {
         }
     }
     deduped
+}
+
+/// Preserve word boundaries when the command passes through `sh -c`. The
+/// caller's shell has already removed quotes around spaces and metacharacters.
+/// Exec, admit and diagnose must agree on this spelling for lease correlation.
+pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
+    shell_words::join(exec_argv(command_parts))
+}
+
+pub(super) fn exec_argv(command_parts: &[String]) -> Vec<String> {
+    let mut normalized_parts = normalize_exec_command_parts(command_parts);
+    // `shell_words::join` quotes `FOO=1` as a whole word, which would
+    // run a program named `FOO=1` (exit 127). An explicit `env` keeps the
+    // assignment bytes as real argv, as in the Cargo token parser.
+    if normalized_parts
+        .first()
+        .is_some_and(|part| is_shell_assignment(part))
+    {
+        normalized_parts.insert(0, "env".to_string());
+    }
+    normalized_parts
+}
+
+/// `NAME=value` where NAME is a valid POSIX shell variable name.
+pub(super) fn is_shell_assignment(token: &str) -> bool {
+    token.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty()
+            && key.chars().enumerate().all(|(index, ch)| {
+                ch == '_' || ch.is_ascii_alphabetic() || index > 0 && ch.is_ascii_digit()
+            })
+    })
+}
+
+/// A caller can supply a whole command as a single shell-quoted argument.
+pub(super) fn normalize_exec_command_parts(command_parts: &[String]) -> Vec<String> {
+    if command_parts.len() == 1 {
+        match shell_words::split(&command_parts[0]) {
+            Ok(parts) if parts.len() > 1 => return parts,
+            _ => {}
+        }
+    }
+
+    command_parts.to_vec()
+}
+
+/// Exact identity shared by the durable job lease and incident replay.
+pub(crate) fn lease_command_fingerprint(command: &str) -> String {
+    format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex())
 }
 
 /// Default-policy project identity for local-fallback incident records, where

@@ -36,9 +36,10 @@ use self::load::run_load_storm;
 use super::config::collect_value_sources;
 use super::helpers::{humanize_duration, runtime_label, urlencoding_encode};
 use super::types::{
-    ConfiguredJobRule, DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseReadinessEvidence,
-    DiagnoseResponse, DiagnoseThreshold, DiagnoseWorkerInventoryEntry, DiagnoseWorkerOutcome,
-    DiagnoseWorkerSelection, DryRunPipelineStep, DryRunSummary,
+    ConfiguredJobRule, DiagnoseDaemonStatus, DiagnoseDecision, DiagnoseOwnershipIncident,
+    DiagnoseReadinessEvidence, DiagnoseResponse, DiagnoseThreshold, DiagnoseWorkerInventoryEntry,
+    DiagnoseWorkerOutcome, DiagnoseWorkerSelection, DryRunPipelineStep, DryRunSummary,
+    OwnershipIncidentReason, ReportedAdmissionRefusal,
 };
 use super::workers::{
     collect_local_capability_warnings, has_any_capabilities, probe_local_capabilities,
@@ -868,6 +869,7 @@ const MAX_DIAGNOSE_INCIDENT_CHAIN: usize = 16;
 #[derive(Debug, Clone, Default)]
 struct ReplayedIncidentChain {
     entries: Vec<rch_common::readiness::IncidentChainEntry>,
+    ownership: Vec<DiagnoseOwnershipIncident>,
     total_matched: usize,
     truncated: bool,
     ambiguous_skipped: usize,
@@ -879,6 +881,51 @@ fn is_ambiguous_identity(value: &str) -> bool {
     trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown")
 }
 
+/// Only project the fields written by `unconfirmed_attempt_incident`.
+/// Other I015 entries can describe an entirely different queue problem.
+fn ownership_incident(event: &rch_common::IncidentEvent) -> Option<DiagnoseOwnershipIncident> {
+    if event.schema_version != rch_common::incident_schema_version()
+        || event.reason_code != rch_common::IncidentReasonCode::QueueAmbiguity
+        || event.event_type != rch_common::IncidentEventType::WorkerLifecycle
+        || event.source != rch_common::IncidentSource::Hook
+        || event.selected_mode != rch_common::SelectedMode::Remote
+        || event.local_fallback_allowed
+    {
+        return None;
+    }
+    let reason = match event.details.get("reason")?.as_str() {
+        "remote_completion_unconfirmed" => OwnershipIncidentReason::RemoteCompletionUnconfirmed,
+        "daemon_release_unconfirmed" => OwnershipIncidentReason::DaemonReleaseUnconfirmed,
+        _ => return None,
+    };
+    let worker = crate::parse_exec_worker(event.worker_id.as_deref()?).ok()?;
+    let wrapper = event.details.get("local_wrapper_id")?;
+    let suffix = wrapper.strip_prefix(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX)?;
+    let build = event.details.get("build_id")?;
+    // Match DurableLeaseWriter::admit, which reserves the top bit.
+    let id = build.parse::<i64>().ok()?;
+    if is_ambiguous_identity(worker.as_str())
+        || uuid::Uuid::parse_str(suffix).ok()?.to_string() != suffix
+        || id <= 0
+        || id.to_string() != *build
+    {
+        return None;
+    }
+    let reported_refusal = match event.details.get("reported_refusal").map(String::as_str) {
+        Some("cpu_admission_refused") => Some(ReportedAdmissionRefusal::Cpu),
+        Some("disk_admission_refused") => Some(ReportedAdmissionRefusal::Disk),
+        _ => None,
+    };
+    Some(DiagnoseOwnershipIncident {
+        occurred_at_unix_ms: event.occurred_at_unix_ms,
+        worker_id: worker.0,
+        remote_build_id: build.clone(),
+        local_wrapper_id: wrapper.clone(),
+        reason,
+        reported_refusal,
+    })
+}
+
 /// Replay bounded recent incident history matching THIS project and command
 /// (`bd-session-history-remediation-ocv9i.4.3`). Never misattributes foreign
 /// projects, different commands, or records with empty/ambiguous identity.
@@ -887,6 +934,7 @@ fn replay_diagnose_incident_chain(
     skipped_lines: usize,
     project_ids: &[String],
     command_fingerprints: &[String],
+    exact_lease: Option<(&str, &str)>,
 ) -> ReplayedIncidentChain {
     let valid_projects: Vec<&str> = project_ids
         .iter()
@@ -896,12 +944,14 @@ fn replay_diagnose_incident_chain(
     let valid_commands: Vec<&str> = command_fingerprints
         .iter()
         .map(String::as_str)
+        .chain(exact_lease.map(|(_, fingerprint)| fingerprint))
         .filter(|fp| !fp.trim().is_empty())
         .collect();
 
     if valid_projects.is_empty() || valid_commands.is_empty() {
         return ReplayedIncidentChain {
             entries: Vec::new(),
+            ownership: Vec::new(),
             total_matched: 0,
             truncated: false,
             ambiguous_skipped: events.len(),
@@ -916,12 +966,8 @@ fn replay_diagnose_incident_chain(
             ambiguous_skipped += 1;
             continue;
         }
-        if valid_projects
-            .iter()
-            .any(|project| *project == event.project_id)
-            && valid_commands
-                .iter()
-                .any(|fp| *fp == event.command_fingerprint)
+        if valid_projects.contains(&event.project_id.as_str())
+            && valid_commands.contains(&event.command_fingerprint.as_str())
         {
             matched.push((idx, event));
         }
@@ -931,13 +977,28 @@ fn replay_diagnose_incident_chain(
     let total_matched = matched.len();
     let truncated = total_matched > MAX_DIAGNOSE_INCIDENT_CHAIN;
     let start = total_matched.saturating_sub(MAX_DIAGNOSE_INCIDENT_CHAIN);
-    let entries = matched[start..]
+    let window = &matched[start..];
+    let entries = window
         .iter()
         .map(|(_, event)| rch_common::readiness::IncidentChainEntry::from(*event))
+        .collect();
+    // A normalized/redacted command or project alias can recover a
+    // legacy reason code, but cannot identify a specific admission.
+    let ownership = window
+        .iter()
+        .filter(|(_, event)| {
+            exact_lease
+                == Some((
+                    event.project_id.as_str(),
+                    event.command_fingerprint.as_str(),
+                ))
+        })
+        .filter_map(|(_, event)| ownership_incident(event))
         .collect();
 
     ReplayedIncidentChain {
         entries,
+        ownership,
         total_matched,
         truncated,
         ambiguous_skipped,
@@ -1194,6 +1255,7 @@ fn build_diagnose_readiness(
             incident_chain_truncated: chain_truncated,
             incident_ambiguous_skipped: ambiguous_skipped,
             incident_ledger_skipped_lines: skipped_lines,
+            ownership_incidents: ctx.replayed_chain.ownership,
             current_status,
             historical_status,
         };
@@ -1224,6 +1286,7 @@ fn build_diagnose_readiness(
             incident_chain_truncated: chain_truncated,
             incident_ambiguous_skipped: ambiguous_skipped,
             incident_ledger_skipped_lines: skipped_lines,
+            ownership_incidents: ctx.replayed_chain.ownership,
             current_status: format!("not_ready:{}", report.blocker.as_str()),
             historical_status,
         };
@@ -1462,6 +1525,7 @@ fn build_diagnose_readiness(
         incident_chain_truncated: chain_truncated,
         incident_ambiguous_skipped: ambiguous_skipped,
         incident_ledger_skipped_lines: skipped_lines,
+        ownership_incidents: ctx.replayed_chain.ownership,
         current_status,
         historical_status,
     };
@@ -1539,6 +1603,29 @@ fn print_diagnose_readiness(
             style.value(&evidence.current_status),
             style.value(&evidence.historical_status),
         );
+        for incident in &evidence.ownership_incidents {
+            let reason = match incident.reason {
+                OwnershipIncidentReason::RemoteCompletionUnconfirmed => {
+                    "completion was unconfirmed"
+                }
+                OwnershipIncidentReason::DaemonReleaseUnconfirmed => {
+                    "daemon release was unconfirmed"
+                }
+            };
+            let report = match incident.reported_refusal {
+                Some(ReportedAdmissionRefusal::Cpu) => " (worker reported a CPU refusal)",
+                Some(ReportedAdmissionRefusal::Disk) => " (worker reported a disk refusal)",
+                None => "",
+            };
+            println!(
+                "  RCH-I015@{} worker {} build {} {reason}{report}",
+                incident.occurred_at_unix_ms, incident.worker_id, incident.remote_build_id,
+            );
+            println!(
+                "    Check current state with `rch jobs show {}`",
+                incident.local_wrapper_id
+            );
+        }
     }
 }
 
@@ -1937,9 +2024,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // Both exec and diagnose join the caller's argv with join_exec_command.
     // An ownership incident uses the exact durable lease fingerprint. Never
     // hash the normalized classifier form, which can discard caller options.
-    if !command.trim().is_empty() {
-        command_fingerprints.push(crate::hook::lease_command_fingerprint(command));
-    }
+    let lease_fingerprint =
+        (!command.trim().is_empty()).then(|| crate::hook::lease_command_fingerprint(command));
     for candidate in [details.original.trim(), details.normalized.trim()] {
         let fp = rch_common::redaction::redact_secrets(candidate);
         if !fp.trim().is_empty() && !command_fingerprints.contains(&fp) {
@@ -1954,6 +2040,9 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         ledger_stats.skipped,
         &project_ids,
         &command_fingerprints,
+        lease_fingerprint
+            .as_deref()
+            .map(|fp| (project_name.as_str(), fp)),
     );
     let configured_workers_count = load_workers_from_config().map_or(0, |workers| workers.len());
     let strict_remote = strict
@@ -7719,6 +7808,7 @@ output_flag = "--output"
             0,
             &["proj-a".to_string()],
             &["cargo build".to_string()],
+            None,
         );
         let (artifact_missed, artifact_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
             would_intercept: true,
@@ -7766,6 +7856,7 @@ output_flag = "--output"
             0,
             &["proj-a".to_string()],
             &["cargo build".to_string()],
+            None,
         );
         let (recovered, recovered_ev) = build_diagnose_readiness(DiagnoseReadinessContext {
             would_intercept: true,
@@ -7994,6 +8085,107 @@ output_flag = "--output"
     }
 
     #[test]
+    fn diagnose_ownership_links_require_exact_lease_evidence_inside_the_visible_window() {
+        let wrapper = rch_common::job_identity::new_local_wrapper_id();
+        let fingerprint = crate::hook::lease_command_fingerprint("cargo build --locked");
+        let event = rch_common::IncidentEvent::new(
+            rch_common::IncidentEventType::WorkerLifecycle,
+            rch_common::IncidentReasonCode::QueueAmbiguity,
+            rch_common::IncidentSource::Hook,
+            "app",
+            &fingerprint,
+            rch_common::SelectedMode::Remote,
+            false,
+            1,
+        )
+        .with_worker_id("worker-a")
+        .with_detail("local_wrapper_id", &wrapper)
+        .with_detail("build_id", i64::MAX.to_string())
+        .with_detail("reason", "daemon_release_unconfirmed")
+        .with_detail("reported_refusal", "disk_admission_refused");
+        let replay = |events: &[rch_common::IncidentEvent]| {
+            replay_diagnose_incident_chain(
+                events,
+                0,
+                &["app".to_owned(), "legacy".to_owned()],
+                &["cargo build".to_owned()],
+                Some(("app", &fingerprint)),
+            )
+        };
+        let mut alias = event.clone();
+        alias.project_id = "legacy".to_owned();
+        let mut redacted = event.clone();
+        redacted.command_fingerprint = "cargo build".to_owned();
+        let chain = replay(&[alias, redacted, event.clone()]);
+        assert_eq!(chain.entries.len(), 3);
+        assert_eq!(chain.ownership.len(), 1);
+        let incident = &chain.ownership[0];
+        assert_eq!(incident.remote_build_id, i64::MAX.to_string());
+        assert_eq!(
+            incident.reason,
+            OwnershipIncidentReason::DaemonReleaseUnconfirmed
+        );
+        assert_eq!(
+            incident.reported_refusal,
+            Some(ReportedAdmissionRefusal::Disk)
+        );
+
+        let mut events = vec![event.clone()];
+        for ts in 2..=17 {
+            events.push(test_incident(
+                rch_common::IncidentReasonCode::LocalFallback,
+                "app",
+                "cargo build",
+                ts,
+            ));
+        }
+        let rolled = replay(&events);
+        assert!(rolled.truncated && rolled.ownership.is_empty());
+        let unknown_report = event
+            .clone()
+            .with_detail("reported_refusal", "private-worker-output");
+        assert_eq!(
+            ownership_incident(&unknown_report)
+                .unwrap()
+                .reported_refusal,
+            None
+        );
+        for (field, invalid) in [
+            ("reason", "cpu_admission_refused"),
+            ("build_id", "0"),
+            ("build_id", "-1"),
+            ("build_id", "01"),
+            ("build_id", "9223372036854775808"),
+            ("build_id", "18446744073709551616"),
+            ("local_wrapper_id", "rchw-../foreign"),
+            (
+                "local_wrapper_id",
+                "rchw-2251438F-1B4E-4F44-942E-C9F81FA55DC0",
+            ),
+        ] {
+            let invalid_event = event.clone().with_detail(field, invalid);
+            assert!(
+                ownership_incident(&invalid_event).is_none(),
+                "{field}={invalid}"
+            );
+        }
+        let mut other = event.clone();
+        other.source = rch_common::IncidentSource::Daemon;
+        let mut unrelated = event.clone();
+        unrelated.event_type = rch_common::IncidentEventType::Selection;
+        let mut fallback = event.clone();
+        fallback.local_fallback_allowed = true;
+        for invalid in [
+            other,
+            unrelated,
+            fallback,
+            event.with_worker_id("worker\nbad"),
+        ] {
+            assert!(ownership_incident(&invalid).is_none());
+        }
+    }
+
+    #[test]
     fn diagnose_incident_chain_filters_ambiguous_foreign_and_bounds_rollover() {
         let mut events = vec![
             // Ambiguous identities must be excluded and counted
@@ -8049,6 +8241,7 @@ output_flag = "--output"
             2,
             &["proj-a".to_string()],
             &["cargo build".to_string()],
+            None,
         );
         assert_eq!(chain.ambiguous_skipped, 3);
         assert_eq!(chain.skipped_lines, 2);

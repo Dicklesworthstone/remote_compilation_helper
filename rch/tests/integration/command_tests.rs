@@ -6816,6 +6816,11 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         miss_json["data"]["readiness_evidence"]["incident_ledger_skipped_lines"],
         1
     );
+    assert!(
+        miss_json["data"]["readiness_evidence"]
+            .get("ownership_incidents")
+            .is_none()
+    );
     assert_eq!(
         miss_toon["data"]["readiness"],
         miss_json["data"]["readiness"]
@@ -6826,6 +6831,8 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
 
     // Ownership failures carry a lease fingerprint instead of redacted argv.
     // A foreign project and a different invocation must not enter this chain.
+    let wrapper = rch_common::job_identity::new_local_wrapper_id();
+    let build = 30_155_592_936_985_743_u64;
     let mut ownership = String::new();
     for (project, command, timestamp) in [
         (project_id.as_str(), "cargo build", 100),
@@ -6844,6 +6851,9 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         )
         .with_worker_id("w1")
         .with_detail("reason", "remote_completion_unconfirmed")
+        .with_detail("build_id", build.to_string())
+        .with_detail("local_wrapper_id", &wrapper)
+        .with_detail("error", "private-worker-output")
         .with_detail("reported_refusal", "cpu_admission_refused");
         ownership.push_str(&serde_json::to_string(&event).unwrap());
         ownership.push('\n');
@@ -6857,6 +6867,76 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         diagnosed["data"]["readiness"]["incident_chain"],
         json!([{"reason_code":"RCH-I015","occurred_at_unix_ms":100}])
     );
+    let incidents = &diagnosed["data"]["readiness_evidence"]["ownership_incidents"];
+    assert_eq!(
+        incidents,
+        &json!([{
+            "occurred_at_unix_ms":100,
+            "worker_id":"w1",
+            "remote_build_id":"30155592936985743",
+            "local_wrapper_id":wrapper,
+            "reason":"remote_completion_unconfirmed",
+            "reported_refusal":"cpu_admission_refused"
+        }])
+    );
+    assert!(!diagnosed.to_string().contains("private-worker-output"));
+    let toon = parse_toon(&run_cli(
+        &[
+            "--json", "--format", "toon", "diagnose", "--", "cargo", "build",
+        ],
+        &[],
+    ));
+    assert_eq!(
+        &toon["data"]["readiness_evidence"]["ownership_incidents"],
+        incidents
+    );
+    let plain = run_cli(&["diagnose", "--", "cargo", "build"], &[]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(text.contains(&format!("worker w1 build {build}")));
+    assert!(text.contains("completion was unconfirmed"));
+    assert!(text.contains("worker reported a CPU refusal"));
+    assert!(text.contains(&format!("rch jobs show {wrapper}")));
+    assert!(!text.contains("private-worker-output"));
+
+    // The historical uncertainty may have settled by the time the caller
+    // follows the link. Inspect the same wrapper without rewriting its lease.
+    let dir = state_dir.join("job-leases");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{wrapper}.json"));
+    let mut lease = rch_common::job_identity::DurableJobLease::new(
+        rch_common::job_identity::JobIdentity {
+            local_wrapper_id: wrapper,
+            remote_build_id: None,
+        },
+        std::process::id(),
+        None,
+        None,
+        90,
+        true,
+        false,
+        format!("blake3:{}", blake3::hash(b"cargo build").to_hex()),
+    );
+    lease.admit(build, "w1".into(), 95);
+    lease.exit_code = Some(130);
+    lease.acknowledge_terminal(200);
+    let bytes = serde_json::to_vec(&lease).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let job = parse_json(&run_cli(
+        &[
+            "--json",
+            "jobs",
+            "show",
+            incidents[0]["local_wrapper_id"].as_str().unwrap(),
+        ],
+        &[],
+    ));
+    for key in ["local_wrapper_id", "worker_id", "remote_build_id"] {
+        assert_eq!(job["data"][key], incidents[0][key]);
+    }
+    assert_eq!(job["data"]["terminal_acknowledged"], true);
+    assert_eq!(job["data"]["exit_code"], 130);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
 
     // 7. Unverified health must never report remote_ready=true.
     std::fs::write(&ledger_path, "").unwrap();

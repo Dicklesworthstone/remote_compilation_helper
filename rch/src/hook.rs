@@ -553,11 +553,32 @@ fn reported_refusal_phase(error: &anyhow::Error, worker: &str) -> Option<&'stati
         .map(|_| ResourceRefusal::Cpu.phase())
 }
 
-fn release_unconfirmed_error(worker_id: &WorkerId, build_id: u64) -> anyhow::Error {
+/// Identify the original attempt without turning a worker's report into
+/// permission to retry. The wrapper can span several remote build IDs.
+fn unconfirmed_attempt_hint(
+    worker: &WorkerId,
+    build_id: u64,
+    wrapper_id: &str,
+    error: Option<&anyhow::Error>,
+) -> String {
+    let report = error
+        .and_then(|error| reported_refusal_phase(error, worker.as_str()))
+        .map_or_else(String::new, |phase| format!("Worker reported {phase}. "));
+    format!("{report}Inspect build {build_id} with `rch jobs show {wrapper_id}`")
+}
+
+fn release_unconfirmed_error(
+    worker_id: &WorkerId,
+    build_id: u64,
+    wrapper_id: &str,
+    error: Option<&anyhow::Error>,
+) -> anyhow::Error {
+    let hint = unconfirmed_attempt_hint(worker_id, build_id, wrapper_id, error);
     anyhow::anyhow!(
-        "daemon release for build {build_id} on {worker_id} was not acknowledged; ownership remains uncertain and the command must not be replayed"
+        "daemon release for build {build_id} on {worker_id} was not acknowledged"
     )
     .context(crate::transfer::RemoteExecutionUnconfirmed)
+    .context(format!("Ownership on {worker_id} remains uncertain and the command must not be replayed. {hint}"))
 }
 
 fn is_remote_execution_unconfirmed(error: &anyhow::Error) -> bool {
@@ -1028,71 +1049,6 @@ fn hook_mode_panic_fail_open_enabled() -> bool {
             .ok()
             .as_deref()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
-/// Execute a compilation command on a remote worker.
-///
-/// This is called by `rch exec -- <command>` which is invoked after the hook
-/// rewrites the original compilation command. This separation allows the hook
-/// to return immediately (<50ms) while the actual compilation runs as a
-/// normal command invocation.
-/// Re-assemble an argv vector into a shell command string that preserves
-/// word boundaries under `sh -c` re-parsing.
-///
-/// Using a plain `parts.join(" ")` is wrong whenever an argv entry contains
-/// shell-meaningful characters (spaces, quotes, `$`, etc.): the outer shell
-/// that dispatched us already stripped the original quoting, leaving such
-/// bytes as literal content in a single argv entry. `sh -c` would then
-/// re-split on those literals and silently corrupt the command.
-///
-/// `shell_words::join` re-quotes each entry so round-tripping through
-/// `sh -c` is a no-op. Some callers pass `rch exec -- "<whole shell command>"`
-/// as a single argv entry; split that shell command once before re-quoting so
-/// `sh -c` sees `env VAR=... cargo ...` instead of one quoted command name.
-pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
-    shell_words::join(exec_argv(command_parts))
-}
-
-/// Exact identity shared by the durable job lease and incident replay.
-pub(crate) fn lease_command_fingerprint(command: &str) -> String {
-    format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex())
-}
-
-fn exec_argv(command_parts: &[String]) -> Vec<String> {
-    let mut normalized_parts = normalize_exec_command_parts(command_parts);
-    // `shell_words::join` quotes `FOO=1` as a whole word, and a quoted
-    // assignment is no longer an assignment: `'FOO=1' cargo test` runs a
-    // program named `FOO=1` (exit 127) on every local fallback and every
-    // non-cargo remote run. An explicit `env` keeps the assignment bytes as
-    // real argv, the same rule the Cargo token parser applies.
-    if normalized_parts
-        .first()
-        .is_some_and(|part| is_shell_assignment(part))
-    {
-        normalized_parts.insert(0, "env".to_string());
-    }
-    normalized_parts
-}
-
-/// `NAME=value` where NAME is a valid POSIX shell variable name.
-pub(crate) fn is_shell_assignment(token: &str) -> bool {
-    token.split_once('=').is_some_and(|(key, _)| {
-        !key.is_empty()
-            && key.chars().enumerate().all(|(index, ch)| {
-                ch == '_' || ch.is_ascii_alphabetic() || index > 0 && ch.is_ascii_digit()
-            })
-    })
-}
-
-fn normalize_exec_command_parts(command_parts: &[String]) -> Vec<String> {
-    if command_parts.len() == 1 {
-        match shell_words::split(&command_parts[0]) {
-            Ok(parts) if parts.len() > 1 => return parts,
-            _ => {}
-        }
-    }
-
-    command_parts.to_vec()
 }
 
 /// `rch exec` guarantees artifact synchronization only for a direct Cargo
@@ -5379,6 +5335,8 @@ fn is_isolated_source_cargo_fmt_check(
     (clean_overlay || source_content_receipt) && is_clean_overlay_cargo_fmt_check(command_parts)
 }
 
+/// Execute the command passed directly to `rch exec` or rewritten by the hook.
+/// The synchronous hook can return before the remote build runs.
 #[allow(clippy::too_many_arguments)] // Pipeline wiring favors explicit params
 pub async fn run_exec(
     base: Option<String>,
@@ -6494,12 +6452,18 @@ pub async fn run_exec(
             durable_lease.record_exit(release_exit_code)?;
         }
         if !retain_recovery_ownership && !release_acknowledged {
+            let release_error = release_unconfirmed_error(
+                &worker.id,
+                remote_build_id,
+                &wrapper_id,
+                result.as_ref().err(),
+            );
             if let Err(persist_error) = durable_lease.heartbeat("release_unconfirmed") {
-                return Err(release_unconfirmed_error(&worker.id, remote_build_id).context(
-                    format!("could not persist release uncertainty in the durable lease: {persist_error}"),
-                ));
+                return Err(release_error.context(format!(
+                    "could not persist release uncertainty in the durable lease: {persist_error}"
+                )));
             }
-            return Err(release_unconfirmed_error(&worker.id, remote_build_id));
+            return Err(release_error);
         }
 
         // Count actual pipeline entries. A cold re-admission can reuse the
@@ -7115,7 +7079,17 @@ pub async fn run_exec(
                     .await;
                     // Fail-closed refusal: the line explaining the non-zero exit must
                     // reach the agent even at stock visibility (rch#31).
-                    reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
+                    let mut summary = remote_pipeline_failure_summary(&worker.id, &e);
+                    if is_remote_execution_unconfirmed(&e) {
+                        summary.push_str(". ");
+                        summary.push_str(&unconfirmed_attempt_hint(
+                            &worker.id,
+                            remote_build_id,
+                            &wrapper_id,
+                            Some(&e),
+                        ));
+                    }
+                    reporter.summary_critical(&summary);
                     let disk_failure = !is_remote_execution_unconfirmed(&e)
                         && e.is::<crate::transfer::RemoteBuildDiskBudgetExceeded>();
                     let cancelled_failure = !is_remote_execution_unconfirmed(&e)
@@ -7279,7 +7253,12 @@ pub async fn run_exec(
         // A retry must not overwrite the only recovery identity for an older
         // source grant. This check precedes requesting another reservation.
         if !release_acknowledged {
-            return Err(release_unconfirmed_error(&worker.id, remote_build_id));
+            return Err(release_unconfirmed_error(
+                &worker.id,
+                remote_build_id,
+                &wrapper_id,
+                None,
+            ));
         }
         durable_lease
             .ensure_released_for_retry()
@@ -7927,9 +7906,11 @@ mod command_parsing;
 pub(crate) use command_parsing::{
     cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
     exec_requires_remote, extract_project_name, extract_project_name_with_policy,
-    job_estimate_is_default, local_fallback_forbidden, preferred_workers,
-    project_topology_local_reason, role_requires_remote,
+    job_estimate_is_default, join_exec_command, lease_command_fingerprint,
+    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
+    role_requires_remote,
 };
+use command_parsing::{exec_argv, is_shell_assignment, normalize_exec_command_parts};
 
 // Human-facing job-output rendering (compile-summary panel, job banner, and the
 // duration/speed/profile/target formatting + detection helpers) lives in the

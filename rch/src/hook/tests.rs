@@ -8686,7 +8686,8 @@ fn test_remote_pipeline_failure_policy_non_timeout_allows_existing_fallback() {
 #[test]
 fn test_unacknowledged_release_is_a_typed_no_replay_error() {
     let _guard = test_guard!();
-    let error = release_unconfirmed_error(&WorkerId::new("worker-a"), 42);
+    let wrapper = rch_common::job_identity::new_local_wrapper_id();
+    let error = release_unconfirmed_error(&WorkerId::new("worker-a"), 42, &wrapper, None);
 
     assert!(is_remote_execution_unconfirmed(&error));
     assert_eq!(
@@ -8697,6 +8698,12 @@ fn test_unacknowledged_release_is_a_typed_no_replay_error() {
     assert!(message.contains("build 42"));
     assert!(message.contains("worker-a"));
     assert!(message.contains("must not be replayed"));
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("rch jobs show {wrapper}"))
+    );
+    assert!(!message.contains("Worker reported"));
 }
 
 fn namespace_preflight_completion_reply(
@@ -18185,9 +18192,6 @@ fn exhausted_retry_incident_leads_with_every_tried_worker() {
     assert_eq!(super::exhausted_retry_error(&[], None), None);
 }
 
-/// bd-qtz55: a build whose retries ran out on prelaunch admission refusals
-/// surfaces the worker's exit code instead of falling back, and is recorded
-/// as RCH-I001 with every tried worker, the refusal kind and the exit code.
 #[test]
 fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay() {
     let _guard = test_guard!();
@@ -18215,6 +18219,23 @@ fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay
         assert!(requires_recovery_before_release(&error));
         assert_eq!(ResourceRefusal::observed(&error, &worker), None);
         assert_eq!(reported_refusal_phase(&error, "another-worker"), None);
+        let wrapper = writer.wrapper_id();
+        let hint = unconfirmed_attempt_hint(&worker, 30156269612433519, &wrapper, Some(&error));
+        assert!(hint.contains(&format!(
+            "build 30156269612433519 with `rch jobs show {wrapper}`"
+        )));
+        assert!(!hint.contains("private-marker"));
+        assert_eq!(hint.contains("Worker reported"), phase.is_some());
+        if let Some(phase) = phase {
+            assert!(hint.contains(phase));
+            let release =
+                release_unconfirmed_error(&worker, 30156269612433519, &wrapper, Some(&error));
+            assert!(release.to_string().contains(phase));
+            assert!(is_remote_execution_unconfirmed(&release));
+        }
+        let foreign =
+            unconfirmed_attempt_hint(&WorkerId::new("another-worker"), 42, &wrapper, Some(&error));
+        assert!(!foreign.contains("Worker reported"));
         assert_eq!(
             classify_remote_pipeline_failure(&error),
             RemotePipelineFailurePolicy::FailClosedNoLocalFallback
@@ -18259,6 +18280,9 @@ fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay
     assert_eq!(std::fs::read(&writer.path).unwrap(), before);
 }
 
+/// bd-qtz55: a build whose retries ran out on prelaunch admission refusals
+/// surfaces the worker's exit code instead of falling back, and is recorded
+/// as RCH-I001 with every tried worker, the refusal kind and the exit code.
 #[test]
 fn exhausted_admission_refusal_records_no_admissible_worker_incident() {
     let tried = [
