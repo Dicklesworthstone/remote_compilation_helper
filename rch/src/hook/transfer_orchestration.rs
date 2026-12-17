@@ -4243,15 +4243,17 @@ async fn execute_remote_compilation_inner(
         );
         failure.worker_id = worker.id.as_str().to_string();
         if let Some(session) = recovery_session.as_mut() {
-            session
-                .returned(result.exit_code)
-                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            let unconfirmed = |error| {
+                super::unconfirmed_after_supervisor(
+                    error,
+                    &worker.id,
+                    (!failure.started).then_some(super::ResourceRefusal::Cpu),
+                )
+            };
+            session.returned(result.exit_code).map_err(unconfirmed)?;
             drop(source_authority_lock.take());
             drop(source_pair_lock.take());
-            session
-                .retire_returned()
-                .await
-                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            session.retire_returned().await.map_err(unconfirmed)?;
         }
         report_prelaunch_retention();
         return Err(failure.into());
@@ -4294,15 +4296,18 @@ async fn execute_remote_compilation_inner(
         failure.worker_id = worker.id.as_str().to_string();
         failure.exit_code = Some(result.exit_code);
         if let Some(session) = recovery_session.as_mut() {
-            session
-                .returned(result.exit_code)
-                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            let unconfirmed = |error| {
+                super::unconfirmed_after_supervisor(
+                    error,
+                    &worker.id,
+                    (!failure.started && failure.growth_bytes == 0)
+                        .then_some(super::ResourceRefusal::Disk),
+                )
+            };
+            session.returned(result.exit_code).map_err(unconfirmed)?;
             drop(source_authority_lock.take());
             drop(source_pair_lock.take());
-            session
-                .retire_returned()
-                .await
-                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+            session.retire_returned().await.map_err(unconfirmed)?;
         }
         if !failure.started {
             report_prelaunch_retention();

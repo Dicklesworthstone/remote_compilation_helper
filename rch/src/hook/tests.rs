@@ -10157,6 +10157,11 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
 
             let error =
                 anyhow::Error::new(failure).context(crate::transfer::RemoteExecutionUnconfirmed);
+            assert_eq!(
+                reported_refusal_phase(&error, worker.as_str()),
+                (!started).then_some("disk_admission_refused")
+            );
+            assert_eq!(reported_refusal_phase(&error, "foreign"), None);
             assert_eq!(remote_failure_exit_code(&error), EXIT_BUILD_ERROR);
             assert_eq!(
                 classify_remote_pipeline_failure(&error),
@@ -10189,8 +10194,10 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
         exit_code: None,
     };
     assert!(!mutating_refusal.is_prelaunch_admission_refusal());
+    let error = anyhow::Error::new(mutating_refusal);
+    assert_eq!(reported_refusal_phase(&error, worker.as_str()), None);
     assert_eq!(
-        classify_remote_pipeline_failure(&anyhow::Error::new(mutating_refusal)),
+        classify_remote_pipeline_failure(&error),
         RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
         "non-zero disk growth must never silently retry"
     );
@@ -10207,6 +10214,7 @@ fn remote_build_cancelled_reports_cancelled_without_e330_worker_fault_or_lease_c
             detail: "cancelled by remote disk guardian".into(),
         };
         let error = anyhow::Error::new(cancelled);
+        assert_eq!(reported_refusal_phase(&error, worker.as_str()), None);
         assert_eq!(
             classify_remote_pipeline_failure(&error),
             RemotePipelineFailurePolicy::FailClosedNoLocalFallback,
@@ -10946,6 +10954,11 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
 
         let unconfirmed =
             anyhow::Error::new(failure).context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert_eq!(
+            reported_refusal_phase(&unconfirmed, worker.as_str()),
+            Some("cpu_admission_refused")
+        );
+        assert_eq!(reported_refusal_phase(&unconfirmed, "foreign"), None);
         assert_eq!(ResourceRefusal::observed(&unconfirmed, &worker), None);
         assert!(requires_recovery_before_release(&unconfirmed));
         assert_eq!(remote_failure_exit_code(&unconfirmed), EXIT_BUILD_ERROR);
@@ -18173,6 +18186,77 @@ fn exhausted_retry_incident_leads_with_every_tried_worker() {
 /// bd-qtz55: a build whose retries ran out on prelaunch admission refusals
 /// surfaces the worker's exit code instead of falling back, and is recorded
 /// as RCH-I001 with every tried worker, the refusal kind and the exit code.
+#[test]
+fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay() {
+    let _guard = test_guard!();
+    let dir = create_test_state_dir();
+    let writer = queued_selection_test_lease(dir.path().join("lease.json"));
+    let worker = WorkerId::new("selected");
+    let ledger = IncidentLedger::with_path(dir.path().join("incidents.jsonl"));
+    // A pending selection has no admitted worker or build identity.
+    assert!(unconfirmed_attempt_incident(&writer, "demo", None, false, 1).is_none());
+    writer.admit(30156269612433519, &worker).unwrap();
+    let before = std::fs::read(&writer.path).unwrap();
+    for (report, phase) in [
+        (Some(ResourceRefusal::Disk), Some("disk_admission_refused")),
+        (Some(ResourceRefusal::Cpu), Some("cpu_admission_refused")),
+        (None, None),
+    ] {
+        let error = unconfirmed_after_supervisor(
+            anyhow::anyhow!("cpu_admission_refused TOKEN=private-marker"),
+            &worker,
+            report,
+        )
+        .context("source ownership remains recoverable")
+        .context(crate::transfer::RemoteExecutionUnconfirmed);
+        assert_eq!(remote_failure_exit_code(&error), EXIT_BUILD_ERROR);
+        assert!(requires_recovery_before_release(&error));
+        assert_eq!(ResourceRefusal::observed(&error, &worker), None);
+        assert_eq!(reported_refusal_phase(&error, "another-worker"), None);
+        assert_eq!(
+            classify_remote_pipeline_failure(&error),
+            RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+        );
+        let event =
+            unconfirmed_attempt_incident(&writer, "demo", Some(&error), false, 123).unwrap();
+        assert_eq!(event.reason_code, IncidentReasonCode::QueueAmbiguity);
+        assert_eq!(event.event_type, IncidentEventType::WorkerLifecycle);
+        assert_eq!(event.selected_mode, SelectedMode::Remote);
+        assert!(!event.local_fallback_allowed);
+        assert_eq!(event.worker_id.as_deref(), Some("selected"));
+        assert_eq!(event.command_fingerprint, "test-fingerprint");
+        assert_eq!(event.details["local_wrapper_id"], writer.wrapper_id());
+        assert_eq!(event.details["build_id"], "30156269612433519");
+        assert_eq!(event.details["reason"], "remote_completion_unconfirmed");
+        assert_eq!(
+            event.details.get("reported_refusal").map(String::as_str),
+            phase
+        );
+        assert!(!event.details.contains_key("exit_code"));
+        ledger.append(&event).unwrap();
+    }
+    let lost = unconfirmed_attempt_incident(&writer, "demo", None, false, 124).unwrap();
+    assert_eq!(lost.details["reason"], "daemon_release_unconfirmed");
+    assert!(!lost.details.contains_key("reported_refusal"));
+    ledger.append(&lost).unwrap();
+    assert!(unconfirmed_attempt_incident(&writer, "demo", None, true, 125).is_none());
+    let read = IncidentLedger::with_path(ledger.path()).read_all();
+    assert_eq!(read.len(), 4);
+    assert_eq!(read[3], lost);
+    assert_eq!(
+        read[0].details["reported_refusal"],
+        "disk_admission_refused"
+    );
+    assert_eq!(read[1].details["reported_refusal"], "cpu_admission_refused");
+    assert!(!read[2].details.contains_key("reported_refusal"));
+    assert!(
+        !std::fs::read_to_string(ledger.path())
+            .unwrap()
+            .contains("private-marker")
+    );
+    assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+}
+
 #[test]
 fn exhausted_admission_refusal_records_no_admissible_worker_incident() {
     let tried = [

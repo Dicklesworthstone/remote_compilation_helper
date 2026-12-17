@@ -1934,6 +1934,12 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         project_ids.push(default_project_name);
     }
     let mut command_fingerprints = Vec::new();
+    // Both exec and diagnose join the caller's argv with join_exec_command.
+    // An ownership incident uses the exact durable lease fingerprint. Never
+    // hash the normalized classifier form, which can discard caller options.
+    if !command.trim().is_empty() {
+        command_fingerprints.push(crate::hook::lease_command_fingerprint(command));
+    }
     for candidate in [details.original.trim(), details.normalized.trim()] {
         let fp = rch_common::redaction::redact_secrets(candidate);
         if !fp.trim().is_empty() && !command_fingerprints.contains(&fp) {

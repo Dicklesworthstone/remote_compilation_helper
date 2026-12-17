@@ -6578,6 +6578,40 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
     assert!(miss_human_out.contains("RCH-I014"));
     assert!(miss_human_out.contains("showing newest 16 of 18"));
 
+    // Ownership failures carry a lease fingerprint instead of redacted argv.
+    // A foreign project and a different invocation must not enter this chain.
+    let mut ownership = String::new();
+    for (project, command, timestamp) in [
+        (project_id.as_str(), "cargo build", 100),
+        ("foreign-project", "cargo build", 101),
+        (project_id.as_str(), "cargo build --release", 102),
+    ] {
+        let event = IncidentEvent::new(
+            IncidentEventType::WorkerLifecycle,
+            IncidentReasonCode::QueueAmbiguity,
+            IncidentSource::Hook,
+            project,
+            format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex()),
+            SelectedMode::Remote,
+            false,
+            timestamp,
+        )
+        .with_worker_id("w1")
+        .with_detail("reason", "remote_completion_unconfirmed")
+        .with_detail("reported_refusal", "cpu_admission_refused");
+        ownership.push_str(&serde_json::to_string(&event).unwrap());
+        ownership.push('\n');
+    }
+    std::fs::write(&ledger_path, ownership).unwrap();
+    let diagnosed = parse_json(&run_cli(
+        &["--json", "diagnose", "--", "cargo", "build"],
+        &[],
+    ));
+    assert_eq!(
+        diagnosed["data"]["readiness"]["incident_chain"],
+        json!([{"reason_code":"RCH-I015","occurred_at_unix_ms":100}])
+    );
+
     // 7. Unverified health must never report remote_ready=true.
     std::fs::write(&ledger_path, "").unwrap();
     *scenario.lock().unwrap() = Scenario::UnverifiedHealth;

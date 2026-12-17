@@ -513,6 +513,46 @@ impl ResourceRefusal {
     }
 }
 
+/// Diagnostic context only. A supervisor report can outlive a failure to
+/// retire its source locks. It must never become a retry or release grant.
+#[derive(Debug, thiserror::Error)]
+#[error("worker {worker} reported {phase} before cleanup failed")]
+struct ReportedRefusal {
+    worker: WorkerId,
+    phase: &'static str,
+}
+
+fn unconfirmed_after_supervisor(
+    error: anyhow::Error,
+    worker: &WorkerId,
+    report: Option<ResourceRefusal>,
+) -> anyhow::Error {
+    let error = match report {
+        Some(refusal) => error.context(ReportedRefusal {
+            worker: worker.clone(),
+            phase: refusal.phase(),
+        }),
+        None => error,
+    };
+    error.context(crate::transfer::RemoteExecutionUnconfirmed)
+}
+
+fn reported_refusal_phase(error: &anyhow::Error, worker: &str) -> Option<&'static str> {
+    if let Some(report) = error.downcast_ref::<ReportedRefusal>() {
+        return (report.worker.as_str() == worker).then_some(report.phase);
+    }
+    // Transport shutdown can also add uncertainty *after* the typed
+    // supervisor error has escaped the transfer pipeline.
+    if let Some(disk) = error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>() {
+        return (disk.worker_id == worker && !disk.started && disk.growth_bytes == 0)
+            .then_some(ResourceRefusal::Disk.phase());
+    }
+    error
+        .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+        .filter(|cpu| cpu.worker_id == worker && !cpu.started)
+        .map(|_| ResourceRefusal::Cpu.phase())
+}
+
 fn release_unconfirmed_error(worker_id: &WorkerId, build_id: u64) -> anyhow::Error {
     anyhow::anyhow!(
         "daemon release for build {build_id} on {worker_id} was not acknowledged; ownership remains uncertain and the command must not be replayed"
@@ -1011,6 +1051,11 @@ fn hook_mode_panic_fail_open_enabled() -> bool {
 /// `sh -c` sees `env VAR=... cargo ...` instead of one quoted command name.
 pub(crate) fn join_exec_command(command_parts: &[String]) -> String {
     shell_words::join(exec_argv(command_parts))
+}
+
+/// Exact identity shared by the durable job lease and incident replay.
+pub(crate) fn lease_command_fingerprint(command: &str) -> String {
+    format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex())
 }
 
 fn exec_argv(command_parts: &[String]) -> Vec<String> {
@@ -2781,7 +2826,7 @@ impl DurableLeaseWriter {
         let identity = JobIdentity::new_local();
         let path =
             absolute_lease_path(directory.join(format!("{}.json", identity.local_wrapper_id)))?;
-        let command_fingerprint = format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex());
+        let command_fingerprint = lease_command_fingerprint(command);
         let process_birth = rch_common::process_identity::current_process_identity();
         let process_start_ticks =
             process_birth
@@ -3515,6 +3560,53 @@ fn exhausted_retry_error(tried_workers: &[WorkerId], error: Option<&str>) -> Opt
         Some(error) => format!("tried workers [{tried}]; {error}"),
         None => format!("tried workers [{tried}]"),
     })
+}
+
+/// A lost completion or release acknowledgement belongs with unresolved
+/// admitted jobs (RCH-I015). RCH-I001 would claim that nothing ran. Use
+/// only the current lease identity and typed evidence, never raw stderr.
+fn unconfirmed_attempt_incident(
+    writer: &DurableLeaseWriter,
+    project: &str,
+    error: Option<&anyhow::Error>,
+    release_acknowledged: bool,
+    now_ms: u64,
+) -> Option<IncidentEvent> {
+    if release_acknowledged {
+        return None;
+    }
+    let reason = match error {
+        Some(error) if is_remote_execution_unconfirmed(error) => "remote_completion_unconfirmed",
+        // Local retirement alone does not imply a missing remote completion.
+        Some(error) if requires_recovery_before_release(error) => return None,
+        _ => "daemon_release_unconfirmed",
+    };
+    // Copy only the correlation fields. Drop this guard before ledger I/O.
+    let lease = writer.lease.lock().unwrap_or_else(|p| p.into_inner());
+    let worker = lease.worker_id.as_deref()?;
+    let build = lease.identity.remote_build_id?;
+    let mut event = IncidentEvent::new(
+        IncidentEventType::WorkerLifecycle,
+        IncidentReasonCode::QueueAmbiguity,
+        IncidentSource::Hook,
+        project,
+        &lease.command_fingerprint,
+        SelectedMode::Remote,
+        false,
+        now_ms,
+    )
+    .with_worker_id(worker)
+    .with_detail("reason", reason)
+    .with_detail("build_id", build.to_string())
+    .with_detail("local_wrapper_id", &lease.identity.local_wrapper_id)
+    .with_control(ControlState {
+        strict_remote_policy: lease.strict_remote,
+        ..ControlState::default()
+    });
+    if let Some(phase) = error.and_then(|error| reported_refusal_phase(error, worker)) {
+        event = event.with_detail("reported_refusal", phase);
+    }
+    Some(event)
 }
 
 /// The incident for a build whose retries ran out because worker admission
@@ -6374,6 +6466,15 @@ pub async fn run_exec(
                 }
             }
         };
+        if let Some(incident) = unconfirmed_attempt_incident(
+            &durable_lease,
+            &project,
+            result.as_ref().err(),
+            release_acknowledged,
+            now_unix_ms(),
+        ) {
+            record_hook_incident(&incident);
+        }
         if let Some(record) = refusal_record {
             record?;
         } else if let Ok(result) = result.as_ref() {
