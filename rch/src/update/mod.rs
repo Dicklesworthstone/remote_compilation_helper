@@ -15,7 +15,7 @@ mod types;
 pub(crate) mod verify;
 
 pub use check::{check_for_updates, spawn_update_check_if_needed};
-pub use download::download_release;
+use download::{SelectedRelease, download_release, select_release};
 pub use install::{install_update, rollback};
 pub(crate) use types::Version;
 pub use types::{Channel, UpdateCheck};
@@ -96,6 +96,7 @@ pub async fn run_update(
     if !update_info.update_available {
         return report_current_version(ctx, &update_info, fleet);
     }
+    let selected = select_release(&update_info, skip_verify)?;
 
     // Show what we're about to do
     if !ctx.is_json() && !yes {
@@ -113,6 +114,7 @@ pub async fn run_update(
             );
         }
         if !dry_run {
+            println!("Release archive: {}", selected.archive.name);
             let stdin = std::io::stdin();
             let mut reader = stdin.lock();
             let mut stdout = std::io::stdout();
@@ -123,11 +125,11 @@ pub async fn run_update(
     }
 
     if dry_run {
-        return preview_update(ctx, &update_info, plan.as_ref());
+        return preview_update(ctx, &update_info, &selected, plan.as_ref());
     }
 
     // Download and verify
-    let download = download_release(ctx, &update_info, skip_verify).await?;
+    let download = download_release(ctx, selected).await?;
 
     let asset = download
         .archive_path
@@ -486,14 +488,19 @@ fn report_current_version(ctx: &OutputContext, info: &UpdateCheck, fleet: bool) 
 fn preview_update(
     ctx: &OutputContext,
     info: &UpdateCheck,
+    selected: &SelectedRelease<'_>,
     plan: Option<&FleetUpdatePlan>,
 ) -> Result<()> {
+    let checksum = selected.checksum.map(|asset| asset.name.as_str());
     if ctx.is_json() {
         let mut data = serde_json::json!({
             "dry_run": true,
             "update_available": true,
             "current_version": info.current_version.to_string(),
             "latest_version": info.latest_version.to_string(),
+            "archive": selected.archive.name,
+            "checksum": checksum,
+            "skip_verify": selected.skip_verify,
         });
         if let Some(plan) = plan {
             data["fleet"] =
@@ -502,6 +509,13 @@ fn preview_update(
         ctx.json(&ApiResponse::ok("update", data))?;
     } else {
         let mut text = format!("Dry run: would update to {}", info.latest_version);
+        text.push_str("\nRelease archive: ");
+        text.push_str(&selected.archive.name);
+        text.push_str("\nChecksum file: ");
+        text.push_str(checksum.unwrap_or("absent"));
+        if selected.skip_verify {
+            text.push_str("\nWarning: signature verification disabled by --skip-verify");
+        }
         if let Some(plan) = plan {
             text.push_str("\nWorkers selected for update: ");
             text.push_str(&plan.worker_ids().join(", "));
@@ -893,6 +907,56 @@ mod tests {
         (ctx, out)
     }
 
+    fn preview_fixture() -> UpdateCheck {
+        let mut info = create_test_update_check(true);
+        let core = format!(
+            "rch-v2.0.0-{}{}",
+            types::current_target(),
+            types::current_release_archive_extension()
+        );
+        info.assets = [
+            core.clone(),
+            format!("{core}.sha256"),
+            format!("{core}.minisig"),
+        ]
+        .into_iter()
+        .map(|name| types::ReleaseAsset {
+            browser_download_url: format!("https://example.invalid/{name}"),
+            name,
+            size: 1,
+            content_type: "application/octet-stream".to_owned(),
+        })
+        .collect();
+        info
+    }
+
+    #[test]
+    fn preview_and_download_require_the_core_archives_own_companions() {
+        let mut info = preview_fixture();
+        info.assets[2].name = "rabs.tar.gz.minisig".into();
+        assert!(matches!(
+            select_release(&info, false),
+            Err(UpdateError::SignatureVerificationFailed(_))
+        ));
+        info.assets[1].name = "rabs.tar.gz.sha256".into();
+        assert!(matches!(
+            select_release(&info, false),
+            Err(UpdateError::ChecksumMissing { .. })
+        ));
+        let selected = select_release(&info, true).unwrap();
+        let (ctx, out) = capture_update(None);
+        preview_update(&ctx, &info, &selected, None).unwrap();
+        let text = out.to_string_lossy();
+        assert!(text.contains("Checksum file: absent") && text.contains("--skip-verify"));
+        info.assets[0].name = info.assets[0].name.replacen("rch-", "rabs-", 1);
+        for skip in [false, true] {
+            assert!(matches!(
+                select_release(&info, skip),
+                Err(UpdateError::UnsupportedPlatform(_))
+            ));
+        }
+    }
+
     #[test]
     fn test_update_fleet_dry_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -901,9 +965,12 @@ mod tests {
         // A later config change cannot redirect a previously selected plan.
         std::fs::write(dir.path().join("workers.toml"), "workers = []").unwrap();
         let (ctx, output) = capture_update(None);
-        preview_update(&ctx, &create_test_update_check(true), Some(&plan)).unwrap();
+        let info = preview_fixture();
+        let selected = select_release(&info, false).unwrap();
+        preview_update(&ctx, &info, &selected, Some(&plan)).unwrap();
         let plain = output.to_string_lossy();
         assert!(plain.contains("2.0.0"), "{plain}");
+        assert!(plain.contains(&info.assets[1].name), "{plain}");
         assert!(plain.contains("selected for update: selected"), "{plain}");
         assert!(!plain.contains("parked"), "{plain}");
     }
@@ -913,9 +980,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _guard = TestConfigDirGuard::new(dir.path().to_owned());
         let plan = fleet_fixture(dir.path());
+        let info = preview_fixture();
+        let selected = select_release(&info, false).unwrap();
         for format in [OutputFormat::Json, OutputFormat::Toon] {
             let (ctx, output) = capture_update(Some(format));
-            preview_update(&ctx, &create_test_update_check(true), Some(&plan)).unwrap();
+            preview_update(&ctx, &info, &selected, Some(&plan)).unwrap();
             let mut document = output.to_string_lossy();
             if format == OutputFormat::Toon {
                 document = toon_rust::toon_to_json(&document).unwrap();
@@ -924,6 +993,9 @@ mod tests {
             assert_eq!(value["success"], true);
             assert_eq!(value["command"], "update");
             assert_eq!(value["data"]["dry_run"], true);
+            assert_eq!(value["data"]["archive"], info.assets[0].name);
+            assert_eq!(value["data"]["checksum"], info.assets[1].name);
+            assert_eq!(value["data"]["skip_verify"], false);
             assert_eq!(value["data"]["fleet"]["attempted"], false);
             assert_eq!(
                 value["data"]["fleet"]["worker_ids"],
@@ -941,7 +1013,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn update_check_and_preview_propagate_lost_output() {
-        let info = create_test_update_check(true);
+        let info = preview_fixture();
+        let selected = select_release(&info, false).unwrap();
         for format in [OutputFormat::Json, OutputFormat::Toon] {
             for check in [false, true] {
                 let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -958,7 +1031,7 @@ mod tests {
                 let result = if check {
                     display_update_check(&ctx, &info, false)
                 } else {
-                    preview_update(&ctx, &info, None)
+                    preview_update(&ctx, &info, &selected, None)
                 };
                 assert!(crate::output_delivery_failed(&result.unwrap_err()));
             }

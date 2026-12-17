@@ -9,6 +9,7 @@
 # Test helper setup
 setup() {
     export INSTALL_SCRIPT="$BATS_TEST_DIRNAME/../install.sh"
+    export RELEASE_GATE="$BATS_TEST_DIRNAME/../scripts/check_release_assets.sh"
     export TEST_DIR="$BATS_TEST_TMPDIR"
     export HOME="$TEST_DIR/home" TMPDIR="$TEST_DIR"
     export XDG_RUNTIME_DIR="$TEST_DIR/runtime" XDG_CACHE_HOME="$HOME/.cache"
@@ -21,6 +22,7 @@ setup() {
     export RCH_INSTALL_DIR="$INSTALL_DIR"
     export RCH_CONFIG_DIR="$CONFIG_DIR"
     unset RCH_INSTALLER_LIB RCH_SKIP_FLEET_SYNC RCH_RABS_INSTALL_DIR RCH_OFFLINE_RABS_TARBALL VERSION
+    unset RCH_REQUIRED_PLATFORMS RCH_OPTIONAL_PLATFORMS
     export RCH_NO_HOOK=1 RCH_NO_RC=1 RCH_SKIP_SKILL=1
     export NO_GUM=1
 
@@ -517,6 +519,188 @@ run_rabs_archive() {
 
 @test "uname commands available for platform detection" {
     command -v uname
+}
+
+# ============================================================================
+# Release assets
+# ============================================================================
+
+make_release_fixture() {
+    export RELEASE_DIR="$TEST_DIR/release"
+    export CORE_FILE=rch-v2.1.44-x86_64-unknown-linux-gnu.tar.gz
+    export RCH_REQUIRED_PLATFORMS='linux-x86_64|tar.gz|x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl,linux-x86_64'
+    export RCH_OPTIONAL_PLATFORMS=
+    mkdir "$RELEASE_DIR"
+    write_core_fixture "$TEST_DIR/core" rch rch-hook rchd rch-wkr
+    tar -czf "$RELEASE_DIR/$CORE_FILE" -C "$TEST_DIR/core" rch rch-hook rchd rch-wkr
+    if command -v sha256sum >/dev/null; then
+        DIGEST=$(sha256sum "$RELEASE_DIR/$CORE_FILE" | awk '{print $1}')
+    else
+        DIGEST=$(shasum -a 256 "$RELEASE_DIR/$CORE_FILE" | awk '{print $1}')
+    fi
+}
+
+@test "release gate requires all DSR core targets and checks every candidate" {
+    make_release_fixture
+    unset RCH_REQUIRED_PLATFORMS
+    local mac=rch-v2.1.44-aarch64-apple-darwin.tar.gz
+    local arm=rch-v2.1.44-aarch64-unknown-linux-gnu.tar.gz
+    local musl=rch-v2.1.44-x86_64-unknown-linux-musl.tar.gz
+    # These are shell fixtures for packaging coverage, not native builds.
+    cp "$RELEASE_DIR/$CORE_FILE" "$RELEASE_DIR/$mac"
+    printf '%s  %s\n' "$DIGEST" "$CORE_FILE" "$DIGEST" "$mac" > "$RELEASE_DIR/SHA256SUMS"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"linux-aarch64"* ]]
+    cp "$RELEASE_DIR/$CORE_FILE" "$RELEASE_DIR/$arm"
+    printf '%s *%s\r\n' "$DIGEST" "$arm" >> "$RELEASE_DIR/SHA256SUMS"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -eq 0 ]]
+    cp "$RELEASE_DIR/$CORE_FILE" "$RELEASE_DIR/$musl"
+    printf '%s\n' "$DIGEST" > "$RELEASE_DIR/$musl.sha256"
+    echo changed >> "$RELEASE_DIR/$musl"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"invalid checksum for $musl"* ]]
+}
+
+@test "release gate binds a checksum to one file and never rescues a bad sidecar" {
+    make_release_fixture
+    printf '%s  rabs.tar.gz\n' "$DIGEST" > "$RELEASE_DIR/checksums.txt"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"invalid checksum for $CORE_FILE"* ]]
+    printf '%s  ./%s\n' "$DIGEST" "$CORE_FILE" >> "$RELEASE_DIR/checksums.txt"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -eq 0 ]]
+    printf '%s  %s\n' "$DIGEST" "$CORE_FILE" "$DIGEST" "$CORE_FILE" > "$RELEASE_DIR/SHA256SUMS"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"ambiguous"* ]]
+    printf '%s\n' "$DIGEST" > "$RELEASE_DIR/$CORE_FILE.sha256"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -eq 0 ]]
+    echo malformed >> "$RELEASE_DIR/$CORE_FILE.sha256"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"invalid checksum for $CORE_FILE"* ]]
+}
+
+@test "installer downloads short tagged aliases with checksums.txt and stops on a bad preferred manifest" {
+    make_release_fixture
+    local alias_file=rch-v2.1.44-linux-x86_64.tar.gz
+    mkdir "$TEST_DIR/short"
+    cp "$RELEASE_DIR/$CORE_FILE" "$TEST_DIR/short/$alias_file"
+    export RELEASE_DIR="$TEST_DIR/short"
+    printf '%s *%s\n' "$DIGEST" "$alias_file" > "$RELEASE_DIR/checksums.txt"
+    local probe='
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=local WITH_RABS=false VERSION=2.1.44 REQUIRE_SIGNATURE=false
+        uname() { if [[ "$1" == -s ]]; then echo Linux; else echo x86_64; fi; }
+        detect_platform
+        curl() {
+            [[ "$1" == -fsSL && "$3" == -o && "$2" == */releases/download/v2.1.44/* ]] || return 97
+            echo "${2##*/}" >> "$TEST_DIR/requests"
+            cp "$RELEASE_DIR/${2##*/}" "$4"
+        }
+        clone_and_build_from_source() { exit 97; }
+        download_binaries
+    '
+    run bash -euc "$probe"
+    [[ "$status" -eq 0 && -x "$INSTALL_DIR/rch-hook" ]]
+    cmp "$TEST_DIR/core/rch" "$INSTALL_DIR/rch"
+    printf '%s  unrelated.tar.gz\n' "$DIGEST" > "$RELEASE_DIR/SHA256SUMS"
+    run bash -euc "$probe"
+    [[ "$status" -ne 0 && "$output" == *"Checksum missing, malformed or ambiguous"* ]]
+    [[ "$(grep -cxF checksums.txt "$TEST_DIR/requests")" == 1 ]]
+}
+
+@test "a valid digest cannot rescue an incomplete core or pair RABS with musl" {
+    make_release_fixture
+    local alias_file=rch-v2.1.44-linux-x86_64.tar.gz
+    tar -czf "$RELEASE_DIR/$alias_file" -C "$TEST_DIR/core" rch rchd rch-wkr
+    (
+        cd "$RELEASE_DIR"
+        if command -v sha256sum >/dev/null; then
+            sha256sum "$alias_file" > "$alias_file.sha256"
+        else
+            shasum -a 256 "$alias_file" > "$alias_file.sha256"
+        fi
+    )
+    printf '%s\n' "$DIGEST" > "$RELEASE_DIR/$CORE_FILE.sha256"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"invalid core archive"* ]]
+    local musl=rch-v2.1.44-x86_64-unknown-linux-musl.tar.gz
+    mkdir "$TEST_DIR/musl"
+    cp "$RELEASE_DIR/$CORE_FILE" "$TEST_DIR/musl/$musl"
+    printf '%s\n' "$DIGEST" > "$TEST_DIR/musl/$musl.sha256"
+    touch "$TEST_DIR/musl/rabs-v2.1.44-x86_64-unknown-linux-gnu.tar.gz"
+    run bash "$RELEASE_GATE" --dir "$TEST_DIR/musl" --tag v2.1.44 --require-rabs
+    [[ "$status" -ne 0 && "$output" == *"requires matching core $CORE_FILE"* ]]
+}
+
+@test "optional targets may be absent but advertised bytes must verify" {
+    make_release_fixture
+    export RCH_OPTIONAL_PLATFORMS='macos-x86_64|tar.gz|x86_64-apple-darwin'
+    printf '%s\n' "$DIGEST" > "$RELEASE_DIR/$CORE_FILE.sha256"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -eq 0 && "$output" == *"macos-x86_64"* ]]
+    local mac=rch-v2.1.44-x86_64-apple-darwin.tar.gz
+    cp "$RELEASE_DIR/$CORE_FILE" "$RELEASE_DIR/$mac"
+    printf '%064d\n' 0 > "$RELEASE_DIR/$mac.sha256"
+    run bash "$RELEASE_GATE" --dir "$RELEASE_DIR" --tag v2.1.44
+    [[ "$status" -ne 0 && "$output" == *"invalid checksum for $mac"* ]]
+}
+
+@test "a split release cannot shadow its verified RABS archive with an embedded installer" {
+    make_release_fixture
+    mkdir "$TEST_DIR/split"
+    cp "$TEST_DIR/core/rch" "$TEST_DIR/core/rabs-install"
+    (
+        cd "$TEST_DIR/split"
+        tar -czf "$CORE_FILE" -C "$TEST_DIR/core" rch rch-hook rchd rch-wkr rabs-install
+        if command -v sha256sum >/dev/null; then
+            sha256sum "$CORE_FILE" > SHA256SUMS
+        else
+            shasum -a 256 "$CORE_FILE" > SHA256SUMS
+        fi
+        touch rabs-v2.1.44-x86_64-unknown-linux-gnu.tar.gz
+    )
+    run bash "$RELEASE_GATE" --dir "$TEST_DIR/split" --tag v2.1.44 --require-rabs
+    [[ "$status" -ne 0 && "$output" == *"embedded rabs-install shadows"* ]]
+}
+
+@test "published mode verifies advertised bytes and enforces --require-rabs" {
+    make_release_fixture
+    printf '%s  %s\n' "$DIGEST" "$CORE_FILE" > "$RELEASE_DIR/SHA256SUMS"
+    cat > "$TEST_DIR/tools/gh" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == release && "$3" == v2.1.44 && "$*" == *"--repo owner/repo"* ]]
+case "$2" in
+    view) printf '%s\n' "$CORE_FILE" SHA256SUMS; exit 0 ;;
+    download) shift 3 ;;
+    *) exit 97 ;;
+esac
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dir) stage=$2 ;;
+        --repo) [[ "$2" == owner/repo ]] ;;
+        --pattern)
+            if [[ "$2" != "${OMIT:-}" ]]; then cp "$RELEASE_DIR/$2" "$stage/$2"; fi ;;
+        *) exit 97 ;;
+    esac
+    shift 2
+done
+EOF
+    chmod +x "$TEST_DIR/tools/gh"
+    run bash "$RELEASE_GATE" --gh-release v2.1.44 --repo owner/repo
+    [[ "$status" -eq 0 ]]
+    run bash "$RELEASE_GATE" --gh-release v2.1.44 --repo owner/repo --require-rabs
+    [[ "$status" -ne 0 && "$output" == *"required RABS archive missing"* ]]
+    export OMIT=SHA256SUMS
+    run bash "$RELEASE_GATE" --gh-release v2.1.44 --repo owner/repo
+    [[ "$status" -ne 0 && "$output" == *"missing advertised asset SHA256SUMS"* ]]
+    unset OMIT
+    echo changed >> "$RELEASE_DIR/$CORE_FILE"
+    run bash "$RELEASE_GATE" --gh-release v2.1.44 --repo owner/repo
+    [[ "$status" -ne 0 && "$output" == *"invalid checksum for $CORE_FILE"* ]]
 }
 
 # ============================================================================

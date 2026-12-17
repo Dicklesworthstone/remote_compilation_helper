@@ -522,6 +522,10 @@ detect_platform() {
         if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
             die "--with-rabs requires a GNU libc host; musl RABS releases are not available"
         fi
+    elif [[ "${RELEASE_TARGETS[0]}" != "$TARGET" ]]; then
+        # Older releases sometimes use the short platform alias. Keep it
+        # last for both versioned and unversioned core archive names.
+        RELEASE_TARGETS+=("$TARGET")
     fi
 
     success "Platform: $TARGET"
@@ -1185,7 +1189,7 @@ download_binaries() {
 
     if [[ "$downloaded" != "true" ]]; then
         local candidate_target unversioned_asset version_url
-        for candidate_target in ${RELEASE_TARGETS[@]+"${RELEASE_TARGETS[@]}"} "$TARGET"; do
+        for candidate_target in ${RELEASE_TARGETS[@]+"${RELEASE_TARGETS[@]}"}; do
             unversioned_asset="rch-${candidate_target}.${asset_ext}"
             version_url=$(release_download_url "$tag_name" "$unversioned_asset") || return 1
             info "Downloading $unversioned_asset from $tag_name..."
@@ -1417,24 +1421,23 @@ download_and_verify_asset_checksum() {
     local asset_path="$3"
     local sidecar_url="$4"
 
-    local checksum_file="$TEMP_DIR/${asset_name}.SHA256SUMS"
     local sidecar_file="$TEMP_DIR/${asset_name}.sha256"
     if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$sidecar_url" -o "$sidecar_file" 2>/dev/null; then
-        local expected
-        if ! expected=$(extract_checksum_from_manifest "$(cat "$sidecar_file")" "$asset_name" true); then
-            error "Invalid or ambiguous checksum sidecar for $asset_name"
-            return 1
-        fi
-        printf '%s  %s\n' "$expected" "$asset_name" > "$checksum_file"
-    else
-        local manifest_url
-        manifest_url=$(release_download_url "$tag" SHA256SUMS) || return 1
-        if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$manifest_url" -o "$checksum_file" 2>/dev/null; then
-            error "No checksum available for $asset_name from $tag; installation refused"
-            return 1
-        fi
+        verify_checksum "$asset_path" "$sidecar_file" "$asset_name" true
+        return $?
     fi
-    verify_checksum "$asset_path" "$checksum_file" "$asset_name" || return 1
+
+    local manifest manifest_url checksum_file
+    for manifest in SHA256SUMS checksums.txt; do
+        checksum_file="$TEMP_DIR/${asset_name}.$manifest"
+        manifest_url=$(release_download_url "$tag" "$manifest") || return 1
+        if curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} "$manifest_url" -o "$checksum_file" 2>/dev/null; then
+            verify_checksum "$asset_path" "$checksum_file" "$asset_name"
+            return $?
+        fi
+    done
+    error "No checksum available for $asset_name from $tag; installation refused"
+    return 1
 }
 
 install_prebuilt_rabs_archive() {
@@ -1508,11 +1511,13 @@ verify_checksum() {
     local file="$1"
     local checksum_file="$2"
     local filename="$3"
+    local allow_bare="${4:-false}"
 
     info "Verifying checksum..."
 
-    local expected
-    if ! expected=$(extract_checksum_from_manifest "$(cat "$checksum_file")" "$filename"); then
+    local expected manifest_content
+    if ! manifest_content=$(cat "$checksum_file") ||
+       ! expected=$(extract_checksum_from_manifest "$manifest_content" "$filename" "$allow_bare"); then
         error "Checksum missing, malformed or ambiguous for $filename"
         return 1
     fi
@@ -1524,9 +1529,9 @@ verify_checksum() {
 
     local computed
     if command_exists sha256sum; then
-        computed=$(sha256sum "$file" | awk '{print $1}')
+        computed=$(sha256sum < "$file" | awk '{print $1}') || return 1
     elif command_exists shasum; then
-        computed=$(shasum -a 256 "$file" | awk '{print $1}')
+        computed=$(shasum -a 256 < "$file" | awk '{print $1}') || return 1
     else
         error "No SHA256 tool found (sha256sum or shasum required)"
         return 1

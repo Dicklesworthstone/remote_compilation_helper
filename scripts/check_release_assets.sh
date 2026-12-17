@@ -10,14 +10,9 @@
 # platform, or a release cut via the dsr fallback can omit one (see the
 # "dsr drops linux archives" operational note), and nothing flags it.
 #
-# This gate is INSTALLABILITY-based, mirroring how the self-updater resolves an
-# asset: `current_release_targets()` returns, per platform, an ORDERED list of
-# accepted archive names (the canonical target triple AND short aliases), and the
-# updater downloads the first one that exists. So a platform is "covered" when ANY
-# of its accepted archive names is present together with a checksum the updater
-# accepts — a per-archive `.sha256` sidecar OR a consolidated SHA256SUMS /
-# checksums.txt (the checksum is enforced on download; see find_checksum_asset).
-# Required platforms must be covered; optional ones only warn.
+# Check the bytes of every published candidate. The installer and updater
+# can prefer different targets, and neither retries a bad checksum with a
+# lower priority archive. Use the installer checksum parser for both modes.
 #
 # Run it two ways:
 #
@@ -37,8 +32,7 @@
 # archive as equivalent to the triple, and tolerates absent optional platforms —
 # so it can run in ordinary CI and can never silently degrade into a no-op.
 #
-# Required platforms = where the tool MUST be installable (the worker fleet +
-# common dev machines): linux-x86_64 and macos-aarch64. The accepted-name sets
+# Required core platforms follow packaging/dsr-split-profile.toml. The name sets
 # track current_release_targets() in rch/src/update/types.rs — keep them in sync.
 # Override with RCH_REQUIRED_PLATFORMS / RCH_OPTIONAL_PLATFORMS (space-separated
 # "<label>|<ext>|<name1>,<name2>,..." entries).
@@ -47,15 +41,15 @@ set -euo pipefail
 
 # --- canonical platform sets -----------------------------------------------------
 # Each entry: "<label>|<archive-ext>|<accepted-name-1>,<accepted-name-2>,...".
-# A platform is covered if ANY accepted name has both <archive> and <archive>.sha256.
+# Each required platform must publish a tagged core archive.
 
 DEFAULT_REQUIRED_PLATFORMS=(
     "linux-x86_64|tar.gz|x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl,linux-x86_64"
+    "linux-aarch64|tar.gz|aarch64-unknown-linux-gnu,linux-aarch64"
     "macos-aarch64|tar.gz|aarch64-apple-darwin,darwin-aarch64"
 )
 # Best-effort platforms (built when a runner is available; absence → warn, never fail).
 DEFAULT_OPTIONAL_PLATFORMS=(
-    "linux-aarch64|tar.gz|aarch64-unknown-linux-gnu,linux-aarch64"
     "macos-x86_64|tar.gz|x86_64-apple-darwin,darwin-x86_64"
     "windows-x86_64|zip|x86_64-pc-windows-msvc,windows-x86_64"
 )
@@ -80,13 +74,14 @@ usage() {
 Usage:
   check_release_assets.sh --dir <artifacts-dir> --tag <tag> [--require-rabs]
   check_release_assets.sh --check-rabs-archive <tar.gz> --target <linux-gnu-triple> [--skip-unwind-check]
-  check_release_assets.sh --gh-release <tag> [--repo <owner/name>]
+  check_release_assets.sh --gh-release <tag> [--repo <owner/name>] [--require-rabs]
   check_release_assets.sh --self-test
 
-Asserts every REQUIRED platform is installable from the release: some accepted
-archive name (triple or alias) plus a checksum (its .sha256 or a consolidated
-SHA256SUMS/checksums.txt) is present.
-With --check-rabs-archive (or --require-rabs in --dir mode), validates that a
+Checks tagged core coverage and verifies actual archive bytes against the first
+available checksum source (.sha256, SHA256SUMS, checksums.txt). Published mode
+downloads release archives and checksums to a private temporary directory.
+--require-rabs requires the Linux x86_64 GNU pair. Each published RABS archive
+needs a matching GNU core. --check-rabs-archive independently checks that a
 Linux GNU RABS release archive contains all 9 native ELF64 binaries for the
 declared target, with non-zero byte sizes and panic=unwind symbols on wrappers.
 Exit 0 = covered/valid; exit 1 = missing/invalid (or bad usage).
@@ -132,7 +127,7 @@ check_rabs_archive() {
     local expected_machine
     expected_machine="$(rabs_target_elf_machine "$target")" || return 1
 
-    if [[ ! -f "$archive" || ! -s "$archive" ]]; then
+    if [[ ! -f "$archive" || -L "$archive" || ! -s "$archive" ]]; then
         echo "RCH-GATE-RABS-ARCHIVE: missing or empty archive: $archive" >&2
         return 1
     fi
@@ -166,7 +161,9 @@ check_rabs_archive() {
         return 1
     fi
 
-    local -A seen=()
+    # Names are restricted to the flat allowlist below. Avoid associative
+    # arrays so the gate also runs under the macOS system Bash.
+    local seen=" "
     local idx
     for (( idx=0; idx < ${#member_names[@]}; idx++ )); do
         name="${member_names[$idx]}"
@@ -175,7 +172,7 @@ check_rabs_archive() {
             echo "RCH-GATE-RABS-ARCHIVE: non-flat or unsafe tar member path rejected: $name" >&2
             return 1
         fi
-        if [[ -n "${seen[$name]+x}" ]]; then
+        if [[ "$seen" == *" $name "* ]]; then
             echo "RCH-GATE-RABS-ARCHIVE: duplicate tar member rejected: $name" >&2
             return 1
         fi
@@ -199,19 +196,19 @@ check_rabs_archive() {
                 return 1
                 ;;
         esac
-        seen["$name"]=1
+        seen+="$name "
     done
 
     local tool
     for tool in "${RABS_ALL_TOOLS[@]}"; do
-        if [[ -z "${seen[$tool]+x}" ]]; then
+        if [[ "$seen" != *" $tool "* ]]; then
             echo "RCH-GATE-RABS-ARCHIVE: archive $archive is missing required RABS binary: $tool" >&2
             return 1
         fi
     done
 
     local unpack_dir
-    unpack_dir="$(mktemp -d)"
+    unpack_dir="$(mktemp -d)" || return 1
     local rc=0
     if ! tar -xzf "$archive" -C "$unpack_dir" "${RABS_ALL_TOOLS[@]}" 2>/dev/null; then
         echo "RCH-GATE-RABS-ARCHIVE: failed to extract RABS binaries from $archive" >&2
@@ -277,46 +274,93 @@ check_rabs_archive() {
 
 # --- core check ------------------------------------------------------------------
 
-# platform_covered <tag> <have_fn> <ext> <names_csv> <has_consolidated>
-#   Returns 0 if ANY accepted name has its archive present together with a checksum
-#   the updater would accept — either a per-archive "<archive>.sha256" sidecar or a
-#   release-wide consolidated file (SHA256SUMS / checksums.txt; see
-#   find_checksum_asset in download.rs). <has_consolidated> is 1 when such a
-#   consolidated file is present in the release. Returns 1 otherwise.
-platform_covered() {
-    local tag="$1" have_fn="$2" ext="$3" names_csv="$4" has_consolidated="$5"
-    local name archive
-    local IFS=','
-    for name in $names_csv; do
-        [[ -z "$name" ]] && continue
-        archive="rch-${tag}-${name}.${ext}"
-        if "$have_fn" "$archive"; then
-            if "$have_fn" "${archive}.sha256" || [[ "$has_consolidated" == "1" ]]; then
-                return 0
-            fi
+# Check the same source the clients will use. A broken higher-priority
+# sidecar or manifest cannot be rescued by a different checksum source.
+verify_asset() {
+    local dir="$1" archive="$2" manifest bare=false
+    if [[ ! -f "$dir/$archive" || -L "$dir/$archive" || ! -s "$dir/$archive" ]]; then
+        echo "RCH-GATE-RELEASE-ASSETS: missing, linked or empty archive: $archive" >&2
+        return 1
+    fi
+    for manifest in "$archive.sha256" SHA256SUMS checksums.txt; do
+        [[ -e "$dir/$manifest" || -L "$dir/$manifest" ]] || continue
+        if [[ "$manifest" == "$archive.sha256" ]]; then bare=true; fi
+        if [[ ! -f "$dir/$manifest" || -L "$dir/$manifest" || ! -s "$dir/$manifest" ]] ||
+           ! verify_checksum "$dir/$archive" "$dir/$manifest" "$archive" "$bare" >/dev/null; then
+            echo "RCH-GATE-RELEASE-ASSETS: invalid checksum for $archive in $manifest" >&2
+            return 1
         fi
+        return 0
     done
+    echo "RCH-GATE-RELEASE-ASSETS: missing checksum for $archive" >&2
     return 1
 }
 
-# check_platforms <tag> <have_fn>
+# Inspect headers without executing release binaries. DSR ships four
+# executable, flat core members. GNU tar prints owner/group in one column,
+# while bsdtar prints a link count and separate owner and group columns.
+check_core_archive() {
+    local archive="$1" split="${2:-0}"
+    if [[ "$archive" == *.zip ]]; then
+        unzip -tqq "$archive" && unzip -Z1 "$archive" | awk '$0 == "rch-wkr.exe" { n++ } END { exit n != 1 }'
+        return $?
+    fi
+    if ! LC_ALL=C tar -tzvf "$archive" | awk -v split_release="$split" '
+        {
+            name = $NF
+            bsd = ($2 ~ /^[0-9]+$/)
+            if (NF != (bsd ? 9 : 6)) bad = 1
+            size = (bsd ? $5 : $3)
+            if ($1 !~ /^-/ || name !~ /^[A-Za-z0-9._-]+$/ || seen[name]++) bad = 1
+            # An embedded installer takes precedence over the separate RABS
+            # download. Do not certify a sidecar the installer would bypass.
+            if (split_release && name == "rabs-install") {
+                print "embedded rabs-install shadows the separate RABS archive"
+                bad = 1
+            }
+            if (name ~ /^(rch|rch-hook|rchd|rch-wkr)$/) {
+                if ($1 !~ /x/ || size !~ /^[0-9]+$/ || size == 0) bad = 1
+                if (name == "rch-hook" && size >= 1500000) bad = 1
+                core++
+            }
+        }
+        END { exit bad || core != 4 }
+    ' >&2; then
+        echo "RCH-GATE-RELEASE-ASSETS: invalid core archive (expected four executable core tools and rch-hook below 1500000 bytes): $archive" >&2
+        return 1
+    fi
+}
+
+platform_covered() {
+    local tag="$1" dir="$2" ext="$3" names_csv="$4"
+    local name archive tagged=0
+    local -a candidates
+    IFS=',' read -r -a candidates <<< "$names_csv"
+    for name in ${candidates[@]+"${candidates[@]}"}; do
+        [[ "$name" =~ ^[A-Za-z0-9._-]+$ && "$ext" =~ ^(tar\.gz|zip)$ ]] || return 1
+        for archive in "rch-$tag-$name.$ext" "rch-$name.$ext"; do
+            [[ -e "$dir/$archive" || -L "$dir/$archive" ]] || continue
+            verify_asset "$dir" "$archive" || return 1
+            check_core_archive "$dir/$archive" || return 1
+            if [[ "$archive" == "rch-$tag-$name.$ext" ]]; then tagged=1; fi
+        done
+    done
+    # Distinguish missing coverage from a broken archive on optional targets.
+    [[ "$tagged" == 1 ]] || return 2
+}
+
+# check_platforms <tag> <dir>
 #   Prints findings to stderr; returns 1 if any REQUIRED platform is uncovered.
 check_platforms() {
-    local tag="$1" have_fn="$2"
+    local tag="$1" dir="$2"
     local entry label ext names
     local -a missing=() warned=()
-
-    # A consolidated checksum file covers every archive in the release.
-    local has_consolidated=0
-    if "$have_fn" "SHA256SUMS" || "$have_fn" "checksums.txt"; then
-        has_consolidated=1
-    fi
 
     while IFS= read -r entry; do
         [[ -z "$entry" ]] && continue
         label="${entry%%|*}"; entry="${entry#*|}"
         ext="${entry%%|*}";   names="${entry#*|}"
-        if ! platform_covered "$tag" "$have_fn" "$ext" "$names" "$has_consolidated"; then
+        if ! platform_covered "$tag" "$dir" "$ext" "$names"; then
             missing+=("${label} (looked for: $(fmt_names "$tag" "$ext" "$names"))")
         fi
     done < <(read_platforms "${RCH_REQUIRED_PLATFORMS+1}" "${RCH_REQUIRED_PLATFORMS:-}" "${DEFAULT_REQUIRED_PLATFORMS[@]}")
@@ -325,8 +369,13 @@ check_platforms() {
         [[ -z "$entry" ]] && continue
         label="${entry%%|*}"; entry="${entry#*|}"
         ext="${entry%%|*}";   names="${entry#*|}"
-        if ! platform_covered "$tag" "$have_fn" "$ext" "$names" "$has_consolidated"; then
+        if platform_covered "$tag" "$dir" "$ext" "$names"; then
+            continue
+        elif [[ $? == 2 ]]; then
             warned+=("$label")
+        else
+            echo "RCH-GATE-RELEASE-ASSETS: invalid advertised archive for $label" >&2
+            return 1
         fi
     done < <(read_platforms "${RCH_OPTIONAL_PLATFORMS+1}" "${RCH_OPTIONAL_PLATFORMS:-}" "${DEFAULT_OPTIONAL_PLATFORMS[@]}")
 
@@ -339,13 +388,9 @@ check_platforms() {
         printf '    - %s\n' "${missing[@]}" >&2
         cat >&2 <<'EOF'
 
-Each required platform needs at least one accepted archive name (canonical triple
-OR short alias) PLUS a checksum the updater accepts (a per-archive .sha256 sidecar
-or a consolidated SHA256SUMS / checksums.txt), or the installer/self-updater 404s
-on that platform for real users (this is how rch#23 happened). Fix by ensuring the
-platform's build ran and uploaded an archive + checksum. The accepted-name sets
-live at the top of this script and track current_release_targets() in
-rch/src/update/types.rs.
+Publish a tagged archive for every required platform. Every candidate must
+match its own .sha256 sidecar or an exact SHA256SUMS / checksums.txt entry.
+Check the names and archive contents before retrying.
 EOF
         return 1
     fi
@@ -367,36 +412,33 @@ fmt_names() {
 
 run_dir_mode() {
     local dir="$1" tag="$2" require_rabs="${3:-0}" skip_unwind="${4:-0}"
-    [[ -d "$dir" ]] || { echo "check_release_assets: artifacts dir not found: $dir" >&2; exit 1; }
-    _have_in_dir() { [[ -f "$dir/$1" ]]; }
-    if ! check_platforms "$tag" _have_in_dir; then
-        exit 1
-    fi
-    local has_consolidated=0
-    if [[ -f "$dir/SHA256SUMS" || -f "$dir/checksums.txt" ]]; then
-        has_consolidated=1
-    fi
-    local target rabs_archive
+    [[ -d "$dir" ]] || { echo "check_release_assets: artifacts dir not found: $dir" >&2; return 1; }
+    check_platforms "$tag" "$dir" || return 1
+    local target rabs_archive core
     for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-        rabs_archive="$dir/rabs-${tag}-${target}.tar.gz"
-        if [[ -f "$rabs_archive" ]]; then
-            if [[ ! -f "${rabs_archive}.sha256" && "$has_consolidated" != "1" ]]; then
-                echo "RCH-GATE-RABS-ARCHIVE: missing checksum for ${rabs_archive}" >&2
-                exit 1
+        rabs_archive="rabs-${tag}-${target}.tar.gz"
+        if [[ -e "$dir/$rabs_archive" || -L "$dir/$rabs_archive" ]]; then
+            # --with-rabs requests the exact GNU triple, even when a musl
+            # archive or short alias satisfies an ordinary core installation.
+            core="rch-${tag}-${target}.tar.gz"
+            if ! verify_asset "$dir" "$core" || ! check_core_archive "$dir/$core" 1; then
+                echo "RCH-GATE-RABS-ARCHIVE: $rabs_archive requires matching core $core" >&2
+                return 1
             fi
-            check_rabs_archive "$rabs_archive" "$target" "$skip_unwind" || exit 1
+            verify_asset "$dir" "$rabs_archive" || return 1
+            check_rabs_archive "$dir/$rabs_archive" "$target" "$skip_unwind" || return 1
         elif [[ "$require_rabs" == "1" && "$target" == "x86_64-unknown-linux-gnu" ]]; then
             echo "RCH-GATE-RABS-ARCHIVE: required RABS archive missing: ${rabs_archive}" >&2
-            exit 1
+            return 1
         fi
     done
-    echo "check_release_assets: OK — release ${tag} is installable on every required platform (${dir}/)"
+    echo "check_release_assets: OK — verified release $tag archives and checksums for every required platform"
 }
 
 # --- mode: live GitHub release ---------------------------------------------------
 
 run_gh_mode() {
-    local tag="$1" repo="${2:-}"
+    local tag="$1" repo="$2" require_rabs="$3" stage="$4"
     command -v gh >/dev/null 2>&1 || { echo "check_release_assets: gh CLI not found (needed for --gh-release)" >&2; exit 1; }
     local -a gh_args=(release view "$tag" --json assets -q '.assets[].name')
     [[ -n "$repo" ]] && gh_args+=(--repo "$repo")
@@ -405,93 +447,124 @@ run_gh_mode() {
         echo "RCH-GATE-RELEASE-ASSETS: could not read GitHub release ${tag} (does it exist? is gh authed?)" >&2
         exit 1
     fi
-    _have_in_release() { grep -Fxq -- "$1" <<<"$asset_list"; }
-    if check_platforms "$tag" _have_in_release; then
-        echo "check_release_assets: OK — published release ${tag} is installable on every required platform"
-    else
-        exit 1
+    # Exact, flat patterns only. Never let a release name become an option,
+    # glob, or path. Missing advertised files must not change precedence.
+    local name
+    local -a assets=() download=(release download "$tag" --dir "$stage")
+    [[ -z "$repo" ]] || download+=(--repo "$repo")
+    while IFS= read -r name; do
+        if [[ "$name" =~ ^(rch|rabs)-[a-zA-Z0-9._+-]+\.(tar\.gz|zip)(\.sha256)?$ ||
+              "$name" == SHA256SUMS || "$name" == checksums.txt ]]; then
+            download+=(--pattern "$name")
+            assets+=("$name")
+        fi
+    done <<< "$asset_list"
+    if [[ ${#assets[@]} -eq 0 ]] || ! gh "${download[@]}"; then
+        echo "RCH-GATE-RELEASE-ASSETS: no assets or download failed for $tag" >&2
+        return 1
     fi
+    for name in "${assets[@]}"; do
+        if [[ ! -f "$stage/$name" || -L "$stage/$name" ]]; then
+            echo "RCH-GATE-RELEASE-ASSETS: missing advertised asset $name" >&2
+            return 1
+        fi
+    done
+    run_dir_mode "$stage" "$tag" "$require_rabs"
 }
 
 # --- mode: self-test -------------------------------------------------------------
 
 run_self_test() {
-    local tmp tag="v9.9.9-selftest"
-    tmp="$(mktemp -d)"
-    # shellcheck disable=SC2064
-    trap "rm -rf '$tmp'" EXIT
+    local tmp="$1" tag="v9.9.9-selftest"
+    unset RCH_REQUIRED_PLATFORMS RCH_OPTIONAL_PLATFORMS
 
-    local entry label ext names first_name
-    _put() { : >"$tmp/rch-${tag}-$1.${2}"; : >"$tmp/rch-${tag}-$1.${2}.sha256"; }
-    _rm()  { rm -f "$tmp/rch-${tag}-$1.${2}" "$tmp/rch-${tag}-$1.${2}.sha256"; }
-    _st_have() { [[ -f "$tmp/$1" ]]; }
-
-    # Populate the FIRST accepted name of every platform (required + optional).
-    for entry in "${DEFAULT_REQUIRED_PLATFORMS[@]}" "${DEFAULT_OPTIONAL_PLATFORMS[@]}"; do
-        label="${entry%%|*}"; entry="${entry#*|}"; ext="${entry%%|*}"; names="${entry#*|}"
-        first_name="${names%%,*}"
-        _put "$first_name" "$ext"
+    local entry names binary digest
+    mkdir "$tmp/core" "$tmp/required" "$tmp/all" "$tmp/missing" "$tmp/alias"
+    for binary in rch rch-hook rchd rch-wkr; do
+        printf 'fixture for %s\n' "$binary" > "$tmp/core/$binary"
+        chmod 755 "$tmp/core/$binary"
     done
+    tar -czf "$tmp/core.tar.gz" -C "$tmp/core" rch rch-hook rchd rch-wkr
+    if command -v sha256sum >/dev/null; then
+        digest=$(sha256sum "$tmp/core.tar.gz" | awk '{print $1}')
+    else
+        digest=$(shasum -a 256 "$tmp/core.tar.gz" | awk '{print $1}')
+    fi
+    _put() {
+        local dir="$1" file="rch-$tag-$2.tar.gz"
+        cp "$tmp/core.tar.gz" "$dir/$file"
+        printf '%s  %s\n' "$digest" "$file" > "$dir/$file.sha256"
+    }
 
     local fails=0
     # extract required platform[0] fields for targeted mutations
     local r0="${DEFAULT_REQUIRED_PLATFORMS[0]}"
-    local r0_ext="${r0#*|}"; r0_ext="${r0_ext%%|*}"
     local r0_names="${r0##*|}"
-    local r0_first="${r0_names%%,*}"
     local r0_alias="${r0_names##*,}"   # last accepted name (alias)
+    for entry in "${DEFAULT_REQUIRED_PLATFORMS[@]}"; do
+        names="${entry##*|}"
+        _put "$tmp/required" "${names%%,*}"
+        if [[ "$entry" != "$r0" ]]; then
+            _put "$tmp/missing" "${names%%,*}"
+            _put "$tmp/alias" "${names%%,*}"
+        fi
+    done
+    cp "$tmp/required/"* "$tmp/all/"
+    _put "$tmp/all" x86_64-apple-darwin
+    _put "$tmp/alias" "$r0_alias"
 
     # 1) full fixture must PASS
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    if check_platforms "$tag" "$tmp/all" >/dev/null 2>&1; then
         echo "  self-test[1] full fixture passes ................. OK"
     else
         echo "  self-test[1] full fixture passes ................. FAIL" >&2; fails=1
     fi
 
     # 2) remove ALL accepted names of a required platform -> FAIL
-    local n
-    local IFS=','
-    for n in $r0_names; do _rm "$n" "$r0_ext"; done
-    unset IFS
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    if check_platforms "$tag" "$tmp/missing" >/dev/null 2>&1; then
         echo "  self-test[2] uncovered required platform fails ... FAIL" >&2; fails=1
     else
         echo "  self-test[2] uncovered required platform fails ... OK"
     fi
 
     # 3) cover that platform via a DIFFERENT accepted name (alias) -> PASS (equivalence)
-    _put "$r0_alias" "$r0_ext"
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    if check_platforms "$tag" "$tmp/alias" >/dev/null 2>&1; then
         echo "  self-test[3] alias name satisfies platform ...... OK"
     else
         echo "  self-test[3] alias name satisfies platform ...... FAIL" >&2; fails=1
     fi
 
     # 4) remove just the alias's .sha256 (no consolidated file) -> FAIL
-    rm -f "$tmp/rch-${tag}-${r0_alias}.${r0_ext}.sha256"
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    local alias_file="rch-$tag-$r0_alias.tar.gz"
+    cp "$tmp/core.tar.gz" "$tmp/missing/$alias_file"
+    if check_platforms "$tag" "$tmp/missing" >/dev/null 2>&1; then
         echo "  self-test[4] archive without checksum fails ..... FAIL" >&2; fails=1
     else
         echo "  self-test[4] archive without checksum fails ..... OK"
     fi
 
     # 5) add a consolidated SHA256SUMS (alias archive still present, no sidecar) -> PASS
-    : >"$tmp/SHA256SUMS"
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    printf '%s  unrelated.tar.gz\n' "$digest" > "$tmp/missing/SHA256SUMS"
+    if check_platforms "$tag" "$tmp/missing" >/dev/null 2>&1; then
+        echo "  self-test[5a] unrelated manifest rejected ........ FAIL" >&2; fails=1
+    else
+        echo "  self-test[5a] unrelated manifest rejected ........ OK"
+    fi
+    printf '%s *%s\r\n' "$digest" "$alias_file" >> "$tmp/missing/SHA256SUMS"
+    if check_platforms "$tag" "$tmp/missing" >/dev/null 2>&1; then
         echo "  self-test[5] consolidated SHA256SUMS covers ..... OK"
     else
         echo "  self-test[5] consolidated SHA256SUMS covers ..... FAIL" >&2; fails=1
     fi
-    rm -f "$tmp/SHA256SUMS"
-    # restore required platform[0] for the next check
-    _put "$r0_first" "$r0_ext"
+    printf '%064d\n' 0 > "$tmp/missing/$alias_file.sha256"
+    if check_platforms "$tag" "$tmp/missing" >/dev/null 2>&1; then
+        echo "  self-test[5b] invalid sidecar wins over manifest . FAIL" >&2; fails=1
+    else
+        echo "  self-test[5b] invalid sidecar wins over manifest . OK"
+    fi
 
     # 6) remove an OPTIONAL platform entirely -> still PASS (warn only)
-    local o0="${DEFAULT_OPTIONAL_PLATFORMS[0]}"
-    local o0_ext="${o0#*|}"; o0_ext="${o0_ext%%|*}"
-    local o0_names="${o0##*|}"
-    for n in ${o0_names//,/ }; do _rm "$n" "$o0_ext"; done
-    if check_platforms "$tag" _st_have >/dev/null 2>&1; then
+    if check_platforms "$tag" "$tmp/required" >/dev/null 2>&1; then
         echo "  self-test[6] absent optional platform passes .... OK"
     else
         echo "  self-test[6] absent optional platform passes .... FAIL" >&2; fails=1
@@ -501,7 +574,7 @@ run_self_test() {
     _make_fake_elf() {
         local out="$1" mach_b0="$2" mach_b1="$3"
         # 64-byte minimal ELF64 little-endian PIE header with requested e_machine.
-        printf '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00'"$mach_b0$mach_b1" >"$out"
+        printf '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00%b%b' "$mach_b0" "$mach_b1" >"$out"
         dd if=/dev/zero bs=1 count=44 >>"$out" 2>/dev/null
         chmod 755 "$out"
     }
@@ -600,7 +673,6 @@ run_self_test() {
     else
         echo "  self-test[12] unexpected tar member fails ....... OK"
     fi
-    rm -f "$rabs_dir/unexpected-extra"
 
     # 13) non-executable RABS binary in tar header fails closed
     chmod 644 "$rabs_dir/rabs-wrap"
@@ -624,9 +696,14 @@ main() {
     local mode="" dir="" tag="" repo="" rabs_archive="" target="" require_rabs=0 skip_unwind=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --dir)                 dir="${2:-}"; shift 2 ;;
-            --tag)                 tag="${2:-}"; shift 2 ;;
-            --gh-release)          mode="gh"; tag="${2:-}"; shift 2 ;;
+            --dir|--gh-release|--check-rabs-archive|--self-test)
+                [[ -z "$mode" ]] || { echo "Choose one release check mode" >&2; exit 1; }
+                ;;
+        esac
+        case "$1" in
+            --dir)                 mode="dir"; dir="${2:-}"; shift 2 ;;
+            --tag)                 [[ -z "$tag" ]] || { usage; exit 1; }; tag="${2:-}"; shift 2 ;;
+            --gh-release)          [[ -z "$tag" ]] || { usage; exit 1; }; mode="gh"; tag="${2:-}"; shift 2 ;;
             --repo)                repo="${2:-}"; shift 2 ;;
             --check-rabs-archive)  mode="rabs-archive"; rabs_archive="${2:-}"; shift 2 ;;
             --target)              target="${2:-}"; shift 2 ;;
@@ -638,8 +715,12 @@ main() {
         esac
     done
 
-    if [[ "$mode" == "self-test" ]]; then
-        run_self_test; return
+    if [[ ( "$mode" != "gh" && -n "$repo" ) ||
+          ( "$mode" != "rabs-archive" && -n "$target" ) ||
+          ( "$mode" != "dir" && "$mode" != "gh" && ( -n "$tag" || "$require_rabs" == 1 ) ) ||
+          ( "$mode" != "dir" && "$mode" != "rabs-archive" && "$skip_unwind" == 1 ) ]]; then
+        usage
+        exit 1
     fi
     if [[ "$mode" == "rabs-archive" ]]; then
         [[ -n "$rabs_archive" && -n "$target" ]] || {
@@ -648,9 +729,26 @@ main() {
         }
         check_rabs_archive "$rabs_archive" "$target" "$skip_unwind"; return
     fi
+
+    # Share the installer's exact filename and SHA-256 checks. The standalone
+    # ELF check above also runs independently in the DSR packaging recipe.
+    local installer
+    installer="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/install.sh"
+    # shellcheck source=install.sh
+    RCH_INSTALLER_LIB=1 source "$installer"
+    if [[ "$mode" == "self-test" || "$mode" == "gh" ]]; then
+        gate_stage=$(mktemp -d)
+        trap 'rm -rf "$gate_stage"' EXIT
+    fi
+    if [[ "$mode" == "self-test" ]]; then
+        run_self_test "$gate_stage"; return
+    fi
+    [[ "$tag" =~ ^v[0-9][A-Za-z0-9._+-]*$ ]] || {
+        echo "check_release_assets: expected a release tag such as v2.1.44" >&2
+        exit 1
+    }
     if [[ "$mode" == "gh" ]]; then
-        [[ -n "$tag" ]] || { echo "check_release_assets: --gh-release requires a tag" >&2; usage; exit 1; }
-        run_gh_mode "$tag" "$repo"; return
+        run_gh_mode "$tag" "$repo" "$require_rabs" "$gate_stage"; return
     fi
     [[ -n "$dir" && -n "$tag" ]] || { echo "check_release_assets: --dir and --tag are required" >&2; usage; exit 1; }
     run_dir_mode "$dir" "$tag" "$require_rabs" "$skip_unwind"

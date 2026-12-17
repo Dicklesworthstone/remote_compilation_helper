@@ -1,8 +1,8 @@
 //! Download release artifacts with verification.
 
 use super::types::{
-    UpdateCheck, UpdateError, current_release_archive_extension, current_release_targets,
-    current_target,
+    ReleaseAsset, UpdateCheck, UpdateError, current_release_archive_extension,
+    current_release_targets, current_target,
 };
 use super::verify::{verify_checksum, verify_checksum_and_signature};
 use crate::ui::OutputContext;
@@ -48,28 +48,65 @@ impl Drop for UpdateDownloadDir {
     }
 }
 
-/// Download and verify a release.
-/// Decide whether to *enforce* sigstore signature verification for a release.
-///
-/// The signature is a hard gate only when a bundle is published, the operator
-/// has not passed `--skip-verify`, and `cosign` is available. On hosts without
-/// cosign (e.g. the worker fleet) verification degrades to a warning so
-/// `rch update` still works; the checksum is enforced regardless.
+/// A pinned Minisign signature can authenticate an update without cosign.
 fn should_enforce_signature(has_bundle: bool, skip_verify: bool, cosign_available: bool) -> bool {
     has_bundle && !skip_verify && cosign_available
 }
 
-pub async fn download_release(
-    ctx: &OutputContext,
+/// Resolve one release before preview or confirmation. These are advertised
+/// files only. Installation still requires verification of downloaded bytes.
+pub(super) struct SelectedRelease<'a> {
+    version: String,
+    pub(super) archive: &'a ReleaseAsset,
+    pub(super) checksum: Option<&'a ReleaseAsset>,
+    minisign: Option<&'a ReleaseAsset>,
+    sigstore: Option<&'a ReleaseAsset>,
+    cosign_available: bool,
+    pub(super) skip_verify: bool,
+}
+
+pub(super) fn select_release(
     update: &UpdateCheck,
     skip_verify: bool,
+) -> Result<SelectedRelease<'_>, UpdateError> {
+    let version = update.latest_version.to_string();
+    let archive = find_archive_asset(&update.assets, &version)?;
+    let checksum = find_checksum_asset(&update.assets, archive);
+    if !skip_verify && checksum.is_none() {
+        return Err(UpdateError::ChecksumMissing {
+            asset: archive.name.clone(),
+        });
+    }
+    let companion = |suffix: &str| {
+        let name = format!("{}{}", archive.name, suffix);
+        update.assets.iter().find(|asset| asset.name == name)
+    };
+    let minisign = companion(".minisig");
+    let sigstore = companion(".sigstore.json");
+    let cosign_available = sigstore.is_some() && which::which("cosign").is_ok();
+    if !skip_verify && minisign.is_none() && !cosign_available {
+        return Err(UpdateError::SignatureVerificationFailed(format!(
+            "{} needs a pinned-key .minisig or a Sigstore bundle with cosign installed",
+            archive.name
+        )));
+    }
+    Ok(SelectedRelease {
+        version,
+        archive,
+        checksum,
+        minisign,
+        sigstore,
+        cosign_available,
+        skip_verify,
+    })
+}
+
+pub(super) async fn download_release(
+    ctx: &OutputContext,
+    selected: SelectedRelease<'_>,
 ) -> Result<DownloadedRelease, UpdateError> {
-    // Find the asset for our platform.
-    let archive_asset = find_archive_asset(&update.assets, &update.latest_version.to_string())?;
-
-    // Find the checksum manifest or per-asset checksum file.
-    let checksum_asset = find_checksum_asset(&update.assets, archive_asset);
-
+    let archive_asset = selected.archive;
+    let skip_verify = selected.skip_verify;
     if !ctx.is_json() {
         println!(
             "Downloading {} ({} bytes)...",
@@ -101,7 +138,7 @@ pub async fn download_release(
     .await?;
 
     // Verify checksum if available
-    let (checksum_verified, signature_verified) = if let Some(checksum_asset) = checksum_asset {
+    let (checksum_verified, signature_verified) = if let Some(checksum_asset) = selected.checksum {
         if !ctx.is_json() {
             println!("Verifying checksum...");
         }
@@ -126,11 +163,7 @@ pub async fn download_release(
         // corruption, not tampering. dsr publishes a `.minisig` beside every
         // archive; verify it against the pinned release key and refuse a bad
         // one outright.
-        let minisign_asset = update
-            .assets
-            .iter()
-            .find(|a| a.name == format!("{}.minisig", archive_asset.name));
-        let minisign_verified = match minisign_asset {
+        let minisign_verified = match selected.minisign {
             Some(sig_asset) if !skip_verify => {
                 if !ctx.is_json() {
                     println!("Verifying signature (minisign)...");
@@ -164,14 +197,10 @@ pub async fn download_release(
             None => None,
         };
 
-        let signature_bundle_asset = update
-            .assets
-            .iter()
-            .find(|a| a.name == format!("{}.sigstore.json", archive_asset.name));
-
-        let cosign_available = which::which("cosign").is_ok();
-        let signature_bundle_path = match signature_bundle_asset {
-            Some(sig_asset) if should_enforce_signature(true, skip_verify, cosign_available) => {
+        let signature_bundle_path = match selected.sigstore {
+            Some(sig_asset)
+                if should_enforce_signature(true, skip_verify, selected.cosign_available) =>
+            {
                 if !ctx.is_json() {
                     println!("Verifying signature (sigstore bundle)...");
                 }
@@ -234,7 +263,7 @@ pub async fn download_release(
         archive_path,
         checksum_verified,
         signature_verified,
-        version: update.latest_version.to_string(),
+        version: selected.version,
         _download_dir: temp_dir,
     })
 }
@@ -385,37 +414,28 @@ fn archive_asset_candidates(version: &str) -> Vec<String> {
 }
 
 fn find_archive_asset<'a>(
-    assets: &'a [super::types::ReleaseAsset],
+    assets: &'a [ReleaseAsset],
     version: &str,
-) -> Result<&'a super::types::ReleaseAsset, UpdateError> {
+) -> Result<&'a ReleaseAsset, UpdateError> {
     for candidate in archive_asset_candidates(version) {
         if let Some(asset) = assets.iter().find(|asset| asset.name == candidate) {
             return Ok(asset);
         }
     }
 
-    let extension = current_release_archive_extension();
-    let release_targets = current_release_targets();
-    if let Some(asset) = assets.iter().find(|asset| {
-        asset.name.ends_with(extension)
-            && release_targets
-                .iter()
-                .any(|target| asset.name.contains(target))
-    }) {
-        return Ok(asset);
-    }
-
+    // The RABS sidecar shares the target triple, extension and signing key.
+    // Only the explicit RCH candidates above identify a core update.
     Err(UpdateError::UnsupportedPlatform(format!(
         "{} (release assets: {})",
         current_target(),
-        release_targets.join(", ")
+        current_release_targets().join(", ")
     )))
 }
 
 fn find_checksum_asset<'a>(
-    assets: &'a [super::types::ReleaseAsset],
-    archive_asset: &super::types::ReleaseAsset,
-) -> Option<&'a super::types::ReleaseAsset> {
+    assets: &'a [ReleaseAsset],
+    archive_asset: &ReleaseAsset,
+) -> Option<&'a ReleaseAsset> {
     let checksum_candidates = [
         format!("{}.sha256", archive_asset.name),
         "SHA256SUMS".to_string(),
@@ -433,26 +453,23 @@ async fn extract_checksum(checksum_file: &Path, filename: &str) -> Result<String
         .await
         .map_err(|e| UpdateError::DownloadFailed(format!("Failed to read checksum file: {}", e)))?;
 
-    // Some checksum files contain just the hash (single non-empty line).
-    let mut non_empty_lines = content
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    if let (Some(line), None) = (non_empty_lines.next(), non_empty_lines.next()) {
-        let mut parts = line.split_whitespace();
-        if let (Some(checksum), None) = (parts.next(), parts.next()) {
-            return Ok(checksum.to_string());
-        }
-    }
+    let sidecar = checksum_file
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".sha256"))
+        == Some(filename);
+    parse_checksum_manifest(&content, filename, sidecar).map(str::to_owned)
+}
 
-    // Checksum files typically have format: "checksum  filename" or "checksum filename".
-    //
-    // We compare on the path *basename*, not a naive `ends_with`. An
-    // `ends_with("/filename")` match is vulnerable to prefix injection:
-    // a line like `EVIL_HASH  ../evil/rch-v1.0.0-linux.tar.gz` would
-    // silently match when the caller asked for `rch-v1.0.0-linux.tar.gz`,
-    // letting an attacker with write access to the checksum file (or a
-    // release asset replacement) seed a different hash.
+// The verifier compares the returned digest with the downloaded bytes. Here
+// we bind exactly one record to the selected filename. Only a per-file
+// sidecar can omit its name, and it must have exactly one nonempty record.
+fn parse_checksum_manifest<'a>(
+    content: &'a str,
+    filename: &str,
+    sidecar: bool,
+) -> Result<&'a str, UpdateError> {
+    let mut found = None;
     for line in content
         .lines()
         .map(str::trim)
@@ -462,31 +479,30 @@ async fn extract_checksum(checksum_file: &Path, filename: &str) -> Result<String
         let Some(checksum) = parts.next() else {
             continue;
         };
-        let Some(file) = parts.next_back() else {
-            continue;
+        let matches = match parts.next() {
+            // sha256sum -b prefixes the path with '*'. Keep support for both
+            // Unix and Windows directory prefixes in consolidated manifests.
+            Some(file) => {
+                let path = file.strip_prefix('*').unwrap_or(file);
+                path.rsplit(['/', '\\']).next() == Some(filename)
+            }
+            None => sidecar,
         };
-
-        let file_basename = Path::new(file)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(file);
-        // Also handle `\` separators on Windows-generated manifests,
-        // where `Path::file_name` doesn't split on backslash on Unix.
-        let win_basename = file.rsplit_once('\\').map(|(_, tail)| tail).unwrap_or(file);
-        if file == filename || file_basename == filename || win_basename == filename {
-            return Ok(checksum.to_string());
+        if !matches && !sidecar {
+            continue;
         }
+        if !matches || parts.next().is_some() || found.is_some() {
+            return Err(UpdateError::DownloadFailed(format!(
+                "Malformed or ambiguous checksum for {filename}"
+            )));
+        }
+        found = Some(checksum);
     }
-
-    Err(UpdateError::DownloadFailed(format!(
-        "Checksum not found for {}",
-        filename
-    )))
+    found.ok_or_else(|| UpdateError::DownloadFailed(format!("Checksum not found for {filename}")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::ReleaseAsset;
     use super::*;
     use tempfile::TempDir;
 
@@ -1010,6 +1026,49 @@ xfmvGjlaWGXfdNKtFwBNm45V0V6VPZ3lLFhIzfLmQ7xUjPzacD1iHPC0MO2oczUBCt2gAZtoGnuQMxps
 
         let archive = find_archive_asset(&assets, "1.0.13").unwrap();
         assert_eq!(archive.name, assets[0].name);
+    }
+
+    #[test]
+    fn update_rejects_sidecars_stale_releases_and_target_substrings() {
+        let target = current_target();
+        let ext = current_release_archive_extension();
+        let mut assets = vec![
+            test_asset(&format!("rabs-v2.1.44-{target}{ext}")),
+            test_asset(&format!("rch-v2.1.43-{target}{ext}")),
+            test_asset(&format!("rch-v2.1.44-{target}-symbols{ext}")),
+            test_asset(&format!("other-rch-v2.1.44-{target}{ext}")),
+        ];
+        assert!(matches!(
+            find_archive_asset(&assets, "2.1.44"),
+            Err(UpdateError::UnsupportedPlatform(_))
+        ));
+        let core = format!("rch-v2.1.44-{target}{ext}");
+        assets.push(test_asset(&core));
+        assert_eq!(find_archive_asset(&assets, "v2.1.44").unwrap().name, core);
+    }
+
+    #[test]
+    fn checksum_records_are_bound_to_one_selected_archive() {
+        let name = "rch.tar.gz";
+        assert_eq!(
+            parse_checksum_manifest("other  rabs.tar.gz\r\nhash *./rch.tar.gz\r\n", name, false)
+                .unwrap(),
+            "hash"
+        );
+        assert_eq!(
+            parse_checksum_manifest("hash\n\n", name, true).unwrap(),
+            "hash"
+        );
+        for (contents, sidecar) in [
+            ("hash", false),
+            ("hash  rch.tar.gz\nother  *rch.tar.gz", false),
+            ("hash  rch.tar.gz extra", false),
+            ("hash  rch.tar.gz\nother  rabs.tar.gz", true),
+            ("hash  rabs.tar.gz", true),
+            ("hash\nhash", true),
+        ] {
+            assert!(parse_checksum_manifest(contents, name, sidecar).is_err());
+        }
     }
 
     #[test]

@@ -1096,8 +1096,8 @@ CHECKS PERFORMED:
     rch update --fleet          # Update all workers too
     rch update --dry-run        # Preview what would happen
     rch update --rollback       # Restore previous version
-    rch update --verify         # Check installation integrity
-    rch update --skip-verify    # Skip checksum verification (dangerous)"#
+    rch update --verify         # Check installed binary versions
+    rch update --skip-verify    # Allow missing checksums and skip signatures (dangerous)"#
     )]
     Update {
         /// Check for updates without installing
@@ -1120,11 +1120,11 @@ CHECKS PERFORMED:
         #[arg(long)]
         rollback: bool,
 
-        /// Verify current installation integrity
+        /// Check installed binary versions
         #[arg(long)]
         verify: bool,
 
-        /// Skip checksum verification (dangerous, not recommended)
+        /// Skip signatures and allow missing checksums. Published checksums still apply (dangerous)
         #[arg(long)]
         skip_verify: bool,
 

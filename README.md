@@ -3695,14 +3695,15 @@ connection.
 - Transport uses SSH.
 - Worker commands are constrained to classified execution paths.
 - Sensitive field masking and structured error taxonomy are built in.
-- `rch update` enforces the release's SHA-256 checksums and verifies the
-  archive's `.minisig` against a public key pinned in the binary (minisign key
-  `69B3955C8D2E62A8`, which signs every release since 2.1.0; 2.0.x and earlier
-  used `1BBD79B28BF718D0`); a bad signature
-  aborts the update. A Sigstore bundle is also verified when the release ships
-  one and `cosign` is installed. `--skip-verify` bypasses signature checks only.
-  When optional signature verification lacks Minisign or a downloadable signature,
-  `install.sh` still verifies checksums only.
+- `rch update` requires a checksum and an authenticated archive signature.
+  It checks a published `.minisig` against its pinned key (`69B3955C8D2E62A8`
+  since 2.1.0, previously `1BBD79B28BF718D0`). It also verifies a published
+  Sigstore bundle when `cosign` is installed. A failed check stops the update.
+  The insecure `--skip-verify` override skips signatures and permits a missing
+  checksum. It still checks a published checksum.
+- `rch update --dry-run` selects the core archive for this platform and lists
+  its checksum file. This checks release metadata only. The actual update
+  downloads and verifies the bytes before replacing binaries.
 - Hook path remains fail-open to avoid deadlocks/stalls.
 
 For downloaded archives, [`install.sh`](install.sh) checks SHA-256 and
@@ -3738,6 +3739,20 @@ generation in a fresh installer process.
 RCH_INSTALL_E2E_ONLY=native-rabs RCH_INSTALL_E2E_ARCHIVE=/path/to/rch-release.tar.gz \
   bash scripts/e2e_install_test.sh
 ```
+
+For a staged release, check the archives without executing their contents.
+The default core targets are Linux x86-64, Linux ARM64 and macOS ARM64.
+Add `--require-rabs` to require the Linux x86-64 GNU sidecar and its matching
+core archive. The check verifies SHA-256, archive contents, the RABS target
+architecture and wrapper unwind symbols. Verify release signatures separately.
+
+```bash
+bash scripts/check_release_assets.sh --dir artifacts --tag v2.1.44 --require-rabs
+```
+
+For an existing release, replace `--dir artifacts --tag v2.1.44` with
+`--gh-release v2.1.44`. This uses `gh` to download the archives and checksum
+files into a temporary directory and runs the same checks.
 
 Operational recommendations:
 
