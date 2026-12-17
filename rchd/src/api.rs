@@ -24485,9 +24485,25 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(
-            worker.disk_capacity_observation().await.is_none(),
-            "prelaunch E330 release must clear cached disk capacity"
+        // The sample stays but is fenced: it cannot fund admission, and it
+        // reads as Stale, which selection re-probes and a queued request may
+        // wait on. A cleared sample read as Unknown and refused a pinned
+        // request outright until the next health probe (bd-4h757).
+        let retained = DiskHeadroomAdmission {
+            capacity: worker.admission_disk_capacity().await,
+            ..stale_token.clone()
+        };
+        assert!(retained.capacity.is_some());
+        assert_eq!(
+            retained.check("w-e330", 0),
+            Err(DiskHeadroomRejection::Stale),
+            "prelaunch E330 release must fence cached disk capacity"
+        );
+        assert_eq!(
+            ctx.history.disk_headroom_availability("w-e330", &retained),
+            crate::disk_pressure::DiskHeadroomAvailability::AwaitingProbe(
+                DiskHeadroomRejection::Stale
+            )
         );
         assert_eq!(
             stale_token.check("w-e330", 0),
@@ -24503,7 +24519,14 @@ mod tests {
 
         // Fresh capability publication restores admission cleanly.
         worker.set_capabilities(caps).await;
-        assert!(worker.disk_capacity_observation().await.is_some());
+        let fresh = DiskHeadroomAdmission {
+            capacity: worker.admission_disk_capacity().await,
+            ..stale_token
+        };
+        assert_eq!(
+            ctx.history.disk_headroom_availability("w-e330", &fresh),
+            crate::disk_pressure::DiskHeadroomAvailability::Available
+        );
     }
 
     /// A live worker ledger can prevent the first dispatch. With legacy

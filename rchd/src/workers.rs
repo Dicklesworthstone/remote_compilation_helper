@@ -2777,11 +2777,17 @@ impl WorkerState {
     /// Invalidate cached disk capacity for the active endpoint after a
     /// prelaunch worker-side disk admission refusal (`RCH-E330`, exit 120).
     ///
-    /// Bumps the generation fence so any in-flight capability probes cannot
-    /// restore stale free-space telemetry, clears the cached observation so
-    /// selection triggers a fresh probe before re-admitting disk-budgeted
-    /// builds, and clears `next_probe` so the refresh can run immediately
-    /// without quarantining the worker or disrupting its SSH circuit.
+    /// Bumps the generation fence, so neither the cached sample nor an
+    /// in-flight capability probe can fund admission again, and clears
+    /// `next_probe` so the refresh can run immediately without quarantining
+    /// the worker or disrupting its SSH circuit.
+    ///
+    /// The sample itself stays, now stale, as after a shared-transport
+    /// failure. Selection awaits or starts a fresh probe for a stale worker,
+    /// and a queued request may keep waiting for one. A missing sample is
+    /// `Unknown` instead, which selection never probes: clearing it refused
+    /// pinned requests outright until the health loop's probe landed, 152 of
+    /// 156 such refusals in 24 h on mac-studio (bd-4h757).
     pub(crate) async fn invalidate_disk_capacity_for_endpoint(
         &self,
         endpoint: &WorkerEndpointSnapshot,
@@ -2790,7 +2796,6 @@ impl WorkerState {
             return false;
         };
         self.disk_capacity_generation.fetch_add(1, Ordering::AcqRel);
-        *self.disk_capacity_observation.write().await = None;
         let transport = self.transport();
         if let Ok(_probe) = transport.probe.try_lock() {
             let mut state = transport.state.lock().await;
