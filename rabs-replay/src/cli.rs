@@ -1796,6 +1796,71 @@ fn infer_tool_label(command: &[String]) -> String {
     bin.to_owned()
 }
 
+/// Keep intermediate objects (including .rmeta files) in the same private
+/// tree that the watcher, artifact checks and storage accounting inspect.
+fn pair_command(command: &[String], target_dir: &Path) -> Result<Command, String> {
+    let mut cmd = Command::new(&command[0]);
+    cmd.env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_INCREMENTAL", "0");
+
+    let args = &command[1..];
+    let direct_cargo = Path::new(&command[0])
+        .file_name()
+        .is_some_and(|name| name == "cargo" || name == "cargo.exe");
+    if !direct_cargo {
+        // A launcher may start Cargo itself. Its argv is opaque to us.
+        cmd.args(args)
+            .env("CARGO_BUILD_TARGET_DIR", target_dir)
+            .env("CARGO_BUILD_BUILD_DIR", target_dir);
+        return Ok(cmd);
+    }
+
+    // Keep CARGO_TARGET_DIR as the sole per-arm placement variable seen
+    // by rustc. An extra variable would defeat RABS_REUSE_CARGO_TARGET_DIR.
+    cmd.env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR");
+
+    // Arguments after -- belong to the test harness, rustc or the program.
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let (cargo_args, tail) = args.split_at(end);
+    let mut explicit_config = false;
+    for arg in cargo_args {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        match option {
+            "--target-dir" | "--build-dir" => {
+                return Err(format!(
+                    "remove {option} so pair can isolate each arm's Cargo directories"
+                ));
+            }
+            "--config" => explicit_config = true,
+            _ => {}
+        }
+    }
+    // A command-line config (including a file) outranks the environment.
+    // Use the last setting when the caller supplied one. Otherwise place
+    // it before the subcommand so plugins don't receive an extra argument.
+    let insert = if explicit_config {
+        cargo_args.len()
+    } else {
+        usize::from(cargo_args.first().is_some_and(|arg| arg.starts_with('+')))
+    };
+    let path = target_dir
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .ok_or("cannot encode pair target as a Cargo configuration path")?;
+    // For control-free UTF-8 paths, JSON and TOML basic strings share
+    // the same escaping of quotes and backslashes.
+    let quoted = serde_json::to_string(path).map_err(|error| error.to_string())?;
+    cmd.args(&cargo_args[..insert])
+        .arg(format!("--config=build.build-dir={quoted}"))
+        .args(&cargo_args[insert..])
+        .args(tail);
+    Ok(cmd)
+}
+
 fn run_one_arm(
     path_name: &str,
     workdir: &Path,
@@ -1804,20 +1869,17 @@ fn run_one_arm(
     rabs_wrap: Option<&Path>,
     rabs_socket: Option<&Path>,
 ) -> Result<ArmExecutionObservation, String> {
+    let mut cmd = pair_command(command, target_dir)?;
     let preexisting_rmeta = collect_rmeta_paths(target_dir);
     let initial_daemon_status = rabs_socket.and_then(probe_daemon_status);
     let before_telemetry =
         rabs_socket.and_then(|sock| probe_daemon_replay_telemetry(sock, u64::MAX));
     let cpu_before = read_self_child_cpu_ticks();
 
-    let mut cmd = Command::new(&command[0]);
-    cmd.args(&command[1..])
-        .current_dir(workdir)
+    cmd.current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("CARGO_INCREMENTAL", "0");
+        .stderr(Stdio::piped());
     // Cargo treats an empty override as an explicit request to disable a
     // wrapper configured in .cargo/config.toml. Removing the variable alone
     // can silently benchmark the configured wrapper on the stock arm.
@@ -3037,6 +3099,85 @@ mod tests {
         assert_eq!(dirty.raw_secret_marker_hits, 0);
         assert_eq!(spread_pct(&[0, 5]), 500);
         assert_eq!(spread_pct(&[0, 0]), 0);
+    }
+
+    #[test]
+    fn pair_command_keeps_cargo_intermediates_in_the_measured_target() {
+        let scratch = ScratchDir::create("pair-layout").unwrap();
+        let target = scratch.path.join("private arm's output");
+        let mut command = vec![
+            env!("CARGO").to_owned(),
+            "metadata".into(),
+            "--no-deps".into(),
+            "--offline".into(),
+            "--locked".into(),
+            "--format-version=1".into(),
+        ];
+        for explicit in [false, true] {
+            if explicit {
+                command.extend([
+                    "--config".to_owned(),
+                    "build.build-dir=\"shared\"".to_owned(),
+                    "--config=build.target-dir=\"also-shared\"".to_owned(),
+                ]);
+            }
+            let mut arm = pair_command(&command, &target).unwrap();
+            for name in ["CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET_DIR"] {
+                assert!(
+                    arm.get_envs()
+                        .any(|(key, value)| key == name && value.is_none())
+                );
+            }
+            let output = arm
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            for key in ["target_directory", "build_directory"] {
+                assert_eq!(
+                    metadata[key],
+                    target.to_str().unwrap(),
+                    "{key}, explicit={explicit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pair_command_preserves_harness_options_and_opaque_launchers() {
+        let plugin = ["cargo", "+nightly", "example", "run"].map(String::from);
+        let cmd = pair_command(&plugin, Path::new("/private/arm")).unwrap();
+        assert!(cmd.get_args().eq([
+            "+nightly",
+            "--config=build.build-dir=\"/private/arm\"",
+            "example",
+            "run"
+        ]));
+        let tail = [
+            "--",
+            "--target-dir",
+            "literal",
+            "--build-dir=literal",
+            "--config",
+        ];
+        for program in ["cargo", "cargo.exe", "launcher"] {
+            let mut args = vec![program, "+nightly", "test", "--config=net.offline=true"];
+            args.extend(tail);
+            let command: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let cmd = pair_command(&command, Path::new("/private/arm")).unwrap();
+            if program != "launcher" {
+                args.insert(4, "--config=build.build-dir=\"/private/arm\"");
+            }
+            assert!(
+                cmd.get_args()
+                    .eq(args[1..].iter().map(std::ffi::OsStr::new))
+            );
+        }
     }
 
     #[test]

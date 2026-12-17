@@ -440,6 +440,12 @@ fn check_pair_configuration(base: &std::path::Path) {
             .current_dir(&launch)
             .env("RUSTC_WRAPPER", "/ambient/wrapper")
             .env("RABS_SOCKET_PATH", "/ambient/socket")
+            .env(
+                "CARGO_BUILD_BUILD_DIR",
+                launch.join("ambient-intermediates"),
+            )
+            .env("CARGO_BUILD_TARGET_DIR", launch.join("ambient-target"))
+            .env("CARGO_TARGET_DIR", launch.join("ambient-legacy-target"))
             .env("RCH_TARGET_BASE", "targets")
             .env("LAUNCH_DIR", &launch)
             .args(["pair", "--workdir", "targets", "--iterations", "2"])
@@ -451,6 +457,8 @@ fn check_pair_configuration(base: &std::path::Path) {
                 "-ec",
                 r#"test -d "$CARGO_TARGET_DIR"
                    test "${CARGO_TARGET_DIR%/*}" = "$LAUNCH_DIR/targets"
+                   test "$CARGO_BUILD_BUILD_DIR" = "$CARGO_TARGET_DIR"
+                   test "$CARGO_BUILD_TARGET_DIR" = "$CARGO_TARGET_DIR"
                    if test -n "$RUSTC_WRAPPER"; then
                        test "$RABS_SOCKET_PATH" = "$LAUNCH_DIR/peer.sock"
                    else
@@ -572,6 +580,29 @@ fn pair_isolates_stock_and_selects_the_candidate_daemon() {
         assert_eq!(row["candidate_outcome"], "exited(0)");
         // Different stdout proves the two arms actually took different branches.
         assert_eq!(row["diverged"], true);
+    }
+}
+
+#[test]
+fn pair_refuses_explicit_cargo_directory_flags_before_launch() {
+    for (flag, args) in [
+        ("--target-dir", &["--target-dir", "shared"][..]),
+        ("--target-dir", &["--target-dir=shared"][..]),
+        ("--build-dir", &["--build-dir", "shared"][..]),
+        ("--build-dir", &["--build-dir=shared"][..]),
+    ] {
+        let output = Command::new(replay_bin())
+            .args(["pair", "--workdir", ".", "--aa-check", "--json", "--"])
+            .args(["./nonexistent/cargo", "+nightly", "test"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("remove {flag}")),
+            "{output:?}"
+        );
     }
 }
 

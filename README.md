@@ -1060,7 +1060,12 @@ corresponding build receipt before drawing that conclusion.
 
 Relative `--rabs-socket` paths resolve from the directory where you launch
 replay, even if `--workdir` points elsewhere. Set `RCH_TARGET_BASE` to place
-the private per-run Cargo targets on a volume with enough space.
+the private per-run Cargo targets on a volume with enough space. Replay
+places intermediate files and final artifacts in the same private tree for
+each arm. Direct Cargo commands reject `--target-dir` and `--build-dir` and
+pin `build.build-dir` after any command-line `--config` settings. Arguments
+after Cargo's `--` pass through. If you benchmark a script or another launcher,
+make sure it preserves the supplied Cargo directory variables.
 
 The report counts the processes it launches separately from the work
 those processes request. For example, two candidate invocations can
