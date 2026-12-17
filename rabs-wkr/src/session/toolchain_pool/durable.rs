@@ -16,6 +16,7 @@
 //! calls are not claimed interruptible. No state or directories are deleted here.
 
 use super::{MAX_POOL_BYTES, MAX_POOL_ENTRIES, checkpoint, invalid};
+use crate::LockedFile;
 use crate::toolchain_transfer::SealedToolchain;
 use rabs_cas::materialization::publish_new_directory;
 use rabs_sandbox::toolchain_dataset::{
@@ -37,7 +38,7 @@ pub(super) struct DurableCache {
     objects_handle: File,
     // Remains locked while ANY execution lease owns this cache, not merely
     // while its supervisor is present in the process-global weak registry.
-    _lock: File,
+    _lock: LockedFile,
     max_bytes: u64,
     max_entries: usize,
     writer: Mutex<()>,
@@ -282,7 +283,7 @@ impl DurableCache {
                 "persistent cache lock must be private, owned and unaliased",
             )?;
         }
-        lock.try_lock().map_err(|error| {
+        let lock = LockedFile::try_exclusive(lock).map_err(|error| {
             io::Error::other(format!("persistent toolchain cache already owned: {error}"))
         })?;
         require(
@@ -304,7 +305,7 @@ impl DurableCache {
         }
         private_directory(&objects)?;
         let objects_handle = File::open(&objects)?;
-        lock.sync_all()?;
+        lock.0.sync_all()?;
         objects_handle.sync_all()?;
         root_handle.sync_all()?;
         let cache = Self {

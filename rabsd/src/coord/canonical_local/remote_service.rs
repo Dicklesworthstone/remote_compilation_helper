@@ -2518,6 +2518,7 @@ mod tests {
         input: Vec<u8>,
         offset: usize,
         eof: bool,
+        awaiting_flush: bool,
         output: Arc<Mutex<Vec<u8>>>,
         before_read: Option<Box<dyn FnOnce() + Send>>,
     }
@@ -2528,6 +2529,7 @@ mod tests {
                 input,
                 offset: 0,
                 eof: true,
+                awaiting_flush: false,
                 output: Arc::new(Mutex::new(Vec::new())),
                 before_read: None,
             }
@@ -2541,6 +2543,11 @@ mod tests {
             output: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let peer = self.get_mut();
+            // These are replies to complete records. Wire also polls input
+            // between short writes, before a scripted reply or EOF is due.
+            if peer.awaiting_flush {
+                return Poll::Pending;
+            }
             if let Some(effect) = peer.before_read.take() {
                 effect();
             }
@@ -2565,7 +2572,9 @@ mod tests {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let count = bytes.len().min(3);
-            self.output
+            let peer = self.get_mut();
+            peer.awaiting_flush |= count != 0;
+            peer.output
                 .lock()
                 .unwrap()
                 .extend_from_slice(&bytes[..count]);
@@ -2573,12 +2582,46 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().awaiting_flush = false;
             Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.poll_flush(cx)
         }
+    }
+
+    #[test]
+    fn scripted_cancellation_and_eof_wait_for_a_flushed_record() {
+        let mut peer = AdmissionPeer::new(Vec::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stopped);
+        peer.before_read = Some(Box::new(move || signal.store(true, Ordering::Release)));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut bytes = [0; 1];
+        let mut buf = ReadBuf::new(&mut bytes);
+        let mut peer = Pin::new(&mut peer);
+        assert!(matches!(
+            peer.as_mut().poll_write(&mut cx, b"{} \n"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(peer.as_mut().poll_read(&mut cx, &mut buf).is_pending());
+        assert!(!stopped.load(Ordering::Acquire));
+        assert!(matches!(
+            peer.as_mut().poll_write(&mut cx, b"\n"),
+            Poll::Ready(Ok(1))
+        ));
+        assert!(peer.as_mut().poll_read(&mut cx, &mut buf).is_pending());
+        assert!(matches!(
+            peer.as_mut().poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            peer.poll_read(&mut cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(buf.filled().is_empty());
+        assert!(stopped.load(Ordering::Acquire));
     }
 
     fn record(message: &Message) -> Vec<u8> {

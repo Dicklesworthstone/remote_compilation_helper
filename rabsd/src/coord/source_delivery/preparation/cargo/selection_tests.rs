@@ -392,11 +392,15 @@ fn selected_native_commands_map_driver_controls_without_widening_public_requests
         );
         assert_eq!(&arguments[arguments.len() - 2..], ["--jobs", "2"]);
         assert!(!arguments.iter().any(|argument| argument == "--unit-graph"));
-        let mut process = Command::new(if command == "clippy" {
-            "/captured/toolchain/bin/cargo-clippy"
-        } else {
-            "/captured/toolchain/bin/cargo"
-        });
+        let mut process = match input["program"].as_str() {
+            Some("/__rabs/toolchain/bin/cargo-clippy") if command == "clippy" => {
+                Command::new("/captured/toolchain/bin/cargo-clippy")
+            }
+            Some("/__rabs/toolchain/bin/cargo") if command != "clippy" => {
+                Command::new("/captured/toolchain/bin/cargo")
+            }
+            other => panic!("unexpected captured program for {command}: {other:?}"),
+        };
         selected.configure(
             &mut process,
             Path::new("/captured/toolchain/bin/rustc"),
@@ -605,6 +609,12 @@ fn selected_native_clippy_refuses_changed_compiler_controls_and_lint_injection()
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_native_source_specification_prepares_and_replays_selected_commands() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_native_source_specification_prepares_and_replays_selected_commands",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let workspace = fixture.path().join("workspace");
     let seed = fixture.path().join("seed");
@@ -835,6 +845,12 @@ fn installed_cargo_native_source_specification_prepares_and_replays_selected_com
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_native_clippy_prepares_selected_graph_without_running_project_code() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_native_clippy_prepares_selected_graph_without_running_project_code",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let workspace = fixture.path().join("workspace");
     let seed = fixture.path().join("seed");
@@ -2428,6 +2444,12 @@ fn cargo_output(
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_multiple_targets_prepare_and_replay_host_and_target_dependencies() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_multiple_targets_prepare_and_replay_host_and_target_dependencies",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let workspace = fixture.path().join("workspace");
     let seed = fixture.path().join("seed");
@@ -2499,15 +2521,31 @@ fn installed_cargo_multiple_targets_prepare_and_replay_host_and_target_dependenc
         "--target=x86_64-unknown-linux-gnu",
         "--target=aarch64-unknown-linux-gnu",
     ];
-    let selected = CargoSource::parse_request(
+    // Every dependency here is local. An approved registry cache with no
+    // locked external owner must still be refused.
+    let with_cache = CargoSource::parse_request(
         &source(&approved, true),
         &request("build", &extra),
         PreparationContext::RemoteRequest,
     )
     .unwrap();
-    let (retained, _) = selected
-        .prepare(capture(&workspace), Some(toolchain))
-        .unwrap();
+    let image = capture(&workspace);
+    let error = with_cache
+        .prepare(Arc::clone(&image), Some(toolchain))
+        .expect_err("a path-only workspace cannot authorize a registry home");
+    assert!(
+        error
+            .to_string()
+            .contains("cargo_home_source requires at least one locked"),
+        "{error}"
+    );
+    let selected = CargoSource::parse_request(
+        &json!({"manifest":"Cargo.toml", "selection":VERSION}),
+        &request("build", &extra),
+        PreparationContext::RemoteRequest,
+    )
+    .unwrap();
+    let (retained, _) = selected.prepare(image, Some(toolchain)).unwrap();
     let mut graph_args = vec![
         "build",
         "--locked",
@@ -2572,6 +2610,12 @@ fn installed_cargo_multiple_targets_prepare_and_replay_host_and_target_dependenc
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_prepares_with_absent_unselected_archives_and_keeps_host_build_units() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_prepares_with_absent_unselected_archives_and_keeps_host_build_units",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let tools = fixture.path().join("tools");
     fs::create_dir(&tools).unwrap();
@@ -2784,6 +2828,12 @@ fn installed_cargo_prepares_with_absent_unselected_archives_and_keeps_host_build
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_replays_only_selected_registry_archives_from_a_fresh_home() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_replays_only_selected_registry_archives_from_a_fresh_home",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let tools = fixture.path().join("tools");
     fs::create_dir(&tools).unwrap();
@@ -3007,6 +3057,12 @@ fn installed_cargo_replays_only_selected_registry_archives_from_a_fresh_home() {
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_prepares_execution_and_clippy_without_running_project_code() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_prepares_execution_and_clippy_without_running_project_code",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let tools = fixture.path().join("tools");
     fs::create_dir(&tools).unwrap();
@@ -3372,6 +3428,12 @@ fn installed_cargo_prepares_execution_and_clippy_without_running_project_code() 
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_selected_graph_retains_full_git_owners_and_checkouts() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_selected_graph_retains_full_git_owners_and_checkouts",
+    ) {
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let tools = fixture.path().join("tools");
     let repository = fixture.path().join("git-repository");

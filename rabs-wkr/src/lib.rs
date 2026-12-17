@@ -31,3 +31,22 @@ pub mod source_task;
 pub mod source_transfer;
 pub mod target_cache;
 pub mod toolchain_transfer;
+
+/// A concurrent spawn may retain the open file description between fork
+/// and exec. Explicitly unlock when the last owner drops so a worker can
+/// restart even while that unrelated descriptor is still open.
+#[derive(Debug)]
+struct LockedFile(std::fs::File);
+
+impl LockedFile {
+    fn try_exclusive(file: std::fs::File) -> Result<Self, std::fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}

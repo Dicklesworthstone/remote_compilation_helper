@@ -388,6 +388,22 @@ mod tests {
             request["args"][5] = json!("--test-threads=0");
             request["artifacts"]["cargo"] =
                 json!(rabs_sandbox::cargo_artifacts::CARGO_ARTIFACTS_VERSION);
+            // Compile-only commands have no harness to receive the tail. The
+            // thread parser ignores it, but the artifact contract rejects it.
+            assert!(
+                rabs_sandbox::cargo_artifacts::test_threads::requested(&request)
+                    .unwrap()
+                    .is_none()
+            );
+            let error = SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest)
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not compile the selected targets"),
+                "{error}"
+            );
+            request["args"].as_array_mut().unwrap().truncate(4);
             SourcePreparation::parse(base, &request, PreparationContext::RemoteRequest).unwrap();
         }
     }
@@ -653,6 +669,12 @@ mod selected_route_tests {
 
     #[test]
     fn captured_stdin_cargo_preparation_uses_the_same_sealed_source_snapshot() {
+        if cargo::ran_in_private_tmp(
+            module_path!(),
+            "captured_stdin_cargo_preparation_uses_the_same_sealed_source_snapshot",
+        ) {
+            return;
+        }
         let owner = tempfile::tempdir().unwrap();
         let source = owner.path().join("source");
         fs::create_dir_all(source.join("app/src")).unwrap();

@@ -342,8 +342,11 @@ impl CargoSource {
             control,
         )?;
         control.checkpoint()?;
-        let metadata: Value = serde_json::from_slice(&output)
+        let mut metadata: Value = serde_json::from_slice(&output)
             .map_err(|error| invalid(&format!("invalid Cargo metadata JSON: {error}")))?;
+        if let Some(vendor) = &vendor {
+            vendor.bind_reported_paths(&root, &mut metadata, control)?;
+        }
         let selected_archives = if let Some(selection) = &self.selection {
             let package_id = if let Some(package) = selection.run_package() {
                 let mut package_command = planning_command(
@@ -416,8 +419,11 @@ impl CargoSource {
                 OUTPUT_LIMIT,
                 control,
             )?;
-            let graph: Value = serde_json::from_slice(&output)
+            let mut graph: Value = serde_json::from_slice(&output)
                 .map_err(|error| invalid(&format!("invalid Cargo unit graph JSON: {error}")))?;
+            if let Some(vendor) = &vendor {
+                vendor.bind_reported_paths(&root, &mut graph, control)?;
+            }
             Some(selection::validate_selected_graph(
                 &image,
                 &root,
@@ -1578,6 +1584,48 @@ impl Drop for OwnedGroup {
             let _ = self.drain();
         }
     }
+}
+
+/// Cargo looks for workspace configuration above its working directory. RCH
+/// puts TMPDIR inside the checkout, and prepare() creates its own scratch there.
+/// Move the entire fixture, including nested planning, into one private child.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn ran_in_private_tmp(module: &str, test: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_, module) = module.split_once("::").unwrap();
+    let name = format!("{module}::{test}");
+    const ISOLATED: &str = "RABS_TEST_CARGO_PRIVATE_TMP";
+    if let Some(child) = std::env::var_os(ISOLATED) {
+        assert_eq!(child, name.as_str());
+        reject_ancestor_configuration(&std::env::temp_dir()).unwrap();
+        return false;
+    }
+
+    let scratch = tempfile::Builder::new()
+        .prefix("rabs-cargo-test-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut isolated = Command::new(std::env::current_exe().unwrap());
+    isolated
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(ISOLATED, &name)
+        .env("TMPDIR", scratch.path().canonicalize().unwrap());
+    let output = bounded_command(
+        isolated,
+        scratch.path(),
+        Duration::from_secs(180),
+        OUTPUT_LIMIT,
+    )
+    .unwrap();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        output.contains(&format!("test {name} ... ok"))
+            && output.contains("1 passed; 0 failed; 0 ignored"),
+        "isolated Cargo fixture must execute its named test: {output}"
+    );
+    true
 }
 
 #[cfg(test)]

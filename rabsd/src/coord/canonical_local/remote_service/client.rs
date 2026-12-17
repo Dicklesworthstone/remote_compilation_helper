@@ -1915,6 +1915,7 @@ mod tests {
         input: Vec<u8>,
         offset: usize,
         quantum: usize,
+        awaiting_flush: bool,
         repeat: bool,
         output: Arc<Mutex<Vec<u8>>>,
         ready_offset: Option<usize>,
@@ -1937,6 +1938,7 @@ mod tests {
                 input,
                 offset: 0,
                 quantum: 3,
+                awaiting_flush: false,
                 repeat,
                 output: Arc::new(Mutex::new(Vec::new())),
                 ready_offset,
@@ -1953,6 +1955,11 @@ mod tests {
             output: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let stream = self.get_mut();
+            // Scripted responses follow flushed requests. A speculative
+            // duplex read during a short write must leave the script intact.
+            if stream.awaiting_flush {
+                return Poll::Pending;
+            }
             if let Some(observed) = stream.first_read.take() {
                 observed.send(()).unwrap();
             }
@@ -1982,7 +1989,10 @@ mod tests {
             bytes: &[u8],
         ) -> Poll<io::Result<usize>> {
             let count = bytes.len().min(self.quantum);
-            self.output
+            let stream = self.get_mut();
+            stream.awaiting_flush |= count != 0;
+            stream
+                .output
                 .lock()
                 .unwrap()
                 .extend_from_slice(&bytes[..count]);
@@ -1990,12 +2000,41 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.get_mut().awaiting_flush = false;
             Poll::Ready(Ok(()))
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.poll_flush(cx)
         }
+    }
+
+    #[test]
+    fn scripted_reply_survives_speculative_reads_during_short_writes() {
+        let mut stream = AdmissionStream::new(&[Message::Cancel {}], false);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut bytes = [0; 8];
+        let mut buf = ReadBuf::new(&mut bytes);
+        let mut peer = Pin::new(&mut stream);
+        assert!(matches!(
+            peer.as_mut().poll_write(&mut cx, b"{} \n"),
+            Poll::Ready(Ok(3))
+        ));
+        assert!(peer.as_mut().poll_read(&mut cx, &mut buf).is_pending());
+        assert_eq!(peer.offset, 0);
+        assert!(matches!(
+            peer.as_mut().poll_write(&mut cx, b"\n"),
+            Poll::Ready(Ok(1))
+        ));
+        assert!(matches!(
+            peer.as_mut().poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(matches!(
+            peer.poll_read(&mut cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(buf.filled(), &stream.input[..3]);
     }
 
     fn admission_messages(output: &Mutex<Vec<u8>>) -> Vec<Value> {
@@ -2227,7 +2266,10 @@ mod tests {
             output: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
             let peer = self.get_mut();
-            if peer.inner.offset == peer.inner.input.len() && !peer.completed {
+            if !peer.inner.awaiting_flush
+                && peer.inner.offset == peer.inner.input.len()
+                && !peer.completed
+            {
                 assert!(
                     admission_messages(&peer.inner.output)
                         .iter()

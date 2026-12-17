@@ -7,6 +7,7 @@
 //! Any uncertain reclamation disables writes instead of releasing disk quota.
 
 use super::*;
+use crate::LockedFile;
 use rabs_sandbox::artifact_tree::{
     MAX_PRIVATE_TREE_ENTRIES, MAX_PRIVATE_TREE_FILES, MAX_TREE_ENTRIES, TreeInventory,
     validate_private_tree_names, validate_tree_names,
@@ -31,7 +32,7 @@ const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) struct Storage {
     root: PathBuf,
     root_handle: File,
-    _lock: File,
+    owner_lock: LockedFile,
     epoch: String,
     next: AtomicU64,
     healthy: AtomicBool,
@@ -180,13 +181,13 @@ impl Storage {
             named.len() == 0 && same_file(&named, &lock.metadata()?),
             "invalid target cache owner lock",
         )?;
-        lock.try_lock()?;
-        lock.sync_all()?;
+        let lock = LockedFile::try_exclusive(lock)?;
+        lock.0.sync_all()?;
         root_handle.sync_all()?;
         let storage = Arc::new(Self {
             root: root.to_path_buf(),
             root_handle,
-            _lock: lock,
+            owner_lock: lock,
             epoch: epoch.to_owned(),
             next: AtomicU64::new(1),
             healthy: AtomicBool::new(true),
@@ -265,7 +266,7 @@ impl Storage {
         let lock = private_path(&self.root.join(LOCK), false)?;
         require(
             same_file(&root, &self.root_handle.metadata()?)
-                && same_file(&lock, &self._lock.metadata()?),
+                && same_file(&lock, &self.owner_lock.0.metadata()?),
             "target cache owner path changed",
         )
     }
@@ -912,4 +913,18 @@ fn verify_tree(snapshot: &TreeSnapshot, sync: bool, stopped: &impl Fn() -> bool)
         }
     }
     tree.verify(stopped)
+}
+
+#[test]
+fn inherited_descriptor_does_not_extend_or_release_another_storage_lease() {
+    let disk = private_directory("rabs-target-inherited-").unwrap();
+    let open = || Storage::open(disk.path(), 32, "host-v1");
+    let (first, _) = open().unwrap();
+    let inherited = first.owner_lock.0.try_clone().unwrap();
+    assert!(open().is_err());
+    drop(first);
+    let (second, _) = open().unwrap();
+    drop(inherited);
+    assert!(open().is_err());
+    second.verify_owner().unwrap();
 }

@@ -1040,6 +1040,71 @@ fn selected_vendor_graph(root: &Path) -> (Value, Value) {
 }
 
 #[test]
+fn only_the_configured_vendor_prefix_binds_metadata_and_unit_paths() {
+    use super::super::selection::{SelectedSources, validate_selected_graph};
+
+    let root = tempfile::tempdir().unwrap();
+    fixture(root.path());
+    let retained = image(root.path());
+    let control = PreparationControl::uncontrolled();
+    let vendor = VendoredSources::verify(&retained, "app/Cargo.toml", "vendor", &control).unwrap();
+    let planning = Path::new("/private/planning");
+    let reported = planning.join("app/..").join(DEP);
+    let mut full = metadata(planning);
+    full["packages"][1]["manifest_path"] = json!(reported.join("Cargo.toml"));
+    full["packages"][1]["targets"][0]["src_path"] = json!(reported.join("src/lib.rs"));
+    vendor
+        .bind_reported_paths(planning, &mut full, &control)
+        .unwrap();
+    assert_eq!(full, metadata(planning));
+    validate_metadata_controlled(
+        &retained,
+        planning,
+        "app/Cargo.toml",
+        &full,
+        Some(&vendor),
+        None,
+        &control,
+    )
+    .unwrap();
+
+    let source = selected_vendor_source("check");
+    let (workspace, graph) = selected_vendor_graph(planning);
+    let validate = |mut units: Value| {
+        vendor.bind_reported_paths(planning, &mut units, &control)?;
+        validate_selected_graph(
+            &retained,
+            planning,
+            source.selection.as_ref().unwrap(),
+            &workspace,
+            &units,
+            SelectedSources::Vendor(&vendor),
+            &control,
+        )
+    };
+    let mut actual = graph.clone();
+    for index in [1, 2] {
+        actual["units"][index]["target"]["src_path"] = json!(reported.join("src/lib.rs"));
+    }
+    validate(actual.clone()).unwrap();
+
+    // Keep the target correct and forge just the host dependency.
+    for path in [
+        "other/../vendor/arbitrary-folder/src/lib.rs",
+        "app/../vendor-other/arbitrary-folder/src/lib.rs",
+        "app/../vendor/arbitrary-folder/src/../src/lib.rs",
+        "app/../vendor/arbitrary-folder/../../app/src/main.rs",
+        "app/../vendor/arbitrary-folder/src/missing.rs",
+    ] {
+        actual["units"][2]["target"]["src_path"] = json!(planning.join(path));
+        assert!(validate(actual.clone()).is_err(), "{path}");
+    }
+    let mut local = graph;
+    local["units"][0]["target"]["src_path"] = json!(reported.join("src/lib.rs"));
+    assert!(validate(local).is_err());
+}
+
+#[test]
 fn selected_vendor_graph_binds_target_and_host_units_to_the_complete_captured_source() {
     use super::super::selection::{SelectedSources, validate_selected_graph};
 
@@ -1366,6 +1431,12 @@ fn selected_vendor_preflight_preserves_checksum_config_and_cpu_refusals() {
 #[cfg(target_os = "linux")]
 #[test]
 fn installed_cargo_selected_vendor_preparation_preserves_all_bytes_without_running_build_scripts() {
+    if super::super::ran_in_private_tmp(
+        module_path!(),
+        "installed_cargo_selected_vendor_preparation_preserves_all_bytes_without_running_build_scripts",
+    ) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let source_root = root.path().join("source");
     fs::create_dir(&source_root).unwrap();
@@ -1392,6 +1463,11 @@ fn installed_cargo_selected_vendor_preparation_preserves_all_bytes_without_runni
     let toolchain = cargo.parent().unwrap().parent().unwrap();
     assert!(toolchain.join("bin/rustc").is_file());
     let retained = std::sync::Arc::new(image(&source_root));
+    let full = CargoSource::parse(&json!({"manifest":"app/Cargo.toml","vendor":"vendor"})).unwrap();
+    let (prepared, _) = full
+        .prepare(std::sync::Arc::clone(&retained), Some(toolchain))
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&prepared, &retained));
     for command in ["check", "build"] {
         let selected = selected_vendor_source(command);
         let (prepared, files) = selected

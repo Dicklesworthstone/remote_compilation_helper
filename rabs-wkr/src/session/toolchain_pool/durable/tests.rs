@@ -707,6 +707,28 @@ fn disk_capacity_keeps_old_datasets_and_uses_verified_private_overflow() {
 }
 
 #[test]
+fn restart_unlocks_the_cache_even_while_an_inherited_descriptor_is_open() {
+    let f = Fixture::new();
+    let pool = f.pool();
+    let lease = pool
+        .acquire(&f.source, Some(&f.identity), || false)
+        .unwrap();
+    // Model a fork without scheduling a real child against the restart.
+    let cache = pool.directory.1.as_ref().unwrap();
+    let inherited = cache._lock.0.try_clone().unwrap();
+    drop(pool);
+    assert!(DurableCache::open(&f.cache, 1024, 8).is_err());
+    lease.verify(|| false).unwrap();
+    drop(lease);
+
+    let restarted = f.pool();
+    drop(inherited);
+    assert!(DurableCache::open(&f.cache, 1024, 8).is_err());
+    let reused = restarted.lookup(&f.identity, || false).unwrap().unwrap();
+    reused.verify(|| false).unwrap();
+}
+
+#[test]
 fn interrupted_reservations_remain_charged_and_are_never_adopted_on_restart() {
     let f = Fixture::new();
     let cache = DurableCache::open(&f.cache, f.identity.bytes, 1).unwrap();

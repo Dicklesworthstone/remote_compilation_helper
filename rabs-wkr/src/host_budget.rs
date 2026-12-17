@@ -19,6 +19,7 @@
 //! local filesystem and must never be copied, replaced or edited while in use.
 //! Same-credential malicious host mutation is outside this advisory-lock domain.
 
+use crate::LockedFile;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -174,20 +175,9 @@ fn validate_file(path: &Path, file: &File, uid: u32) -> io::Result<Identity> {
     Ok(identity(&opened))
 }
 
-/// Explicit unlock prevents an unrelated concurrent fork from extending the
-/// lock until its inherited CLOEXEC descriptor finally reaches exec.
-#[derive(Debug)]
-struct LockedFile(File);
-
-impl Drop for LockedFile {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 fn try_lock(file: File) -> io::Result<Option<LockedFile>> {
-    match file.try_lock() {
-        Ok(()) => Ok(Some(LockedFile(file))),
+    match LockedFile::try_exclusive(file) {
+        Ok(lock) => Ok(Some(lock)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }

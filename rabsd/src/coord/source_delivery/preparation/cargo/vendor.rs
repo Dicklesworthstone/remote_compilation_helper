@@ -315,6 +315,7 @@ pub(super) struct SourceReplacements {
     registry_names: BTreeMap<String, String>,
     git: BTreeSet<GitSource>,
     directory: PathBuf,
+    configured_directory: PathBuf,
 }
 
 impl SourceReplacements {
@@ -607,6 +608,74 @@ impl VendoredSources {
         path == self.config || self.contains(path)
     }
 
+    /// Cargo can retain the config-relative spelling (e.g. app/../vendor)
+    /// in both metadata and unit graphs. Translate only that exact, already
+    /// verified prefix. Never resolve arbitrary parent components, consult the
+    /// live filesystem or change the captured config. The ordinary graph,
+    /// captured-file, package and lock checks still run on every result.
+    pub(super) fn bind_reported_paths(
+        &self,
+        root: &Path,
+        report: &mut Value,
+        control: &PreparationControl<'_>,
+    ) -> io::Result<()> {
+        let configured = root.join(&self.sources.configured_directory);
+        let approved = root.join(&self.directory);
+        if configured.as_os_str() == approved.as_os_str() {
+            return Ok(());
+        }
+        let prefix = configured
+            .to_str()
+            .ok_or_else(|| invalid("non-UTF-8 configured vendor directory"))?;
+        let prefix = format!("{}/", prefix.trim_end_matches('/'));
+        let approved = approved
+            .to_str()
+            .ok_or_else(|| invalid("non-UTF-8 approved vendor directory"))?;
+        let bind = |field: Option<&mut Value>| -> io::Result<()> {
+            let Some(Value::String(path)) = field else {
+                return Ok(());
+            };
+            if let Some(member) = path.strip_prefix(&prefix) {
+                require(
+                    path.len() <= 4096 && safe_relative(member),
+                    "invalid file under configured vendor directory",
+                )?;
+                *path = format!("{approved}/{member}");
+            }
+            Ok(())
+        };
+        if let Some(packages) = report.get_mut("packages").and_then(Value::as_array_mut) {
+            for package in packages {
+                control.checkpoint()?;
+                if package["source"].is_string() {
+                    bind(package.get_mut("manifest_path"))?;
+                    if let Some(targets) = package.get_mut("targets").and_then(Value::as_array_mut)
+                    {
+                        for target in targets {
+                            control.checkpoint()?;
+                            bind(target.get_mut("src_path"))?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(units) = report.get_mut("units").and_then(Value::as_array_mut) {
+            for unit in units {
+                control.checkpoint()?;
+                if unit["pkg_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.starts_with("path+"))
+                {
+                    bind(
+                        unit.get_mut("target")
+                            .and_then(|target| target.get_mut("src_path")),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_lock_sources(&self, lock: &toml::Value) -> io::Result<()> {
         validate_lock_sources(lock)?;
         for package in lock["package"]
@@ -866,6 +935,7 @@ fn validate_config(
         registry_names: BTreeMap::new(),
         git: BTreeSet::new(),
         directory: PathBuf::from(directory),
+        configured_directory: base.join(configured),
     };
     for (original_name, original) in sources {
         if original_name == *name {

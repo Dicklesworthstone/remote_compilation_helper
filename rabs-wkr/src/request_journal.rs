@@ -12,6 +12,7 @@
 //! or protect against copied/restored state directories. ATP enrollment is still
 //! required for those guarantees. Never delete this directory to retry a build.
 
+use crate::LockedFile;
 use crate::execution::ExecutionCompletion;
 use crate::result_spool::{self, RecoveredResult, ResultRecipient};
 use crate::session::sha256_hex;
@@ -31,7 +32,7 @@ const LOCK_FILE: &str = "owner.lock";
 /// Durable per-worker admission owner. Dropping it releases the process lock.
 pub struct WorkerJournal {
     root: PathBuf,
-    _lock: File,
+    _lock: LockedFile,
     state: Value,
     poisoned: bool,
     recovered_result: Option<RecoveredResult>,
@@ -221,8 +222,8 @@ impl WorkerJournal {
             }
             Err(error) => return Err(error),
         };
-        lock.try_lock()?;
-        lock.sync_all()?;
+        let lock = LockedFile::try_exclusive(lock)?;
+        lock.0.sync_all()?;
         File::open(&root)?.sync_all()?;
         let path = root.join(STATE_FILE);
         let mut state = match std::fs::symlink_metadata(&path) {
@@ -640,11 +641,14 @@ mod tests {
     fn exclusive_owner_and_durable_generation_survive_restart() {
         let root = tempfile::tempdir().unwrap();
         let first = open(root.path());
+        let inherited = first._lock.0.try_clone().unwrap();
         assert!(WorkerJournal::open(root.path(), "worker", "coord:7000").is_err());
         let incarnation = first.incarnation();
         assert_eq!(first.boot_generation().0, 1);
         drop(first);
         let second = open(root.path());
+        drop(inherited);
+        assert!(WorkerJournal::open(root.path(), "worker", "coord:7000").is_err());
         assert_eq!(second.boot_generation().0, 2);
         assert_ne!(second.incarnation(), incarnation);
     }
