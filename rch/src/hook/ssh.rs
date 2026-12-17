@@ -381,6 +381,12 @@ const SOURCE_LOCK_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(90);
 const SOURCE_LOCK_HEARTBEAT_FRAME: &[u8] = b"RCH_SOURCE_LOCK_HEARTBEAT\n";
 const SOURCE_LOCK_SESSION_READY: &str = "RCH_SOURCE_LOCK_SESSION_READY";
 const REMOTE_SOURCE_AUTHORITY_LOCK_DIR: &str = "/var/tmp/rch-source-authority-locks";
+
+/// The scaled wait for a source-ownership release acknowledgment.
+fn source_release_budget() -> Duration {
+    rch_common::timing::scale_duration(rch_common::timing::SOURCE_RELEASE_CLIENT_BUDGET)
+}
+
 // Observe cancellation without publishing retirement or changing ownership.
 // The heartbeat supervisor remains responsible for transport liveness; this
 // waiter only relinquishes kernel locks for this exact cancelled invocation.
@@ -593,9 +599,11 @@ impl RemoteSourceAuthorityLock {
     }
 
     /// Release the locks after Cargo exits and prove the holder stayed healthy.
+    /// The wait covers the worker's whole post-release window: on a loaded
+    /// worker the release transaction queues behind the registry metadata
+    /// mutex, and abandoning it fences ownership for recovery (bd-j77zi).
     pub(super) async fn release(self) -> anyhow::Result<()> {
-        let budget = rch_common::timing::scale_duration(Duration::from_secs(15));
-        self.release_with_timeout(budget).await
+        self.release_with_timeout(source_release_budget()).await
     }
 
     async fn release_with_timeout(mut self, budget: Duration) -> anyhow::Result<()> {
@@ -8608,18 +8616,48 @@ exec /bin/ln \"$@\"\n",
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn slow_path_source_release_waits_out_a_release_queued_on_the_worker() {
+        // bd-j77zi: on a loaded worker the release transaction queues behind
+        // the registry metadata mutex, which GC holds through a removal. A
+        // release acknowledged after 100 s (past the old 15 s budget, and the
+        // 60 s a field recovery needed) is still confirmed, not abandoned
+        // into "completion unconfirmed".
+        let (guard, writers, notices) = source_lock_pending_release_fixture().await;
+        tokio::time::pause();
+        let queued = Duration::from_secs(100);
+        let close = tokio::spawn(async move {
+            tokio::time::sleep(queued).await;
+            drop(writers);
+        });
+        let started = tokio::time::Instant::now();
+        guard
+            .release()
+            .await
+            .expect("a release the worker finishes within its window is confirmed");
+        assert!(started.elapsed() >= queued);
+        assert!(started.elapsed() < queued + Duration::from_secs(1));
+        close.await.unwrap();
+        source_lock_assert_readers_dropped(notices).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn slow_path_source_release_scales_waiting_and_preserves_receipts() {
         const SCALE_ENV: &str = "RCH_TEST_SOURCE_RELEASE_SCALE";
         const FINISHED: &str = "RCH_TEST_SOURCE_RELEASE_SCALE_OK";
         if let Ok(value) = std::env::var(SCALE_ENV) {
             let scale: rch_common::timing::TimingScale = value.parse().unwrap();
             rch_common::timing::install(scale);
-            let budget = scale.duration(Duration::from_secs(15));
+            let base = rch_common::timing::SOURCE_RELEASE_CLIENT_BUDGET;
+            let budget = scale.duration(base);
+            // Acknowledge just past the unscaled budget: only a scaled wait
+            // may still confirm it.
+            let late = base + Duration::from_secs(5);
 
             let (guard, writers, notices) = source_lock_pending_release_fixture().await;
             tokio::time::pause();
             let close = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(late).await;
                 drop(writers);
             });
             let started = tokio::time::Instant::now();
@@ -8630,11 +8668,7 @@ exec /bin/ln \"$@\"\n",
                 expected_success,
                 "scale={value}: {result:?}"
             );
-            let expected_elapsed = if expected_success {
-                Duration::from_secs(20)
-            } else {
-                budget
-            };
+            let expected_elapsed = if expected_success { late } else { budget };
             assert!(started.elapsed() >= expected_elapsed);
             assert!(started.elapsed() < expected_elapsed + Duration::from_secs(1));
             close.abort();

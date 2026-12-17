@@ -131,7 +131,11 @@ impl Running {
     }
 
     fn finish(&mut self, expected: i32) {
-        let deadline = Instant::now() + Duration::from_secs(7);
+        self.finish_within(expected, Duration::from_secs(7));
+    }
+
+    fn finish_within(&mut self, expected: i32, wait: Duration) {
+        let deadline = Instant::now() + wait;
         loop {
             self.drain();
             if self.status.is_none() {
@@ -523,6 +527,37 @@ fn heartbeats_extend_liveness_and_release_tears_down_inherited_descendant_locks(
     holder.send(b"RCH_SOURCE_AUTHORITY_RELEASE:abc-123\n");
     holder.disconnect();
     holder.finish(27);
+    assert_released(&lock);
+}
+
+#[test]
+fn a_release_queued_past_fifteen_seconds_still_finishes_and_frees_its_locks() {
+    // bd-j77zi: the holder's release transaction can queue behind the worker
+    // registry's metadata mutex (GC holds it through a removal). The session
+    // must let it finish instead of revoking it with RELEASE_TIMEOUT, which
+    // leaves ownership fenced and the dispatcher's build unconfirmed.
+    let owner = tempfile::tempdir().unwrap();
+    let slow_release = HOLD_AND_RELEASE.replace("exit 61; exit 27", "exit 61; sleep 18; exit 27");
+    assert_ne!(slow_release, HOLD_AND_RELEASE);
+    let (lock, program) = holder_program(owner.path(), &slow_release);
+    let mut holder = session(
+        owner.path(),
+        "queued-release",
+        program.as_bytes(),
+        "--rch-session",
+        "1",
+    );
+    holder.wait_for(b"RCH_SOURCE_LOCK_SESSION_READY\n");
+    holder.wait_for(READY);
+    assert_locked(&lock);
+    holder.send(b"RCH_SOURCE_AUTHORITY_RELEASE:abc-123\n");
+    holder.disconnect();
+    holder.finish_within(27, Duration::from_secs(30));
+    assert!(
+        !String::from_utf8_lossy(&holder.err).contains("RELEASE_TIMEOUT"),
+        "{}",
+        String::from_utf8_lossy(&holder.err)
+    );
     assert_released(&lock);
 }
 

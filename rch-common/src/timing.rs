@@ -19,6 +19,29 @@ pub const TIMING_SCALE_ENV: &str = "RCH_TIMING_SCALE";
 /// Workload runtime limits and signal-escalation grace do not use this policy.
 pub const MAX_CONTROL_TIMEOUT: Duration = Duration::from_secs(3600);
 
+/// How long a worker keeps a source-authority session after a complete
+/// ownership-release frame, so the release transaction can finish.
+///
+/// That transaction takes the worker registry's `claims-v1/metadata.lock`.
+/// Worker GC holds the same mutex from its ownership check through a
+/// filesystem removal, and admission transactions queue on it too, so on a
+/// loaded worker a healthy release can wait well past the generic 15-second
+/// control budget (bd-j77zi: waiters 6 to 31 s old on a 10-core worker at load
+/// 26.9). Ending the session early makes nothing safer: it revokes the holder,
+/// keeps durable ownership fenced, and turns the build, even a clean pre-start
+/// refusal that would have retried on another worker, into "completion
+/// unconfirmed". The bound stays finite so a wedged release is still revoked.
+/// A dead transport is not waited on: the holder's exit or the SSH keepalive
+/// ends it first.
+pub const SOURCE_RELEASE_WINDOW: Duration = Duration::from_secs(120);
+
+/// The dispatcher's wait for that release acknowledgment: the worker's window
+/// plus transit, so the dispatcher reports the worker's own verdict instead of
+/// abandoning a release the worker may still finish. Callers scale it with the
+/// installed policy; scaling never shortens it below the worker's window.
+pub const SOURCE_RELEASE_CLIENT_BUDGET: Duration =
+    Duration::from_secs(SOURCE_RELEASE_WINDOW.as_secs() + 15);
+
 /// Round a duration up for transports that accept only integer seconds.
 /// Preserve zero and saturate if the mathematical ceiling exceeds u64::MAX.
 #[must_use]

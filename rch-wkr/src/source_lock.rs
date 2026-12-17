@@ -56,7 +56,9 @@ mod imp {
     const MONITOR: &str = "--rch-monitor";
     const MAX_BUDGET_MS: u128 = Duration::MAX.as_millis();
     const TICK_NS: u128 = 50_000_000;
-    const RELEASE_NS: u128 = 15_000_000_000;
+    // A queued release transaction (registry metadata mutex) gets the shared
+    // window; the dispatcher waits that long plus transit (bd-j77zi).
+    const RELEASE_NS: u128 = rch_common::timing::SOURCE_RELEASE_WINDOW.as_nanos();
 
     type Result<T> = std::result::Result<T, io::Error>;
 
@@ -157,14 +159,16 @@ mod imp {
                     "RCH_SOURCE_ACTIVITY_TIMEOUT: budget_ms={}; durable ownership retained",
                     self.budget
                 )
-            } else {
-                let reason = if released {
-                    "RELEASE_TIMEOUT"
-                } else {
-                    "HEARTBEAT_EXPIRED"
-                };
+            } else if released {
+                // Report the window that expired: after a release frame the
+                // deadline is the release window, not the heartbeat budget.
                 format!(
-                    "RCH_SOURCE_LOCK_{reason}: durable ownership retained; idle_seconds={}",
+                    "RCH_SOURCE_LOCK_RELEASE_TIMEOUT: durable ownership retained; release_window_seconds={}",
+                    RELEASE_NS / 1_000_000_000
+                )
+            } else {
+                format!(
+                    "RCH_SOURCE_LOCK_HEARTBEAT_EXPIRED: durable ownership retained; idle_seconds={}",
                     self.budget
                 )
             };
