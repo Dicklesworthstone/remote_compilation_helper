@@ -4315,11 +4315,16 @@ exit "$status"
         let scratch = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
+        // Production hashes below canonical_root_path. On a worker the
+        // dispatcher's CARGO_TARGET_DIR can sit behind a symlinked alias
+        // (/Users/<user>/projects -> /data/projects), so do the same here.
         let root = tempfile::Builder::new()
             .prefix("rch-source-stamp-fixture-")
             .tempdir_in(scratch)
             .unwrap()
-            .keep();
+            .keep()
+            .canonicalize()
+            .unwrap();
         build_source_stamp_git(&root, &["init", "-q", "-b", "main"]);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(
