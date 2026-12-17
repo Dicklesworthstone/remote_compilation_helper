@@ -27,9 +27,8 @@ For `rch` (the hook/CLI), the effective configuration is resolved in this order
 Tip: use `rch config show --sources` to see where each value came from.
 
 There are no other layers. `RCH_PROFILE` and `.env` / `.rch.env` files are not
-read: rch-common carries unused helpers for them
-(`rch-common/src/config/profiles.rs`, `dotenv.rs`), but neither `rch` nor
-`rchd` calls them. Verify your effective values with `rch config show --sources`.
+read, and nothing in RCH loads them. Verify your effective values with
+`rch config show --sources`.
 
 ## Hook/CLI Config File (`config.toml`)
 

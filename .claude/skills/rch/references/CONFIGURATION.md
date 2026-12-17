@@ -26,8 +26,8 @@ Highest to lowest (`rch --help`):
 4. User config `~/.config/rch/config.toml`
 5. Built-in defaults
 
-`RCH_PROFILE` and `.env` / `.rch.env` files are **not read** (rch-common has
-unused helpers for them; nothing calls them).
+`RCH_PROFILE` and `.env` / `.rch.env` files are **not read**; nothing in RCH
+loads them.
 
 Config directory resolution (`rch/src/config.rs`): `RCH_CONFIG_DIR` → an
 **existing** `$XDG_CONFIG_HOME/rch` / `~/.config/rch` → an existing legacy
