@@ -11,8 +11,8 @@ use crate::error::DaemonError;
 #[cfg(not(unix))]
 use crate::error::PlatformError;
 use crate::status_types::{
-    ActiveBuildFromApi, DaemonFullStatusResponse, QueuedBuildFromApi, WorkerStatusFromApi,
-    extract_json_body,
+    ActiveBuildFromApi, DaemonFullStatusResponse, QueuedBuildFromApi, SystemPosture,
+    WorkerStatusFromApi, extract_json_body, worker_has_remote_admission_capacity,
 };
 use crate::ui::context::OutputContext;
 use crate::ui::theme::Theme;
@@ -24,6 +24,71 @@ use tokio::net::UnixStream;
 
 const PROJECT_DISPLAY_MAX_CHARS: usize = 30;
 const PROJECT_DISPLAY_PREFIX: &str = "...";
+
+struct QueueCapacity {
+    posture: SystemPosture,
+    available: usize,
+    slots: u32,
+    busy: usize,
+    offline: usize,
+    blocked: usize,
+}
+
+/// A recent daemon observation includes network and selection policy that
+/// cannot be reconstructed from slot counts. Only fall back to individual
+/// worker observations for older daemons that omit readiness altogether.
+fn queue_capacity(status: &DaemonFullStatusResponse) -> QueueCapacity {
+    let posture = SystemPosture::from_status(status);
+    let (available, slots) = match posture {
+        SystemPosture::RemoteReady | SystemPosture::Degraded => {
+            if let Some(sample) = &status.readiness {
+                (sample.available_workers, sample.total_available_slots)
+            } else if status.workers.is_empty() {
+                // A legacy aggregate cannot tell us how many distinct
+                // workers own its free slots.
+                (0, status.daemon.slots_available)
+            } else {
+                let mut count = 0;
+                let mut free = 0u32;
+                for worker in &status.workers {
+                    if worker_has_remote_admission_capacity(worker) {
+                        count += 1;
+                        free = free.saturating_add(worker.total_slots - worker.used_slots);
+                    }
+                }
+                let slots = free.min(status.daemon.slots_available);
+                (count.min(slots as usize), slots)
+            }
+        }
+        SystemPosture::LocalOnly
+        | SystemPosture::AdmissionClosed
+        | SystemPosture::ReadinessUnknown => (0, 0),
+    };
+    let mut busy = 0;
+    let mut offline = 0;
+    for worker in &status.workers {
+        match worker.status.as_str() {
+            "unreachable" | "drained" | "disabled" => offline += 1,
+            "healthy" | "degraded"
+                if worker.total_slots > 0 && worker.used_slots >= worker.total_slots =>
+            {
+                busy += 1
+            }
+            _ => {}
+        }
+    }
+    QueueCapacity {
+        posture,
+        available,
+        slots,
+        busy,
+        offline,
+        blocked: status
+            .workers
+            .len()
+            .saturating_sub(available + busy + offline),
+    }
+}
 
 /// Display build queue - active builds and worker availability.
 ///
@@ -41,37 +106,22 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
             .ok_or_else(|| anyhow::anyhow!("Invalid response format from daemon"))?;
         let status: DaemonFullStatusResponse =
             serde_json::from_str(json).context("Failed to parse daemon status response")?;
+        let capacity = queue_capacity(&status);
 
         // JSON output for scripting (pure JSON on stdout; no other output).
         if ctx.is_json() {
-            let mut workers_available = 0;
-            let mut workers_busy = 0;
-            let mut workers_offline = 0;
-
-            for worker in &status.workers {
-                match worker.status.as_str() {
-                    "healthy" | "degraded" | "draining" => {
-                        if worker.used_slots >= worker.total_slots {
-                            workers_busy += 1;
-                        } else {
-                            workers_available += 1;
-                        }
-                    }
-                    "unreachable" | "drained" | "disabled" => workers_offline += 1,
-                    _ => {}
-                }
-            }
-
             let queue_data = serde_json::json!({
                 "active_builds": status.active_builds,
                 "queued_builds": status.queued_builds,
                 "queue_depth": status.queued_builds.len(),
-                "workers_available": workers_available,
-                "workers_busy": workers_busy,
-                "workers_offline": workers_offline,
+                "posture": capacity.posture,
+                "workers_available": capacity.available,
+                "workers_busy": capacity.busy,
+                "workers_offline": capacity.offline,
+                "workers_blocked": capacity.blocked,
                 "workers_total": status.daemon.workers_total,
                 "workers_healthy": status.daemon.workers_healthy,
-                "slots_available": status.daemon.slots_available,
+                "slots_available": capacity.slots,
                 "slots_total": status.daemon.slots_total,
                 "timestamp": chrono::Utc::now().to_rfc3339()
             });
@@ -143,6 +193,9 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                     style.muted("project:"),
                     style.value(&project_display)
                 );
+                if let Some(warning) = stale_slot_warning(build) {
+                    println!("      {}", style.warning(&warning));
+                }
 
                 if ctx.is_verbose() {
                     debug!(target: "rch::verbose", build_id = build.id, "rendering verbose active build details");
@@ -174,20 +227,13 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                     build.command.clone()
                 };
 
-                // Show position and estimated wait
-                let estimate_display = build
-                    .estimated_start
-                    .as_ref()
-                    .map(|_| format!("~{}", build.wait_time))
-                    .unwrap_or_else(|| build.wait_time.clone());
-
                 println!(
                     "  {} {} {} {} {}",
                     style.info(&format!("#{}", build.id)),
                     style.muted("|"),
                     style.value(&cmd_display),
-                    style.muted("waiting"),
-                    style.warning(&format!("[{}]", estimate_display))
+                    style.muted("waited"),
+                    style.warning(&queue_wait_display(build))
                 );
 
                 // Show project
@@ -214,33 +260,22 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
         println!("{}", style.key("Worker Availability"));
         println!();
 
-        let mut healthy_count = 0;
-        let mut busy_count = 0;
-        let mut offline_count = 0;
-
-        for worker in &status.workers {
-            match worker.status.as_str() {
-                "healthy" | "degraded" | "draining" => {
-                    if worker.used_slots >= worker.total_slots {
-                        busy_count += 1;
-                    } else {
-                        healthy_count += 1;
-                    }
-                }
-                "unreachable" | "drained" | "disabled" => offline_count += 1,
-                _ => {}
-            }
-        }
-
         println!(
-            "  {} {} available  {} {} busy  {} {} offline",
+            "  {} {} available  {} {} busy  {} {} offline  {} blocked",
             style.success("●"),
-            healthy_count,
+            capacity.available,
             style.warning("●"),
-            busy_count,
+            capacity.busy,
             style.error("●"),
-            offline_count
+            capacity.offline,
+            capacity.blocked
         );
+        if matches!(
+            capacity.posture,
+            SystemPosture::AdmissionClosed | SystemPosture::ReadinessUnknown
+        ) {
+            println!("  {}", style.warning(capacity.posture.description()));
+        }
         println!();
 
         if ctx.is_verbose() {
@@ -255,7 +290,7 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
         println!(
             "  {} {} / {} slots free",
             style.info("→"),
-            status.daemon.slots_available,
+            capacity.slots,
             status.daemon.slots_total
         );
 
@@ -330,7 +365,41 @@ fn render_worker_availability_verbose_line(worker: &WorkerStatusFromApi, style: 
     )
 }
 
+fn stale_slot_warning(build: &ActiveBuildFromApi) -> Option<String> {
+    let slots = build.detector_slots_owned?;
+    if slots == 0
+        || build.detector_hook_alive != Some(false)
+        || build.detector_heartbeat_stale != Some(true)
+        || build.detector_progress_stale != Some(true)
+    {
+        return None;
+    }
+    let age = build
+        .heartbeat_age_secs
+        .map(|seconds| format!(" ({} ago)", format_build_duration(seconds)))
+        .unwrap_or_default();
+    let unit = if slots == 1 { "slot" } else { "slots" };
+    Some(format!(
+        "Stale heartbeat{age} and progress. No live wrapper detected. {slots} {unit} still reserved."
+    ))
+}
+
+fn queue_wait_display(build: &QueuedBuildFromApi) -> String {
+    match &build.estimated_start {
+        Some(start) => format!("{} · estimated start {start}", build.wait_time),
+        None => build.wait_time.clone(),
+    }
+}
+
 fn format_project_id_for_queue(project_id: &str) -> String {
+    // The full build ID already disambiguates per-run identities. Truncating
+    // from the left with the overlay suffix attached hides the project name.
+    let project_id = project_id
+        .rsplit_once("::clean-overlay::")
+        .filter(|(project, nonce)| {
+            !project.is_empty() && nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map_or(project_id, |(project, _)| project);
     if project_id.chars().count() <= PROJECT_DISPLAY_MAX_CHARS {
         return project_id.to_string();
     }
@@ -765,6 +834,113 @@ fn format_build_duration(secs: u64) -> String {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[test]
+    fn queue_capacity_respects_pool_holds_and_legacy_worker_limits() {
+        use crate::status_types::admission_test_snapshot;
+        use rch_common::readiness::PoolReadiness;
+        use serde_json::json;
+        let _guard = test_guard!();
+        let workers: Vec<_> = [
+            ("one", "healthy", "closed", "healthy", 0),
+            ("two", "degraded", "half_open", "warning", 1),
+            ("full", "healthy", "closed", "healthy", 4),
+            ("disk", "healthy", "closed", "critical", 0),
+            ("circuit", "healthy", "open", "healthy", 0),
+            ("draining", "draining", "closed", "healthy", 0),
+            ("down", "disabled", "closed", "healthy", 0),
+        ]
+        .into_iter()
+        .map(|(id, status, circuit, pressure, used)| {
+            json!({
+                "id": id, "host": "fixture.invalid", "user": "builder", "status": status,
+                "circuit_state": circuit, "pressure_state": pressure, "used_slots": used,
+                "total_slots": 4, "speed_score": 50.0
+            })
+        })
+        .collect();
+        let mut status: DaemonFullStatusResponse = serde_json::from_value(json!({
+            "daemon": {"pid": 42, "uptime_secs": 60, "version": "fixture", "socket_path": "private",
+                "started_at": "2026-01-01T00:00:00Z", "workers_total": 7, "workers_healthy": 4,
+                "slots_total": 28, "slots_available": 23},
+            "workers": workers, "active_builds": [], "recent_builds": [], "issues": [],
+            "stats": {"total_builds": 0, "success_count": 0, "failure_count": 0,
+                "remote_count": 0, "local_count": 0, "avg_duration_ms": 0}
+        }))
+        .unwrap();
+        let legacy = queue_capacity(&status);
+        assert_eq!((legacy.available, legacy.slots), (2, 7));
+        assert_eq!((legacy.busy, legacy.offline, legacy.blocked), (1, 1, 3));
+
+        let mut gate = admission_test_snapshot(false);
+        gate.status = "open".into();
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        status.admission = Some(gate.clone());
+        status.daemon.slots_available = 3;
+        status.readiness = Some(PoolReadiness::observe(&gate, 1, 3, now));
+        let current = queue_capacity(&status);
+        assert_eq!(
+            (current.available, current.slots, current.blocked),
+            (1, 3, 4)
+        );
+        status.readiness = Some(PoolReadiness::observe(&gate, 1, 3, 1));
+        let expired = queue_capacity(&status);
+        assert_eq!(expired.posture, SystemPosture::ReadinessUnknown);
+        assert_eq!((expired.available, expired.slots), (0, 0));
+        status.admission = Some(admission_test_snapshot(true));
+        status.readiness = None;
+        let closed = queue_capacity(&status);
+        assert_eq!(closed.posture, SystemPosture::AdmissionClosed);
+        assert_eq!((closed.available, closed.slots), (0, 0));
+    }
+
+    #[test]
+    fn queue_display_preserves_overlay_project_and_distinguishes_wait_from_estimate() {
+        let _guard = test_guard!();
+        let mut queued: QueuedBuildFromApi = serde_json::from_value(serde_json::json!({
+            "id": 43, "project_id": "project-name::clean-overlay::0123456789abcdef",
+            "command": "cargo build", "queued_at": "2026-01-01T00:00:00Z",
+            "position": 2, "slots_needed": 1, "wait_time": "4m 12s"
+        }))
+        .unwrap();
+        assert_eq!(
+            format_project_id_for_queue(&queued.project_id),
+            "project-name"
+        );
+        let ordinary = "p::clean-overlay::x";
+        assert_eq!(format_project_id_for_queue(ordinary), ordinary);
+        assert_eq!(queue_wait_display(&queued), "4m 12s");
+        queued.estimated_start = Some("2026-01-01T01:00:00Z".into());
+        assert_eq!(
+            queue_wait_display(&queued),
+            "4m 12s · estimated start 2026-01-01T01:00:00Z"
+        );
+    }
+
+    #[test]
+    fn queue_stale_warning_needs_explicit_detector_and_slot_evidence() {
+        let _guard = test_guard!();
+        let mut build: ActiveBuildFromApi = serde_json::from_value(serde_json::json!({
+            "id": 42, "project_id": "p", "worker_id": "w", "command": "cargo build",
+            "started_at": "2026-01-01T00:00:00Z", "heartbeat_age_secs": 3600
+        }))
+        .unwrap();
+        assert!(stale_slot_warning(&build).is_none());
+        build.detector_heartbeat_stale = Some(true);
+        build.detector_progress_stale = Some(true);
+        build.detector_slots_owned = Some(1);
+        assert!(stale_slot_warning(&build).is_none());
+        build.detector_hook_alive = Some(true);
+        assert!(stale_slot_warning(&build).is_none());
+        build.detector_hook_alive = Some(false);
+        let report = stale_slot_warning(&build).unwrap();
+        assert!(report.contains("1h 0m ago") && report.contains("1 slot still reserved"));
+        build.detector_progress_stale = Some(false);
+        assert!(stale_slot_warning(&build).is_none());
+        build.detector_progress_stale = Some(true);
+        build.detector_slots_owned = Some(0);
+        assert!(stale_slot_warning(&build).is_none());
+    }
 
     // -------------------------------------------------------------------------
     // format_build_duration Tests

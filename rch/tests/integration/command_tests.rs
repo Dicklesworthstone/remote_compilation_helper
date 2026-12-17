@@ -6501,6 +6501,11 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         healthy_toon["data"]["readiness"],
         healthy_json["data"]["readiness"]
     );
+    // Queue capacity is pool-wide, independent of the two workers that
+    // could run this particular command.
+    let ready_queue = parse_json(&run_cli(&["--json", "queue"], &[]));
+    assert_eq!(ready_queue["data"]["workers_available"], 3);
+    assert_eq!(ready_queue["data"]["slots_available"], 12);
 
     // 3. Healthy fleet, zero command capability (classifier accepts while admission refuses).
     *scenario.lock().unwrap() = Scenario::NoCommandCapability;
@@ -6761,4 +6766,24 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
         stale_json["data"]["readiness_evidence"]["health_observation"],
         "stale"
     );
+    let plain = run_cli(&["queue"], &[]);
+    assert!(plain.status.success());
+    let text = String::from_utf8(plain.stdout).unwrap();
+    assert!(
+        text.contains("0 available") && text.contains("0 / 12 slots free"),
+        "{text}"
+    );
+    assert!(
+        text.contains("readiness is stale or inconsistent"),
+        "{text}"
+    );
+    for queue in [
+        parse_json(&run_cli(&["--json", "queue"], &[])),
+        parse_toon(&run_cli(&["--format", "toon", "queue"], &[])),
+    ] {
+        assert_eq!(queue["data"]["posture"], "readiness_unknown");
+        assert_eq!(queue["data"]["workers_available"], 0);
+        assert_eq!(queue["data"]["workers_blocked"], 3);
+        assert_eq!(queue["data"]["slots_available"], 0);
+    }
 }
