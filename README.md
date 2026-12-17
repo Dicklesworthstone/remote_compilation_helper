@@ -3717,12 +3717,33 @@ only a verified private copy can proceed to extraction. A verified hit skips
 the base archive upload; local archive creation
 and source-content verification still run. The cache admits at most 64 slots
 and 1 GiB including pending publications, and preserves the configured worker
-free-space reserve. Capacity limits or an older worker binary lacking native
-`rch-wkr git-archive-cache` / layout support fall back to the ordinary upload
-path. Partial or corrupt cache files never count as hits.
+free-space reserve. Capacity limits and untrusted staging ancestors fall back
+to ordinary upload. Partial or corrupt cache files never count as hits.
+When the dispatcher requests native reuse, a missing or incompatible
+`rch-wkr git-archive-cache probe` stops transfer before source setup. Deploy a
+matching worker binary in that case.
 Cache files are excluded from artifact retrieval, including priority includes
 and recovery. Workers without durable paired source/target ownership continue
 to use ordinary archive uploads.
+
+If transfers repeatedly report `BypassUnavailable`, run the following check
+as the build user on the worker. Substitute the worker's effective
+`remote_base` if it differs from the default.
+
+```sh
+rch-wkr git-archive-cache inspect-root /data/tmp/rch
+```
+
+The check opens existing directories without following symlinks or creating
+paths. It reports the first blocking component and exits 74 on refusal. Each
+ancestor must belong to root or the build user. Group or other write access
+requires the sticky bit. A `TRUSTED` result covers only the inspected chain.
+Check deeper source and target parents separately if needed. The job still
+checks the actual roots, private cache, filesystem support and free space.
+Older v1 workers can serve archives without supporting `inspect-root`.
+Coordinate any staging changes with the operator because the base also
+selects target pools and must match the worker's cleanup policy.
+
 Clean-overlay execution also pins Cargo's `build.build-dir` to its assigned
 target directory, overriding ambient and command-line Cargo configuration.
 Explicit `--build-dir` options are refused. This placement applies to isolated

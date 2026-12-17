@@ -85,6 +85,10 @@ impl Fixture {
         assert_status(&self.invoke(&self.arguments(operation, payload)), expected);
     }
 
+    fn inspect(&self, path: &Path) -> Output {
+        self.invoke(&["inspect-root".into(), path.to_str().unwrap().into()])
+    }
+
     fn stage(&self, payload: &[u8]) -> PathBuf {
         fs::create_dir_all(&self.source).unwrap();
         fs::set_permissions(&self.source, fs::Permissions::from_mode(0o755)).unwrap();
@@ -124,6 +128,12 @@ fn assert_refused(output: &Output) {
         output.stderr.starts_with(b"RCH_GIT_ARCHIVE_CACHE_ERROR:"),
         "{output:?}"
     );
+}
+
+fn assert_trusted(output: &Output) {
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"RCH_GIT_ARCHIVE_LAYOUT_V1 TRUSTED\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
 
 fn mode(path: &Path, value: u32) {
@@ -482,8 +492,50 @@ fn cache_directory_and_exact_root_symlinks_are_never_followed() {
 }
 
 #[test]
+fn inspect_root_refuses_invalid_or_missing_components_without_creating_them() {
+    let fixture = Fixture::new();
+    assert_trusted(&fixture.inspect(&fixture.root));
+    for path in [
+        "",
+        "/",
+        "relative",
+        "/dir/../other",
+        "/dir//other",
+        "/dir/",
+        "/dir\nother",
+    ] {
+        let output = fixture.inspect(Path::new(path));
+        assert_refused(&output);
+        assert_eq!(
+            output.stderr,
+            b"RCH_GIT_ARCHIVE_CACHE_ERROR:nonliteral staging root\n"
+        );
+    }
+    let missing = fixture.root.join("missing parent α ' quoted");
+    let output = fixture.inspect(&missing.join("unreached"));
+    assert_refused(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "RCH_GIT_ARCHIVE_CACHE_ERROR:{}: missing directory\n",
+            missing.display()
+        )
+    );
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().count(), 0);
+
+    let file = fixture.root.join("regular");
+    fs::write(&file, b"unchanged").unwrap();
+    let output = fixture.inspect(&file);
+    assert_refused(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("regular: non-directory root or ancestor")
+    );
+    assert_eq!(fs::read(file).unwrap(), b"unchanged");
+}
+
+#[test]
 fn untrusted_ancestors_bypass_and_missing_ancestors_are_never_created() {
-    for permissions in [0o775, 0o777, 0o1777] {
+    for permissions in [0o775, 0o757, 0o777, 0o1777] {
         let mut fixture = Fixture::new();
         let parent = fixture.root.join("pool-parent");
         fs::create_dir(&parent).unwrap();
@@ -491,10 +543,22 @@ fn untrusted_ancestors_bypass_and_missing_ancestors_are_never_created() {
         fixture.source = parent.join("source");
         fixture.target = parent.join("target");
         fixture.stage(b"selected");
+        let layout = fixture.inspect(&parent);
         if permissions == 0o1777 {
+            assert_trusted(&layout);
             fixture.status("PUBLISHED", "publish", b"selected");
             fixture.status("HIT", "restore", b"selected");
         } else {
+            assert_refused(&layout);
+            let uid = fs::metadata(&parent).unwrap().uid();
+            assert_eq!(
+                String::from_utf8_lossy(&layout.stderr),
+                format!(
+                    "RCH_GIT_ARCHIVE_CACHE_ERROR:{}: writable directory namespace (owner={uid}, euid={uid}, mode={permissions:04o})\n",
+                    parent.display()
+                )
+            );
+            assert_eq!(fixture.inspect(&fixture.source).stderr, layout.stderr);
             fixture.status("BYPASS_UNAVAILABLE", "publish", b"selected");
             fixture.status("BYPASS_UNAVAILABLE", "restore", b"selected");
             assert!(!fixture.target.exists());
@@ -506,6 +570,11 @@ fn untrusted_ancestors_bypass_and_missing_ancestors_are_never_created() {
     fs::create_dir(&physical).unwrap();
     let alias = fixture.root.join("alias");
     symlink(&physical, &alias).unwrap();
+    for root in [&alias, &alias.join("unreached")] {
+        let layout = fixture.inspect(root);
+        assert_refused(&layout);
+        assert!(String::from_utf8_lossy(&layout.stderr).contains("alias: symlink (owner="));
+    }
     for target in [alias.join("target"), fixture.root.join("missing/target")] {
         let mut arguments = fixture.arguments("publish", b"selected");
         arguments[2] = target.to_str().unwrap().into();

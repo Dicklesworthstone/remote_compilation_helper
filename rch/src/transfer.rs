@@ -3692,6 +3692,17 @@ enum GitArchiveCacheStatus {
 }
 
 impl GitArchiveCacheStatus {
+    /// An unavailable cache can also indicate a filesystem limitation. Offer
+    /// a read-only check on the selected worker without guessing at a cause.
+    fn layout_check(self, remote_base: &str) -> Option<String> {
+        (self == Self::BypassUnavailable).then(|| {
+            format!(
+                "rch-wkr git-archive-cache inspect-root {}",
+                shell_words::quote(remote_base.trim_end_matches('/'))
+            )
+        })
+    }
+
     /// A noisy or malformed successful SSH reply is not cache evidence.
     fn parse(operation: GitArchiveCacheOperation, stdout: &[u8], stderr: &[u8]) -> Result<Self> {
         anyhow::ensure!(
@@ -8711,16 +8722,23 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         };
         let uploaded = upload_attempted.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(status) = cache_status {
+            let layout_check = status.layout_check(&self.transfer_config.remote_base);
             info!(
                 ?status,
                 selected_archive_bytes = payload_bytes,
                 upload_attempted = uploaded,
+                worker_layout_check = layout_check.as_deref(),
                 "Clean-overlay Git archive materialized"
             );
             if let Some(attempt) = attempts.last_mut() {
                 attempt.detail.push_str(&format!(
                     "; Git archive cache {status:?}; selected archive {payload_bytes} bytes; upload attempted: {uploaded}"
                 ));
+                if let Some(command) = layout_check {
+                    attempt
+                        .detail
+                        .push_str(&format!("; check on worker {} with {command}", worker.id));
+                }
             }
         }
 
@@ -12642,9 +12660,27 @@ mod tests {
             (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 HIT"),
             (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 HIT\nextra\n"),
             (Restore, "RCH_GIT_ARCHIVE_CACHE_V1 UNKNOWN\n"),
+            (Restore, "RCH_GIT_ARCHIVE_LAYOUT_V1 TRUSTED\n"),
+            (Publish, "RCH_GIT_ARCHIVE_LAYOUT_V1 TRUSTED\n"),
             (Restore, ""),
         ] {
             assert!(GitArchiveCacheStatus::parse(operation, stdout.as_bytes(), b"").is_err());
+        }
+    }
+
+    #[test]
+    fn git_archive_cache_layout_hint_is_scoped_to_the_unavailable_worker_base() {
+        use GitArchiveCacheStatus::{
+            BypassCapacity, BypassCorrupt, BypassUnavailable, Hit, Miss, Published,
+        };
+        let base = "/srv/worker's staging $HOME";
+        let hint = BypassUnavailable.layout_check(&format!("{base}/")).unwrap();
+        assert_eq!(
+            shell_words::split(&hint).unwrap(),
+            ["rch-wkr", "git-archive-cache", "inspect-root", base]
+        );
+        for status in [Hit, Miss, Published, BypassCapacity, BypassCorrupt] {
+            assert_eq!(status.layout_check(base), None);
         }
     }
 

@@ -20,6 +20,16 @@ pub fn main(arguments: &[String]) -> i32 {
     #[cfg(unix)]
     let result = if arguments == ["probe"] {
         io::stdout().lock().write_all(PROBE.as_bytes())
+    } else if let [operation, root] = arguments
+        && operation == "inspect-root"
+    {
+        match native::inspect_root(root) {
+            Ok(()) => writeln!(io::stdout().lock(), "RCH_GIT_ARCHIVE_LAYOUT_V1 TRUSTED"),
+            Err(error) => {
+                let _ = writeln!(io::stderr().lock(), "{ERROR_PREFIX}{error}");
+                return REFUSED;
+            }
+        }
     } else {
         match native::run(arguments) {
             Ok(status) => writeln!(io::stdout().lock(), "{PREFIX}{status}"),
@@ -82,6 +92,8 @@ mod native {
         Corrupt(&'static str),
         #[error("{0}")]
         Bypass(&'static str),
+        #[error("{0}")]
+        Layout(String),
         #[error("filesystem:{0}")]
         Io(#[from] io::Error),
     }
@@ -225,11 +237,6 @@ mod native {
             && left.st_ctime_nsec == right.st_ctime_nsec
     }
 
-    fn trusted_ancestor(info: &Stat) -> bool {
-        (info.st_uid == 0 || info.st_uid == rustix::process::geteuid().as_raw())
-            && (info.st_mode & 0o022 == 0 || info.st_mode & 0o1000 != 0)
-    }
-
     fn directory_metadata(info: &Stat, final_component: bool, private: bool) -> Result<()> {
         require(
             FileType::from_raw_mode(info.st_mode) == FileType::Directory,
@@ -285,6 +292,15 @@ mod native {
         anchors: Vec<Anchor>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OpenMode {
+        Existing,
+        CreateLeaf,
+        // A staging base is an ancestor of both job roots. Even the last
+        // component gets the ancestor rules, and nothing may be created.
+        InspectAncestors,
+    }
+
     impl Directory {
         fn fd(&self) -> &OwnedFd {
             &self.descriptor
@@ -307,35 +323,59 @@ mod native {
             Ok(())
         }
 
-        fn open(path: &str, create: bool) -> Result<Option<Self>> {
+        fn open(path: &str, mode: OpenMode) -> Result<Option<Self>> {
             let mut current = Arc::new(rustix::fs::open("/", DIRECTORY_FLAGS, Mode::empty())?);
             let mut anchors = Vec::new();
             let parts: Vec<_> = path[1..].split('/').collect();
             for (index, name) in parts.iter().enumerate() {
-                let final_component = index + 1 == parts.len();
-                let named = match named_metadata(&*current, name)? {
+                let final_component =
+                    mode != OpenMode::InspectAncestors && index + 1 == parts.len();
+                let at_component = |error: Error| {
+                    if mode == OpenMode::InspectAncestors {
+                        let component = parts[..=index].join("/");
+                        Error::Layout(format!("/{component}: {error}"))
+                    } else {
+                        error
+                    }
+                };
+                let named = match named_metadata(&*current, name).map_err(at_component)? {
                     Some(named) => named,
-                    None if !create => return Ok(None),
+                    None if mode == OpenMode::Existing => return Ok(None),
+                    None if mode == OpenMode::InspectAncestors => {
+                        return Err(at_component(Error::Unsafe("missing directory")));
+                    }
                     None if !final_component => return Err(Error::Bypass("BYPASS_UNAVAILABLE")),
                     None => {
                         rustix::fs::mkdirat(&*current, *name, Mode::from_raw_mode(0o755))?;
                         rustix::fs::statat(&*current, *name, AtFlags::SYMLINK_NOFOLLOW)?
                     }
                 };
-                let kind = FileType::from_raw_mode(named.st_mode);
-                if !final_component
-                    && (kind == FileType::Symlink
-                        || (kind == FileType::Directory && !trusted_ancestor(&named)))
-                {
-                    return Err(Error::Bypass("BYPASS_UNAVAILABLE"));
+                if let Err(error) = directory_metadata(&named, final_component, false) {
+                    let kind = FileType::from_raw_mode(named.st_mode);
+                    if mode == OpenMode::InspectAncestors {
+                        let reason = if kind == FileType::Symlink {
+                            "symlink".to_owned()
+                        } else {
+                            error.to_string()
+                        };
+                        return Err(at_component(Error::Layout(format!(
+                            "{reason} (owner={}, euid={}, mode={:04o})",
+                            named.st_uid,
+                            rustix::process::geteuid().as_raw(),
+                            named.st_mode & 0o7777
+                        ))));
+                    }
+                    // An untrusted ancestor disables reuse. Unsafe leaves
+                    // and non-directory obstructions still refuse the job.
+                    if !final_component && matches!(kind, FileType::Symlink | FileType::Directory) {
+                        return Err(Error::Bypass("BYPASS_UNAVAILABLE"));
+                    }
+                    return Err(error);
                 }
-                directory_metadata(&named, final_component, false)?;
-                let next = Arc::new(rustix::fs::openat(
-                    &*current,
-                    *name,
-                    DIRECTORY_FLAGS,
-                    Mode::empty(),
-                )?);
+                let next = Arc::new(
+                    rustix::fs::openat(&*current, *name, DIRECTORY_FLAGS, Mode::empty())
+                        .map_err(|error| at_component(error.into()))?,
+                );
                 require(
                     same_inode(&named, &rustix::fs::fstat(&*next)?),
                     "directory changed while opening",
@@ -660,7 +700,7 @@ mod native {
         request: &Request<'_>,
         observe: &mut impl FnMut(Boundary) -> Result<()>,
     ) -> Result<&'static str> {
-        let Some(target) = Directory::open(request.target, false)? else {
+        let Some(target) = Directory::open(request.target, OpenMode::Existing)? else {
             return Ok("MISS");
         };
         let Some(cache) = target.cache(false)? else {
@@ -679,8 +719,8 @@ mod native {
         if header.sha256 != request.digest || header.size != request.size {
             return Ok("MISS");
         }
-        let source =
-            Directory::open(request.source, true)?.ok_or(Error::Unsafe("source root is absent"))?;
+        let source = Directory::open(request.source, OpenMode::CreateLeaf)?
+            .ok_or(Error::Unsafe("source root is absent"))?;
         free_space(&source, request.size, request.minimum)?;
         let mut private = open_pending(&source, SOURCE_ARCHIVE)?;
         let copied = (|| {
@@ -751,7 +791,7 @@ mod native {
         request: &Request<'_>,
         observe: &mut impl FnMut(Boundary) -> Result<()>,
     ) -> Result<&'static str> {
-        let source = Directory::open(request.source, false)?
+        let source = Directory::open(request.source, OpenMode::Existing)?
             .ok_or(Error::Unsafe("uploaded source root is absent"))?;
         let mut uploaded = open_regular(&source, SOURCE_ARCHIVE)?
             .ok_or(Error::Unsafe("uploaded archive is absent"))?;
@@ -763,8 +803,8 @@ mod native {
             .map_err(source_hash_error)?;
         unchanged(&source, SOURCE_ARCHIVE, &uploaded)?;
         require(digest == request.digest, "uploaded archive digest mismatch")?;
-        let target =
-            Directory::open(request.target, true)?.ok_or(Error::Unsafe("target root is absent"))?;
+        let target = Directory::open(request.target, OpenMode::CreateLeaf)?
+            .ok_or(Error::Unsafe("target root is absent"))?;
         let cache = target
             .cache(true)?
             .ok_or(Error::Unsafe("cache directory is absent"))?;
@@ -861,6 +901,16 @@ mod native {
         })
     }
 
+    pub(super) fn inspect_root(root: &str) -> std::result::Result<(), String> {
+        if !literal_path(root) {
+            return Err("nonliteral staging root".into());
+        }
+        Directory::open(root, OpenMode::InspectAncestors)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "missing staging root".to_owned())?;
+        Ok(())
+    }
+
     pub(super) fn run(arguments: &[String]) -> std::result::Result<&'static str, String> {
         run_with(arguments, &mut |_| Ok(())).map_err(|error| error.to_string())
     }
@@ -945,6 +995,27 @@ mod native {
                     .join(CACHE_DIRECTORY)
                     .join(format!("{SLOT}.pending"))
             }
+        }
+
+        #[test]
+        fn foreign_ancestor_is_blocked_even_if_sticky_and_root_is_only_exempt_as_parent() {
+            let fixture = Fixture::new();
+            let mut info = rustix::fs::stat(&fixture.root).unwrap();
+            let uid = rustix::process::geteuid().as_raw();
+            info.st_uid = if uid == 1 { 2 } else { 1 };
+            for mode in [0o755, 0o1777] {
+                info.st_mode = (info.st_mode & !0o7777) | mode;
+                assert!(matches!(
+                    directory_metadata(&info, false, false),
+                    Err(Error::Unsafe("foreign directory owner"))
+                ));
+            }
+            info.st_uid = 0;
+            directory_metadata(&info, false, false).unwrap();
+            assert!(directory_metadata(&info, true, false).is_err());
+            info.st_mode &= !0o7777;
+            info.st_mode |= 0o755;
+            assert_eq!(directory_metadata(&info, true, false).is_ok(), uid == 0);
         }
 
         #[test]
