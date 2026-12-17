@@ -1267,12 +1267,13 @@ fn requested_worker_refusal(
         .collect::<Vec<_>>()
         .join(",");
 
+    let fallback_action = format!(
+        "run `rch diagnose -- <command>`, or {}",
+        rch_common::placement::DROP_WORKER_REQUEST
+    );
     let (code, summary) = if outcome.status.is_refusal() {
         let code = outcome.reason_code.as_deref().unwrap_or("RCH-I001");
-        let next_action = outcome
-            .next_action
-            .as_deref()
-            .unwrap_or("run `rch diagnose -- <command>` and request an admissible worker");
+        let next_action = outcome.next_action.as_deref().unwrap_or(&fallback_action);
         (
             code.to_string(),
             format!(
@@ -1284,7 +1285,7 @@ fn requested_worker_refusal(
         (
             "RCH-I001".to_string(),
             format!(
-                "[RCH-I001] requested worker set [{requested}] refused ({}); run `rch diagnose -- <command>` and request an admissible worker",
+                "[RCH-I001] requested worker set [{requested}] refused ({}); {fallback_action}",
                 response.reason
             ),
         )
@@ -6246,8 +6247,10 @@ pub async fn run_exec(
                 .collect::<Vec<_>>()
                 .join(",");
             let reason = format!(
-                "[RCH-I001] daemon selected unrequested worker '{}' for requested set [{}]; upgrade and restart rchd to the same version as rch, or request another worker",
-                worker.id, requested
+                "[RCH-I001] daemon selected unrequested worker '{}' for requested set [{}]; upgrade and restart rchd to the same version as rch, or {}",
+                worker.id,
+                requested,
+                rch_common::placement::DROP_WORKER_REQUEST
             );
 
             // A pre-fix daemon may already have reserved slots and opened an

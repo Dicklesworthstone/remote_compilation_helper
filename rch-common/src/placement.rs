@@ -728,6 +728,14 @@ impl RequestedWorkerOutcome {
     }
 }
 
+/// The way out of every requested-worker refusal besides waiting or fixing the
+/// worker. A request is an allow-set that is never rerouted, so naming a
+/// different worker only moves the pin: agents told to "request another
+/// worker" stayed pinned, and 702 of 880 failed builds on one dispatcher in
+/// 24 h were pinned, 668 to a single full worker (bd-guqxl).
+pub const DROP_WORKER_REQUEST: &str = "drop the worker request (RCH_WORKER, --worker or \
+     [routing] preferred_workers) so rch places the build on any admissible worker";
+
 /// Evaluate an explicitly requested worker against the fleet facts.
 ///
 /// The order is most-specific-first so the *primary* reason a worker cannot be
@@ -745,7 +753,9 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             RequestedWorkerStatus::Unavailable,
             IncidentReasonCode::NoAdmissibleWorkers,
             false,
-            format!("'{id}' is not a configured worker; run `rch workers list` to see valid ids"),
+            format!(
+                "'{id}' is not a configured worker; run `rch workers list` to see valid ids, or {DROP_WORKER_REQUEST}"
+            ),
         );
     }
     if facts.admin_disabled {
@@ -754,7 +764,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::NoAdmissibleWorkers,
             false,
             format!(
-                "'{id}' is operator-disabled; request another worker. Re-enabling it (`rch workers enable {id}`) is the operator's decision"
+                "'{id}' is operator-disabled; {DROP_WORKER_REQUEST}. Re-enabling it (`rch workers enable {id}`) is the operator's decision"
             ),
         );
     }
@@ -764,18 +774,18 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
         // Name the exact `-j` value that fits (rch#35).
         let next_action = if facts.total_slots == 0 {
             format!(
-                "'{id}' has zero configured slots; request another worker or ask the operator to configure capacity"
+                "'{id}' has zero configured slots; {DROP_WORKER_REQUEST}, or ask the operator to configure capacity"
             )
         } else if facts.estimated_cores > 0 {
             format!(
                 "'{id}' has {total} total slot(s) but the request is estimated at {cores} core(s); \
-                 pass -j {total} (or fewer), or request a larger worker",
+                 pass -j {total} (or fewer), or {DROP_WORKER_REQUEST}",
                 total = facts.total_slots,
                 cores = facts.estimated_cores,
             )
         } else {
             format!(
-                "'{id}' cannot fit the requested core count; lower the request (-j) or request a larger worker"
+                "'{id}' cannot fit the requested core count; lower the request (-j) or {DROP_WORKER_REQUEST}"
             )
         };
         return RequestedWorkerOutcome::refused(
@@ -791,7 +801,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::NoAdmissibleWorkers,
             true,
             format!(
-                "'{id}' is draining/unreachable; wait for it to return or request another worker"
+                "'{id}' is draining/unreachable; wait for it to return or {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -801,7 +811,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::CircuitOpen,
             true,
             format!(
-                "'{id}' is in transient quarantine; wait for auto-rejoin or request another worker"
+                "'{id}' is in transient quarantine; wait for auto-rejoin or {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -816,7 +826,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::OsArchMismatch,
             false,
             format!(
-                "'{id}' OS/arch does not match the build target{denial_detail}; request a matching worker"
+                "'{id}' OS/arch does not match the build target{denial_detail}; {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -826,7 +836,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::MissingRuntimeToolchainTarget,
             facts.admission_denial_retryable,
             format!(
-                "'{id}' cannot provide the required runtime/toolchain/target{denial_detail}; run `rch diagnose -- <command>`, install missing tools, or request another worker"
+                "'{id}' cannot provide the required runtime/toolchain/target{denial_detail}; run `rch diagnose -- <command>`, install missing tools, or {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -838,21 +848,21 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             .unwrap_or("worker admission denied");
         let next_action = match code {
             IncidentReasonCode::CriticalPressure => format!(
-                "'{id}' failed admission under critical pressure ({reason}); remediate worker pressure or request another worker"
+                "'{id}' failed admission under critical pressure ({reason}); remediate worker pressure or {DROP_WORKER_REQUEST}"
             ),
             IncidentReasonCode::HardPreflight => format!(
-                "'{id}' failed a preflight ({reason}); run `rch diagnose -- <command>`, remediate the preflight, or request another worker"
+                "'{id}' failed a preflight ({reason}); run `rch diagnose -- <command>`, remediate the preflight, or {DROP_WORKER_REQUEST}"
             ),
             IncidentReasonCode::ActiveProjectExclusion if facts.admission_denial_retryable => {
                 format!(
-                    "'{id}' already runs this project ({reason}); wait for it to finish or request another worker"
+                    "'{id}' already runs this project ({reason}); wait for it to finish or {DROP_WORKER_REQUEST}"
                 )
             }
             IncidentReasonCode::ActiveProjectExclusion => format!(
-                "'{id}' cannot accept this project ({reason}); resolve the project exclusion or request another worker"
+                "'{id}' cannot accept this project ({reason}); resolve the project exclusion or {DROP_WORKER_REQUEST}"
             ),
             _ => format!(
-                "'{id}' failed worker admission ({reason}); run `rch diagnose -- <command>` or request another worker"
+                "'{id}' failed worker admission ({reason}); run `rch diagnose -- <command>` or {DROP_WORKER_REQUEST}"
             ),
         };
         return RequestedWorkerOutcome::refused(
@@ -872,7 +882,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::ActiveProjectExclusion,
             true,
             format!(
-                "'{id}' already runs this project (active-project exclusion); request another worker"
+                "'{id}' already runs this project (active-project exclusion); wait for it to finish or {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -882,7 +892,7 @@ pub fn evaluate_requested_worker(facts: &RequestedWorkerFacts) -> RequestedWorke
             IncidentReasonCode::InsufficientSlots,
             true,
             format!(
-                "'{id}' has insufficient usable capacity right now{denial_detail}; queue with RCH_QUEUE_WHEN_BUSY=1 or request another worker"
+                "'{id}' has insufficient usable capacity right now{denial_detail}; queue with RCH_QUEUE_WHEN_BUSY=1 or {DROP_WORKER_REQUEST}"
             ),
         );
     }
@@ -1526,10 +1536,13 @@ mod tests {
         assert_eq!(out.status, RequestedWorkerStatus::AdminDisabled);
         assert_eq!(out.reason_code.as_deref(), Some("RCH-I001"));
         let next = out.next_action.as_deref().unwrap();
-        // Agents act on this text: another worker comes first, and
-        // re-enabling is named as the operator's call, not a fix.
-        assert!(next.contains("request another worker"), "{next}");
-        assert!(next.contains("operator's decision"), "{next}");
+        // Agents act on this text: leaving the disabled worker comes first,
+        // and re-enabling is named as the operator's call, not a fix. Leaving
+        // means dropping the request, not pinning a different worker
+        // (bd-guqxl).
+        let leave = next.find(DROP_WORKER_REQUEST);
+        let operator = next.find("operator's decision");
+        assert!(leave.is_some() && leave < operator, "{next}");
     }
 
     #[test]
@@ -1682,6 +1695,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_requested_worker_refusal_offers_dropping_the_request() {
+        // bd-guqxl: "request another worker" only moved the pin. Each refusal
+        // branch, reached by breaking one fact of an admissible worker, must
+        // offer the way out of pinned mode instead.
+        type Breaker = fn(&mut RequestedWorkerFacts);
+        let breakers: [(RequestedWorkerStatus, Breaker); 15] = [
+            (RequestedWorkerStatus::Unavailable, |f| f.exists = false),
+            (RequestedWorkerStatus::AdminDisabled, |f| {
+                f.admin_disabled = true;
+            }),
+            (RequestedWorkerStatus::InsufficientCapacity, |f| {
+                f.has_total_capacity = false;
+            }),
+            (RequestedWorkerStatus::InsufficientCapacity, |f| {
+                f.has_total_capacity = false;
+                f.total_slots = 4;
+                f.estimated_cores = 8;
+            }),
+            (RequestedWorkerStatus::InsufficientCapacity, |f| {
+                f.has_total_capacity = false;
+                f.total_slots = 4;
+            }),
+            (RequestedWorkerStatus::Unavailable, |f| f.reachable = false),
+            (RequestedWorkerStatus::TemporarilyBypassed, |f| {
+                f.temporarily_bypassed = true;
+            }),
+            (RequestedWorkerStatus::WrongPlatform, |f| {
+                f.platform_matches = false;
+            }),
+            (RequestedWorkerStatus::MissingRuntime, |f| {
+                f.has_required_runtime = false;
+            }),
+            (RequestedWorkerStatus::Unavailable, |f| {
+                f.admission_denial_code = Some(IncidentReasonCode::CriticalPressure);
+            }),
+            (RequestedWorkerStatus::Unavailable, |f| {
+                f.admission_denial_code = Some(IncidentReasonCode::HardPreflight);
+            }),
+            (RequestedWorkerStatus::ProjectExcluded, |f| {
+                f.admission_denial_code = Some(IncidentReasonCode::ActiveProjectExclusion);
+                f.admission_denial_retryable = true;
+            }),
+            (RequestedWorkerStatus::Unavailable, |f| {
+                f.admission_denial_code = Some(IncidentReasonCode::NoAdmissibleWorkers);
+                f.admission_denial_reason = Some("build disk headroom".to_string());
+            }),
+            (RequestedWorkerStatus::ProjectExcluded, |f| {
+                f.project_excluded = true;
+            }),
+            (RequestedWorkerStatus::NoFreeSlots, |f| {
+                f.has_free_slots = false
+            }),
+        ];
+        for (status, breaker) in breakers {
+            let mut facts = RequestedWorkerFacts::admissible("ts1");
+            breaker(&mut facts);
+            let out = evaluate_requested_worker(&facts);
+            assert_eq!(out.status, status, "{facts:?}");
+            let action = out.next_action.expect("a refusal carries a next action");
+            assert!(action.contains(DROP_WORKER_REQUEST), "{action}");
+            assert!(action.contains("RCH_WORKER"), "{action}");
+            for pin in ["another worker", "a larger worker", "a matching worker"] {
+                assert!(!action.contains(pin), "{action}");
+            }
+        }
+        assert_eq!(
+            evaluate_requested_worker(&RequestedWorkerFacts::admissible("ts1")).next_action,
+            None
+        );
     }
 
     #[test]
