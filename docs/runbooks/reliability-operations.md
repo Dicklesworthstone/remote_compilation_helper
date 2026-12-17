@@ -999,7 +999,7 @@ rch status --json | jq '.data.daemon.workers[] | select(.pressure_state == "crit
 ssh <user>@<host> 'df -h / /tmp'
 ```
 
-**Remediation** — Preview idle local staging trees and remote build targets.
+**Remediation:** preview idle local staging trees and remote build targets.
 Review the listed paths and get approval before applying either cleanup.
 ```bash
 rch cache clean --older 1h                 # preview reclaimable local staging trees
@@ -1008,10 +1008,12 @@ rch gc --dry-run --workers <worker-id> --json
 rch gc --apply --workers <worker-id> --json
 ```
 
-**Risk** — Reclaiming cached artifacts slows subsequent builds. A successful
+**Risk:** Reclaiming cached artifacts slows subsequent builds. A successful
 `lsof` listing can omit another user's open files. If a Linux worker reports
 `gates.open_descriptors` as false, [check its process reader](worker-recovery.md#abandoned-gc-claims-on-non-root-linux-workers)
-before retrying. Preserve active or retained directories.
+before retrying. Preserve active or retained directories: do not run
+`cargo clean` or `rm -rf` on a worker's target or scratch directory by hand,
+because neither checks for live builds the way `rch gc` does.
 
 ### Repo Convergence Failed
 
