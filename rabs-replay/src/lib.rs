@@ -430,6 +430,58 @@ mod tests {
     use rabs_protocol::raw_bytes::RawBytes;
     use rabs_protocol::redaction::{REDACTED, correlation_hash};
 
+    #[test]
+    fn replay_stream_retries_interruption_but_rejects_a_partial_read_failure() {
+        struct Pipe {
+            step: usize,
+            fail: bool,
+        }
+        impl std::io::Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 | 3 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[..2].copy_from_slice(b"a\0");
+                        Ok(2)
+                    }
+                    4 if self.fail => Err(std::io::ErrorKind::BrokenPipe.into()),
+                    4 => {
+                        buf[0] = 0xff;
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let mut observed = Vec::new();
+        let summary = read_replay_stream(
+            Pipe {
+                step: 0,
+                fail: false,
+            },
+            |chunk| {
+                observed.extend_from_slice(chunk);
+            },
+        )
+        .unwrap();
+        assert_eq!(observed, b"a\0\xff");
+        assert_eq!(summary.bytes, 3);
+        assert_eq!(summary.digest, correlation_hash(b"a\0\xff"));
+        let result = read_replay_stream(
+            Pipe {
+                step: 0,
+                fail: true,
+            },
+            |_| {},
+        );
+        assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe));
+
+        let empty = read_replay_stream(std::io::empty(), |_| unreachable!()).unwrap();
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.digest, correlation_hash(&[]));
+    }
+
     /// Encode a record exactly as B002's spool does (field-for-field).
     fn spool_line(record: &InvocationRecord) -> String {
         let (outcome_kind, outcome_value) = match record.outcome {

@@ -366,6 +366,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn replay_stream_drains_full_stderr_before_stdout_and_preserves_binary_tails() {
+        let invocation = ReplayCommand {
+            input: ReplayInput::Literal {
+                program: "sh".to_owned(),
+                args: vec![
+                    "-ec".to_owned(),
+                    "head -c 262144 /dev/zero >&2; printf E >&2; head -c 262144 /dev/zero; printf O; exit 19".to_owned(),
+                ],
+            },
+            cwd: ".".to_owned(),
+            recorded_outcome: NormalizedOutcome::Exited(19),
+            recorded_duration_ms: 0,
+        };
+        let stock = StockPath.execute(&invocation);
+        let mut backend = FakeBackend::default();
+        let private = ShadowServingPath::new(&mut backend).execute(&invocation);
+        let mut payload = vec![0_u8; 262144];
+        payload.push(b'O');
+        let stdout = correlation_hash(&payload);
+        payload[262144] = b'E';
+        let stderr = correlation_hash(&payload);
+        for observed in [stock, private] {
+            assert_eq!(observed.availability, Availability::Executed);
+            assert_eq!(observed.outcome, Some(NormalizedOutcome::Exited(19)));
+            assert_eq!(observed.stdout_digest, stdout);
+            assert_eq!(observed.stderr_digest, stderr);
+        }
+    }
+
+    #[test]
     fn served_hits_agree_and_classify_as_cache_hits() {
         let line = corpus_line("echo k008-shadow", 0);
         let mut backend = FakeBackend {

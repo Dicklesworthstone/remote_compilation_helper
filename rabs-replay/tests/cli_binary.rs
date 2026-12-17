@@ -584,6 +584,48 @@ fn pair_isolates_stock_and_selects_the_candidate_daemon() {
 }
 
 #[test]
+#[cfg(unix)]
+fn pair_stream_detects_a_last_byte_difference_after_large_binary_output() {
+    let output = Command::new(replay_bin())
+        .args([
+            "pair",
+            "--workdir",
+            ".",
+            "--iterations",
+            "2",
+            "--rabs-wrap",
+            "/candidate/wrap",
+            "--json",
+            "--",
+            "sh",
+            "-ec",
+            r#"head -c 262144 /dev/zero >&2
+               printf '\nwarning: late\n' >&2
+               head -c 262144 /dev/zero
+               if test -n "$RUSTC_WRAPPER"; then printf C; else printf B; fi"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["divergences"], 2);
+    for row in report["iterations"].as_array().unwrap() {
+        assert_eq!(row["baseline_outcome"], "exited(0)");
+        assert_eq!(row["candidate_outcome"], "exited(0)");
+        assert_eq!(row["diverged"], true);
+    }
+    let metrics = &report["b008_report"];
+    let expected = 2 * (2 * 262144 + b"\nwarning: late\n".len() + 1);
+    assert_eq!(metrics["transfer"]["baseline_stream_bytes"], expected);
+    assert_eq!(metrics["transfer"]["candidate_stream_bytes"], expected);
+    assert_eq!(metrics["first_diagnostic_latency"]["samples"], 2);
+}
+
+#[test]
 fn pair_refuses_explicit_cargo_directory_flags_before_launch() {
     for (flag, args) in [
         ("--target-dir", &["--target-dir", "shared"][..]),

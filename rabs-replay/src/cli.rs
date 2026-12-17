@@ -1796,7 +1796,9 @@ impl DiagnosticLine {
             }
             self.matched = visible_diagnostic(&self.visible, !self.continued);
             // Longer than any diagnostic marker, including Cargo JSON.
-            let drop = self.visible.floor_char_boundary(self.visible.len().saturating_sub(32));
+            let drop = self
+                .visible
+                .floor_char_boundary(self.visible.len().saturating_sub(32));
             if drop > 0 {
                 self.visible.drain(..drop);
                 self.continued = true;
@@ -1827,11 +1829,12 @@ fn visible_diagnostic(text: &str, at_start: bool) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    (at_start && (lower.starts_with("error:")
-        || lower.starts_with("error[")
-        || lower.starts_with("warning:")
-        || lower.starts_with("warning[")
-        || lower.starts_with("fatal error:")))
+    (at_start
+        && (lower.starts_with("error:")
+            || lower.starts_with("error[")
+            || lower.starts_with("warning:")
+            || lower.starts_with("warning[")
+            || lower.starts_with("fatal error:")))
         || lower.contains(": error:")
         || lower.contains(": error[")
         || lower.contains(": warning:")
@@ -3654,9 +3657,69 @@ mod tests {
     }
 
     #[test]
+    fn pair_stream_diagnostics_survive_every_fragment_boundary() {
+        for (text, expected) in [
+            ("\u{2003}\x1b[31mWaR\x1b[0mning: Δ", true),
+            ("src/🦀: Fatal Error: missing", true),
+            (r#"{"reason": "compiler-message","message":{}}"#, true),
+            ("compiling warning: catalog", false),
+            ("prefix\x1b[1;34merror[code]", false),
+        ] {
+            for split in 0..=text.len() {
+                let mut line = DiagnosticLine::default();
+                line.push(&text.as_bytes()[..split]);
+                line.push(&text.as_bytes()[split..]);
+                assert_eq!(line.finish(), expected, "split {split} in {text:?}");
+            }
+        }
+        for invalid in [&b"warning:\xff"[..], b"error: \xf0\x9f", b"\xc3warning:"] {
+            let mut line = DiagnosticLine::default();
+            for byte in invalid.chunks(1) {
+                line.push(byte);
+            }
+            assert!(!line.finish());
+            line.push(b"error: next line");
+            assert!(line.finish());
+        }
+    }
+
+    #[test]
+    fn pair_stream_bounds_long_lines_and_hashes_after_the_first_diagnostic() {
+        use rabs_protocol::redaction::correlation_hash;
+        let mut line = DiagnosticLine::default();
+        let block = [b'x'; 8192];
+        for _ in 0..256 {
+            line.push(&block);
+            assert!(line.input.len() <= 3);
+            assert!(line.visible.len() <= 35);
+        }
+        line.push(b"warning: this is not at the start");
+        assert!(!line.finish());
+        line.push(&block);
+        line.push(b": warn");
+        line.push(b"ing: late");
+        assert!(line.finish());
+
+        let mut bytes = vec![0_u8; 256 * 1024];
+        bytes.extend_from_slice(b"\xff\n\x1b[32mwarning:\x1b[0m example\n");
+        bytes.extend_from_slice(&block);
+        let (summary, first) = observe_pipe(&bytes[..], Instant::now()).unwrap();
+        assert!(first.is_some());
+        assert_eq!(summary.bytes, bytes.len() as u64);
+        assert_eq!(summary.digest, correlation_hash(&bytes));
+        bytes.push(0xff);
+        let (changed, _) = observe_pipe(&bytes[..], Instant::now()).unwrap();
+        assert_ne!(changed.digest, summary.digest);
+        assert_eq!(changed.digest, correlation_hash(&bytes));
+    }
+
+    #[test]
     fn diagnostic_detector_and_tool_label_ignore_noise() {
         let line_looks_like_diagnostic = |text: &str| {
-            observe_pipe(text.as_bytes(), Instant::now()).unwrap().1.is_some()
+            observe_pipe(text.as_bytes(), Instant::now())
+                .unwrap()
+                .1
+                .is_some()
         };
         assert!(!line_looks_like_diagnostic("   Compiling thiserror v2.0.0"));
         assert!(!line_looks_like_diagnostic(
