@@ -230,31 +230,35 @@ rch_scope_launch_child() {
         sleep 0.1 || exit 255
     done
     unset rch_observation_deadline rch_observation_last_clock
-    rch_scope_launch_clock || exit 255
-    __sl_started=$rch_launch_now
+    if [ "$__sl_limit" -gt 0 ]; then rch_scope_launch_clock || exit 255; __sl_started=$rch_launch_now; fi
     # Watchdog survives supervisor loss and remains armed after payload exit
     # until proven cleanup. Only V2 covers detached descendants.
     (
         trap '' HUP INT TERM
+        __sl_misses=0
         while :; do
             # This member must stop its pinned group after leader loss, even
-            # with a live supervisor and no configured build deadline.
-            if ! rch_scope_launch_parent_alive; then
-                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-parent" >&3
+            # with a live supervisor and no configured build deadline. Proof
+            # stops it at once; 3 passes in a row without evidence also do.
+            __sl_stop=; __sl_gap=; __sl_clock_read=0
+            rch_scope_launch_process "$__sl_parent"
+            case $? in 0) [ "$rch_launch_birth" = "$__sl_parent_start" ] || __sl_stop=parent;;
+                1) __sl_stop=parent;; *) __sl_gap=parent;; esac
+            if [ -z "$__sl_stop" ]; then
+                rch_remote_leader_state
+                case $? in 0) ;; 1) __sl_stop=leader;; *) __sl_gap=${__sl_gap:-leader};; esac
+            fi
+            if [ -z "$__sl_stop" ] && [ "$__sl_limit" -gt 0 ]; then
+                rch_scope_launch_clock && __sl_clock_read=1 || __sl_gap=${__sl_gap:-clock}
+            fi
+            [ -n "$__sl_gap" ] && __sl_misses=$((__sl_misses + 1)) || __sl_misses=0
+            [ "$__sl_misses" -lt 3 ] || __sl_stop=${__sl_stop:-$__sl_gap}
+            if [ -n "$__sl_stop" ]; then
+                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-$__sl_stop" >&3
                 rch_scope_launch_kill_self
                 exit 255
             fi
-            if ! rch_remote_leader_matches; then
-                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-leader" >&3
-                rch_scope_launch_kill_self
-                exit 255
-            fi
-            if ! rch_scope_launch_clock; then
-                rch_scope_launch_message "RCH_SCOPED_COMPLETION_DETAIL:reason=watchdog-clock" >&3
-                rch_scope_launch_kill_self
-                exit 255
-            fi
-            if [ "$__sl_limit" -gt 0 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100))" ]; then
+            if [ "$__sl_clock_read" = 1 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100))" ]; then
                 (umask 077; set -C; printf '%s\n' deadline > "$__sl_control/deadline") || :
                 rch_scope_launch_deadline_marker "$__sl_marker"
                 rch_scope_launch_kill_self
@@ -409,14 +413,18 @@ rch_scope_launch_child \"\$@\"" rch-scoped-child \
 rch_scope_launch_finish() {
     rch_scope_launch_close_input
     __sl_child_start=; __sl_admitted=0; __sl_admission_record=; __sl_reason=setup
-    __sl_admission_observations=0
+    __sl_admission_observations=0; __sl_misses=0; __sl_clock_misses=0
     __sl_last_clock=$((__sl_setup_started - 1))
     while :; do
         rch_scope_launch_process "$__sl_child"
         __sl_live=$?
         if [ "$__sl_live" = 0 ]; then
+            __sl_misses=0
             if [ -z "$__sl_child_start" ]; then __sl_child_start=$rch_launch_birth; fi
             [ "$rch_launch_birth" = "$__sl_child_start" ] || { __sl_reason=unknown; break; }
+        elif [ "$__sl_live$__sl_admitted" = 21 ] && [ "$((__sl_misses += 1))" -lt 3 ]; then
+            # Admitted: tolerate a short gap in evidence (GH #166).
+            sleep 0.1 && continue; __sl_reason=unknown; break
         elif [ "$__sl_live" = 1 ]; then
             __sl_reason=exited; break
         elif [ -z "$__sl_child_start" ]; then
@@ -430,9 +438,18 @@ rch_scope_launch_finish() {
             __sl_reason=unknown; break
         fi
         if [ "$__sl_cancelled" = 1 ]; then __sl_reason=cancelled; break; fi
-        rch_scope_launch_clock || { __sl_reason=unknown; break; }
-        [ "$rch_launch_now" -gt "$__sl_last_clock" ] || { __sl_reason=unknown; break; }
-        __sl_last_clock=$rch_launch_now
+        if rch_scope_launch_clock; then
+            __sl_clock_misses=0
+            [ "$rch_launch_now" -gt "$__sl_last_clock" ] || { __sl_reason=unknown; break; }
+            __sl_last_clock=$rch_launch_now
+        elif [ "$__sl_admitted" = 1 ]; then
+            # Only a deadline needs the clock; keep the last good reading.
+            [ "$__sl_limit" = 0 ] || __sl_clock_misses=$((__sl_clock_misses + 1))
+            [ "$__sl_clock_misses" -lt 3 ] || { __sl_reason=unknown; break; }
+            rch_launch_now=$__sl_last_clock
+        else
+            __sl_reason=unknown; break
+        fi
         if [ "$__sl_admitted" = 0 ]; then
             # One deadline covers publication and all admission observations.
             if [ "$rch_launch_now" -ge "$__sl_setup_deadline" ]; then

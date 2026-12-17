@@ -2539,6 +2539,7 @@ rch_scope_launch_child "$@"
 
 #[cfg(target_os = "linux")]
 mod native_result_recovery {
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
     use rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT as PROTOCOL;
@@ -2605,9 +2606,15 @@ rch_fixture_fault() {
     esac
     return 0
 }
+rch_fixture_payload_running() {
+    [ "${__sl_admitted:-0}" = 1 ] && [ -f "$RCH_RESULT_TEST_ROOT/started" ] || return 1
+    : > "$RCH_RESULT_TEST_ROOT/injected" || exit 98
+}
 rch_scope_launch_clock() {
     case "$RCH_RESULT_TEST_MODE" in
-        process|exited|exited-*) ;;
+        # With a deadline, a clock that stays unreadable still ends the run.
+        clock-stuck) if rch_fixture_payload_running; then return 1; fi;;
+        process|exited|exited-*|missing) ;;
         *) if rch_fixture_fault; then return 1; fi;;
     esac
     rch_fixture_clock
@@ -2615,6 +2622,10 @@ rch_scope_launch_clock() {
 rch_scope_launch_process() {
     if [ "$1" = "${__sl_child:-}" ] && [ "$RCH_RESULT_TEST_MODE" = process ] &&
         rch_fixture_fault; then return 2; fi
+    # No result and no evidence: only a run of failed observations ends the
+    # wait for a running payload (GH #166); one failure is tolerated.
+    if [ "$1" = "${__sl_child:-}" ] && [ "$RCH_RESULT_TEST_MODE" = missing ] &&
+        rch_fixture_payload_running; then return 2; fi
     case "$RCH_RESULT_TEST_MODE" in
         exited|exited-*)
             if [ "$1" = "${__sl_child:-}" ] && rch_fixture_fault; then
@@ -2648,11 +2659,11 @@ rch_remote_cancel_loaded() {
     return "$rch_fixture_cleanup"
 }
 exec 3>&2
-rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" 0 RCH_RESULT_TEST_DEADLINE 4242 \
-    /bin/sh -c '
+rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" "$RCH_RESULT_TEST_LIMIT" \
+    RCH_RESULT_TEST_DEADLINE 4242 /bin/sh -c '
         printf "PAYLOAD_START\n"
         : > "$RCH_RESULT_TEST_ROOT/started"
-        if [ "${RCH_RESULT_TEST_MODE#exited-}" = missing ]; then sleep 30; fi
+        case "${RCH_RESULT_TEST_MODE#exited-}" in missing|clock-stuck) sleep 30;; esac
         printf "PAYLOAD_DONE\n"
         exit "$RCH_RESULT_TEST_STATUS"
     '
@@ -2688,6 +2699,10 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" 0 RCH_RESULT_TEST_DEA
             .env("RCH_RESULT_TEST_ROOT", directory.path())
             .env("RCH_RESULT_TEST_MODE", mode)
             .env("RCH_RESULT_TEST_STATUS", payload_status.to_string())
+            .env(
+                "RCH_RESULT_TEST_LIMIT",
+                if mode == "clock-stuck" { "60" } else { "0" },
+            )
             .output()
             .expect("run the real supervisor with a single observation fault");
         assert_eq!(
@@ -2809,6 +2824,7 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" 0 RCH_RESULT_TEST_DEA
                 "hardlink",
                 "record",
                 "cleanup",
+                "clock-stuck",
             ] {
                 let (directory, output) = run(shell, mode, 0);
                 assert_eq!(output.status.code(), Some(255), "{mode}: {output:?}");
@@ -2821,7 +2837,7 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" 0 RCH_RESULT_TEST_DEA
                 if mode == "before-admission" {
                     assert!(output.stdout.is_empty(), "{output:?}");
                     assert!(!directory.path().join("receipt.supervisor.v1/go").exists());
-                } else if mode == "missing" {
+                } else if mode == "missing" || mode == "clock-stuck" {
                     assert_eq!(output.stdout, b"PAYLOAD_START\n");
                     assert!(
                         !directory
@@ -2856,26 +2872,35 @@ rch_scope_launch_supervise "$RCH_RESULT_TEST_ROOT/receipt" 0 RCH_RESULT_TEST_DEA
         }
     }
 
+    // A faulted observation answers as a late or failed helper call does:
+    // "no evidence" (2) for a process, failure for the clock. The injected
+    // file counts faults; RCH_WATCHDOG_TEST_FAULTS bounds them or is `always`.
     const WATCHDOG_FAULT: &str = r#"
 rch_fixture_watchdog_fault() {
     [ "$RCH_WATCHDOG_TEST_MODE" = "$1" ] && [ -f "$RCH_WATCHDOG_TEST_ROOT/armed" ] || return 1
-    : > "$RCH_WATCHDOG_TEST_ROOT/injected" || exit 98
+    rch_fixture_faults=0
+    if [ -f "$RCH_WATCHDOG_TEST_ROOT/injected" ]; then
+        read -r rch_fixture_faults < "$RCH_WATCHDOG_TEST_ROOT/injected" || exit 98
+    fi
+    [ "$RCH_WATCHDOG_TEST_FAULTS" = always ] ||
+        [ "$rch_fixture_faults" -lt "$RCH_WATCHDOG_TEST_FAULTS" ] || return 1
+    printf '%s\n' "$((rch_fixture_faults + 1))" > "$RCH_WATCHDOG_TEST_ROOT/injected" || exit 98
 }
-rch_scope_launch_parent_alive() {
-    rch_fixture_parent_alive || return 1
-    if rch_fixture_watchdog_fault parent; then return 1; fi
+rch_scope_launch_process() {
+    if [ "$1" = "${__sl_parent:-}" ] && rch_fixture_watchdog_fault parent; then return 2; fi
+    rch_fixture_process "$@"
 }
-rch_remote_leader_matches() {
-    rch_fixture_leader_matches || return 1
-    if rch_fixture_watchdog_fault leader; then return 1; fi
+rch_remote_leader_state() {
+    if rch_fixture_watchdog_fault leader; then return 2; fi
+    rch_fixture_leader_state
 }
 rch_scope_launch_clock() {
-    rch_fixture_clock || return 1
     if rch_fixture_watchdog_fault clock; then return 1; fi
+    rch_fixture_clock
 }
 "#;
 
-    fn run_watchdog(shell: &str, mode: &str) -> Output {
+    fn run_watchdog(shell: &str, mode: &str, limit: &str, faults: &str) -> (PathBuf, Output) {
         let directory = tempfile::Builder::new()
             .prefix("scoped-watchdog-diagnostic-")
             .disable_cleanup(true)
@@ -2885,15 +2910,11 @@ rch_scope_launch_clock() {
         let process = include_str!("../src/remote_process.sh");
         let child_hooks = format!(
             "\n{}{}{}{WATCHDOG_FAULT}",
-            alias(
-                launch,
-                "rch_scope_launch_parent_alive",
-                "rch_fixture_parent_alive",
-            ),
+            alias(launch, "rch_scope_launch_process", "rch_fixture_process"),
             alias(
                 process,
-                "rch_remote_leader_matches",
-                "rch_fixture_leader_matches",
+                "rch_remote_leader_state",
+                "rch_fixture_leader_state"
             ),
             alias(launch, "rch_scope_launch_clock", "rch_fixture_clock"),
         );
@@ -2931,25 +2952,25 @@ rch_scope_launch_supervise "$RCH_WATCHDOG_TEST_ROOT/receipt" "$RCH_WATCHDOG_TEST
             .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
             .env("RCH_WATCHDOG_TEST_ROOT", directory.path())
             .env("RCH_WATCHDOG_TEST_MODE", mode)
-            .env(
-                "RCH_WATCHDOG_TEST_LIMIT",
-                if mode == "deadline" { "1" } else { "0" },
-            )
+            .env("RCH_WATCHDOG_TEST_LIMIT", limit)
+            .env("RCH_WATCHDOG_TEST_FAULTS", faults)
             .output()
-            .expect("run the real watchdog with one failed check");
-        assert_eq!(
-            directory.path().join("injected").exists(),
-            matches!(mode, "parent" | "leader" | "clock"),
-            "watchdog fault missed its intended boundary: {shell}, {mode}: {output:?}",
-        );
-        output
+            .expect("run the real watchdog with faulted checks");
+        (directory.keep(), output)
     }
 
+    fn injected_faults(directory: &Path) -> Option<String> {
+        std::fs::read_to_string(directory.join("injected")).ok()
+    }
+
+    /// A check that stays without evidence still stops the build, and names
+    /// itself. The clock is read only for a deadline, so that case sets one.
     #[test]
     fn watchdog_reports_the_failed_check_without_changing_exit_status() {
         for shell in ["/bin/sh", "/bin/bash"] {
-            for mode in ["parent", "leader", "clock"] {
-                let output = run_watchdog(shell, mode);
+            for (mode, limit) in [("parent", "0"), ("leader", "0"), ("clock", "60")] {
+                let (directory, output) = run_watchdog(shell, mode, limit, "always");
+                assert!(injected_faults(&directory).is_some(), "{mode}: {output:?}");
                 assert_eq!(output.status.code(), Some(137), "{mode}: {output:?}");
                 assert_eq!(output.stdout, b"PAYLOAD_START\n", "{output:?}");
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -2969,7 +2990,9 @@ rch_scope_launch_supervise "$RCH_WATCHDOG_TEST_ROOT/receipt" "$RCH_WATCHDOG_TEST
     fn ordinary_payload_exit_and_deadline_are_not_reported_as_watchdog_faults() {
         for shell in ["/bin/sh", "/bin/bash"] {
             for mode in ["control", "signal", "deadline"] {
-                let output = run_watchdog(shell, mode);
+                let limit = if mode == "deadline" { "1" } else { "0" };
+                let (directory, output) = run_watchdog(shell, mode, limit, "always");
+                assert!(injected_faults(&directory).is_none(), "{mode}: {output:?}");
                 assert_eq!(
                     output.status.code(),
                     Some(if mode == "control" { 0 } else { 137 }),
@@ -2990,6 +3013,33 @@ rch_scope_launch_supervise "$RCH_WATCHDOG_TEST_ROOT/receipt" "$RCH_WATCHDOG_TEST
                     mode == "deadline",
                     "{mode}: {output:?}",
                 );
+            }
+        }
+    }
+
+    /// GH #166: one or two observations that fail or answer late are no
+    /// evidence that the build should stop; a healthy payload finishes. With
+    /// no deadline the clock is never read, so its failure cannot stop it.
+    #[test]
+    fn watchdog_rides_out_a_short_observation_gap_gh166() {
+        for shell in ["/bin/sh", "/bin/bash"] {
+            for (mode, limit, faults, injected) in [
+                ("parent", "0", "2", Some("2\n")),
+                ("leader", "0", "2", Some("2\n")),
+                ("clock", "60", "2", Some("2\n")),
+                ("clock", "0", "always", None),
+            ] {
+                let (directory, output) = run_watchdog(shell, mode, limit, faults);
+                assert_eq!(
+                    injected_faults(&directory).as_deref(),
+                    injected,
+                    "{mode}: {output:?}"
+                );
+                assert_eq!(output.status.code(), Some(0), "{mode}: {output:?}");
+                assert_eq!(output.stdout, b"PAYLOAD_START\nPAYLOAD_DONE\n");
+                let error = String::from_utf8_lossy(&output.stderr);
+                assert!(!error.contains("reason=watchdog-"), "{mode}: {output:?}");
+                assert!(!error.contains("RCH_SCOPED_COMPLETION_UNCONFIRMED"));
             }
         }
     }

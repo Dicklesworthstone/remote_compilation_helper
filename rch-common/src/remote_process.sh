@@ -185,6 +185,12 @@ rch_remote_leader_matches() {
     [ "$rch_observed_boot" = "$rch_boot" ] && [ "$rch_observed_start" = "$rch_start" ]
 }
 
+# 0: match; 1: proven gone or replaced; 2: no evidence (GH #166).
+rch_remote_leader_state() {
+    rch_read_leader || { [ "$(uname -s)" != Darwin ] && [ ! -d "/proc/$rch_pgid" ] && return 1; return 2; }
+    [ "$rch_observed_boot" = "$rch_boot" ] && [ "$rch_observed_start" = "$rch_start" ] || return 1
+}
+
 # Publish before starting any workload. A complete record appears in one rename.
 # The caller must already be the session/process-group leader created by setsid.
 rch_remote_record() {
