@@ -1883,7 +1883,12 @@ while :; do
     rch_ancestor=$(dirname "$rch_ancestor") || rch_sync_refuse 'cannot inspect ancestors'
 done
 if [ -d "$rch_destination" ]; then
-    rch_nested=$(find -H "$rch_destination" -name .git -print -quit) || rch_sync_refuse 'cannot inspect destination'
+    # rch's runtime dirs (REMOTE_RUNTIME_EXCLUDE_PATTERNS) are never uploaded
+    # into or pruned by the sync, so a repository a build left in its TMPDIR,
+    # CARGO_HOME or target dir is no checkout to protect. Searching them
+    # fenced the mirror for good (bd-t54h4). -mindepth 1 still inspects a
+    # destination that is itself named like one.
+    rch_nested=$(find -H "$rch_destination" -mindepth 1 \( -name .rch-tmp -o -name .rch-target -o -name '.rch-target-*' -o -name .rch-go \) -prune -o -name .git -print -quit) || rch_sync_refuse 'cannot inspect destination'
     [ -z "$rch_nested" ] || rch_sync_refuse "nested Git checkout at $rch_nested"
 fi
 )"#,
@@ -17840,6 +17845,26 @@ Number of files transferred: 42
         }
     }
 
+    /// A fixture root the guard can admit. On a worker TMPDIR is the mirror's
+    /// .rch-tmp, and where repo convergence made that mirror a Git checkout
+    /// the guard rightly refuses everything below it, so such fixtures move
+    /// to /tmp there.
+    fn checkout_free_tempdir() -> tempfile::TempDir {
+        let in_checkout = |root: &Path| {
+            root.ancestors()
+                .any(|directory| std::fs::symlink_metadata(directory.join(".git")).is_ok())
+        };
+        let mut root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        if in_checkout(&root) {
+            root = std::fs::canonicalize("/tmp").unwrap();
+        }
+        assert!(
+            !in_checkout(&root),
+            "every fixture root is inside a Git checkout: {root:?}"
+        );
+        tempfile::tempdir_in(root).unwrap()
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_checkout_guard_admits_convergence_checkouts_on_undeclared_hosts() {
@@ -17920,7 +17945,7 @@ Number of files transferred: 42
     fn live_checkout_guard_allows_literal_dot_names_and_physical_aliases() {
         use std::os::unix::fs::symlink;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained = checkout_free_tempdir().keep();
         let _host = LiveCheckoutHostMarker::declared_in(&retained);
         let mirror = retained.join("mirror..cache's α");
         std::fs::create_dir(&mirror).unwrap();
@@ -17957,9 +17982,62 @@ Number of files transferred: 42
 
     #[cfg(unix)]
     #[test]
+    fn live_checkout_guard_ignores_repositories_in_rch_runtime_dirs() {
+        // bd-t54h4: a test's `git init` in TMPDIR, a Cargo git checkout in the
+        // durable CARGO_HOME or a build script's clone in a target dir must not
+        // fence the mirror. A nested repository anywhere else still refuses,
+        // as does one inside a destination that is itself named .rch-tmp.
+        let directory = checkout_free_tempdir();
+        let _host = LiveCheckoutHostMarker::declared_in(directory.path());
+        let guard = |destination: &Path| {
+            std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &live_checkout_sync_guard(destination.to_str().unwrap()),
+                ])
+                .output()
+                .unwrap()
+        };
+        let mirror = directory.path().join("mirror");
+        for runtime in [
+            ".rch-tmp/bd011-parent-index-1803533/.git",
+            ".rch-tmp/rch-cargo-cache-w/git/checkouts/dep-1a2b/3c4d/.git",
+            ".rch-target/debug/build/dep-5e6f/out/clone/.git",
+            ".rch-target-pool-7/.git",
+            ".rch-go/pkg/mod/cache/.git",
+            "crates/inner/.rch-tmp/fixture/.git",
+        ] {
+            std::fs::create_dir_all(mirror.join(runtime)).unwrap();
+        }
+        std::fs::write(mirror.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let output = guard(&mirror);
+        assert!(output.status.success(), "{output:?}");
+
+        let vendored = directory.path().join("vendored");
+        std::fs::create_dir_all(vendored.join("vendor/dep/.git")).unwrap();
+        let lookalike = directory.path().join("lookalike");
+        std::fs::create_dir_all(lookalike.join(".rch-tmpx/.git")).unwrap();
+        let named = directory.path().join("outer/.rch-tmp");
+        std::fs::create_dir_all(named.join("repo/.git")).unwrap();
+        for destination in [&vendored, &lookalike, &named] {
+            let output = guard(destination);
+            assert_eq!(
+                output.status.code(),
+                Some(73),
+                "{destination:?}: {output:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("nested Git checkout at"),
+                "{destination:?}: {output:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn live_checkout_guard_preserves_edits_and_allows_isolated_rsync() {
         use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir().unwrap();
+        let directory = checkout_free_tempdir();
         let _host = LiveCheckoutHostMarker::declared_in(directory.path());
         let source = directory.path().join("incoming");
         let checkout = directory.path().join("worker's live checkout");
