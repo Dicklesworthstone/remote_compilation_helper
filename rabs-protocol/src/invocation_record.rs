@@ -228,6 +228,29 @@ pub struct InvocationRecord {
 /// Current schema version.
 pub const INVOCATION_RECORD_VERSION: u32 = 1;
 
+/// B002 correlates original arguments, including a zero after every word.
+/// A match checks consistency with the display, never authenticity.
+#[must_use]
+pub fn argv_correlation<'a>(words: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    let mut raw = Vec::new();
+    for word in words {
+        raw.extend_from_slice(word);
+        raw.push(0);
+    }
+    correlation_hash(&raw)
+}
+
+/// Reject presentation escapes, redaction and truncation before interpreting
+/// displayed command words or paths as their original bytes.
+#[must_use]
+pub fn unchanged_display(text: &str) -> bool {
+    !text.contains(crate::redaction::REDACTED)
+        && !text.contains(crate::redaction::TRUNCATED)
+        && text
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
+}
+
 impl InvocationRecord {
     /// Classify the tool context from raw `argv`/`env` (bead B003) and capture
     /// a redacted [`InvocationRecord`] if the invocation belongs to one of the
@@ -266,11 +289,7 @@ impl InvocationRecord {
         duration_ms: u64,
     ) -> Self {
         // Correlation digests over the RAW bytes (byte-exact identity).
-        let mut argv_bytes = Vec::new();
-        for a in argv {
-            argv_bytes.extend_from_slice(a.as_bytes());
-            argv_bytes.push(0);
-        }
+        let argv_correlation = argv_correlation(argv.iter().map(RawBytes::as_bytes));
         let mut env_bytes = Vec::new();
         for (k, v) in env {
             env_bytes.extend_from_slice(k.as_bytes());
@@ -288,7 +307,7 @@ impl InvocationRecord {
         Self {
             schema_version: INVOCATION_RECORD_VERSION,
             tool,
-            argv_correlation: correlation_hash(&argv_bytes),
+            argv_correlation,
             argv_redacted,
             env_correlation: correlation_hash(&env_bytes),
             env_redacted,
@@ -383,6 +402,14 @@ mod tests {
 
     #[test]
     fn correlation_is_byte_exact_even_for_non_utf8() {
+        assert_eq!(
+            argv_correlation([b"cargo".as_slice(), b"test", b"", b"-p", b"alpha"]),
+            correlation_hash(b"cargo\0test\0\0-p\0alpha\0")
+        );
+        assert_ne!(
+            argv_correlation([b"cargo test".as_slice()]),
+            argv_correlation([b"cargo".as_slice(), b"test"])
+        );
         let latin1 = [
             RawBytes::from(&b"rustc"[..]),
             RawBytes::from(&b"caf\xE9.rs"[..]),

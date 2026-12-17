@@ -18,6 +18,9 @@ use std::process::Command;
 
 use anyhow::Context as _;
 use rabs_key::advise::{Advice, AdviceKind, AdviseInputs, advise};
+use rabs_protocol::invocation_record::{
+    INVOCATION_RECORD_VERSION, ToolKind, argv_correlation, unchanged_display,
+};
 use serde::Deserialize;
 
 use crate::ui::context::OutputContext;
@@ -40,7 +43,7 @@ pub struct AdviseArgs {
     /// Optional RABS CAS root to inspect recorded key fragmentation (read-only)
     #[arg(long, value_name = "DIR")]
     pub cas_root: Option<PathBuf>,
-    /// Optional B002 invocation corpus NDJSONL path to measure test wall-time dominance
+    /// B002 NDJSONL file for elapsed-time shares of whole test commands, including compilation
     #[arg(long, value_name = "PATH")]
     pub corpus: Option<PathBuf>,
 }
@@ -54,11 +57,12 @@ pub struct AdviceRow {
     pub subject: String,
     /// Measured facts the advice rests on.
     pub evidence: Vec<String>,
-    /// Expected saved compiler latency per affected build (ms).
+    /// Expected saved compiler latency per affected build (ms). Zero
+    /// with NO_CLAIM_SAVINGS means the saving is unknown.
     pub expected_saved_ms: u64,
     /// Confidence in permille.
     pub confidence_permille: u32,
-    /// Whether `expected_saved_ms` is measured compiler time (else an estimate).
+    /// Whether `expected_saved_ms` is measured compiler time.
     pub measured: bool,
     /// What this advice does not claim.
     pub non_claims: Vec<String>,
@@ -93,8 +97,12 @@ pub struct CorpusTestSummary {
     pub corpus_path: String,
     /// Total non-empty lines parsed as valid invocation records.
     pub records_parsed: usize,
-    /// Test invocations matched (`Nextest` or `cargo test` / `cargo nextest`).
+    /// Commands requesting a Cargo or Nextest test run, including failed attempts.
     pub test_invocations: usize,
+    /// Test builds explicitly requested without execution.
+    pub compile_only: usize,
+    /// Cargo/Nextest records whose original command could not be established.
+    pub unclassified_commands: usize,
     /// Malformed lines skipped (counted honestly).
     pub malformed_lines: usize,
     /// Total observed test wall time across matched invocations (ms).
@@ -716,63 +724,142 @@ struct CorpusTestAnalysis {
     extra_evidence: BTreeMap<(AdviceKindCode, String), Vec<String>>,
 }
 
-fn is_test_invocation(tool: &str, command: &str) -> bool {
-    if tool == "Nextest" {
-        return true;
-    }
-    if tool != "CargoWholeCommand" {
-        return false;
-    }
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let Some(cargo_pos) = tokens.iter().position(|t| *t == "cargo") else {
-        return false;
-    };
-    let mut index = cargo_pos + 1;
-    while index < tokens.len() {
-        let token = tokens[index];
-        if matches!(
-            token,
-            "-C" | "--color" | "--config" | "-Z" | "--manifest-path" | "--target-dir"
-        ) {
-            index += 2;
-            continue;
-        }
-        if token.starts_with('+') || token.starts_with('-') {
-            index += 1;
-            continue;
-        }
-        return matches!(token, "test" | "t" | "nextest");
-    }
-    false
+#[derive(Debug, PartialEq, Eq)]
+enum TestCommand {
+    Other,
+    CompileOnly,
+    Run(String),
 }
 
-fn suite_label_from_record(cwd: &str, command: &str) -> String {
+/// A literal record retains word boundaries. Only older, single-string
+/// records use shell syntax. Refuse ambiguous compound commands and opaque
+/// displays rather than interpreting a fragment as a measured test suite.
+fn corpus_words(record: &serde_json::Value, words: Vec<String>) -> Option<Vec<String>> {
+    if words.is_empty() || words.iter().any(|word| !unchanged_display(word)) {
+        return None;
+    }
+    let encoding = record.get("argv_encoding");
+    if (encoding.is_some() || record.get("argv_correlation").is_some())
+        && record["argv_correlation"].as_u64()
+            != Some(argv_correlation(words.iter().map(|word| word.as_bytes())))
+    {
+        return None;
+    }
+    match (encoding, words.as_slice()) {
+        (Some(tag), _) if tag == "literal-argv.v1" => Some(words),
+        (None, [command])
+            if record.get("timing").is_none()
+                && !command.contains([';', '|', '&', '<', '>', '$', '`']) =>
+        {
+            shell_words::split(command).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Attribute only arguments owned by Cargo or Nextest. Count a multi-target
+/// invocation once under its package or project.
+fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
+    use rch_common::cargo_args::{short_value_option, takes_separate_value};
+
+    let executable = Path::new(words.first()?).file_name()?.to_str()?;
+    let standalone = matches!(
+        executable,
+        "cargo-nextest" | "cargo-nextest.exe" | "nextest"
+    );
+    let start = if standalone {
+        1
+    } else {
+        let (index, _) = crate::hook::cargo_scheduling_prefix(words)?;
+        index + 1
+    };
+    let mut args = words.get(start..)?.iter().map(String::as_str);
+    let mut nextest = standalone;
+    let mut running = false;
+    let mut package: Option<&str> = None;
+    let mut target: Option<&str> = None;
+    let mut many_packages = false;
+    let mut many_targets = false;
+    while let Some(word) = args.next() {
+        if word == "--" {
+            if args.any(|arg| matches!(arg, "--list" | "--help" | "-h")) {
+                return Some(TestCommand::Other);
+            }
+            break;
+        }
+        if matches!(
+            word,
+            "--help" | "-h" | "--version" | "-V" | "--list" | "--dry-run"
+        ) {
+            return Some(TestCommand::Other);
+        }
+        if word == "--no-run" && running {
+            return Some(TestCommand::CompileOnly);
+        }
+        let (option, attached) = word
+            .split_once('=')
+            .map_or((word, None), |(key, value)| (key, Some(value)));
+        many_packages |= matches!(option, "--workspace" | "--all");
+        many_targets |= matches!(
+            option,
+            "--all-targets"
+                | "--lib"
+                | "--bins"
+                | "--bin"
+                | "--examples"
+                | "--example"
+                | "--tests"
+                | "--benches"
+                | "--bench"
+                | "--doc"
+        );
+        let selector = match option {
+            "--package" => Some((&mut package, &mut many_packages, attached)),
+            "--test" => Some((&mut target, &mut many_targets, attached)),
+            _ => match short_value_option(word) {
+                Some(('p', offset)) => {
+                    Some((&mut package, &mut many_packages, offset.map(|i| &word[i..])))
+                }
+                _ => None,
+            },
+        };
+        if let Some((slot, multiple, operand)) = selector {
+            let value = operand.or_else(|| args.next())?;
+            if value.is_empty() || value.starts_with('-') {
+                return None;
+            }
+            *multiple |= value.contains(['*', '?', '['])
+                || slot.replace(value).is_some_and(|prior| prior != value);
+        } else if takes_separate_value(word) {
+            args.next()?;
+        } else if !running && !word.starts_with(['-', '+']) {
+            match word {
+                "test" | "t" if !nextest => running = true,
+                "nextest" => nextest = true,
+                "run" if nextest => running = true,
+                _ => return Some(TestCommand::Other),
+            }
+        }
+    }
+    if !running {
+        return Some(TestCommand::Other);
+    }
     let repo = Path::new(cwd)
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
         .unwrap_or(cwd);
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        for prefix in ["--package=", "--test=", "-p="] {
-            if let Some(target) = token.strip_prefix(prefix)
-                && !target.is_empty()
-                && !target.starts_with('-')
-            {
-                return format!("{repo}::{target}");
-            }
-        }
-        if matches!(token, "-p" | "--package" | "--test")
-            && let Some(target) = tokens.get(index + 1)
-            && !target.starts_with('-')
+    let mut label = repo.to_owned();
+    if !many_packages {
+        for selector in [package, target.filter(|_| !many_targets)]
+            .into_iter()
+            .flatten()
         {
-            return format!("{repo}::{target}");
+            label.push_str("::");
+            label.push_str(selector);
         }
-        index += 1;
     }
-    repo.to_owned()
+    Some(TestCommand::Run(label))
 }
 
 fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
@@ -783,47 +870,74 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
     let reader = BufReader::new(file);
     let mut records_parsed = 0_usize;
     let mut test_invocations = 0_usize;
+    let mut compile_only = 0_usize;
+    let mut unclassified_commands = 0_usize;
     let mut malformed_lines = 0_usize;
     let mut per_suite_ms: BTreeMap<String, (u64, usize)> = BTreeMap::new();
     let mut total_test_wall_ms = 0_u64;
 
-    for line in reader.lines() {
+    for line in reader.split(b'\n') {
         let line = line.with_context(|| format!("read {}", path.display()))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
             malformed_lines += 1;
             continue;
         };
         let (Some(tool), Some(cwd), Some(duration_ms), Some(argv)) = (
-            value.get("tool").and_then(serde_json::Value::as_str),
-            value
-                .get("cwd_redacted")
-                .and_then(serde_json::Value::as_str),
-            value.get("duration_ms").and_then(serde_json::Value::as_u64),
-            value
-                .get("argv_redacted")
-                .and_then(serde_json::Value::as_array),
+            value["tool"].as_str().and_then(ToolKind::from_str_name),
+            value["cwd_redacted"].as_str(),
+            value["duration_ms"].as_u64(),
+            value["argv_redacted"].as_array(),
         ) else {
             malformed_lines += 1;
             continue;
         };
-        records_parsed += 1;
-        let command = argv
-            .iter()
-            .filter_map(serde_json::Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !is_test_invocation(tool, &command) {
+        if value["schema"] != "rabs.invocation-record"
+            || (value.get("schema_version").is_some() || value.get("argv_encoding").is_some())
+                && value["schema_version"] != INVOCATION_RECORD_VERSION
+            || cwd.is_empty()
+            || cwd.chars().any(char::is_control)
+            || argv.is_empty()
+        {
+            malformed_lines += 1;
             continue;
         }
+        let Some(words) = argv
+            .iter()
+            .map(|word| word.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+        else {
+            malformed_lines += 1;
+            continue;
+        };
+        records_parsed += 1;
+        if !matches!(tool, ToolKind::CargoWholeCommand | ToolKind::Nextest) {
+            continue;
+        }
+        if !unchanged_display(cwd) {
+            unclassified_commands += 1;
+            continue;
+        }
+        let suite = match corpus_words(&value, words).and_then(|args| test_command(cwd, &args)) {
+            Some(TestCommand::Run(label)) => label,
+            Some(TestCommand::Other) => continue,
+            Some(TestCommand::CompileOnly) => {
+                compile_only += 1;
+                continue;
+            }
+            None => {
+                unclassified_commands += 1;
+                continue;
+            }
+        };
         test_invocations += 1;
-        total_test_wall_ms = total_test_wall_ms.saturating_add(duration_ms);
-        let suite = suite_label_from_record(cwd, &command);
+        total_test_wall_ms = total_test_wall_ms
+            .checked_add(duration_ms)
+            .context("corpus test wall time exceeds the report's millisecond range")?;
         let entry = per_suite_ms.entry(suite).or_insert((0, 0));
-        entry.0 = entry.0.saturating_add(duration_ms);
+        entry.0 += duration_ms;
         entry.1 += 1;
     }
 
@@ -831,18 +945,12 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
     let mut extra_evidence = BTreeMap::new();
     if total_test_wall_ms > 0 {
         for (suite, (suite_ms, count)) in per_suite_ms {
-            let permille = u32::try_from(
-                suite_ms
-                    .saturating_mul(1_000)
-                    .checked_div(total_test_wall_ms)
-                    .unwrap_or(0)
-                    .min(1_000),
-            )
-            .unwrap_or(1_000);
+            let permille =
+                u32::try_from(u128::from(suite_ms) * 1_000 / u128::from(total_test_wall_ms))?;
             extra_evidence.insert(
                 (kind_code(AdviceKind::DominatingTests), suite.clone()),
                 vec![format!(
-                    "measured from corpus: {count} test invocation(s) totaling {suite_ms}ms out of {total_test_wall_ms}ms test wall time"
+                    "{count} test command(s) totaled {suite_ms}ms of {total_test_wall_ms}ms across the corpus, including compilation and failed attempts"
                 )],
             );
             dominance.push((suite, permille));
@@ -854,6 +962,8 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
             corpus_path: path.display().to_string(),
             records_parsed,
             test_invocations,
+            compile_only,
+            unclassified_commands,
             malformed_lines,
             total_test_wall_ms,
         },
@@ -937,22 +1047,24 @@ fn build_report_with_sources(
     let mut corpus_tests = None;
     if let Some(corpus) = corpus_path {
         let analysis = analyze_corpus_tests(corpus)?;
-        if analysis.summary.test_invocations > 0 {
+        if analysis.summary.total_test_wall_ms > 0 {
             attribution
                 .limits
                 .retain(|limit| !limit.starts_with("test dominance:"));
             attribution.inputs.test_dominance = analysis.dominance;
             attribution.extra_evidence.extend(analysis.extra_evidence);
-            if analysis.summary.malformed_lines > 0 {
-                attribution.limits.push(format!(
-                    "corpus: skipped {} malformed line(s) while reading {}",
-                    analysis.summary.malformed_lines, analysis.summary.corpus_path
-                ));
-            }
         } else {
             attribution.limits.push(format!(
-                "corpus: {} had {} parsed record(s) but 0 test invocations",
-                analysis.summary.corpus_path, analysis.summary.records_parsed
+                "No positive test-command time in {} across {} identified test invocation(s)",
+                analysis.summary.corpus_path, analysis.summary.test_invocations
+            ));
+        }
+        if analysis.summary.malformed_lines > 0 || analysis.summary.unclassified_commands > 0 {
+            attribution.limits.push(format!(
+                "Test shares exclude {} malformed line(s) and {} unclassified command(s) in {}",
+                analysis.summary.malformed_lines,
+                analysis.summary.unclassified_commands,
+                analysis.summary.corpus_path
             ));
         }
         corpus_tests = Some(analysis.summary);
@@ -1027,16 +1139,22 @@ fn format_report(report: &AdviseReport) -> String {
         );
     }
     for (index, row) in report.advice.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "\n{}. {} `{}` — saves ~{}ms per affected build ({}, confidence {}‰)",
-            index + 1,
-            row.kind,
-            row.subject,
-            row.expected_saved_ms,
-            if row.measured { "measured" } else { "estimate" },
-            row.confidence_permille
-        );
+        let _ = write!(out, "\n{}. {} `{}`", index + 1, row.kind, row.subject);
+        if row
+            .non_claims
+            .iter()
+            .any(|claim| claim.starts_with("NO_CLAIM_SAVINGS"))
+        {
+            let _ = writeln!(out, " — savings unknown");
+        } else {
+            let _ = writeln!(
+                out,
+                " — saves ~{}ms per affected build ({}, confidence {}‰)",
+                row.expected_saved_ms,
+                if row.measured { "measured" } else { "estimate" },
+                row.confidence_permille
+            );
+        }
         for line in &row.evidence {
             let _ = writeln!(out, "   - {line}");
         }
@@ -1066,11 +1184,13 @@ fn format_report(report: &AdviseReport) -> String {
     if let Some(corpus) = &report.corpus_tests {
         let _ = writeln!(
             out,
-            "\nCorpus test timing ({}): {} records parsed, {} test invocations ({}ms total, {} malformed)",
+            "\nCorpus test timing ({}): {} records parsed, {} test invocations ({}ms total), {} compile-only, {} unclassified, {} malformed",
             corpus.corpus_path,
             corpus.records_parsed,
             corpus.test_invocations,
             corpus.total_test_wall_ms,
+            corpus.compile_only,
+            corpus.unclassified_commands,
             corpus.malformed_lines
         );
     }
@@ -1621,23 +1741,108 @@ const CONCURRENCY_DATA = [];
         assert_eq!(cas_frag.verified_actions, 2);
         assert_eq!(cas_frag.fragmenters.len(), 1);
         assert_eq!(cas_frag.fragmenters[0].component, "toolchain");
+    }
 
-        // Regression: top-level cargo value-taking flags & `=`-joined package flags.
-        assert!(is_test_invocation(
-            "CargoWholeCommand",
-            "cargo --color always -C /tmp/work test --package=alpha"
-        ));
-        assert!(!is_test_invocation(
-            "CargoWholeCommand",
-            "cargo --manifest-path /tmp/Cargo.toml check"
-        ));
-        assert_eq!(
-            suite_label_from_record("/work/repo", "cargo test --package=core_lib"),
-            "repo::core_lib"
-        );
-        assert_eq!(
-            suite_label_from_record("/work/repo", "cargo test --test=integration_e2e"),
-            "repo::integration_e2e"
-        );
+    #[test]
+    fn test_command_only_attributes_selectors_owned_by_the_runner() {
+        let classify = |cmd: &str| test_command("/work/repo", &shell_words::split(cmd).unwrap());
+        for (command, label) in [
+            (
+                "cargo --color always -C /tmp/work test --package=alpha",
+                "repo::alpha",
+            ),
+            ("cargo test --package=core_lib", "repo::core_lib"),
+            ("cargo test --test=integration_e2e", "repo::integration_e2e"),
+            (
+                "env TEST=1 rustup run nightly cargo +nightly t -qvp=alpha",
+                "repo::alpha",
+            ),
+            (
+                "cargo test --test=it -p foo -- --no-run -p fake",
+                "repo::foo::it",
+            ),
+            ("cargo test -p a -p b", "repo"),
+            ("cargo test --workspace --test shared", "repo"),
+            ("cargo test --test first --test second", "repo"),
+            ("cargo test --test first --lib -p foo", "repo::foo"),
+            ("cargo test -p 'foo*' --test bar", "repo"),
+            ("cargo test -F '-pwrong' -- --test fake", "repo"),
+            ("cargo nextest run -E 'package(a) | package(b)'", "repo"),
+            ("cargo-nextest nextest run -p alpha", "repo::alpha"),
+            ("cargo-nextest run --package alpha", "repo::alpha"),
+        ] {
+            assert_eq!(
+                classify(command),
+                Some(TestCommand::Run(label.into())),
+                "{command}"
+            );
+        }
+        for command in [
+            "cargo --manifest-path /tmp/Cargo.toml check",
+            "cargo -Z test check",
+            "cargo run -- test -p alpha",
+            "cargo nextest list",
+            "cargo-nextest --version",
+            "cargo test -- --list",
+            "cargo test --help",
+        ] {
+            assert_eq!(classify(command), Some(TestCommand::Other), "{command}");
+        }
+        for command in ["cargo test --no-run -p foo", "cargo nextest run --no-run"] {
+            assert_eq!(classify(command), Some(TestCommand::CompileOnly));
+        }
+        for command in ["echo cargo test", "'cargo test' -p wrong", "cargo test -p"] {
+            assert_eq!(classify(command), None, "{command}");
+        }
+    }
+
+    #[test]
+    fn corpus_excludes_opaque_and_malformed_commands_and_checks_wall_time_arithmetic()
+    -> anyhow::Result<()> {
+        let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+        let legacy = serde_json::json!({
+            "schema": "rabs.invocation-record", "tool": "CargoWholeCommand",
+            "argv_redacted": ["cargo test -p only"], "cwd_redacted": "/work/app",
+            "duration_ms": u64::MAX,
+        });
+        let mut bytes = b"\n\xff\n".to_vec();
+        for (field, value) in [
+            ("schema", serde_json::json!("unrelated")),
+            ("schema_version", serde_json::json!(99)),
+            ("argv_redacted", serde_json::json!(["cargo", null, "test"])),
+            (
+                "argv_redacted",
+                serde_json::json!(["cargo test -p [REDACTED:secret]"]),
+            ),
+            (
+                "argv_redacted",
+                serde_json::json!(["cargo test && cargo build"]),
+            ),
+            ("argv_redacted", serde_json::json!(["cargo", "test"])),
+            ("cwd_redacted", serde_json::json!("/work/[REDACTED:secret]")),
+            ("timing", serde_json::json!({})),
+            ("argv_correlation", serde_json::json!(1)),
+        ] {
+            let mut row = legacy.clone();
+            row[field] = value;
+            serde_json::to_writer(&mut bytes, &row)?;
+            bytes.push(b'\n');
+        }
+        serde_json::to_writer(&mut bytes, &legacy)?;
+        let path = dir.path().join("corpus.ndjsonl");
+        std::fs::write(&path, &bytes)?;
+        let result = analyze_corpus_tests(&path)?;
+        assert_eq!(result.summary.malformed_lines, 4);
+        assert_eq!(result.summary.unclassified_commands, 6);
+        assert_eq!(result.summary.test_invocations, 1);
+        assert_eq!(result.summary.total_test_wall_ms, u64::MAX);
+        assert_eq!(result.dominance, [("app::only".to_owned(), 1000)]);
+
+        bytes.push(b'\n');
+        serde_json::to_writer(&mut bytes, &legacy)?;
+        let overflow = dir.path().join("overflow.ndjsonl");
+        std::fs::write(&overflow, bytes)?;
+        assert!(analyze_corpus_tests(&overflow).is_err_and(|e| e.to_string().contains("exceeds")));
+        Ok(())
     }
 }

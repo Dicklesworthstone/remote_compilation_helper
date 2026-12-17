@@ -1639,6 +1639,22 @@ If present, `events_truncated` on the record and `truncated` on the object
 must both be `false`. A missing or incomplete sample leaves the whole-loop
 result intact and makes the stage breakdown unavailable.
 
+#### Which test commands take the most time?
+
+Run `rch advise --corpus invocations.ndjsonl` from a Cargo project to see
+which test commands dominate the supplied file. The report sums elapsed
+time for Cargo test and Nextest run requests, including compilation and
+failed attempts. Concurrent requests can overlap. A package or test
+target appears in the label when the request selects it unambiguously.
+The share describes whole commands across the file, so it cannot tell you
+how long an individual test function ran or how much time a change would save.
+
+The `corpus_tests` summary counts `--no-run` builds separately as `compile_only`.
+Listing tests contributes no test time. Check `unclassified_commands` and
+`malformed_lines` for excluded evidence, including redacted arguments and
+damaged records. For `dominating_tests` advice, JSON and TOON use
+`expected_saved_ms: 0` with `NO_CLAIM_SAVINGS` to indicate unknown savings.
+
 #### Where did a warm build spend its time?
 
 Start with the elapsed time the caller observed. Two jobs can each wait

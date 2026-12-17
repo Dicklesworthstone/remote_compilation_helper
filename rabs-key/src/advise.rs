@@ -29,7 +29,8 @@ pub struct Advice {
     pub subject: String,
     /// Attributable evidence lines (measured facts, with numbers).
     pub evidence: Vec<String>,
-    /// Expected saved latency per affected build (ms).
+    /// Expected saved latency per affected build (ms). Zero when the
+    /// recommendation explicitly makes no savings estimate.
     pub expected_saved_ms: u64,
     /// Confidence (permille).
     pub confidence_permille: u32,
@@ -56,7 +57,7 @@ pub struct AdviseInputs {
     pub version_spread: Vec<(String, u32, Option<u64>)>,
     /// (binary, link ms).
     pub link_ms: Vec<(String, u64)>,
-    /// (suite, permille of total wall time).
+    /// (suite, permille of observed test-command wall time).
     pub test_dominance: Vec<(String, u32)>,
 }
 
@@ -73,14 +74,16 @@ pub const LINK_THRESHOLD_MS: u64 = 10_000;
 /// Suite share of wall time worth splitting.
 pub const TEST_DOMINANCE_THRESHOLD_PERMILLE: u32 = 400;
 
+const NO_AUTOMATIC_CHANGE: &str = "NO_CLAIM_AUTOMATIC_CHANGE (rch never edits source or config)";
+
 const ESTIMATE_NON_CLAIMS: [&str; 2] = [
     "NO_CLAIM_EXACT_SAVINGS (estimate assumes the window's edit distribution)",
-    "NO_CLAIM_AUTOMATIC_CHANGE (rch never edits source or config)",
+    NO_AUTOMATIC_CHANGE,
 ];
 
 const MEASURED_NON_CLAIMS: [&str; 2] = [
     "NO_CLAIM_INCREMENTAL_SAVINGS (measured compiler time of duplicate compiles in the timed builds; a warm incremental build may not repeat them)",
-    "NO_CLAIM_AUTOMATIC_CHANGE (rch never edits source or config)",
+    NO_AUTOMATIC_CHANGE,
 ];
 
 /// Measured duplicate compile time replaces the estimate; the evidence then
@@ -196,11 +199,16 @@ pub fn advise(inputs: &AdviseInputs) -> Vec<Advice> {
                 kind: AdviceKind::DominatingTests,
                 subject: name.clone(),
                 evidence: vec![format!(
-                    "suite `{name}` consumes {permille} permille of total test wall time"
+                    "suite `{name}` accounts for {permille} permille of observed test-command wall time"
                 )],
-                expected_saved_ms: u64::from(*permille) * 10,
+                // A share has no time dimension. It cannot predict how much
+                // of a run could be avoided or moved off the critical path.
+                expected_saved_ms: 0,
                 confidence_permille: 550,
-                non_claims: ESTIMATE_NON_CLAIMS.to_vec(),
+                non_claims: vec![
+                    "NO_CLAIM_SAVINGS (test-command share alone cannot predict a speedup)",
+                    NO_AUTOMATIC_CHANGE,
+                ],
             });
         }
     }
@@ -256,6 +264,13 @@ mod tests {
         assert_eq!(report[0].expected_saved_ms, 24_000);
         assert_eq!(report[1].kind, AdviceKind::SplitRebuildTailCrate);
         assert_eq!(report[1].expected_saved_ms, 21_000);
+        let suite = report
+            .iter()
+            .find(|row| row.kind == AdviceKind::DominatingTests)
+            .unwrap();
+        assert_eq!(suite.expected_saved_ms, 0);
+        assert!(suite.evidence[0].contains("620 permille"));
+        assert!(suite.non_claims[0].starts_with("NO_CLAIM_SAVINGS"));
     }
 
     #[test]

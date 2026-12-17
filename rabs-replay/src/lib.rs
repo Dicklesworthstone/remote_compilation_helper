@@ -38,8 +38,9 @@ pub mod scenario_labels;
 pub mod shadow_pipeline;
 pub mod stratified_selection;
 
-use rabs_protocol::invocation_record::{INVOCATION_RECORD_VERSION, NormalizedOutcome, ToolKind};
-use rabs_protocol::redaction::{REDACTED, TRUNCATED, correlation_hash};
+use rabs_protocol::invocation_record::{
+    INVOCATION_RECORD_VERSION, NormalizedOutcome, ToolKind, argv_correlation, unchanged_display,
+};
 
 /// The recorder's original execution boundary. A literal argument must
 /// never be reinterpreted as a program or evaluated as shell syntax.
@@ -122,7 +123,6 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
             detail: "argv_redacted missing".to_owned(),
         })?;
     let mut parts = Vec::with_capacity(argv.len());
-    let mut raw = Vec::new();
     for element in argv {
         let text = element
             .as_str()
@@ -134,8 +134,6 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
         if !unchanged_display(text) {
             return Err(ReplaySkip::RedactedArgv);
         }
-        raw.extend_from_slice(text.as_bytes());
-        raw.push(0);
         parts.push(text);
     }
     let Some(&first) = parts.first().filter(|word| !word.trim().is_empty()) else {
@@ -148,7 +146,9 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
             detail: "unsupported invocation schema or tool".into(),
         });
     }
-    if value["argv_correlation"].as_u64() != Some(correlation_hash(&raw)) {
+    if value["argv_correlation"].as_u64()
+        != Some(argv_correlation(parts.iter().map(|word| word.as_bytes())))
+    {
         return Err(ReplaySkip::RedactedArgv);
     }
     let input = match value.get("argv_encoding") {
@@ -202,14 +202,6 @@ fn recorded_outcome(value: &serde_json::Value) -> Option<NormalizedOutcome> {
         "signaled" if number > 0 => Some(NormalizedOutcome::Signaled(number)),
         _ => None,
     }
-}
-
-fn unchanged_display(text: &str) -> bool {
-    !text.contains(REDACTED)
-        && !text.contains(TRUNCATED)
-        && text
-            .bytes()
-            .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
 }
 
 /// Availability: did this path SERVE the invocation from its cache, or
@@ -404,6 +396,7 @@ mod tests {
     use super::*;
     use rabs_protocol::invocation_record::InvocationRecord;
     use rabs_protocol::raw_bytes::RawBytes;
+    use rabs_protocol::redaction::{REDACTED, correlation_hash};
 
     /// Encode a record exactly as B002's spool does (field-for-field).
     fn spool_line(record: &InvocationRecord) -> String {

@@ -1720,6 +1720,134 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     );
 }
 
+#[test]
+fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() -> anyhow::Result<()>
+{
+    use anyhow::Context as _;
+    use rabs_protocol::invocation_record::{InvocationRecord, NormalizedOutcome, ToolKind};
+    use rabs_protocol::raw_bytes::RawBytes;
+
+    let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n[workspace]\n",
+    )?;
+    std::fs::write(root.join("lib.rs"), "")?;
+    let capture = |tool, words: &[&str], ms| {
+        let argv: Vec<_> = words.iter().map(|word| RawBytes::from(*word)).collect();
+        let rec = InvocationRecord::capture(
+            tool,
+            &argv,
+            &[],
+            &RawBytes::from("/opt/work/app"),
+            "",
+            NormalizedOutcome::Exited(0),
+            ms,
+        );
+        serde_json::json!({
+            "schema": "rabs.invocation-record", "schema_version": rec.schema_version,
+            "tool": rec.tool.as_str(), "argv_encoding": "literal-argv.v1",
+            "argv_correlation": rec.argv_correlation, "argv_redacted": rec.argv_redacted,
+            "cwd_redacted": rec.cwd_redacted, "duration_ms": rec.duration_ms,
+            "outcome_kind": "exited", "outcome_value": 0,
+        })
+    };
+    let cargo = ToolKind::CargoWholeCommand;
+    let mut changed = capture(cargo, &["cargo", "test", "--test", "untrusted"], 4200);
+    changed["argv_correlation"] = 1.into();
+    let corpus = [
+        capture(
+            cargo,
+            &["cargo", "test", "--no-run", "-p", "build_only"],
+            90_000,
+        ),
+        capture(ToolKind::Nextest, &["cargo", "nextest", "list"], 5200),
+        capture(
+            cargo,
+            &["cargo", "test", "-p", "runs", "--", "--exact"],
+            600,
+        ),
+        capture(
+            cargo,
+            &["/opt/bin/cargo", "+nightly", "test", "-qpruns"],
+            300,
+        ),
+        capture(cargo, &["cargo", "test", "--", "--test", "unrelated"], 100),
+        changed,
+        capture(cargo, &["cargo test", "-p", "wrong"], 900),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    std::fs::write(root.join("invocations.ndjsonl"), corpus)?;
+    let run = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .current_dir(root)
+            .env("RCH_CONFIG_DIR", root)
+            .env("RCH_SOCKET_PATH", root.join("absent.sock"))
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RCH_JSON")
+            .env_remove("RCH_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
+            .args([
+                "--no-self-healing",
+                "advise",
+                "--max-timings",
+                "0",
+                "--corpus",
+                "invocations.ndjsonl",
+            ])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?} {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let plain = run(&[])?;
+    for field in [
+        "3 test invocations (1000ms total)",
+        "1 compile-only",
+        "2 unclassified",
+        "app::runs",
+        "900 permille",
+        "savings unknown",
+    ] {
+        assert!(plain.contains(field), "{plain}");
+    }
+    for doc in [
+        serde_json::from_str(&run(&["--json"])?)?,
+        decode_toon(&run(&["--format", "toon"])?).context("invalid TOON advice report")?,
+    ] {
+        assert!(valid_envelope(&doc, "advise"), "{doc}");
+        let summary = &doc["data"]["corpus_tests"];
+        assert_eq!(summary["records_parsed"], 7);
+        assert_eq!(summary["test_invocations"], 3);
+        assert_eq!(summary["compile_only"], 1);
+        assert_eq!(summary["unclassified_commands"], 2);
+        assert_eq!(summary["malformed_lines"], 0);
+        assert_eq!(summary["total_test_wall_ms"], 1000);
+        let advice = doc["data"]["advice"].as_array().context("missing advice")?;
+        let [row] = advice.as_slice() else {
+            anyhow::bail!("expected a single dominant test label in {doc}");
+        };
+        assert_eq!(row["kind"], "dominating_tests");
+        assert_eq!(row["subject"], "app::runs");
+        assert_eq!(row["expected_saved_ms"], 0);
+        assert!(
+            row["evidence"][0]
+                .as_str()
+                .is_some_and(|s| s.contains("900 permille"))
+        );
+        assert!(
+            row["non_claims"][0]
+                .as_str()
+                .is_some_and(|s| s.starts_with("NO_CLAIM_SAVINGS"))
+        );
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Fleet GC Failure-Path Tests
 // =============================================================================

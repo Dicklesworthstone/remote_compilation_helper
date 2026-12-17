@@ -358,6 +358,13 @@ fn cargo_scheduling_tokens(command: &str) -> Option<(Vec<String>, usize, Option<
 /// between an unknown runner and malformed options on a known Cargo command.
 fn cargo_scheduling_tokens_raw(command: &str) -> Option<(Vec<String>, usize, Option<u32>)> {
     let tokens = shell_words::split(command).ok()?;
+    let (index, inline_jobs) = cargo_scheduling_prefix(&tokens)?;
+    Some((tokens, index, inline_jobs))
+}
+
+/// Find the Cargo executable and wrapper job override without flattening
+/// literal argv from a recorded invocation into a shell command.
+pub(crate) fn cargo_scheduling_prefix(tokens: &[String]) -> Option<(usize, Option<u32>)> {
     let assignment = |word: &str| {
         word.split_once('=')
             .is_some_and(|(key, _)| rch_common::ssh_utils::is_valid_env_key(key))
@@ -374,7 +381,7 @@ fn cargo_scheduling_tokens_raw(command: &str) -> Option<(Vec<String>, usize, Opt
         let executable = Path::new(tokens.get(index)?).file_name()?.to_str()?;
         match executable {
             "cargo" | "cargo.exe" | "cargo-zigbuild" | "cargo-zigbuild.exe" | "cargo-xwin"
-            | "cargo-xwin.exe" => return Some((tokens, index, inline_jobs)),
+            | "cargo-xwin.exe" => return Some((index, inline_jobs)),
             "env" | "time" => {
                 let is_env = executable == "env";
                 index += 1;
