@@ -208,7 +208,9 @@ pub struct SpeculationMetrics {
     pub max_prepared_queued: u64,
     /// Maximum `prepared_jobs.active` observed across candidate probes.
     pub max_prepared_active: u64,
-    /// Speculative actions observed/dispatched during the run.
+    /// Completed and cancelled speculation across candidate-arm windows.
+    /// Daemon-wide observations can include work from concurrent clients.
+    /// Refused admissions and activity between arms are excluded.
     pub speculative_actions_observed: u64,
     /// True iff every daemon probe reported `available: true` (false when unprobed).
     pub daemon_available_all_probes: bool,

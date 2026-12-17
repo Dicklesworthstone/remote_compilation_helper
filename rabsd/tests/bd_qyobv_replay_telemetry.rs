@@ -667,11 +667,19 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     // 0. Baseline N=0 check: fresh daemon telemetry has seq=0, bounds=null (undefined!).
     let tel0 = query_telemetry(&socket, 0);
     assert_eq!(tel0["seq"], 0);
+    assert_eq!(
+        tel0["speculation_provenance_v1"],
+        json!({"saved_completed": 0, "wasted_cancelled": 0})
+    );
     assert_eq!(tel0["window_summary"]["eligible_total"], 0);
     assert!(tel0["window_summary"]["bounds"].is_null());
     // Reading telemetry MUST NOT advance `seq` (stale-counter invariant!).
     let tel0_again = query_telemetry(&socket, 0);
     assert_eq!(tel0_again["seq"], 0);
+    assert_eq!(
+        tel0_again["speculation_provenance_v1"],
+        tel0["speculation_provenance_v1"]
+    );
     assert_eq!(
         tel0_again["daemon_instance_id"], tel0["daemon_instance_id"],
         "same daemon instance ID across probes"
@@ -1120,6 +1128,10 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
     )
     .unwrap();
     let stale_json = pair_to_json(&stale_report);
+    assert_eq!(
+        stale_json["b008_report"]["speculation"]["speculative_actions_observed"],
+        0
+    );
     assert!(
         stale_json["b008_report"]["queue_delay"]["not_instrumented"]
             .as_str()
@@ -1221,6 +1233,7 @@ fn bd_qyobv_cached_ladder_materialization_failure_queue_intervals_and_controls()
             .is_none()
     );
     assert_eq!(b008["nested_action_disposition"]["served"], 2);
+    assert_eq!(b008["speculation"]["speculative_actions_observed"], 0);
     assert_eq!(b008["nested_action_disposition"]["executed"], 0);
     assert_eq!(b008["nested_action_disposition"]["refused"], 0);
     assert_eq!(b008["nested_action_disposition"]["unknown"], 0);

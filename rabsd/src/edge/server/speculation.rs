@@ -2714,6 +2714,30 @@ mod tests {
         assert_eq!(r9[0]["roi_panel"]["promoted"], 1);
         assert_eq!(r9[0]["roi_panel"]["cancelled"], 1);
         assert_eq!(r9[0]["roi_panel"]["saved"], 2);
+        // The live coordinator now has completed, cancelled and refused
+        // work. A probe-only command after them must start at zero.
+        let replay = uds_exchange(
+            &socket_path,
+            &[json!({"kind":"replay-telemetry", "since_seq":u64::MAX})],
+        );
+        assert_eq!(
+            replay[0]["speculation_provenance_v1"],
+            json!({"saved_completed":2, "wasted_cancelled":1})
+        );
+        let idle = rabs_replay::cli::run_pair_benchmark(
+            &workspace,
+            Some(Path::new("/unused/rabs-wrap")),
+            Some(&socket_path),
+            1,
+            false,
+            &["/bin/true".to_owned()],
+        )
+        .unwrap();
+        let report = rabs_replay::cli::pair_to_json(&idle);
+        assert_eq!(
+            report["b008_report"]["speculation"]["speculative_actions_observed"],
+            0
+        );
         assert!(
             r9[0]["roi_panel"]["wasted_transfer_cost_bytes"]
                 .as_u64()

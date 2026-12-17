@@ -1172,26 +1172,27 @@ fn outcome_label(outcome: Option<NormalizedOutcome>) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone)]
 struct DaemonStatusSample {
+    daemon_instance_id: String,
     probe_latency_ms: u64,
     available: bool,
     open_flights: u64,
     prepared_queued: u64,
     prepared_active: u64,
-    speculative_actions_observed: u64,
 }
 
 impl DaemonStatusSample {
-    fn merge(&mut self, other: Self) {
+    fn merge(mut self, other: Self) -> Option<Self> {
+        if self.daemon_instance_id != other.daemon_instance_id {
+            return None;
+        }
         self.probe_latency_ms = self.probe_latency_ms.max(other.probe_latency_ms);
         self.available &= other.available;
         self.open_flights = self.open_flights.max(other.open_flights);
         self.prepared_queued = self.prepared_queued.max(other.prepared_queued);
         self.prepared_active = self.prepared_active.max(other.prepared_active);
-        self.speculative_actions_observed = self
-            .speculative_actions_observed
-            .max(other.speculative_actions_observed);
+        Some(self)
     }
 }
 
@@ -1209,6 +1210,69 @@ struct DaemonTelemetrySnapshot {
     events_truncated: bool,
     action_outcomes: Vec<TerminalActionOutcome>,
     scheduler_wait_us: Vec<u64>,
+    speculation: Option<SpeculationCounters>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpeculationCounters {
+    completed: u64,
+    cancelled: u64,
+}
+
+impl SpeculationCounters {
+    fn from_snapshot(value: &serde_json::Value) -> Option<Self> {
+        let counters = value.get("speculation_provenance_v1")?;
+        Some(Self {
+            completed: counters["saved_completed"].as_u64()?,
+            cancelled: counters["wasted_cancelled"].as_u64()?,
+        })
+    }
+
+    fn delta(self, earlier: Self) -> Option<u64> {
+        // A rise in one counter must never mask a reset of the other.
+        self.completed
+            .checked_sub(earlier.completed)?
+            .checked_add(self.cancelled.checked_sub(earlier.cancelled)?)
+    }
+}
+
+/// The counters have their own coverage. A quiet or evicted action ring
+/// does not invalidate two complete samples from the same daemon.
+fn arm_speculation(
+    status: &DaemonStatusSample,
+    before: &DaemonTelemetrySnapshot,
+    after: &DaemonTelemetrySnapshot,
+) -> Option<SpeculationMetrics> {
+    if before.daemon_instance_id != after.daemon_instance_id
+        || status.daemon_instance_id != before.daemon_instance_id
+        || after.seq < before.seq
+    {
+        return None;
+    }
+    Some(SpeculationMetrics {
+        daemon_socket_probed: true,
+        daemon_available_all_probes: status.available,
+        max_open_flights: status.open_flights,
+        max_prepared_queued: status.prepared_queued,
+        max_prepared_active: status.prepared_active,
+        speculative_actions_observed: after.speculation?.delta(before.speculation?)?,
+    })
+}
+
+fn aggregate_speculation(samples: &[Option<SpeculationMetrics>]) -> Option<SpeculationMetrics> {
+    let (first, rest) = samples.split_first()?;
+    let mut total = first.clone()?;
+    for sample in rest {
+        let sample = sample.as_ref()?;
+        total.daemon_available_all_probes &= sample.daemon_available_all_probes;
+        total.max_open_flights = total.max_open_flights.max(sample.max_open_flights);
+        total.max_prepared_queued = total.max_prepared_queued.max(sample.max_prepared_queued);
+        total.max_prepared_active = total.max_prepared_active.max(sample.max_prepared_active);
+        total.speculative_actions_observed = total
+            .speculative_actions_observed
+            .checked_add(sample.speculative_actions_observed)?;
+    }
+    Some(total)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1237,7 +1301,7 @@ struct ArmExecutionObservation {
     user_cpu_ms: Option<u64>,
     sys_cpu_ms: Option<u64>,
     peak_rss_kib: Option<u64>,
-    daemon_status: Option<DaemonStatusSample>,
+    speculation: Option<SpeculationMetrics>,
 }
 
 /// Read kernel-accumulated reaped-children CPU ticks (`cutime`, `cstime`) from
@@ -1385,11 +1449,14 @@ fn read_process_tree_rss_kib(root_pid: u32) -> Option<u64> {
 fn read_bounded_line(
     reader: &mut BufReader<std::os::unix::net::UnixStream>,
     limit: usize,
+    deadline: Instant,
 ) -> Option<String> {
     let mut frame = Vec::new();
     loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        reader.get_ref().set_read_timeout(Some(remaining)).ok()?;
         let bytes = reader.fill_buf().ok()?;
-        if bytes.is_empty() {
+        if bytes.is_empty() || Instant::now() >= deadline {
             return None;
         }
         let newline = bytes.iter().position(|byte| *byte == b'\n');
@@ -1405,141 +1472,94 @@ fn read_bounded_line(
     }
 }
 
-/// Probe a live `rabsd` local Unix socket using its real newline-delimited JSON
-/// wire protocol (`hello` -> `hello-ok`, `status` -> `coord-status`, and optional
-/// `speculation-status`), measuring real control-plane round-trip latency.
-fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
+/// Both probes require the same negotiated v1 session. A partial reply
+/// cannot renew the exchange budget by trickling bytes across reads.
+fn probe_daemon(
+    socket: &Path,
+    request: &str,
+    reply_limit: usize,
+) -> Option<(serde_json::Value, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::net::UnixStream;
         const HELLO_LINE: &str = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
         const MAX_HELLO_BYTES: usize = 64 * 1024;
-        const MAX_REPLY_BYTES: usize = 256 * 1024;
 
         let started = Instant::now();
+        let deadline = started.checked_add(Duration::from_secs(2))?;
         let stream = UnixStream::connect(socket).ok()?;
-        let timeout = Some(Duration::from_secs(2));
-        let _ = stream.set_read_timeout(timeout);
-        let _ = stream.set_write_timeout(timeout);
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        let mut writer = stream;
-
-        writer.write_all(HELLO_LINE.as_bytes()).ok()?;
-        writer.flush().ok()?;
-        let hello_line = read_bounded_line(&mut reader, MAX_HELLO_BYTES)?;
-        let hello_reply: serde_json::Value = serde_json::from_str(&hello_line).ok()?;
-        if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok")
-            || hello_reply
-                .get("transport")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
-            || hello_reply
-                .get("application")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
-        {
+        let mut reader = BufReader::new(stream);
+        let mut exchange = |line: &str, limit| -> Option<serde_json::Value> {
+            let mut pending = line.as_bytes();
+            while !pending.is_empty() {
+                let remaining = deadline.checked_duration_since(Instant::now())?;
+                let writer = reader.get_mut();
+                writer.set_write_timeout(Some(remaining)).ok()?;
+                let n = writer.write(pending).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                pending = &pending[n..];
+            }
+            let reply = read_bounded_line(&mut reader, limit, deadline)?;
+            serde_json::from_str(&reply).ok()
+        };
+        let hello = exchange(HELLO_LINE, MAX_HELLO_BYTES)?;
+        if hello["kind"] != "hello-ok" || hello["transport"] != 1 || hello["application"] != 1 {
             return None;
         }
-
-        writer.write_all(b"{\"kind\":\"status\"}\n").ok()?;
-        writer.flush().ok()?;
-        let status_line = read_bounded_line(&mut reader, MAX_REPLY_BYTES)?;
+        let value = exchange(request, reply_limit)?;
         let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let value: serde_json::Value = serde_json::from_str(&status_line).ok()?;
-        if value.get("kind").and_then(serde_json::Value::as_str) != Some("coord-status") {
-            return None;
-        }
-
-        let mut speculative_actions_observed = 0_u64;
-        if writer
-            .write_all(b"{\"kind\":\"speculation-status\"}\n")
-            .is_ok()
-            && writer.flush().is_ok()
-            && let Some(spec_line) = read_bounded_line(&mut reader, MAX_REPLY_BYTES)
-            && let Ok(spec_val) = serde_json::from_str::<serde_json::Value>(&spec_line)
-            && spec_val.get("kind").and_then(serde_json::Value::as_str)
-                == Some("speculation-status")
-        {
-            speculative_actions_observed = spec_val
-                .get("runs_count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-        }
-
-        let prepared = value.get("prepared_jobs");
-        Some(DaemonStatusSample {
-            probe_latency_ms,
-            available: value
-                .get("available")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
-            open_flights: value
-                .get("open_flights")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            prepared_queued: prepared
-                .and_then(|p| p.get("queued"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            prepared_active: prepared
-                .and_then(|p| p.get("active"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-            speculative_actions_observed,
-        })
+        Some((value, probe_latency_ms))
     }
     #[cfg(not(unix))]
     {
-        let _ = socket;
+        let _ = (socket, request, reply_limit);
         None
     }
+}
+
+fn probe_daemon_status(socket: &Path) -> Option<DaemonStatusSample> {
+    let (value, latency) = probe_daemon(socket, "{\"kind\":\"status\"}\n", 256 * 1024)?;
+    parse_daemon_status(&value, latency)
+}
+
+fn parse_daemon_status(
+    value: &serde_json::Value,
+    probe_latency_ms: u64,
+) -> Option<DaemonStatusSample> {
+    let instance = value["replay_telemetry"]["daemon_instance_id"].as_str()?;
+    if value["kind"] != "coord-status" || value["v"] != 1 || instance.is_empty() {
+        return None;
+    }
+    // Explicit null means no prepared-job service is mounted. A missing
+    // field or failed capacity query cannot establish an empty queue.
+    let (prepared_queued, prepared_active) = match value.get("prepared_jobs")? {
+        serde_json::Value::Null => (0, 0),
+        jobs if jobs["available"] == true => (jobs["queued"].as_u64()?, jobs["active"].as_u64()?),
+        _ => return None,
+    };
+    Some(DaemonStatusSample {
+        daemon_instance_id: instance.to_owned(),
+        probe_latency_ms,
+        available: value["available"].as_bool()?,
+        open_flights: value["open_flights"].as_u64()?,
+        prepared_queued,
+        prepared_active,
+    })
 }
 
 /// Probe `rabsd`'s read-only `"replay-telemetry"` frame to obtain real monotonic
 /// scheduler-wait intervals and terminal-only action dispositions since `since_seq`
 /// without advancing the daemon's monotonic telemetry sequence counter.
 fn probe_daemon_replay_telemetry(socket: &Path, since_seq: u64) -> Option<DaemonTelemetrySnapshot> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::net::UnixStream;
-        const HELLO_LINE: &str = "{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
-        const MAX_HELLO_BYTES: usize = 64 * 1024;
-        const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
-
-        let started = Instant::now();
-        let stream = UnixStream::connect(socket).ok()?;
-        let timeout = Some(Duration::from_secs(2));
-        let _ = stream.set_read_timeout(timeout);
-        let _ = stream.set_write_timeout(timeout);
-        let mut reader = BufReader::new(stream.try_clone().ok()?);
-        let mut writer = stream;
-
-        writer.write_all(HELLO_LINE.as_bytes()).ok()?;
-        writer.flush().ok()?;
-        let hello_line = read_bounded_line(&mut reader, MAX_HELLO_BYTES)?;
-        let hello_reply: serde_json::Value = serde_json::from_str(&hello_line).ok()?;
-        if hello_reply.get("kind").and_then(serde_json::Value::as_str) != Some("hello-ok") {
-            return None;
-        }
-
-        let req = format!("{{\"kind\":\"replay-telemetry\",\"since_seq\":{since_seq}}}\n");
-        writer.write_all(req.as_bytes()).ok()?;
-        writer.flush().ok()?;
-        let line = read_bounded_line(&mut reader, MAX_REPLY_BYTES)?;
-        let probe_latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let value: serde_json::Value = serde_json::from_str(&line).ok()?;
-        parse_telemetry_window(&value, since_seq, probe_latency_ms)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (socket, since_seq);
-        None
-    }
+    let req = format!("{{\"kind\":\"replay-telemetry\",\"since_seq\":{since_seq}}}\n");
+    let (value, latency) = probe_daemon(socket, &req, 4 * 1024 * 1024)?;
+    parse_telemetry_window(&value, since_seq, latency)
 }
 
 /// Both rings draw from the same sequence. Dropping even one unfamiliar
 /// action can inflate the served fraction, so accept only complete deltas.
-#[cfg(any(unix, test))]
 fn parse_telemetry_window(
     value: &serde_json::Value,
     since_seq: u64,
@@ -1603,6 +1623,7 @@ fn parse_telemetry_window(
         events_truncated,
         action_outcomes,
         scheduler_wait_us,
+        speculation: SpeculationCounters::from_snapshot(value),
     })
 }
 
@@ -1897,12 +1918,11 @@ fn run_one_arm(
                     ticks = ticks.saturating_add(1);
                     if ticks.is_multiple_of(5)
                         && let Some(socket) = rabs_socket
-                        && let Some(live_sample) = probe_daemon_status(socket)
                     {
-                        match &mut daemon_sample {
-                            Some(acc) => acc.merge(live_sample),
-                            None => daemon_sample = Some(live_sample),
-                        }
+                        // Missing samples cannot be repaired by a later
+                        // successful poll, even if the socket comes back.
+                        daemon_sample = daemon_sample
+                            .and_then(|sample| sample.merge(probe_daemon_status(socket)?));
                     }
 
                     let guard = stop_lock_ref
@@ -1933,9 +1953,7 @@ fn run_one_arm(
             let err = err_handle
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader panicked")));
-            let watched = watcher_handle
-                .join()
-                .unwrap_or((None, None, initial_daemon_status));
+            let watched = watcher_handle.join().unwrap_or_default();
             (out, err, wait_status, elapsed_ms, watched)
         });
 
@@ -2003,6 +2021,13 @@ fn run_one_arm(
         (None, _) => None,
     };
 
+    let speculation = daemon_status.as_ref().and_then(|sample| {
+        arm_speculation(
+            sample,
+            before_telemetry.as_ref()?,
+            after_telemetry.as_ref()?,
+        )
+    });
     let mut daemon_probe_latency_ms = daemon_status.map(|sample| sample.probe_latency_ms);
     if let Some(ref b) = before_telemetry {
         daemon_probe_latency_ms = Some(
@@ -2083,7 +2108,7 @@ fn run_one_arm(
         user_cpu_ms,
         sys_cpu_ms,
         peak_rss_kib,
-        daemon_status,
+        speculation,
     })
 }
 
@@ -2314,12 +2339,7 @@ fn run_pair_with_artifacts(
     let mut baseline_peak_rss_kib: Option<u64> = None;
     let mut candidate_peak_rss_kib: Option<u64> = None;
     let mut cpu_instrumented = true;
-    let mut daemon_socket_probed = false;
-    let mut daemon_available_all_probes = true;
-    let mut max_open_flights = 0_u64;
-    let mut max_prepared_queued = 0_u64;
-    let mut max_prepared_active = 0_u64;
-    let mut max_speculative_actions = 0_u64;
+    let mut speculation_samples = Vec::with_capacity(iterations);
     let mut scratch_dirs_reclaimed = 0_usize;
 
     for idx in 0..iterations {
@@ -2419,15 +2439,7 @@ fn run_pair_with_artifacts(
         if let Some(rss) = cand_arm.peak_rss_kib {
             candidate_peak_rss_kib = Some(candidate_peak_rss_kib.map_or(rss, |prev| prev.max(rss)));
         }
-        if let Some(sample) = cand_arm.daemon_status {
-            daemon_socket_probed = true;
-            daemon_available_all_probes &= sample.available;
-            max_open_flights = max_open_flights.max(sample.open_flights);
-            max_prepared_queued = max_prepared_queued.max(sample.prepared_queued);
-            max_prepared_active = max_prepared_active.max(sample.prepared_active);
-            max_speculative_actions =
-                max_speculative_actions.max(sample.speculative_actions_observed);
-        }
+        speculation_samples.push(cand_arm.speculation);
 
         let base_obs = base_arm.observation;
         let cand_obs = cand_arm.observation;
@@ -2604,20 +2616,12 @@ fn run_pair_with_artifacts(
             growth_permille,
             scratch_dirs_reclaimed,
         }),
-        speculation: if daemon_socket_probed {
-            MetricGroup::Measured(SpeculationMetrics {
-                daemon_socket_probed: true,
-                max_open_flights,
-                max_prepared_queued,
-                max_prepared_active,
-                speculative_actions_observed: max_speculative_actions,
-                daemon_available_all_probes,
-            })
-        } else {
+        speculation: aggregate_speculation(&speculation_samples).map_or(
             MetricGroup::NotInstrumented {
-                needs: "live rabsd Unix socket (--rabs-socket) responding to status/speculation-status",
-            }
-        },
+                needs: "complete status samples and monotonic speculation_provenance_v1 counters from the same rabsd instance per candidate arm",
+            },
+            MetricGroup::Measured,
+        ),
     };
 
     let b008 = BenchmarkReport::from_session_with_telemetry(&session, telemetry);
@@ -3153,6 +3157,124 @@ mod tests {
     }
 
     #[test]
+    fn speculation_counts_only_terminal_work_inside_each_candidate_window() {
+        use serde_json::json;
+        let status = |id: &str, open, queued, active, available| {
+            parse_daemon_status(
+                &json!({
+                    "v":1, "kind":"coord-status", "available":available, "open_flights":open,
+                    "replay_telemetry":{"daemon_instance_id":id},
+                    "prepared_jobs":{"available":true, "queued":queued, "active":active}
+                }),
+                1,
+            )
+            .unwrap()
+        };
+        let snapshot = |id: &str, seq: u64, completed: u64, cancelled: u64| {
+            parse_telemetry_window(
+                &json!({
+                    "kind":"replay-telemetry", "v":1, "daemon_instance_id":id,
+                    "since_seq":seq, "seq":seq, "events_truncated":false,
+                    "scheduler_wait_events":[], "action_events":[],
+                    "speculation_provenance_v1":{
+                        "saved_completed":completed, "wasted_cancelled":cancelled,
+                        "admissions_refused":1000
+                    }
+                }),
+                seq,
+                2,
+            )
+            .unwrap()
+        };
+        let initial = status("one", 4, 1, 2, true);
+        assert!(
+            initial
+                .clone()
+                .merge(status("two", 1, 2, 1, true))
+                .is_none()
+        );
+        let peak = initial.merge(status("one", 1, 4, 3, true)).unwrap();
+        let before = snapshot("one", 10, 41, 5);
+        let after = snapshot("one", 20, 43, 6);
+        let first = arm_speculation(&peak, &before, &after).unwrap();
+        assert_eq!(first.speculative_actions_observed, 3);
+        assert_eq!(first.max_open_flights, 4);
+        assert_eq!(first.max_prepared_queued, 4);
+        let second = arm_speculation(
+            &status("one", 2, 0, 7, false),
+            &snapshot("one", 25, 100, 8),
+            &snapshot("one", 26, 100, 10),
+        );
+        let total = aggregate_speculation(&[Some(first.clone()), second]).unwrap();
+        assert_eq!(total.speculative_actions_observed, 5);
+        assert_eq!(total.max_prepared_active, 7);
+        assert_eq!(total.max_open_flights, 4);
+        assert!(!total.daemon_available_all_probes);
+        assert!(aggregate_speculation(&[None, Some(first.clone())]).is_none());
+        assert!(aggregate_speculation(&[Some(first), None]).is_none());
+
+        for invalid in [
+            snapshot("two", 20, 43, 6),
+            snapshot("one", 9, 43, 6),
+            snapshot("one", 20, 40, 100),
+            snapshot("one", 20, 100, 4),
+            snapshot("one", 20, u64::MAX, u64::MAX),
+            DaemonTelemetrySnapshot {
+                speculation: None,
+                ..after.clone()
+            },
+        ] {
+            assert!(arm_speculation(&peak, &before, &invalid).is_none());
+        }
+        assert!(arm_speculation(&status("two", 1, 2, 3, true), &before, &after).is_none());
+    }
+
+    #[test]
+    fn absent_or_failed_probes_cannot_prove_zero_speculation() {
+        use serde_json::json;
+        let window = json!({
+            "kind":"replay-telemetry", "v":1, "daemon_instance_id":"old",
+            "since_seq":1, "seq":2, "events_truncated":false,
+            "scheduler_wait_events":[{"seq":2, "wait_us":23}], "action_events":[]
+        });
+        for missing in [
+            None,
+            Some(json!(null)),
+            Some(json!({"saved_completed":1})),
+            Some(json!({"saved_completed":-1, "wasted_cancelled":0})),
+            Some(json!({"saved_completed":1, "wasted_cancelled":"0"})),
+        ] {
+            let mut raw = window.clone();
+            if let Some(value) = missing {
+                raw["speculation_provenance_v1"] = value;
+            }
+            let observed = parse_telemetry_window(&raw, 1, 1).unwrap();
+            assert!(observed.speculation.is_none());
+            assert_eq!(observed.scheduler_wait_us, [23]);
+        }
+        let status = json!({
+            "v":1, "kind":"coord-status", "available":true, "open_flights":1,
+            "replay_telemetry":{"daemon_instance_id":"old"}, "prepared_jobs":null
+        });
+        assert_eq!(parse_daemon_status(&status, 1).unwrap().prepared_active, 0);
+        for (field, invalid) in [
+            ("v", json!(99)),
+            ("available", json!(0)),
+            ("open_flights", json!(-1)),
+            ("replay_telemetry", json!({"daemon_instance_id":""})),
+            (
+                "prepared_jobs",
+                json!({"available":false,"active":0,"queued":0}),
+            ),
+            ("prepared_jobs", json!({"available":true,"active":0})),
+        ] {
+            let mut raw = status.clone();
+            raw[field] = invalid;
+            assert!(parse_daemon_status(&raw, 1).is_none(), "{field}");
+        }
+    }
+
+    #[test]
     fn telemetry_requires_both_rings_to_cover_the_requested_window() {
         use serde_json::json;
         let window = json!({
@@ -3242,10 +3364,10 @@ mod tests {
                             "{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n"
                         }
                         Some("status") => {
-                            "{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":0}\n"
+                            "{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":0,\"prepared_jobs\":null,\"replay_telemetry\":{\"daemon_instance_id\":\"stale-1\"}}\n"
                         }
                         Some("speculation-status") => {
-                            "{\"kind\":\"speculation-status\",\"runs_count\":0,\"watched_workspaces\":0}\n"
+                            "{\"kind\":\"speculation-status\",\"runs_count\":37,\"watched_workspaces\":0}\n"
                         }
                         // Stale counter: seq stays stuck at 99 before and after the arm!
                         Some("replay-telemetry") => {
@@ -3254,6 +3376,7 @@ mod tests {
                                 serde_json::json!({
                                     "v":1, "kind":"replay-telemetry", "daemon_instance_id":"stale-1",
                                     "since_seq":req["since_seq"], "seq":99, "events_truncated":false,
+                                    "speculation_provenance_v1":{"saved_completed":27,"wasted_cancelled":3},
                                     "action_events":[], "scheduler_wait_events":[]
                                 })
                             );
@@ -3313,6 +3436,8 @@ mod tests {
         // Probe RTT and spawn overhead ARE still measured separately!
         assert_eq!(b008["spawn_overhead"]["samples"], 1);
         assert_eq!(b008["daemon_probe_latency"]["samples"], 1);
+        // All 37 recorded runs, including seven refusals, predate this arm.
+        assert_eq!(b008["speculation"]["speculative_actions_observed"], 0);
     }
 
     #[test]
@@ -3395,19 +3520,13 @@ mod tests {
             let status_req: serde_json::Value = serde_json::from_str(&line).unwrap();
             assert_eq!(status_req["kind"], "status");
             writer
-                .write_all(b"{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":3,\"prepared_jobs\":{\"available\":true,\"active\":2,\"queued\":5}}\n")
+                .write_all(b"{\"v\":1,\"kind\":\"coord-status\",\"available\":true,\"open_flights\":3,\"prepared_jobs\":{\"available\":true,\"active\":2,\"queued\":5},\"replay_telemetry\":{\"daemon_instance_id\":\"probe-1\"}}\n")
                 .unwrap();
             writer.flush().unwrap();
 
-            // 3. speculation-status -> speculation-status
+            // Polling capacity must not fetch the daemon's full speculation history.
             line.clear();
-            reader.read_line(&mut line).unwrap();
-            let spec_req: serde_json::Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(spec_req["kind"], "speculation-status");
-            writer
-                .write_all(b"{\"kind\":\"speculation-status\",\"runs_count\":7,\"watched_workspaces\":1}\n")
-                .unwrap();
-            writer.flush().unwrap();
+            assert_eq!(reader.read_line(&mut line).unwrap(), 0);
         });
 
         let sample =
@@ -3417,7 +3536,7 @@ mod tests {
         assert_eq!(sample.open_flights, 3);
         assert_eq!(sample.prepared_active, 2);
         assert_eq!(sample.prepared_queued, 5);
-        assert_eq!(sample.speculative_actions_observed, 7);
+        assert_eq!(sample.daemon_instance_id, "probe-1");
 
         // Negative: a refusal reply to `status` must return None (never fabricate zeros).
         let refusal_sock = sock_dir.join("refusal.sock");
@@ -3444,7 +3563,57 @@ mod tests {
             "daemon refusal must never be parsed as a valid coord-status sample"
         );
         refusal_server.join().unwrap();
+
+        for (index, hello) in [
+            r#"{"kind":"hello-ok","transport":99,"application":1}"#,
+            r#"{"kind":"hello-ok","transport":1,"application":2}"#,
+            r#"{"kind":"hello-ok"}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = sock_dir.join(format!("version-{index}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let peer = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(&line).unwrap()["kind"],
+                        "hello"
+                    );
+                    writeln!(reader.get_mut(), "{hello}").unwrap();
+                    line.clear();
+                    assert_eq!(reader.read_line(&mut line).unwrap(), 0, "{line}");
+                }
+            });
+            let status = probe_daemon_status(&path);
+            let telemetry = probe_daemon_replay_telemetry(&path, u64::MAX);
+            peer.join().unwrap();
+            assert!(status.is_none() && telemetry.is_none());
+        }
         let _ = fs::remove_dir_all(&sock_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_frame_limit_counts_newline_and_buffered_data_obeys_deadline() {
+        use std::os::unix::net::UnixStream;
+        let (mut peer, stream) = UnixStream::pair().unwrap();
+        peer.write_all(b"123\n456\n").unwrap();
+        let mut reader = BufReader::new(stream);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            read_bounded_line(&mut reader, 4, deadline).as_deref(),
+            Some("123")
+        );
+        assert!(read_bounded_line(&mut reader, 4, Instant::now()).is_none());
+        assert!(read_bounded_line(&mut reader, 3, deadline).is_none());
     }
 
     #[test]

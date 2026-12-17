@@ -841,10 +841,20 @@ async fn handle_connection(
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0);
                 let tel = Arc::clone(&replay_telemetry);
-                match limits
-                    .control
-                    .spawn(move || tel.snapshot_json(since_seq).to_string())
-                {
+                let subscriber = coord.clone();
+                match limits.control.spawn(move || {
+                    // This fixed-size snapshot is independent of the action
+                    // rings. Reading it never creates an event. Old readers
+                    // ignore the extension and missing evidence stays absent.
+                    let mut snapshot = tel.snapshot_json(since_seq);
+                    if let Ok(counts) = subscriber.speculation_provenance() {
+                        snapshot["speculation_provenance_v1"] = serde_json::json!({
+                            "saved_completed": counts.saved_completed,
+                            "wasted_cancelled": counts.wasted_cancelled,
+                        });
+                    }
+                    snapshot.to_string()
+                }) {
                     Ok(mut work) => work
                         .wait()
                         .await
