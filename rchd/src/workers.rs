@@ -4725,10 +4725,13 @@ pub async fn handle_worker_enable(
                 active_slots: None,
                 expires_unix_ms: None,
             };
-            let known_disable = durable
-                .as_ref()
-                .is_some_and(|store| store.effective_disable(worker_id.as_str()).is_some());
-            if historical_slots.is_none() && !known_disable {
+            // A restricted worker can leave inventory without ever having
+            // owned a build. Enable must still clear its durable routing.
+            let known_intent = durable.as_ref().is_some_and(|store| {
+                store.pinned_only(worker_id.as_str())
+                    || store.effective_disable(worker_id.as_str()).is_some()
+            });
+            if historical_slots.is_none() && !known_intent {
                 return response;
             }
             response.active_slots = Some(historical_slots.unwrap_or(0));
@@ -4939,10 +4942,11 @@ pub async fn handle_worker_disable(
                 active_slots: None,
                 expires_unix_ms: None,
             };
-            let known_disable = durable
-                .as_ref()
-                .is_some_and(|store| store.effective_disable(worker_id.as_str()).is_some());
-            if historical_slots.is_none() && !known_disable {
+            let known_intent = durable.as_ref().is_some_and(|store| {
+                store.pinned_only(worker_id.as_str())
+                    || store.effective_disable(worker_id.as_str()).is_some()
+            });
+            if historical_slots.is_none() && !known_intent {
                 return response;
             }
             if for_secs.is_some()
@@ -9174,6 +9178,37 @@ mod tests {
         assert_eq!(enabled.active_slots, Some(0));
         assert!(pool.is_empty());
         assert!(AdminDisableStore::try_load(&path).unwrap().all().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_only_removed_before_first_build_can_be_enabled_or_disabled() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("admin.json");
+        let mut persisted = AdminDisableStore::with_path(&path);
+        persisted.set_pinned_only("clear", true).unwrap();
+        persisted.set_pinned_only("replace", true).unwrap();
+        let store = Arc::new(Mutex::new(AdminDisableStore::try_load(&path).unwrap()));
+        let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+        let mut context = crate::test_daemon_context(pool.clone());
+        context.admin_disable_store = Some(store);
+        let enabled = handle_worker_enable(&context, &WorkerId::new("clear")).await;
+        assert_eq!(enabled.status, "ok");
+        let after_enable = AdminDisableStore::try_load(&path).unwrap();
+        assert!(!after_enable.pinned_only("clear"));
+        assert!(after_enable.pinned_only("replace"));
+        let disabled =
+            handle_worker_disable(&context, &WorkerId::new("replace"), None, false, None).await;
+        assert_eq!(disabled.status, "ok");
+        let after_disable = AdminDisableStore::try_load(&path).unwrap();
+        assert!(!after_disable.pinned_only("replace"));
+        assert!(after_disable.effective_disable("replace").is_some());
+        assert!(pool.is_empty());
+        let file: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(file["schema_version"], 1);
     }
 
     #[tokio::test]
