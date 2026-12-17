@@ -235,6 +235,38 @@ pub struct PathObservation {
     pub duration_ms: u64,
 }
 
+struct StreamSummary {
+    digest: u64,
+    bytes: u64,
+}
+
+/// Compare every byte, including binary output and unterminated lines.
+/// Only the paired benchmark needs to observe diagnostics as bytes arrive.
+fn read_replay_stream(
+    mut reader: impl std::io::Read,
+    mut observe: impl FnMut(&[u8]),
+) -> std::io::Result<StreamSummary> {
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut hash = rabs_protocol::redaction::CorrelationHash::default();
+    let mut bytes = 0_u64;
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buffer[..count];
+        observe(chunk);
+        hash.update(chunk);
+        bytes = bytes.saturating_add(count as u64);
+    }
+    Ok(StreamSummary {
+        digest: hash.finish(),
+        bytes,
+    })
+}
+
 /// One execution path the runner can drive. The stock path and every
 /// RABS candidate implement exactly this.
 pub trait ExecutionPath {

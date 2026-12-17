@@ -25,7 +25,7 @@
 //! with byte-identical results is the goal state.
 
 use rabs_protocol::invocation_record::NormalizedOutcome;
-use rabs_protocol::redaction::correlation_hash;
+use std::process::{Command, ExitStatus, Stdio};
 
 use crate::{
     Availability, ExecutionPath, PathObservation, ReplayCommand, ReplayInput, SessionReport,
@@ -66,6 +66,32 @@ pub trait ShadowServingBackend {
     fn served_observation(&mut self, invocation: &ReplayCommand) -> Option<CachedObservation>;
 }
 
+fn stream_command(command: &mut Command) -> std::io::Result<(ExitStatus, u64, u64)> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Drain both pipes concurrently. A child filling stderr before it
+    // closes stdout would otherwise block both sides indefinitely.
+    let streams = match (child.stdout.take(), child.stderr.take()) {
+        (Some(stdout), Some(stderr)) => std::thread::Builder::new()
+            .spawn(move || crate::read_replay_stream(stderr, |_| {}))
+            .and_then(move |reader| {
+                let out = crate::read_replay_stream(stdout, |_| {});
+                let err = reader
+                    .join()
+                    .map_err(|_| std::io::Error::other("stderr reader panicked"))?;
+                Ok((out?.digest, err?.digest))
+            }),
+        _ => Err(std::io::Error::other("missing replay output pipe")),
+    };
+    // Always reap the child, including on a failed reader or thread start.
+    let status = child.wait()?;
+    let (stdout, stderr) = streams?;
+    Ok((status, stdout, stderr))
+}
+
 /// Execute the invocation in the recorded working directory, shared
 /// by the stock path and every private-execution fallback so stock and
 /// candidates observe under identical mechanics.
@@ -83,31 +109,31 @@ pub(crate) fn really_execute(path_name: &str, invocation: &ReplayCommand) -> Pat
             command
         }
     };
-    let output = command.current_dir(&invocation.cwd).output();
+    let output = stream_command(command.current_dir(&invocation.cwd));
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match output {
         // A legacy shell cannot distinguish an inaccessible/missing tool
         // from a program that itself exited 126/127. A direct spawn can.
-        Ok(output)
+        Ok((status, stdout_digest, stderr_digest))
             if !matches!(&invocation.input, ReplayInput::LegacyShell(_))
-                || !matches!(output.status.code(), Some(126 | 127)) =>
+                || !matches!(status.code(), Some(126 | 127)) =>
         {
             #[cfg(unix)]
             let outcome = {
                 use std::os::unix::process::ExitStatusExt;
-                output.status.code().map_or_else(
-                    || NormalizedOutcome::Signaled(output.status.signal().unwrap_or(0)),
+                status.code().map_or_else(
+                    || NormalizedOutcome::Signaled(status.signal().unwrap_or(0)),
                     NormalizedOutcome::Exited,
                 )
             };
             #[cfg(not(unix))]
-            let outcome = NormalizedOutcome::Exited(output.status.code().unwrap_or(-1));
+            let outcome = NormalizedOutcome::Exited(status.code().unwrap_or(-1));
             PathObservation {
                 path_name: path_name.to_owned(),
                 availability: Availability::Executed,
                 outcome: Some(outcome),
-                stdout_digest: correlation_hash(&output.stdout),
-                stderr_digest: correlation_hash(&output.stderr),
+                stdout_digest,
+                stderr_digest,
                 duration_ms,
             }
         }
@@ -217,6 +243,7 @@ pub fn run_shadow_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rabs_protocol::redaction::correlation_hash;
     use std::collections::HashMap;
 
     fn corpus_line(command: &str, code: i32) -> String {

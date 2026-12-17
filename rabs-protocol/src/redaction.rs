@@ -191,6 +191,33 @@ pub fn bounded_excerpt(text: &str, max_chars: usize) -> String {
     format!("{cut}{TRUNCATED}")
 }
 
+/// Incremental FNV-1a state for the same non-authoritative comparisons as
+/// [`correlation_hash`]. Chunk boundaries carry no meaning.
+#[derive(Debug)]
+pub struct CorrelationHash(u64);
+
+impl Default for CorrelationHash {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl CorrelationHash {
+    /// Append raw bytes, including any separators belonging to the input.
+    pub fn update(&mut self, bytes: &[u8]) {
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    /// Return the correlation value for the entire input.
+    #[must_use]
+    pub fn finish(self) -> u64 {
+        self.0
+    }
+}
+
 /// FNV-1a correlation hash for values that cannot be logged raw.
 ///
 /// NOT cryptographic, NOT for secrets with small search spaces, NOT an
@@ -198,14 +225,9 @@ pub fn bounded_excerpt(text: &str, max_chars: usize) -> String {
 /// so two receipts can say "same unloggable value" without carrying it.
 #[must_use]
 pub fn correlation_hash(bytes: &[u8]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = FNV_OFFSET;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
+    let mut hash = CorrelationHash::default();
+    hash.update(bytes);
+    hash.finish()
 }
 
 #[cfg(test)]
@@ -325,7 +347,20 @@ mod tests {
 
     #[test]
     fn correlation_hash_is_stable_and_discriminating() {
-        assert_eq!(correlation_hash(b"abc"), correlation_hash(b"abc"));
+        for (input, expected) in [
+            (&b""[..], 0xcbf2_9ce4_8422_2325),
+            (b"abc", 0xe71f_a219_0541_574b),
+            (b"\0\xff\x01\x80\n", 0x8fac_6aa0_d68a_9919),
+        ] {
+            assert_eq!(correlation_hash(input), expected);
+            for split in 0..=input.len() {
+                let mut hash = CorrelationHash::default();
+                hash.update(&input[..split]);
+                hash.update(&[]);
+                hash.update(&input[split..]);
+                assert_eq!(hash.finish(), expected);
+            }
+        }
         assert_ne!(correlation_hash(b"abc"), correlation_hash(b"abd"));
     }
 }
