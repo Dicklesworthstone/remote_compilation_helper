@@ -178,8 +178,16 @@ fn missing_ssh_fails_verify_deploy_and_canary_in_every_output_mode() {
                 assert_eq!(data["status"], expected);
                 if expected == "Failed" {
                     assert_eq!(data["failed_workers"], serde_json::json!(["w1", "w2"]));
-                    assert_eq!(data["failed"], 2);
-                    assert_eq!(data["deployed"], 0);
+                    // toon_rust decodes every number as f64; JSON must stay an integer.
+                    let count = |field: &str| match format {
+                        "toon" => data[field]
+                            .as_f64()
+                            .filter(|value| value.fract() == 0.0 && *value >= 0.0)
+                            .map(|value| value as u64),
+                        _ => data[field].as_u64(),
+                    };
+                    assert_eq!(count("failed"), Some(2), "{format}");
+                    assert_eq!(count("deployed"), Some(0), "{format}");
                 } else {
                     assert!(data["reason"].as_str().unwrap().contains("w1"));
                 }
