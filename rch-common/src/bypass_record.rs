@@ -38,7 +38,7 @@
 //! map; it never stores raw command lines or secrets. `last_diagnostic` is
 //! truncated to [`MAX_DIAGNOSTIC_CHARS`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -837,9 +837,13 @@ impl AdminDisableRecord {
 struct AdminDisableFile {
     schema_version: u32,
     records: Vec<AdminDisableRecord>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pinned_only: BTreeSet<String>,
 }
 
-const ADMIN_DISABLE_SCHEMA_VERSION: u32 = 1;
+// Keep writing v1 for ordinary fleets. An older daemon must refuse v2
+// instead of silently resuming automatic placement on a restricted worker.
+const PINNED_DRAIN_SCHEMA_VERSION: u32 = 2;
 
 /// Resolve the default store path: `${RCH_STATE_HOME}/admin_disables.json`,
 /// beside [`default_bypass_record_path`]'s `bypass_records.json`.
@@ -982,6 +986,10 @@ impl AdminNetworkPermit {
 pub struct AdminDisableStore {
     path: PathBuf,
     records: BTreeMap<String, AdminDisableRecord>,
+    pinned_only: BTreeSet<String>,
+    /// An unsuccessful save can have renamed the document. Force the next
+    /// routing or enable request to publish even if memory already matches.
+    routing_uncertain: bool,
     /// Runtime generations survive worker removal/re-add; startup reconstructs
     /// permission from durable records before automatic recovery can begin.
     network_intent: BTreeMap<String, watch::Sender<AdminNetworkIntent>>,
@@ -994,6 +1002,8 @@ impl AdminDisableStore {
         Self {
             path: path.into(),
             records: BTreeMap::new(),
+            pinned_only: BTreeSet::new(),
+            routing_uncertain: false,
             network_intent: BTreeMap::new(),
         }
     }
@@ -1026,20 +1036,27 @@ impl AdminDisableStore {
                 ),
             )
         })?;
-        if file.schema_version != ADMIN_DISABLE_SCHEMA_VERSION {
+        let expected = if file.pinned_only.is_empty() {
+            1
+        } else {
+            PINNED_DRAIN_SCHEMA_VERSION
+        };
+        if file.schema_version != expected || file.pinned_only.iter().any(|id| id.trim().is_empty())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "unsupported administrative disable schema {} in {} (expected {})",
                     file.schema_version,
                     path.display(),
-                    ADMIN_DISABLE_SCHEMA_VERSION,
+                    expected,
                 ),
             ));
         }
         let mut records = BTreeMap::new();
         for record in file.records {
             if record.worker_id.trim().is_empty()
+                || file.pinned_only.contains(&record.worker_id)
                 || record
                     .expires_unix_ms
                     .is_some_and(|deadline| deadline <= record.disabled_unix_ms)
@@ -1057,6 +1074,8 @@ impl AdminDisableStore {
         Ok(Self {
             path,
             records,
+            pinned_only: file.pinned_only,
+            routing_uncertain: false,
             network_intent: BTreeMap::new(),
         })
     }
@@ -1065,6 +1084,36 @@ impl AdminDisableStore {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// A restricted worker still needs its health and disk probes.
+    #[must_use]
+    pub fn pinned_only(&self, worker_id: &str) -> bool {
+        self.pinned_only.contains(worker_id)
+    }
+
+    /// Change routing without granting network access or lifting a disable.
+    pub fn set_pinned_only(&mut self, worker_id: &str, enabled: bool) -> std::io::Result<()> {
+        if worker_id.trim().is_empty() || (enabled && self.effective_disable(worker_id).is_some()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "pinned-only drain requires an enabled worker",
+            ));
+        }
+        if self.pinned_only(worker_id) == enabled && !self.routing_uncertain {
+            return Ok(());
+        }
+        let mut proposed = self.pinned_only.clone();
+        if enabled {
+            proposed.insert(worker_id.to_owned());
+        } else {
+            proposed.remove(worker_id);
+        }
+        self.routing_uncertain = true;
+        self.persist(&self.records, &proposed)?;
+        self.routing_uncertain = false;
+        self.pinned_only = proposed;
+        Ok(())
     }
 
     /// The last successfully persisted record for a worker, if disabled.
@@ -1149,9 +1198,13 @@ impl AdminDisableStore {
         // the live worker disabled on that error; background owned-work SSH
         // must obey the same intent, including for absent/retired endpoints.
         self.publish_network_intent(&record.worker_id, Some(record.clone()));
+        let mut pinned_only = self.pinned_only.clone();
+        pinned_only.remove(&record.worker_id);
         let mut proposed = self.records.clone();
         proposed.insert(record.worker_id.clone(), record);
-        self.persist(&proposed)?;
+        self.persist(&proposed, &pinned_only)?;
+        self.routing_uncertain = false;
+        self.pinned_only = pinned_only;
         self.records = proposed;
         Ok(())
     }
@@ -1163,10 +1216,19 @@ impl AdminDisableStore {
         // A failed disable may have completed its rename before directory
         // sync failed. Even a volatile-only intent therefore needs a durable
         // clear before enable can be acknowledged or live traffic restored.
-        if removed.is_some() || self.effective_disable(worker_id).is_some() {
+        if removed.is_some()
+            || self.effective_disable(worker_id).is_some()
+            || self.pinned_only(worker_id)
+            || self.routing_uncertain
+        {
             let mut proposed = self.records.clone();
             proposed.remove(worker_id);
-            self.persist(&proposed)?;
+            let mut pinned_only = self.pinned_only.clone();
+            pinned_only.remove(worker_id);
+            self.routing_uncertain = true;
+            self.persist(&proposed, &pinned_only)?;
+            self.routing_uncertain = false;
+            self.pinned_only = pinned_only;
             self.records = proposed;
         }
         self.publish_network_intent(worker_id, None);
@@ -1176,7 +1238,11 @@ impl AdminDisableStore {
     /// Persist a proposed state before publishing it in memory. A failed
     /// enable must retain the record so a repeated request cannot skip I/O and
     /// accidentally authorize the worker after an earlier failed write.
-    fn persist(&self, records: &BTreeMap<String, AdminDisableRecord>) -> std::io::Result<()> {
+    fn persist(
+        &self,
+        records: &BTreeMap<String, AdminDisableRecord>,
+        pinned_only: &BTreeSet<String>,
+    ) -> std::io::Result<()> {
         let parent = self
             .path
             .parent()
@@ -1184,8 +1250,13 @@ impl AdminDisableStore {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let doc = AdminDisableFile {
-            schema_version: ADMIN_DISABLE_SCHEMA_VERSION,
+            schema_version: if pinned_only.is_empty() {
+                1
+            } else {
+                PINNED_DRAIN_SCHEMA_VERSION
+            },
             records: records.values().cloned().collect(),
+            pinned_only: pinned_only.clone(),
         };
         let body = serde_json::to_vec_pretty(&doc)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2031,6 +2102,55 @@ mod tests {
             migrate_disabled_worker(&deliberate, TS),
             DisabledMigration::KeepDisabled { .. }
         ));
+    }
+
+    #[test]
+    fn pinned_only_failed_publish_requires_a_durable_clear() {
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let unavailable = dir.path().join("unavailable");
+        std::fs::write(&unavailable, "not a directory").unwrap();
+        let mut store = AdminDisableStore::with_path(unavailable.join("admin_disables.json"));
+        assert!(store.set_pinned_only("worker", true).is_err());
+        assert!(!store.pinned_only("worker"));
+        assert!(store.remove("worker").is_err());
+        assert!(store.set_pinned_only("worker", false).is_err());
+    }
+
+    #[test]
+    fn pinned_only_drain_yields_to_disable_and_writes_legacy_schema_after_enable() {
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("admin_disables.json");
+        let mut store = AdminDisableStore::with_path(&path);
+        store.set_pinned_only("measure", true).unwrap();
+        store.set_pinned_only("second", true).unwrap();
+        let document =
+            || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document()["schema_version"], 2);
+        assert!(store.effective_disable("measure").is_none());
+        store
+            .upsert(AdminDisableRecord {
+                worker_id: "measure".into(),
+                reason: Some("maintenance".into()),
+                disabled_unix_ms: 10,
+                expires_unix_ms: None,
+            })
+            .unwrap();
+        let mut restored = AdminDisableStore::load(&path);
+        assert!(!restored.pinned_only("measure"));
+        assert!(restored.pinned_only("second"));
+        assert!(restored.set_pinned_only("measure", true).is_err());
+        restored.remove("second").unwrap();
+        assert_eq!(document()["schema_version"], 1);
+        assert!(document().get("pinned_only").is_none());
+        let enabled = AdminDisableStore::load(&path);
+        assert!(!enabled.pinned_only("second"));
+        assert!(enabled.effective_disable("measure").is_some());
     }
 
     #[test]

@@ -124,6 +124,11 @@ impl<'a> ExecutionRequirements<'a> {
         self.request.required_runtime
     }
 
+    /// Affinity and multi-worker routing lists are not single-worker pins.
+    pub(crate) fn pins(&self, id: &rch_common::WorkerId) -> bool {
+        self.request.preferred_workers.as_slice() == std::slice::from_ref(id)
+    }
+
     /// A missing default Rust toolchain does not rule out an installed pin.
     /// Use the same resolved toolchains as execution preflight, and require
     /// Cargo and rustc evidence from one installed owner. Inventory only lets

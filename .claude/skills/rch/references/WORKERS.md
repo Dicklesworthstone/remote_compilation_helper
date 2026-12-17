@@ -86,12 +86,15 @@ State model (operator-visible):
 - `HEALTHY`: accepting jobs
 - `DRAINING`: finishing active jobs, no new jobs
 - `DRAINED`: idle and not accepting jobs
-
-A drain refuses new jobs that name the worker too (`RCH_WORKER=<worker>`):
-they are refused with `RCH-I001`, not queued. "Drain, then run one pinned job
-on it" therefore cannot work; enable the worker before a job that must land
-on it.
+- `PINNED_ONLY` accepts a job naming just this worker, subject to normal checks
 - `DISABLED`: explicitly offline from scheduler (**admin-disabled**; never probed)
+
+An ordinary drain refuses even a job that names the worker with `RCH-I001`.
+For timing runs, use `rch workers drain <worker> --allow-pinned` on an
+enabled worker. After existing jobs finish, run `rch exec --worker <worker> -- cargo test`.
+Use `rch workers enable <worker>` to resume automatic placement. Clear all
+pinned-only drains before downgrading to a daemon that reads only v1
+administrative state.
 
 Daemon-side lifecycle on top of that:
 

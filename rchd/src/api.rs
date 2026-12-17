@@ -227,6 +227,7 @@ enum ApiRequest {
     /// Drain a worker (stop sending new jobs, let existing jobs complete).
     WorkerDrain {
         worker_id: WorkerId,
+        allow_pinned: bool,
     },
     /// Enable a previously disabled/draining worker.
     WorkerEnable {
@@ -1454,15 +1455,23 @@ async fn handle_connection_with_metrics(
             };
             (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::WorkerDrain { worker_id }) => {
+        Ok(ApiRequest::WorkerDrain {
+            worker_id,
+            allow_pinned,
+        }) => {
             metrics::inc_requests("worker-drain");
-            let response = handle_worker_drain(&ctx, &worker_id).await;
+            let response = handle_worker_drain(&ctx, &worker_id, allow_pinned).await;
             if response.status == "ok" {
                 ctx.repo_convergence
                     .invalidate_worker(&worker_id, "worker_drained")
                     .await;
             }
-            log_worker_admin_action("drain", &worker_id, &response.status, peer_pid).await;
+            let action = if allow_pinned {
+                "drain-pinned"
+            } else {
+                "drain"
+            };
+            log_worker_admin_action(action, &worker_id, &response.status, peer_pid).await;
             (serde_json::to_string(&response)?, "application/json")
         }
         Ok(ApiRequest::WorkerEnable { worker_id }) => {
@@ -2368,9 +2377,10 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             let action = parts[1];
 
             match action {
-                "drain" => {
+                "drain" | "drain-pinned" => {
                     return Ok(ApiRequest::WorkerDrain {
                         worker_id: WorkerId::new(worker_id),
+                        allow_pinned: action == "drain-pinned",
                     });
                 }
                 "enable" => {
@@ -6827,6 +6837,7 @@ impl PoolCapacity {
         let pressure = worker.pressure_assessment().await;
         let network_allowed = worker.background_network_allowed().await;
         if network_allowed
+            && !worker.pinned_only()
             && total_slots > used_slots
             && matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
             && pressure.state != crate::disk_pressure::PressureState::Critical
@@ -7368,7 +7379,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             &capabilities,
         );
         // Count healthy workers
-        if status == WorkerStatus::Healthy && network_allowed {
+        if status == WorkerStatus::Healthy && network_allowed && !worker.pinned_only() {
             workers_healthy += 1;
         }
 
@@ -7376,6 +7387,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
 
         // Build worker status info
         let status_str = match status {
+            WorkerStatus::Healthy | WorkerStatus::Degraded if worker.pinned_only() => "pinned_only",
             WorkerStatus::Healthy => "healthy",
             WorkerStatus::Degraded => "degraded",
             WorkerStatus::Unreachable => "unreachable",
@@ -17608,7 +17620,11 @@ mod tests {
         let _guard = test_guard!();
         let req = parse_request("POST /workers/css/drain").unwrap();
         match req {
-            ApiRequest::WorkerDrain { worker_id } => {
+            ApiRequest::WorkerDrain {
+                worker_id,
+                allow_pinned,
+            } => {
+                assert!(!allow_pinned);
                 assert_eq!(worker_id.as_str(), "css");
             }
             _ => assert!(false, "expected worker drain request"),
@@ -18185,11 +18201,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pinned_only_drain_preserves_admission_checks_restart_and_strict_drain() {
+        use rch_common::bypass_record::AdminDisableStore;
+        let _guard = test_guard!();
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("admin_disables.json");
+        let id = WorkerId::new("timing");
+        let start = || async {
+            let store = Arc::new(tokio::sync::Mutex::new(
+                AdminDisableStore::try_load(&path).unwrap(),
+            ));
+            let pool = WorkerPool::new().with_admin_disable_store(store.clone());
+            pool.add_worker(make_test_worker("timing", 8)).await;
+            set_test_build_disk(&pool, "timing", 100.0).await;
+            let mut ctx = make_test_context(pool);
+            ctx.admin_disable_store = Some(store);
+            ctx
+        };
+        let ctx = start().await;
+        let worker = ctx.pool.get(&id).await.unwrap();
+        let selected = worker.endpoint_snapshot().await;
+        let ApiRequest::SelectWorker { request, .. } = parse_request(
+            "GET /select-worker?project=timing-run&command=cargo%20test%20--workspace&cores=1&runtime=none"
+        ).unwrap() else { panic!("ordinary placement") };
+        assert!(
+            handle_select_worker_dry_run(&ctx, &request)
+                .await
+                .worker
+                .is_some()
+        );
+        let response = send_socket_request(&ctx, "POST /workers/timing/drain-pinned\n").await;
+        assert_eq!(response["new_status"], "pinned_only");
+        assert!(!worker.reserve_slots(1).await);
+        assert!(
+            worker
+                .reserve_slots_for_endpoint(
+                    1,
+                    &selected,
+                    &crate::admission::ExecutionRequirements::new(&request)
+                )
+                .await
+                .is_none()
+        );
+        assert_eq!(worker.used_slots(), 0);
+        assert!(
+            handle_select_worker_dry_run(&ctx, &request)
+                .await
+                .worker
+                .is_none()
+        );
+        drop(ctx);
+        let ctx = start().await;
+        let status = send_socket_request(&ctx, "GET /status\n").await;
+        assert_eq!(status["workers"][0]["status"], "pinned_only");
+        assert!(
+            handle_select_worker_dry_run(&ctx, &request)
+                .await
+                .worker
+                .is_none()
+        );
+        let mut pinned = request.clone();
+        pinned.preferred_workers = vec![id.clone(), WorkerId::new("other")];
+        assert!(
+            handle_select_worker_dry_run(&ctx, &pinned)
+                .await
+                .worker
+                .is_none()
+        );
+        pinned.preferred_workers = vec![id.clone()];
+        set_test_build_disk(&ctx.pool, "timing", 32.0).await;
+        assert!(
+            handle_select_worker_dry_run(&ctx, &pinned)
+                .await
+                .worker
+                .is_none()
+        );
+        set_test_build_disk(&ctx.pool, "timing", 100.0).await;
+        let admitted = handle_select_worker_with_wrapper(
+            &ctx,
+            pinned.clone(),
+            false,
+            None,
+            Some("rchw-timing".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admitted.worker.unwrap().id, id);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("timing"), 40);
+        assert_eq!(ctx.pool.get(&id).await.unwrap().used_slots(), 1);
+        assert_eq!(handle_worker_enable(&ctx, &id).await.status, "ok");
+        assert!(!AdminDisableStore::load(&path).pinned_only("timing"));
+        let mut next = request.clone();
+        next.project = "another".into();
+        assert!(
+            handle_select_worker_dry_run(&ctx, &next)
+                .await
+                .worker
+                .is_some()
+        );
+        assert_eq!(handle_worker_drain(&ctx, &id, false).await.status, "ok");
+        pinned.project = "another".into();
+        assert!(
+            handle_select_worker_dry_run(&ctx, &pinned)
+                .await
+                .worker
+                .is_none()
+        );
+        assert_eq!(handle_worker_drain(&ctx, &id, true).await.status, "error");
+        assert_eq!(ctx.pool.get(&id).await.unwrap().used_slots(), 1);
+    }
+
+    #[tokio::test]
     async fn test_handle_worker_drain_not_found() {
         let pool = WorkerPool::new();
         let ctx = make_test_context(pool);
 
-        let response = handle_worker_drain(&ctx, &WorkerId::new("nonexistent")).await;
+        let response = handle_worker_drain(&ctx, &WorkerId::new("nonexistent"), false).await;
         assert_eq!(response.status, "error");
         assert!(response.message.unwrap().contains("not found"));
     }
@@ -18200,7 +18330,7 @@ mod tests {
         pool.add_worker(make_test_worker("worker1", 8)).await;
         let ctx = make_test_context(pool);
 
-        let response = handle_worker_drain(&ctx, &WorkerId::new("worker1")).await;
+        let response = handle_worker_drain(&ctx, &WorkerId::new("worker1"), false).await;
         assert_eq!(response.status, "ok");
         assert_eq!(response.worker_id, "worker1");
         assert_eq!(response.action, "drain");

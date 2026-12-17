@@ -1759,7 +1759,8 @@ impl WorkerSelector {
         // round, so the request ends AllWorkersBusy instead of failing open to
         // local execution.
         let status = worker.status().await;
-        if !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
+        if worker.pinned_only()
+            || !matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
             || !worker.background_network_allowed().await
         {
             debug!(
@@ -2151,6 +2152,12 @@ impl WorkerSelector {
                 (
                     WorkerSelectionDiagnosticDecision::Deny,
                     "not in the requested worker set".to_string(),
+                )
+            } else if worker.pinned_only() && !requirements.pins(&worker_id) {
+                push_reason_code(&mut reason_codes, "worker.pinned_only");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    "worker is drained for automatic placement, use an explicit worker pin".into(),
                 )
             } else if let Err(error) = topology {
                 push_reason_code(&mut reason_codes, "topology.source_incompatible");
@@ -2786,6 +2793,9 @@ impl WorkerSelector {
             // retries, affinity, and fail-open health paths cannot silently
             // escape to a different remote worker.
             if has_preferred && !preferred_set.contains(worker_id.as_str()) {
+                continue;
+            }
+            if worker.pinned_only() && !requirements.pins(&worker_id) {
                 continue;
             }
             matched_preferred_worker = true;
@@ -4419,6 +4429,9 @@ pub async fn select_worker_with_config(
         let total_slots = worker.effective_total_slots().await;
 
         if has_preferred && !preferred_set.contains(worker_id.as_str()) {
+            continue;
+        }
+        if worker.pinned_only() && !requirements.pins(&worker_id) {
             continue;
         }
         matched_preferred_worker = true;

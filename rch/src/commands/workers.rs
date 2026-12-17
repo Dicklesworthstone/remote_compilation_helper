@@ -2241,7 +2241,12 @@ fn confirm_or_explain_non_interactive(prompt: &str) -> Result<bool> {
 /// Drain a worker (requires daemon).
 ///
 /// If `skip_confirm` is false, prompts for confirmation before draining.
-pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
+pub async fn workers_drain(
+    worker_id: &str,
+    allow_pinned: bool,
+    skip_confirm: bool,
+    ctx: &OutputContext,
+) -> Result<()> {
     let style = ctx.theme();
 
     // Check if daemon is running
@@ -2269,8 +2274,13 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
     // Prompt for confirmation unless skipped or in JSON mode
     if !skip_confirm && !ctx.is_json() {
         println!(
-            "{} This will stop routing new jobs to worker {}.",
+            "{} This will stop routing {} to worker {}.",
             StatusIndicator::Warning.display(style),
+            if allow_pinned {
+                "unpinned jobs"
+            } else {
+                "new jobs"
+            },
             style.highlight(worker_id)
         );
         println!(
@@ -2286,14 +2296,39 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
 
     // Send drain command to daemon
     let mut failed = false;
+    // Older daemons ignore unknown query flags. A distinct route keeps
+    // them from silently applying a full drain to a measurement worker.
+    let action = if allow_pinned {
+        "drain-pinned"
+    } else {
+        "drain"
+    };
+    let summary = if allow_pinned {
+        "Worker accepts only explicitly pinned jobs"
+    } else {
+        "Worker is now draining"
+    };
     match send_daemon_command(&format!(
-        "POST /workers/{}/drain\n",
+        "POST /workers/{}/{action}\n",
         urlencoding_encode(worker_id)
     ))
     .await
     {
         Ok(response) => {
-            if let Some(failure) = worker_action_failure(&response) {
+            let failure = worker_action_failure(&response).or_else(|| {
+                if !allow_pinned {
+                    return None;
+                }
+                let body = crate::status_types::extract_json_body(&response).unwrap_or(&response);
+                let confirmed =
+                    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+                        value["new_status"] == "pinned_only" && value["worker_id"] == worker_id
+                    });
+                (!confirmed).then(|| {
+                    "Daemon did not confirm pinned-only drain. Check rchd version.".to_string()
+                })
+            });
+            if let Some(failure) = failure {
                 failed = true;
                 if ctx.is_json() {
                     ctx.json(&ApiResponse::ok(
@@ -2321,9 +2356,15 @@ pub async fn workers_drain(worker_id: &str, skip_confirm: bool, ctx: &OutputCont
                         action: "drain".to_string(),
                         success: true,
                         expires_unix_ms: None,
-                        message: Some("Worker is now draining".to_string()),
+                        message: Some(summary.to_string()),
                     },
                 ))?;
+            } else if allow_pinned {
+                println!(
+                    "{} {} accepts only explicitly pinned jobs.",
+                    StatusIndicator::Success.display(style),
+                    style.highlight(worker_id)
+                );
             } else {
                 println!(
                     "{} Worker {} is now draining.",

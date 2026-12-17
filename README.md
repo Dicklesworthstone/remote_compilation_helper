@@ -721,6 +721,19 @@ rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
 
+For maintenance, `rch workers drain <id>` refuses every new job, including
+jobs that name the worker. To reserve a worker for a measurement, use
+`rch workers drain <id> --allow-pinned`. Wait for existing jobs to finish,
+then use `rch exec --worker <id> -- cargo test` or `RCH_WORKER=<id>`.
+Automatic placement and multi-worker lists skip that worker. The usual
+health, slot and disk checks still apply.
+
+`rch status --workers` shows `pinned only` (`pinned_only` in JSON).
+The restriction survives daemon restarts. Run `rch workers enable <id>`
+to restore automatic placement. Clear all pinned-only drains before
+downgrading the daemon. While any are active the administrative state uses
+schema v2, which older daemons refuse to load.
+
 For `rch rabs gc`, `--mode` applies to `plan` and `run`. Use `history --limit N`
 to read the latest N receipts across both modes (default 50, maximum 1,000).
 The [store inspection guide](#inspecting-a-rabs-store) shows how to select

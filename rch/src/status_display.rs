@@ -518,6 +518,7 @@ fn render_workers_table_to<W: Write>(
                 "degraded" => style.warning("degraded"),
                 "draining" => style.warning("draining"),
                 "drained" => style.info("drained"),
+                "pinned_only" => style.info("pinned only"),
                 "unreachable" | "unhealthy" => style.error("unreachable"),
                 "disabled" => style.muted("disabled"),
                 _ => style.muted(&worker.status),
@@ -1759,6 +1760,21 @@ mod tests {
         assert!(output.contains("unreachable"));
         assert!(output.contains("open (30s)"));
         info!("PASS: workers and circuit states rendered");
+    }
+
+    #[test]
+    fn pinned_only_drain_is_visible_in_worker_status() {
+        let _guard = test_guard!();
+        let mut status = sample_status();
+        status.workers[0].status = "pinned_only".into();
+        let mut output = Vec::new();
+        render_workers_table_to(&mut output, &status, &Theme::new(false, true, false)).unwrap();
+        let rendered = String::from_utf8(output).unwrap();
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line.contains("worker-a") && line.contains("pinned only"))
+        );
     }
 
     #[test]

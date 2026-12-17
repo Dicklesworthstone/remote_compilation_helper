@@ -1063,6 +1063,9 @@ pub struct WorkerState {
     /// must remain dormant while its owned slots drain, yet still be removable
     /// once they are released. Mutations serialize under `network_transition`.
     removal_pending: AtomicBool,
+    /// Restrict routing without suspending probes or overriding health.
+    /// Changes serialize with final slot accounting under lifecycle.
+    pinned_only: AtomicBool,
     /// Unix timestamp (seconds since epoch) when worker was disabled.
     ///
     /// **Why atomic:** Queried during worker selection to skip disabled workers.
@@ -1299,6 +1302,7 @@ impl WorkerState {
             disabled_reason: RwLock::new(None),
             drain_completion: RwLock::new(DrainCompletionAction::default()),
             removal_pending: AtomicBool::new(false),
+            pinned_only: AtomicBool::new(false),
             disabled_at: AtomicI64::new(0),
         }
     }
@@ -2042,7 +2046,10 @@ impl WorkerState {
         let config = self.config.read().await;
         let pressure = self.pressure_assessment.read().await;
         let lifecycle = self.lifecycle.read().await;
-        if !lifecycle.is_schedulable() || pressure.state == PressureState::Critical {
+        if self.pinned_only()
+            || !lifecycle.is_schedulable()
+            || pressure.state == PressureState::Critical
+        {
             return false;
         }
         let total_slots = self.slots_for(config.total_slots, &pressure);
@@ -2119,6 +2126,7 @@ impl WorkerState {
             && rch_common::types::worker_growth_cap(&config.tags)
                 == rch_common::types::worker_growth_cap(&endpoint.config.tags);
         if !endpoint_current
+            || (self.pinned_only() && !requirements.pins(&config.id))
             || !permit.map_or(circuit.state() == CircuitState::Closed, |permit| {
                 circuit.allows_selection(permit)
             })
@@ -3074,6 +3082,10 @@ impl WorkerState {
             .store(current_unix_secs_for_disabled_at(), Ordering::Relaxed);
     }
 
+    pub(crate) fn pinned_only(&self) -> bool {
+        self.pinned_only.load(Ordering::Acquire)
+    }
+
     /// Start draining the worker (no new jobs, but finish existing).
     pub async fn drain(&self) {
         let transition = self.network_transition.lock().await;
@@ -3091,6 +3103,7 @@ impl WorkerState {
                     .await
                     .set_admin(AdminIntent::Draining);
             }
+            self.pinned_only.store(false, Ordering::Release);
         }
         drop(transition);
         self.check_drain_complete().await;
@@ -3156,7 +3169,11 @@ impl WorkerState {
                 AdminIntent::Draining
             });
         }
-        *self.lifecycle.write().await = lifecycle;
+        {
+            let mut current = self.lifecycle.write().await;
+            *current = lifecycle;
+            self.pinned_only.store(false, Ordering::Release);
+        }
         self.revoke_background_network();
         let ready = self.connection_is_ready();
         let transport = self.transport();
@@ -3829,6 +3846,11 @@ impl WorkerPool {
             .and_then(|store| store.effective_disable(id.as_str()))
         {
             state.disable(record.reason).await;
+        } else if durable
+            .as_ref()
+            .is_some_and(|store| store.pinned_only(id.as_str()))
+        {
+            state.pinned_only.store(true, Ordering::Release);
         }
         if self.monitor_connections {
             state.require_connection_probe();
@@ -4506,7 +4528,15 @@ async fn refresh_worker_capabilities_for_worker(
 }
 
 /// Handle a worker drain request.
-pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> WorkerStateResponse {
+pub async fn handle_worker_drain(
+    ctx: &DaemonContext,
+    worker_id: &WorkerId,
+    allow_pinned: bool,
+) -> WorkerStateResponse {
+    let mut durable = match &ctx.admin_disable_store {
+        Some(store) => Some(store.lock().await),
+        None => None,
+    };
     // Keep the resolved incarnation registered through publication, just as
     // enable/disable do. Reload cannot replace it while this action waits on
     // an existing transition and then receive a drain of only its retired Arc.
@@ -4514,6 +4544,53 @@ pub async fn handle_worker_drain(ctx: &DaemonContext, worker_id: &WorkerId) -> W
     match workers.get(worker_id) {
         Some(worker) => {
             let active_slots = worker.used_slots();
+            let refuse = |message: String| WorkerStateResponse {
+                status: "error".into(),
+                worker_id: worker_id.to_string(),
+                action: "drain".into(),
+                new_status: None,
+                reason: None,
+                message: Some(message),
+                active_slots: Some(active_slots),
+                expires_unix_ms: None,
+            };
+            if allow_pinned {
+                let Some(store) = durable.as_deref_mut() else {
+                    return refuse(
+                        "Pinned-only drain requires durable administrative state".into(),
+                    );
+                };
+                let _transition = worker.network_transition.lock().await;
+                if worker.lifecycle.read().await.admin != AdminIntent::Active
+                    || worker.removal_pending.load(Ordering::Acquire)
+                {
+                    return refuse(
+                        "Enable the worker before requesting a pinned-only drain".into(),
+                    );
+                }
+                if let Err(error) = store.set_pinned_only(worker_id.as_str(), true) {
+                    return refuse(format!("Cannot persist pinned-only drain: {error}"));
+                }
+                // No reservation holding a previous lifecycle read lease can
+                // spend slots after the operator receives this acknowledgement.
+                let _lifecycle = worker.lifecycle.write().await;
+                worker.pinned_only.store(true, Ordering::Release);
+                return WorkerStateResponse {
+                    status: "ok".into(),
+                    worker_id: worker_id.to_string(),
+                    action: "drain".into(),
+                    new_status: Some("pinned_only".into()),
+                    reason: None,
+                    message: Some("Worker accepts only explicitly pinned jobs".into()),
+                    active_slots: Some(active_slots),
+                    expires_unix_ms: None,
+                };
+            }
+            if let Some(store) = durable.as_deref_mut()
+                && let Err(error) = store.set_pinned_only(worker_id.as_str(), false)
+            {
+                return refuse(format!("Cannot clear pinned-only routing: {error}"));
+            }
             worker.drain().await;
             let new_status = worker.status().await;
             WorkerStateResponse {

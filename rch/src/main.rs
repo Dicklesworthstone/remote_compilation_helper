@@ -1553,7 +1553,7 @@ Each invocation measures a fresh compile. Use 'rch workers compare' for stored S
 
     /// Drain a worker (stop accepting new jobs, finish current ones)
     ///
-    /// A drained worker will complete any active builds but won't accept new ones,
+    /// By default a drained worker completes active builds but refuses new ones,
     /// including jobs that request it by name (RCH_WORKER=<id>): those are
     /// refused, not queued. Use this before maintenance or when you want to
     /// gracefully stop a worker. Use 'rch workers enable' to resume normal operation.
@@ -1563,12 +1563,17 @@ Each invocation measures a fresh compile. Use 'rch workers compare' for stored S
 The worker will transition: HEALTHY → DRAINING → DRAINED (when jobs finish)
 Use 'rch workers list' to monitor the drain progress.
 
-A drain closes the worker to every new job, pinned ones included, so a
-"drain, then run one pinned job on it" sequence is refused. Enable the
-worker before running a job that must land on it."#)]
+By default a drain closes the worker to every new job, pinned ones included.
+For isolated measurements, use 'rch workers drain css --allow-pinned',
+then 'rch exec --worker css -- cargo test'. Restore normal routing with
+'rch workers enable css'."#)]
     Drain {
         /// Worker ID to drain
         worker: String,
+
+        /// Allow jobs explicitly pinned to this worker while withholding it from automatic placement
+        #[arg(long)]
+        allow_pinned: bool,
 
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
@@ -4888,8 +4893,12 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
         WorkersAction::Compare { worker_ids } => {
             commands::workers_compare(&worker_ids, ctx).await?;
         }
-        WorkersAction::Drain { worker, yes } => {
-            commands::workers_drain(&worker, yes, ctx).await?;
+        WorkersAction::Drain {
+            worker,
+            allow_pinned,
+            yes,
+        } => {
+            commands::workers_drain(&worker, allow_pinned, yes, ctx).await?;
         }
         WorkersAction::Enable { worker } => {
             commands::workers_enable(&worker, ctx).await?;
@@ -11290,12 +11299,29 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "workers", "drain", "css"]).unwrap();
         match cli.command {
             Some(Commands::Workers {
-                action: WorkersAction::Drain { worker, .. },
+                action:
+                    WorkersAction::Drain {
+                        worker,
+                        allow_pinned,
+                        ..
+                    },
             }) => {
                 assert_eq!(worker, "css");
+                assert!(!allow_pinned);
             }
             _ => fail_expected("Expected workers drain command"),
         }
+        let cli =
+            Cli::try_parse_from(["rch", "workers", "drain", "css", "--allow-pinned"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workers {
+                action: WorkersAction::Drain {
+                    allow_pinned: true,
+                    ..
+                },
+            })
+        ));
     }
 
     #[test]
