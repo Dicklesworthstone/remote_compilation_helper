@@ -368,11 +368,17 @@ fn reap_error_event(trigger_argument: &str) -> String {
 /// other's whole sweep, pressure pass included). Unknown retention must stop
 /// the supervisor before it can emit successful sweep metrics.
 fn checked_source_admission(trigger_argument: &str) -> String {
+    checked_source_admission_with_hold(trigger_argument, "")
+}
+
+fn checked_source_admission_with_hold(trigger_argument: &str, on_hold: &str) -> String {
+    let skip = if on_hold.is_empty() { "1|3" } else { "1" };
     format!(
         "if __gc_source_begin \"$d\"; then d=$__gc_candidate; else \
            __gc_admission_status=$?; \
            case \"$__gc_admission_status\" in \
-             1|3) printf 'RCH_GC_SKIP %s source-ownership %s\\n' {trigger_argument} \"$d\"; continue;; \
+             {on_hold}\
+             {skip}) printf 'RCH_GC_SKIP %s source-ownership %s\\n' {trigger_argument} \"$d\"; continue;; \
              4) continue;; \
              *) printf 'RCH_GC_ADMISSION_UNKNOWN %s\\n' \"$d\" >&2; exit 1;; \
            esac; \
@@ -1525,7 +1531,7 @@ fn worker_sweep_script(
         None => String::new(),
     };
     let pressure_pass = low_disk_permille
-        .map(|permille| pressure_eviction_pass(idle_minutes, permille))
+        .map(|permille| pressure_eviction_pass(idle_minutes, PressureLine::Placement(permille)))
         .unwrap_or_default();
     // Preserve the daemon's per-root cap. Combining unrelated roots before a
     // byte-cap pass would silently turn N separate budgets into one shared
@@ -1578,6 +1584,44 @@ const GC_FILESYSTEM_SNAPSHOT: &str = r#"__gc_df_field() {
   ';
 }; "#;
 
+enum PressureLine {
+    Placement(u64),
+    Admission,
+}
+
+/// The daemon runs this after its normal source-cache age pass. Reuse its
+/// scratch list and source-claim helpers. Only direct project target stores
+/// on the staging filesystem qualify, never source snapshots or Cargo homes.
+/// Skip the process census entirely if the age pass already made enough room.
+#[must_use]
+pub fn admission_pool_eviction_pass() -> String {
+    let (snapshot, cleanup) = gc_liveness_guard_fragments();
+    let pressure = pressure_eviction_pass(
+        idle_minutes_from_hours(MIN_IDLE_HOURS),
+        PressureLine::Admission,
+    );
+    format!(
+        r#"
+if [ "$remove_errors" -eq 0 ] && [ "$pressure_trigger_kb" -gt 0 ] &&
+   rch_cleanup_measure_disk && [ "$available_kb" -lt "$pressure_trigger_kb" ]; then
+  __rt=$base; __tmpbase=$base
+  {DISCOVERY_PATH_RECORDS}
+  if ! find "$base" -mindepth 2 -maxdepth 2 -type d \
+      \( -name ".rch-target-*-pool-*" -o -name "{DEFAULT_TARGET_NAME}" \) \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {{}} + > "$candidates"; then
+    printf 'RCH_GC_DISCOVERY_INCOMPLETE admission_line\n' >&2
+    exit 1
+  fi
+  if [ -s "$candidates" ]; then
+    {snapshot}
+    {pressure}
+    {cleanup}
+  fi
+fi
+"#
+    )
+}
+
 /// Disk-pressure eviction for [`worker_sweep_command_under_pressure`].
 ///
 /// rchd gives a worker zero slots once its free ratio reaches the placement
@@ -1597,7 +1641,7 @@ const GC_FILESYSTEM_SNAPSHOT: &str = r#"__gc_df_field() {
 /// nothing here, and the loop would keep evicting. An unreadable `df` reads as
 /// "not under pressure": a disk signal that cannot be read must never
 /// authorize removal.
-fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
+fn pressure_eviction_pass(idle_minutes: u64, line: PressureLine) -> String {
     // The TTL window (6-12 h in practice) is a warmth heuristic, and a
     // starved worker's reclaimable dirs are mostly younger than it: hz3 held
     // 67 GB idle >= 1 h but 7 GB idle >= 6 h. Under pressure only the floor
@@ -1605,11 +1649,73 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
     // coldest dirs go and the warmest stay; liveness and ownership, not
     // idleness, are what protect a build.
     let idle_minutes = idle_minutes.min(u64::from(MIN_IDLE_HOURS) * 60);
+    let (goal, inventory, reason) = match line {
+        PressureLine::Placement(low_disk_permille) => (
+            format!(
+                "__fs_kb=$(__gc_df_field \"$__rt\" 2) || __fs_kb=0; \
+                 case \"$__fs_kb\" in ''|*[!0-9]*) __fs_kb=0;; esac; \
+                 __want_kb=$((__fs_kb / 1000 * {low_disk_permille})); "
+            ),
+            format!(
+                "__gc_select \"$__tmpf4\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\" \"rch_target_*\"; \
+                 : > \"$__lst4\"; \
+                 while IFS= read -r d; do \
+                   [ -d \"$d\" ] || continue; \
+                   __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
+                   printf '%s %s\\n' \"$__n\" \"$d\" >> \"$__lst4\"; \
+                 done < \"$__tmpf4\"; "
+            ),
+            "",
+        ),
+        PressureLine::Admission => (
+            "__want_kb=$pressure_trigger_kb; ".to_owned(),
+            format!(
+                "while IFS= read -r d; do \
+                   case \"$d\" in \"$base\"/offroot/*|\"$base\"/{}*/*) continue;; esac; \
+                   __n=$(stat -c %Y \"$d\" 2>/dev/null || stat -f %m \"$d\" 2>/dev/null) || continue; \
+                   case \"$__n\" in ''|*[!0-9]*) continue;; esac; \
+                   printf '%s %s\\n' \"$__n\" \"$d\" >> \"$__lst4\" || exit 1; \
+                 done < \"$candidates\"; ",
+                crate::RCH_CARGO_CACHE_PREFIX
+            ),
+            " reason=admission_line",
+        ),
+    };
+    // A competing sweep may have restored headroom while we waited for
+    // the registry lock or measured the store. Retire our claim even when
+    // stopping early. Reject a parent alias that changed since discovery.
+    let (scope, recheck, count_error, source_begin, sort_failure) = match line {
+        PressureLine::Admission => (
+            "__discovered=$d; ",
+            format!(
+                "if [ \"$d\" != \"$__discovered\" ]; then {SOURCE_GC_CHECKED_RETIREMENT}continue; fi; \
+                 if ! __under_pressure; then {SOURCE_GC_CHECKED_RETIREMENT}\
+                   if [ \"$__pa\" = unknown ]; then \
+                     printf 'RCH_CLEANUP_DISK_UNKNOWN admission_line\\n' >&2; \
+                     remove_errors=$((remove_errors + 1)); \
+                   fi; \
+                   break; \
+                 fi; "
+            ),
+            "remove_errors=$((remove_errors + 1)); ",
+            checked_source_admission_with_hold(
+                "pressure",
+                "3) held=$((held + 1)); \
+                    printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s marker=%s\\n' \"$d\" \"$rch_retained_marker\" >&2; \
+                    continue;; ",
+            ),
+            " || exit 1",
+        ),
+        PressureLine::Placement(_) => (
+            "",
+            String::new(),
+            "",
+            checked_source_admission("pressure"),
+            "",
+        ),
+    };
     format!(
-        "{filesystem_snapshot}\
-         __fs_kb=$(__gc_df_field \"$__rt\" 2) || __fs_kb=0; \
-         case \"$__fs_kb\" in ''|*[!0-9]*) __fs_kb=0;; esac; \
-         __want_kb=$((__fs_kb / 1000 * {low_disk_permille})); __pa=unknown; \
+        "{filesystem_snapshot}{goal}__pa=unknown; \
          __rt_mnt=$(__gc_df_field \"$__rt\" mount) || __rt_mnt=\"\"; \
          __under_pressure() {{ \
            __pa=$(__gc_df_field \"$__rt\" 4) || {{ __pa=unknown; return 1; }}; \
@@ -1619,19 +1725,14 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
          if [ \"$__want_kb\" -gt 0 ] && [ -n \"$__rt_mnt\" ] && __under_pressure \
            && __lst4=$(rch_gc_mktemp) \
            && __tmpf4=$(rch_gc_mktemp); then \
-           printf 'RCH_REAP_PRESSURE start avail_kb=%s want_kb=%s\\n' \"$__pa\" \"$__want_kb\"; \
-           __gc_select \"$__tmpf4\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\" \"rch_target_*\"; \
-           : > \"$__lst4\"; \
-           while IFS= read -r d; do \
-             [ -d \"$d\" ] || continue; \
-             __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
-             printf '%s %s\\n' \"$__n\" \"$d\" >> \"$__lst4\"; \
-           done < \"$__tmpf4\"; \
-           TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__lst4\" > \"$__tmpf4\"; \
+           printf 'RCH_REAP_PRESSURE start avail_kb=%s want_kb=%s{reason}\\n' \"$__pa\" \"$__want_kb\"; \
+           {inventory}\
+           TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__lst4\" > \"$__tmpf4\"{sort_failure}; \
            while IFS= read -r __row; do \
              d=${{__row#* }}; \
              __under_pressure || break; \
              [ -d \"$d\" ] || continue; \
+             {scope}\
              __candidate_mnt=$(__gc_df_field \"$d\" mount) || continue; \
              [ \"$__candidate_mnt\" = \"$__rt_mnt\" ] || continue; \
              {early_recent}\
@@ -1639,20 +1740,20 @@ fn pressure_eviction_pass(idle_minutes: u64, low_disk_permille: u64) -> String {
              {source_begin}\
              {held_recent}\
              __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
+             {recheck}\
              if __rmerr=$(rm -rf -- \"$d\" 2>&1); then \
                removed=$((removed + 1)); freed_kb=$((freed_kb + __k)); \
                printf 'RCH_REAP_RM %s pressure %s\\n' \"$__k\" \"$d\"; \
              else \
-               {error_event}\
+               {count_error}{error_event}\
              fi; \
              {source_end}\
            done < \"$__tmpf4\"; \
            __under_pressure; \
-           printf 'RCH_REAP_PRESSURE final avail_kb=%s want_kb=%s\\n' \"$__pa\" \"$__want_kb\"; \
+           printf 'RCH_REAP_PRESSURE final avail_kb=%s want_kb=%s{reason}\\n' \"$__pa\" \"$__want_kb\"; \
            rm -f \"$__lst4\" \"$__tmpf4\"; \
          fi; ",
         filesystem_snapshot = GC_FILESYSTEM_SNAPSHOT,
-        source_begin = checked_source_admission("pressure"),
         source_end = SOURCE_GC_CHECKED_RETIREMENT,
         early_recent = checked_source_recent_activity(&idle_minutes.to_string(), "pressure", false),
         held_recent = checked_source_recent_activity(&idle_minutes.to_string(), "pressure", true),
@@ -3488,7 +3589,7 @@ exit "$TEST_CYGPATH_STATUS"
             .split_once("[ \"$total_kb\" -le 1 ]")
             .unwrap()
             .0;
-        let pressure = pressure_eviction_pass(60, 1000);
+        let pressure = pressure_eviction_pass(60, PressureLine::Placement(1000));
         let pressure_inventory = pressure
             .split_once("__gc_select \"$__tmpf4\"")
             .unwrap()

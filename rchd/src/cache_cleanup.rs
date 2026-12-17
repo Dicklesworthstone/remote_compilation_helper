@@ -312,14 +312,21 @@ fn build_cleanup_command_with_source_guard(
     pressure_trigger_gib: Option<u64>,
 ) -> String {
     let max_age_minutes = max_cache_age_hours.saturating_mul(60);
-    // The early trigger changes when we inspect old caches, never which
-    // caches may be removed. Keep that distinction at command construction
-    // so no caller can accidentally enable emergency eviction on this path.
-    let (min_free_gb, low_disk_permille) = if pressure_trigger_gib.is_some() {
-        (0, 0)
-    } else {
-        (min_free_gb, low_disk_permille)
-    };
+    // Admission pressure (bd-7896d) leaves source caches under the age
+    // policy. Give target stores their own oldest-first pass, including
+    // old ones, so they all get the idle floor, both gates and a stop line.
+    // Only the scheduled sweep may enable general emergency eviction.
+    let (min_free_gb, low_disk_permille, defer_pools, admission_pass) =
+        if pressure_trigger_gib.is_some() {
+            (
+                0,
+                0,
+                r#"case "${dir##*/}" in .rch-target-*-pool-*|.rch-target) continue;; esac; "#,
+                rch_common::stale_target_reap::admission_pool_eviction_pass(),
+            )
+        } else {
+            (min_free_gb, low_disk_permille, "", String::new())
+        };
     let threshold_kb = cleanup_threshold_kb(min_free_gb);
     let pressure_trigger_kb = cleanup_threshold_kb(pressure_trigger_gib.unwrap_or(0));
     let active_grace_minutes = 5_u64;
@@ -412,6 +419,7 @@ fn build_cleanup_command_with_source_guard(
            [ ! -d \"$dir\" ] && continue; \
            case \"$dir\" in \"$base\"/*) ;; *) continue ;; esac; \
            case \"$dir\" in \"$base\"/{cargo_cache_prefix}*/*) continue ;; esac; \
+           {defer_pools}\
            if rch_retained_source_gc_hold \"$dir\"; then \
              held=$((held + 1)); \
              printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s marker=%s\\n' \"$dir\" \"$rch_retained_marker\" >&2; continue; \
@@ -469,6 +477,7 @@ fn build_cleanup_command_with_source_guard(
              remove_errors=$((remove_errors + 1)); break; \
            fi; \
          done < \"$candidates\"; \
+         {admission_pass}\
          rm -f \"$candidates\"; \
          if [ -d \"$base/offroot\" ]; then \
            find \"$base/offroot\" -mindepth 1 -maxdepth 1 -type d -empty -exec rmdir -- {{}} + 2>/dev/null || :; \
@@ -707,9 +716,8 @@ impl CacheCleanupScheduler {
     /// Early cleanup starts as soon as the scheduler penalises the worker for
     /// disk: at its live warning floor, or once it can no longer admit an
     /// unmeasured `cargo test` (floor plus cold growth, 40 GiB by default),
-    /// whichever is higher (bd-j49mw). It grants only the existing age-based
-    /// prune and never raises the emergency floor that permits younger idle
-    /// caches to be evicted by a scheduled sweep.
+    /// whichever is higher (bd-j49mw). After the age prune, idle target
+    /// stores alone can be evicted up to this line (bd-7896d).
     async fn pressure_cleanup_trigger(&self, worker_state: &WorkerState) -> Option<u64> {
         let worker_id = worker_state.config.read().await.id.clone();
         if self
@@ -824,8 +832,8 @@ impl CacheCleanupScheduler {
         let escaped_base = rch_common::ssh_utils::shell_escape_path_with_home(&remote_base)
             .ok_or_else(|| anyhow::anyhow!("Invalid remote_base: contains control characters"))?;
         let cleanup_script = if let Some(trigger) = pressure_trigger_gib {
-            // An early warning can reclaim old caches, never enlarge the set
-            // of young caches authorized by the existing emergency policy.
+            // Source caches retain their age threshold even on a worker
+            // already below the emergency floor.
             build_cleanup_command_with_source_guard(
                 escaped_base.as_ref(),
                 REMOTE_RUN_ROOT,
@@ -870,6 +878,15 @@ impl CacheCleanupScheduler {
 
         let duration = start.elapsed();
         let metrics = parse_cleanup_metrics(&result.stdout);
+        if result.stdout.lines().any(|line| {
+            line.starts_with("RCH_REAP_PRESSURE start ") && line.ends_with(" reason=admission_line")
+        }) {
+            info!(
+                worker = %config.id,
+                trigger_gib = ?pressure_trigger_gib,
+                "RCH_REAP_PRESSURE reason=admission_line"
+            );
+        }
         let metrics_summary = metrics
             .as_ref()
             .map(|m| {
@@ -2601,6 +2618,36 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         assert!(command.contains("RCH_CLEANUP_METRICS"));
         assert!(command.contains("low_disk"));
         assert!(command.contains("remove_errors"));
+        assert!(command.contains("pressure_trigger_kb=0;"));
+        assert!(!command.contains("reason=admission_line"));
+
+        let early = build_cleanup_command_with_source_guard(
+            "'/tmp/rch'",
+            REMOTE_RUN_ROOT,
+            72,
+            10,
+            70,
+            &rch_common::stale_target_reap::source_claim_gc_guard_fragment(),
+            Some(40),
+        );
+        assert!(
+            early.contains("threshold_kb=0; pressure_trigger_kb=41943040; low_disk_permille=0;")
+        );
+        assert!(early.contains(r#"\( -name ".rch-target-*-pool-*" -o -name ".rch-target" \)"#));
+        assert!(early.contains("__want_kb=$pressure_trigger_kb;"));
+        let pass = early.split_once("RCH_REAP_PRESSURE start").unwrap().1;
+        assert!(pass.contains("reason=admission_line"));
+        assert_eq!(
+            pass.matches("__gc_source_recent_activity \"$d\" 60;")
+                .count(),
+            2
+        );
+        let gate = pass.find("__gc_gates_ok \"$d\"").unwrap();
+        let claim = pass.find("__gc_source_begin \"$d\"").unwrap();
+        let check = pass.find("if ! __under_pressure;").unwrap();
+        let remove = pass.find("rm -rf -- \"$d\"").unwrap();
+        assert!(gate < claim && claim < check && check < remove);
+        assert!(pass[check..remove].contains("__gc_source_end"));
     }
 
     #[cfg(unix)]
@@ -2964,7 +3011,189 @@ flock -n "$__gc_source_registry/metadata.lock" true;
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn early_pressure_cleanup_reclaims_only_old_idle_caches_and_rechecks_disk() {
+    fn admission_line_evicts_only_idle_pools_and_stops_at_live_headroom() {
+        let _guard = test_guard!();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let base = root.join("cache");
+        let registry = root.join("claims");
+        let pool = |relative: &str, hours: u64| {
+            let path = base.join(relative);
+            std::fs::create_dir_all(&path).unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+            std::fs::File::create(path.join("output"))
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+            path
+        };
+        let oldest = pool("z project/.rch-target-w-pool-old", 4);
+        let shared = pool("a/.rch-target", 3);
+        let recent = pool("active/.rch-target-w-pool-now", 8);
+        std::fs::write(recent.join("artifact"), b"new").unwrap();
+        // An old directory timestamp alone cannot establish idleness.
+        std::fs::File::open(&recent)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 3600))
+            .unwrap();
+        std::fs::create_dir_all(base.join("retained")).unwrap();
+        std::fs::write(base.join("retained/.rch-retention-v1"), b"keep").unwrap();
+        let protected = [
+            recent,
+            pool("claimed/.rch-target", 9),
+            pool("retained/.rch-target", 9),
+            pool("descriptor/.rch-target", 9),
+            // Even pools past the source TTL must pass both gates.
+            pool("command/.rch-target", 80),
+            pool("other-device/.rch-target", 9),
+            pool("repo/.rch-target-w-job-123", 9),
+            pool("repo/source", 9),
+            pool("offroot/.rch-target", 9),
+            pool("rch-cargo-cache-repo/.rch-target", 9),
+            pool("nested/source/.rch-target", 9),
+            pool("warm/.rch-target-w-pool-new", 2),
+        ];
+        let guard = rch_common::stale_target_reap::source_claim_gc_guard_fragment_with_registry(
+            registry.to_str().unwrap(),
+        );
+        let command = build_cleanup_command_with_source_guard(
+            "\"$FIXTURE/cache\"",
+            "\"$FIXTURE/runs\"",
+            72,
+            10,
+            70,
+            &guard,
+            Some(40),
+        );
+        // A genuine registry record on the ancestor protects the whole pool.
+        let setup = run_cleanup_script(
+            &format!(
+                r#"{guard}
+set -e
+mkdir "$__gc_source_registry"
+root="$FIXTURE/cache/claimed"
+digest=$(printf '%s\n' "$root" | sha256sum)
+digest=${{digest%% *}}
+rch_claim_write_atomic "$__gc_source_registry" "$__gc_source_registry/ca01.$digest.claim" "$digest" "$root"
+"#
+            ),
+            |shell| {
+                shell.env("FIXTURE", &root);
+            },
+        );
+        assert!(setup.status.success(), "{setup:?}");
+        // Supply deterministic descriptor and process inventories through
+        // the worker protocol, including the privileged reader path.
+        write_shim(
+            &root,
+            "rch-wkr",
+            r#"#!/bin/sh
+case "$2" in
+  snapshot-probe) echo 'rch-wkr control-capture snapshot v1' ;;
+  proc-references-probe) echo 'rch-wkr proc-references v1' ;;
+  snapshot)
+    if [ "$5" = ps ]; then
+      printf '99999999 cargo --target-dir %s/cache/command/.rch-target\n' "$FIXTURE" > "$4"
+    else
+      printf '%s/cache/descriptor/.rch-target/held\n' "$FIXTURE" > "$4"
+      [ "$MODE" != incomplete ]
+    fi ;;
+  *) exit 125 ;;
+esac
+"#,
+        );
+        write_shim(
+            &root,
+            "df",
+            r#"#!/bin/sh
+mount=/
+case "$2" in */other-device/*) mount=/other ;; esac
+free=30
+case "$MODE" in
+  above) free=41 ;;
+  line) free=40 ;;
+  concurrent|lost)
+    for claim in "$FIXTURE"/claims/fc-*.claim; do
+      [ -f "$claim" ] || continue
+      [ "$MODE" != lost ] || exit 1
+      free=40
+    done ;;
+  evict)
+    [ -d "$FIXTURE/cache/z project/.rch-target-w-pool-old" ] || free=35
+    [ -d "$FIXTURE/cache/a/.rch-target" ] || free=40 ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 1 %s 1%% %s\n' "$((free * 1048576))" "$mount"
+"#,
+        );
+        let path = std::env::join_paths(std::iter::once(root.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        for mode in ["above", "line", "incomplete", "concurrent", "lost", "evict"] {
+            let output = run_cleanup_script(&command, |shell| {
+                shell
+                    .env("FIXTURE", &root)
+                    .env("MODE", mode)
+                    .env("PATH", &path)
+                    .env("TMPDIR", &root)
+                    .env("RCH_WKR_BIN", root.join("rch-wkr"));
+            });
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.success(),
+                mode != "lost",
+                "{mode}: {output:?}"
+            );
+            if mode == "lost" {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("RCH_CLEANUP_DISK_UNKNOWN admission_line")
+                );
+            }
+            let metrics = parse_cleanup_metrics(&stdout).unwrap();
+            assert!(!metrics.low_disk_mode);
+            assert_eq!(metrics.remove_errors, u64::from(mode == "lost"));
+            assert_eq!(
+                stdout.contains("reason=admission_line"),
+                !matches!(mode, "above" | "line"),
+                "{mode}: {stdout}"
+            );
+            for path in &protected {
+                assert!(path.is_dir(), "{mode}: lost {path:?} in {stdout}");
+            }
+            assert!(
+                std::fs::read_dir(&registry).unwrap().all(|entry| {
+                    let name = entry.unwrap().file_name();
+                    !name.to_string_lossy().starts_with("fc-")
+                }),
+                "{mode}: leaked GC claim"
+            );
+            if mode == "evict" {
+                assert_eq!(metrics.removed_dirs, 2, "{stdout}");
+                assert_eq!(metrics.held_dirs, 1, "{stdout}");
+                assert!((metrics.free_after_gb - 40.0).abs() < f64::EPSILON);
+                assert!(!oldest.exists() && !shared.exists());
+                let removed: Vec<_> = stdout
+                    .lines()
+                    .filter(|line| line.starts_with("RCH_REAP_RM "))
+                    .collect();
+                assert_eq!(removed.len(), 2);
+                assert!(removed[0].ends_with(oldest.to_str().unwrap()));
+                assert!(removed[1].ends_with(shared.to_str().unwrap()));
+            } else {
+                assert_eq!(metrics.removed_dirs, 0, "{mode}: {stdout}");
+                assert!(oldest.is_dir() && shared.is_dir());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_pressure_cleanup_keeps_non_pool_caches_under_the_age_policy() {
         let _guard = test_guard!();
         // The default early trigger (bd-j49mw): 30 GiB free is above the
         // warning floor but cannot admit a cold `cargo test`.
@@ -3032,7 +3261,10 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             assert_eq!(old.exists(), free_gib > trigger, "{stdout}{stderr}");
             let metrics = parse_cleanup_metrics(&stdout).unwrap();
             assert_eq!(metrics.removed_dirs, u64::from(free_gib <= trigger));
-            assert!(!metrics.low_disk_mode, "early cleanup must remain age-only");
+            assert!(
+                !metrics.low_disk_mode,
+                "early cleanup enabled emergency eviction"
+            );
             for preserved in [&young, &live, &recent] {
                 assert_eq!(
                     std::fs::read(preserved.join("artifact")).unwrap(),
