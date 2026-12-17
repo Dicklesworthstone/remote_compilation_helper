@@ -2279,10 +2279,7 @@ impl WorkerSelector {
                 push_reason_code(&mut reason_codes, "topology.preflight_failed");
                 (
                     WorkerSelectionDiagnosticDecision::Deny,
-                    capabilities
-                        .projects_root_issue
-                        .clone()
-                        .unwrap_or_else(|| "topology preflight failed".to_string()),
+                    capabilities.topology_preflight_detail(worker_id.as_str()),
                 )
             } else {
                 let mut hard_decision = None;
@@ -2990,10 +2987,7 @@ impl WorkerSelector {
 
             // Filter by load-per-core threshold (bd-3eaa)
             if let Some(false) = capabilities.is_topology_healthy_for(Some(&topology)) {
-                let reason = capabilities
-                    .projects_root_issue
-                    .clone()
-                    .unwrap_or_else(|| "unknown_topology_error".to_string());
+                let reason = capabilities.topology_preflight_detail(worker_id.as_str());
                 debug!(
                     "Worker {} excluded: topology preflight failed ({})",
                     worker_id, reason
@@ -9181,6 +9175,75 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         let result = selector.select(&pool, &request).await;
         assert!(result.worker.is_none());
         assert_eq!(result.reason, SelectionReason::AllWorkersFailedPreflight);
+    }
+
+    #[tokio::test]
+    async fn topology_refusal_names_a_worker_probe_without_roots_gh157() {
+        let pool = WorkerPool::new();
+        for (id, issue, probed) in [
+            ("unscoped", "alias_missing", None),
+            (
+                "scoped",
+                "alias_missing",
+                Some(rch_common::SourceTopology {
+                    canonical_root: "/data/projects".into(),
+                    alias_root: "/dp".into(),
+                }),
+            ),
+        ] {
+            let worker = make_worker(id, 8, 90.0);
+            worker
+                .set_capabilities(rch_common::WorkerCapabilities {
+                    rustc_version: Some("1.87.0".to_string()),
+                    projects_root_ok: Some(false),
+                    projects_root_topology: probed,
+                    projects_root_issue: Some(issue.to_string()),
+                    projects_root_checked_at_unix_ms: Some(1_700_000_000_000),
+                    ..Default::default()
+                })
+                .await;
+            pool.add_worker_state(worker).await;
+        }
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "topology-project",
+            "estimated_cores": 2,
+            "required_runtime": RequiredRuntime::Rust,
+        }))
+        .unwrap();
+        let diagnostics = selector
+            .build_selection_diagnostics(&pool, &request, &HashSet::new())
+            .await;
+        let reason = |id: &str| {
+            let worker = diagnostics
+                .workers
+                .iter()
+                .find(|worker| worker.worker_id.as_str() == id)
+                .unwrap();
+            assert_eq!(
+                worker.final_decision,
+                WorkerSelectionDiagnosticDecision::Deny
+            );
+            assert!(
+                worker
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "topology.preflight_failed"),
+                "{id}: {:?}",
+                worker.reason_codes
+            );
+            worker.final_reason.clone()
+        };
+
+        let unscoped = reason("unscoped");
+        assert!(unscoped.starts_with("alias_missing; "), "{unscoped}");
+        assert!(unscoped.contains("2.1.35"), "{unscoped}");
+        assert!(
+            unscoped.contains("rch workers deploy-binary unscoped"),
+            "{unscoped}"
+        );
+        // A probe that names its roots keeps the plain worker verdict.
+        assert_eq!(reason("scoped"), "alias_missing");
     }
 
     #[tokio::test]

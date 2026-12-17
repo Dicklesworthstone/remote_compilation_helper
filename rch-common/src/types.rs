@@ -1884,6 +1884,28 @@ impl WorkerCapabilities {
             detail,
         })
     }
+
+    /// Why the topology preflight refused this worker. A probe that does not
+    /// name the roots it checked came from an rch-wkr older than 2.1.35, which
+    /// checks its own `/data/projects` and `/dp` (or `RCH_WKR_CANONICAL_ROOT`
+    /// and `RCH_WKR_ALIAS_ROOT`) whatever this dispatcher's `[path_topology]`
+    /// says. Updating the worker binary is then the fix (GH #157).
+    #[must_use]
+    pub fn topology_preflight_detail(&self, worker_id: &str) -> String {
+        let issue = self
+            .projects_root_issue
+            .as_deref()
+            .unwrap_or("topology preflight failed");
+        if self.projects_root_topology.is_some() {
+            return issue.to_string();
+        }
+        format!(
+            "{issue}; the worker did not report which roots it checked, so its rch-wkr may \
+             predate 2.1.35 and check its own /data/projects and /dp instead of this \
+             dispatcher's [path_topology]: run `rch workers deploy-binary {worker_id}`, then \
+             `rch workers capabilities --refresh`"
+        )
+    }
 }
 
 /// Classify an x86-64 microarchitecture level (1..=4) from a `/proc/cpuinfo`
@@ -6159,6 +6181,50 @@ retry_max = 2
         capabilities.projects_root_ok = Some(false);
         capabilities.projects_root_topology = None;
         assert!(capabilities.source_topology_mismatch().is_none());
+    }
+
+    #[test]
+    fn topology_preflight_detail_points_an_unscoped_probe_at_the_worker_binary_gh157() {
+        let mut capabilities = WorkerCapabilities {
+            projects_root_ok: Some(false),
+            projects_root_issue: Some("alias_missing".into()),
+            ..Default::default()
+        };
+        let detail = capabilities.topology_preflight_detail("nitro");
+        assert!(detail.starts_with("alias_missing; "), "{detail}");
+        assert!(detail.contains("predate 2.1.35"), "{detail}");
+        assert!(detail.contains("[path_topology]"), "{detail}");
+        assert!(
+            detail.contains("`rch workers deploy-binary nitro`"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("`rch workers capabilities --refresh`"),
+            "{detail}"
+        );
+
+        capabilities.projects_root_issue = None;
+        assert!(
+            capabilities
+                .topology_preflight_detail("nitro")
+                .starts_with("topology preflight failed; ")
+        );
+
+        // A probe that names its roots already says what it checked.
+        capabilities.projects_root_topology = Some(SourceTopology {
+            canonical_root: "/data/projects".into(),
+            alias_root: "/dp".into(),
+        });
+        capabilities.projects_root_issue = Some("alias_wrong_target:/data/tmp".into());
+        assert_eq!(
+            capabilities.topology_preflight_detail("nitro"),
+            "alias_wrong_target:/data/tmp"
+        );
+        capabilities.projects_root_issue = None;
+        assert_eq!(
+            capabilities.topology_preflight_detail("nitro"),
+            "topology preflight failed"
+        );
     }
 
     #[test]
