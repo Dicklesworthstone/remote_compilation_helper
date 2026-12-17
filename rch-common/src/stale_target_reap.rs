@@ -29,10 +29,10 @@
 //! always exactly `.rch-target-*-job-*` / `.rch-target-*-pid-*` / `.rch-target-*-pool-*`
 //! — never a bare `target`, never a source dir, never `.git`/`.beads`.
 //!
-//! Pooled dirs (`-pool-`) are SHARED by concurrent jobs with identical build
-//! dimensions. Beyond the idle window, pooled targets and the durable
-//! `rch-cargo-cache-*` caches must clear two LIVENESS GATES before anything
-//! removes them: no open file descriptor (or cwd) anywhere under the dir, and
+//! Even a per-job target can have an open artifact long after the last write.
+//! Beyond the idle window, every managed target and durable Cargo cache
+//! must clear two liveness gates before worker-wide collection. There must
+//! be no open file descriptor (or cwd) anywhere under the directory and
 //! no live process whose command line names it. See [`gate_snapshot_fragment`]
 //! and [`evaluate_gc_candidate`]. A gate that cannot be evaluated counts as
 //! "in use": an error must never make a directory eligible for deletion.
@@ -967,18 +967,16 @@ pub fn gc_liveness_guard_fragments() -> (String, &'static str) {
     (gate_snapshot_fragment(), gate_snapshot_cleanup())
 }
 
-/// Gate prefix for a POOLED-dir reap loop body, given that pass's idle window.
+/// Check each scheduled TTL candidate before publishing a source claim.
 ///
 /// Order matters: the cheap whole-tree `-mmin` idle test runs FIRST and simply
-/// `continue`s, so a worker mid-build does not pay two `awk` scans per warm
-/// pool, and a worker whose gates are unavailable does not print one skip line
-/// per pool it was never going to touch anyway. Only a dir the TTL pass would
-/// actually remove is gate-checked, and only that dir's refusal is reported.
-fn pooled_collect_gate(idle_minutes: u64) -> String {
+/// `continue`s, so active builds avoid two `awk` scans per directory. The
+/// checked traversal under the claim still has final authority over age.
+fn ttl_collect_gate(idle_minutes: u64, trigger: &str) -> String {
     format!(
         "[ -d \"$d\" ] || continue; \
          if find \"$d\" -mmin -{idle_minutes} -print -quit 2>/dev/null | grep -q .; then continue; fi; \
-         if ! __gc_gates_ok \"$d\"; then printf 'RCH_GC_SKIP pooled-ttl gate %s\\n' \"$d\"; continue; fi; "
+         if ! __gc_gates_ok \"$d\"; then printf 'RCH_GC_SKIP {trigger} gate %s\\n' \"$d\"; continue; fi; "
     )
 }
 
@@ -1462,7 +1460,7 @@ fn worker_sweep_script(
                    while IFS= read -r d; do {pooled_gate}{pooled_body} done < \"$__tmpf2\"; \
                    rm -f \"$__tmpf2\"; \
                  fi; ",
-                pooled_gate = pooled_collect_gate(window),
+                pooled_gate = ttl_collect_gate(window, "pooled-ttl"),
             )
         }
         None => String::new(),
@@ -1547,13 +1545,14 @@ fn worker_sweep_script(
         "{preamble}\
          {source_gate}\
          removed=0; freed_kb=0; \
-         while IFS= read -r d; do {loop_body} done < \"$__tmpf\"; \
+         while IFS= read -r d; do {ttl_gate}{loop_body} done < \"$__tmpf\"; \
          rm -f \"$__tmpf\"; \
          {pooled_pass}\
          {scoped_passes}\
          rm -f \"$__all\" \"$__gc_roots\"; \
          {gate_cleanup}\
          printf 'RCH_WORKER_REAP_METRICS removed=%s freed_kb=%s\\n' \"$removed\" \"$freed_kb\"",
+        ttl_gate = ttl_collect_gate(idle_minutes, "ttl"),
         gate_cleanup = gate_snapshot_cleanup(),
         source_gate = source_claim_gate_fragment(registry),
     )
@@ -1770,7 +1769,7 @@ pub fn parse_reap_errors(stdout: &str) -> Vec<ReapError> {
 ///
 /// `<handles>` and `<procs>` are the two liveness gates (`free`, `held`, or
 /// `unknown`); see [`gate_snapshot_fragment`]. `unknown` is the fail-closed
-/// answer and makes a warm-cache dir ineligible.
+/// answer and makes the directory ineligible.
 ///
 /// `newest_mtime_unix` is the newest mtime of the dir or any descendant (the
 /// exact signal the idle predicate tests) and `<kb>` the apparent-size sum,
@@ -2089,16 +2088,11 @@ impl GcClass {
         }
     }
 
-    /// Whether collecting this class demands that BOTH liveness gates be
-    /// *known* and free. True for the two warm-cache classes that this change
-    /// made collectible: they are shared and long-lived, so an unavailable
-    /// gate must block them. Per-job and legacy dirs keep their long-standing
-    /// idle-window authority (an unavailable gate does not newly freeze a
-    /// sweep that has always been safe on the idle window alone), but a gate
-    /// that is available and says "held" still blocks them.
+    /// All collectible classes require both liveness gates. Unrecognized
+    /// paths are excluded before evaluation regardless of the observations.
     #[must_use]
     pub const fn requires_known_gates(self) -> bool {
-        matches!(self, Self::Pooled | Self::CargoCache)
+        !matches!(self, Self::Unrecognized)
     }
 }
 
@@ -2267,9 +2261,7 @@ impl GcVerdict {
 /// 5. no live process rooted at the dir.
 ///
 /// Any gate that could not be evaluated ([`GateEvidence::Unknown`]) blocks
-/// collection for the classes this change newly made collectible — the whole
-/// point of the conservative rule is that an error must read as "in use", never
-/// as "free".
+/// collection, matching the worker's final check before applying this plan.
 #[must_use]
 pub fn evaluate_gc_candidate(
     entry: &RemoteTargetEntry,
@@ -2322,9 +2314,7 @@ pub fn evaluate_gc_candidate(
 /// A cap eviction is held to *more* than the TTL pass required of it: the dir
 /// must still clear the SHORT idle window (the active-build safety floor — a
 /// disk budget must never clip a running build) and must still pass the same
-/// liveness gates, including the rule that an unavailable gate blocks a warm
-/// cache. The pre-existing shell cap pass checked only the idle window; this
-/// is strictly the safer of the two.
+/// liveness gates. An unavailable gate blocks eviction for every class.
 #[must_use]
 pub fn select_cap_evictions(
     entries: &[RemoteTargetEntry],
@@ -2976,21 +2966,29 @@ impl GateAvailability {
     }
 }
 
-/// Parse the `RCH_GC_GATES` line.
+/// A sweep emits exactly one gate report. A path containing the marker,
+/// a repeated report, or ambiguous fields cannot certify a complete check.
 #[must_use]
 pub fn parse_gate_availability(stdout: &str) -> GateAvailability {
-    let mut out = GateAvailability::default();
-    let Some(line) = stdout.lines().find(|l| l.contains("RCH_GC_GATES")) else {
-        return out;
+    let mut reports = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("RCH_GC_GATES "));
+    let Some(line) = reports.next() else {
+        return GateAvailability::default();
     };
-    for token in line.split_whitespace() {
-        match token.split_once('=') {
-            Some(("handles", v)) => out.handles = v == "1",
-            Some(("procs", v)) => out.processes = v == "1",
-            _ => {}
-        }
+    if reports.next().is_some() {
+        return GateAvailability::default();
     }
-    out
+    let available = |prefix: &str| {
+        let mut values = line
+            .split_whitespace()
+            .filter_map(|token| token.strip_prefix(prefix));
+        values.next() == Some("1") && values.next().is_none()
+    };
+    GateAvailability {
+        handles: available("handles="),
+        processes: available("procs="),
+    }
 }
 
 /// Parse the `RCH_TARGET_ENTRY` lines an [`enumerate_targets_command`] run
@@ -2999,8 +2997,8 @@ pub fn parse_gate_availability(stdout: &str) -> GateAvailability {
 /// Two shapes are accepted: the current
 /// `<newest> <kb> <handles> <procs> <path>` and the pre-gate
 /// `<newest> <kb> <path>`, which parses with both gates
-/// [`GateEvidence::Unknown`] — i.e. an old worker script makes every warm-cache
-/// dir ineligible rather than eligible-by-omission.
+/// [`GateEvidence::Unknown`]. A report without liveness observations cannot
+/// make a directory eligible.
 #[must_use]
 pub fn parse_target_entries(stdout: &str) -> Vec<RemoteTargetEntry> {
     stdout
@@ -4045,28 +4043,37 @@ exit "$TEST_CYGPATH_STATUS"
     /// The conservative rule: a gate that ERRORED reads as "in use". A dir that
     /// fails to prove itself free is never collected.
     #[test]
-    fn an_unavailable_gate_makes_a_warm_cache_dir_ineligible() {
+    fn an_unavailable_gate_blocks_every_class_even_under_cap_pressure() {
         let p = policy();
         for gates in [
             (GateEvidence::Unknown, GateEvidence::Free),
             (GateEvidence::Free, GateEvidence::Unknown),
             (GateEvidence::Unknown, GateEvidence::Unknown),
         ] {
-            for path in [POOL, CACHE] {
-                let verdict = evaluate_gc_candidate(&entry(path, 99 * DAY, gates), NOW, &p);
+            for path in [
+                POOL,
+                CACHE,
+                "/data/projects/repo/.rch-target-hz2-job-1-2-0",
+                "/data/projects/repo/.rch-target-hz2-pid-42",
+                "/data/tmp/rch_target_old",
+            ] {
+                let candidate = entry(path, 99 * DAY, gates);
+                let verdict = evaluate_gc_candidate(&candidate, NOW, &p);
                 assert!(
                     matches!(verdict, GcVerdict::Keep(GcKeepReason::GateUnavailable(_))),
                     "{path} with gates {gates:?} must be ineligible, got {verdict:?}"
+                );
+                assert!(select_cap_evictions(&[candidate], &[verdict], NOW, &p, 1).is_empty());
+                assert_eq!(
+                    evaluate_gc_candidate(&entry(path, 99 * DAY, FREE), NOW, &p),
+                    GcVerdict::Collect
                 );
             }
         }
     }
 
-    /// Per-job dirs keep the idle window as their authority (an unavailable
-    /// gate must not newly freeze a sweep that has always been safe on age
-    /// alone) — but a gate that DID run and says "held" still vetoes them.
     #[test]
-    fn per_job_dirs_keep_idle_window_authority_but_still_honour_a_live_gate() {
+    fn age_alone_cannot_clear_a_per_job_target() {
         let p = policy();
         let job = "/data/projects/repo/.rch-target-hz2-job-1-2-0";
         assert_eq!(
@@ -4075,7 +4082,7 @@ exit "$TEST_CYGPATH_STATUS"
                 NOW,
                 &p
             ),
-            GcVerdict::Collect
+            GcVerdict::Keep(GcKeepReason::GateUnavailable("open-descriptor"))
         );
         assert_eq!(
             evaluate_gc_candidate(
@@ -4157,6 +4164,12 @@ exit "$TEST_CYGPATH_STATUS"
             parse_gate_availability("RCH_GC_GATES handles=1 handles_source=proc procs=0\n");
         assert!(!partial.both());
         assert!(partial.handles);
+        for ambiguous in [
+            "RCH_GC_GATES handles=0 handles=1 procs=1",
+            "RCH_GC_GATES handles=1 procs=1 procs=1",
+        ] {
+            assert!(!parse_gate_availability(ambiguous).both(), "{ambiguous}");
+        }
     }
 
     #[test]
@@ -5291,6 +5304,78 @@ exit "$TEST_CYGPATH_STATUS"
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn scheduled_ttl_keeps_quiet_builds_and_requires_complete_snapshots() {
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let base = root.join("projects");
+        let scratch = root.join("scratch");
+        let registry = root.join("claims");
+        let job = base.join("repo/.rch-target-w-job-1");
+        let pid = base.join("repo/.rch-target-w-pid-2");
+        let legacy = scratch.join("rch_target_old");
+        let idle = base.join("repo/.rch-target-w-job-idle");
+        for dir in [&job, &pid, &legacy, &idle] {
+            source_gc_fixture_dir(dir);
+        }
+        let script = root.join("sweep.sh");
+        std::fs::write(
+            &script,
+            worker_sweep_command_with_registry(
+                base.to_str().unwrap(),
+                60,
+                None,
+                None,
+                registry.to_str().unwrap(),
+            ),
+        )
+        .unwrap();
+        let run = |worker: &std::path::Path| {
+            let output = Command::new("sh")
+                .arg(&script)
+                .env("TMPDIR", &scratch)
+                .env("RCH_WKR_BIN", worker)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let unavailable = run(&root.join("missing-worker"));
+        assert_eq!(parse_worker_reap_metrics(&unavailable), Some((0, 0)));
+        assert_eq!(parse_gc_skips(&unavailable).len(), 4, "{unavailable}");
+        assert!(!registry.exists(), "a skipped dir must not publish a claim");
+
+        // Hold one file, one directory, and one name in a live process's
+        // argv only. A fourth, equally old directory remains collectible.
+        let _file = std::fs::File::open(job.join("artifact.o")).unwrap();
+        let _dir = std::fs::File::open(&legacy).unwrap();
+        let mut owner = Command::new("cat")
+            .arg0(&pid)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = run(&crate::testing::worker_binary());
+        drop(owner.stdin.take());
+        assert!(owner.wait().unwrap().success());
+        assert!(parse_gate_availability(&stdout).both(), "{stdout}");
+        let skips = parse_gc_skips(&stdout);
+        for dir in [&job, &pid, &legacy] {
+            assert!(dir.join("artifact.o").is_file(), "{stdout}");
+            assert!(
+                skips.iter().any(|skip| skip.trigger == "ttl"
+                    && skip.reason == "gate"
+                    && std::path::Path::new(&skip.path) == dir),
+                "{stdout}"
+            );
+        }
+        assert!(!idle.exists(), "{stdout}");
+        assert_eq!(parse_worker_reap_metrics(&stdout).unwrap().0, 1);
+    }
+
+    #[cfg(target_os = "linux")]
     fn source_gc_fixture_claim(
         registry: &std::path::Path,
         root: &std::path::Path,
@@ -5418,6 +5503,7 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
                 registry.to_str().unwrap(),
             ))
             .env("TMPDIR", &private_tmp)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -5479,6 +5565,7 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
                 .arg("-c")
                 .arg(&command)
                 .env("TMPDIR", &scratch)
+                .env("RCH_WKR_BIN", crate::testing::worker_binary())
                 .output()
                 .unwrap()
         };
@@ -5560,6 +5647,7 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
                 registry.to_str().unwrap(),
             ))
             .env("TMPDIR", scratch)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .output()
             .unwrap();
         assert!(!output.status.success(), "{output:?}");
@@ -5603,6 +5691,7 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
                 ),
             ])
             .env("TMPDIR", &scratch)
+            .env("RCH_WKR_BIN", crate::testing::worker_binary())
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");

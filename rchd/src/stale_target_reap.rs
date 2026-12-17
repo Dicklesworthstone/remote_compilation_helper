@@ -25,8 +25,9 @@
 //!   (`<base>/<repo>/<glob>`). A bare `target`, a source dir, `.git`, `.beads`,
 //!   etc. are structurally unreachable by the glob + depth.
 //! - A dir is removed only if **neither it nor any descendant** was modified
-//!   within the idle window (default 12h), and the durable source registry has
-//!   no overlapping active or pending claim. Quiet outputs awaiting recovery
+//!   within the idle window (default 12h). Complete handle and process snapshots
+//!   must show no live use, and the durable source registry must have no
+//!   overlapping active or pending claim. Quiet outputs awaiting recovery
 //!   remain owned even when their original process has exited.
 //! - The shared builder reserves each deletion durably under the admission
 //!   metadata lock. A killed sweep leaves its reservation intact, preventing a
@@ -189,6 +190,15 @@ fn parse_reap_metrics(stdout: &str) -> Option<ReapMetrics> {
 
 fn ensure_sweep_command_success(result: &CommandResult) -> anyhow::Result<()> {
     if result.success() {
+        // A worker can finish discovery and emit zero removals even when
+        // every target was ineligible because the census failed.
+        let gates = stale_target_reap::parse_gate_availability(&result.stdout);
+        anyhow::ensure!(
+            gates.both(),
+            "incomplete stale-target sweep (open descriptors={}, processes={}). Check the worker process reader and snapshot support with rch gc --dry-run",
+            gates.handles,
+            gates.processes
+        );
         return Ok(());
     }
 
@@ -321,12 +331,8 @@ impl StaleTargetReaper {
             stats.workers_checked += 1;
             let worker_id = worker_state.config.read().await.id.clone();
 
-            // Only sweep workers we can reliably SSH to. The mtime predicate — not
-            // worker idleness — is what protects active builds, so we deliberately
-            // do NOT skip busy workers: a busy worker may have stale dirs in repos
-            // it is not currently building, which is the entire reason this sweep
-            // exists. Active dirs on a busy worker are still preserved because they
-            // are touched within the idle window.
+            // A busy worker may still have stale targets in unrelated repos.
+            // Each candidate must clear the age, liveness and ownership checks.
             if !self.is_worker_sweepable(&worker_state, &worker_id).await {
                 stats.workers_skipped += 1;
                 continue;
@@ -475,10 +481,11 @@ impl StaleTargetReaper {
             .ok_or_else(|| {
                 anyhow::anyhow!("stale-target sweep cancelled by worker state change")
             })??;
+        // Preserve the audit trail even if the final report is incomplete.
+        log_reap_audit(&worker_id, &result.stdout);
         ensure_sweep_command_success(&result)?;
         let metrics = parse_reap_metrics(&result.stdout)
             .ok_or_else(|| anyhow::anyhow!("stale-target sweep did not report complete metrics"))?;
-        log_reap_audit(&worker_id, &result.stdout);
 
         debug!(
             worker = %worker_id,
@@ -1126,6 +1133,32 @@ mod tests {
     #[test]
     fn parse_metrics_missing_line() {
         assert!(parse_reap_metrics("no metrics\n").is_none());
+    }
+
+    #[test]
+    fn zero_removals_only_count_as_a_successful_sweep_with_both_observations() {
+        let ok = "RCH_GC_GATES handles=1 handles_source=proc procs=1";
+        for (report, success) in [
+            (ok.to_owned(), true),
+            (String::new(), false),
+            ("RCH_GC_GATES handles=0 procs=1".to_owned(), false),
+            ("RCH_GC_GATES handles=1 procs=0".to_owned(), false),
+            (format!("RCH_GC_ROOT base /worker/{ok}"), false),
+            (format!("{ok}\nRCH_GC_GATES handles=0 procs=0"), false),
+        ] {
+            let result = CommandResult {
+                exit_code: 0,
+                stdout: format!("{report}\nRCH_WORKER_REAP_METRICS removed=0 freed_kb=0\n"),
+                stderr: String::new(),
+                duration_ms: 10,
+            };
+            assert_eq!(parse_reap_metrics(&result.stdout).unwrap().removed, 0);
+            assert_eq!(
+                ensure_sweep_command_success(&result).is_ok(),
+                success,
+                "{report}"
+            );
+        }
     }
 
     #[test]

@@ -538,11 +538,9 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     ///
     /// Four classes are considered: per-job/per-pid `.rch-target-*` dirs,
     /// legacy `rch_target_*` trees, pooled `.rch-target-*-pool-*` stores and
-    /// the durable per-worker `rch-cargo-cache-*` caches. The two warm-cache
-    /// classes are collected only when ALL of these hold: idle past their
-    /// configured window, no open file descriptor anywhere under the dir, and
-    /// no live process rooted at it. A gate that cannot be evaluated counts as
-    /// "in use" — an error never makes a dir eligible.
+    /// the durable per-worker `rch-cargo-cache-*` caches. Every directory must
+    /// be idle past its configured window, with no open descriptors under it
+    /// and no live process rooted at it. An unavailable check counts as in use.
     ///
     /// It also lists stale-target GC reservations (`fc-*.claim`) left by a GC
     /// run that died mid-removal; each one fences its tree for every build.
@@ -6629,8 +6627,7 @@ async fn handle_gc(
             }
             if !handles_ok || !procs_ok {
                 println!(
-                    "    {} a gate that cannot be evaluated counts as in-use: pooled and \
-                     cargo-cache dirs stay put",
+                    "    {} directories with unavailable liveness checks are kept",
                     style.muted("!")
                 );
             }
