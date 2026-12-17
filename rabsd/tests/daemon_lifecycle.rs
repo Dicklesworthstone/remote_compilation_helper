@@ -129,6 +129,180 @@ fn private_daemon(root: &Path) -> Command {
     command
 }
 
+// Exercise the packaged CLI against a single Unix connection. A failed
+// acknowledgement must never cause a new request or a second connection.
+fn operator_exchange(
+    args: &[&str],
+    hello: &[u8],
+    response: Option<(&str, &[u8])>,
+) -> std::process::Output {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let listener = UnixListener::bind(root.path().join("daemon.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let child = private_daemon(root.path())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
+    };
+    let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+    assert_eq!(
+        poll(&mut fds, Some(&timeout)).unwrap(),
+        1,
+        "no connection for {args:?}"
+    );
+    let (socket, _) = listener.accept().unwrap();
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut peer = BufReader::new(socket);
+    for (kind, reply) in std::iter::once(("hello", hello)).chain(response) {
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["kind"], kind, "{args:?}");
+        peer.get_mut().write_all(reply).unwrap();
+    }
+    // EOF also exercises an unterminated final frame. Drain the other
+    // direction to catch an operation sent despite a rejected hello.
+    let _ = peer.get_ref().shutdown(std::net::Shutdown::Write);
+    let mut extra = Vec::new();
+    peer.read_to_end(&mut extra).unwrap();
+    assert!(extra.is_empty(), "unexpected extra request {extra:?}");
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "second connection for {args:?}"
+    );
+    output
+}
+
+#[test]
+fn operator_status_distinguishes_unavailable_refused_and_invalid_replies() {
+    let hello = b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n";
+    let status = b"{\"kind\":\"coord-status\",\"v\":1,\"available\":false,\"future\":9}\n";
+    let refusal = b"{\"kind\":\"refusal\",\"reason\":\"status-capacity\",\"detail\":\"busy\"}\n";
+    let args = ["--coord-status"];
+    let out = operator_exchange(&args, hello, Some(("status", status)));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, status);
+    for out in [
+        operator_exchange(&args, refusal, None),
+        operator_exchange(&args, hello, Some(("status", refusal))),
+    ] {
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert_eq!(out.stdout, refusal);
+    }
+    for frame in [
+        b"not-json\n".as_slice(),
+        b"\xff\n",
+        b"{\"kind\":\"coord-status\",\"v\":99,\"available\":true}\n",
+        b"{\"kind\":\"coord-status\",\"v\":1,\"v\":1,\"available\":true}\n",
+        b"{\"kind\":\"coord-status\",\"v\":1,\"available\":false,\"available\":true}\n",
+        b"{\"kind\":\"refusal\",\"reason\":\" \"}\n",
+        b"{\"kind\":\"refusal\",\"kind\":\"coord-status\",\"v\":1,\"available\":true}\n",
+        &status[..status.len() - 1],
+    ] {
+        let out = operator_exchange(&args, hello, Some(("status", frame)));
+        assert_eq!(out.status.code(), Some(1), "{frame:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no valid reply"));
+    }
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let out = private_daemon(root.path())
+        .args(["--coord-status", "ignored"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn operator_rejects_mismatched_list_bundle_and_mutation_receipts() {
+    use serde_json::json;
+    let hello = b"{\"kind\":\"hello-ok\",\"transport\":1,\"application\":1}\n";
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("event.json");
+    let event = json!({
+        "kind":"status", "incident_id":"one", "class":"storage-exhaustion", "event_kind":"detect"
+    });
+    std::fs::write(&file, event.to_string()).unwrap();
+    let record = ["--incident-record", file.to_str().unwrap()];
+    let list = ["--incident-list", "--namespace", "triage"];
+    let bundle = ["--incident-bundle", "one", "--namespace", "triage"];
+    let reject = |args: &[&str], kind, frame: &[u8]| {
+        let out = operator_exchange(args, hello, Some((kind, frame)));
+        assert_eq!(out.status.code(), Some(1), "{kind}: {out:?}");
+        assert!(out.stdout.is_empty(), "{kind}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("before retrying"));
+    };
+    reject(&record, "incident-record", b"");
+    reject(
+        &["--speculation-status"],
+        "speculation-status",
+        b"garbled\n",
+    );
+    let cases: &[(&[&str], &str, serde_json::Value)] = &[
+        (
+            &list,
+            "incident-list",
+            json!({"kind":"coord-status","v":1,"available":true}),
+        ),
+        (
+            &list,
+            "incident-list",
+            json!({
+                "kind":"incident-list","v":2,"incidents":[],"total_incidents":1,"truncated":false
+            }),
+        ),
+        (
+            &list,
+            "incident-list",
+            json!({
+                "kind":"incident-list","v":2,"incidents":[{"incident_id":"one","namespace":"other"}],
+                "total_incidents":1,"truncated":false
+            }),
+        ),
+        (
+            &bundle,
+            "incident-bundle",
+            json!({
+                "kind":"incident-bundle", "v":2, "schema_version":2, "namespace":"triage",
+                "incident_id":"other", "is_advisory_only":false,
+                "claims_completed_containment":false, "claims_completed_recovery":false
+            }),
+        ),
+        (
+            &record,
+            "incident-record",
+            json!({
+                "kind":"incident-recorded","incident_id":"two","seq":1,
+                "class":"storage-exhaustion","namespace":"default"
+            }),
+        ),
+        (
+            &["--speculation-gate"],
+            "speculation-gate",
+            json!({
+                "kind":"speculation-gate-result","posture":"default-off-gated","default_on_permitted":true
+            }),
+        ),
+    ];
+    for (args, kind, reply) in cases {
+        reject(args, kind, format!("{reply}\n").as_bytes());
+    }
+}
+
 fn assert_config_refusal(command: &mut Command, expected: &str) {
     let output = command.output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{command:?}: {output:?}");

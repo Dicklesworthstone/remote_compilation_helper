@@ -49,6 +49,19 @@ evidence**, and **unsupported legacy commands**):
   - `rch why crate`, `rch why rebuild`, `rch why worker`, `rch why volatile`, `rch why slow` — **UNSUPPORTED**; use `rch why {action, miss, refusal, fragmentation}`, `rch rabs doctor`, `rabsd --coord-status`, and `rabs-replay pair`.
   - `rch rabs status`, `rch rabs replay`, `rch rabs shadow-report`, `rch rabs object locate`, `rch rabs cache`, `rch rabs advise`, `rch rabs benchmark`, `rch rabs protocol` — **UNSUPPORTED**; use `rabsd --coord-status`, `rabs-replay`, `rch rabs {action show, operation show, object stat, object verify}`, `rch rabs {telemetry, doctor, locate, verify, quarantine, gc, inventory, worker, mode, canary, rollback, release-verdict}`, and `rch doctor --fleet`.
 
+**Check the exit status before acting on a daemon reply**
+
+Live `rabsd` status, speculation, prewarm and incident commands exit 0 after
+delivering a matching JSON reply. Check `available` on coordinator status and
+`default_on_permitted` on speculation decisions. Either can legitimately be
+false. A daemon refusal returns one JSON line on stdout and exits 1.
+
+An incomplete, incompatible or unrelated reply also exits 1, with a diagnostic
+on stderr. If a connection breaks or stdout fails, the daemon may already have
+recorded the change. The client never resubmits it automatically. Check
+`rabsd --incident-bundle <id> --namespace <ns>` for the event before submitting
+it again. If the daemon has stopped, add `--offline` to read the same journal.
+
 **Read recorded action state**
 
 Both action command forms read the daemon's existing metadata directly through

@@ -78,14 +78,17 @@ fn spawn_daemon(dir: &Path) -> DaemonGuard {
     guard
 }
 
-fn rabsd_cli(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rabsd"))
-        .args(args)
+fn operator(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rabsd"));
+    command
         .env("RABS_SOCKET_PATH", dir.join("rabsd.sock"))
         .env("RABS_STATE_DIR", dir.join("state"))
-        .env("RABS_CONFIG", "/nonexistent-rabs-config")
-        .output()
-        .expect("run rabsd CLI")
+        .env("RABS_CONFIG", "/nonexistent-rabs-config");
+    command
+}
+
+fn rabsd_cli(dir: &Path, args: &[&str]) -> Output {
+    operator(dir).args(args).output().expect("run rabsd CLI")
 }
 
 fn record_via_cli(dir: &Path, name: &str, payload: &Value) -> Value {
@@ -135,6 +138,113 @@ fn send_raw_frames(socket: &Path, frames: &[&str]) -> Vec<String> {
         replies.push(line);
     }
     replies
+}
+
+#[test]
+fn operator_refusals_stay_on_one_line_and_valid_receipts_survive_normalization() {
+    let dir = socket_test_dir();
+    let root = dir.path();
+    let _daemon = spawn_daemon(root);
+    let invalid = root.join("rejected.json");
+    let class = "bad\\name\nnext\"\r\t";
+    let event = json!({"incident_id":"bad","class":class,"event_kind":"detect"});
+    std::fs::write(&invalid, event.to_string()).unwrap();
+    let out = rabsd_cli(root, &["--incident-record", invalid.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let line = String::from_utf8(out.stdout).unwrap();
+    assert!(line.ends_with('\n'));
+    assert_eq!(line.lines().count(), 1);
+    let refusal: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(refusal["kind"], "refusal");
+    assert_eq!(refusal["reason"], "bad-incident-record");
+    assert_eq!(
+        refusal["detail"],
+        format!("unknown incident class '{class}'")
+    );
+
+    let recorded = record_via_cli(
+        root,
+        "first",
+        &json!({
+            "kind":"status", "incident_id":"  id \t 1 ", "class":" StorageExhaustion ",
+            "event_kind":"detect"
+        }),
+    );
+    assert_eq!(recorded["class"], "storage-exhaustion");
+    assert_eq!(recorded["namespace"], "default");
+    assert_eq!(recorded["incident_id"], "id 1");
+    let list = rabsd_cli(root, &["--incident-list", "--namespace", "default"]);
+    assert!(list.status.success(), "{list:?}");
+    let list: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list["total_incidents"], 1);
+    assert_eq!(list["incidents"][0]["incident_id"], "id 1");
+
+    for (flag, kind) in [
+        ("--speculation-status", "speculation-status"),
+        ("--speculation-gate", "speculation-gate-result"),
+    ] {
+        let out = rabsd_cli(root, &[flag]);
+        assert!(out.status.success(), "{out:?}");
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["kind"], kind);
+        assert_eq!(reply["default_on_permitted"], false);
+    }
+    let workspace = root.join("ws");
+    std::fs::create_dir(&workspace).unwrap();
+    let payload = root.join("prewarm.json");
+    let event = json!({
+        "event_id":"hook-1", "event_kind":"branch-checkout", "workspace_root":workspace,
+        "head_commit_oid":"test-parent", "worktree_id":"wt-main"
+    });
+    std::fs::write(&payload, event.to_string()).unwrap();
+    let out = rabsd_cli(root, &["--git-prewarm", payload.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["kind"], "git-prewarm-result");
+    assert_eq!(receipt["event_id"], event["event_id"]);
+    assert_eq!(receipt["head_commit_oid"], event["head_commit_oid"]);
+    assert!(receipt["receipt_seq"].is_u64());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_output_never_panics_or_repeats_a_committed_incident() {
+    let dir = socket_test_dir();
+    let root = dir.path();
+    let mut daemon = spawn_daemon(root);
+    let event = root.join("event.json");
+    std::fs::write(
+        &event,
+        json!({
+            "incident_id":"full-output","class":"storage-exhaustion","event_kind":"detect"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for args in [
+        &["--incident-record", event.to_str().unwrap()][..],
+        &["--incident-list"],
+        &["--coord-status"],
+        &["--speculation-status"],
+        &["--check-config"],
+    ] {
+        let full = std::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let out = operator(root).args(args).stdout(full).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("cannot deliver reply"), "{args:?}: {error}");
+        assert!(!error.contains("panicked"), "{args:?}: {error}");
+    }
+    daemon.stop();
+    let out = bundle_via_cli(root, "full-output", Some("default"), true);
+    assert!(out.status.success(), "{out:?}");
+    let bundle: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let detections = bundle["detections"].as_array().unwrap();
+    assert_eq!(detections.len(), 1);
+    assert_eq!(detections[0]["occurrences"], 1);
 }
 
 #[test]
