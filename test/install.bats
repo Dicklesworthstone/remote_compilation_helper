@@ -9,29 +9,77 @@
 # Test helper setup
 setup() {
     export INSTALL_SCRIPT="$BATS_TEST_DIRNAME/../install.sh"
-    export TEST_DIR=$(mktemp -d)
+    export TEST_DIR="$BATS_TEST_TMPDIR"
+    export HOME="$TEST_DIR/home" TMPDIR="$TEST_DIR"
+    export XDG_RUNTIME_DIR="$TEST_DIR/runtime" XDG_CACHE_HOME="$HOME/.cache"
+    export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
+    export RCH_RUNTIME_DIR="$XDG_RUNTIME_DIR" RCH_SOCKET_PATH="$TEST_DIR/rch.sock"
     export INSTALL_DIR="$TEST_DIR/bin"
     export CONFIG_DIR="$TEST_DIR/config"
 
     # Override env vars to use test directories
     export RCH_INSTALL_DIR="$INSTALL_DIR"
     export RCH_CONFIG_DIR="$CONFIG_DIR"
-    export RCH_SKIP_DOCTOR=1
-    export RCH_NO_HOOK=1
+    unset RCH_INSTALLER_LIB RCH_SKIP_FLEET_SYNC RCH_RABS_INSTALL_DIR RCH_OFFLINE_RABS_TARBALL VERSION
+    export RCH_NO_HOOK=1 RCH_NO_RC=1 RCH_SKIP_SKILL=1
     export NO_GUM=1
 
-    mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
+    mkdir -p "$HOME" "$INSTALL_DIR" "$CONFIG_DIR" "$XDG_RUNTIME_DIR" "$TEST_DIR/tools"
+    # Fail on network access even if a fallback hides the failed request.
+    printf '%s\n' '#!/bin/sh' 'echo curl >> "$TEST_DIR/network"' 'exit 97' > "$TEST_DIR/tools/curl"
+    chmod +x "$TEST_DIR/tools/curl"
+    export PATH="$TEST_DIR/tools:$PATH"
 }
 
 teardown() {
-    rm -rf "$TEST_DIR"
+    [[ ! -e "$TEST_DIR/network" ]]
 }
 
-# Helper to source install.sh functions
-load_install_functions() {
-    # Source just the functions by running with --help (exits early)
-    # This is a workaround since sourcing directly would run main()
-    true
+run_installer() {
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        LOCK_FILE="$TEST_DIR/install.lock"
+        systemctl() { return 0; }
+        launchctl() { return 0; }
+        resolve_uninstall_socket_paths() { echo "$RCH_SOCKET_PATH"; }
+        main "$@"
+    ' installer-test "$@"
+}
+
+write_core_fixture() {
+    local dir="$1" binary
+    shift
+    mkdir -p "$dir"
+    for binary in "$@"; do
+        cat > "$dir/$binary" <<'EOF'
+#!/bin/sh
+echo "RCH installer test fixture: ${0##*/}" >&2
+case "$*" in
+    --version) echo "${0##*/} 0.1.0-test (commit abc123)" ;;
+    "--color never config get general.role") echo worker ;;
+    *) exit 97 ;;
+esac
+EOF
+        chmod +x "$dir/$binary"
+    done
+}
+
+make_rabs_archive() {
+    local pkg="$TEST_DIR/pkg"
+    printf '%s\n' '#!/bin/sh' 'touch "$TEST_DIR/activated"' > "$pkg/rabs-install"
+    chmod +x "$pkg/rabs-install"
+    tar -czf "$TEST_DIR/core.tar.gz" -C "$pkg" rch rchd rch-wkr rch-hook rabs-install
+}
+
+run_rabs_archive() {
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=local
+        WITH_RABS=true
+        install_from_tarball "$TEST_DIR/core.tar.gz"
+    '
 }
 
 # ============================================================================
@@ -108,26 +156,55 @@ load_install_functions() {
 }
 
 @test "install.sh --verify-only succeeds when binaries present" {
-    # Create mock binaries
-    mkdir -p "$INSTALL_DIR"
-    cat > "$INSTALL_DIR/rch" << 'EOF'
-#!/bin/bash
-echo "rch 0.1.0"
-EOF
-    chmod +x "$INSTALL_DIR/rch"
-
-    cat > "$INSTALL_DIR/rchd" << 'EOF'
-#!/bin/bash
-echo "rchd 0.1.0"
-EOF
-    chmod +x "$INSTALL_DIR/rchd"
-
-    # Create minimal config
-    mkdir -p "$CONFIG_DIR"
-    echo "socket_path = \"/tmp/rch.sock\"" > "$CONFIG_DIR/daemon.toml"
-
+    write_core_fixture "$INSTALL_DIR" rch rchd rch-wkr rch-hook
+    touch "$CONFIG_DIR/daemon.toml"
     run bash "$INSTALL_SCRIPT" --verify-only
     [[ "$status" -eq 0 ]]
+    [[ "$output" == *"rch-hook: 0.1.0-test"* ]]
+    [[ "$output" == *"Installation verified"* ]]
+}
+
+@test "verify-only checks a standalone worker without dispatcher configuration" {
+    write_core_fixture "$INSTALL_DIR" rch-wkr
+    run bash "$INSTALL_SCRIPT" --worker --verify-only
+    [[ "$status" -eq 0 ]]
+    [[ "$output" == *"rch-wkr: 0.1.0-test"* ]]
+}
+
+@test "a legacy local-only installation can omit the worker only with fleet sync disabled" {
+    write_core_fixture "$INSTALL_DIR" rch rchd
+    touch "$CONFIG_DIR/daemon.toml"
+    run bash "$INSTALL_SCRIPT" --verify-only
+    [[ "$status" -ne 0 && "$output" == *"rch-wkr: not found"* ]]
+    export RCH_SKIP_FLEET_SYNC=1
+    run bash "$INSTALL_SCRIPT" --verify-only
+    [[ "$status" -eq 0 && "$output" == *"fleet sync disabled"* ]]
+    ln -s "$TEST_DIR/absent" "$INSTALL_DIR/rch-wkr"
+    run bash "$INSTALL_SCRIPT" --verify-only
+    [[ "$status" -ne 0 && "$output" == *"rch-wkr: not found"* ]]
+}
+
+@test "verify-only rejects a plausible version printed by a failing program" {
+    write_core_fixture "$INSTALL_DIR" rch rchd rch-wkr
+    touch "$CONFIG_DIR/daemon.toml"
+    printf 'exit 23\n' >> "$INSTALL_DIR/rchd"
+    run bash "$INSTALL_SCRIPT" --verify-only
+    [[ "$status" -ne 0 && "$output" == *"rchd: version probe failed"* ]]
+    [[ "$output" != *"Installation verified"* ]]
+}
+
+@test "verify-only rejects empty, mismatched and multiline worker responses" {
+    write_core_fixture "$INSTALL_DIR" rch rchd
+    touch "$CONFIG_DIR/daemon.toml"
+    local reply
+    for reply in '' 'rch 0.1.0-test' 'rch-wkr 0.1.1' 'rch-wkr unknown' $'rch-wkr 0.1.0-test\nextra'; do
+        printf '%s\n' '#!/bin/sh' 'echo "$REPLY_TEXT"' > "$INSTALL_DIR/rch-wkr"
+        chmod +x "$INSTALL_DIR/rch-wkr"
+        export REPLY_TEXT="$reply"
+        run bash "$INSTALL_SCRIPT" --verify-only
+        [[ "$status" -ne 0 && "$output" == *"rch-wkr:"* ]]
+        [[ "$output" != *"Installation verified"* ]]
+    done
 }
 
 # ============================================================================
@@ -141,33 +218,173 @@ EOF
 }
 
 @test "install.sh --offline fails with missing tarball" {
-    run bash "$INSTALL_SCRIPT" --offline /nonexistent/path.tar.gz --yes
-    [[ "$status" -ne 0 ]]
+    run_installer --offline "$TEST_DIR/absent.tar.gz" --yes
+    [[ "$status" -ne 0 && "$output" == *"Tarball not found"* ]]
 }
 
 @test "install.sh --offline installs from valid tarball" {
-    # Create mock tarball
     local pkg_dir="$TEST_DIR/pkg"
-    mkdir -p "$pkg_dir"
+    write_core_fixture "$pkg_dir" rch rchd rch-wkr rch-hook
+    tar -czf "$TEST_DIR/backup.tar.gz" -C "$pkg_dir" rch rchd rch-wkr rch-hook
 
-    cat > "$pkg_dir/rch" << 'EOF'
-#!/bin/bash
-echo "rch 0.1.0"
-EOF
-    chmod +x "$pkg_dir/rch"
-
-    cat > "$pkg_dir/rchd" << 'EOF'
-#!/bin/bash
-echo "rchd 0.1.0"
-EOF
-    chmod +x "$pkg_dir/rchd"
-
-    tar -czf "$TEST_DIR/rch.tar.gz" -C "$pkg_dir" rch rchd
-
-    run bash "$INSTALL_SCRIPT" --offline "$TEST_DIR/rch.tar.gz" --yes
+    # Model an installer distributed without the source tree or skill.
+    cp "$INSTALL_SCRIPT" "$TEST_DIR/install.sh"
+    export INSTALL_SCRIPT="$TEST_DIR/install.sh" RCH_SKIP_DAEMON_RESTART=1
+    unset RCH_SKIP_SKILL
+    cd "$TEST_DIR"
+    run_installer --offline "$TEST_DIR/backup.tar.gz" --easy-mode --yes --no-service
     [[ "$status" -eq 0 ]]
-    [[ -x "$INSTALL_DIR/rch" ]]
-    [[ -x "$INSTALL_DIR/rchd" ]]
+    [[ "$output" == *"Installation verified"* ]]
+    [[ "$output" == *"skipping skill download"* ]]
+    [[ "$output" == *"skipping fleet sync and doctor"* ]]
+    [[ ! -e "$HOME/.claude/skills/rch" && ! -e "$HOME/.codex/skills/rch" ]]
+    local binary
+    for binary in rch rchd rch-hook rch-wkr; do
+        [[ -x "$INSTALL_DIR/$binary" ]]
+        cmp "$pkg_dir/$binary" "$INSTALL_DIR/$binary"
+    done
+}
+
+@test "offline version comes from the archive basename ahead of checkout metadata" {
+    printf '%s\n' '# remote_compilation_helper' 'version = "9.9.9"' > "$TEST_DIR/Cargo.toml"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        cd "$TEST_DIR"
+        OFFLINE_TARBALL="rch-v1.2.3/rch-v2.3.4.tar.gz"
+        detect_target_version
+        [[ "$VERSION" == 2.3.4 ]]
+    '
+    [[ "$status" -eq 0 ]]
+}
+
+@test "late destination directory stops RABS activation and preserves installed binaries" {
+    write_core_fixture "$TEST_DIR/pkg" rch rchd rch-wkr rch-hook
+    make_rabs_archive
+    mkdir "$INSTALL_DIR/rch-hook"
+    echo retained > "$INSTALL_DIR/rchd"
+    run_rabs_archive
+    [[ "$status" -ne 0 && "$output" == *"Unusable binary destination"* ]]
+    [[ ! -e "$TEST_DIR/activated" && ! -e "$INSTALL_DIR/rch" ]]
+    [[ $(cat "$INSTALL_DIR/rchd") == retained ]]
+    [[ -z $(ls -A "$INSTALL_DIR/rch-hook") ]]
+}
+
+@test "wrong executable identity stops RABS activation before replacing the core" {
+    write_core_fixture "$TEST_DIR/pkg" rch rchd rch-wkr
+    printf '%s\n' '#!/bin/sh' 'echo "rch 0.1.0-test"' > "$TEST_DIR/pkg/rch-hook"
+    chmod +x "$TEST_DIR/pkg/rch-hook"
+    make_rabs_archive
+    run_rabs_archive
+    [[ "$status" -ne 0 && "$output" == *"rch-hook: unexpected --version response"* ]]
+    [[ ! -e "$TEST_DIR/activated" && ! -e "$INSTALL_DIR/rchd" ]]
+}
+
+@test "complete archive reaches the RABS installer and publishes all four core binaries" {
+    write_core_fixture "$TEST_DIR/pkg" rch rchd rch-wkr rch-hook
+    make_rabs_archive
+    run_rabs_archive
+    [[ "$status" -eq 0 ]]
+    [[ -e "$TEST_DIR/activated" ]]
+    [[ -x "$INSTALL_DIR/rch" && -x "$INSTALL_DIR/rchd" ]]
+    [[ -x "$INSTALL_DIR/rch-wkr" && -x "$INSTALL_DIR/rch-hook" ]]
+}
+
+@test "signed split archives require both valid signatures and the correct worker identity" {
+    command -v minisign >/dev/null || skip "requires minisign"
+    local core=rch-v2.1.43-x86_64-unknown-linux-gnu.tar.gz
+    local sidecar=rabs-v2.1.43-x86_64-unknown-linux-gnu.tar.gz
+    local scenario asset
+    minisign -G -W -p "$TEST_DIR/test.pub" -s "$TEST_DIR/test.key" >/dev/null
+    for scenario in wrong-worker bad-signature valid; do
+        export RELEASE_DIR="$TEST_DIR/$scenario"
+        write_core_fixture "$RELEASE_DIR" rch rch-hook rchd
+        if [[ "$scenario" == wrong-worker ]]; then
+            printf '%s\n' '#!/bin/sh' 'echo "rch 0.1.0-test"' > "$RELEASE_DIR/rch-wkr"
+            chmod +x "$RELEASE_DIR/rch-wkr"
+        else
+            write_core_fixture "$RELEASE_DIR" rch-wkr
+        fi
+        printf '%s\n' '#!/bin/sh' 'echo "$2" > "$RELEASE_DIR/activated"' > "$RELEASE_DIR/rabs-install"
+        chmod +x "$RELEASE_DIR/rabs-install"
+        tar -czf "$RELEASE_DIR/$core" -C "$RELEASE_DIR" rch rch-hook rchd rch-wkr
+        tar -czf "$RELEASE_DIR/$sidecar" -C "$RELEASE_DIR" rabs-install
+        for asset in "$core" "$sidecar"; do
+            (
+                cd "$RELEASE_DIR"
+                if command -v sha256sum >/dev/null; then
+                    sha256sum "$asset" > "$asset.sha256"
+                else
+                    shasum -a 256 "$asset" > "$asset.sha256"
+                fi
+                if [[ "$asset" == "$sidecar" && "$scenario" == bad-signature ]]; then
+                    cp "$core.minisig" "$sidecar.minisig"
+                else
+                    minisign -Sm "$asset" -s "$TEST_DIR/test.key"
+                fi
+            )
+        done
+        run bash -euc '
+            export RCH_INSTALLER_LIB=1
+            source "$INSTALL_SCRIPT"
+            MODE=local WITH_RABS=true REQUIRE_SIGNATURE=true VERSION=2.1.43
+            TARGET=linux-x86_64 RELEASE_ARCHIVE_EXT=tar.gz
+            RELEASE_TARGETS=(x86_64-unknown-linux-gnu)
+            RELEASE_MINISIGN_PUBLIC_KEY=$(tail -1 "$TEST_DIR/test.pub")
+            curl() {
+                [[ "$1" == -fsSL && "$3" == -o ]] || return 97
+                cp "$RELEASE_DIR/${2##*/}" "$4"
+            }
+            clone_and_build_from_source() { exit 97; }
+            download_binaries
+        '
+        if [[ "$scenario" == valid ]]; then
+            [[ "$status" -eq 0 && -x "$INSTALL_DIR/rch-wkr" ]]
+            [[ $(cat "$RELEASE_DIR/activated") == */"$sidecar" ]]
+        else
+            [[ "$status" -ne 0 && ! -e "$RELEASE_DIR/activated" && ! -e "$INSTALL_DIR/rchd" ]]
+            if [[ "$scenario" == wrong-worker ]]; then
+                [[ "$output" == *"rch-wkr: unexpected --version response"* ]]
+            else
+                [[ "$output" == *"Minisign signature verification failed for $sidecar"* ]]
+            fi
+        fi
+    done
+}
+
+@test "split build checks the frontend destination and rejects dangling links" {
+    write_core_fixture "$TEST_DIR/daemon-release" rchd rch-wkr
+    write_core_fixture "$TEST_DIR/wrapper-release" rch
+    write_core_fixture "$TEST_DIR/hook-release" rch-hook
+    ln -s "$TEST_DIR/absent" "$INSTALL_DIR/rch-hook"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=local WITH_RABS=true SOURCE_HAS_HOOK_FRONTEND=true TARGET_DIR="$TEST_DIR"
+        validate_split_binaries
+    '
+    [[ "$status" -ne 0 && "$output" == *"Unusable binary destination"*"/rch-hook"* ]]
+    [[ -L "$INSTALL_DIR/rch-hook" && ! -e "$TEST_DIR/absent" ]]
+}
+
+@test "a destination created during daemon drain cannot redirect the staged client" {
+    write_core_fixture "$TEST_DIR/pkg" rch
+    write_core_fixture "$INSTALL_DIR" rch
+    unset RCH_SKIP_DAEMON_RESTART
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        MODE=local EASY_MODE=true DAEMON_BINARY_INSTALLED=true
+        system_rchd_service_active() { return 1; }
+        restart_daemon_if_needed() {
+            mv "$INSTALL_DIR/rch" "$TEST_DIR/old"
+            mkdir "$INSTALL_DIR/rch"
+        }
+        install_binary_file "$TEST_DIR/pkg/rch" "$INSTALL_DIR/rch"
+    '
+    [[ "$status" -ne 0 && "$output" == *"Unusable binary destination"* ]]
+    [[ -x "$TEST_DIR/old" && -d "$INSTALL_DIR/rch" ]]
+    [[ -z $(ls -A "$INSTALL_DIR/rch") ]]
 }
 
 # ============================================================================
@@ -181,7 +398,7 @@ EOF
     touch "$INSTALL_DIR/rchd"
     touch "$INSTALL_DIR/rch-wkr"
 
-    run bash "$INSTALL_SCRIPT" --uninstall --yes
+    run_installer --uninstall --yes
     [[ "$status" -eq 0 ]]
     [[ ! -f "$INSTALL_DIR/rch" ]]
     [[ ! -f "$INSTALL_DIR/rchd" ]]
@@ -197,7 +414,7 @@ EOF
     run bash "$INSTALL_SCRIPT" --help
     [[ "$status" -eq 0 ]]
     # Output should not contain ANSI escape codes
-    [[ "$output" != *$'\033['* ]] || true  # May still have some from Gum
+    [[ "$output" != *$'\033['* ]]
 }
 
 @test "install.sh respects NO_GUM" {
@@ -222,16 +439,26 @@ EOF
 # ============================================================================
 
 @test "install.sh detects HTTPS_PROXY" {
-    export HTTPS_PROXY="http://proxy.example.com:8080"
-    # Can't fully test without network, but verify env var is documented
-    run bash "$INSTALL_SCRIPT" --help
-    [[ "$output" == *"HTTPS_PROXY"* ]]
+    export HTTPS_PROXY="http://private@proxy.example.com:8080"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        setup_proxy
+        [[ "${PROXY_ARGS[0]}" == --proxy && "${PROXY_ARGS[1]}" == "$HTTPS_PROXY" ]]
+    '
+    [[ "$status" -eq 0 && "$output" == *"HTTPS proxy"* && "$output" != *"private"* ]]
 }
 
 @test "install.sh detects HTTP_PROXY" {
-    export HTTP_PROXY="http://proxy.example.com:8080"
-    run bash "$INSTALL_SCRIPT" --help
-    [[ "$output" == *"HTTP_PROXY"* ]]
+    unset HTTPS_PROXY
+    export HTTP_PROXY="http://private@proxy.example.com:8080"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        setup_proxy
+        [[ "${PROXY_ARGS[0]}" == --proxy && "${PROXY_ARGS[1]}" == "$HTTP_PROXY" ]]
+    '
+    [[ "$status" -eq 0 && "$output" == *"HTTP proxy"* && "$output" != *"private"* ]]
 }
 
 # ============================================================================
@@ -239,19 +466,10 @@ EOF
 # ============================================================================
 
 @test "lock file prevents concurrent installations" {
-    local lock_file="/tmp/rch-install.lock"
-
-    # Create a fake lock with our PID (simulating running install)
-    echo $$ > "$lock_file"
-
-    # Second install should fail
-    run bash "$INSTALL_SCRIPT" --verify-only
-    # Clean up
-    rm -f "$lock_file"
-
-    # Note: This test may pass or fail depending on timing
-    # The important thing is the lock mechanism exists
-    true
+    echo "$$" > "$TEST_DIR/install.lock"
+    run_installer --offline "$TEST_DIR/absent.tar.gz" --yes
+    [[ "$status" -ne 0 && "$output" == *"Another installation is in progress"* ]]
+    [[ $(cat "$TEST_DIR/install.lock") == "$$" ]]
 }
 
 # ============================================================================
@@ -262,17 +480,16 @@ EOF
     local new_install_dir="$TEST_DIR/new_install_dir"
     export RCH_INSTALL_DIR="$new_install_dir"
 
-    # Run help to avoid actual install but verify dirs would be created
-    run bash "$INSTALL_SCRIPT" --help
-    [[ "$status" -eq 0 ]]
+    run bash -euc 'export RCH_INSTALLER_LIB=1; source "$INSTALL_SCRIPT"; create_directories'
+    [[ "$status" -eq 0 && -d "$new_install_dir" ]]
 }
 
 @test "install creates config directory" {
     local new_config_dir="$TEST_DIR/new_config_dir"
     export RCH_CONFIG_DIR="$new_config_dir"
 
-    run bash "$INSTALL_SCRIPT" --help
-    [[ "$status" -eq 0 ]]
+    run bash -euc 'export RCH_INSTALLER_LIB=1; source "$INSTALL_SCRIPT"; create_directories'
+    [[ "$status" -eq 0 && -d "$new_config_dir" ]]
 }
 
 # ============================================================================
@@ -280,12 +497,12 @@ EOF
 # ============================================================================
 
 @test "install.sh accepts --yes flag" {
-    run bash "$INSTALL_SCRIPT" --help --yes
+    run bash "$INSTALL_SCRIPT" --yes --help
     [[ "$status" -eq 0 ]]
 }
 
 @test "install.sh accepts -y as alias for --yes" {
-    run bash "$INSTALL_SCRIPT" --help -y
+    run bash "$INSTALL_SCRIPT" -y --help
     [[ "$status" -eq 0 ]]
 }
 
@@ -310,7 +527,7 @@ EOF
     command -v sha256sum || command -v shasum
 }
 
-@test "checksum verification would work" {
+@test "checksum verification accepts matching bytes and rejects a changed payload" {
     # Create test file
     local test_file="$TEST_DIR/test_file"
     echo "test content" > "$test_file"
@@ -323,8 +540,14 @@ EOF
         checksum=$(shasum -a 256 "$test_file" | awk '{print $1}')
     fi
 
-    [[ -n "$checksum" ]]
-    [[ ${#checksum} -eq 64 ]]  # SHA256 is 64 hex chars
+    printf '%s  test_file\n' "$checksum" > "$TEST_DIR/manifest"
+    local check='export RCH_INSTALLER_LIB=1; source "$INSTALL_SCRIPT"
+        verify_checksum "$TEST_DIR/test_file" "$TEST_DIR/manifest" test_file'
+    run bash -euc "$check"
+    [[ "$status" -eq 0 && "$output" == *"Checksum verified"* ]]
+    echo changed >> "$test_file"
+    run bash -euc "$check"
+    [[ "$status" -ne 0 && "$output" == *"Checksum verification failed"* ]]
 }
 
 # ============================================================================
@@ -332,15 +555,73 @@ EOF
 # ============================================================================
 
 @test "install.sh --from-source requires cargo" {
-    # If cargo is not available, from-source should fail
-    if ! command -v cargo > /dev/null 2>&1; then
-        export FROM_SOURCE=true
-        run bash "$INSTALL_SCRIPT" --from-source --yes
-        [[ "$status" -ne 0 ]]
-    else
-        # Cargo available, this test passes
-        true
-    fi
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        FROM_SOURCE=true
+        command_exists() { [[ "$1" != cargo && "$1" != rustc ]]; }
+        check_prerequisites
+    '
+    [[ "$status" -ne 0 && "$output" == *"cargo not found (required for source build)"* ]]
+}
+
+@test "unverified Rustup bytes never execute or reach the source clone" {
+    printf '%s\n' '#!/bin/sh' 'touch "$TEST_DIR/executed"' > "$TEST_DIR/unverified"
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        TARGET=linux-x86_64 VERSION=2.1.44
+        command_exists() {
+            case "$1" in cargo|rustc|rustup) return 1 ;; *) command -v "$1" >/dev/null ;; esac
+        }
+        curl() {
+            while [[ $# -gt 1 ]]; do
+                if [[ "$1" == -o ]]; then cp "$TEST_DIR/unverified" "$2"; return; fi
+                shift
+            done
+            return 97
+        }
+        git() { touch "$TEST_DIR/cloned"; return 97; }
+        clone_and_build_from_source
+    '
+    [[ "$status" -ne 0 && "$output" == *"Checksum verification failed"* ]]
+    [[ ! -e "$TEST_DIR/executed" && ! -e "$TEST_DIR/cloned" ]]
+}
+
+@test "unknown Rustup targets stop before download" {
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        TARGET=unknown
+        download_rustup_init "$TEST_DIR"
+    '
+    [[ "$status" -ne 0 && "$output" == *"No verified Rustup bootstrap"* ]]
+    [[ ! -e "$TEST_DIR/rustup-init" ]]
+}
+
+@test "failed nightly provisioning stops before cloning or building" {
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        VERSION=2.1.44
+        command_exists() { [[ "$1" != cargo ]]; }
+        rustup() { echo "$*" > "$TEST_DIR/rustup"; return 23; }
+        git() { touch "$TEST_DIR/cloned"; return 97; }
+        clone_and_build_from_source
+    '
+    [[ "$status" -ne 0 && "$output" == *"Failed to install Rust"* ]]
+    [[ $(cat "$TEST_DIR/rustup") == "toolchain install nightly" && ! -e "$TEST_DIR/cloned" ]]
+}
+
+@test "Rustup success still requires both toolchain commands on PATH" {
+    run bash -euc '
+        export RCH_INSTALLER_LIB=1
+        source "$INSTALL_SCRIPT"
+        rustup() { [[ "$*" == "toolchain install nightly" ]]; }
+        command_exists() { [[ "$1" != rustc ]]; }
+        install_rust_toolchain
+    '
+    [[ "$status" -ne 0 && "$output" == *"cargo and rustc"* ]]
 }
 
 # Compiler/activation doubles exercise the real source-build orchestration.
@@ -371,11 +652,19 @@ EOF
     grep -Fx -- 'rabs-cargo' "$TEST_DIR/cargo-1"
     grep -Fx -- 'rabs-recover' "$TEST_DIR/cargo-1"
     grep -Fx -- 'rabs-wrap' "$TEST_DIR/cargo-1"
+    grep -Fx -- 'rabs-install' "$TEST_DIR/cargo-1"
+    grep -Fx -- 'rabs-cli/installer' "$TEST_DIR/cargo-1"
+    grep -Fx -- 'rabsd' "$TEST_DIR/cargo-2"
+    grep -Fx -- 'rabs-wkr' "$TEST_DIR/cargo-2"
+    grep -Fx -- 'rabs-cargo-root' "$TEST_DIR/cargo-2"
+    grep -Fx -- 'rabs-delivery-cas' "$TEST_DIR/cargo-2"
     grep -Fx -- 'wrapper-release' "$TEST_DIR/cargo-1"
     grep -Fx -- 'daemon-release' "$TEST_DIR/cargo-2"
     grep -Fx -- "$TEST_DIR/custom target" "$TEST_DIR/cargo-1"
     grep -Fx -- "$TEST_DIR/custom target" "$TEST_DIR/cargo-2"
-    grep -Fx -- "$TEST_DIR/checkout/scripts/install-rabs" "$TEST_DIR/installation"
+    grep -Fx -- 'x86_64-unknown-linux-gnu' "$TEST_DIR/cargo-1"
+    grep -Fx -- 'x86_64-unknown-linux-gnu' "$TEST_DIR/cargo-2"
+    grep -Fx -- "$TEST_DIR/custom target/x86_64-unknown-linux-gnu/wrapper-release/rabs-install" "$TEST_DIR/installation"
     grep -Fx -- '--from-build' "$TEST_DIR/installation"
     grep -Fx -- "$TEST_DIR/custom target/x86_64-unknown-linux-gnu" "$TEST_DIR/installation"
 }

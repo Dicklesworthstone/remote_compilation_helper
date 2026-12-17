@@ -548,6 +548,13 @@ above for deployment so the frontend can contain failures.
 
 ### Source Build Note
 
+If a binary download falls back to a source build and Cargo or rustc is
+missing, the installer uses an existing Rustup to install nightly. Without
+Rustup, it downloads the [native Rustup installer](https://rust-lang.github.io/rustup/installation/other.html)
+and checks its SHA-256 against the platform digest pinned in `install.sh`.
+Failed verification or toolchain installation stops the fallback before
+cloning. Explicit `--from-source` builds require an existing toolchain.
+
 **Workspace sources.** Cargo needs registry access and the pinned Git
 revision of Asupersync unless those inputs are already cached. The
 `[patch.crates-io]` entries in [`Cargo.toml`](Cargo.toml) keep the runtime,
@@ -3710,7 +3717,27 @@ The installer can build from the selected source tag if no suitable core
 archive is available. A checksum mismatch or a failed signature check stops
 the download path. With `--offline`, authenticate the local archive and any
 companion RABS archive before handing them to the installer. The offline
-path checks the extracted executables and does not fetch signatures.
+path skips release lookups, signature and skill downloads, automatic fleet
+sync and `doctor`. A local companion skill can still be copied. A running
+daemon can contact configured workers independently. For a fresh staging
+directory, use `--skip-daemon` to leave the daemon stopped.
+
+Before activating RABS, the installer checks that each selected core binary
+can run, reports its own name and agrees on the package version. Core
+destinations must be regular files or unused names. The installer refuses
+directories and symbolic links. Run `bash install.sh --verify-only --with-rabs`
+to repeat the version and launcher checks without downloading a release.
+
+On Linux GNU, you can test authenticated release archives in a temporary
+home directory. Place the matching `rabs-*.tar.gz` beside the core archive,
+or set `RCH_OFFLINE_RABS_TARBALL` to its path. This test runs the supplied
+executables, checks all nine sidecar links, then verifies the active
+generation in a fresh installer process.
+
+```bash
+RCH_INSTALL_E2E_ONLY=native-rabs RCH_INSTALL_E2E_ARCHIVE=/path/to/rch-release.tar.gz \
+  bash scripts/e2e_install_test.sh
+```
 
 Operational recommendations:
 

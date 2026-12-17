@@ -73,9 +73,6 @@ if [[ ! -f "$PROJECT_ROOT/install.sh" ]]; then
     test_fail "install.sh missing"
 fi
 
-# Make install.sh executable
-chmod +x "$PROJECT_ROOT/install.sh"
-
 # Stub systemd tools to avoid touching real services during tests.
 create_systemd_stubs() {
     local bin_dir="$1"
@@ -146,15 +143,16 @@ create_prompt_tarball() {
 
     # STUB CONTRACT: these fixtures must never be mistakable for the real
     # binaries. Every invocation announces itself on stderr, and anything
-    # other than --version FAILS with exit 97. In particular `doctor` must
+    # other than --version and the exact role query FAILS with exit 97. `doctor` must
     # never fake success: a stub that answered "All checks passed" while
     # silently no-oping real commands masked a broken PATH for five days
     # (2026-07-11..16 incident).
     cat > "$pkg_dir/rch" << 'EOF'
 #!/bin/bash
 echo "rch TEST STUB (e2e_install_test.sh fixture) — NOT the real rch" >&2
-case "$1" in
+case "$*" in
     --version) echo "rch 0.1.0-test" ;;
+    "--color never config get general.role") echo worker ;;
     *)
         echo "rch TEST STUB: refusing to fake '$*'" >&2
         exit 97
@@ -193,7 +191,28 @@ EOF
     echo "$tarball"
 }
 
-run_install_case() {
+# Keep installer locks, services and legacy socket cleanup away from the host.
+# Service-manager tests below use their own recording stubs.
+run_local_installer() {
+    local root="$1"
+    shift
+    mkdir -p "$root/home" "$root/tmp" "$root/runtime"
+    HOME="$root/home" TMPDIR="$root/tmp" XDG_RUNTIME_DIR="$root/runtime" \
+    XDG_CONFIG_HOME="$root/home/.config" XDG_CACHE_HOME="$root/home/.cache" \
+    RCH_INSTALL_DIR="$root/bin" RCH_RABS_INSTALL_DIR="$root/bin" RCH_CONFIG_DIR="$root/config" \
+    RCH_SOCKET_PATH="$root/runtime/rch.sock" RCH_RUNTIME_DIR="$root/runtime" \
+    RCH_NO_HOOK=1 RCH_NO_RC=1 NO_GUM=1 RCH_SKIP_SKILL=1 \
+    RCH_SKIP_DAEMON_RESTART=1 RCH_INSTALLER_LIB=1 bash -euc '
+        source "$PROJECT_ROOT/install.sh"
+        LOCK_FILE="$HOME/install.lock"
+        systemctl() { return 1; }
+        launchctl() { return 1; }
+        resolve_uninstall_socket_paths() { echo "$RCH_SOCKET_PATH"; }
+        main "$@"
+    ' installer-test "$@"
+}
+
+run_install_case() (
     local install_dir="$1"
     local config_dir="$2"
     local tarball="$3"
@@ -214,40 +233,36 @@ run_install_case() {
     if [[ -z "$home_dir" ]]; then
         home_dir="$TEST_DIR/sandbox_home_${TEST_COUNT:-0}_$RANDOM"
     fi
-    mkdir -p "$home_dir"
-
-    local output
-    local status=0
+    mkdir -p "$home_dir" "$home_dir/tmp" "$home_dir/runtime"
+    export HOME="$home_dir" TMPDIR="$home_dir/tmp" XDG_RUNTIME_DIR="$home_dir/runtime"
+    export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+    export RCH_RUNTIME_DIR="$XDG_RUNTIME_DIR" RCH_SOCKET_PATH="$XDG_RUNTIME_DIR/rch.sock"
+    export PATH="$stub_bin:$PATH" SYSTEMCTL_LOG="$systemctl_log" SYSTEMCTL_MODE="$systemctl_mode"
+    export RCH_INSTALL_DIR="$install_dir" RCH_CONFIG_DIR="$config_dir" RCH_SKIP_DOCTOR=1
+    export RCH_NO_HOOK=1 RCH_NO_RC=1 NO_GUM=1 RCH_SKIP_SKILL=1 RCH_INSTALLER_LIB=1
+    unset RCH_SKIP_DAEMON_RESTART
+    local -a options=() runner
+    read -r -a options <<< "$extra_args"
+    runner=(bash -euc "source \"\$PROJECT_ROOT/install.sh\"; LOCK_FILE=\"\$HOME/install.lock\"; main \"\$@\""
+        installer-test --offline "$tarball" ${options[@]+"${options[@]}"})
 
     if [[ "$use_script" == "true" ]]; then
         if command -v script >/dev/null 2>&1; then
-            local cmd
-            cmd="RCH_INSTALL_DIR=\"$install_dir\" RCH_CONFIG_DIR=\"$config_dir\" RCH_SKIP_DOCTOR=1 RCH_NO_HOOK=1 RCH_NO_RC=1 NO_GUM=1 SYSTEMCTL_LOG=\"$systemctl_log\" SYSTEMCTL_MODE=\"$systemctl_mode\" PATH=\"$stub_bin:$PATH\""
-            cmd="$cmd HOME=\"$home_dir\""
-            cmd="$cmd \"$PROJECT_ROOT/install.sh\" --offline \"$tarball\" $extra_args"
-            output=$(printf '%s' "$input_data" | script -q /dev/null -c "$cmd" 2>&1) || status=$?
+            if [[ "$(uname -s)" == Darwin ]]; then
+                printf '%s' "$input_data" | script -q /dev/null "${runner[@]}" 2>&1
+            else
+                local cmd
+                printf -v cmd '%q ' "${runner[@]}"
+                printf '%s' "$input_data" | SHELL=/bin/bash script -qe /dev/null -c "$cmd" 2>&1
+            fi
         else
             log "SKIP: script command not available for interactive prompt test"
             return 2
         fi
     else
-        output=$(printf '%s' "$input_data" | \
-            SYSTEMCTL_LOG="$systemctl_log" \
-            SYSTEMCTL_MODE="$systemctl_mode" \
-            PATH="$stub_bin:$PATH" \
-            HOME="$home_dir" \
-            RCH_INSTALL_DIR="$install_dir" \
-            RCH_CONFIG_DIR="$config_dir" \
-            RCH_SKIP_DOCTOR=1 \
-            RCH_NO_HOOK=1 \
-            RCH_NO_RC=1 \
-            NO_GUM=1 \
-            "$PROJECT_ROOT/install.sh" --offline "$tarball" $extra_args 2>&1) || status=$?
+        printf '%s' "$input_data" | "${runner[@]}" 2>&1
     fi
-
-    echo "$output"
-    return "$status"
-}
+)
 
 # ============================================================================
 # Test 1: Help output
@@ -326,58 +341,18 @@ test_verify_only() {
 test_offline_install() {
     start_test "Offline install from tarball"
 
-    local pkg_dir="$TEST_DIR/offline_pkg"
     local install_dir="$TEST_DIR/offline_install/bin"
-    local config_dir="$TEST_DIR/offline_install/config"
-
-    mkdir -p "$pkg_dir" "$install_dir" "$config_dir"
-
-    # Create mock binaries (self-identifying, fail-loud — see stub contract
-    # in create_prompt_tarball).
-    cat > "$pkg_dir/rch" << 'EOF'
-#!/bin/bash
-echo "rch TEST STUB (offline-install fixture) — NOT the real rch" >&2
-case "$1" in
-    --version) echo "rch 0.1.0-test" ;;
-    *)
-        echo "rch TEST STUB: refusing to fake '$*'" >&2
-        exit 97
-        ;;
-esac
-EOF
-    chmod +x "$pkg_dir/rch"
-
-    cat > "$pkg_dir/rchd" << 'EOF'
-#!/bin/bash
-echo "rchd TEST STUB (offline-install fixture) — NOT the real rchd" >&2
-case "$1" in
-    --version) echo "rchd 0.1.0-test" ;;
-    *)
-        echo "rchd TEST STUB: refusing to fake '$*'" >&2
-        exit 97
-        ;;
-esac
-EOF
-    chmod +x "$pkg_dir/rchd"
-
-    # Create tarball (all three binaries — the installer requires rch-wkr)
-    cp "$pkg_dir/rch" "$pkg_dir/rch-wkr"
-    tar -czf "$TEST_DIR/rch-test.tar.gz" -C "$pkg_dir" rch rchd rch-wkr
-
-    # Run offline install (sandboxed HOME + RCH_NO_RC: never touch the
-    # tester's real shell rc — see run_install_case).
-    local offline_home="$TEST_DIR/offline_home"
-    mkdir -p "$offline_home"
-    local output
-    local status=0
-    output=$(HOME="$offline_home" \
-             RCH_INSTALL_DIR="$install_dir" \
-             RCH_CONFIG_DIR="$config_dir" \
-             RCH_SKIP_DOCTOR=1 \
-             RCH_NO_HOOK=1 \
-             RCH_NO_RC=1 \
-             NO_GUM=1 \
-             "$PROJECT_ROOT/install.sh" --offline "$TEST_DIR/rch-test.tar.gz" --yes 2>&1) || status=$?
+    local tarball output
+    tarball=$(create_prompt_tarball offline)
+    if ! output=$(run_local_installer "$TEST_DIR/offline_install" --offline "$tarball" --skip-daemon --yes 2>&1); then
+        fail "Offline install failed: $output"
+        return
+    fi
+    if [[ "$output" == *"Installation verified"* && -x "$install_dir/rch-wkr" ]]; then
+        pass "Offline install verified the complete legacy toolset"
+    else
+        fail "Offline install did not verify the worker"
+    fi
 
     if [[ -x "$install_dir/rch" ]]; then
         pass "rch binary installed from tarball"
@@ -396,6 +371,54 @@ EOF
         pass "Installed rch binary is functional"
     else
         fail "Installed rch binary not functional"
+    fi
+}
+
+# ============================================================================
+# Optional Linux GNU release check. Supply authenticated archives explicitly.
+# Probe a second time in a fresh process so an extracted helper cannot mask a
+# missing or broken installed launcher.
+# ============================================================================
+
+test_native_rabs_install() {
+    start_test "Native RABS archive activation and verification"
+    local root="$TEST_DIR/native" archive="${RCH_INSTALL_E2E_ARCHIVE:-}"
+    local output generation binary
+    if [[ -z "$archive" || ! -f "$archive" ]]; then
+        fail "Set RCH_INSTALL_E2E_ARCHIVE to an authenticated core release archive"
+        return
+    fi
+    mkdir -p "$root/bin"
+    chmod 755 "$root/bin"
+    if ! output=$(SHELL=/bin/sh run_local_installer "$root" --offline "$archive" --with-rabs --skip-daemon --yes 2>&1); then
+        printf '%s\n' "$output" >&2
+        fail "Native RABS activation failed"
+        return
+    fi
+    if ! generation=$(readlink "$root/bin/.rabs-current") || [[ "$generation" != .rabs-versions/gen-* ]]; then
+        fail "Native installer did not publish a generation"
+        return
+    fi
+    for binary in rch rch-hook rchd rch-wkr; do
+        if [[ ! -x "$root/bin/$binary" || -L "$root/bin/$binary" ]]; then
+            fail "Missing regular core executable $binary"
+            return
+        fi
+    done
+    for binary in rabs-install cargo-rabs rabs-cargo rabs-recover rabs-wrap rabsd rabs-wkr rabs-cargo-root rabs-delivery-cas; do
+        if [[ ! -x "$root/bin/$binary" || $(readlink "$root/bin/$binary") != ".rabs-current/$binary" ]]; then
+            fail "$binary does not point to the active generation"
+            return
+        fi
+    done
+    pass "Found four core executables and nine RABS launchers"
+    if output=$(run_local_installer "$root" --verify-only --with-rabs 2>&1) &&
+       [[ "$output" == *"RABS toolset launch checks passed"* && "$output" == *"Installation verified"* &&
+          $(readlink "$root/bin/.rabs-current") == "$generation" ]]; then
+        pass "Installed native helper probed $generation without switching generations"
+    else
+        printf '%s\n' "$output" >&2
+        fail "Independent RABS verification failed"
     fi
 }
 
@@ -420,18 +443,11 @@ test_uninstall() {
     # Create mock config
     echo "test config" > "$config_dir/daemon.toml"
 
-    # Run uninstall (sandboxed HOME + RCH_NO_RC: never touch the tester's
-    # real shell rc — see run_install_case).
-    local uninstall_home="$TEST_DIR/uninstall_home"
-    mkdir -p "$uninstall_home"
     local output
-    output=$(HOME="$uninstall_home" \
-             RCH_INSTALL_DIR="$install_dir" \
-             RCH_CONFIG_DIR="$config_dir" \
-             RCH_NO_HOOK=1 \
-             RCH_NO_RC=1 \
-             NO_GUM=1 \
-             "$PROJECT_ROOT/install.sh" --uninstall --yes 2>&1) || true
+    if ! output=$(run_local_installer "$TEST_DIR/uninstall_test" --uninstall --yes 2>&1); then
+        fail "Uninstall failed: $output"
+        return
+    fi
 
     if [[ ! -f "$install_dir/rch" ]]; then
         pass "rch binary removed"
@@ -464,30 +480,20 @@ test_uninstall() {
 # ============================================================================
 
 test_worker_mode() {
-    start_test "Worker mode toolchain verification"
-
-    local install_dir="$TEST_DIR/worker_test/bin"
-    local config_dir="$TEST_DIR/worker_test/config"
-
-    mkdir -p "$install_dir" "$config_dir"
-
-    # Worker mode with verify-only should check toolchain
-    local output
-    output=$(RCH_INSTALL_DIR="$install_dir" \
-             RCH_CONFIG_DIR="$config_dir" \
-             RCH_NO_HOOK=1 \
-             NO_GUM=1 \
-             "$PROJECT_ROOT/install.sh" --worker --verify-only 2>&1) || true
-
-    # Check that toolchain verification was attempted
-    if [[ "$output" == *"rustup"* ]] || \
-       [[ "$output" == *"gcc"* ]] || \
-       [[ "$output" == *"rsync"* ]] || \
-       [[ "$output" == *"zstd"* ]]; then
-        pass "Worker mode checks toolchain requirements"
+    start_test "Worker-only verification"
+    local root="$TEST_DIR/worker_test" output tarball
+    mkdir -p "$root/bin"
+    if output=$(run_local_installer "$root" --worker --verify-only 2>&1); then
+        fail "Worker verification accepted an empty installation"
+        return
+    fi
+    tarball=$(create_prompt_tarball worker)
+    tar -xzf "$tarball" -C "$root/bin" rch-wkr
+    if output=$(run_local_installer "$root" --worker --verify-only 2>&1) &&
+       [[ "$output" == *"rch-wkr: 0.1.0-test"* ]]; then
+        pass "Verified the worker independently of the dispatcher"
     else
-        log "  Note: Worker mode verification output may vary"
-        pass "Worker mode (output varies)"
+        fail "Worker-only verification failed: $output"
     fi
 }
 
@@ -509,75 +515,19 @@ test_service_install() {
 }
 
 # ============================================================================
-# Test 7: Easy mode runs doctor
+# Test 7: Offline easy mode keeps agent discovery local
 # ============================================================================
 
 test_easy_mode() {
-    start_test "Easy mode with doctor check"
-
-    local pkg_dir="$TEST_DIR/easymode_pkg"
-    local install_dir="$TEST_DIR/easymode_install/bin"
-    local config_dir="$TEST_DIR/easymode_install/config"
-
-    mkdir -p "$pkg_dir" "$install_dir" "$config_dir"
-
-    # Create mock binaries with doctor support. This stub's doctor exists so
-    # the easy-mode test can observe the installer invoking it — the output
-    # says SIMULATED loudly so it can never be mistaken for a real health
-    # check (see stub contract in create_prompt_tarball).
-    cat > "$pkg_dir/rch" << 'EOF'
-#!/bin/bash
-echo "rch TEST STUB (easy-mode fixture) — NOT the real rch" >&2
-case "$1" in
-    --version) echo "rch 0.1.0-test" ;;
-    doctor) echo "RCH Doctor [TEST STUB]: SIMULATED result — all checks passed (no real checks ran)"; exit 0 ;;
-    *)
-        echo "rch TEST STUB: refusing to fake '$*'" >&2
-        exit 97
-        ;;
-esac
-EOF
-    chmod +x "$pkg_dir/rch"
-
-    cat > "$pkg_dir/rchd" << 'EOF'
-#!/bin/bash
-echo "rchd TEST STUB (easy-mode fixture) — NOT the real rchd" >&2
-case "$1" in
-    --version) echo "rchd 0.1.0-test" ;;
-    *)
-        echo "rchd TEST STUB: refusing to fake '$*'" >&2
-        exit 97
-        ;;
-esac
-EOF
-    chmod +x "$pkg_dir/rchd"
-
-    tar -czf "$TEST_DIR/rch-easymode.tar.gz" -C "$pkg_dir" rch rchd
-
-    # Run with easy mode
-    local output
-    output=$(RCH_INSTALL_DIR="$install_dir" \
-             RCH_CONFIG_DIR="$config_dir" \
-             RCH_NO_HOOK=1 \
-             NO_GUM=1 \
-             "$PROJECT_ROOT/install.sh" --offline "$TEST_DIR/rch-easymode.tar.gz" --easy-mode --yes 2>&1) || true
-
-    # Easy mode should run doctor
-    if [[ "$output" == *"doctor"* ]] || \
-       [[ "$output" == *"diagnostic"* ]] || \
-       "$install_dir/rch" doctor 2>&1 | grep -qi "passed"; then
-        pass "Easy mode includes doctor check"
+    start_test "Offline easy mode"
+    local tarball output
+    tarball=$(create_prompt_tarball easymode)
+    if output=$(run_local_installer "$TEST_DIR/easymode_install" --offline "$tarball" --easy-mode --no-service --yes 2>&1) &&
+       [[ "$output" == *"Detecting AI coding agents"* && "$output" == *"skipping fleet sync and doctor"* &&
+          "$output" != *"Running post-install diagnostics"* && "$output" != *"Upgrading worker fleet"* ]]; then
+        pass "Offline easy mode detects agents and skips network operations"
     else
-        log "  Note: Doctor output may vary"
-        pass "Easy mode (output varies)"
-    fi
-
-    # Easy mode should detect agents
-    if [[ "$output" == *"agent"* ]] || [[ "$output" == *"Agent"* ]]; then
-        pass "Easy mode includes agent detection"
-    else
-        log "  Note: Agent detection output may vary"
-        pass "Easy mode agent detection (output varies)"
+        fail "Offline easy mode failed: $output"
     fi
 }
 
@@ -616,15 +566,17 @@ test_ui_detection() {
 test_wsl_detection() {
     start_test "WSL detection code path"
 
-    # Can't fully test WSL detection outside WSL, but verify code path exists
+    # Simulate the kernel marker without depending on the test host.
     local output
-    output=$("$PROJECT_ROOT/install.sh" --help 2>&1) || true
-
-    # The WSL detection is in the code, we just verify the script runs
-    if [[ $? -eq 0 ]] || [[ -n "$output" ]]; then
-        pass "WSL detection code path exists"
+    if output=$(RCH_INSTALLER_LIB=1 bash -euc '
+        source "$PROJECT_ROOT/install.sh"
+        uname() { if [[ "$1" == -s ]]; then echo Linux; else echo x86_64; fi; }
+        grep() { [[ "$*" == "-qi microsoft /proc/version" ]]; }
+        detect_platform
+    ' 2>&1) && [[ "$output" == *"WSL detected"* && "$output" == *"linux-x86_64"* ]]; then
+        pass "Linux platform detection reports the WSL warning"
     else
-        fail "WSL detection code path issue"
+        fail "WSL detection failed: $output"
     fi
 }
 
@@ -662,26 +614,15 @@ test_proxy_config() {
 # ============================================================================
 
 test_lock_file() {
-    start_test "Lock file mechanism"
-
-    local lock_file="/tmp/rch-install.lock"
-
-    # Remove any existing lock
-    rm -f "$lock_file"
-
-    # Create a lock with a non-existent PID
-    echo "99999999" > "$lock_file"
-
-    # Should detect stale lock and proceed
-    local output
-    output=$("$PROJECT_ROOT/install.sh" --help 2>&1) || true
-
-    rm -f "$lock_file"
-
-    if [[ $? -eq 0 ]]; then
-        pass "Handles stale lock file"
+    start_test "Live installer lock"
+    local root="$TEST_DIR/locked" output
+    mkdir -p "$root/home"
+    echo "$$" > "$root/home/install.lock"
+    if ! output=$(run_local_installer "$root" --offline "$root/missing.tar.gz" --yes 2>&1) &&
+       [[ "$output" == *"Another installation is in progress"* && $(cat "$root/home/install.lock") == "$$" ]]; then
+        pass "Refused a concurrent install and preserved its lock"
     else
-        fail "Should handle stale lock file"
+        fail "Concurrent installation was not stopped at the lock: $output"
     fi
 }
 
@@ -692,45 +633,13 @@ test_lock_file() {
 test_config_generation() {
     start_test "Config file generation"
 
-    local pkg_dir="$TEST_DIR/config_pkg"
-    local install_dir="$TEST_DIR/config_install/bin"
     local config_dir="$TEST_DIR/config_install/config"
-
-    mkdir -p "$pkg_dir" "$install_dir"
-
-    # Create mock binaries (self-identifying, fail-loud — see stub contract
-    # in create_prompt_tarball). The installer requires all three binaries
-    # in the tarball, including rch-wkr.
-    cat > "$pkg_dir/rch" << 'EOF'
-#!/bin/bash
-echo "rch TEST STUB (config fixture) — NOT the real rch" >&2
-case "$1" in
-    --version) echo "rch 0.1.0-test" ;;
-    *)
-        echo "rch TEST STUB: refusing to fake '$*'" >&2
-        exit 97
-        ;;
-esac
-EOF
-    chmod +x "$pkg_dir/rch"
-    cp "$pkg_dir/rch" "$pkg_dir/rchd"
-    cp "$pkg_dir/rch" "$pkg_dir/rch-wkr"
-
-    tar -czf "$TEST_DIR/rch-config.tar.gz" -C "$pkg_dir" rch rchd rch-wkr
-
-    # Install (sandboxed HOME + RCH_NO_RC: never touch the tester's real
-    # shell rc — see run_install_case).
-    local config_home="$TEST_DIR/config_home"
-    mkdir -p "$config_home"
-    local output
-    output=$(HOME="$config_home" \
-             RCH_INSTALL_DIR="$install_dir" \
-             RCH_CONFIG_DIR="$config_dir" \
-             RCH_SKIP_DOCTOR=1 \
-             RCH_NO_HOOK=1 \
-             RCH_NO_RC=1 \
-             NO_GUM=1 \
-             "$PROJECT_ROOT/install.sh" --offline "$TEST_DIR/rch-config.tar.gz" --yes 2>&1) || true
+    local tarball output
+    tarball=$(create_prompt_tarball config)
+    if ! output=$(run_local_installer "$TEST_DIR/config_install" --offline "$tarball" --skip-daemon --yes 2>&1); then
+        fail "Config installation failed: $output"
+        return
+    fi
 
     if [[ -f "$config_dir/daemon.toml" ]]; then
         pass "daemon.toml generated"
@@ -745,10 +654,11 @@ EOF
     fi
 
     # Verify config content
-    if grep -q "socket_path" "$config_dir/daemon.toml"; then
-        pass "daemon.toml has correct content"
+    if grep -q '^health_check_interval_secs = 30$' "$config_dir/daemon.toml" &&
+       ! grep -q '^socket_path' "$config_dir/daemon.toml"; then
+        pass "Generated daemon settings use the shared socket resolver"
     else
-        fail "daemon.toml should have socket_path"
+        fail "Unexpected generated daemon settings"
     fi
 }
 
@@ -808,12 +718,14 @@ test_service_prompt_behavior() {
     case_dir="$TEST_DIR/prompt_decline"
     systemctl_log="$case_dir/systemctl.log"
     mkdir -p "$case_dir/bin" "$case_dir/config"
-    output=$(run_install_case "$case_dir/bin" "$case_dir/config" "$tarball" "" $'n\n' "true" "$stub_bin" "$systemctl_log" "ok") || true
-    if [[ "$output" == *"Skipping background daemon setup"* ]]; then
+    if ! command -v script >/dev/null 2>&1; then
+        log "SKIP: Interactive decline requires script"
+    elif output=$(run_install_case "$case_dir/bin" "$case_dir/config" "$tarball" "" $'n\n' "true" "$stub_bin" "$systemctl_log" "ok") &&
+         [[ "$output" == *"Skipping background daemon setup"* ]] &&
+         ! grep -q -- "--user enable" "$systemctl_log"; then
         pass "Interactive decline skips background service"
     else
-        log "  Note: interactive prompt requires 'script' to provide a TTY"
-        pass "Interactive decline (output varies)"
+        fail "Interactive decline failed: $output"
     fi
 
     # Case 5: non-interactive stdin defaults to no service
@@ -1115,8 +1027,19 @@ log ""
 log "Running E2E tests..."
 log ""
 
-if [[ "${RCH_INSTALL_E2E_ONLY:-}" == "service-prompt" ]]; then
+if [[ "${RCH_INSTALL_E2E_ONLY:-}" == "native-rabs" ]]; then
+    test_native_rabs_install
+elif [[ "${RCH_INSTALL_E2E_ONLY:-}" == "service-prompt" ]]; then
     test_service_prompt_behavior
+    test_systemd_unit_generation
+elif [[ "${RCH_INSTALL_E2E_ONLY:-}" == "offline" ]]; then
+    test_verify_only
+    test_offline_install
+    test_worker_mode
+    test_easy_mode
+    test_wsl_detection
+    test_lock_file
+    test_config_generation
 else
     test_help
     test_verify_only
@@ -1141,9 +1064,9 @@ fi
 
 log ""
 log "=== Test Summary ==="
-log "Total tests: $TESTS_RUN"
-log "Passed: $TESTS_PASSED"
-log "Failed: $TESTS_FAILED"
+log "Scenarios: $TESTS_RUN"
+log "Passed checks: $TESTS_PASSED"
+log "Failed checks: $TESTS_FAILED"
 log ""
 log "Full log at: $LOG_FILE"
 

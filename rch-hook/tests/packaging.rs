@@ -649,6 +649,11 @@ fn installer_dsr_parity_test() {
     );
 }
 
+const RELEASE_VERSION_PROBE: &str = r#"#!/bin/sh
+test "$*" = --version || exit 2
+echo "${0##*/} 2.1.43"
+"#;
+
 #[test]
 fn prebuilt_with_rabs_downloads_separate_rabs_archive_and_enforces_minisign() {
     let target = "x86_64-unknown-linux-gnu";
@@ -713,6 +718,7 @@ cp "$src" "$out"
 
     for case in [
         "valid",
+        "wrong_worker_identity",
         "tampered_rabs_sig",
         "tampered_core_sig",
         "missing_rabs_asset",
@@ -727,13 +733,18 @@ cp "$src" "$out"
         executable(&mock_bin.join("minisign"), &mock_minisign);
 
         let core_path = release_dir.join(&core_asset);
+        let worker = if case == "wrong_worker_identity" {
+            "#!/bin/sh\necho 'rch 2.1.43'\n"
+        } else {
+            RELEASE_VERSION_PROBE
+        };
         build_tar_gz(
             &core_path,
             &[
-                ("rch", "#!/bin/sh\necho rch\n"),
-                ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
-                ("rchd", "#!/bin/sh\necho rchd\n"),
-                ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+                ("rch", RELEASE_VERSION_PROBE),
+                ("rch-hook", RELEASE_VERSION_PROBE),
+                ("rchd", RELEASE_VERSION_PROBE),
+                ("rch-wkr", worker),
             ],
         );
         let core_sha = sha256_of_file(&core_path);
@@ -828,6 +839,13 @@ download_binaries
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
+            assert!(!root.join("rabs-install-argv.txt").exists());
+            if case == "wrong_worker_identity" {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("rch-wkr: unexpected --version response")
+                );
+            }
             for bin in ["rch", "rch-hook", "rchd", "rch-wkr"] {
                 assert!(
                     !installed.join(bin).exists(),
@@ -853,7 +871,10 @@ case "$*" in
     *) echo "unrecognized subcommand: $*" >&2; exit 2 ;;
 esac
 "#;
-    let version = "#!/bin/sh\ntest \"$*\" = --version || exit 2\necho 'fixture 2.1.44'\n";
+    let version = r#"#!/bin/sh
+test "$*" = --version || exit 2
+echo "${0##*/} 2.1.44"
+"#;
     build_tar_gz(
         &root.join("offline.tar.gz"),
         &[
@@ -916,10 +937,10 @@ exit 0
             build_tar_gz(
                 &core_tar,
                 &[
-                    ("rch", "#!/bin/sh\necho rch\n"),
-                    ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
-                    ("rchd", "#!/bin/sh\necho rchd\n"),
-                    ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+                    ("rch", RELEASE_VERSION_PROBE),
+                    ("rch-hook", RELEASE_VERSION_PROBE),
+                    ("rchd", RELEASE_VERSION_PROBE),
+                    ("rch-wkr", RELEASE_VERSION_PROBE),
                     ("rabs-install", mock_rabs_install),
                 ],
             );
@@ -927,10 +948,10 @@ exit 0
             build_tar_gz(
                 &core_tar,
                 &[
-                    ("rch", "#!/bin/sh\necho rch\n"),
-                    ("rch-hook", "#!/bin/sh\necho rch-hook\n"),
-                    ("rchd", "#!/bin/sh\necho rchd\n"),
-                    ("rch-wkr", "#!/bin/sh\necho rch-wkr\n"),
+                    ("rch", RELEASE_VERSION_PROBE),
+                    ("rch-hook", RELEASE_VERSION_PROBE),
+                    ("rchd", RELEASE_VERSION_PROBE),
+                    ("rch-wkr", RELEASE_VERSION_PROBE),
                 ],
             );
             build_tar_gz(

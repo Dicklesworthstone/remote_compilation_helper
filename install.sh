@@ -84,7 +84,7 @@ resolve_uninstall_socket_paths() {
 
     local seen=""
     local path
-    for path in "${candidates[@]}"; do
+    for path in ${candidates[@]+"${candidates[@]}"}; do
         [[ -n "$path" ]] || continue
         case ":$seen:" in
             *":$path:"*) continue ;;
@@ -535,10 +535,10 @@ setup_proxy() {
     PROXY_ARGS=()
     if [[ -n "${HTTPS_PROXY:-}" ]]; then
         PROXY_ARGS=(--proxy "$HTTPS_PROXY")
-        info "Using HTTPS proxy: $HTTPS_PROXY"
+        info "Using HTTPS proxy"
     elif [[ -n "${HTTP_PROXY:-}" ]]; then
         PROXY_ARGS=(--proxy "$HTTP_PROXY")
-        info "Using HTTP proxy: $HTTP_PROXY"
+        info "Using HTTP proxy"
     fi
 }
 
@@ -626,7 +626,7 @@ verify_worker_toolchain() {
         success "rustup: $rustup_version"
     else
         error "rustup: not found"
-        echo "  Install with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        echo "  Install Rustup from https://rustup.rs before configuring a worker"
         errors=$((errors + 1))
     fi
 
@@ -690,7 +690,10 @@ verify_worker_toolchain() {
 create_directories() {
     info "Creating directories..."
 
-    mkdir -m 0755 -p "$INSTALL_DIR"
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        mkdir -p "$(dirname "$INSTALL_DIR")" || return 1
+        mkdir -m 0755 "$INSTALL_DIR" || return 1
+    fi
     mkdir -p "$CONFIG_DIR"
 
     local runtime_dir="${RUNTIME_DIR:-${RCH_RUNTIME_DIR:-${TMPDIR:-/tmp}/rch}}"
@@ -717,12 +720,70 @@ validate_binary_source() {
     fi
 }
 
+# A directory operand makes mv put the staged file *inside* the destination.
+# Check the whole selection before publishing anything, then again at rename.
+validate_binary_destination() {
+    local dest_path="$1"
+    if [[ ! -d "$INSTALL_DIR" || ! -w "$INSTALL_DIR" || ! -x "$INSTALL_DIR" ||
+          -L "$dest_path" || ( -e "$dest_path" && ! -f "$dest_path" ) ]]; then
+        error "Unusable binary destination $dest_path (expected a regular file or a free name in a writable directory)"
+        return 1
+    fi
+    if [[ "${WITH_RABS:-false}" == "true" && "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}/" == "$dest_path/"* ]]; then
+        error "RABS installation directory conflicts with core binary $dest_path"
+        return 1
+    fi
+}
+
+# Require the intended program to execute successfully. Accept the release
+# and source-build forms, including the optional commit printed by rch-common.
+verify_core_binaries() {
+    if [[ $# -eq 0 ]]; then
+        error "No core binaries selected for verification"
+        return 1
+    fi
+    local path binary output version expected=""
+    local version_pattern='^([0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+-]+)?)( \(commit [[:alnum:]._-]+\))?$'
+    local runner=()
+    if command_exists timeout; then
+        runner=(timeout -k 1 5)
+    elif command_exists gtimeout; then
+        runner=(gtimeout -k 1 5)
+    fi
+    for path in "$@"; do
+        binary="${path##*/}"
+        if [[ ! -f "$path" || ! -x "$path" ]]; then
+            error "$binary: not found or not executable"
+            return 1
+        fi
+        if ! output=$(${runner[@]+"${runner[@]}"} "$path" --version </dev/null 2>/dev/null | head -c 1025); then
+            error "$binary: version probe failed"
+            return 1
+        fi
+        output="${output%$'\r'}"
+        if [[ ${#output} -gt 1024 || "$output" != "${binary%.exe} "* ||
+              ! "${output#* }" =~ $version_pattern ]]; then
+            error "$binary: unexpected --version response"
+            return 1
+        fi
+        version="${BASH_REMATCH[1]}"
+        if [[ -z "$expected" ]]; then
+            expected="$version"
+        elif [[ "$version" != "$expected" ]]; then
+            error "$binary: version $version does not match $expected"
+            return 1
+        fi
+        success "$binary: $version"
+    done
+}
+
 # Validate the entire selected toolset before replacing the daemon, worker or
 # client, or activating an optional RABS generation. A malformed release must
 # not leave a newer daemon beside the old client that still needs to drain it.
 validate_archive_binaries() {
     local archive_dir="$1"
     local binary source_path
+    local selected=()
     local binaries=("$WORKER_BIN")
     if [[ "$MODE" != "worker" ]]; then
         binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
@@ -747,15 +808,22 @@ validate_archive_binaries() {
             error "RCH archive validation failed for $binary; installation refused before replacing binaries"
             return 1
         fi
+        validate_binary_destination "$INSTALL_DIR/$binary" || return 1
+        selected+=("$source_path")
     done
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        verify_core_binaries ${selected[@]+"${selected[@]}"} || return 1
+    fi
 }
 
 install_binary_file() {
     local source_path="$1"
     local dest_path="$2"
-    local temp_path="${dest_path}.tmp.$$"
+    local temp_path
 
     validate_binary_source "$source_path" || return 1
+    validate_binary_destination "$dest_path" || return 1
+    temp_path=$(command mktemp "${dest_path}.tmp.XXXXXXXX") || return 1
     install -m 755 "$source_path" "$temp_path" || return 1
 
     if [[ "$dest_path" == "$INSTALL_DIR/$HOOK_BIN" &&
@@ -780,6 +848,7 @@ install_binary_file() {
         fi
     fi
 
+    validate_binary_destination "$dest_path" || return 1
     mv -f "$temp_path" "$dest_path" || return 1
     if [[ "$dest_path" == "$INSTALL_DIR/$DAEMON_BIN" ]]; then
         DAEMON_BINARY_INSTALLED=true
@@ -791,6 +860,7 @@ install_binary_file() {
 # a retained target/release binary is not an output of either Cargo invocation.
 validate_split_binaries() {
     local binary profile source_path
+    local selected=()
     local binaries=("$WORKER_BIN")
     if [[ "$MODE" != "worker" ]]; then
         binaries=("$DAEMON_BIN" "$WORKER_BIN" "$HOOK_BIN")
@@ -813,7 +883,12 @@ validate_split_binaries() {
             error "Source build validation failed for $binary; installation refused before replacing binaries"
             return 1
         fi
+        validate_binary_destination "$INSTALL_DIR/$binary" || return 1
+        selected+=("$source_path")
     done
+    if [[ "${WITH_RABS:-false}" == "true" ]]; then
+        verify_core_binaries ${selected[@]+"${selected[@]}"} || return 1
+    fi
 }
 
 # A021 split-profile installer: resolve NAME only from the requested PROFILE.
@@ -1205,16 +1280,16 @@ clone_and_build_from_source() {
     source_tag=$(installer_release_tag "$VERSION") || return 1
     ensure_command git
 
+    TEMP_DIR=$(mktemp -d) || return 1
+    trap 'rm -rf "$TEMP_DIR"; cleanup_lock' EXIT
+
     # Check for Rust toolchain
-    if ! command_exists cargo; then
+    if ! command_exists cargo || ! command_exists rustc; then
         info "Rust toolchain not found. Installing via rustup..."
         if ! install_rust_toolchain; then
             die "Failed to install Rust. Please install manually: https://rustup.rs"
         fi
     fi
-
-    TEMP_DIR=$(mktemp -d)
-    trap 'rm -rf "$TEMP_DIR"; cleanup_lock' EXIT
 
     info "Cloning repository..."
     if $USE_GUM; then
@@ -1277,27 +1352,59 @@ clone_and_build_from_source() {
     success "Build from source complete"
 }
 
+# Pin the native rustup-init bytes, independently of the download response.
+# Refresh the version and hashes together from each archive's .sha256 file.
+download_rustup_init() {
+    local dir="$1" host filename=rustup-init digest
+    local base="https://static.rust-lang.org/rustup/archive/1.29.3"
+    case "$TARGET" in
+        linux-x86_64|linux-aarch64)
+            host="${TARGET#linux-}-unknown-linux-gnu"
+            if [[ "$(ldd --version 2>&1 || true)" == *musl* ]]; then
+                host="${TARGET#linux-}-unknown-linux-musl"
+            fi
+            ;;
+        darwin-x86_64|darwin-aarch64) host="${TARGET#darwin-}-apple-darwin" ;;
+        windows-x86_64) host=x86_64-pc-windows-msvc; filename=rustup-init.exe ;;
+        *) error "No verified Rustup bootstrap for $TARGET"; return 1 ;;
+    esac
+    case "$host" in
+        x86_64-unknown-linux-gnu)   digest=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
+        aarch64-unknown-linux-gnu)  digest=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;
+        x86_64-unknown-linux-musl)  digest=1552169aba2836777136ccff7a381e95c17233b5d8250cd5e10ae3cb971bfcfc ;;
+        aarch64-unknown-linux-musl) digest=956deacdc27ab82ae7ac821d5d3e9e95e4795d476d17efe99743bb8531ca1031 ;;
+        x86_64-apple-darwin)        digest=bc107f1fb0228de7fa32413c89c1b305cea9cd256e94b01150cd054128145429 ;;
+        aarch64-apple-darwin)       digest=63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f ;;
+        x86_64-pc-windows-msvc)     digest=38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db ;;
+        *) return 1 ;;
+    esac
+
+    info "Downloading Rustup for $host..."
+    curl --proto '=https' --tlsv1.2 -fsS ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
+        "$base/$host/$filename" -o "$dir/$filename" || return 1
+    printf '%s  %s\n' "$digest" "$filename" > "$dir/rustup.sha256" || return 1
+    verify_checksum "$dir/$filename" "$dir/rustup.sha256" "$filename" || return 1
+    chmod 700 "$dir/$filename" || return 1
+}
+
 install_rust_toolchain() {
-    # Install Rust via rustup if not present
     if command_exists rustup; then
         info "rustup found, ensuring nightly toolchain..."
-        rustup toolchain install nightly 2>/dev/null || true
-        return 0
-    fi
-
-    info "Installing Rust via rustup..."
-    # Note: rustup respects HTTPS_PROXY/HTTP_PROXY environment variables automatically
-    if curl --proto '=https' --tlsv1.2 -sSf ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly; then
-        # Source cargo env for current session
-        if [[ -f "$HOME/.cargo/env" ]]; then
-            # shellcheck source=/dev/null
-            source "$HOME/.cargo/env"
-        fi
-        success "Rust installed successfully"
-        return 0
+        rustup toolchain install nightly || return 1
     else
+        local installer="$TEMP_DIR/rustup-init"
+        if [[ "$TARGET" == windows-x86_64 ]]; then
+            installer="$installer.exe"
+        fi
+        download_rustup_init "$TEMP_DIR" || return 1
+        "$installer" -y --default-toolchain nightly || return 1
+        export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+    fi
+    if ! command_exists cargo || ! command_exists rustc; then
+        error "Rustup completed but cargo and rustc are not both available on PATH"
         return 1
     fi
+    success "Rust installed successfully"
 }
 
 # ============================================================================
@@ -1363,7 +1470,7 @@ install_prebuilt_rabs_archive() {
     local rabs_asset="" rabs_url="" rabs_checksum_url=""
     local rabs_downloaded=false
     local attempted=""
-    for candidate in "${rabs_candidates[@]}"; do
+    for candidate in ${rabs_candidates[@]+"${rabs_candidates[@]}"}; do
         local candidate_asset="rabs-${tag_name}-${candidate}.tar.gz"
         local candidate_url
         candidate_url=$(release_download_url "$tag_name" "$candidate_asset") || return 1
@@ -1475,6 +1582,21 @@ detect_target_version() {
         return 0
     fi
 
+    # Local operations never need release discovery. For an unnamed archive
+    # the banner uses the installer version. Verification probes the payload.
+    if [[ -n "${OFFLINE_TARBALL:-}" ]]; then
+        if [[ "${OFFLINE_TARBALL##*/}" =~ ^rch-v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            VERSION="${BASH_REMATCH[1]}"
+        else
+            VERSION="$INSTALLER_VERSION"
+        fi
+        return 0
+    fi
+    if [[ "${VERIFY_ONLY:-false}" == "true" || "${UNINSTALL:-false}" == "true" ]]; then
+        VERSION="$INSTALLER_VERSION"
+        return 0
+    fi
+
     # If building from source, read from Cargo.toml
     if [[ "${FROM_SOURCE:-false}" == "true" ]] || \
        { [[ -f "Cargo.toml" ]] && grep -q "remote_compilation_helper" Cargo.toml 2>/dev/null; }; then
@@ -1510,16 +1632,6 @@ detect_target_version() {
 
         if [[ -n "$cargo_version" ]]; then
             VERSION="$cargo_version"
-            return 0
-        fi
-    fi
-
-    # If offline tarball, try to extract from filename
-    if [[ -n "${OFFLINE_TARBALL:-}" ]]; then
-        local tarball_version
-        tarball_version=$(echo "$OFFLINE_TARBALL" | sed -n 's/.*rch-v*\([0-9][0-9.]*\).*/\1/p')
-        if [[ -n "$tarball_version" ]]; then
-            VERSION="$tarball_version"
             return 0
         fi
     fi
@@ -1783,19 +1895,26 @@ install_skill() {
 
     script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+    if [[ -f "$script_dir/.claude/skills/rch/SKILL.md" ]]; then
+        repo_skill_path="$script_dir/.claude/skills/rch"
+    elif [[ -n "${OFFLINE_TARBALL:-}" ]]; then
+        info "Offline installation: no local RCH skill found, skipping skill download"
+        return 0
+    fi
+
     info "Installing RCH skill for AI coding agents..."
 
     # Create both skill directories
     mkdir -p "$claude_dest/references"
     mkdir -p "$codex_dest/references"
 
-    if [[ -d "${script_dir}/.claude/skills/rch" ]] && [[ -f "${script_dir}/.claude/skills/rch/SKILL.md" ]]; then
-        repo_skill_path="${script_dir}/.claude/skills/rch"
-    fi
-
     if [[ -n "$repo_skill_path" ]] && cp -R "${repo_skill_path}/." "$claude_dest/" && cp -R "${repo_skill_path}/." "$codex_dest/"; then
         success "Installed RCH skill from repository source at $repo_skill_path"
         show_skill_info true true
+        return 0
+    fi
+    if [[ -n "${OFFLINE_TARBALL:-}" ]]; then
+        warn "Could not copy the local RCH skill. Offline installation skips downloads."
         return 0
     fi
 
@@ -3113,72 +3232,31 @@ uninstall() {
 verify_installation() {
     info "Verifying installation..."
 
-    local failed=0
+    local binaries=("$INSTALL_DIR/$WORKER_BIN")
+    if [[ "$MODE" != "worker" ]]; then
+        binaries=("$INSTALL_DIR/$HOOK_BIN" "$INSTALL_DIR/$DAEMON_BIN")
+        if [[ -e "$INSTALL_DIR/$HOOK_FRONTEND_BIN" || -L "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
+            binaries+=("$INSTALL_DIR/$HOOK_FRONTEND_BIN")
+        fi
+        if [[ "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
+            # A local-only archive may leave a previous worker in place.
+            if [[ -e "$INSTALL_DIR/$WORKER_BIN" || -L "$INSTALL_DIR/$WORKER_BIN" ]]; then
+                verify_core_binaries "$INSTALL_DIR/$WORKER_BIN" || die "Installation verification failed"
+            else
+                warn "$WORKER_BIN: not installed (fleet sync disabled)"
+            fi
+        else
+            binaries+=("$INSTALL_DIR/$WORKER_BIN")
+        fi
+        [[ -f "$CONFIG_DIR/daemon.toml" ]] || die "Daemon config not found"
+    fi
+    verify_core_binaries "${binaries[@]}" || die "Installation verification failed"
 
     if [[ "${WITH_RABS:-false}" == "true" ]]; then
         if ! check_rabs_launchers "" --installed "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}"; then
             die "Installed RABS toolset failed launch checks"
         fi
         success "RABS toolset launch checks passed"
-    fi
-
-    if [[ "$MODE" == "worker" ]]; then
-        if [[ -x "$INSTALL_DIR/$WORKER_BIN" ]]; then
-            local version
-            version=$("$INSTALL_DIR/$WORKER_BIN" --version 2>/dev/null | head -1 || echo "unknown")
-            success "$WORKER_BIN: $version"
-        else
-            error "Worker binary not found or not executable"
-            failed=$((failed + 1))
-        fi
-    else
-        for binary in "$HOOK_BIN" "$DAEMON_BIN"; do
-            local path="$INSTALL_DIR/$binary"
-            if [[ -x "$path" ]]; then
-                local version
-                version=$("$path" --version 2>/dev/null | head -1 || echo "unknown")
-                success "$binary: $version"
-            else
-                error "$binary: not found or not executable"
-                failed=$((failed + 1))
-            fi
-        done
-
-        if [[ -e "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
-            if [[ -x "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
-                local hook_version
-                hook_version=$("$INSTALL_DIR/$HOOK_FRONTEND_BIN" --version 2>/dev/null) || {
-                    error "$HOOK_FRONTEND_BIN: version probe failed"
-                    failed=$((failed + 1))
-                }
-                [[ -z "$hook_version" ]] || success "$HOOK_FRONTEND_BIN: $hook_version"
-            else
-                error "$HOOK_FRONTEND_BIN: not executable"
-                failed=$((failed + 1))
-            fi
-        fi
-
-        if [[ -x "$INSTALL_DIR/$WORKER_BIN" ]]; then
-            local worker_version
-            worker_version=$("$INSTALL_DIR/$WORKER_BIN" --version 2>/dev/null | head -1 || echo "unknown")
-            success "$WORKER_BIN: $worker_version"
-        else
-            if [[ "${RCH_SKIP_FLEET_SYNC:-}" == "1" ]]; then
-                warn "$WORKER_BIN: not installed (fleet sync disabled)"
-            else
-                error "$WORKER_BIN: not found or not executable"
-                failed=$((failed + 1))
-            fi
-        fi
-
-        if [[ ! -f "$CONFIG_DIR/daemon.toml" ]]; then
-            error "Daemon config not found"
-            failed=$((failed + 1))
-        fi
-    fi
-
-    if [[ $failed -gt 0 ]]; then
-        die "Installation verification failed with $failed errors"
     fi
 
     success "Installation verified"
@@ -3221,7 +3299,7 @@ print_summary() {
         echo "  Opt in to a build with 'cargo rabs build'; see 'cargo rabs --help'."
         echo "  RABS services and Cargo configuration were not changed."
         if [[ "${RCH_RABS_INSTALL_DIR:-$INSTALL_DIR}" != "$INSTALL_DIR" ]]; then
-            printf '  Add the RABS tools to PATH: export PATH=%q:$PATH\n' "$RCH_RABS_INSTALL_DIR"
+            printf "  Add the RABS tools to PATH: export PATH=%q:\$PATH\n" "$RCH_RABS_INSTALL_DIR"
         fi
         echo ""
     fi
@@ -3437,7 +3515,7 @@ Options:
   --from-source        Build from source (requires Rust)
   --with-rabs          Also install complete opt-in RABS tools (Linux GNU only)
   --require-signature  Fail closed unless minisign verifies the pinned release key
-  --offline <tarball>  Install from local tarball (airgap mode)
+  --offline <tarball>  Use local archives, skip downloads, fleet sync and doctor
   --easy-mode          Configure PATH + detect agents + run doctor
   --verify-only        Verify existing installation
   --install-service    Enable background service without prompting
@@ -3621,6 +3699,9 @@ main() {
     fi
 
     if [[ "$VERIFY_ONLY" == "true" ]]; then
+        if [[ "$MODE" == "worker" ]]; then
+            detect_platform
+        fi
         verify_installation
         exit $?
     fi
@@ -3682,8 +3763,12 @@ main() {
         detect_agents
         if [[ "$SKIP_DAEMON" != true ]]; then
             restart_daemon_if_needed || die "Daemon upgrade is unconfirmed; installation stopped before worker sync"
-            harmonize_workers
-            run_doctor
+            if [[ -n "$OFFLINE_TARBALL" ]]; then
+                info "Offline installation: skipping fleet sync and doctor"
+            else
+                harmonize_workers
+                run_doctor
+            fi
         fi
     fi
 
