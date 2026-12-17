@@ -2959,7 +2959,10 @@ fn append_clean_overlay_sync_filters(
     }
     command.arg("--prune-empty-dirs");
     for pattern in include_patterns {
-        command.arg("--include").arg(pattern);
+        // A bare ! clears even the preceding mandatory rules in rsync.
+        command
+            .arg("--include")
+            .arg(if pattern == "!" { "+ !" } else { pattern });
     }
     command.arg("--exclude").arg("*");
 }
@@ -6119,12 +6122,22 @@ mkdir -p {source}
 
     /// Get the effective exclude patterns by merging config defaults with .rchignore.
     ///
-    /// Merge order (deterministic):
-    /// 1. Default exclude patterns (from config)
-    /// 2. User config exclude patterns (already in transfer_config)
-    /// 3. Project-local .rchignore patterns (if present)
+    /// The live checkout guard skips repositories in worker runtime directories.
+    /// Keep these directories and retained outputs ahead of all configuration:
+    /// rsync interprets even `--exclude '+ pattern'` as a first-match include.
     fn get_effective_excludes(&self) -> Vec<String> {
-        let mut excludes = Vec::new();
+        let mut excludes: Vec<_> = REMOTE_RUNTIME_EXCLUDE_PATTERNS
+            .iter()
+            .chain(SOURCE_EPHEMERAL_EXCLUDE_PATTERNS)
+            .map(|pattern| (*pattern).to_owned())
+            .collect();
+        if self.sync_include_patterns.is_none() {
+            for pattern in &self.sync_priority_exclude_patterns {
+                if !excludes.contains(pattern) {
+                    excludes.push(pattern.clone());
+                }
+            }
+        }
         for pattern in &self.transfer_config.exclude_patterns {
             let normalized = normalize_config_exclude_pattern(pattern);
             if normalized != pattern {
@@ -6135,20 +6148,6 @@ mkdir -p {source}
             }
             if !excludes.iter().any(|existing| existing == normalized) {
                 excludes.push(normalized.to_string());
-            }
-        }
-
-        // Always protect remote-only runtime scratch/output directories from rsync --delete.
-        // Without this, concurrent builds targeting the same remote root can remove each
-        // other's in-flight compiler state (e.g. incremental dep-graph.part files).
-        for pattern in REMOTE_RUNTIME_EXCLUDE_PATTERNS {
-            if !excludes.iter().any(|existing| existing == pattern) {
-                excludes.push((*pattern).to_string());
-            }
-        }
-        for pattern in SOURCE_EPHEMERAL_EXCLUDE_PATTERNS {
-            if !excludes.iter().any(|existing| existing == pattern) {
-                excludes.push((*pattern).to_string());
             }
         }
 
@@ -6243,7 +6242,10 @@ mkdir -p {source}
                         }
                 });
             for pattern in other {
-                cmd.arg("--exclude").arg(pattern);
+                // Config and .rchignore take literal ! as a filename. Give
+                // rsync an explicit exclude so it cannot reset the filter list.
+                cmd.arg("--exclude")
+                    .arg(if pattern == "!" { "- !" } else { pattern });
             }
             for pattern in tracked {
                 cmd.arg("--include").arg(pattern);
@@ -27380,6 +27382,98 @@ node_modules/
         let _guard = test_guard!();
         let result = parse_rchignore(Path::new("/nonexistent/.rchignore"));
         assert!(result.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runtime_filters_survive_config_includes_and_literal_bang_in_rchignore() {
+        let _guard = test_guard!();
+        let private_dirs = [
+            ".rch-tmp/nested",
+            "crates/inner/.rch-target",
+            ".rch-target-pool-7",
+            ".rch-go",
+            "reports",
+        ];
+        for (name, configured, project, include_only, expect_bang) in [
+            ("early include", vec!["+ **".to_owned()], "", false, true),
+            ("project reset", vec![], "!\n", false, false),
+            (
+                "config reset",
+                vec!["!".to_owned(), "+ **".to_owned()],
+                "",
+                false,
+                false,
+            ),
+            ("include only", vec![], "", true, true),
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            let receiver = tempfile::tempdir().unwrap();
+            for dir in private_dirs {
+                let local = source.path().join(dir);
+                let remote = receiver.path().join(dir);
+                std::fs::create_dir_all(&local).unwrap();
+                std::fs::create_dir_all(remote.join(".git")).unwrap();
+                std::fs::write(local.join("input"), b"must stay local").unwrap();
+                std::fs::write(remote.join("keep.txt"), b"keep").unwrap();
+            }
+            std::fs::write(source.path().join(".rchignore"), project).unwrap();
+            std::fs::write(source.path().join("!"), b"literal name").unwrap();
+            std::fs::write(source.path().join("ordinary"), b"source").unwrap();
+            let pipeline = TransferPipeline::new(
+                source.path().to_owned(),
+                "project".into(),
+                "hash".into(),
+                TransferConfig {
+                    exclude_patterns: configured,
+                    ..TransferConfig::default()
+                },
+            )
+            .with_protected_job_result_dirs(&[PathBuf::from("reports")])
+            .unwrap();
+            let pipeline = if include_only {
+                pipeline.with_sync_include_patterns(vec![
+                    "!".into(),
+                    "/ordinary".into(),
+                    "/.rch-go/***".into(),
+                ])
+            } else {
+                pipeline
+            };
+            let selected = pipeline.enumerate_source_content_files().await.unwrap();
+            assert!(
+                selected.contains(&PathBuf::from("ordinary")),
+                "{name}: {selected:?}"
+            );
+            assert_eq!(
+                selected.contains(&PathBuf::from("!")),
+                expect_bang,
+                "{name}"
+            );
+            let mut command = Command::new("rsync");
+            command.args(["--dry-run", "--delete", "-ai"]);
+            pipeline.append_sync_filter_args(&mut command, &pipeline.get_effective_excludes());
+            let output = command
+                .arg(format!("{}/", source.path().display()))
+                .arg(format!("{}/", receiver.path().display()))
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+            let changes = String::from_utf8(output.stdout).unwrap();
+            assert!(changes.contains("ordinary"), "{name}: {changes}");
+            assert!(!changes.contains("*deleting"), "{name}: {changes}");
+            for dir in private_dirs {
+                assert!(
+                    !selected.iter().any(|path| path.starts_with(dir)),
+                    "{name}: {selected:?}"
+                );
+                assert!(!changes.contains(dir), "{name}: {changes}");
+            }
+        }
     }
 
     #[test]
