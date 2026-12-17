@@ -31,6 +31,10 @@ pub struct InstallResult {
     pub backup_path: PathBuf,
     pub installed_version: String,
     pub daemon_restarted: bool,
+    pub worker_binary: PathBuf,
+    // Keep a second update or rollback from replacing the verified sibling
+    // between dispatcher publication and the last worker upload.
+    _lock: UpdateLock,
 }
 
 /// Tokio signal handlers remain installed process-wide after their streams
@@ -105,9 +109,10 @@ pub async fn install_update(
     download: &DownloadedRelease,
     restart_daemon: bool,
     drain_timeout: u64,
+    fleet: bool,
 ) -> Result<InstallResult, UpdateError> {
     // Acquire update lock
-    let _lock = UpdateLock::acquire()?;
+    let lock = UpdateLock::acquire()?;
     let mut signals = install_signals()?;
 
     if !ctx.is_json() {
@@ -131,6 +136,10 @@ pub async fn install_update(
             std::time::Duration::from_secs(10),
         ) => result?,
     };
+
+    if fleet {
+        prepared.require_worker_payload()?;
+    }
 
     // Get current version for backup
     let current_version = env!("CARGO_PKG_VERSION");
@@ -194,6 +203,8 @@ pub async fn install_update(
         backup_path: backup_dir,
         installed_version: download.version.clone(),
         daemon_restarted,
+        worker_binary: install_dir.join(format!("rch-wkr{}", std::env::consts::EXE_SUFFIX)),
+        _lock: lock,
     })
 }
 
@@ -772,6 +783,16 @@ struct StagedBinaries {
 }
 
 impl StagedBinaries {
+    fn require_worker_payload(&self) -> Result<(), UpdateError> {
+        let worker = format!("rch-wkr{}", std::env::consts::EXE_SUFFIX);
+        if self.binaries.contains(&worker.as_str()) {
+            return Ok(());
+        }
+        Err(UpdateError::InstallFailed(
+            "The release has no rch-wkr payload for --fleet. Local installation unchanged.".into(),
+        ))
+    }
+
     fn new(src_dir: &Path, install_dir: &Path) -> Result<Self, UpdateError> {
         let binaries = discover_extracted_update_binaries(src_dir)?;
         for binary in &binaries {
@@ -1276,6 +1297,7 @@ mod tests {
         )
         .await
         .unwrap();
+        staged.require_worker_payload().unwrap();
         for binary in UPDATE_BINARIES {
             assert_eq!(fs::read(install.join(binary)).unwrap(), b"old binary");
         }
@@ -1377,6 +1399,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(staged.binaries, vec!["rch"]);
+        let error = staged.require_worker_payload().unwrap_err().to_string();
+        assert!(error.contains("rch-wkr"), "{error}");
+        assert_eq!(fs::read(install.join("rch")).unwrap(), b"old client");
     }
 
     fn create_tar_gz_with_raw_path(

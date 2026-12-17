@@ -17,9 +17,10 @@ pub(crate) mod verify;
 pub use check::{check_for_updates, spawn_update_check_if_needed};
 pub use download::download_release;
 pub use install::{install_update, rollback};
+pub(crate) use types::Version;
 pub use types::{Channel, UpdateCheck};
 
-use crate::commands;
+use crate::commands::FleetUpdatePlan;
 use crate::ui::OutputContext;
 use anyhow::{Context, Result};
 use rch_common::ApiResponse;
@@ -84,23 +85,16 @@ pub async fn run_update(
     let update_info = check_for_updates(channel, version.clone(), false).await?;
 
     if check_only {
-        display_update_check(ctx, &update_info, show_changelog);
-        return Ok(());
+        return display_update_check(ctx, &update_info, show_changelog);
     }
 
+    let plan = if fleet && update_info.update_available {
+        Some(FleetUpdatePlan::load()?)
+    } else {
+        None
+    };
     if !update_info.update_available {
-        if !ctx.is_json() {
-            println!("Already up to date ({})", update_info.current_version);
-        } else {
-            ctx.json(&ApiResponse::ok(
-                "update",
-                serde_json::json!({
-                    "update_available": false,
-                    "current_version": update_info.current_version.to_string(),
-                }),
-            ))?;
-        }
-        return Ok(());
+        return report_current_version(ctx, &update_info, fleet);
     }
 
     // Show what we're about to do
@@ -111,6 +105,12 @@ pub async fn run_update(
         );
         if show_changelog && let Some(ref notes) = update_info.release_notes {
             println!("\nRelease notes:\n{}", notes);
+        }
+        if !dry_run && let Some(plan) = &plan {
+            println!(
+                "Workers selected for update: {}",
+                plan.worker_ids().join(", ")
+            );
         }
         if !dry_run {
             let stdin = std::io::stdin();
@@ -123,20 +123,7 @@ pub async fn run_update(
     }
 
     if dry_run {
-        if ctx.is_json() {
-            ctx.json(&ApiResponse::ok(
-                "update",
-                serde_json::json!({
-                    "dry_run": true,
-                    "update_available": true,
-                    "current_version": update_info.current_version.to_string(),
-                    "latest_version": update_info.latest_version.to_string(),
-                }),
-            ))?;
-        } else {
-            println!("Dry run: would update to {}", update_info.latest_version);
-        }
-        return Ok(());
+        return preview_update(ctx, &update_info, plan.as_ref());
     }
 
     // Download and verify
@@ -174,28 +161,41 @@ pub async fn run_update(
     }
 
     // Install
-    let result = install_update(ctx, &download, !no_restart, drain_timeout).await?;
+    let result = install_update(ctx, &download, !no_restart, drain_timeout, plan.is_some()).await?;
+    let deployment = if let Some(plan) = plan {
+        Some(
+            plan.deploy(
+                &result.worker_binary,
+                &result.installed_version,
+                &result.backup_path,
+                ctx,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let backup = result.backup_path.display().to_string();
+    drop(result);
 
     if ctx.is_json() {
         let mut payload = serde_json::json!({
             "updated": true,
             "previous_version": update_info.current_version.to_string(),
             "version": update_info.latest_version.to_string(),
-            "backup_path": result.backup_path.display().to_string(),
+            "backup_path": backup,
         });
-        if fleet {
-            let fleet_payload = update_fleet_captured(ctx, &update_info, dry_run).await?;
-            payload["fleet"] = fleet_payload;
+        if let Some(report) = deployment {
+            payload["fleet"] = serde_json::to_value(report)?;
         }
         ctx.json(&ApiResponse::ok("update", payload))?;
     } else {
         println!(
             "Successfully updated to {} (backup: {})",
-            update_info.latest_version,
-            result.backup_path.display()
+            update_info.latest_version, backup
         );
-        if fleet {
-            update_fleet(ctx, &update_info, dry_run).await?;
+        if deployment.is_some() {
+            println!("Fleet update complete.");
         }
     }
 
@@ -238,10 +238,14 @@ fn require_update_verification(
 }
 
 /// Display update check results.
-fn display_update_check(ctx: &OutputContext, info: &UpdateCheck, show_changelog: bool) {
+fn display_update_check(
+    ctx: &OutputContext,
+    info: &UpdateCheck,
+    show_changelog: bool,
+) -> Result<()> {
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok("update check", info));
-        return;
+        ctx.json(&ApiResponse::ok("update check", info))?;
+        return Ok(());
     }
 
     if info.update_available {
@@ -265,6 +269,7 @@ fn display_update_check(ctx: &OutputContext, info: &UpdateCheck, show_changelog:
     } else {
         println!("Already up to date ({})", info.current_version);
     }
+    Ok(())
 }
 
 /// Check installed executables, not release signatures or file authenticity.
@@ -365,13 +370,12 @@ async fn probe_installed_version(
     expected: &str,
     timeout: std::time::Duration,
 ) -> Result<String> {
-    use crate::transfer::read_bounded_output_stream;
     use std::process::Stdio;
 
     // A just-staged executable can be briefly busy: any process forked while
     // its write descriptor was open holds that descriptor until it execs.
     let mut busy_retries = 0;
-    let mut child = loop {
+    let child = loop {
         match tokio::process::Command::new(path)
             .arg("--version")
             .stdin(Stdio::null())
@@ -393,27 +397,11 @@ async fn probe_installed_version(
             }
         }
     };
-    let stdout = child.stdout.take().context("version probe lacks stdout")?;
-    let stderr = child.stderr.take().context("version probe lacks stderr")?;
-    let captured = tokio::time::timeout(timeout, async {
-        tokio::try_join!(
-            read_bounded_output_stream(stdout, 64 * 1024),
-            read_bounded_output_stream(stderr, 64 * 1024),
-            child.wait(),
-        )
-    })
-    .await;
-    let (stdout, stderr, status) = match captured {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = child.start_kill();
-            return Err(error).with_context(|| format!("installed {name} version probe failed"));
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            anyhow::bail!("installed {name} version probe timed out after {timeout:?}");
-        }
-    };
+    let std::process::Output {
+        stdout,
+        stderr,
+        status,
+    } = collect_version_probe(child, name, timeout).await?;
     anyhow::ensure!(
         status.success(),
         "installed {name} --version failed ({status}): {}",
@@ -439,89 +427,95 @@ async fn probe_installed_version(
     Ok(version.to_owned())
 }
 
-/// Capture `update_fleet` JSON output so `rch update --fleet --json` emits a
-/// single well-formed `ApiResponse` document instead of two JSON documents.
-async fn update_fleet_captured(
-    parent_ctx: &OutputContext,
-    info: &UpdateCheck,
-    dry_run: bool,
-) -> Result<serde_json::Value> {
-    use crate::ui::context::{ColorChoice, OutputConfig, OutputFormat, OutputMode};
-    use crate::ui::writer::OutputWriter;
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-
-    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-    impl Write for SharedBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let mut guard = self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.extend_from_slice(buf);
-            Ok(buf.len())
+pub(crate) async fn collect_version_probe(
+    mut child: tokio::process::Child,
+    name: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use crate::transfer::read_bounded_output_stream;
+    let stdout = child.stdout.take().context("version probe lacks stdout")?;
+    let stderr = child.stderr.take().context("version probe lacks stderr")?;
+    let captured = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            read_bounded_output_stream(stdout, 64 * 1024),
+            read_bounded_output_stream(stderr, 64 * 1024),
+            child.wait(),
+        )
+    })
+    .await;
+    let (stdout, stderr, status) = match captured {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            return Err(error).with_context(|| format!("installed {name} version probe failed"));
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        Err(_) => {
+            let _ = child.start_kill();
+            anyhow::bail!("installed {name} version probe timed out after {timeout:?}");
         }
-    }
-
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let capture_ctx = OutputContext::with_writers(
-        OutputConfig {
-            force_mode: Some(OutputMode::Json),
-            color: ColorChoice::Never,
-            format: OutputFormat::Json,
-            verbose: parent_ctx.is_verbose(),
-            quiet: parent_ctx.is_quiet(),
-            ..Default::default()
-        },
-        OutputWriter::new(SharedBuffer(Arc::clone(&buf)), false),
-        OutputWriter::stderr(),
-    );
-    update_fleet(&capture_ctx, info, dry_run).await?;
-    let bytes = buf
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        serde_json::json!({
-            "completed": true,
-            "dry_run": dry_run,
-        })
-    }))
+    };
+    Ok(std::process::Output {
+        stdout,
+        stderr,
+        status,
+    })
 }
 
-/// Update fleet of workers.
-async fn update_fleet(ctx: &OutputContext, _info: &UpdateCheck, dry_run: bool) -> Result<()> {
-    if !ctx.is_json() {
-        println!("Updating fleet...");
-    }
-
-    if dry_run {
-        if !ctx.is_json() {
-            println!("Dry run: would update all configured workers");
+fn report_current_version(ctx: &OutputContext, info: &UpdateCheck, fleet: bool) -> Result<()> {
+    if ctx.is_json() {
+        let mut data = serde_json::json!({
+            "update_available": false,
+            "current_version": info.current_version.to_string(),
+        });
+        if fleet {
+            data["fleet"] = serde_json::json!({"attempted": false, "reason": "no-local-update"});
         }
-        commands::workers_deploy_binary(None, true, false, true, ctx).await?;
-        return Ok(());
+        ctx.json(&ApiResponse::ok("update", data))?;
+    } else {
+        let mut text = format!("Already up to date ({})", info.current_version);
+        if fleet {
+            text.push_str(
+                "\nNo worker update attempted. Use rch workers deploy-binary to deploy separately.",
+            );
+        }
+        ctx.write_document(&text)?;
     }
+    Ok(())
+}
 
-    // Deploy rch-wkr to all configured workers (version-aware, skips if already up-to-date).
-    commands::workers_deploy_binary(None, true, false, false, ctx).await?;
-
-    if !ctx.is_json() {
-        println!("Fleet update complete.");
+fn preview_update(
+    ctx: &OutputContext,
+    info: &UpdateCheck,
+    plan: Option<&FleetUpdatePlan>,
+) -> Result<()> {
+    if ctx.is_json() {
+        let mut data = serde_json::json!({
+            "dry_run": true,
+            "update_available": true,
+            "current_version": info.current_version.to_string(),
+            "latest_version": info.latest_version.to_string(),
+        });
+        if let Some(plan) = plan {
+            data["fleet"] =
+                serde_json::json!({"attempted": false, "worker_ids": plan.worker_ids()});
+        }
+        ctx.json(&ApiResponse::ok("update", data))?;
+    } else {
+        let mut text = format!("Dry run: would update to {}", info.latest_version);
+        if let Some(plan) = plan {
+            text.push_str("\nWorkers selected for update: ");
+            text.push_str(&plan.worker_ids().join(", "));
+        }
+        ctx.write_document(&text)?;
     }
-
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::set_test_config_dir_override;
-    use crate::ui::{OutputConfig, OutputMode};
-    use types::Version;
+    use crate::commands::TestConfigDirGuard;
+    use crate::ui::{OutputConfig, OutputFormat, OutputMode, SharedOutputBuffer};
 
     #[test]
     fn update_verification_rejects_checksum_only_installation() {
@@ -646,7 +640,7 @@ mod tests {
         let info = create_test_update_check(true);
 
         // This function prints to stdout - just verify it doesn't panic
-        display_update_check(&ctx, &info, false);
+        display_update_check(&ctx, &info, false).unwrap();
     }
 
     #[test]
@@ -655,7 +649,7 @@ mod tests {
         let info = create_test_update_check(false);
 
         // Verify it doesn't panic
-        display_update_check(&ctx, &info, false);
+        display_update_check(&ctx, &info, false).unwrap();
     }
 
     #[test]
@@ -664,7 +658,7 @@ mod tests {
         let info = create_test_update_check(true);
 
         // Verify it doesn't panic
-        display_update_check(&ctx, &info, false);
+        display_update_check(&ctx, &info, false).unwrap();
     }
 
     #[test]
@@ -673,7 +667,7 @@ mod tests {
         let info = create_test_update_check(true);
 
         // Verify it doesn't panic with changelog display
-        display_update_check(&ctx, &info, true);
+        display_update_check(&ctx, &info, true).unwrap();
     }
 
     #[test]
@@ -853,52 +847,122 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_update_fleet_dry_run() {
-        // Set up a temp config directory for the test
-        let temp_dir = std::env::temp_dir().join("rch_test_update_fleet_dry_run");
-        let _ = std::fs::create_dir_all(&temp_dir);
-        set_test_config_dir_override(Some(temp_dir.clone()));
-
-        let ctx = create_test_output_context(false);
-        let info = create_test_update_check(true);
-
-        // Dry run should succeed (workers will be empty but that returns Ok)
-        let result = update_fleet(&ctx, &info, true).await;
-        assert!(result.is_ok());
-
-        // Clean up
-        set_test_config_dir_override(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
-    }
-
-    // current_thread: the config-dir override is thread-local, and this runs
-    // the REAL (non-dry-run) fleet deploy path. On another thread it would
-    // read the host's workers.toml and deploy to the live fleet over SSH.
-    #[tokio::test(flavor = "current_thread")]
-    async fn test_update_fleet_json_mode() {
-        // Set up a temp config directory for the test
-        let temp_dir = std::env::temp_dir().join("rch_test_update_fleet_json_mode");
-        let _ = std::fs::create_dir_all(&temp_dir);
-        set_test_config_dir_override(Some(temp_dir.clone()));
-        // Fail closed before the real deploy path if isolation ever breaks.
+    fn fleet_fixture(dir: &std::path::Path) -> FleetUpdatePlan {
+        assert_eq!(crate::commands::config_dir().as_deref(), Some(dir));
         assert!(
             crate::commands::load_workers_from_config()
-                .expect("load isolated workers")
-                .is_empty(),
-            "test config isolation failed: refusing to run a real fleet update"
+                .unwrap()
+                .is_empty()
         );
+        let Err(error) = FleetUpdatePlan::load() else {
+            panic!("empty fleet was accepted for deployment");
+        };
+        assert_eq!(
+            error.downcast_ref::<rch_common::ApiError>().unwrap().code,
+            rch_common::ErrorCode::ConfigNotFound.code_string()
+        );
+        std::fs::write(
+            dir.join("workers.toml"),
+            format!(
+                "[[workers]]\nid='selected'\nhost='selected.invalid'\nos='{}'\n\
+                 [[workers]]\nid='parked'\nhost='parked.invalid'\nenabled=false\n",
+                std::env::consts::OS
+            ),
+        )
+        .unwrap();
+        let plan = FleetUpdatePlan::load().expect("explicit enabled worker");
+        assert_eq!(plan.worker_ids(), ["selected"]);
+        plan
+    }
 
-        let ctx = create_test_output_context(true);
+    fn capture_update(format: Option<OutputFormat>) -> (OutputContext, SharedOutputBuffer) {
+        let out = SharedOutputBuffer::new();
+        let ctx = OutputContext::with_writers(
+            OutputConfig {
+                force_mode: Some(if format.is_some() {
+                    OutputMode::Json
+                } else {
+                    OutputMode::Plain
+                }),
+                format: format.unwrap_or_default(),
+                ..Default::default()
+            },
+            out.as_writer(false),
+            SharedOutputBuffer::new().as_writer(false),
+        );
+        (ctx, out)
+    }
+
+    #[test]
+    fn test_update_fleet_dry_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = TestConfigDirGuard::new(dir.path().to_owned());
+        let plan = fleet_fixture(dir.path());
+        // A later config change cannot redirect a previously selected plan.
+        std::fs::write(dir.path().join("workers.toml"), "workers = []").unwrap();
+        let (ctx, output) = capture_update(None);
+        preview_update(&ctx, &create_test_update_check(true), Some(&plan)).unwrap();
+        let plain = output.to_string_lossy();
+        assert!(plain.contains("2.0.0"), "{plain}");
+        assert!(plain.contains("selected for update: selected"), "{plain}");
+        assert!(!plain.contains("parked"), "{plain}");
+    }
+
+    #[test]
+    fn test_update_fleet_json_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = TestConfigDirGuard::new(dir.path().to_owned());
+        let plan = fleet_fixture(dir.path());
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            let (ctx, output) = capture_update(Some(format));
+            preview_update(&ctx, &create_test_update_check(true), Some(&plan)).unwrap();
+            let mut document = output.to_string_lossy();
+            if format == OutputFormat::Toon {
+                document = toon_rust::toon_to_json(&document).unwrap();
+            }
+            let value: serde_json::Value = serde_json::from_str(&document).unwrap();
+            assert_eq!(value["success"], true);
+            assert_eq!(value["command"], "update");
+            assert_eq!(value["data"]["dry_run"], true);
+            assert_eq!(value["data"]["fleet"]["attempted"], false);
+            assert_eq!(
+                value["data"]["fleet"]["worker_ids"],
+                serde_json::json!(["selected"])
+            );
+        }
+        let (ctx, output) = capture_update(Some(OutputFormat::Json));
+        report_current_version(&ctx, &create_test_update_check(false), true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&output.to_string_lossy()).unwrap();
+        assert_eq!(value["data"]["update_available"], false);
+        assert_eq!(value["data"]["fleet"]["attempted"], false);
+        assert_eq!(value["data"]["fleet"]["reason"], "no-local-update");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_check_and_preview_propagate_lost_output() {
         let info = create_test_update_check(true);
-
-        // Should succeed (workers will be empty but that returns Ok)
-        let result = update_fleet(&ctx, &info, false).await;
-        assert!(result.is_ok());
-
-        // Clean up
-        set_test_config_dir_override(None);
-        let _ = std::fs::remove_dir_all(&temp_dir);
+        for format in [OutputFormat::Json, OutputFormat::Toon] {
+            for check in [false, true] {
+                let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+                drop(reader);
+                let ctx = OutputContext::with_writers(
+                    OutputConfig {
+                        json: true,
+                        format,
+                        ..Default::default()
+                    },
+                    crate::ui::OutputWriter::new(writer, false),
+                    SharedOutputBuffer::new().as_writer(false),
+                );
+                let result = if check {
+                    display_update_check(&ctx, &info, false)
+                } else {
+                    preview_update(&ctx, &info, None)
+                };
+                assert!(crate::output_delivery_failed(&result.unwrap_err()));
+            }
+        }
     }
 
     #[test]

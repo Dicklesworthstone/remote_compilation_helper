@@ -7869,7 +7869,6 @@ async fn handle_update(
         show_changelog,
     )
     .await
-    .map_err(|e| anyhow::anyhow!("{}", e))
 }
 
 /// Handle `rch error <sub>` subcommands. Operator-facing code lookup

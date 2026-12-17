@@ -85,6 +85,7 @@ pub use sync::sync_force;
 pub use workers_init::{workers_discover, workers_init};
 
 // Re-export workers deploy command for backward compatibility
+pub(crate) use workers_deploy::FleetUpdatePlan;
 pub use workers_deploy::workers_deploy_binary;
 
 // Re-export workers setup commands for backward compatibility
@@ -99,7 +100,7 @@ pub use types::*;
 
 // Re-export config helpers from helpers module (single source of truth)
 #[cfg(test)]
-pub(crate) use helpers::set_test_config_dir_override;
+pub(crate) use helpers::{TestConfigDirGuard, set_test_config_dir_override};
 pub use helpers::{config_dir, load_workers_from_config};
 
 // Re-export commonly used helpers
@@ -206,7 +207,6 @@ mod tests {
         WorkerSelectionDiagnosticDecision,
     };
     use serde::Serialize;
-    use std::path::PathBuf;
 
     fn assert_golden_json(
         actual: serde_json::Value,
@@ -230,21 +230,6 @@ mod tests {
             blake3::hash(expected_json.as_bytes()),
             blake3::hash(actual_json.as_bytes())
         );
-    }
-
-    struct TestConfigDirGuard;
-
-    impl TestConfigDirGuard {
-        fn new(path: PathBuf) -> Self {
-            set_test_config_dir_override(Some(path));
-            Self
-        }
-    }
-
-    impl Drop for TestConfigDirGuard {
-        fn drop(&mut self) {
-            set_test_config_dir_override(None);
-        }
     }
 
     fn json_test_context() -> (OutputContext, SharedOutputBuffer) {
@@ -401,9 +386,24 @@ mod tests {
         let temp_dir = tempfile::tempdir().expect("temp dir should be creatable");
         let _cfg_guard = TestConfigDirGuard::new(temp_dir.path().to_path_buf());
 
-        // Seed example config files (includes one enabled worker)
+        // A fresh install must never turn a documentation example into a
+        // deployment target. Only an explicitly configured worker is listed.
         let (ctx, _stdout_buf) = json_test_context();
         config_init(&ctx, false, true).expect("config init should succeed");
+        let (empty_ctx, empty_output) = json_test_context();
+        workers_list(false, &empty_ctx).await.unwrap();
+        let empty: serde_json::Value =
+            serde_json::from_str(&empty_output.to_string_lossy()).unwrap();
+        assert_eq!(empty["success"], true);
+        assert_eq!(empty["data"]["count"], 0);
+        assert_eq!(empty["data"]["workers"], serde_json::json!([]));
+
+        std::fs::write(
+            temp_dir.path().join("workers.toml"),
+            "[[workers]]\nid='worker1'\nhost='fixture.invalid'\nenabled=true\n\
+             [[workers]]\nid='parked'\nhost='parked.invalid'\nenabled=false\n",
+        )
+        .unwrap();
 
         let (ctx2, stdout_buf2) = json_test_context();
         workers_list(false, &ctx2)
@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(value["command"], "workers list");
         assert_eq!(value["data"]["count"], 1);
         assert_eq!(value["data"]["workers"][0]["id"], "worker1");
+        assert_eq!(value["data"]["workers"][0]["host"], "fixture.invalid");
     }
 
     #[test]

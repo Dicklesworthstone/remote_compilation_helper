@@ -246,7 +246,7 @@ fn require_configured_workers() -> Result<()> {
     if workers.is_empty()
         || workers
             .iter()
-            .any(|worker| worker.id.as_str() == "worker1" && worker.host == "192.168.1.100")
+            .any(|worker| super::helpers::is_example_worker(worker.id.as_str(), &worker.host))
     {
         return Err(ApiError::new(
             ErrorCode::ConfigInvalidWorker,

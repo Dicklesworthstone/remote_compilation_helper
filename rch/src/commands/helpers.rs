@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn setup_targets_refuse_ambiguous_or_unavailable_workers() {
         let dir = tempfile::tempdir().unwrap();
-        set_test_config_dir_override(Some(dir.path().to_owned()));
+        let _config = TestConfigDirGuard::new(dir.path().to_owned());
         assert!(setup_targets(None, true).is_err());
         std::fs::write(
             dir.path().join("workers.toml"),
@@ -351,7 +351,6 @@ mod tests {
         )
         .unwrap();
         assert!(setup_targets(Some("a"), false).is_err());
-        set_test_config_dir_override(None);
     }
 
     // ========================================================================
@@ -619,11 +618,8 @@ mod tests {
     fn load_worker_fixture(contents: &str) -> Result<Vec<WorkerConfig>> {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("workers.toml"), contents)?;
-        let previous = TEST_CONFIG_DIR_OVERRIDE
-            .with(|path| path.replace(Some(directory.path().to_path_buf())));
-        let result = load_workers_from_config();
-        TEST_CONFIG_DIR_OVERRIDE.with(|path| *path.borrow_mut() = previous);
-        result
+        let _config = TestConfigDirGuard::new(directory.path().to_owned());
+        load_workers_from_config()
     }
 
     #[test]
@@ -724,6 +720,23 @@ pub(crate) fn set_test_config_dir_override(path: Option<PathBuf>) {
     TEST_CONFIG_DIR_OVERRIDE.with(|override_path| *override_path.borrow_mut() = path);
 }
 
+#[cfg(test)]
+pub(crate) struct TestConfigDirGuard(Option<PathBuf>);
+
+#[cfg(test)]
+impl TestConfigDirGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self(TEST_CONFIG_DIR_OVERRIDE.with(|slot| slot.replace(Some(path))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestConfigDirGuard {
+    fn drop(&mut self) {
+        set_test_config_dir_override(self.0.take());
+    }
+}
+
 // ============================================================================
 // Workers configuration helpers
 // ============================================================================
@@ -740,7 +753,7 @@ pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<Wo
         )
         .into());
     }
-    let mut workers = load_workers_from_config()?;
+    let mut workers = read_workers(true)?;
     if workers.is_empty() {
         return Err(ApiError::new(
             ErrorCode::ConfigNotFound,
@@ -769,6 +782,10 @@ pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<Wo
 /// Returns an empty vector if no workers are configured. Does not print
 /// any messages - callers should handle the empty case appropriately.
 pub fn load_workers_from_config() -> Result<Vec<WorkerConfig>> {
+    read_workers(false)
+}
+
+fn read_workers(for_setup: bool) -> Result<Vec<WorkerConfig>> {
     let config_path = config_dir()
         .map(|d| d.join("workers.toml"))
         .context("Could not determine config directory")?;
@@ -792,6 +809,19 @@ pub fn load_workers_from_config() -> Result<Vec<WorkerConfig>> {
 
     let mut workers = Vec::new();
     for entry in workers_array {
+        // A display fallback such as "localhost" must never select a machine
+        // for deployment. Validate the very same entries we will act on.
+        if for_setup && entry.get("enabled").and_then(toml::Value::as_bool) != Some(false) {
+            entry
+                .clone()
+                .try_into::<crate::config::WorkerEntry>()
+                .map_err(|error| {
+                    rch_common::ApiError::new(
+                        rch_common::ErrorCode::ConfigInvalidWorker,
+                        format!("Invalid setup target in {}: {error}", config_path.display()),
+                    )
+                })?;
+        }
         let enabled = entry
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -812,6 +842,16 @@ pub fn load_workers_from_config() -> Result<Vec<WorkerConfig>> {
             .get("user")
             .and_then(|v| v.as_str())
             .unwrap_or("ubuntu");
+        if for_setup
+            && ([id, host, user].iter().any(|field| field.trim().is_empty())
+                || is_example_worker(id, host))
+        {
+            return Err(rch_common::ApiError::new(
+                rch_common::ErrorCode::ConfigInvalidWorker,
+                format!("Replace the empty or example worker {id:?} in workers.toml before setup"),
+            )
+            .into());
+        }
         let identity_file = entry
             .get("identity_file")
             .and_then(|v| v.as_str())
@@ -887,6 +927,10 @@ pub fn load_workers_from_config() -> Result<Vec<WorkerConfig>> {
     }
 
     Ok(workers)
+}
+
+pub(super) fn is_example_worker(id: &str, host: &str) -> bool {
+    id == "worker1" && matches!(host, "192.168.1.100" | "192.0.2.10")
 }
 
 fn toml_u32_field_or(entry: &toml::Value, key: &str, default: u32) -> u32 {
