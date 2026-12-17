@@ -745,6 +745,10 @@ int main(int argc, char **argv) {
                 helper.to_string_lossy().into_owned(),
             );
             env.insert("RCH_WKR_BIN".into(), worker.to_string_lossy().into_owned());
+            // rch exports the dispatcher's timing scale into remote builds
+            // (timing::shell_prefix). The waits here are fixed, so run the
+            // protocol unscaled; tests of scaling set it via env_overrides.
+            env.insert("RCH_TIMING_SCALE".into(), "1".into());
             Self {
                 _temp: temp,
                 root,

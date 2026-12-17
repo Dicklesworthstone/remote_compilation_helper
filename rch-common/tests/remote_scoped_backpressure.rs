@@ -266,8 +266,12 @@ mod linux_tests {
                     &opts.code.to_string(),
                 ]);
             }
+            // rch exports the dispatcher's timing scale into remote builds
+            // (timing::shell_prefix). finish() has a fixed outer deadline, so
+            // run the protocol at the unscaled budgets it was written for.
             let child = cmd
                 .env("RCH_WKR_BIN", &self.worker)
+                .env("RCH_TIMING_SCALE", "1")
                 .stdin(Stdio::null())
                 .stdout(stdout_cfg)
                 .stderr(Stdio::from(stderr_dup))

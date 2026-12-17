@@ -282,9 +282,12 @@ fn build_reaper_settles_sibling_and_nested_groups() {
         let root = tempfile::tempdir().unwrap().keep();
         let record = root.join("42.pgid");
         let mut launch = Command::new("/bin/sh");
+        // rch exports the dispatcher's timing scale into remote builds; the
+        // 2 s group deadline and the 8 s bound below assume it unscaled.
         launch
             .current_dir(&root)
             .env("RCH_WKR_BIN", WORKER)
+            .env("RCH_TIMING_SCALE", "1")
             .env(ROLE, "payload")
             .args(["-c", "exec setsid \"$@\" 3>&2", "rch-test", WORKER])
             .args(["scoped-launch", "reap-build", "sh", "-c"])
@@ -325,6 +328,7 @@ fn build_reaper_settles_sibling_and_nested_groups() {
         let cancel = |signal: &str| {
             Command::new("/bin/sh")
                 .env("RCH_WKR_BIN", WORKER)
+                .env("RCH_TIMING_SCALE", "1")
                 .arg("-c")
                 .arg(format!(
                     "{}\nrch_remote_cancel \"$1\" 42 \"$2\"",
