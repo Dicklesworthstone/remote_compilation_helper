@@ -672,10 +672,10 @@ pub fn recent_operations(
              CASE WHEN kind = ?1 THEN reason END, CASE WHEN kind = ?1 THEN subject END, kind \
              FROM decision_receipts ORDER BY rowid DESC LIMIT ?2",
         )?;
-        let mut rows = statement.query(rusqlite::params![
-            OPERATION_RECEIPT_KIND,
-            OPERATION_RECEIPT_SCAN_LIMIT + 1
-        ])?;
+        // rusqlite binds usize only with its fallible_uint feature.
+        let query_limit = i64::try_from(OPERATION_RECEIPT_SCAN_LIMIT + 1)
+            .map_err(|_| invalid("operation receipt scan limit overflow"))?;
+        let mut rows = statement.query(rusqlite::params![OPERATION_RECEIPT_KIND, query_limit])?;
         let mut seen = BTreeSet::new();
         let mut latest = Vec::with_capacity(limit);
         let mut receipts_scanned = 0;
@@ -1830,7 +1830,7 @@ mod tests {
         writer.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
              INSERT INTO decision_receipts SELECT 'other', 'subject', i, 'decision', 'detail' FROM n",
-            [OPERATION_RECEIPT_SCAN_LIMIT - 1],
+            [i64::try_from(OPERATION_RECEIPT_SCAN_LIMIT - 1).unwrap()],
         ).unwrap();
         let edge = recent_operations(&path, 1).unwrap();
         assert!(!edge.older_receipts);
