@@ -75,6 +75,111 @@ fn check_retry_stages(path: &std::path::Path, failure: &str, mut retry: serde_js
     }
 }
 
+fn check_replay_selection(base: &std::path::Path, original: &str) {
+    use serde_json::{Value, json};
+    let path = base.join("eligibility.ndjsonl");
+    let marker = "do-not-print-this-argument";
+    let mut valid: Value = serde_json::from_str(original).unwrap();
+    valid["argv_encoding"] = "literal-argv.v1".into();
+    valid["argv_redacted"] = json!(["printf", "%s", marker]);
+    // Independent FNV-1a over the three words including each terminating NUL.
+    valid["argv_correlation"] = 10_442_605_906_462_618_464_u64.into();
+    let mut lines = vec![valid.clone(); 6];
+    for (index, row) in lines.iter_mut().enumerate() {
+        row["timing"]["agent"] = (index + 1).into();
+    }
+    lines[0]["argv_redacted"] = json!(["[REDACTED:secret]"]);
+    lines[2]["argv_correlation"] = 17.into();
+    lines[3]["cwd_redacted"] = "~/sample".into();
+    let unmarked = lines[4].as_object_mut().unwrap();
+    unmarked.remove("argv_encoding");
+    unmarked.remove("timing");
+    lines[5]["outcome_value"] = (1_u64 << 32).into();
+    let mut records: Vec<_> = lines.iter().map(Value::to_string).collect();
+    records.push("corrupt".into());
+    fs::write(&path, records.join("\n  \n")).unwrap();
+    let output = inspect(&path, true);
+    assert!(!output.contains(marker));
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["non_empty_lines"], 7);
+    assert_eq!(report["parsed_records"], 5);
+    assert_eq!(
+        report["replay_eligibility"],
+        json!({
+            "replayable": 1, "unreconstructable": 4, "malformed": 2
+        })
+    );
+    assert_eq!(report["concurrency"]["peak_overlap"], 4);
+    assert!(inspect(&path, false).contains("1 replayable, 4 unreconstructable, 2 malformed"));
+
+    let stratify = |args: &[&str]| {
+        let out = Command::new(replay_bin())
+            .arg("stratify")
+            .arg(&path)
+            .args(["--per-stratum", "1"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(!text.contains(marker));
+        text
+    };
+    let historical: Value = serde_json::from_str(&stratify(&["--json"])).unwrap();
+    assert_eq!(historical["selected_indexes"], json!([0, 3]));
+    assert_eq!(historical["excluded_unreplayable"], 0);
+    assert_eq!(historical["replayable_only"], false);
+    // The redacted first row must not consume the cap. Its timing and the
+    // other valid boundaries still prove four agents overlapped.
+    for extra in [vec![], vec!["--min-overlap", "4"]] {
+        let mut args = vec!["--json", "--replayable-only"];
+        args.extend(extra);
+        let selected: Value = serde_json::from_str(&stratify(&args)).unwrap();
+        assert_eq!(selected["replayable_only"], true);
+        assert_eq!(selected["selected_indexes"], json!([1]));
+        assert_eq!(selected["coverage"]["strata"][0]["population"], 1);
+        assert_eq!(selected["excluded_unreplayable"], 5);
+        assert_eq!(selected["skipped_malformed"], 1);
+        assert_eq!(selected["benchmark_report"]["divergence"]["skipped"], 6);
+        assert_eq!(
+            selected["benchmark_report"]["baseline_latency"]["samples"],
+            1
+        );
+        assert_eq!(selected["concurrency"]["peak_overlap"], 4);
+    }
+    assert!(stratify(&["--replayable-only"]).contains("5 otherwise stratifiable records excluded"));
+    let empty: Value = serde_json::from_str(&stratify(&[
+        "--replayable-only",
+        "--json",
+        "--min-overlap",
+        "5",
+    ]))
+    .unwrap();
+    assert_eq!(empty["selected_indexes"], json!([]));
+    assert_eq!(
+        empty["benchmark_report"].get("baseline_latency"),
+        Some(&Value::Null)
+    );
+
+    let mut no_duration = valid.clone();
+    no_duration.as_object_mut().unwrap().remove("duration_ms");
+    valid["outcome_kind"] = "signaled".into(); // signal zero is invalid
+    let missing = base.join("invalid-measurements.ndjsonl");
+    fs::write(&missing, format!("{no_duration}\n{valid}\n")).unwrap();
+    let report: Value = serde_json::from_str(&inspect(&missing, true)).unwrap();
+    assert_eq!(report["malformed_lines"], 2);
+    assert_eq!(report["replay_eligibility"]["malformed"], 2);
+    assert_eq!(report["concurrency"]["peak_overlap"], 0);
+    assert_eq!(report["parsed_records"], 0);
+    assert_eq!(
+        report["durations_ms"].get("percentiles"),
+        Some(&Value::Null)
+    );
+    assert_eq!(report["intent_to_green"]["completed_loops"], 0);
+    assert_eq!(report["intent_to_green"]["unresolved_loops"], 0);
+    assert_eq!(report["intent_to_green"]["unknown_timing_or_identity"], 2);
+}
+
 #[test]
 fn binary_inspect_stratify_and_pair_emit_valid_json() {
     // A previous run may have left evidence under a recycled PID. Only use
@@ -144,6 +249,7 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
         "corrupt line".to_owned(),
     ];
     fs::write(&corpus, lines.join("\n")).unwrap();
+    check_replay_selection(&base, &lines[0]);
 
     let inspect_out = Command::new(replay_bin())
         .args(["inspect", corpus.to_str().unwrap(), "--json"])

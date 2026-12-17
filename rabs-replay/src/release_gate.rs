@@ -16,7 +16,7 @@
 //! Three properties it is built around, each of which is a way gates
 //! like this usually rot:
 //!
-//! - **An empty corpus REFUSES.** A gate that authorizes when nothing
+//! - **An empty or unavailable run REFUSES.** A gate that authorizes when nothing
 //!   ran is worse than no gate, because it produces the evidence of
 //!   safety without the safety. Zero replayed records is a refusal, not
 //!   a pass.
@@ -49,6 +49,7 @@
 //! it is a database — which is why the consulting side re-checks the
 //! empty-run invariant rather than trusting the row's provenance.
 
+use crate::Availability;
 use crate::shadow_pipeline::ShadowPipelineReport;
 use rabs_protocol::release_authorization::ReleaseVerdict;
 use rabs_protocol::serving::ServingValidity;
@@ -140,6 +141,12 @@ pub enum ReleaseRefusal {
     PolicyAcceptsNoCoverage,
     /// Nothing replayed: a gate cannot authorize on an empty run.
     NothingReplayed,
+    /// There was no stock execution or no corresponding candidate result.
+    /// An operator explanation cannot supply the missing observation.
+    IncompleteReplay {
+        /// Affected commands in sorted order, without duplicates.
+        commands: Vec<String>,
+    },
     /// Fewer records replayed than the policy requires.
     InsufficientCoverage {
         /// Records that replayed.
@@ -192,6 +199,25 @@ pub fn evaluate_release_gate(
     if replayed == 0 {
         return Err(ReleaseRefusal::NothingReplayed);
     }
+    // Two failed spawns have identical empty observations. They supply no
+    // evidence even when enough other commands succeeded to meet the floor.
+    let mut incomplete: Vec<_> = report
+        .session
+        .rows
+        .iter()
+        .filter(|row| {
+            row.baseline_availability != Availability::Executed
+                || row.candidate_availability == Availability::Unavailable
+        })
+        .map(|row| row.command.clone())
+        .collect();
+    if !incomplete.is_empty() {
+        incomplete.sort();
+        incomplete.dedup();
+        return Err(ReleaseRefusal::IncompleteReplay {
+            commands: incomplete,
+        });
+    }
     if replayed < policy.minimum_replayed {
         return Err(ReleaseRefusal::InsufficientCoverage {
             replayed,
@@ -199,13 +225,19 @@ pub fn evaluate_release_gate(
         });
     }
 
-    let skipped = report.session.skipped_redacted + report.session.skipped_malformed;
-    let parsed = replayed + skipped;
+    let skipped = report
+        .session
+        .skipped_redacted
+        .saturating_add(report.session.skipped_malformed);
+    let parsed = replayed.saturating_add(skipped);
     // Basis points against everything the corpus offered, so a corpus
     // that degraded into mostly-unparseable records cannot pass by
     // replaying the handful that still work.
-    let skipped_basis_points = (skipped * 10_000) / parsed.max(1);
-    if skipped_basis_points > policy.maximum_skipped_basis_points as usize {
+    // Compare the exact fraction. Rounding down would admit one skip in
+    // 10,001 records under a zero-skip policy.
+    if (skipped as u128) * 10_000
+        > (parsed as u128) * u128::from(policy.maximum_skipped_basis_points)
+    {
         return Err(ReleaseRefusal::CoverageTooThin {
             skipped,
             parsed,
@@ -216,8 +248,16 @@ pub fn evaluate_release_gate(
     // A SERVED divergence is checked before the explained set is
     // consulted, because it is not explainable: the cache already
     // answered with something stock disagrees with.
-    if !report.quarantine_required.is_empty() {
-        let mut commands = report.quarantine_required.clone();
+    let mut commands = report.quarantine_required.clone();
+    commands.extend(
+        report
+            .session
+            .rows
+            .iter()
+            .filter(|row| row.candidate_availability == Availability::CacheHit && row.diverged())
+            .map(|row| row.command.clone()),
+    );
+    if !commands.is_empty() {
         commands.sort();
         commands.dedup();
         return Err(ReleaseRefusal::ServedDivergence { commands });
@@ -254,7 +294,7 @@ pub fn evaluate_release_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Availability, DivergenceRecord, SessionReport};
+    use crate::{DivergenceRecord, SessionReport};
 
     fn row(command: &str, diverged: bool, served: bool) -> DivergenceRecord {
         DivergenceRecord {
@@ -436,6 +476,55 @@ mod tests {
             ),
             Err(ReleaseRefusal::PolicyAcceptsNoCoverage)
         );
+    }
+
+    #[test]
+    fn operator_explanations_require_two_observations_and_cannot_override_a_served_difference() {
+        let policy = ReleasePolicy {
+            minimum_replayed: 1,
+            explained: BTreeSet::from(["example".into()]),
+            ..policy()
+        };
+        let mut run = report(vec![row("example", true, false)], 0, 0);
+        for (stock, candidate) in [
+            (Availability::Unavailable, Availability::Executed),
+            (Availability::Executed, Availability::Unavailable),
+            (Availability::CacheHit, Availability::CacheHit),
+        ] {
+            run.session.rows[0].baseline_availability = stock;
+            run.session.rows[0].candidate_availability = candidate;
+            assert_eq!(
+                evaluate_release_gate(&run, &policy),
+                Err(ReleaseRefusal::IncompleteReplay {
+                    commands: vec!["example".into()]
+                })
+            );
+        }
+        // Even a stale summary cannot hide a served divergence in the rows.
+        run.session.rows[0] = row("example", true, true);
+        assert!(run.quarantine_required.is_empty());
+        assert_eq!(
+            evaluate_release_gate(&run, &policy),
+            Err(ReleaseRefusal::ServedDivergence {
+                commands: vec!["example".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn a_fraction_of_a_basis_point_above_the_skip_ceiling_refuses() {
+        let run = report(vec![row("example", false, false); 2], 1, 0);
+        let mut policy = ReleasePolicy {
+            minimum_replayed: 2,
+            maximum_skipped_basis_points: 3333,
+            ..policy()
+        };
+        assert!(matches!(
+            evaluate_release_gate(&run, &policy),
+            Err(ReleaseRefusal::CoverageTooThin { .. })
+        ));
+        policy.maximum_skipped_basis_points = 3334;
+        assert_eq!(evaluate_release_gate(&run, &policy).unwrap().replayed(), 2);
     }
 
     #[test]

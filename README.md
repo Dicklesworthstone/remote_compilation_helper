@@ -1436,8 +1436,9 @@ URLs, and complex or oversized argument lists leave an opaque marker.
 The environment display keeps only simple toolchain and target tags.
 Identities, durations and outcomes remain useful for counting even if a
 command cannot be reconstructed. For `literal-argv.v1`, the replay reader
-checks the displayed arguments against the digest and quotes each word
-independently. The digest checks consistency. It cannot authenticate a
+checks the displayed arguments against the digest and launches the program
+with those exact arguments. It quotes each word independently in reports.
+The digest checks consistency. It cannot authenticate a
 file. Only execute traces from a source you trust.
 
 Build the analysis binary from the RCH checkout with
@@ -1447,9 +1448,9 @@ your `PATH`, inspect the Linux caller's spool as follows. On macOS, use
 
 ```bash
 spool="${XDG_CACHE_HOME:-$HOME/.cache}/rch/rabs-corpus/invocations.ndjsonl"
-rabs-replay inspect "$spool" --json | jq '.concurrency, .intent_to_green'
-rabs-replay stratify "$spool" --min-overlap 15 --per-stratum 3 --json |
-  jq '{concurrency, selected_count, selected_indexes, skipped_malformed}'
+rabs-replay inspect "$spool" --json | jq '.replay_eligibility, .concurrency, .intent_to_green'
+rabs-replay stratify "$spool" --replayable-only --min-overlap 15 --per-stratum 3 --json |
+  jq '{concurrency, selected_count, selected_indexes, skipped_malformed, excluded_unreplayable}'
 ```
 
 The spool rotates at 64 MiB with one previous generation under the suffix
@@ -1457,6 +1458,31 @@ The spool rotates at 64 MiB with one previous generation under the suffix
 finish and include both generations if the trial crossed a rotation.
 The reports summarize the entire input. Use a distinct spool or extract
 the desired run by its `timing.session` digest when comparing trials.
+
+#### Which records can I replay?
+
+Neither command runs the recorded tools. `inspect` counts every nonempty
+line in `replay_eligibility`. A replayable line has a reconstructable command,
+an absolute working directory, a supported schema and tool, a valid outcome
+and a duration. The reader accepts old records with one intact shell string
+and a matching digest. It rejects unmarked lists of words, display escapes
+and abbreviated paths such as `~/project`. Check that the checkout and
+toolchain still exist before executing a trusted trace.
+
+By default, `stratify` samples historical work, including redacted commands.
+Add `--replayable-only` to filter before applying each cap. A redacted first
+record can then contribute timing evidence without taking the only sample
+slot from a later usable command. `skipped_malformed` counts lines missing
+the fields needed to form a stratum, including missing durations.
+`excluded_unreplayable` counts additional lines rejected by the replay
+reader across the whole input, before the overlap filter.
+
+The [release gate](rabs-replay/src/release_gate.rs) requires an actual stock
+execution and a candidate result for each comparison. If both processes fail
+to start, their empty outputs cannot authorize serving. For old shell records
+the reader treats exits 126 and 127 as unavailable because the shell can
+return either code when it cannot launch the program. Direct execution of
+literal records preserves a real program's exit status in both cases.
 
 #### Which interval does a record describe?
 

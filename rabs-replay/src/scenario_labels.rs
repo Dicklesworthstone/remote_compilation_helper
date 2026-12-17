@@ -86,13 +86,9 @@ pub struct InvocationTiming {
 
 impl InvocationTiming {
     pub(crate) fn parse(record: &serde_json::Value) -> Option<Self> {
-        use rabs_protocol::invocation_record::{INVOCATION_RECORD_VERSION, ToolKind};
-
         let t = &record["timing"];
-        if record["schema"] != "rabs.invocation-record"
-            || record["schema_version"] != INVOCATION_RECORD_VERSION
+        if !crate::known_invocation(record)
             || t["version"] != 2
-            || !matches!(record["outcome_kind"].as_str()?, "exited" | "signaled")
             || !record["argv_redacted"]
                 .as_array()?
                 .iter()
@@ -100,9 +96,9 @@ impl InvocationTiming {
         {
             return None;
         }
-        ToolKind::from_str_name(record["tool"].as_str()?)?;
+        crate::recorded_outcome(record)?;
         record["cwd_redacted"].as_str()?;
-        i32::try_from(record["outcome_value"].as_i64()?).ok()?;
+        record["duration_ms"].as_u64()?;
         let start_ns = t["start_ns"].as_u64()?;
         let end_ns = t["end_ns"].as_u64()?;
         let ingress = t["ingress_unix_ms"].as_u64()?;

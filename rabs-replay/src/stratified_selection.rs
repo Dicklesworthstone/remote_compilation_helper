@@ -79,6 +79,10 @@ pub struct StratumKey {
 /// # Errors
 /// [`ReplaySkip::MalformedRecord`] naming the missing field.
 pub fn stratum_of(line: &str) -> Result<StratumKey, ReplaySkip> {
+    parse_stratum(line).map(|(key, _)| key)
+}
+
+fn parse_stratum(line: &str) -> Result<(StratumKey, serde_json::Value), ReplaySkip> {
     let value: serde_json::Value =
         serde_json::from_str(line).map_err(|e| ReplaySkip::MalformedRecord {
             detail: e.to_string(),
@@ -98,12 +102,17 @@ pub fn stratum_of(line: &str) -> Result<StratumKey, ReplaySkip> {
                 .map(str::to_owned)
         })
     });
-    Ok(StratumKey {
+    let key = StratumKey {
         tool: text("tool")?,
-        duration: DurationBucket::of(value["duration_ms"].as_u64().unwrap_or(0)),
+        duration: DurationBucket::of(value["duration_ms"].as_u64().ok_or_else(|| {
+            ReplaySkip::MalformedRecord {
+                detail: "duration_ms missing or invalid".into(),
+            }
+        })?),
         repo: text("cwd_redacted")?,
         toolchain,
-    })
+    };
+    Ok((key, value))
 }
 
 /// Per-stratum coverage in the selection report.
@@ -132,21 +141,27 @@ pub struct StratifiedSample {
 /// spaced across each stratum's arrival order. Deterministic.
 #[must_use]
 pub fn select_stratified(lines: &[&str], per_stratum: usize) -> StratifiedSample {
-    let mut strata: Vec<(StratumKey, Vec<usize>)> = Vec::new();
+    select_stratified_where(lines, per_stratum, |_, _| true)
+}
+
+/// Filter before applying each cap. The predicate sees only stratifiable
+/// records and their original indexes, so a filter cannot hide parse errors.
+pub(crate) fn select_stratified_where(
+    lines: &[&str],
+    per_stratum: usize,
+    mut include: impl FnMut(usize, &serde_json::Value) -> bool,
+) -> StratifiedSample {
+    let mut strata = std::collections::BTreeMap::<StratumKey, Vec<usize>>::new();
     let mut skipped_malformed = 0;
     for (index, line) in lines.iter().enumerate() {
-        match stratum_of(line) {
-            Ok(key) => {
-                if let Some((_, members)) = strata.iter_mut().find(|(k, _)| *k == key) {
-                    members.push(index);
-                } else {
-                    strata.push((key, vec![index]));
-                }
-            }
-            Err(_) => skipped_malformed += 1,
+        let Ok((key, value)) = parse_stratum(line) else {
+            skipped_malformed += 1;
+            continue;
+        };
+        if include(index, &value) {
+            strata.entry(key).or_default().push(index);
         }
     }
-    strata.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut selected_indexes = Vec::new();
     let mut coverage = Vec::new();
     for (key, members) in strata {
@@ -494,15 +509,16 @@ mod tests {
         let lines = [
             line("Rustc", 100, "~/r", None),
             "not json".to_owned(),
+            serde_json::json!({"tool": "Rustc", "cwd_redacted": "~/r"}).to_string(),
             line("Rustc", 100_000, "~/r", None),
         ];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let sample = select_stratified(&refs, 5);
-        assert_eq!(sample.skipped_malformed, 1);
+        assert_eq!(sample.skipped_malformed, 2);
         let ndjson = coverage_to_ndjson(&sample);
         let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
         assert_eq!(parsed["schema"], "rabs.replay-selection-coverage");
-        assert_eq!(parsed["skipped_malformed"], 1);
+        assert_eq!(parsed["skipped_malformed"], 2);
         assert_eq!(parsed["total_selected"], 2);
         let strata = parsed["strata"].as_array().unwrap();
         assert_eq!(strata.len(), 2);

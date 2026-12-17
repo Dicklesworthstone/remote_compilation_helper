@@ -87,13 +87,13 @@ fn store() -> SqlMetadataStore<RusqliteEngine> {
 // Shared fixture shapes
 // ---------------------------------------------------------------------
 
-/// Deterministic corpus record: argv joins into the shell command.
-fn corpus_line(command: &[&str], cwd: &str) -> String {
-    let argv: Vec<String> = command.iter().map(|s| format!("\"{s}\"")).collect();
+/// The legacy recorder hashed a single shell string including its separator.
+fn corpus_line(command: &str, cwd: &str) -> String {
+    let digest = correlation_hash(format!("{command}\0").as_bytes());
     format!(
-        "{{\"argv_redacted\":[{}],\"cwd_redacted\":\"{cwd}\",\
-         \"outcome_kind\":\"exited\",\"outcome_value\":0,\"duration_ms\":2}}",
-        argv.join(",")
+        "{{\"schema\":\"rabs.invocation-record\",\"schema_version\":1,\"tool\":\"Linker\",\
+         \"argv_correlation\":{digest},\"argv_redacted\":[\"{command}\"],\"cwd_redacted\":\"{cwd}\",\
+         \"outcome_kind\":\"exited\",\"outcome_value\":0,\"duration_ms\":2}}"
     )
 }
 
@@ -253,8 +253,9 @@ struct GateBackend<'a> {
 
 impl ShadowServingBackend for GateBackend<'_> {
     fn decide(&mut self, invocation: &rabs_replay::ReplayCommand) -> ServingDecision {
-        let key = &self.keys[&invocation.command];
-        let risk = self.risk[&invocation.command];
+        let command = invocation.command();
+        let key = &self.keys[&command];
+        let risk = self.risk[&command];
         match serving_sample_decision(&mut *self.store, key, risk, &self.policy) {
             Ok(SampleGateDecision::ServeFromCache) => ServingDecision::ServeFromCache,
             _ => ServingDecision::ExecutePrivately,
@@ -265,14 +266,15 @@ impl ShadowServingBackend for GateBackend<'_> {
         &mut self,
         invocation: &rabs_replay::ReplayCommand,
     ) -> Option<CachedObservation> {
-        if self.poison.as_deref() == Some(invocation.command.as_str()) {
+        let command = invocation.command();
+        if self.poison.as_deref() == Some(command.as_str()) {
             return Some(CachedObservation {
                 outcome: NormalizedOutcome::Exited(0),
                 stdout_digest: correlation_hash(b"SOMETHING ELSE ENTIRELY"),
                 stderr_digest: correlation_hash(b""),
             });
         }
-        self.cache.get(&invocation.command).copied()
+        self.cache.get(&command).copied()
     }
 }
 
@@ -366,8 +368,8 @@ fn l009_shadow_corpus_is_green_when_the_cache_is_honest() {
 
     let report = run_shadow_pipeline(
         &[
-            corpus_line(&["printf", "link-out"], "/tmp").as_str(),
-            corpus_line(&["printf", "native-out"], "/tmp").as_str(),
+            corpus_line("printf link-out", "/tmp").as_str(),
+            corpus_line("printf native-out", "/tmp").as_str(),
         ],
         &mut backend,
     );
@@ -378,6 +380,14 @@ fn l009_shadow_corpus_is_green_when_the_cache_is_honest() {
     );
     assert_eq!(report.private_divergences, 0);
     assert_eq!(report.session.rows.len(), 2);
+    assert_eq!(
+        report.session.rows[0].candidate_availability,
+        rabs_replay::Availability::CacheHit
+    );
+    assert_eq!(
+        report.session.rows[1].candidate_availability,
+        rabs_replay::Availability::Executed
+    );
 }
 
 #[test]
@@ -410,7 +420,7 @@ fn l009_served_divergence_lands_in_quarantine_required_not_private() {
         cache: HashMap::new(),
         poison: Some(cmd.clone()),
     };
-    let line = corpus_line(&["printf", "poisoned"], "/tmp");
+    let line = corpus_line("printf poisoned", "/tmp");
     let report = run_shadow_pipeline(&[line.as_str()], &mut backend);
     assert_eq!(
         report.quarantine_required,

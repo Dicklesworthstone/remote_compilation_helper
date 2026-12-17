@@ -1845,28 +1845,8 @@ mod tests {
         // THE acceptance: an actual replay (StockPath both sides via
         // the faithful-candidate pattern) produces the report.
         use crate::{ExecutionPath, StockPath, replay_session};
-        use rabs_protocol::invocation_record::{InvocationRecord, NormalizedOutcome, ToolKind};
-        use rabs_protocol::raw_bytes::RawBytes;
-        let argv = [RawBytes::from("true")];
-        let env: [(RawBytes, RawBytes); 0] = [];
-        let record = InvocationRecord::capture(
-            ToolKind::CargoWholeCommand,
-            &argv,
-            &env,
-            &RawBytes::from("/tmp"),
-            "",
-            NormalizedOutcome::Exited(0),
-            5,
-        );
-        let (outcome_kind, outcome_value) = ("exited", 0);
-        let line = serde_json::json!({
-            "argv_redacted": record.argv_redacted,
-            "cwd_redacted": record.cwd_redacted,
-            "outcome_kind": outcome_kind,
-            "outcome_value": outcome_value,
-            "duration_ms": record.duration_ms,
-        })
-        .to_string();
+        use rabs_protocol::invocation_record::NormalizedOutcome;
+        let line = crate::tests::record_line("true", NormalizedOutcome::Exited(0));
         struct Wrap(StockPath);
         impl ExecutionPath for Wrap {
             fn name(&self) -> &str {

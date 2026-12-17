@@ -28,9 +28,9 @@ use crate::benchmark_report::{
 use crate::intent_to_green::{self, IntentToGreenReport};
 use crate::scenario_labels::{ClockBounds, StormEvidence, parse_session_record, storm_evidence};
 use crate::stratified_selection::{
-    MultiRepoCorpusAudit, StratifiedSample, audit_multi_repo_corpus, select_stratified,
+    MultiRepoCorpusAudit, StratifiedSample, audit_multi_repo_corpus, select_stratified_where,
 };
-use crate::{Availability, PathObservation, ReplayCommand, SessionReport, compare};
+use crate::{Availability, PathObservation, ReplayCommand, ReplaySkip, SessionReport, compare};
 
 const INSPECT_SCHEMA: &str = "rabs.replay-inspect.v1";
 const STRATIFY_SCHEMA: &str = "rabs.replay-stratify.v1";
@@ -71,6 +71,8 @@ pub enum ReplayCliCommand {
         per_stratum: usize,
         /// Select only invocations with proven multi-agent overlap.
         min_overlap: Option<u32>,
+        /// Apply the execution reader's eligibility checks before sampling.
+        replayable_only: bool,
         /// Explicit calibration supplied independently of the trace.
         clock_bounds: Option<PathBuf>,
         /// Emit machine-readable JSON instead of human text.
@@ -118,6 +120,18 @@ pub struct RepoInspectRow {
     pub exited_zero: u64,
 }
 
+/// Reconstruction verdicts over all nonempty lines, independent of whether
+/// their duration and outcome suffice for historical analysis.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReplayEligibility {
+    /// Command and working directory can be reconstructed.
+    pub replayable: usize,
+    /// Redacted, ambiguous or inconsistent command or path.
+    pub unreconstructable: usize,
+    /// Missing or invalid record fields.
+    pub malformed: usize,
+}
+
 /// Full inspection summary over a B002 NDJSONL invocation spool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorpusInspectReport {
@@ -129,6 +143,8 @@ pub struct CorpusInspectReport {
     pub parsed_records: usize,
     /// Malformed lines skipped (counted, never silent).
     pub malformed_lines: usize,
+    /// What the replay reader would accept or skip. No commands were run.
+    pub replay_eligibility: ReplayEligibility,
     /// Records whose `argv_redacted` contains `<REDACTED>`.
     pub redacted_argv_records: usize,
     /// Count of parsed records containing known unredacted secret markers.
@@ -186,6 +202,10 @@ pub struct CorpusStratifyReport {
     pub concurrency: StormEvidence,
     /// Requested participation threshold, if present.
     pub min_overlap: Option<u32>,
+    /// Whether unreconstructable commands were excluded before sampling.
+    pub replayable_only: bool,
+    /// Otherwise stratifiable records rejected by the replay reader.
+    pub excluded_unreplayable: usize,
     /// B010 stratified sample.
     pub sample: StratifiedSample,
     /// B003 multi-repo / 10-context coverage audit.
@@ -265,7 +285,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--replayable-only] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -337,6 +357,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
 fn parse_stratify_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut path: Option<PathBuf> = None;
     let mut per_stratum: usize = 3;
+    let mut replayable_only = false;
     let mut clock_bounds = None;
     let mut min_overlap = None;
     let mut json = false;
@@ -350,6 +371,7 @@ fn parse_stratify_args(args: &[String]) -> Result<ReplayCliCommand, String> {
                     args.get(i).ok_or("missing clock bounds file")?,
                 ));
             }
+            "--replayable-only" => replayable_only = true,
             "--min-overlap" => {
                 i += 1;
                 let count = args
@@ -388,6 +410,7 @@ fn parse_stratify_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     Ok(ReplayCliCommand::Stratify {
         path,
         per_stratum,
+        replayable_only,
         clock_bounds,
         min_overlap,
         json,
@@ -616,6 +639,7 @@ fn inspect_with_bounds(
 
     let mut parsed_records = 0_usize;
     let mut malformed_lines = 0_usize;
+    let mut replay_eligibility = ReplayEligibility::default();
     let mut redacted_argv_records = 0_usize;
     let mut raw_secret_marker_hits = 0_usize;
     let mut tool_counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -635,32 +659,26 @@ fn inspect_with_bounds(
     for line in &lines {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             malformed_lines += 1;
+            replay_eligibility.malformed += 1;
             continue;
         };
-        let (Some(tool), Some(cwd), Some(outcome_kind), Some(outcome_value), Some(argv)) = (
-            value.get("tool").and_then(serde_json::Value::as_str),
-            value
-                .get("cwd_redacted")
-                .and_then(serde_json::Value::as_str),
-            value
-                .get("outcome_kind")
-                .and_then(serde_json::Value::as_str),
-            value
-                .get("outcome_value")
-                .and_then(serde_json::Value::as_i64),
-            value
-                .get("argv_redacted")
-                .and_then(serde_json::Value::as_array),
+        match crate::parse_corpus_record(&value) {
+            Ok(_) => replay_eligibility.replayable += 1,
+            Err(ReplaySkip::RedactedArgv) => replay_eligibility.unreconstructable += 1,
+            Err(ReplaySkip::MalformedRecord { .. }) => replay_eligibility.malformed += 1,
+        }
+        let (Some(tool), Some(cwd), Some(outcome), Some(argv), Some(duration_ms)) = (
+            value["tool"].as_str(),
+            value["cwd_redacted"].as_str(),
+            crate::recorded_outcome(&value),
+            value["argv_redacted"].as_array(),
+            value["duration_ms"].as_u64(),
         ) else {
             malformed_lines += 1;
             continue;
         };
-        let Ok(code_i32) = i32::try_from(outcome_value) else {
-            malformed_lines += 1;
-            continue;
-        };
-        let is_zero = match outcome_kind {
-            "exited" => {
+        let is_zero = match outcome {
+            NormalizedOutcome::Exited(code_i32) => {
                 *exit_codes.entry(code_i32).or_insert(0) += 1;
                 if code_i32 == 0 {
                     exited_zero += 1;
@@ -670,14 +688,10 @@ fn inspect_with_bounds(
                     false
                 }
             }
-            "signaled" => {
+            NormalizedOutcome::Signaled(signal) => {
                 signaled += 1;
-                *signals.entry(code_i32).or_insert(0) += 1;
+                *signals.entry(signal).or_insert(0) += 1;
                 false
-            }
-            _ => {
-                malformed_lines += 1;
-                continue;
             }
         };
         parsed_records += 1;
@@ -701,10 +715,6 @@ fn inspect_with_bounds(
         } else {
             non_ci_records += 1;
         }
-        let duration_ms = value
-            .get("duration_ms")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
         durations.push(duration_ms);
         total_duration_ms = total_duration_ms.saturating_add(duration_ms);
         if let Some(ts) = value
@@ -754,6 +764,7 @@ fn inspect_with_bounds(
         non_empty_lines: lines.len(),
         parsed_records,
         malformed_lines,
+        replay_eligibility,
         redacted_argv_records,
         raw_secret_marker_hits,
         tool_counts,
@@ -822,6 +833,11 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         "non_empty_lines": report.non_empty_lines,
         "parsed_records": report.parsed_records,
         "malformed_lines": report.malformed_lines,
+        "replay_eligibility": {
+            "replayable": report.replay_eligibility.replayable,
+            "unreconstructable": report.replay_eligibility.unreconstructable,
+            "malformed": report.replay_eligibility.malformed,
+        },
         "redacted_argv_records": report.redacted_argv_records,
         "raw_secret_marker_hits": report.raw_secret_marker_hits,
         "tool_counts": report.tool_counts,
@@ -876,6 +892,12 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
             report.malformed_lines,
             report.redacted_argv_records,
             report.raw_secret_marker_hits
+        ),
+        format!(
+            "  replay eligibility: {} replayable, {} unreconstructable, {} malformed",
+            report.replay_eligibility.replayable,
+            report.replay_eligibility.unreconstructable,
+            report.replay_eligibility.malformed
         ),
         format!(
             "  outcomes: {} exited(0), {} exited(!=0), {} signaled",
@@ -959,35 +981,29 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
 /// # Errors
 /// File open/read errors.
 pub fn stratify_corpus(path: &Path, per_stratum: usize) -> Result<CorpusStratifyReport, String> {
-    stratify_with_bounds(path, per_stratum, None, &ClockBounds::default())
+    stratify_with_bounds(path, per_stratum, None, false, &ClockBounds::default())
 }
 
 fn stratify_with_bounds(
     path: &Path,
     per_stratum: usize,
     min_overlap: Option<u32>,
+    replayable_only: bool,
     bounds: &ClockBounds,
 ) -> Result<CorpusStratifyReport, String> {
     let lines = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let concurrency = corpus_evidence(&line_refs, bounds, min_overlap.unwrap_or(2));
-    let sample = if min_overlap.is_some() {
-        // Keep malformed-line accounting and original indexes. Sampling first
-        // could erase a real storm or pick sequential work from the same run.
-        let indexes: Vec<_> = concurrency.members.iter().copied().collect();
-        let candidates: Vec<_> = indexes.iter().map(|&i| line_refs[i]).collect();
-        let mut sample = select_stratified(&candidates, per_stratum);
-        for i in &mut sample.selected_indexes {
-            *i = indexes[*i];
+    let mut excluded_unreplayable = 0;
+    // Measure concurrency across the original population even if some of
+    // those agents left only timing evidence and no replayable command.
+    let sample = select_stratified_where(&line_refs, per_stratum, |index, record| {
+        if replayable_only && crate::parse_corpus_record(record).is_err() {
+            excluded_unreplayable += 1;
+            return false;
         }
-        sample.skipped_malformed = line_refs
-            .iter()
-            .filter(|l| crate::stratified_selection::stratum_of(l).is_err())
-            .count();
-        sample
-    } else {
-        select_stratified(&line_refs, per_stratum)
-    };
+        min_overlap.is_none() || concurrency.members.contains(&index)
+    });
     let b003_audit = audit_multi_repo_corpus(&line_refs);
 
     let mut selected_durations = Vec::with_capacity(sample.selected_indexes.len());
@@ -1001,7 +1017,7 @@ fn stratify_with_bounds(
     let selected_recorded_latency = percentiles(&selected_durations);
     let mut benchmark_report = BenchmarkReport::from_session(&SessionReport::default());
     benchmark_report.baseline_latency = selected_recorded_latency;
-    benchmark_report.divergence.skipped = sample.skipped_malformed;
+    benchmark_report.divergence.skipped = sample.skipped_malformed + excluded_unreplayable;
 
     Ok(CorpusStratifyReport {
         path: path.display().to_string(),
@@ -1009,6 +1025,8 @@ fn stratify_with_bounds(
         total_lines: lines.len(),
         concurrency,
         min_overlap,
+        replayable_only,
+        excluded_unreplayable,
         sample,
         b003_audit,
         selected_recorded_latency,
@@ -1033,6 +1051,8 @@ pub fn stratify_to_json(report: &CorpusStratifyReport) -> serde_json::Value {
         "total_lines": report.total_lines,
         "concurrency": concurrency_json(&report.concurrency),
         "min_overlap": report.min_overlap,
+        "replayable_only": report.replayable_only,
+        "excluded_unreplayable": report.excluded_unreplayable,
         "selected_indexes": report.sample.selected_indexes,
         "strata_count": report.sample.coverage.len(),
         "selected_count": report.sample.selected_indexes.len(),
@@ -1059,6 +1079,12 @@ pub fn format_stratify(report: &CorpusStratifyReport) -> String {
             report.sample.skipped_malformed
         ),
     ];
+    if report.replayable_only {
+        lines.push(format!(
+            "  replayable only: {} otherwise stratifiable records excluded",
+            report.excluded_unreplayable
+        ));
+    }
     if let Some(p) = &report.selected_recorded_latency {
         lines.push(format!(
             "  selected baseline recorded latency: p50={}ms p90={}ms p95={}ms (samples={})",
@@ -2406,7 +2432,10 @@ fn run_pair_with_artifacts(
         let base_obs = base_arm.observation;
         let cand_obs = cand_arm.observation;
         let invocation = ReplayCommand {
-            command: command_joined.clone(),
+            input: crate::ReplayInput::Literal {
+                program: command[0].clone(),
+                args: command[1..].to_vec(),
+            },
             cwd: workdir.display().to_string(),
             recorded_outcome: base_obs.outcome.unwrap_or(NormalizedOutcome::Exited(-1)),
             recorded_duration_ms: base_obs.duration_ms,
@@ -2779,6 +2808,7 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
             path,
             per_stratum,
             min_overlap,
+            replayable_only,
             clock_bounds,
             json,
         } => {
@@ -2786,6 +2816,7 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
                 &path,
                 per_stratum,
                 min_overlap,
+                replayable_only,
                 &load_bounds(clock_bounds.as_deref())?,
             )?;
             if json {

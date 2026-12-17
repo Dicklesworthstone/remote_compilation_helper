@@ -21,18 +21,17 @@
 //!   carrying the best case found so far (marked unverified-minimal),
 //!   never an infinite shrink loop and never a silent truncation.
 //!
-//! Two front-ends wrap the engine: invocation shrinking (whitespace
-//! tokens of a corpus command — commands with shell quoting refuse
-//! with a typed reason rather than being mis-tokenized) and input-
+//! Two front-ends wrap the engine: invocation shrinking (original
+//! arguments or plain words of a legacy command) and input-
 //! manifest bisection (any labeled element list). The emitted lab-case
 //! NDJSON is the Epic T handoff format.
 
-use crate::{DivergenceRecord, ExecutionPath, ReplayCommand, compare};
+use crate::{Availability, DivergenceRecord, ExecutionPath, ReplayCommand, ReplayInput, compare};
 
 /// Why an invocation cannot be minimized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MinimizeRefusal {
-    /// The command contains shell quoting; whitespace tokenization
+    /// The legacy command contains shell syntax. Whitespace tokenization
     /// would silently change its meaning mid-shrink.
     QuotedCommand,
     /// The full case did not reproduce under the probe at all —
@@ -115,7 +114,9 @@ pub fn ddmin<T: Clone>(
     }
 }
 
-/// Shrink a diverging invocation to its minimal reproducing token set.
+/// Shrink arguments while keeping the executable fixed. The returned
+/// elements include the program and are quoted for the lab handoff when
+/// the source supplied literal argv.
 /// The probe re-runs baseline + candidate on each shrunk command and
 /// asks the REAL comparison whether it still diverges.
 ///
@@ -127,28 +128,53 @@ pub fn minimize_invocation(
     candidate: &mut dyn ExecutionPath,
     budget: u32,
 ) -> Result<MinimizedCase<String>, MinimizeRefusal> {
-    if invocation.command.contains('\'') || invocation.command.contains('"') {
-        return Err(MinimizeRefusal::QuotedCommand);
-    }
-    let tokens: Vec<String> = invocation
-        .command
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect();
+    let (program, args) = match &invocation.input {
+        ReplayInput::Literal { program, args } => (program.clone(), args.clone()),
+        ReplayInput::LegacyShell(script) => {
+            if !script
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ./_+-:,@%".contains(&b))
+            {
+                return Err(MinimizeRefusal::QuotedCommand);
+            }
+            let mut words = script.split_whitespace();
+            let program = words.next().ok_or(MinimizeRefusal::DoesNotReproduce)?;
+            (program.to_owned(), words.map(str::to_owned).collect())
+        }
+    };
+    let literal = matches!(&invocation.input, ReplayInput::Literal { .. });
     let mut run = |subset: &[String]| -> bool {
+        let input = if literal {
+            ReplayInput::Literal {
+                program: program.clone(),
+                args: subset.to_vec(),
+            }
+        } else {
+            ReplayInput::LegacyShell(
+                std::iter::once(program.as_str())
+                    .chain(subset.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
         let shrunk = ReplayCommand {
-            command: subset.join(" "),
+            input,
             ..invocation.clone()
         };
         let base = baseline.execute(&shrunk);
         let cand = candidate.execute(&shrunk);
-        compare(&shrunk, &base, &cand).diverged()
+        base.availability != Availability::Unavailable
+            && cand.availability != Availability::Unavailable
+            && compare(&shrunk, &base, &cand).diverged()
     };
-    if !run(&tokens) {
-        return Err(MinimizeRefusal::DoesNotReproduce);
+    let mut case = minimize_input_manifest(&args, &mut run, budget)?;
+    case.elements.insert(0, program);
+    if literal {
+        for word in &mut case.elements {
+            *word = crate::quote_word(word);
+        }
     }
-    // One probe spent on the full-case check above.
-    Ok(ddmin(&tokens, &mut run, budget.saturating_sub(1)))
+    Ok(case)
 }
 
 /// Bisect an input manifest (any labeled element list) to the minimal
@@ -162,10 +188,28 @@ pub fn minimize_input_manifest<T: Clone>(
     probe: &mut dyn FnMut(&[T]) -> bool,
     budget: u32,
 ) -> Result<MinimizedCase<T>, MinimizeRefusal> {
-    if !probe(manifest) {
+    if budget > 0 && !probe(manifest) {
         return Err(MinimizeRefusal::DoesNotReproduce);
     }
-    Ok(ddmin(manifest, probe, budget.saturating_sub(1)))
+    if manifest.is_empty() || budget < 2 {
+        return Ok(MinimizedCase {
+            verified_minimal: budget > 0 && manifest.is_empty(),
+            elements: manifest.to_vec(),
+            probes_used: budget.min(1),
+        });
+    }
+    // ddmin only probes nonempty subsets. Test the empty manifest (or
+    // program alone) and count both preliminary probes in the budget.
+    if probe(&[]) {
+        return Ok(MinimizedCase {
+            elements: Vec::new(),
+            probes_used: 2,
+            verified_minimal: true,
+        });
+    }
+    let mut case = ddmin(manifest, probe, budget - 2);
+    case.probes_used += 2;
+    Ok(case)
 }
 
 /// The Epic T lab-case handoff line: the minimized command, the
@@ -209,9 +253,8 @@ mod tests {
         fn execute(&mut self, invocation: &ReplayCommand) -> PathObservation {
             let mut observation = self.stock.execute(invocation);
             observation.path_name = self.name().to_owned();
-            if invocation.command.contains("--trigger-a")
-                && invocation.command.contains("--trigger-b")
-            {
+            let command = invocation.command();
+            if command.contains("--trigger-a") && command.contains("--trigger-b") {
                 observation.stdout_digest ^= 0xDEAD_BEEF;
             }
             observation
@@ -220,7 +263,7 @@ mod tests {
 
     fn invocation(command: &str) -> ReplayCommand {
         ReplayCommand {
-            command: command.to_owned(),
+            input: ReplayInput::LegacyShell(command.to_owned()),
             cwd: "/tmp".to_owned(),
             recorded_outcome: NormalizedOutcome::Exited(0),
             recorded_duration_ms: 1,
@@ -241,13 +284,11 @@ mod tests {
         let mut candidate = SeededCandidate { stock: StockPath };
         let case = minimize_invocation(&noisy, &mut baseline, &mut candidate, 500).unwrap();
         assert!(case.verified_minimal, "final probe must re-verify");
-        assert!(case.elements.contains(&"--trigger-a".to_owned()));
-        assert!(case.elements.contains(&"--trigger-b".to_owned()));
-        // 1-minimality, proven exhaustively: removing ANY single
-        // remaining element loses the reproduction.
+        assert_eq!(case.elements, ["echo", "--trigger-a", "--trigger-b"]);
+        // Removing either remaining argument must lose the reproduction.
         let probe = |subset: &[String]| {
             let shrunk = ReplayCommand {
-                command: subset.join(" "),
+                input: ReplayInput::LegacyShell(subset.join(" ")),
                 ..noisy.clone()
             };
             let mut b = StockPath;
@@ -256,7 +297,7 @@ mod tests {
             let cand = c.execute(&shrunk);
             compare(&shrunk, &base, &cand).diverged()
         };
-        for drop_index in 0..case.elements.len() {
+        for drop_index in 1..case.elements.len() {
             let mut without: Vec<String> = case.elements.clone();
             without.remove(drop_index);
             assert!(
@@ -277,6 +318,58 @@ mod tests {
     }
 
     #[test]
+    fn b011_recorded_literal_words_stay_intact_through_reduction_and_handoff() {
+        let words = [
+            "echo",
+            "noise",
+            "two 'words' --trigger-a",
+            "--trigger-b",
+            "$HOME",
+        ];
+        let mut line: serde_json::Value = serde_json::from_str(&crate::tests::record_line(
+            "echo",
+            NormalizedOutcome::Exited(0),
+        ))
+        .unwrap();
+        line["argv_encoding"] = "literal-argv.v1".into();
+        line["argv_redacted"] = serde_json::json!(words);
+        line["argv_correlation"] = rabs_protocol::redaction::correlation_hash(
+            b"echo\0noise\0two 'words' --trigger-a\0--trigger-b\0$HOME\0",
+        )
+        .into();
+        let original = crate::parse_corpus_line(&line.to_string()).unwrap();
+        let mut candidate = SeededCandidate { stock: StockPath };
+        let case = minimize_invocation(&original, &mut StockPath, &mut candidate, 64).unwrap();
+        assert!(case.verified_minimal);
+        assert!(case.probes_used <= 64);
+        let row = compare(
+            &original,
+            &StockPath.execute(&original),
+            &candidate.execute(&original),
+        );
+        let handoff: serde_json::Value =
+            serde_json::from_str(&lab_case_to_ndjson(&case, &row)).unwrap();
+        let script = handoff["command"].as_str().unwrap();
+        assert_eq!(
+            script,
+            r"'echo' 'two '\''words'\'' --trigger-a' '--trigger-b'"
+        );
+        let observation = StockPath.execute(&invocation(script));
+        assert_eq!(observation.outcome, Some(NormalizedOutcome::Exited(0)));
+        assert_eq!(
+            observation.stdout_digest,
+            rabs_protocol::redaction::correlation_hash(b"two 'words' --trigger-a --trigger-b\n")
+        );
+        for budget in 0..=2 {
+            let partial =
+                minimize_invocation(&original, &mut StockPath, &mut candidate, budget).unwrap();
+            assert_eq!(partial.probes_used, budget);
+            assert!(!partial.verified_minimal);
+            assert_eq!(partial.elements.join(" "), original.command());
+        }
+    }
+
+    #[test]
     fn b011_input_manifest_bisection_uses_the_same_engine() {
         // Manifest of 40 labeled inputs; the divergence needs exactly
         // inputs 13 and 29 present.
@@ -289,7 +382,25 @@ mod tests {
         let case = minimize_input_manifest(&manifest, &mut probe, 500).unwrap();
         assert!(case.verified_minimal);
         assert_eq!(case.elements, vec![13, 29]);
-        assert!(probes > 0);
+        assert_eq!(case.probes_used, probes);
+        assert!(probes > 0 && probes <= 500);
+
+        for budget in 0..=2 {
+            let mut observed = 0;
+            let case = minimize_input_manifest(
+                &manifest,
+                &mut |_| {
+                    observed += 1;
+                    true
+                },
+                budget,
+            )
+            .unwrap();
+            assert_eq!(observed, budget);
+            assert_eq!(case.probes_used, observed);
+            assert_eq!(case.verified_minimal, budget == 2);
+            assert_eq!(case.elements.is_empty(), budget == 2);
+        }
     }
 
     #[test]

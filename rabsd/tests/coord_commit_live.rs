@@ -1514,7 +1514,13 @@ fn the_release_gate_governs_serving_promotion_for_the_whole_build() {
         .iter()
         .map(|command| {
             serde_json::json!({
-                "argv_redacted": command.split(' ').collect::<Vec<&str>>(),
+                "schema": "rabs.invocation-record",
+                "schema_version": 1,
+                "tool": "CargoWholeCommand",
+                "argv_correlation": rabs_protocol::redaction::correlation_hash(
+                    format!("{command}\0").as_bytes()
+                ),
+                "argv_redacted": [command],
                 "cwd_redacted": std::env::temp_dir().to_string_lossy(),
                 "outcome_kind": "exited",
                 "outcome_value": 0,

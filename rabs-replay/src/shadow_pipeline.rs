@@ -28,8 +28,8 @@ use rabs_protocol::invocation_record::NormalizedOutcome;
 use rabs_protocol::redaction::correlation_hash;
 
 use crate::{
-    Availability, ExecutionPath, PathObservation, ReplayCommand, SessionReport, StockPath,
-    replay_session,
+    Availability, ExecutionPath, PathObservation, ReplayCommand, ReplayInput, SessionReport,
+    StockPath, replay_session,
 };
 
 /// Path name recorded for the candidate side of the shadow comparison.
@@ -66,19 +66,32 @@ pub trait ShadowServingBackend {
     fn served_observation(&mut self, invocation: &ReplayCommand) -> Option<CachedObservation>;
 }
 
-/// REALLY execute the invocation (`sh -c` in the recorded cwd), shared
+/// Execute the invocation in the recorded working directory, shared
 /// by the stock path and every private-execution fallback so stock and
 /// candidates observe under identical mechanics.
 pub(crate) fn really_execute(path_name: &str, invocation: &ReplayCommand) -> PathObservation {
     let started = std::time::Instant::now();
-    let output = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&invocation.command)
-        .current_dir(&invocation.cwd)
-        .output();
+    let mut command = match &invocation.input {
+        ReplayInput::LegacyShell(script) => {
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c").arg(script);
+            command
+        }
+        ReplayInput::Literal { program, args } => {
+            let mut command = std::process::Command::new(program);
+            command.args(args);
+            command
+        }
+    };
+    let output = command.current_dir(&invocation.cwd).output();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match output {
-        Ok(output) => {
+        // A legacy shell cannot distinguish an inaccessible/missing tool
+        // from a program that itself exited 126/127. A direct spawn can.
+        Ok(output)
+            if !matches!(&invocation.input, ReplayInput::LegacyShell(_))
+                || !matches!(output.status.code(), Some(126 | 127)) =>
+        {
             #[cfg(unix)]
             let outcome = {
                 use std::os::unix::process::ExitStatusExt;
@@ -98,7 +111,7 @@ pub(crate) fn really_execute(path_name: &str, invocation: &ReplayCommand) -> Pat
                 duration_ms,
             }
         }
-        Err(_) => PathObservation {
+        Ok(_) | Err(_) => PathObservation {
             path_name: path_name.to_owned(),
             availability: Availability::Unavailable,
             outcome: None,
@@ -207,14 +220,7 @@ mod tests {
     use std::collections::HashMap;
 
     fn corpus_line(command: &str, code: i32) -> String {
-        serde_json::json!({
-            "argv_redacted": command.split(' ').collect::<Vec<&str>>(),
-            "cwd_redacted": std::env::temp_dir().to_string_lossy(),
-            "outcome_kind": "exited",
-            "outcome_value": code,
-            "duration_ms": 5_u64,
-        })
-        .to_string()
+        crate::tests::record_line(command, NormalizedOutcome::Exited(code))
     }
 
     /// Configurable fake of the coordinator-side gate + cache.
@@ -231,7 +237,7 @@ mod tests {
         }
 
         fn served_observation(&mut self, invocation: &ReplayCommand) -> Option<CachedObservation> {
-            self.cache.get(&invocation.command).copied()
+            self.cache.get(&invocation.command()).copied()
         }
     }
 
@@ -260,6 +266,76 @@ mod tests {
             row.candidate_availability == Availability::Executed
                 && row.candidate_path == SHADOW_SERVING_PATH_NAME
         }));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_spawns_cannot_authorize_a_release_even_when_both_sides_agree() {
+        use crate::release_gate::{ReleasePolicy, ReleaseRefusal, evaluate_release_gate};
+
+        let valid = corpus_line("true", 0);
+        let mut missing: serde_json::Value =
+            serde_json::from_str(&corpus_line("false", 1)).unwrap();
+        // A character device can never serve as the working directory.
+        missing["cwd_redacted"] = "/dev/null".into();
+        let missing = missing.to_string();
+        let policy = ReleasePolicy {
+            explained: ["false".to_owned()].into(),
+            minimum_replayed: 1,
+            maximum_skipped_basis_points: 10_000,
+        };
+        let mut backend = FakeBackend::default();
+        let clean = run_shadow_pipeline(&[&valid], &mut backend);
+        assert_eq!(
+            evaluate_release_gate(&clean, &policy).unwrap().replayed(),
+            1
+        );
+        let missing = missing.as_str();
+        for lines in [vec![missing], vec![missing, valid.as_str(), missing]] {
+            let report = run_shadow_pipeline(&lines, &mut backend);
+            assert_eq!(report.session.rows.len(), lines.len());
+            let first = &report.session.rows[0];
+            assert_eq!(first.baseline_availability, Availability::Unavailable);
+            assert_eq!(first.candidate_availability, Availability::Unavailable);
+            assert!(!first.diverged());
+            assert_eq!(
+                evaluate_release_gate(&report, &policy),
+                Err(ReleaseRefusal::IncompleteReplay {
+                    commands: vec!["false".into()]
+                })
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_executable_is_unavailable_but_a_real_literal_exit_127_is_observed() {
+        use crate::release_gate::{ReleasePolicy, ReleaseRefusal, evaluate_release_gate};
+        let absent = "/dev/null/missing";
+        let legacy = corpus_line(absent, 127);
+        let mut literal: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        literal["argv_encoding"] = "literal-argv.v1".into();
+        let policy = ReleasePolicy {
+            minimum_replayed: 1,
+            ..ReleasePolicy::default()
+        };
+        let mut backend = FakeBackend::default();
+        for line in [legacy, literal.to_string()] {
+            let run = run_shadow_pipeline(&[&line], &mut backend);
+            let row = &run.session.rows[0];
+            assert_eq!(row.baseline_availability, Availability::Unavailable);
+            assert_eq!(row.candidate_availability, Availability::Unavailable);
+            assert!(matches!(
+                evaluate_release_gate(&run, &policy),
+                Err(ReleaseRefusal::IncompleteReplay { .. })
+            ));
+        }
+        literal["argv_redacted"] = serde_json::json!(["sh", "-c", "exit 127"]);
+        literal["argv_correlation"] = correlation_hash(b"sh\0-c\0exit 127\0").into();
+        let invocation = crate::parse_corpus_line(&literal.to_string()).unwrap();
+        let observed = StockPath.execute(&invocation);
+        assert_eq!(observed.availability, Availability::Executed);
+        assert_eq!(observed.outcome, Some(NormalizedOutcome::Exited(127)));
     }
 
     #[test]

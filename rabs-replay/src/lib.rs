@@ -17,7 +17,8 @@
 //!   corpus and yields a typed [`ReplaySkip::RedactedArgv`] — never a
 //!   silently-wrong replay of a masked command.
 //! - **The stock path really executes.** [`StockPath`] runs the
-//!   command via `sh -c`, captures the wait status with
+//!   recorded program directly for literal argv and uses a shell only
+//!   for legacy shell strings. It captures the wait status with
 //!   signal-vs-exit preserved, and digests stdout/stderr with the
 //!   same correlation hash the corpus uses.
 //! - **Candidates plug in.** [`ExecutionPath`] is one trait; the
@@ -37,16 +38,34 @@ pub mod scenario_labels;
 pub mod shadow_pipeline;
 pub mod stratified_selection;
 
-use rabs_protocol::invocation_record::NormalizedOutcome;
+use rabs_protocol::invocation_record::{INVOCATION_RECORD_VERSION, NormalizedOutcome, ToolKind};
 use rabs_protocol::redaction::{REDACTED, TRUNCATED, correlation_hash};
+
+/// The recorder's original execution boundary. A literal argument must
+/// never be reinterpreted as a program or evaluated as shell syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayInput {
+    /// One shell command from the original B002 hook.
+    LegacyShell(String),
+    /// Argument boundaries supplied by the exec entry point.
+    Literal {
+        /// Program to launch.
+        program: String,
+        /// Arguments after the program name.
+        args: Vec<String>,
+    },
+}
+
+fn quote_word(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
 
 /// One replayable invocation, reconstructed from a corpus line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayCommand {
-    /// The shell command to execute.
-    pub command: String,
-    /// Working directory (already un-redacted by the session loader;
-    /// `~` expansion is the loader's job).
+    /// The input to execute, independent of how it is displayed.
+    pub input: ReplayInput,
+    /// Absolute working directory. Display-only paths cannot be replayed.
     pub cwd: String,
     /// The recorded outcome (what the original run produced).
     pub recorded_outcome: NormalizedOutcome,
@@ -54,12 +73,26 @@ pub struct ReplayCommand {
     pub recorded_duration_ms: u64,
 }
 
+impl ReplayCommand {
+    /// Stable text for the divergence corpus and exact policy matches.
+    #[must_use]
+    pub fn command(&self) -> String {
+        match &self.input {
+            ReplayInput::LegacyShell(command) => command.clone(),
+            ReplayInput::Literal { program, args } => std::iter::once(program)
+                .chain(args)
+                .map(|word| quote_word(word))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
 /// Why a corpus record cannot replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplaySkip {
-    /// The argv presentation was altered by redaction: the true bytes
-    /// are not in the corpus (digests-only policy) and any replay
-    /// would run a DIFFERENT command.
+    /// The original argv or working directory cannot be reconstructed
+    /// from this display record and its correlation digest.
     RedactedArgv,
     /// The corpus line did not parse as an invocation record.
     MalformedRecord {
@@ -74,61 +107,59 @@ pub enum ReplaySkip {
 /// Typed [`ReplaySkip`]; skipped records are COUNTED by callers, never
 /// silently dropped.
 pub fn parse_corpus_line(line: &str) -> Result<ReplayCommand, ReplaySkip> {
-    let value: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| ReplaySkip::MalformedRecord {
-            detail: e.to_string(),
-        })?;
+    let value = serde_json::from_str(line).map_err(|e| ReplaySkip::MalformedRecord {
+        detail: e.to_string(),
+    })?;
+    parse_corpus_record(&value)
+}
+
+// Inspect has already parsed the line. Use the same eligibility decision
+// there and at execution, before giving the command to either replay arm.
+fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, ReplaySkip> {
     let argv = value["argv_redacted"]
         .as_array()
         .ok_or_else(|| ReplaySkip::MalformedRecord {
             detail: "argv_redacted missing".to_owned(),
         })?;
-    let mut parts = Vec::new();
+    let mut parts = Vec::with_capacity(argv.len());
+    let mut raw = Vec::new();
     for element in argv {
         let text = element
             .as_str()
             .ok_or_else(|| ReplaySkip::MalformedRecord {
                 detail: "argv element not a string".to_owned(),
             })?;
-        if text.contains(REDACTED) || text.contains(TRUNCATED) {
+        // RawBytes escapes non-ASCII, control bytes and backslashes.
+        // Display escapes are never executable bytes.
+        if !unchanged_display(text) {
             return Err(ReplaySkip::RedactedArgv);
         }
-        parts.push(text.to_owned());
+        raw.extend_from_slice(text.as_bytes());
+        raw.push(0);
+        parts.push(text);
     }
-    if parts.first().is_none_or(String::is_empty) {
+    let Some(&first) = parts.first().filter(|word| !word.trim().is_empty()) else {
         return Err(ReplaySkip::MalformedRecord {
             detail: "missing command".into(),
         });
+    };
+    if !known_invocation(value) {
+        return Err(ReplaySkip::MalformedRecord {
+            detail: "unsupported invocation schema or tool".into(),
+        });
     }
-    let command = match value.get("argv_encoding") {
-        Some(encoding) if encoding == "literal-argv.v1" => {
-            // Reconstruct only byte-identical words. RawBytes escapes non-ASCII,
-            // control bytes and backslashes for display. A digest over those
-            // display bytes cannot stand in for the original argv.
-            let mut raw = Vec::new();
-            for word in &parts {
-                if !word
-                    .bytes()
-                    .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
-                {
-                    return Err(ReplaySkip::RedactedArgv);
-                }
-                raw.extend_from_slice(word.as_bytes());
-                raw.push(0);
-            }
-            if value["argv_correlation"].as_u64() != Some(correlation_hash(&raw)) {
-                return Err(ReplaySkip::RedactedArgv);
-            }
-            // Both replay paths use sh -c. Quote even empty words and the
-            // program name so a literal argument cannot become shell syntax.
-            parts
-                .iter()
-                .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-        None if value.get("timing").is_none() && !parts.iter().any(|s| s.contains('\\')) => {
-            parts.join(" ")
+    if value["argv_correlation"].as_u64() != Some(correlation_hash(&raw)) {
+        return Err(ReplaySkip::RedactedArgv);
+    }
+    let input = match value.get("argv_encoding") {
+        Some(encoding) if encoding == "literal-argv.v1" => ReplayInput::Literal {
+            program: first.to_owned(),
+            args: parts[1..].iter().map(|&word| word.to_owned()).collect(),
+        },
+        // The original B002 hook captured exactly one shell command.
+        // An unmarked vector has no such interpretation, even with a digest.
+        None if value.get("timing").is_none() && parts.len() == 1 => {
+            ReplayInput::LegacyShell(first.to_owned())
         }
         _ => return Err(ReplaySkip::RedactedArgv),
     };
@@ -138,27 +169,47 @@ pub fn parse_corpus_line(line: &str) -> Result<ReplayCommand, ReplaySkip> {
             detail: "cwd_redacted missing".to_owned(),
         })?
         .to_owned();
-    if cwd.contains('\\') || cwd == "~" || cwd.starts_with("~/") {
+    if !unchanged_display(&cwd) || !std::path::Path::new(&cwd).is_absolute() {
         return Err(ReplaySkip::RedactedArgv);
     }
-    let outcome = match (
-        value["outcome_kind"].as_str(),
-        value["outcome_value"].as_i64(),
-    ) {
-        (Some("exited"), Some(code)) => NormalizedOutcome::Exited(code as i32),
-        (Some("signaled"), Some(signal)) => NormalizedOutcome::Signaled(signal as i32),
-        _ => {
-            return Err(ReplaySkip::MalformedRecord {
-                detail: "outcome fields missing".to_owned(),
-            });
-        }
-    };
     Ok(ReplayCommand {
-        command,
+        input,
         cwd,
-        recorded_outcome: outcome,
-        recorded_duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
+        recorded_outcome: recorded_outcome(value).ok_or_else(|| ReplaySkip::MalformedRecord {
+            detail: "outcome fields missing or invalid".into(),
+        })?,
+        recorded_duration_ms: value["duration_ms"].as_u64().ok_or_else(|| {
+            ReplaySkip::MalformedRecord {
+                detail: "duration_ms missing or invalid".into(),
+            }
+        })?,
     })
+}
+
+fn known_invocation(value: &serde_json::Value) -> bool {
+    value["schema"] == "rabs.invocation-record"
+        && value["schema_version"] == INVOCATION_RECORD_VERSION
+        && value["tool"]
+            .as_str()
+            .and_then(ToolKind::from_str_name)
+            .is_some()
+}
+
+fn recorded_outcome(value: &serde_json::Value) -> Option<NormalizedOutcome> {
+    let number = i32::try_from(value["outcome_value"].as_i64()?).ok()?;
+    match value["outcome_kind"].as_str()? {
+        "exited" if number >= 0 => Some(NormalizedOutcome::Exited(number)),
+        "signaled" if number > 0 => Some(NormalizedOutcome::Signaled(number)),
+        _ => None,
+    }
+}
+
+fn unchanged_display(text: &str) -> bool {
+    !text.contains(REDACTED)
+        && !text.contains(TRUNCATED)
+        && text
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) && b != b'\\')
 }
 
 /// Availability: did this path SERVE the invocation from its cache, or
@@ -261,7 +312,7 @@ pub fn compare(
     candidate: &PathObservation,
 ) -> DivergenceRecord {
     DivergenceRecord {
-        command: invocation.command.clone(),
+        command: invocation.command(),
         baseline_path: baseline.path_name.clone(),
         candidate_path: candidate.path_name.clone(),
         baseline_availability: baseline.availability,
@@ -351,7 +402,7 @@ pub fn replay_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rabs_protocol::invocation_record::{InvocationRecord, ToolKind};
+    use rabs_protocol::invocation_record::InvocationRecord;
     use rabs_protocol::raw_bytes::RawBytes;
 
     /// Encode a record exactly as B002's spool does (field-for-field).
@@ -363,7 +414,7 @@ mod tests {
         serde_json::json!({
             "schema": "rabs.invocation-record",
             "schema_version": record.schema_version,
-            "tool": format!("{:?}", record.tool),
+            "tool": record.tool.as_str(),
             "argv_correlation": record.argv_correlation,
             "argv_redacted": record.argv_redacted,
             "env_correlation": record.env_correlation,
@@ -376,7 +427,7 @@ mod tests {
         .to_string()
     }
 
-    fn record_line(command: &str, outcome: NormalizedOutcome) -> String {
+    pub(super) fn record_line(command: &str, outcome: NormalizedOutcome) -> String {
         let argv = [RawBytes::from(command)];
         let env: [(RawBytes, RawBytes); 0] = [];
         let record = InvocationRecord::capture(
@@ -456,6 +507,71 @@ mod tests {
             assert_eq!(
                 parse_corpus_line(&rejected.to_string()),
                 Err(ReplaySkip::RedactedArgv)
+            );
+        }
+    }
+
+    #[test]
+    fn b007_only_an_intact_legacy_shell_command_can_replay_without_an_encoding() {
+        let command = "printf '%s' 'two words'";
+        let line = record_line(command, NormalizedOutcome::Exited(0));
+        assert_eq!(parse_corpus_line(&line).unwrap().command(), command);
+        let valid: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let mut unmarked = valid.clone();
+        unmarked["argv_redacted"] = serde_json::json!(["printf", "two words"]);
+        unmarked["argv_correlation"] = correlation_hash(b"printf\0two words\0").into();
+        let mut rejected = vec![unmarked.to_string()];
+        for (field, value) in [
+            ("argv_correlation", serde_json::Value::Null),
+            ("argv_correlation", 9.into()),
+            ("argv_encoding", "future-format".into()),
+            ("timing", serde_json::json!({"version": 2})),
+            ("cwd_redacted", "~/work".into()),
+            ("cwd_redacted", "relative".into()),
+            ("cwd_redacted", "/work/\\xff".into()),
+            ("cwd_redacted", format!("/{REDACTED}").into()),
+        ] {
+            let mut record = valid.clone();
+            record[field] = value;
+            rejected.push(record.to_string());
+        }
+        struct NeverRun;
+        impl ExecutionPath for NeverRun {
+            fn name(&self) -> &str {
+                "unexpected"
+            }
+            fn execute(&mut self, _: &ReplayCommand) -> PathObservation {
+                panic!("rejected command reached an execution path")
+            }
+        }
+        let lines: Vec<_> = rejected.iter().map(String::as_str).collect();
+        let report = replay_session(&lines, &mut NeverRun, &mut NeverRun);
+        assert!(report.rows.is_empty());
+        assert_eq!(report.skipped_redacted, rejected.len());
+        assert_eq!(report.skipped_malformed, 0);
+    }
+
+    #[test]
+    fn b007_malformed_records_cannot_supply_a_default_duration_or_a_wrapped_success() {
+        let line = record_line("true", NormalizedOutcome::Exited(0));
+        let valid: serde_json::Value = serde_json::from_str(&line).unwrap();
+        for (field, value) in [
+            ("schema", "unexpected".into()),
+            ("schema_version", 2.into()),
+            ("tool", "unknown".into()),
+            ("outcome_kind", "signaled".into()),
+            ("outcome_value", (-1).into()),
+            ("outcome_value", (1_u64 << 32).into()),
+            ("duration_ms", serde_json::Value::Null),
+        ] {
+            let mut record = valid.clone();
+            record[field] = value;
+            assert!(
+                matches!(
+                    parse_corpus_line(&record.to_string()),
+                    Err(ReplaySkip::MalformedRecord { .. })
+                ),
+                "{field}"
             );
         }
     }
