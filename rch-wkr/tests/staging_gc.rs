@@ -112,6 +112,70 @@ fn transfer_cache_gc_preserves_active_descendants_through_a_project_alias() {
 }
 
 #[test]
+fn scratch_prune_refuses_stamp_aliases_shared_state_and_other_directory_names() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("unrelated");
+    let held = fs::File::create(&outside).unwrap();
+    held.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let real = root.path().join("actual/.rch-tmp");
+    fs::create_dir_all(&real).unwrap();
+    for kind in [
+        "link",
+        "hardlink",
+        "content",
+        "scratch-link",
+        "state",
+        "marker",
+        "wrong",
+    ] {
+        let project = root.path().join(kind);
+        fs::create_dir(&project).unwrap();
+        let path = project.join(if kind == "wrong" { "tmp" } else { ".rch-tmp" });
+        if kind == "scratch-link" {
+            symlink(&real, &path).unwrap();
+        } else {
+            fs::create_dir(&path).unwrap();
+        }
+        let stamp = path.join(".rch-prune-stamp");
+        match kind {
+            "link" => symlink(&outside, &stamp).unwrap(),
+            "hardlink" => fs::hard_link(&outside, &stamp).unwrap(),
+            "content" => fs::write(&stamp, b"caller").unwrap(),
+            "marker" => symlink("missing", project.join(".rch-retention-v1")).unwrap(),
+            _ => {}
+        }
+        let output = Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .args(["prune-scratch", "--"])
+            .arg(&path)
+            .env(
+                "RABS_STATE_DIR",
+                if kind == "state" { &project } else { &real },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{kind} {output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_SCRATCH_PRUNE_REFUSED"));
+        assert_eq!(
+            held.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        match kind {
+            "link" => assert_eq!(fs::read_link(stamp).unwrap(), outside),
+            "hardlink" => assert_eq!(
+                stamp.metadata().unwrap().ino(),
+                held.metadata().unwrap().ino()
+            ),
+            "content" => assert_eq!(fs::read(stamp).unwrap(), b"caller"),
+            _ => assert!(!stamp.exists()),
+        }
+    }
+}
+
+#[test]
 fn cleanup_never_infers_disposable_hashes_from_shared_cache_layout() {
     let root = tempfile::tempdir().unwrap();
     let shared = root.path().join(".cache/rch");

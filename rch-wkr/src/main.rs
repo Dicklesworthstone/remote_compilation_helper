@@ -89,6 +89,10 @@ enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<std::ffi::OsString>,
     },
+    /// Internal best-effort sweep of an upload's private TMPDIR.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    PruneScratch { root: std::path::PathBuf },
     /// Recheck transfer-discovered targets under the worker GC guards.
     #[cfg(unix)]
     #[command(hide = true)]
@@ -649,6 +653,10 @@ fn main() -> Result<()> {
         std::process::exit(staging_gc::main(arguments));
     }
     #[cfg(unix)]
+    if let Commands::PruneScratch { root } = &cli.command {
+        return staging_gc::prune_scratch(root);
+    }
+    #[cfg(unix)]
     if let Commands::CollectIdleCaches {
         per_job,
         idle_minutes,
@@ -852,6 +860,10 @@ async fn run_worker(cli: Cli) -> Result<()> {
         }
         Commands::StagingGc { .. } => {
             anyhow::bail!("staging-gc requires the synchronous worker entry point")
+        }
+        #[cfg(unix)]
+        Commands::PruneScratch { .. } => {
+            anyhow::bail!("prune-scratch requires the synchronous worker entry point")
         }
         #[cfg(unix)]
         Commands::CollectIdleCaches { .. } => {

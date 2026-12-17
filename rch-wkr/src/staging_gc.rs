@@ -14,6 +14,11 @@ use std::io::{self, Write as _};
 
 const REFUSED: i32 = 73;
 
+#[cfg(unix)]
+pub(crate) fn prune_scratch(root: &std::path::Path) -> anyhow::Result<()> {
+    native::prune_scratch(root).map_err(|_| anyhow::anyhow!("RCH_SCRATCH_PRUNE_REFUSED"))
+}
+
 /// Runs before the worker's async runtime and optional logging are started.
 pub(crate) fn main(arguments: &[OsString]) -> i32 {
     #[cfg(unix)]
@@ -118,7 +123,7 @@ mod native {
         tree: Identity,
     }
 
-    enum Error {
+    pub(super) enum Error {
         Changed,
         Unavailable,
     }
@@ -324,6 +329,250 @@ mod native {
                 .as_bytes()
                 .split(|byte| *byte == b'/')
                 .any(|component| matches!(component, b"." | b".."))
+    }
+
+    /// Take one checked snapshot per sweep, using the deployed census helper
+    /// where the login cannot inspect other users' descriptors. The snapshot
+    /// writer owns the producer's deadline and never reads the rsync stream.
+    fn busy_scratch_entries(root: &Path) -> Result<std::collections::HashSet<std::ffi::OsString>> {
+        use std::ffi::OsStr;
+        use std::process::{Command, Stdio};
+
+        let worker = crate::native_worker_executable()?;
+        let file = tempfile::NamedTempFile::new()?;
+        let mut capture = Command::new(&worker);
+        capture
+            .args(["control-capture", "snapshot", "10000"])
+            .arg(file.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let helper = Path::new("/usr/local/libexec/rch/gc-proc-references-v1");
+        let lsof = if cfg!(target_os = "linux") && helper.try_exists()? {
+            capture.arg(helper);
+            false
+        } else if cfg!(target_os = "linux") && rustix::process::geteuid().is_root() {
+            capture
+                .arg(&worker)
+                .args(["control-capture", "proc-references"]);
+            false
+        } else {
+            capture.args(["lsof", "-w", "-n", "-P", "-F0n"]);
+            true
+        };
+        require(capture.status()?.success())?;
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.as_file().take(LIMIT + 1).read_to_end(&mut bytes)?;
+        require(bytes.len() as u64 <= LIMIT && bytes.ends_with(b"\n"))?;
+        let mut busy = std::collections::HashSet::new();
+        let mut observed_self = false;
+        let separator = if lsof { 0 } else { b'\n' };
+        for field in bytes.split(|b| *b == separator) {
+            let raw = if lsof {
+                let Some(name) = field.strip_prefix(b"n") else {
+                    continue;
+                };
+                name
+            } else {
+                field
+            };
+            let path = Path::new(OsStr::from_bytes(raw));
+            if path == root {
+                // This worker holds an open directory descriptor. Its absence
+                // is evidence of an incomplete or misparsed snapshot.
+                observed_self = true;
+            }
+            if let Ok(relative) = path.strip_prefix(root)
+                && let Some(Component::Normal(first)) = relative.components().next()
+            {
+                busy.insert(first.to_owned());
+            }
+        }
+        require(observed_self)?;
+        Ok(busy)
+    }
+
+    const STAMP: &CStr = c".rch-prune-stamp";
+    const HOUR_NS: i128 = 3_600_000_000_000;
+
+    /// Only the scratch subtree is disposable. Each successful first pass
+    /// establishes whole-tree idleness before the second pass can unlink
+    /// anything. Recheck each name, age and anchored parent on the way out.
+    fn scratch_entry(
+        tree: &mut Tree<'_>,
+        name: &CStr,
+        cutoff: i128,
+        remaining: &mut usize,
+        apply: bool,
+    ) -> Result<()> {
+        let bytes = name.to_bytes();
+        require(!matches!(
+            bytes,
+            b".sbh-protect"
+                | b".rch-retention-v1"
+                | b".mount.lock"
+                | b".operations.lock"
+                | b"rabs-state"
+                | b".git"
+        ))?;
+        require(!bytes.starts_with(b"rch-cargo-cache-"))?;
+        if let Ok(text) = name.to_str() {
+            require(!rch_common::job_results::is_retention_basename(text))?;
+        }
+        let info = named(tree.descriptor(), name)?;
+        require(
+            mtime_ns(&info) < cutoff && Identity::of(&info).device == tree.base_identity.device,
+        )?;
+        let flags = if directory(&info) {
+            require(tree.chain.len() < MAX_DEPTH)?;
+            tree.push(name.to_owned(), Identity::of(&info))?;
+            for child in names(tree.descriptor(), remaining)? {
+                scratch_entry(tree, &child, cutoff, remaining, apply)?;
+            }
+            tree.unchanged()?;
+            tree.chain.pop().ok_or(Error::Changed)?;
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        if apply {
+            tree.unchanged()?;
+        }
+        let current = named(tree.descriptor(), name)?;
+        require(Identity::of(&current) == Identity::of(&info))?;
+        if !apply || !directory(&info) {
+            require(fields(&current) == fields(&info))?;
+        }
+        if apply {
+            rustix::fs::unlinkat(tree.descriptor(), name, flags)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn prune_scratch(root: &Path) -> Result<()> {
+        use rustix::fs::{FlockOperation, flock, fstat, open, openat};
+        let requested = root.to_str().ok_or(Error::Unavailable)?;
+        require(
+            rch_common::stale_target_reap::is_safe_gc_path(requested)
+                && !rch_common::job_results::is_retention_path(requested)
+                && root.ends_with(".rch-tmp"),
+        )?;
+        let canonical = root.canonicalize()?;
+        require(canonical.ends_with(".rch-tmp"))?;
+        require(
+            !rch_common::stale_target_reap::is_shared_state_path(root)
+                && !rch_common::stale_target_reap::is_shared_state_path(&canonical),
+        )?;
+        for state in [
+            std::env::var_os("RABS_STATE_DIR").map(PathBuf::from),
+            dirs::cache_dir().map(|cache| cache.join("rch")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if state.is_absolute() && state.try_exists()? {
+                let state = state.canonicalize()?;
+                require(!canonical.starts_with(&state) && !state.starts_with(&canonical))?;
+            }
+        }
+        for parent in canonical.ancestors() {
+            for marker in [
+                ".rch-retention-v1",
+                ".mount.lock",
+                ".operations.lock",
+                "cas/.mount.lock",
+                "prepared-operations/.operations.lock",
+            ] {
+                match parent.join(marker).symlink_metadata() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => return Err(Error::Changed),
+                }
+            }
+        }
+        require(!rch_common::job_results::is_retention_path(
+            canonical.to_str().ok_or(Error::Unavailable)?,
+        ))?;
+        let base = open(root, DIRECTORY_FLAGS, Mode::empty())?;
+        let info = fstat(&base)?;
+        require(info.st_uid == rustix::process::geteuid().as_raw())?;
+        require(matches!(
+            rustix::fs::statat(&base, c".sbh-protect", AtFlags::SYMLINK_NOFOLLOW),
+            Err(Errno::NOENT)
+        ))?;
+        flock(&base, FlockOperation::NonBlockingLockExclusive)?;
+        let mut tree = Tree {
+            base_path: root,
+            canonical_base: &canonical,
+            base_identity: Identity::of(&info),
+            base,
+            chain: Vec::new(),
+        };
+        tree.unchanged()?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Unavailable)?
+            .as_nanos() as i128;
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let stamp = match named(&tree.base, STAMP) {
+            Ok(info) => {
+                require(
+                    FileType::from_raw_mode(info.st_mode) == FileType::RegularFile
+                        && info.st_nlink == 1
+                        && info.st_size == 0
+                        && info.st_uid == rustix::process::geteuid().as_raw(),
+                )?;
+                if mtime_ns(&info) >= now - HOUR_NS {
+                    return Ok(());
+                }
+                let fd = openat(&tree.base, STAMP, flags, Mode::empty())?;
+                require(fields(&fstat(&fd)?) == fields(&info))?;
+                fd
+            }
+            Err(Error::Changed) => openat(
+                &tree.base,
+                STAMP,
+                flags | OFlags::CREATE | OFlags::EXCL,
+                Mode::RUSR | Mode::WUSR,
+            )?,
+            Err(error) => return Err(error),
+        };
+        tree.unchanged()?;
+        let opened = fstat(&stamp)?;
+        require(opened.st_nlink == 1 && fields(&named(&tree.base, STAMP)?) == fields(&opened))?;
+        std::fs::File::from(stamp).set_modified(SystemTime::now())?;
+        // Preserve find -mmin +1440's full extra minute at the boundary.
+        let cutoff = now - 24 * HOUR_NS - 60_000_000_000;
+        let mut remaining = MAX_ENTRIES;
+        let mut busy = None;
+        for name in names(&tree.base, &mut remaining)? {
+            if name.as_c_str() == STAMP || name.as_bytes().starts_with(b"rch-cargo-cache-") {
+                continue;
+            }
+            let Ok(before) = named(&tree.base, &name) else {
+                continue;
+            };
+            if mtime_ns(&before) >= cutoff {
+                continue;
+            }
+            if busy.is_none() {
+                busy = Some(busy_scratch_entries(&canonical)?);
+            }
+            if busy
+                .as_ref()
+                .is_some_and(|held| held.contains(std::ffi::OsStr::from_bytes(name.as_bytes())))
+            {
+                continue;
+            }
+            let budget = remaining;
+            if scratch_entry(&mut tree, &name, cutoff, &mut remaining, false).is_ok()
+                && fields(&named(&tree.base, &name)?) == fields(&before)
+            {
+                let mut observed = budget - remaining;
+                scratch_entry(&mut tree, &name, cutoff, &mut observed, true)?;
+            }
+            tree.chain.clear();
+        }
+        Ok(())
     }
 
     fn collect(

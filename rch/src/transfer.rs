@@ -1267,7 +1267,6 @@ const SOURCE_EPHEMERAL_EXCLUDE_PATTERNS: &[&str] = &[
 /// transfer-start janitor, the daemon reaper, `rch gc`, and `rch cache
 /// status` all agree on one lifetime. See
 /// [`TransferPipeline::with_pooled_target_prune_idle_hours`].
-const WORKER_TMP_PRUNE_MAX_AGE_MINS: u64 = 24 * 60;
 const WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS: u64 = 3 * 24 * 60;
 
 /// Minutes after which the transfer-start janitor prunes an idle pooled
@@ -1285,9 +1284,8 @@ fn pooled_target_prune_max_age_mins(idle_hours: u32) -> Option<u64> {
 /// starts: reaps stale worker-side runtime state so abandoned `.rch-tmp/*`
 /// scratch, orphaned per-worker Cargo caches, and superseded
 /// `.rch-target-*-pool-*` stores cannot grow without bound or feed stale
-/// manifests into later builds (bd-wfumv). All sweeps are age-bounded
-/// `-maxdepth 1` finds; age alone is not proof that a job has stopped using a
-/// directory. Durable source-granted uploads omit this prefix via
+/// manifests into later builds (bd-wfumv). Leave scratch inspection and
+/// deletion to the native worker. Durable source-granted uploads omit this prefix via
 /// `source_sync_prune_prefix`, as they also omit sibling-target pruning; they
 /// get only [`worker_tmp_guarded_prune_prefix`] for their `.rch-tmp/`.
 /// Transfers without durable source grants retain these configured sweeps.
@@ -1297,14 +1295,12 @@ fn worker_cache_prune_rsync_path_prefix(
     pooled_target_idle_hours: u32,
     escaped_stable_pool_parent: Option<&str>,
 ) -> String {
-    let tmp_mins = WORKER_TMP_PRUNE_MAX_AGE_MINS;
     let durable_mins = WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS;
     let mut prefix = format!(
-        "find {p}/.rch-tmp -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' -mmin +{tmp_mins} -exec rm -rf -- '{{}}' + 2>/dev/null || :; \
-         {locate} if rch_wkr_locate; then \
+        "{scratch}if rch_wkr_locate; then \
          find {p}/.rch-tmp -mindepth 1 -maxdepth 1 -type d -name 'rch-cargo-cache-*' -mmin +{durable_mins} -exec \"$RCH_WKR\" collect-idle-caches {durable_mins} '{{}}' + >/dev/null 2>&1 || :; ",
         p = escaped_remote_path,
-        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+        scratch = worker_tmp_guarded_prune_prefix(escaped_remote_path),
     );
     if let Some(pooled_mins) = pooled_target_prune_max_age_mins(pooled_target_idle_hours) {
         for parent in std::iter::once(escaped_remote_path)
@@ -1331,10 +1327,7 @@ fn sibling_target_prune_command(project_dir: &str, current: &str, idle_minutes: 
     )
 }
 
-/// Minimum minutes between two guarded TMPDIR sweeps of one durable mirror.
-const WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS: u64 = 60;
-
-/// TMPDIR-only sweep for uploads that carry a durable source grant.
+/// TMPDIR-only sweep shared by ordinary and source-granted uploads.
 ///
 /// Those uploads skip [`worker_cache_prune_rsync_path_prefix`], because a
 /// source grant does not authorize age-based reclamation of retained data
@@ -1350,21 +1343,21 @@ const WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS: u64 = 60;
 /// - nothing anywhere inside the entry modified within 24 h;
 /// - no `.sbh-protect` marker inside the entry;
 /// - no process (as visible to this user) with a cwd or open fd inside it;
-/// - at most once per [`WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS`] per mirror,
+/// - at most once per hour per mirror,
 ///   via a `.rch-prune-stamp` file, so the /proc scan stays off the hot path.
 ///
-/// Without /proc (non-Linux workers) the open-file guard sees nothing, so the
-/// age, inner-mtime and marker guards remain. Failures are swallowed — the
-/// sweep must never fail a transfer.
+/// An unavailable worker, unsupported command or incomplete census keeps
+/// scratch. Never consume rsync input or write diagnostics to its stdout.
 fn worker_tmp_guarded_prune_prefix(escaped_remote_path: &str) -> String {
-    const TEMPLATE: &str = r#"__rt=@ROOT@/.rch-tmp; if [ -d "$__rt" ] && [ -z "$(find "$__rt/.rch-prune-stamp" -mmin -@INTERVAL@ 2>/dev/null)" ]; then touch "$__rt/.rch-prune-stamp" 2>/dev/null; __rb=$(find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 -type l -printf '%l\n' 2>/dev/null | grep -F -- "$__rt/" | while IFS= read -r __l; do __r=${__l#"$__rt"/}; printf '%s\n' "${__r%%/*}"; done | sort -u); find "$__rt" -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' ! -name '.rch-prune-stamp' -mmin +@AGE@ -print 2>/dev/null | while IFS= read -r __e; do printf '%s\n' "$__rb" | grep -qxF -- "${__e##*/}" && continue; [ -n "$(find "$__e" \( -mmin -@AGE@ -o -name .sbh-protect \) -print -quit 2>/dev/null)" ] && continue; rm -rf -- "$__e" 2>/dev/null; done; fi; "#;
-    TEMPLATE
-        .replace("@ROOT@", escaped_remote_path)
-        .replace(
-            "@INTERVAL@",
-            &WORKER_TMP_GUARDED_PRUNE_INTERVAL_MINS.to_string(),
-        )
-        .replace("@AGE@", &WORKER_TMP_PRUNE_MAX_AGE_MINS.to_string())
+    format!(
+        "{locate} __rt={escaped_remote_path}/.rch-tmp; \
+         if [ -d \"$__rt\" ] && [ ! -L \"$__rt\" ]; then \
+           if ! rch_wkr_locate || ! \"$RCH_WKR\" prune-scratch -- \"$__rt\" </dev/null >/dev/null 2>&1; then \
+             printf '%s\\n' 'RCH_SCRATCH_PRUNE_SKIPPED: check worker version and scratch access' >&2 || :; \
+           fi; \
+         fi; ",
+        locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+    )
 }
 
 /// Wall-clock budget for the whole post-timeout remote group-kill attempt
@@ -7690,7 +7683,7 @@ mkdir -p {} && rm -f {} && {launch}",
         };
 
         format!(
-            "export LC_ALL=C; {}{}{}touch {} && cd {} && {}{}",
+            "export LC_ALL=C; {}{}{}test -d {} && cd {} && touch . && {}{}",
             cargo_home_base,
             build_jobs_fragment,
             test_threads_fragment,
@@ -19470,10 +19463,9 @@ Number of files transferred: 42
                 wrapper.contains("__rt=/worker/sources/current/.rch-tmp"),
                 "{wrapper}"
             );
-            assert!(wrapper.contains(".rch-prune-stamp"), "{wrapper}");
-            assert!(wrapper.contains(".sbh-protect"), "{wrapper}");
-            assert!(wrapper.contains("rch-cargo-cache-*"), "{wrapper}");
-            assert_eq!(wrapper.matches("-mmin +").count(), 1, "{wrapper}");
+            assert_eq!(wrapper.matches("prune-scratch --").count(), 1, "{wrapper}");
+            assert!(!wrapper.contains("collect-idle-caches"), "{wrapper}");
+            assert!(!wrapper.contains("-mmin +"), "{wrapper}");
             assert!(
                 !wrapper.contains(&format!("-mmin +{WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS}")),
                 "{wrapper}"
@@ -19481,8 +19473,19 @@ Number of files transferred: 42
         }
     }
 
-    /// Runs the guarded TMPDIR sweep against a real directory tree (no rsync,
-    /// no worker): what it removes and what every guard keeps.
+    // Keep launch and upload fixtures on the same worker binary.
+    #[cfg(unix)]
+    fn run_transfer_fixture(script: &str) -> std::process::Output {
+        std::process::Command::new("sh")
+            .args(["-eu", "-c", script])
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Run the upload prefix against the matching worker, including a live
+    /// cwd, a held file and the throttle across separate invocations.
     #[cfg(unix)]
     #[test]
     fn guarded_tmpdir_sweep_removes_only_idle_unguarded_entries() {
@@ -19512,6 +19515,25 @@ Number of files transferred: 42
         let idle_dir = dir("idle-dir", "out.log");
         let fresh_inside = dir("idle-top-fresh-inside", "still-writing");
         let protected = dir("idle-protected", ".sbh-protect");
+        let retention = dir("retained", ".rch-retention-v1");
+        let cas = dir("store", ".mount.lock");
+        let operations = dir("prepared", ".operations.lock");
+        let retained_job = dir(
+            "tmp.rch-job-results-0123456789abcdef0123456789abcdef",
+            "result",
+        );
+        let open = file("open-file");
+        let _held = std::fs::File::open(&open).unwrap();
+        let multiline = file("two\nlines");
+        let unrelated = file("two");
+        for path in [&retention, &cas, &operations, &retained_job] {
+            for entry in std::fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path());
+            }
+            age(path);
+        }
+        age(&open);
+        age(&multiline);
         let cache = dir("rch-cargo-cache-abc", "registry");
         let fresh = dir("fresh-dir", "out.log");
         let busy = dir("idle-busy", "out.log");
@@ -19534,15 +19556,13 @@ Number of files transferred: 42
             .unwrap();
 
         let escaped = escape(Cow::from(root.path().to_str().unwrap())).into_owned();
-        let sweep = || {
-            let status = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("{}true", worker_tmp_guarded_prune_prefix(&escaped)))
-                .status()
-                .unwrap();
-            assert!(status.success());
+        let sweep = |prefix: String| {
+            let output = run_transfer_fixture(&format!("{prefix}printf receiver"));
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"receiver");
+            assert!(output.stderr.is_empty(), "{output:?}");
         };
-        sweep();
+        sweep(worker_tmp_guarded_prune_prefix(&escaped));
         holder.kill().ok();
         holder.wait().ok();
 
@@ -19550,23 +19570,28 @@ Number of files transferred: 42
         assert!(!idle_dir.exists(), "idle dir must be swept");
         assert!(fresh_inside.exists(), "a write inside within 24h keeps it");
         assert!(protected.exists(), ".sbh-protect inside keeps it");
+        assert!(open.exists(), "an exact open-file handle keeps its file");
+        assert!(!multiline.exists(), "a newline belongs to one literal name");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"x");
+        for path in [&retention, &cas, &operations, &retained_job] {
+            assert_eq!(std::fs::read_dir(path).unwrap().count(), 1, "{path:?}");
+        }
         assert!(cache.exists(), "durable cargo caches are never swept here");
         assert!(fresh.exists(), "entries younger than 24h are kept");
-        if cfg!(target_os = "linux") {
-            assert!(busy.exists(), "a process cwd inside keeps it");
-        }
+        assert!(busy.exists(), "a process cwd inside keeps it");
         assert!(tmp.join(".rch-prune-stamp").exists());
 
         // Throttle: a fresh stamp suppresses the next sweep...
         let late = file("idle-after-stamp");
         age(&late);
-        sweep();
+        sweep(worker_tmp_guarded_prune_prefix(&escaped));
         assert!(late.exists(), "a sweep within the interval must not run");
         // ...and an expired stamp lets it run again.
         age(&tmp.join(".rch-prune-stamp"));
-        sweep();
+        sweep(worker_cache_prune_rsync_path_prefix(&escaped, 0, None));
         assert!(!late.exists(), "an expired stamp re-enables the sweep");
         assert!(cache.exists() && protected.exists());
+        assert!(fresh_inside.exists() && open.exists() && cas.exists());
     }
 
     #[cfg(unix)]
@@ -19654,9 +19679,9 @@ Number of files transferred: 42
                             assert!(wrapper.contains(&format!("ab12 {mode} sh -c ")));
                             assert!(wrapper.contains("source grant is not active"));
                             assert!(wrapper.contains("source grant content changed"));
-                            // The guarded TMPDIR age filter is the only aged sweep.
-                            assert_eq!(wrapper.matches("-mmin +").count(), 1, "{wrapper}");
-                            assert!(wrapper.contains(".rch-prune-stamp"));
+                            assert_eq!(wrapper.matches("prune-scratch --").count(), 1, "{wrapper}");
+                            assert!(!wrapper.contains("-mmin +"), "{wrapper}");
+                            assert!(!wrapper.contains("collect-idle-caches"));
                             assert!(!wrapper.contains("find /worker/pools"));
                         }
                     }
@@ -19709,9 +19734,9 @@ Number of files transferred: 42
         // ahead of the transfer, with durable caches on a much longer floor.
         assert!(path_val.starts_with("(set -eu\n"));
         assert!(path_val.contains("RCH_SYNC_LIVE_CHECKOUT_REFUSED"));
-        assert!(path_val.contains(&format!(
-            "find {root}/.rch-tmp -mindepth 1 -maxdepth 1 ! -name 'rch-cargo-cache-*' -mmin +{WORKER_TMP_PRUNE_MAX_AGE_MINS}"
-        )));
+        assert!(path_val.contains(&format!("__rt={root}/.rch-tmp")));
+        assert!(path_val.contains("prune-scratch -- \"$__rt\" </dev/null >/dev/null"));
+        assert!(!path_val.contains("-exec rm"));
         assert!(path_val.contains(&format!(
             "-name 'rch-cargo-cache-*' -mmin +{WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS}"
         )));
@@ -19750,9 +19775,7 @@ Number of files transferred: 42
         let disabled = worker_cache_prune_rsync_path_prefix("/r/p", 0, None);
         assert!(!disabled.contains(".rch-target-*-pool-*"));
         // The scratch and durable-cache sweeps are unaffected by the pooled knob.
-        assert!(disabled.contains(&format!(
-            "! -name 'rch-cargo-cache-*' -mmin +{WORKER_TMP_PRUNE_MAX_AGE_MINS}"
-        )));
+        assert!(disabled.contains("prune-scratch --"));
         assert!(disabled.contains(&format!(
             "-name 'rch-cargo-cache-*' -mmin +{WORKER_DURABLE_CACHE_PRUNE_MAX_AGE_MINS}"
         )));
@@ -20269,6 +20292,7 @@ Number of files transferred: 42
                 .unwrap()[1];
             assert!(!receiver.contains("rm -rf"), "{receiver}");
             assert!(!receiver.contains("-mmin"), "{receiver}");
+            assert!(!receiver.contains("prune-scratch"), "{receiver}");
             assert!(
                 receiver.contains("RCH_SYNC_LIVE_CHECKOUT_REFUSED"),
                 "{receiver}"
@@ -22952,6 +22976,44 @@ func main() {
             remote_build_jobs: RemoteBuildJobs::Off,
             ..Default::default()
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_launch_never_creates_a_missing_workdir_or_touches_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("remote workdir");
+        let command =
+            cargo_home_boundary_pipeline(&path).build_remote_command("printf launched", None);
+        let missing = run_transfer_fixture(&command);
+        assert!(
+            !missing.status.success() && missing.stdout.is_empty(),
+            "{missing:?}"
+        );
+        assert!(!path.exists());
+        std::fs::write(&path, b"caller").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let rejected = run_transfer_fixture(&command);
+        assert!(
+            !rejected.status.success() && rejected.stdout.is_empty(),
+            "{rejected:?}"
+        );
+        assert_eq!(
+            file.metadata().unwrap().modified().unwrap(),
+            std::time::UNIX_EPOCH
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"caller");
+        let valid = root.path().join("valid workdir");
+        std::fs::create_dir(&valid).unwrap();
+        let directory = std::fs::File::open(&valid).unwrap();
+        directory.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let launched = run_transfer_fixture(
+            &cargo_home_boundary_pipeline(&valid).build_remote_command("printf launched", None),
+        );
+        assert!(launched.status.success(), "{launched:?}");
+        assert_eq!(launched.stdout, b"launched");
+        assert!(directory.metadata().unwrap().modified().unwrap() > std::time::UNIX_EPOCH);
     }
 
     #[cfg(unix)]
