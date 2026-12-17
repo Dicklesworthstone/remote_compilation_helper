@@ -7,13 +7,13 @@
 //!
 //! Enforces three invariants:
 //! 1. Legacy `.github/workflows/*.yml` files are capped by a shrink-only debt table
-//!    (`LEGACY_GHA_WORKFLOW_DEBT`, 21 historical remnants pending RULE 1 `git rm` in `bd-znmuo`).
+//!    (`LEGACY_GHA_WORKFLOW_DEBT`, historical remnants pending RULE 1 `git rm` in `bd-znmuo`).
 //!    No new workflow file may ever be added, and removing legacy files forces the debt down to 0.
 //! 2. Zero active Rust test files, scripts, or operator docs dispatch/enable GitHub Actions
 //!    (`gh workflow run`, `gh workflow enable`, `workflow_dispatch` CLI invocation, or
 //!    enforcement of active `.github/workflows/*.yml` triggers).
 //! 3. Planted negative controls prove the scanner catches synthetic GHA dispatch/enforcement
-//!    and unauthorized 22nd workflow additions with file + line diagnostics.
+//!    and workflow files added outside the debt table, with file + line diagnostics.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -41,7 +41,6 @@ const LEGACY_GHA_WORKFLOW_DEBT: &[&str] = &[
     "source-execution-recovery.yml",
     "test-release.yml",
     "update-lock.yml",
-    "windows-source-sync.yml",
     "wrapper-contract.yml",
 ];
 
@@ -267,7 +266,7 @@ fn dsr_only_guard_rejects_planted_gha_dispatch_and_new_workflow_file() {
     );
     assert_eq!(test_violations[0].line, 2);
 
-    // Planted negative control 3: adding an unauthorized 22nd workflow file fails the ratchet.
+    // Planted negative control 3: a workflow file outside the debt table fails the ratchet.
     let mut with_extra: Vec<String> = LEGACY_GHA_WORKFLOW_DEBT
         .iter()
         .map(|s| (*s).to_string())
