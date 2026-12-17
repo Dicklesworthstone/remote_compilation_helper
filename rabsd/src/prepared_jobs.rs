@@ -131,7 +131,7 @@ pub(crate) fn write_client_status(message: impl Display) -> io::Result<()> {
     }
 }
 
-fn write_client_reply(message: impl Display) -> io::Result<()> {
+pub(crate) fn write_client_reply(message: impl Display) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         write_client_record_to(&io::stdout(), message, CLIENT_BUDGET)

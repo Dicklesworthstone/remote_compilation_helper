@@ -327,7 +327,7 @@ fn run_doctor() -> i32 {
         missing_facets,
     };
     let checks = diagnose(&facts);
-    println!("{}", to_ndjson(&checks));
+    deliver_reply(to_ndjson(&checks));
     i32::from(overall(&checks) == Severity::Fail)
 }
 
@@ -340,7 +340,7 @@ fn probe_state_directory(dir: &std::path::Path) -> std::io::Result<()> {
 
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
-enum DoctorReply {
+enum OperatorReply {
     HelloOk {
         transport: u32,
         application: u32,
@@ -351,6 +351,136 @@ enum DoctorReply {
         #[serde(rename = "available")]
         _available: bool,
     },
+    Refusal {
+        reason: String,
+    },
+    SpeculationStatus {
+        #[serde(rename = "default_on_permitted")]
+        _permitted: bool,
+        #[serde(rename = "runs_count")]
+        _runs: u64,
+    },
+    SpeculationGateResult {
+        posture: String,
+        #[serde(rename = "default_on_permitted")]
+        _permitted: bool,
+    },
+    GitPrewarmResult {
+        event_id: String,
+        head_commit_oid: String,
+        #[serde(rename = "receipt_seq")]
+        _seq: u64,
+    },
+    CiPrewarmPromoteResult {
+        commit_oid: String,
+        profile_name: String,
+        action_key: String,
+        #[serde(rename = "receipt_seq")]
+        _seq: u64,
+    },
+    IncidentRecorded {
+        incident_id: String,
+        namespace: String,
+        class: String,
+        #[serde(rename = "seq")]
+        _seq: u64,
+    },
+    IncidentBundle {
+        incident_id: String,
+        namespace: String,
+        v: u32,
+        schema_version: u32,
+        is_advisory_only: bool,
+        claims_completed_containment: bool,
+        claims_completed_recovery: bool,
+    },
+    IncidentList {
+        v: u32,
+        total_incidents: usize,
+        truncated: bool,
+        incidents: Vec<IncidentSummary>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct IncidentSummary {
+    incident_id: String,
+    namespace: String,
+}
+
+impl OperatorReply {
+    // Match the request using the same redacted identifiers as IncidentStore.
+    // Retain the original frame for delivery, including additive peer fields.
+    fn answers(&self, request: &serde_json::Value) -> bool {
+        use rabs_protocol::incident_bundle::{
+            BundleSchemaCompatibility, INCIDENT_BUNDLE_SCHEMA_VERSION, sanitize_incident_identifier,
+            validate_bundle_schema_version,
+        };
+        let matches_field = |field: &str, actual: &str| {
+            !actual.is_empty() && request[field].as_str() == Some(actual)
+        };
+        let identifier = |field: &str| {
+            request[field]
+                .as_str()
+                .map(|value| sanitize_incident_identifier(value, std::env::var("HOME").ok().as_deref()))
+                .filter(|value| !value.is_empty())
+        };
+        match (request["kind"].as_str(), self) {
+            (Some("status"), Self::CoordStatus { v: 1, .. })
+            | (Some("speculation-status"), Self::SpeculationStatus { .. }) => true,
+            (Some("speculation-gate"), Self::SpeculationGateResult { posture, .. }) => {
+                !posture.is_empty()
+            }
+            (Some("git-prewarm"), Self::GitPrewarmResult { event_id, head_commit_oid, .. }) => {
+                matches_field("event_id", event_id) && matches_field("head_commit_oid", head_commit_oid)
+            }
+            (Some("ci-prewarm-promote"), Self::CiPrewarmPromoteResult {
+                commit_oid, profile_name, action_key, ..
+            }) => {
+                matches_field("commit_oid", commit_oid)
+                    && matches_field("profile_name", profile_name)
+                    && action_key.len() == 64
+                    && action_key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && request["claim"]["action_key_hex"].as_str()
+                        .is_some_and(|key| action_key.eq_ignore_ascii_case(key))
+            }
+            (Some("incident-record"), Self::IncidentRecorded {
+                incident_id, namespace, class, ..
+            }) => {
+                identifier("incident_id").as_deref() == Some(incident_id.as_str())
+                    && identifier("namespace").as_deref().unwrap_or("default") == namespace
+                    && matches_field("class", class)
+            }
+            (Some("incident-bundle"), Self::IncidentBundle {
+                incident_id, namespace, v, schema_version, is_advisory_only,
+                claims_completed_containment, claims_completed_recovery,
+            }) => {
+                v == schema_version
+                    && identifier("incident_id").as_deref() == Some(incident_id.as_str())
+                    && identifier("namespace").is_none_or(|ns| ns == *namespace)
+                    && match validate_bundle_schema_version(*v) {
+                        Ok(BundleSchemaCompatibility::CurrentV2) => true,
+                        Ok(BundleSchemaCompatibility::LegacyV1Advisory) => {
+                            *is_advisory_only && !claims_completed_containment && !claims_completed_recovery
+                        }
+                        Err(_) => false,
+                    }
+            }
+            (Some("incident-list"), Self::IncidentList {
+                v, total_incidents, truncated, incidents,
+            }) => {
+                let namespace = identifier("namespace");
+                *v == INCIDENT_BUNDLE_SCHEMA_VERSION
+                    && *total_incidents >= incidents.len()
+                    && *truncated == (*total_incidents > incidents.len())
+                    && incidents.iter().all(|row| {
+                        !row.incident_id.is_empty() && !row.namespace.is_empty()
+                            && namespace.as_ref().is_none_or(|ns| ns == &row.namespace)
+                    })
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Bound both the complete exchange and each newline-delimited frame. A
@@ -358,10 +488,21 @@ enum DoctorReply {
 /// replies cannot establish that the configured daemon responded.
 fn probe_daemon(socket_path: &str) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
-    doctor_handshake(socket_path, deadline).unwrap_or(false)
+    daemon_json_exchange(socket_path, &serde_json::json!({"kind":"status"}), deadline, 128 * 1024)
+        .is_ok_and(|reply| !reply.refused)
 }
 
-fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<bool> {
+struct OperatorFrame {
+    line: String,
+    refused: bool,
+}
+
+fn daemon_json_exchange(
+    socket_path: &str,
+    request: &serde_json::Value,
+    deadline: Instant,
+    reply_limit: usize,
+) -> std::io::Result<OperatorFrame> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
     use std::io::{self, BufRead, BufReader, Write};
@@ -371,8 +512,13 @@ fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<boo
         deadline
             .checked_duration_since(Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "doctor probe timed out"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "daemon exchange timed out"))
     };
+    let mut payload = serde_json::to_vec(request)?;
+    if payload.len() >= rabsd::edge::server::MAX_FRAME_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "request exceeds daemon frame size limit"));
+    }
+    payload.push(b'\n');
     let stream = UnixStream::from(rustix::net::socket(
         AddressFamily::UNIX,
         SocketType::STREAM,
@@ -401,9 +547,16 @@ fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<boo
     }
     stream.set_nonblocking(false)?;
     let mut peer = BufReader::new(stream);
-    let mut exchange = |request: &[u8], maximum: usize| -> io::Result<DoctorReply> {
-        peer.get_ref().set_write_timeout(Some(remaining()?))?;
-        peer.get_mut().write_all(request)?;
+    let mut exchange = |mut bytes: &[u8], maximum: usize| -> io::Result<(String, OperatorReply)> {
+        while !bytes.is_empty() {
+            peer.get_ref().set_write_timeout(Some(remaining()?))?;
+            match peer.get_mut().write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
         let mut frame = Vec::new();
         loop {
             peer.get_ref().set_read_timeout(Some(remaining()?))?;
@@ -411,7 +564,7 @@ fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<boo
             if bytes.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "incomplete doctor reply",
+                    "incomplete daemon reply",
                 ));
             }
             let newline = bytes.iter().position(|byte| *byte == b'\n');
@@ -419,30 +572,34 @@ fn doctor_handshake(socket_path: &str, deadline: Instant) -> std::io::Result<boo
             if frame.len() + count >= maximum {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "doctor reply too large",
+                    "daemon reply too large",
                 ));
             }
             frame.extend_from_slice(&bytes[..count]);
             peer.consume(count + usize::from(newline.is_some()));
             if newline.is_some() {
-                return serde_json::from_slice(&frame).map_err(io::Error::from);
+                let line = String::from_utf8(frame)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply encoding"))?;
+                let reply = serde_json::from_str(&line)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon reply"))?;
+                remaining()?;
+                return Ok((line, reply));
             }
         }
     };
     let hello = b"{\"kind\":\"hello\",\"transport\":{\"minimum_compatible\":1,\"current\":1},\"application\":{\"minimum_compatible\":1,\"current\":1}}\n";
-    if !matches!(
-        exchange(hello, 64 * 1024)?,
-        DoctorReply::HelloOk {
-            transport: 1,
-            application: 1
+    let (line, reply) = match exchange(hello, 64 * 1024)? {
+        (_, OperatorReply::HelloOk { transport: 1, application: 1 }) => {
+            exchange(&payload, reply_limit)?
         }
-    ) {
-        return Ok(false);
+        refusal @ (_, OperatorReply::Refusal { .. }) => refusal,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "incompatible daemon hello")),
+    };
+    let refused = matches!(&reply, OperatorReply::Refusal { reason } if !reason.trim().is_empty());
+    if !refused && !reply.answers(request) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "daemon reply does not match request"));
     }
-    Ok(matches!(
-        exchange(b"{\"kind\":\"status\"}\n", 128 * 1024)?,
-        DoctorReply::CoordStatus { v: 1, .. }
-    ))
+    Ok(OperatorFrame { line, refused })
 }
 
 fn read_bounded_cli_json(path: &std::path::Path) -> Result<serde_json::Value, String> {

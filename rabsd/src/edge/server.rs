@@ -658,10 +658,9 @@ async fn write_frame(stream: &mut EdgeStream, line: &str) -> bool {
 }
 
 fn refusal(reason: &str, detail: &str) -> String {
-    format!(
-        "{{\"kind\":\"refusal\",\"reason\":\"{reason}\",\"detail\":\"{}\"}}",
-        detail.replace('"', "'")
-    )
+    // Details can include rejected input. A newline must stay inside the
+    // JSON string, never terminate the frame or begin a second reply.
+    serde_json::json!({"kind": "refusal", "reason": reason, "detail": detail}).to_string()
 }
 
 /// Created at the same point as begin_flight, including on a blocking worker.
