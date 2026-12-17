@@ -4385,7 +4385,13 @@ mod attempt_home_tests {
 
     #[test]
     fn captured_cargo_home_replaces_only_the_empty_attempt_binding() {
-        let root = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        // SourceReceiver requires a private staging parent; do not inherit
+        // it from the host umask.
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let storage = root.path().join("owned-output-storage");
         let shared = root.path().join("shared");
         let toolchain = root.path().join("toolchain");

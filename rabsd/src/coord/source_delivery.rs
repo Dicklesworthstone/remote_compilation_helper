@@ -1730,7 +1730,7 @@ mod tests {
 
     #[test]
     fn canonical_preparation_retains_large_source_custody_without_authorizing_worker_frames() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_util::private_tempdir();
         let source = root.path().join("source");
         let prefix = (0..7)
             .map(|index| format!("d{index}{}", "x".repeat(98)))

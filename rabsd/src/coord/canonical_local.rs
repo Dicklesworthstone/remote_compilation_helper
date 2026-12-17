@@ -5965,7 +5965,7 @@ fn consume_current_input() {
                 json!("/different-service-state"),
                 "this service state",
             ),
-            ("jobs", json!(5), "per-root job grant"),
+            ("jobs", json!(5), "execution slots"),
             ("service_socket", Value::Null, "this service state"),
             ("command", json!("run"), "inherited stdin"),
             ("command", json!("bench"), "inherited stdin"),

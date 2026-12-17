@@ -719,7 +719,7 @@ mod selected_route_tests {
 
     #[test]
     fn allocated_selected_preparation_uses_captured_sdk_and_replays_through_worker_projection() {
-        let owner = tempfile::tempdir().unwrap();
+        let owner = crate::test_util::private_tempdir();
         let root = owner.path();
         let tools = root.join("tools");
         let source = root.join("source");

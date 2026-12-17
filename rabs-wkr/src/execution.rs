@@ -976,6 +976,7 @@ mod tests {
 
     #[test]
     fn unstarted_launch_proof_binds_constructor_and_retention_failures() {
+        use std::os::unix::fs::PermissionsExt;
         let error = ExecutionTask::spawn(301, Duration::ZERO, |_| {
             panic!("a refused constructor must not run the executor")
         })
@@ -990,7 +991,12 @@ mod tests {
             "matching text and error kind are not cleanup evidence"
         );
 
-        let root = tempfile::tempdir().unwrap();
+        // Retention setup refuses a non-private root before it reads the
+        // journal; do not inherit privacy from the host umask.
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let error = ExecutionTask::spawn_for_journaled_delivery(
             302,
             Duration::from_secs(5),
