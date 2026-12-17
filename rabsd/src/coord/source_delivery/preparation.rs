@@ -741,6 +741,12 @@ mod selected_route_tests {
 
     #[test]
     fn allocated_selected_preparation_uses_captured_sdk_and_replays_through_worker_projection() {
+        if cargo::ran_in_private_tmp(
+            module_path!(),
+            "allocated_selected_preparation_uses_captured_sdk_and_replays_through_worker_projection",
+        ) {
+            return;
+        }
         let owner = crate::test_util::private_tempdir();
         let root = owner.path();
         let tools = root.join("tools");

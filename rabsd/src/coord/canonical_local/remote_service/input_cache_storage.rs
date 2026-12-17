@@ -110,6 +110,17 @@ impl InputCacheStorage {
     }
 }
 
+impl Drop for InputCacheStorage {
+    fn drop(&mut self) {
+        // flock(2) belongs to the open file description. A child forked by
+        // another thread shares it until exec closes its copy, so closing this
+        // descriptor alone can leave the cache owned after the last lease ends.
+        if let Self::Persistent { lock, .. } = self {
+            let _ = lock.unlock();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +152,28 @@ mod tests {
         reopened.verify().unwrap();
         drop(reopened);
         assert!(parent.path().join(OWNER_LOCK).is_file());
+    }
+
+    #[test]
+    fn inherited_lock_descriptor_neither_extends_nor_releases_an_owner() {
+        let parent = private();
+        let owner = InputCacheStorage::persistent(parent.path()).unwrap();
+        let InputCacheStorage::Persistent { lock, .. } = &owner else {
+            unreachable!()
+        };
+        // A forked child's copy, as held between fork and exec.
+        let inherited = lock.try_clone().unwrap();
+        drop(owner);
+        let reopened = InputCacheStorage::persistent(parent.path()).unwrap();
+        drop(inherited);
+        assert_eq!(
+            InputCacheStorage::persistent(parent.path())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        reopened.verify().unwrap();
     }
 
     #[test]
