@@ -344,7 +344,7 @@ async fn setup_single_worker(
             let local_version = get_binary_version(&local_binary).await?;
 
             // Check remote version
-            let remote_version = get_remote_version(worker).await.ok();
+            let remote_version = get_remote_version(worker).await?;
 
             // Skip if versions match
             if remote_version.as_ref() == Some(&local_version) {

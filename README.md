@@ -2394,6 +2394,19 @@ rch schema export|list
 rch completions generate|install|uninstall|status
 ```
 
+Use `rch update --fleet --dry-run` to see which enabled workers would receive
+the release. The preview checks the local configuration without contacting
+workers. If the dispatcher is already current, no worker deployment runs.
+
+With an update available, `--fleet` requires a release containing `rch-wkr`
+and a nonempty selection of compatible workers with unique IDs. For mixed
+operating systems, update the dispatcher separately and use
+`rch workers deploy-binary WORKER` from a matching host for each worker.
+If deployment fails after the dispatcher update, the command exits nonzero
+and reports the installed version, backup path and affected worker IDs.
+Some workers may already have updated. Verify the affected workers before
+retrying them individually.
+
 #### Reading the terminal dashboard
 
 Use `rch dashboard --test-mode` for one frame or `rch dashboard --dump-state`

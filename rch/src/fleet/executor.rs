@@ -552,7 +552,7 @@ impl FleetExecutor {
                 // Verify phase - run health check
                 progress.set_phase(&worker_id, DeployPhase::Verifying).await;
 
-                if let Err(e) = verify_installation(&worker_config).await {
+                if let Err(e) = verify_installation(&worker_config, REMOTE_WORKER_BINARY).await {
                     progress
                         .worker_failed(&worker_id, &format!("verify failed: {}", e))
                         .await;
@@ -1461,7 +1461,10 @@ fn platform_mismatch_skip_reason(error: &anyhow::Error) -> Option<String> {
     }
 }
 
-async fn ensure_binary_matches_worker(worker: &WorkerConfig, local_binary: &Path) -> Result<()> {
+pub(crate) async fn ensure_binary_matches_worker(
+    worker: &WorkerConfig,
+    local_binary: &Path,
+) -> Result<()> {
     let header = match read_binary_header(local_binary) {
         Ok(header) => header,
         Err(e) => {
@@ -1796,7 +1799,7 @@ fn classify_shadow_check(exit_code: i32, stdout: &str, stderr: &str) -> PostDepl
     }
 }
 
-async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
+pub(crate) async fn verify_installation(worker: &WorkerConfig, remote_path: &str) -> Result<()> {
     let ssh = SshExecutor::new(worker);
     let worker_id = worker.id.as_str();
 
@@ -1822,7 +1825,7 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     //    (+ uname/file) as the worker user. An Exec format error here marks the
     //    worker not eligible with a stable reason code — the post-deploy
     //    backstop for the pre-deploy/staged arch guards.
-    let validation_cmd = post_deploy_validation_command(REMOTE_WORKER_BINARY)?;
+    let validation_cmd = post_deploy_validation_command(remote_path)?;
     let validation = ssh
         .run_command(&validation_cmd)
         .await
@@ -1836,7 +1839,7 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     }
 
     // 2. Liveness handshake via the same EXACT path.
-    let health_cmd = post_deploy_health_command(REMOTE_WORKER_BINARY)?;
+    let health_cmd = post_deploy_health_command(remote_path)?;
     let output = ssh
         .run_command(&health_cmd)
         .await
@@ -1862,7 +1865,7 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     //    runs and speaks the daemon protocol. A version-skewed/corrupt binary
     //    that passes `--version` but cannot produce protocol JSON is marked not
     //    eligible with a stable reason code for incident/proof/admission.
-    let capabilities_cmd = post_deploy_capabilities_command(REMOTE_WORKER_BINARY)?;
+    let capabilities_cmd = post_deploy_capabilities_command(remote_path)?;
     let caps = ssh
         .run_command(&capabilities_cmd)
         .await
@@ -1878,7 +1881,7 @@ async fn verify_installation(worker: &WorkerConfig) -> Result<()> {
     // 4. Runtime-locator shadow check (bd-btvr7): verify that WKR_LOCATE_SHELL
     //    actually resolves to the newly deployed binary (or a byte-identical
     //    copy at /usr/local/bin/rch-wkr), never a stale shadowing binary.
-    let shadow_cmd = post_deploy_shadow_check_command(REMOTE_WORKER_BINARY)?;
+    let shadow_cmd = post_deploy_shadow_check_command(remote_path)?;
     let shadow = ssh
         .run_command(&shadow_cmd)
         .await

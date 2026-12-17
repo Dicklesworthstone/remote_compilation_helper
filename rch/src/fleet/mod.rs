@@ -30,7 +30,10 @@ use std::path::{Path, PathBuf};
 pub use audit::{AuditEventType, AuditLogger, DeploymentAuditEntry};
 pub use dry_run::{DryRunResult, PotentialIssue, PredictedAction, WorkerPrediction};
 pub use executor::{FleetExecutor, FleetResult};
-pub(crate) use executor::{copy_binary_via_scp, run_smoke_worker_scenarios};
+pub(crate) use executor::{
+    copy_binary_via_scp, ensure_binary_matches_worker, run_smoke_worker_scenarios,
+    verify_installation as verify_worker_installation,
+};
 pub use history::{DeploymentHistoryEntry, HistoryManager};
 pub use plan::{
     DeployOptions, DeployStep, DeploymentPlan, DeploymentStatus, DeploymentStrategy,
