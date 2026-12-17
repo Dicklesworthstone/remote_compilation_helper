@@ -221,7 +221,8 @@ pub struct CorpusStratifyReport {
 pub struct PairIterationRow {
     /// 1-based iteration number.
     pub iteration: usize,
-    /// Execution order (`"stock-first"` or `"candidate-first"`).
+    /// Execution order. The v1 token `"stock-first"` means baseline first,
+    /// including when the caller supplied an incumbent baseline.
     pub order: &'static str,
     /// Baseline (stock) wall time (ms).
     pub baseline_duration_ms: u64,
@@ -2734,16 +2735,15 @@ pub fn pair_to_json(report: &PairBenchmarkReport) -> serde_json::Value {
 /// Format [`PairBenchmarkReport`] for terminal output.
 #[must_use]
 pub fn format_pair(report: &PairBenchmarkReport) -> String {
+    let comparison = match report.arm_kind {
+        ComparisonArmKind::AaSelfNoiseFloor => "A/A stock noise check",
+        ComparisonArmKind::StockBaseline => "stock vs rabs-candidate",
+        ComparisonArmKind::LiveIncumbentRch => "caller-supplied RCH incumbent vs rabs-candidate",
+    };
     let mut lines = vec![
         format!(
-            "rabs-replay pair ({}): `{}` in {}",
-            if report.aa_mode {
-                "A/A stock noise check"
-            } else {
-                "stock vs rabs-candidate"
-            },
-            report.command,
-            report.workdir
+            "rabs-replay pair ({comparison}) `{}` in {}",
+            report.command, report.workdir
         ),
         format!(
             "  iterations: {}, divergences: {}, spread: baseline={}% candidate={}%{}",
@@ -2764,18 +2764,34 @@ pub fn format_pair(report: &PairBenchmarkReport) -> String {
             |pm| format!("{}.{:02}x", pm / 1_000, (pm % 1_000) / 10),
         );
         lines.push(format!(
-            "  p50: baseline={}ms candidate={}ms delta={:+}ms speedup={ratio}",
+            "  p50: baseline={}ms candidate={}ms delta={:+}ms baseline/candidate={ratio}",
             base.p50_ms, cand.p50_ms, report.median_delta_ms
         ));
+    }
+    if report.rabs_socket.is_some() {
+        let metrics = serde_json::from_str::<serde_json::Value>(&report.b008_report_ndjson)
+            .unwrap_or(serde_json::Value::Null);
+        let count = metrics["speculation"]["speculative_actions_observed"].as_u64();
+        lines.push(match count {
+            Some(n) => format!(
+                "  daemon-wide speculation during candidate runs (completed or cancelled) = {n}"
+            ),
+            None => "  daemon-wide speculation unavailable (incomplete status or counter evidence)"
+                .into(),
+        });
     }
     for artifact in &report.verified_artifacts {
         lines.push(format!("  verified artifact: {}", artifact.display()));
     }
     for row in &report.iterations {
+        let order = match (report.arm_kind, row.order) {
+            (ComparisonArmKind::LiveIncumbentRch, "stock-first") => "incumbent-first",
+            (_, order) => order,
+        };
         lines.push(format!(
             "  iter {} ({}): base={}ms [{}] cand={}ms [{}] diverged={}",
             row.iteration,
-            row.order,
+            order,
             row.baseline_duration_ms,
             row.baseline_outcome,
             row.candidate_duration_ms,
@@ -3438,6 +3454,7 @@ mod tests {
         assert_eq!(b008["daemon_probe_latency"]["samples"], 1);
         // All 37 recorded runs, including seven refusals, predate this arm.
         assert_eq!(b008["speculation"]["speculative_actions_observed"], 0);
+        assert!(format_pair(&report).contains("completed or cancelled) = 0"));
     }
 
     #[test]

@@ -435,21 +435,15 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
 #[cfg(unix)]
 fn check_pair_configuration(base: &std::path::Path) {
     let launch = base.canonicalize().unwrap();
-    let pair = |flags: &[&str]| {
+    let pair = |flags: &[&str], json: bool| {
         Command::new(replay_bin())
             .current_dir(&launch)
             .env("RUSTC_WRAPPER", "/ambient/wrapper")
             .env("RABS_SOCKET_PATH", "/ambient/socket")
             .env("RCH_TARGET_BASE", "targets")
             .env("LAUNCH_DIR", &launch)
-            .args([
-                "pair",
-                "--workdir",
-                "targets",
-                "--iterations",
-                "2",
-                "--json",
-            ])
+            .args(["pair", "--workdir", "targets", "--iterations", "2"])
+            .args(json.then_some("--json"))
             .args(flags)
             .args([
                 "--",
@@ -468,15 +462,24 @@ fn check_pair_configuration(base: &std::path::Path) {
             .unwrap()
     };
     fs::create_dir(launch.join("targets")).unwrap();
-    for (kind, aa) in [("aa", true), ("stock", false)] {
-        let out = pair(&[
+    for (kind, aa, heading) in [
+        ("aa", true, "A/A stock noise check"),
+        ("stock", false, "stock vs rabs-candidate"),
+        (
+            "incumbent",
+            false,
+            "caller-supplied RCH incumbent vs rabs-candidate",
+        ),
+    ] {
+        let flags = [
             "--arm-kind",
             kind,
             "--rabs-wrap",
             "/candidate/wrap",
             "--rabs-socket",
             "peer.sock",
-        ]);
+        ];
+        let out = pair(&flags, true);
         assert!(out.status.success(), "{out:?}");
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["aa_mode"], aa);
@@ -496,6 +499,19 @@ fn check_pair_configuration(base: &std::path::Path) {
             // Only a wrapped candidate prints a different stdout.
             assert_eq!(row["diverged"], !aa);
         }
+        let plain = pair(&flags, false);
+        assert!(plain.status.success(), "{plain:?}");
+        let text = String::from_utf8(plain.stdout).unwrap();
+        assert!(text.contains(heading), "{text}");
+        assert!(text.contains("baseline/candidate="), "{text}");
+        assert!(!text.contains("speedup="), "{text}");
+        assert_eq!(text.contains("daemon-wide speculation unavailable"), !aa);
+        if kind == "incumbent" {
+            assert!(text.contains("incumbent-first"), "{text}");
+            assert!(!text.contains("stock-first"), "{text}");
+            assert_eq!(report["arm_kind"], "live-incumbent-rch");
+            assert_eq!(report["iterations"][0]["order"], "stock-first");
+        }
     }
 
     for (flags, reason) in [
@@ -507,7 +523,7 @@ fn check_pair_configuration(base: &std::path::Path) {
             "nonempty path",
         ),
     ] {
-        let out = pair(flags);
+        let out = pair(flags, true);
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         assert!(out.stdout.is_empty());
         assert!(

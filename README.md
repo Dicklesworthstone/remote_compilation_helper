@@ -1078,6 +1078,18 @@ fails, a record is malformed, the daemon restarts or the window loses
 events, treat the elapsed time as an observation without reliable cache
 attribution.
 
+The terminal report shows the ratio of baseline to candidate median time.
+In an A/A comparison, that ratio measures noise. In JSON, `arm_kind`
+identifies the baseline. The v1 order token `stock-first` means the
+baseline ran first, including when you supplied an incumbent.
+
+With `--rabs-socket`, the report also counts speculative actions that
+completed or were cancelled during the candidate runs. The count covers
+the whole daemon. A refused request adds nothing, and activity between
+runs stays out of the total. If the daemon predates
+`speculation_provenance_v1` or a sample is incomplete, the report shows
+the count as unavailable. A measured zero requires complete observations.
+
 ### Worker-local Rust dependency caching
 
 RABS is the optional Asupersync-native Accelerated Build Sidecar. It is
