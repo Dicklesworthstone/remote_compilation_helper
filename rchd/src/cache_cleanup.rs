@@ -3,7 +3,7 @@
 //! Periodically cleans up old project caches on workers to prevent disk exhaustion.
 //! Respects worker busy state and configurable thresholds.
 
-#![allow(dead_code)] // Scaffold code - will be wired into main.rs
+#![allow(dead_code)] // Manual cleanup and status accessors currently have only test callers.
 
 use crate::config::CacheCleanupConfig;
 use crate::workers::{WorkerPool, WorkerState, staging_gc_base};

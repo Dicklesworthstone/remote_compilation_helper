@@ -322,7 +322,7 @@ pub struct CacheCleanupConfig {
     #[serde(default = "default_cleanup_enabled")]
     pub enabled: bool,
 
-    /// Scheduled cleanup interval in seconds. Earlier age-only sweeps check
+    /// Scheduled cleanup interval in seconds. Earlier pressure sweeps check
     /// fresh build-disk pressure at most once per minute, with a five-minute
     /// per-worker retry delay, while retaining the normal idle requirement.
     #[serde(default = "default_cleanup_interval")]
@@ -334,11 +334,12 @@ pub struct CacheCleanupConfig {
 
     /// Minimum free disk space in GB to maintain.
     /// Scheduled cleanup is more aggressive below this threshold. Early
-    /// age-only cleanup starts at the largest of this value, the live
-    /// scheduler warning floor (25 GiB) and the free space an unmeasured
-    /// `cargo test` admission needs (`[selection] min_free_gb` plus its cold
-    /// growth budget: 40 GiB by default), so it runs before the worker starts
-    /// refusing test jobs. It never widens young-cache eviction.
+    /// cleanup starts at the largest of this value, the scheduler warning
+    /// floor (25 GiB) and the free space an unmeasured `cargo test` needs
+    /// (`[selection] min_free_gb` plus cold growth, 40 GiB by default).
+    /// Source caches keep their age threshold. If space is still short,
+    /// the daemon evicts staging target stores idle for at least an hour,
+    /// oldest first, stopping as soon as free space reaches the trigger.
     #[serde(default = "default_min_free_gb")]
     pub min_free_gb: u64,
 
