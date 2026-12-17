@@ -6403,10 +6403,10 @@ async fn handle_release_worker_from(
                 "Invalidated cached worker disk capacity after prelaunch RCH-E330 admission refusal"
             );
             // The worker's ledger refused what this daemon's sample and own
-            // reservations funded. Other dispatchers' live reservations there,
-            // which no capacity probe reports, hold at least the difference;
-            // without charging it, a fresh sample sends the next build of this
-            // size to the same refusal after another full source sync. Only
+            // reservations funded. Another dispatcher may have reserved space
+            // since the probe, or the worker may predate reservation reporting.
+            // Hold the inferred difference to avoid another full source sync
+            // followed by the same refusal on a raw capacity sample. Only
             // the client's confirmation that the command never started makes
             // this a ledger refusal. The worker's reason is not reported, so a
             // rare pre-launch monitor failure is held the same way.
@@ -24506,12 +24506,9 @@ mod tests {
         assert!(worker.disk_capacity_observation().await.is_some());
     }
 
-    /// A worker's disk ledger also holds other dispatchers' live budgets, and
-    /// no capacity probe reports them. Once the worker refuses before launch a
-    /// build this daemon's sample funded (RCH-E330), admission charges the
-    /// inferred shortfall against later samples until the hold expires: a
-    /// build of the refused size no longer syncs to the same refusal, a
-    /// smaller one still fits, and the measured sample stays unchanged.
+    /// A live worker ledger can prevent the first dispatch. With legacy
+    /// probes a prelaunch refusal (RCH-E330) establishes a temporary hold.
+    /// A smaller request can still fit and the raw sample stays unchanged.
     #[tokio::test]
     async fn prelaunch_e330_holds_unseen_worker_disk_reservations_until_expiry() {
         use crate::disk_pressure::{
@@ -24575,6 +24572,40 @@ mod tests {
                 required_gib,
             })
         };
+
+        // The worker already holds 46 GiB for other dispatchers. No local
+        // history or failed build should be necessary to avoid this upload.
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let mut live = caps.clone();
+        live.build_disk_reservations_v1 = vec![rch_common::types::BuildDiskReservation {
+            free_bytes: 75 * GIB,
+            reserved_bytes: 46 * GIB,
+            floor_bytes: 10 * GIB,
+        }];
+        worker.set_capabilities(live).await;
+        for (growth, expected) in [(20, short(76)), (19, None)] {
+            assert_eq!(
+                ctx.worker_selector
+                    .disk_headroom_failure(&worker, "w-held", &request(growth))
+                    .await,
+                expected
+            );
+        }
+        let refused = handle_select_worker(&ctx, request(20), false, None)
+            .await
+            .unwrap();
+        assert!(refused.worker.is_none());
+        assert!(ctx.history.active_builds().is_empty());
+        assert_eq!(worker.used_slots(), 0);
+
+        // The same raw capacity from an older worker has no ledger evidence.
+        worker.set_capabilities(caps.clone()).await;
+        assert_eq!(
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-held", &request(20))
+                .await,
+            None
+        );
 
         // This daemon's own build stays live, with a larger floor, while the
         // worker refuses the next one.

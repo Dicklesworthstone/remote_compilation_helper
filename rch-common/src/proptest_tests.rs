@@ -563,6 +563,7 @@ mod tests {
 
     mod json_roundtrip {
         use super::*;
+        use crate::types::BuildDiskReservation;
         use crate::{
             CircuitState, CommandPriority, RequiredRuntime, WorkerCapabilities, WorkerConfig,
             WorkerId, WorkerStatus,
@@ -638,6 +639,7 @@ mod tests {
                     proptest::option::of("[a-z_]{3,64}"),
                     proptest::option::of(1i64..4_102_444_800_000i64),
                 ),
+                proptest::collection::vec(any::<[u64; 3]>(), 0..4),
             )
                 .prop_map(
                     |(
@@ -654,6 +656,7 @@ mod tests {
                             disk_total_gb,
                         ),
                         (projects_root_ok, projects_root_issue, projects_root_checked_at_unix_ms),
+                        reservations,
                     )| {
                         WorkerCapabilities {
                             rustc_version,
@@ -680,6 +683,16 @@ mod tests {
                             disk_total_gb,
                             build_disk_free_gb: disk_free_gb,
                             build_disk_total_gb: disk_total_gb,
+                            build_disk_reservations_v1: reservations
+                                .into_iter()
+                                .map(|[free_bytes, reserved_bytes, floor_bytes]| {
+                                    BuildDiskReservation {
+                                        free_bytes,
+                                        reserved_bytes,
+                                        floor_bytes,
+                                    }
+                                })
+                                .collect(),
                             staging_disk: None,
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
@@ -740,18 +753,16 @@ mod tests {
             Ok(())
         }
 
-        /// Helper for types that don't implement PartialEq - just verify no panic.
-        fn assert_json_roundtrip_no_eq<T>(value: &T) -> Result<(), TestCaseError>
+        /// Return the decoded value so callers can compare individual fields.
+        fn assert_json_roundtrip_no_eq<T>(value: &T) -> Result<T, TestCaseError>
         where
             T: Serialize + for<'de> Deserialize<'de> + std::fmt::Debug,
         {
             let json = serde_json::to_string(value)
                 .map_err(|e| TestCaseError::fail(format!("Serialization failed: {}", e)))?;
 
-            let _deserialized: T = serde_json::from_str(&json)
-                .map_err(|e| TestCaseError::fail(format!("Deserialization failed: {}", e)))?;
-
-            Ok(())
+            serde_json::from_str(&json)
+                .map_err(|e| TestCaseError::fail(format!("Deserialization failed: {}", e)))
         }
 
         // ---- Proptest roundtrip tests ----
@@ -798,7 +809,8 @@ mod tests {
             #[test]
             fn roundtrip_worker_capabilities(caps in arb_worker_capabilities()) {
                 info!(target: "proptest::json", "Testing WorkerCapabilities roundtrip");
-                assert_json_roundtrip_no_eq(&caps)?;
+                let decoded = assert_json_roundtrip_no_eq(&caps)?;
+                prop_assert_eq!(decoded.build_disk_reservations_v1, caps.build_disk_reservations_v1);
             }
 
             /// WorkerConfig JSON roundtrip.

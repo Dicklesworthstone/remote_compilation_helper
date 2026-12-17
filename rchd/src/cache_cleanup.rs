@@ -1525,7 +1525,7 @@ mod tests {
                     capacity: worker.disk_capacity_observation().await,
                     warm_policy: None,
                 };
-                match admission.check_after_completion(worker_id.as_str(), 0, None) {
+                match admission.check_after_completion(worker_id.as_str(), 0, 0, None) {
                     Err(DiskHeadroomRejection::Insufficient { .. }) => {
                         refused += 1;
                         assert_eq!(

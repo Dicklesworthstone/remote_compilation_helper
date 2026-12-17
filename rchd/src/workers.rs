@@ -1151,9 +1151,9 @@ pub(crate) struct WorkerSlotAdmission {
 pub(crate) const FOREIGN_DISK_HOLD_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// A worker refused a build at prelaunch although this daemon's capacity
-/// sample and reservations said it fit. The worker's own ledger also holds the
-/// live reservations of other dispatchers, which no capacity probe reports;
-/// they take at least `withheld_gib` of the sampled free space.
+/// sample and reservations said it fit. The probe may predate a competing
+/// launch or lack a ledger snapshot. Retain the inferred shortfall as an
+/// independent admission constraint until it expires.
 #[derive(Debug, Clone, Copy)]
 struct ForeignDiskHold {
     withheld_gib: u64,

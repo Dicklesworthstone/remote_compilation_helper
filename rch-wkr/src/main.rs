@@ -1665,7 +1665,8 @@ async fn probe_capabilities(
         capabilities.load_avg_5 = Some(load5);
         capabilities.load_avg_15 = Some(load15);
     }
-    let disk = probe_disk_space();
+    let (canonical_root, alias_root) = resolved_topology_roots();
+    let disk = probe_disk_space(&canonical_root, &alias_root);
     if let Some((free_gb, total_gb)) = disk.tightest {
         capabilities.disk_free_gb = Some(free_gb);
         capabilities.disk_total_gb = Some(total_gb);
@@ -1688,7 +1689,26 @@ async fn probe_capabilities(
         capabilities.staging_disk = Some(staging);
     }
 
-    let (canonical_root, alias_root) = resolved_topology_roots();
+    #[cfg(unix)]
+    if capabilities.measured_build_disk_gb().is_some() {
+        let mut roots: Vec<_> = [&canonical_root, &alias_root]
+            .into_iter()
+            .filter(|root| root.is_dir())
+            .cloned()
+            .collect();
+        if let Some(root) = staging_root
+            && let Some(directory) = staging_probe_directory(std::path::Path::new(root))
+        {
+            roots.push(directory);
+        }
+        match disk_supervisor::probe_build_disk_reservations(&roots) {
+            Ok(rows) => capabilities.build_disk_reservations_v1 = rows,
+            Err(error) => capabilities
+                .probe_warnings
+                .push(format!("build disk reservations unavailable: {error}")),
+        }
+    }
+
     let (topology_ok, topology_issue) = probe_projects_topology(&canonical_root, &alias_root);
     capabilities.projects_root_ok = Some(topology_ok);
     let topology = rch_common::SourceTopology::from_policy(
@@ -3813,13 +3833,9 @@ fn probe_load_average() -> Option<(f64, f64, f64)> {
 /// size "how many concurrent builds fit?". Otherwise a nearly empty 16 GB
 /// tmpfs whose free ratio sits just below a roomy data disk's derates a worker
 /// with terabytes free to zero slots.
-fn probe_disk_space() -> DiskSamples {
+fn probe_disk_space(canonical: &std::path::Path, alias: &std::path::Path) -> DiskSamples {
     use std::path::Path;
-    let (canonical, alias) = resolved_topology_roots();
-    let build_samples = [
-        probe_disk_space_for(canonical.as_path()),
-        probe_disk_space_for(alias.as_path()),
-    ];
+    let build_samples = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
     summarize_disk_samples(&build_samples, probe_disk_space_for(Path::new("/tmp")))
 }
 

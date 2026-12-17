@@ -11,6 +11,8 @@ use std::ffi::OsString;
 #[cfg(unix)]
 mod ledger;
 #[cfg(unix)]
+pub(super) use ledger::probe_build_disk_reservations;
+#[cfg(unix)]
 mod scan;
 
 const EXIT_BUDGET: i32 = 120;

@@ -1498,6 +1498,19 @@ fn valid_build_disk_gb(free: Option<f64>, total: Option<f64>) -> Option<(f64, f6
         .then_some((free, total))
 }
 
+/// One build filesystem in a live worker ledger snapshot. Each filesystem
+/// must independently fund the request. No paths or process IDs cross the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildDiskReservation {
+    /// Available bytes for the worker account, before reservation charges.
+    pub free_bytes: u64,
+    /// Combined growth budgets of live groups on this filesystem.
+    pub reserved_bytes: u64,
+    /// Largest free-space floor required by any of those groups.
+    pub floor_bytes: u64,
+}
+
 /// Runtime capabilities detected on a worker.
 ///
 /// These are probed during health checks and cached for routing decisions.
@@ -1624,6 +1637,10 @@ pub struct WorkerCapabilities {
     /// Total size in GB of the mount reported in `build_disk_free_gb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_disk_total_gb: Option<f64>,
+    /// One row per distinct build or staging filesystem with live reservations.
+    /// Older workers and unavailable snapshots omit this advisory constraint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_disk_reservations_v1: Vec<BuildDiskReservation>,
     /// Exact staging-root evidence when the dispatcher configures a worker
     /// override. Canonical projects and temporary storage retain their own
     /// measurements; they may live on different filesystems.
@@ -5762,6 +5779,27 @@ retry_max = 2
         assert!(!parsed.has_rust());
         assert!(!parsed.has_bun());
         assert!(!parsed.has_node());
+    }
+
+    #[test]
+    fn build_disk_reservations_are_additive_and_leave_raw_capacity_intact() {
+        let mut wire = serde_json::json!({
+            "build_disk_free_gb": 42.0,
+            "build_disk_total_gb": 100.0,
+        });
+        let old: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert!(old.build_disk_reservations_v1.is_empty());
+        assert_eq!(serde_json::to_value(&old).unwrap(), wire);
+        wire["build_disk_reservations_v1"] = serde_json::json!([{
+            "free_bytes": 45097156608u64, "reserved_bytes": 16106127360u64, "floor_bytes": 10737418240u64,
+        }]);
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(current.measured_build_disk_gb(), Some((42.0, 100.0)));
+        assert_eq!(
+            current.build_disk_reservations_v1[0].reserved_bytes,
+            15 * BuildDiskBudget::GIB
+        );
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }
 
     #[test]

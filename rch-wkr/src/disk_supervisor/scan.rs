@@ -427,7 +427,7 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn filesystem_sample(paths: &[PathBuf]) -> Result<BTreeMap<u64, u64>> {
+pub(super) fn filesystem_sample(paths: &[PathBuf]) -> Result<BTreeMap<u64, u64>> {
     let mut samples = BTreeMap::<u64, u64>::new();
     for (index, path) in paths.iter().enumerate() {
         // One open directory binds the device and unprivileged available blocks.

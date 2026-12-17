@@ -416,6 +416,11 @@ larger of their two floors is 8 GiB. The worker needs 55 GiB available to
 admit both. A different filesystem with room to spare cannot cover the
 shortfall. Waiting for the first reservation to end can be enough.
 
+On Unix, a current worker can report these reservations to the daemon before
+source upload. The daemon can then choose a different worker or queue the
+request. New reservations can arrive during upload, so the worker checks
+again at launch. Older workers still support the daemon's local accounting.
+
 `RCH-E330` can describe either an admission refusal or a limit reached
 during execution. To consider another worker after a disk refusal, RCH
 requires evidence that the command never started and that disk growth was
@@ -2628,12 +2633,13 @@ Smaller CPU-slot estimates and cache affinity cannot bypass it. Older daemons
 reject the distinct budgeted selection endpoint rather than ignoring the
 requirement.
 
-This is admission accounting for the worker's reported canonical/alias build
-roots, not a filesystem quota or a measurement of arbitrary custom target
-mounts. Other dispatchers, undeclared jobs, and external writes are outside its
-accounting. The full budget stays reserved even after a disk sample reflects
-some of the build's output, so admission deliberately errs toward leaving extra
-space. The default is `0`, retaining ordinary disk-pressure admission.
+On Unix, the daemon also checks live reservations from other dispatchers
+using the same worker account when the probe supplies them. The check covers
+reported project and staging filesystems. It cannot predict external writes
+or growth on arbitrary custom target mounts. The full budget stays reserved
+even after a disk sample reflects some of the build's output. The default
+of `0` leaves the automatic [build disk budget](docs/runbooks/build-disk-budgets.md)
+in effect for recognized commands.
 
 The daemon also learns disk allocation for each project and exact command,
 with separate compilation families and narrow/workspace scopes. Valid worker

@@ -6,6 +6,7 @@
 //! different verified boot can retire a record; age never grants authority.
 
 use super::{Failure, Result};
+use rch_common::types::BuildDiskReservation;
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -246,6 +247,10 @@ pub(super) struct Registry {
 
 impl Registry {
     pub(super) fn open(lock_timeout: Duration) -> Result<Self> {
+        Self::at(Self::root_path(), lock_timeout)
+    }
+
+    fn root_path() -> PathBuf {
         // Debug builds only: an integration test gives its own worker
         // processes a private registry, so live jobs of the same user (the
         // build running the test among them) cannot hold the CPU pool it
@@ -254,15 +259,12 @@ impl Registry {
         if let Some(root) =
             std::env::var_os(rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY)
         {
-            return Self::at(PathBuf::from(root), lock_timeout);
+            return PathBuf::from(root);
         }
-        Self::at(
-            PathBuf::from(format!(
-                "/var/tmp/rch-build-disk-{}",
-                rustix::process::getuid().as_raw()
-            )),
-            lock_timeout,
-        )
+        PathBuf::from(format!(
+            "/var/tmp/rch-build-disk-{}",
+            rustix::process::getuid().as_raw()
+        ))
     }
 
     fn at(root: PathBuf, lock_timeout: Duration) -> Result<Self> {
@@ -272,8 +274,16 @@ impl Registry {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
-        let named = rustix::fs::statat(rustix::fs::CWD, &root, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
+        Self::existing(root, lock_timeout)?
+            .ok_or_else(|| Failure::unavailable("worker accounting directory disappeared"))
+    }
+
+    fn existing(root: PathBuf, lock_timeout: Duration) -> Result<Option<Self>> {
+        let named = match rustix::fs::statat(rustix::fs::CWD, &root, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(named) => named,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         private_directory(&named)?;
         let descriptor = rustix::fs::open(
             &root,
@@ -293,7 +303,7 @@ impl Registry {
             lock_timeout,
         };
         registry.check()?;
-        Ok(registry)
+        Ok(Some(registry))
     }
 
     fn check(&self) -> Result<()> {
@@ -529,12 +539,7 @@ impl Registry {
         let (mut free, mut sampled_at) = sample()?;
         verify_devices(&free, &reservation.devices)?;
         if records.len() >= MAX_RESERVATIONS || !fits(&records, reservation, &free) {
-            let groups = census(heartbeat)?
-                .values()
-                .filter(|record| record.is_alive())
-                .map(|record| u64::from(record.group))
-                .collect();
-            records.retain(|entry| entry.alive(&reservation.boot, &groups));
+            retain_live(&mut records, &reservation.boot, &census(heartbeat)?);
             (free, sampled_at) = sample()?;
             verify_devices(&free, &reservation.devices)?;
         }
@@ -570,6 +575,61 @@ impl Registry {
     }
 }
 
+/// Advisory only. Never create a registry, contend with an admission lock,
+/// or publish the census. The supervisor still admits under its own lock.
+pub(crate) fn probe_build_disk_reservations(
+    paths: &[PathBuf],
+) -> Result<Vec<BuildDiskReservation>> {
+    probe_at(
+        Registry::root_path(),
+        paths,
+        Instant::now() + Duration::from_millis(250),
+    )
+}
+
+fn probe_at(
+    root: PathBuf,
+    paths: &[PathBuf],
+    deadline: Instant,
+) -> Result<Vec<BuildDiskReservation>> {
+    let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
+        return Ok(Vec::new());
+    };
+    let (mut entries, previous) = registry.read()?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut heartbeat = || {
+        if Instant::now() >= deadline {
+            return Err(Failure::unavailable("worker disk ledger probe deadline"));
+        }
+        Ok(())
+    };
+    heartbeat()?;
+    let boot = boot_identity()?;
+    retain_live(&mut entries, &boot, &process_snapshot(&mut heartbeat)?);
+    heartbeat()?;
+    let free = super::scan::filesystem_sample(paths)?;
+    // Admission atomically replaces the ledger. Discard an observation that
+    // raced a writer rather than combining two different snapshots.
+    registry.check_ledger(previous.as_ref())?;
+    heartbeat()?;
+    Ok(reservation_rows(&entries, free))
+}
+
+fn reservation_rows(entries: &[Entry], free: Samples) -> Vec<BuildDiskReservation> {
+    free.into_iter()
+        .filter_map(|(device, free_bytes)| {
+            let (floor_bytes, reserved) = reserved_on_device(entries, device);
+            (reserved > 0).then(|| BuildDiskReservation {
+                free_bytes,
+                reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
+                floor_bytes,
+            })
+        })
+        .collect()
+}
+
 fn verify_devices(samples: &Samples, devices: &BTreeSet<u64>) -> Result<()> {
     if samples.keys().copied().collect::<BTreeSet<_>>() != *devices {
         return Err(Failure::unavailable("filesystem changed before admission"));
@@ -577,9 +637,18 @@ fn verify_devices(samples: &Samples, devices: &BTreeSet<u64>) -> Result<()> {
     Ok(())
 }
 
-fn required_on_device(records: &[Entry], reservation: &Reservation, device: u64) -> (u64, u128) {
-    let mut floor = reservation.floor;
-    let mut budgets = u128::from(reservation.budget);
+fn retain_live(records: &mut Vec<Entry>, boot: &str, snapshot: &Snapshot) {
+    let groups = snapshot
+        .values()
+        .filter(|record| record.is_alive())
+        .map(|record| u64::from(record.group))
+        .collect();
+    records.retain(|entry| entry.alive(boot, &groups));
+}
+
+fn reserved_on_device(records: &[Entry], device: u64) -> (u64, u128) {
+    let mut floor = 0;
+    let mut budgets = 0;
     for entry in records
         .iter()
         .filter(|entry| entry.devices.contains(&device))
@@ -587,7 +656,16 @@ fn required_on_device(records: &[Entry], reservation: &Reservation, device: u64)
         floor = floor.max(entry.floor);
         budgets += u128::from(entry.budget);
     }
-    (floor, u128::from(floor) + budgets)
+    (floor, budgets)
+}
+
+fn required_on_device(records: &[Entry], reservation: &Reservation, device: u64) -> (u64, u128) {
+    let (floor, budgets) = reserved_on_device(records, device);
+    let floor = floor.max(reservation.floor);
+    (
+        floor,
+        u128::from(floor) + budgets + u128::from(reservation.budget),
+    )
 }
 
 fn fits(records: &[Entry], reservation: &Reservation, free: &Samples) -> bool {
@@ -1204,6 +1282,68 @@ mod tests {
             .iter()
             .map(|group| (*group, record(*group, 'S')))
             .collect()
+    }
+
+    #[test]
+    fn disk_reservation_probe_never_creates_or_repairs_accounting_state() {
+        let fixture = Fixture::new();
+        let missing = fixture.root.join("absent");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(probe_at(missing.clone(), &[], deadline).unwrap().is_empty());
+        assert!(!missing.exists());
+        let root = &fixture.registry.root;
+        assert!(probe_at(root.clone(), &[], deadline).unwrap().is_empty());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+        fixture.write_bytes(b"corrupt");
+        assert!(probe_at(root.clone(), &[], deadline).is_err());
+        assert_eq!(fixture.bytes(), b"corrupt");
+        let before = fixture.write_entries(vec![Entry::from(&request(GIB, 0, &[7]))]);
+        let error = probe_at(root.clone(), &[], Instant::now()).unwrap_err();
+        assert!(error.detail.contains("deadline"));
+        assert_eq!(fixture.bytes(), before);
+        assert!(!root.join("lock").exists());
+    }
+
+    #[test]
+    fn disk_reservation_probe_counts_live_groups_once_per_involved_device() {
+        let mut both = Entry::from(&request(5 * GIB, 9 * GIB, &[1, 2]));
+        both.devices.push(1);
+        let mut second = Entry::from(&request(3 * GIB, 13 * GIB, &[2]));
+        second.group = 501;
+        let mut dead = both.clone();
+        dead.group = 502;
+        let mut zombie = both.clone();
+        zombie.group = 503;
+        let mut rebooted = both.clone();
+        rebooted.boot = OTHER_BOOT.to_owned();
+        let mut entries = vec![both, second, dead, zombie, rebooted];
+        let mut snapshot = census(&[500, 501]);
+        snapshot.insert(503, record(503, 'Z'));
+        retain_live(&mut entries, BOOT, &snapshot);
+        assert_eq!(
+            reservation_rows(
+                &entries,
+                Samples::from([(1, 60 * GIB), (2, 50 * GIB), (3, GIB)])
+            ),
+            [
+                BuildDiskReservation {
+                    free_bytes: 60 * GIB,
+                    reserved_bytes: 5 * GIB,
+                    floor_bytes: 9 * GIB
+                },
+                BuildDiskReservation {
+                    free_bytes: 50 * GIB,
+                    reserved_bytes: 8 * GIB,
+                    floor_bytes: 13 * GIB
+                },
+            ]
+        );
+        let huge = Entry::from(&request(i64::MAX as u64, 0, &[1]));
+        let rows = reservation_rows(
+            &[huge.clone(), huge.clone(), huge],
+            Samples::from([(1, GIB)]),
+        );
+        assert_eq!(rows[0].reserved_bytes, u64::MAX);
     }
 
     #[test]

@@ -181,6 +181,9 @@ pub struct DiskCapacityObservation {
     /// Only admission charges it; footprint learning and pressure use the
     /// measured `free_gib`.
     withheld_gib: u64,
+    /// Advisory per-filesystem limits from the same probe and endpoint.
+    /// Includes this daemon's running jobs as well as other dispatchers'.
+    ledger: Vec<rch_common::types::BuildDiskReservation>,
 }
 
 impl DiskCapacityObservation {
@@ -208,6 +211,7 @@ impl DiskCapacityObservation {
             transport_generation,
             current_transport_generation,
             withheld_gib: 0,
+            ledger: capabilities.build_disk_reservations_v1.clone(),
         })
     }
 
@@ -236,6 +240,13 @@ impl DiskCapacityObservation {
 
     pub(crate) fn observed_at(&self) -> Instant {
         self.observed_at
+    }
+
+    fn admission_free_gib(&self) -> u64 {
+        self.ledger
+            .iter()
+            .map(|row| row.free_bytes / rch_common::BuildDiskBudget::GIB)
+            .fold(self.free_gib, u64::min)
     }
 
     #[cfg(test)]
@@ -333,7 +344,7 @@ impl DiskHeadroomAdmission {
         worker_id: &str,
         reserved_gib: u64,
     ) -> Result<(), DiskHeadroomRejection> {
-        self.check_after_completion(worker_id, reserved_gib, None)
+        self.check_after_completion(worker_id, reserved_gib, 0, None)
     }
 
     /// Whether this worker's last sample, whatever its age, generation or
@@ -348,7 +359,7 @@ impl DiskHeadroomAdmission {
             .is_some_and(|sample| {
                 u64::from(self.requested_gib)
                     .checked_add(self.floor_gib)
-                    .is_some_and(|required| required <= sample.free_gib)
+                    .is_some_and(|required| required <= sample.admission_free_gib())
             })
     }
 
@@ -357,16 +368,20 @@ impl DiskHeadroomAdmission {
     pub(crate) fn charges_held_reservations(&self) -> bool {
         self.capacity
             .as_ref()
-            .is_some_and(|sample| sample.withheld_gib > 0)
+            .is_some_and(|sample| sample.withheld_gib > 0 || !sample.ledger.is_empty())
     }
 
     /// This request against the measured sample alone. Room held for other
     /// dispatchers expires, as this daemon's own reservations retire.
     pub(crate) fn without_held_reservations(&self) -> Self {
-        Self {
-            capacity: self.capacity.clone().map(|sample| sample.withholding(0)),
-            ..self.clone()
+        let mut alone = self.clone();
+        if let Some(sample) = &mut alone.capacity {
+            // A smaller device remains small even after every owner leaves.
+            sample.free_gib = sample.admission_free_gib();
+            sample.withheld_gib = 0;
+            sample.ledger.clear();
         }
+        alone
     }
 
     /// Releasing a budget does not imply its bytes became free. A new probe
@@ -376,6 +391,7 @@ impl DiskHeadroomAdmission {
         &self,
         worker_id: &str,
         reserved_gib: u64,
+        pending_gib: u64,
         capacity_after: Option<Instant>,
     ) -> Result<(), DiskHeadroomRejection> {
         if self.warm_policy.is_some_and(|policy| {
@@ -405,11 +421,29 @@ impl DiskHeadroomAdmission {
             .checked_add(u64::from(self.requested_gib))
             .and_then(|required| required.checked_add(self.floor_gib))
             .and_then(|required| required.checked_add(capacity.withheld_gib));
-        if required_gib.is_none_or(|required| required > capacity.free_gib) {
+        let free_gib = capacity.admission_free_gib();
+        if required_gib.is_none_or(|required| required > free_gib) {
             return Err(DiskHeadroomRejection::Insufficient {
-                free_gib: capacity.free_gib,
+                free_gib,
                 required_gib: required_gib.unwrap_or(u64::MAX),
             });
+        }
+        // The worker has no dispatcher IDs. Its live total can already include
+        // executing owners and the inferred hold above. Enforce both limits
+        // independently, adding only unpublished local growth to the ledger.
+        // Compare bytes before rounding so fractional budgets can fit exactly.
+        let gib = u128::from(rch_common::BuildDiskBudget::GIB);
+        for row in &capacity.ledger {
+            let floor = u128::from(row.floor_bytes).max(u128::from(self.floor_gib) * gib);
+            let required = u128::from(row.reserved_bytes)
+                + (u128::from(pending_gib) + u128::from(self.requested_gib)) * gib
+                + floor;
+            if required > u128::from(row.free_bytes) {
+                return Err(DiskHeadroomRejection::Insufficient {
+                    free_gib: row.free_bytes / rch_common::BuildDiskBudget::GIB,
+                    required_gib: u64::try_from(required.div_ceil(gib)).unwrap_or(u64::MAX),
+                });
+            }
         }
         Ok(())
     }
@@ -1516,6 +1550,64 @@ mod tests {
     use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
 
     #[test]
+    fn disk_reservations_bound_each_filesystem_without_inflating_pressure_or_stacking_holds() {
+        use rch_common::types::BuildDiskReservation;
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let mut sample =
+            DiskCapacityObservation::fixture("worker", 42.0, Duration::ZERO).withholding(12);
+        sample.ledger = vec![
+            BuildDiskReservation {
+                free_bytes: 42 * GIB,
+                reserved_bytes: 12 * GIB,
+                floor_bytes: 4 * GIB,
+            },
+            BuildDiskReservation {
+                free_bytes: 60 * GIB + 1,
+                reserved_bytes: 25 * GIB + 1,
+                floor_bytes: 15 * GIB,
+            },
+        ];
+        let request = |sample: &DiskCapacityObservation| DiskHeadroomAdmission {
+            requested_gib: 20,
+            floor_gib: 10,
+            capacity: Some(sample.clone()),
+            warm_policy: None,
+        };
+        // Both devices fit exactly. Only the larger of the two floors applies
+        // on each, and the previous refusal may describe the same 12 GiB.
+        assert_eq!(request(&sample).check("worker", 0), Ok(()));
+        sample.ledger[1].free_bytes -= 1;
+        assert_eq!(
+            request(&sample).check("worker", 0),
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 60,
+                required_gib: 61
+            })
+        );
+        assert_eq!(sample.current_free_gib("worker"), Some(42));
+        let disk = request(&sample);
+        assert!(disk.charges_held_reservations());
+        assert!(disk.without_held_reservations().check("worker", 0).is_ok());
+        sample.ledger[1].free_bytes = 30 * GIB - 1;
+        let small = request(&sample);
+        assert!(!small.last_sample_fits_alone("worker"));
+        assert!(
+            small
+                .without_held_reservations()
+                .check("worker", 0)
+                .is_err()
+        );
+        sample.ledger[1].free_bytes = u64::MAX;
+        sample.ledger[1].reserved_bytes = u64::MAX;
+        assert!(request(&sample).check("worker", 0).is_err());
+        sample.ledger.clear();
+        assert!(request(&sample).check("worker", 0).is_ok());
+        // A legacy probe must still charge the inferred hold in full.
+        assert!(request(&sample).check("worker", 1).is_err());
+    }
+
+    #[test]
     fn disk_budget_completion_requires_strictly_newer_probe_start() {
         let sample = DiskCapacityObservation::fixture("worker", 100.0, Duration::ZERO);
         let observed_at = sample.observed_at;
@@ -1527,17 +1619,22 @@ mod tests {
         };
         for cutoff in [observed_at, observed_at + Duration::from_nanos(1)] {
             assert_eq!(
-                disk.check_after_completion("worker", 0, Some(cutoff)),
+                disk.check_after_completion("worker", 0, 0, Some(cutoff)),
                 Err(DiskHeadroomRejection::Stale)
             );
         }
         assert!(
-            disk.check_after_completion("worker", 0, Some(observed_at - Duration::from_nanos(1)),)
-                .is_ok()
+            disk.check_after_completion(
+                "worker",
+                0,
+                0,
+                Some(observed_at - Duration::from_nanos(1)),
+            )
+            .is_ok()
         );
         assert!(
             DiskHeadroomAdmission::default()
-                .check_after_completion("worker", u64::MAX, Some(observed_at))
+                .check_after_completion("worker", u64::MAX, 0, Some(observed_at))
                 .is_ok()
         );
     }

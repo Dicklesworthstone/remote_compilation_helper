@@ -360,6 +360,11 @@ pub struct ActiveBuildState {
     /// Worker free-space floor admitted for this owner, retained across restart.
     #[serde(default)]
     pub disk_floor_gib: u64,
+    /// First transition out of source sync. A probe that started earlier
+    /// cannot safely assume this owner is represented in the worker ledger.
+    /// Restarts discard samples and this process-local timing together.
+    #[serde(skip)]
+    disk_launch_reported_at: Option<Instant>,
     /// A conditional warm allowance is part of durable ownership. Recovery
     /// must re-emit the same proof, never turn it into an unconditional budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -794,6 +799,7 @@ impl BuildHistory {
             disk_shared: false,
             location,
             heartbeat_phase: BuildHeartbeatPhase::SyncUp,
+            disk_launch_reported_at: None,
             heartbeat_detail: Some("build_started".to_string()),
             heartbeat_counter: 0,
             heartbeat_percent: None,
@@ -989,6 +995,7 @@ impl BuildHistory {
             disk_shared: false,
             location,
             heartbeat_phase: BuildHeartbeatPhase::SyncUp,
+            disk_launch_reported_at: None,
             heartbeat_detail: Some("build_started".to_string()),
             heartbeat_counter: 0,
             heartbeat_percent: None,
@@ -1615,7 +1622,7 @@ impl BuildHistory {
                     }))
                     && disk
                         .without_held_reservations()
-                        .check_after_completion(worker_id, 0, None)
+                        .check_after_completion(worker_id, 0, 0, None)
                         .is_ok() =>
             {
                 // The real check already validated the completion cutoff. Use
@@ -1651,18 +1658,35 @@ impl BuildHistory {
             .disk_budget_completed_at
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let floor_gib = active
+        let mut floor_gib = disk.floor_gib;
+        let mut reserved_gib = 0u64;
+        let mut pending_gib = 0u64;
+        for state in active
             .values()
             .filter(|state| state.location == BuildLocation::Remote && state.worker_id == worker_id)
-            .map(|state| state.disk_floor_gib)
-            .fold(disk.floor_gib, u64::max);
+        {
+            floor_gib = floor_gib.max(state.disk_floor_gib);
+            let growth = active_disk_reservation_gib(state);
+            reserved_gib = reserved_gib.saturating_add(growth);
+            if !state.remote_command_started()
+                || disk.capacity.as_ref().is_some_and(|sample| {
+                    state
+                        .disk_launch_reported_at
+                        .unwrap_or(state.started_at_mono)
+                        >= sample.observed_at()
+                })
+            {
+                pending_gib = pending_gib.saturating_add(growth);
+            }
+        }
         let disk = DiskHeadroomAdmission {
             floor_gib,
             ..disk.clone()
         };
         disk.check_after_completion(
             worker_id,
-            reserved_disk_headroom(active, worker_id),
+            reserved_gib,
+            pending_gib,
             completed.get(worker_id).copied(),
         )
     }
@@ -1771,6 +1795,9 @@ impl BuildHistory {
         let previous_detail = state.heartbeat_detail.clone();
 
         state.heartbeat_phase = heartbeat.phase;
+        if matches!(previous_phase, BuildHeartbeatPhase::SyncUp) && state.remote_command_started() {
+            state.disk_launch_reported_at = Some(Instant::now());
+        }
         state.heartbeat_detail = heartbeat.detail;
         if let Some(counter) = heartbeat.progress_counter {
             state.heartbeat_counter = state.heartbeat_counter.max(counter);
@@ -7865,6 +7892,83 @@ mod tests {
             Err(DiskHeadroomRejection::Stale)
         );
         assert!(disk_budget_admit_snapshot(&restored, "new", "w", sample()).is_some());
+    }
+
+    #[tokio::test]
+    async fn disk_reservations_cover_uploads_and_new_owners_without_recharging_executing_jobs() {
+        use crate::disk_pressure::DiskCapacityObservation;
+        use rch_common::types::BuildDiskReservation;
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let history = BuildHistory::new(10);
+        let request = |observed_at, requested_gib, held: u64| DiskHeadroomAdmission {
+            requested_gib,
+            floor_gib: 10,
+            warm_policy: None,
+            capacity: DiskCapacityObservation::from_capabilities(
+                "worker".into(),
+                &rch_common::WorkerCapabilities {
+                    build_disk_free_gb: Some(60.0),
+                    build_disk_total_gb: Some(100.0),
+                    build_disk_reservations_v1: vec![BuildDiskReservation {
+                        free_bytes: 60 * GIB,
+                        reserved_bytes: held * GIB,
+                        floor_bytes: 10 * GIB,
+                    }],
+                    ..Default::default()
+                },
+                1,
+                std::sync::Arc::new(AtomicU64::new(1)),
+                1,
+                std::sync::Arc::new(AtomicU64::new(1)),
+                observed_at,
+            ),
+        };
+        // Only other dispatchers own space. Raw df would allow this request.
+        let busy = request(Instant::now(), 20, 31);
+        assert!(matches!(
+            history.disk_headroom_availability("worker", &busy),
+            DiskHeadroomAvailability::Reserved(_)
+        ));
+        assert!(disk_budget_admit_snapshot(&history, "first", "worker", busy).is_none());
+        let owner = disk_budget_admit(&history, "syncing", "worker", 8, 60.0).unwrap();
+        let in_flight = request(Instant::now(), 20, 30);
+        assert!(history.check_disk_headroom("worker", &in_flight).is_err());
+        history.record_test_remote_execution(&owner);
+        let launch = history
+            .active_build(owner.id)
+            .unwrap()
+            .disk_launch_reported_at
+            .unwrap();
+        for disk in [in_flight, request(launch, 20, 30)] {
+            assert_eq!(
+                history.check_disk_headroom("worker", &disk),
+                Err(DiskHeadroomRejection::Insufficient {
+                    free_gib: 60,
+                    required_gib: 68
+                })
+            );
+        }
+        // A newer probe may include this owner. There is room for exactly
+        // one new 20 GiB job, even if a second selection races on that probe.
+        let fresh = request(Instant::now(), 20, 30);
+        let second =
+            disk_budget_admit_snapshot(&history, "second", "worker", fresh.clone()).unwrap();
+        assert_eq!(second.disk_free_start_gib, Some(60));
+        let mut tiny = fresh.clone();
+        tiny.requested_gib = 1;
+        history.record_test_remote_execution(&second);
+        assert!(disk_budget_admit_snapshot(&history, "third", "worker", tiny.clone()).is_none());
+        finish_owned(&history, &second, 0);
+        assert_eq!(
+            history.check_disk_headroom("worker", &tiny),
+            Err(DiskHeadroomRejection::Stale)
+        );
+        assert!(
+            history
+                .check_disk_headroom("worker", &request(Instant::now(), 1, 30))
+                .is_ok()
+        );
     }
 
     #[tokio::test]

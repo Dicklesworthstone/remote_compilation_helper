@@ -250,10 +250,30 @@ largest active floor. Entries are retired when the recorded boot has changed
 or the process group has no executing members, not by a timeout or a partial
 directory scan. Do not remove this ledger to manufacture free capacity.
 
-No capacity probe reports the ledger's reservations, so a daemon funds a build
-from the worker's raw free space and learns about other dispatchers' budgets
-only when the worker refuses. After a confirmed refusal before launch, the
-daemon holds the least space the ledger must have held beyond its own
+On Unix, `rch-wkr capabilities` can report `build_disk_reservations_v1`.
+Each row gives the available bytes, sum of live growth budgets and largest
+live floor for one distinct project or staging filesystem with reservations.
+Aliases on the same filesystem count once. The probe checks the boot and
+process groups, reads the ledger without taking its writer lock and discards
+a snapshot that changes during the census. Missing or empty ledgers produce
+no rows. An unreadable ledger or incomplete census adds a probe warning.
+
+Upgrade both `rch-wkr` and `rchd` to use these rows before source transfer.
+Each filesystem must cover live growth, the new budget and the largest
+applicable floor. Local jobs still uploading or first reporting execution
+since the probe began count toward that limit too. For example, 42 GiB free
+with 15 GiB reserved and a 10 GiB floor leaves 17 GiB for growth. A 20 GiB
+request can wait or use another worker.
+
+The daemon also enforces its own reservations and any refusal hold independently.
+Older running jobs and the hold can overlap the ledger, which has no dispatcher
+identifiers. The probe cannot guarantee a slot during a concurrent launch.
+The locked worker check remains authoritative. Pressure, cleanup and footprint
+learning continue to use measured free space.
+
+With older workers or an unavailable snapshot, the daemon still uses raw
+capacity and its own accounting. After a confirmed refusal before launch,
+the daemon holds the least space the ledger must have held beyond its own
 reservations: the sampled free space plus 1 GiB, less its remaining
 reservations on that worker, the refused growth and the largest floor. For 10
 minutes admission charges that hold like an active reservation. A build of the
