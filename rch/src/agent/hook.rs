@@ -4,7 +4,7 @@
 
 use super::types::AgentKind;
 use crate::error::HookError;
-use crate::state::primitives::{IdempotentResult, atomic_write, create_backup};
+use crate::state::primitives::IdempotentResult;
 use anyhow::{Context, Result, ensure};
 use rch_common::hooks::{
     HookSettings, hook_command_needs_lean_upgrade, is_plain_rch_hook_command, is_rch_hook_command,
@@ -62,12 +62,8 @@ pub fn installed_hook_command(kind: AgentKind) -> Option<String> {
         }
         AgentKind::ContinueDev => {
             let path = continue_dev_config_path()?;
-            let content = std::fs::read_to_string(&path).ok()?;
-            let config: Value = serde_json::from_str(&content).ok()?;
-            config
-                .get("experimental")
-                .and_then(|e| e.get("preCompileCommand"))
-                .and_then(Value::as_str)
+            let config = HookSettings::read(&path).ok()?.json_object().ok()?;
+            continue_command(&config).ok()?
                 .filter(|cmd| is_rch_hook_command(cmd))
                 .map(ToOwned::to_owned)
         }
@@ -264,17 +260,38 @@ fn gemini_cli_settings_path() -> Option<PathBuf> {
 }
 
 fn installed_gemini_cli_hook_command_at_path(settings_path: &std::path::Path) -> Option<String> {
-    let content = std::fs::read_to_string(settings_path).ok()?;
-    let settings: Value = serde_json::from_str(&content).ok()?;
-    let arr = settings.get("hooks")?.get("pre_tool_use")?.as_array()?;
-    for hook in arr {
-        if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-            && is_rch_hook_command(cmd)
-        {
-            return Some(cmd.to_string());
+    let settings = HookSettings::read(settings_path).ok()?.json_object().ok()?;
+    gemini_registration(&settings).ok()?.map(|(_, cmd)| cmd.to_owned())
+}
+
+fn gemini_registration(settings: &Value) -> Result<Option<(usize, &str)>> {
+    let Some(hooks) = settings.get("hooks") else {
+        return Ok(None);
+    };
+    ensure!(hooks.is_object(), "Expected an object at Gemini hooks");
+    if let Some(before) = hooks.get("BeforeTool") {
+        for group in before.as_array().context("Expected Gemini BeforeTool groups")? {
+            let handlers = group.get("hooks").and_then(Value::as_array)
+                .context("Invalid Gemini BeforeTool handlers")?;
+            ensure!(
+                !handlers.iter().any(|h| h.get("command").and_then(Value::as_str).is_some_and(is_rch_hook_command)),
+                "Review the existing Gemini BeforeTool RCH command before editing legacy hooks"
+            );
         }
     }
-    None
+    let mut found = None;
+    if let Some(entries) = hooks.get("pre_tool_use") {
+        let entries = entries.as_array().context("Expected a Gemini pre_tool_use array")?;
+        for (index, entry) in entries.iter().enumerate() {
+            let cmd = entry.get("command").and_then(Value::as_str)
+                .context("Invalid Gemini pre_tool_use command")?;
+            if is_rch_hook_command(cmd) {
+                ensure!(found.is_none(), "Review duplicate Gemini RCH commands");
+                found = Some((index, cmd));
+            }
+        }
+    }
+    Ok(found)
 }
 
 fn check_gemini_cli_hook() -> Result<HookStatus> {
@@ -290,31 +307,12 @@ fn check_gemini_cli_hook_at_path_with_preferred(
     settings_path: &std::path::Path,
     desired_command: &str,
 ) -> Result<HookStatus> {
-    if !settings_path.exists() {
-        return Ok(HookStatus::NotInstalled);
-    }
-
-    let content = std::fs::read_to_string(settings_path)?;
-    let settings: Value = serde_json::from_str(&content)?;
-
-    // Check for pre_tool_use hook with rch
-    if let Some(hooks) = settings.get("hooks")
-        && let Some(pre_tool_use) = hooks.get("pre_tool_use")
-        && let Some(arr) = pre_tool_use.as_array()
-    {
-        for hook in arr {
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-                && is_rch_hook_command(cmd)
-            {
-                if hook_command_needs_lean_upgrade(cmd, desired_command) {
-                    return Ok(HookStatus::NeedsUpdate);
-                }
-                return Ok(HookStatus::Installed);
-            }
-        }
-    }
-
-    Ok(HookStatus::NotInstalled)
+    let settings = HookSettings::read(settings_path)?.json_object()?;
+    Ok(match gemini_registration(&settings)? {
+        None => HookStatus::NotInstalled,
+        Some((_, cmd)) if hook_command_needs_lean_upgrade(cmd, desired_command) => HookStatus::NeedsUpdate,
+        Some(_) => HookStatus::Configured,
+    })
 }
 
 fn install_gemini_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
@@ -329,151 +327,295 @@ fn install_gemini_cli_hook_at_path_with_preferred(
     desired_command: &str,
     dry_run: bool,
 ) -> Result<IdempotentResult> {
-    let current_status =
-        check_gemini_cli_hook_at_path_with_preferred(settings_path, desired_command)?;
-    if current_status == HookStatus::Installed {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if dry_run {
-        let action = if current_status == HookStatus::NeedsUpdate {
-            format!(
-                "Would upgrade legacy RCH hook to {desired_command} in {}",
-                settings_path.display()
-            )
-        } else {
-            format!("Would add RCH hook to {}", settings_path.display())
-        };
-        return Ok(IdempotentResult::WouldChange(action));
-    }
-
-    // Similar structure to Claude Code
-    if let Some(parent) = settings_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut settings: Value = if settings_path.exists() {
-        let content = std::fs::read_to_string(settings_path)?;
-        serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-
-    if settings_path.exists() {
-        create_backup(settings_path)?;
-    }
-
-    let hooks = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Settings is not an object"))?
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
-
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Hooks is not an object"))?;
-
-    let pre_tool_use = hooks_obj
-        .entry("pre_tool_use")
-        .or_insert_with(|| serde_json::json!([]));
-
-    let mut upgraded = false;
-    if let Some(arr) = pre_tool_use.as_array_mut() {
-        for hook in arr.iter_mut() {
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-                && hook_command_needs_lean_upgrade(cmd, desired_command)
-            {
-                hook["command"] = serde_json::json!(desired_command);
-                upgraded = true;
-            }
-        }
-        if !upgraded {
-            let already_present = arr.iter().any(|hook| {
-                hook.get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(is_rch_hook_command)
-            });
-            if !already_present {
-                arr.push(serde_json::json!({
-                    "command": desired_command,
-                    "description": "Remote Compilation Helper"
-                }));
-            }
-        }
-    }
-
-    let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(settings_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    edit_gemini_hook(settings_path, Some(desired_command), dry_run)
 }
 
 fn uninstall_gemini_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
     let settings_path = gemini_cli_settings_path()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
 
-    if !settings_path.exists() {
-        return Ok(IdempotentResult::Unchanged);
+    edit_gemini_hook(&settings_path, None, dry_run)
+}
+
+fn edit_gemini_hook(
+    path: &std::path::Path,
+    desired: Option<&str>,
+    dry_run: bool,
+) -> Result<IdempotentResult> {
+    let file = HookSettings::read(path)?;
+    let mut settings = file.json_object()?;
+    let index = match (gemini_registration(&settings)?, desired) {
+        (None, None) => return Ok(IdempotentResult::Unchanged),
+        (Some((_, cmd)), Some(next)) if !hook_command_needs_lean_upgrade(cmd, next) => {
+            return Ok(IdempotentResult::Unchanged);
+        }
+        (Some((i, cmd)), _) => {
+            ensure!(is_plain_rch_hook_command(cmd), "Review customized Gemini RCH command");
+            Some(i)
+        }
+        (None, Some(_)) => None,
+    };
+    let handlers = settings.as_object_mut().context("Invalid Gemini settings")?
+        .entry("hooks").or_insert_with(|| serde_json::json!({}))
+        .as_object_mut().context("Invalid Gemini hooks")?
+        .entry("pre_tool_use").or_insert_with(|| serde_json::json!([]))
+        .as_array_mut().context("Invalid Gemini handlers")?;
+    match (index, desired) {
+        (Some(i), Some(next)) => handlers[i]["command"] = Value::from(next),
+        (Some(i), None) => { handlers.remove(i); }
+        (None, Some(next)) => handlers.push(serde_json::json!({
+            "command": next,
+            "description": "Remote Compilation Helper"
+        })),
+        (None, None) => return Ok(IdempotentResult::Unchanged),
     }
-
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would remove RCH hook from {}",
-            settings_path.display()
-        )));
-    }
-
-    let content = std::fs::read_to_string(&settings_path)?;
-    let mut settings: Value = serde_json::from_str(&content)?;
-
-    if check_gemini_cli_hook()? == HookStatus::NotInstalled {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    create_backup(&settings_path)?;
-
-    if let Some(hooks) = settings.get_mut("hooks")
-        && let Some(pre_tool_use) = hooks.get_mut("pre_tool_use")
-        && let Some(arr) = pre_tool_use.as_array_mut()
-    {
-        arr.retain(|hook| {
-            !hook
-                .get("command")
-                .and_then(|c| c.as_str())
-                .map(is_rch_hook_command)
-                .unwrap_or(false)
-        });
-    }
-
-    let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(&settings_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    file.publish(&serde_json::to_vec_pretty(&settings)?, dry_run)?;
+    Ok(edit_result(true, dry_run, desired.is_some()))
 }
 
 // === Codex CLI Hook ===
 
+#[derive(Clone, Copy)]
+enum CodexLocation {
+    Legacy(Option<usize>),
+    Inline(usize, usize),
+    Json(usize, usize),
+}
+
+struct CodexSettings<'a> {
+    toml: HookSettings<'a>,
+    json: HookSettings<'a>,
+    sidecar: Value,
+    registration: Option<(CodexLocation, String)>,
+    disabled: bool,
+    would_shift_state: bool,
+}
+
+impl<'a> CodexSettings<'a> {
+    fn read(path: &'a std::path::Path, json_path: &'a std::path::Path) -> Result<Self> {
+        let toml = HookSettings::read(path)?;
+        let json = HookSettings::read(json_path)?;
+        let sidecar = json.json_object().context("Check Codex hooks.json")?;
+        let table = toml::from_str::<toml::Table>(toml.contents().unwrap_or_default())
+            .map_err(|_| anyhow::anyhow!("Check Codex config.toml for syntax or duplicate keys"))?;
+        let mut disabled = false;
+        if let Some(features) = table.get("features") {
+            ensure!(features.is_table(), "Expected a Codex features table");
+            for name in ["hooks", "codex_hooks"] {
+                if let Some(flag) = features.get(name) {
+                    disabled |= !flag.as_bool().context("Expected a boolean hooks feature")?;
+                }
+            }
+        }
+        let inline = serde_json::to_value(table.get("hooks"))?;
+        ensure!(
+            inline.is_null() || inline.is_object(),
+            "Expected a Codex hooks table"
+        );
+        let mut registration = None;
+        let mut record = |location, command: &str| -> Result<()> {
+            ensure!(
+                registration.is_none(),
+                "Multiple RCH hooks. Review Codex config.toml and hooks.json before editing"
+            );
+            registration = Some((location, command.to_owned()));
+            Ok(())
+        };
+        if let Some(legacy) = inline.get("pre_tool_use") {
+            let commands = legacy
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(legacy), Vec::as_slice);
+            for (index, value) in commands.iter().enumerate() {
+                let command = value.as_str().context("Invalid legacy pre_tool_use command")?;
+                if is_rch_hook_command(command) {
+                    record(CodexLocation::Legacy(legacy.is_array().then_some(index)), command)?;
+                }
+            }
+        }
+        let external = sidecar.get("hooks");
+        ensure!(
+            external.is_none_or(Value::is_object) && sidecar.get("PreToolUse").is_none(),
+            "Expected hooks.PreToolUse in Codex hooks.json"
+        );
+        for (is_json, hooks) in [(false, Some(&inline)), (true, external)] {
+            let Some(entries) = hooks.and_then(|h| h.get("PreToolUse")) else {
+                continue;
+            };
+            let groups = entries.as_array().context("Expected PreToolUse groups")?;
+            for (i, group) in groups.iter().enumerate() {
+                ensure!(
+                    group.get("matcher").is_none_or(Value::is_string),
+                    "Invalid Codex PreToolUse matcher"
+                );
+                let handlers = group.get("hooks").and_then(Value::as_array)
+                    .context("Expected an array of Codex PreToolUse handlers")?;
+                for (j, handler) in handlers.iter().enumerate() {
+                    let kind = handler.get("type").and_then(Value::as_str)
+                        .context("Missing Codex hook type")?;
+                    if kind != "command" && handler.get("command").is_none() {
+                        continue;
+                    }
+                    let cmd = handler.get("command").and_then(Value::as_str)
+                        .context("Invalid Codex hook command")?;
+                    if is_rch_hook_command(cmd) {
+                        ensure!(
+                            kind == "command"
+                                && matches!(group["matcher"].as_str(), Some("^Bash$" | "Bash"))
+                                && handler.get("async").is_none_or(|v| v == false),
+                            "Review custom Codex RCH hook scope or type before editing"
+                        );
+                        let location = if is_json {
+                            CodexLocation::Json(i, j)
+                        } else {
+                            CodexLocation::Inline(i, j)
+                        };
+                        record(location, cmd)?;
+                    }
+                }
+            }
+        }
+
+        // Codex keys reviews by source path and positional indices. Never move
+        // a peer under another handler's saved review or disablement.
+        let (source, groups, i, j) = match registration.as_ref().map(|r| r.0) {
+            Some(CodexLocation::Json(i, j)) => (json_path, &sidecar["hooks"]["PreToolUse"], i, j),
+            Some(CodexLocation::Inline(i, j)) => (path, &inline["PreToolUse"], i, j),
+            _ => {
+                let groups = &inline["PreToolUse"];
+                (path, groups, groups.as_array().map_or(0, Vec::len), 0)
+            }
+        };
+        let mut would_shift_state = false;
+        if let Some(state) = inline.get("state") {
+            let state = state.as_object().context("Invalid Codex hooks.state")?;
+            let prefix = format!("{}:pre_tool_use:", source.display());
+            if let Some(entry) = state.get(&format!("{prefix}{i}:{j}")) {
+                ensure!(entry.is_object(), "Invalid Codex hook review");
+                if let Some(enabled) = entry.get("enabled") {
+                    disabled |= !enabled.as_bool().context("Invalid Codex hook enabled flag")?;
+                }
+            }
+            let shifts = groups[i]["hooks"].as_array().is_some_and(|handlers| {
+                j + 1 < handlers.len()
+                    || (handlers.len() == 1 && groups.as_array().is_some_and(|g| i + 1 < g.len()))
+            });
+            would_shift_state = shifts && state.keys().any(|key| key.starts_with(&prefix));
+        }
+        Ok(Self { toml, json, sidecar, registration, disabled, would_shift_state })
+    }
+
+    fn status(&self, desired: &str) -> HookStatus {
+        if self.disabled {
+            return HookStatus::Disabled;
+        }
+        match &self.registration {
+            None => HookStatus::NotInstalled,
+            Some((CodexLocation::Legacy(_), _)) => HookStatus::NeedsUpdate,
+            Some((_, cmd)) if hook_command_needs_lean_upgrade(cmd, desired) => HookStatus::NeedsUpdate,
+            Some(_) => HookStatus::Configured,
+        }
+    }
+}
+
+fn edit_codex_hook(
+    path: &std::path::Path,
+    desired: Option<&str>,
+    dry_run: bool,
+) -> Result<IdempotentResult> {
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+
+    let json_path = path.with_file_name("hooks.json");
+    let mut config = CodexSettings::read(path, &json_path)?;
+    if let Some(command) = desired {
+        ensure!(!config.disabled, "Codex hooks are disabled. Review /hooks and features.hooks");
+        if config.status(command) == HookStatus::Configured {
+            return Ok(IdempotentResult::Unchanged);
+        }
+    } else {
+        if config.registration.is_none() {
+            return Ok(IdempotentResult::Unchanged);
+        }
+        ensure!(!config.would_shift_state, "Removal would shift saved Codex hook reviews. Review /hooks first");
+    }
+    if let Some((_, cmd)) = &config.registration {
+        ensure!(is_plain_rch_hook_command(cmd), "Review customized Codex RCH command before editing");
+    }
+    let location = config.registration.map(|r| r.0);
+    if let Some(CodexLocation::Json(i, j)) = location {
+        let groups = config.sidecar["hooks"]["PreToolUse"].as_array_mut()
+            .context("Missing Codex hook groups")?;
+        let handlers = groups[i]["hooks"].as_array_mut().context("Missing Codex handlers")?;
+        if let Some(cmd) = desired {
+            handlers[j]["command"] = Value::from(cmd);
+        } else {
+            handlers.remove(j);
+            if handlers.is_empty() {
+                groups.remove(i);
+            }
+        }
+        let content = serde_json::to_vec_pretty(&config.sidecar)?;
+        config.json.publish_with_peer(&content, dry_run, Some(&config.toml))?;
+        return Ok(edit_result(true, dry_run, desired.is_some()));
+    }
+
+    let mut document = config.toml.contents().unwrap_or_default().parse::<DocumentMut>()
+        .map_err(|_| anyhow::anyhow!("Cannot safely edit Codex config.toml"))?;
+    let hooks = document.as_table_mut().entry("hooks").or_insert(Item::Table(Table::new()))
+        .as_table_mut().context("Use a [hooks] table to edit Codex hooks")?;
+    if let Some(CodexLocation::Legacy(index)) = location {
+        if let Some(index) = index {
+            hooks["pre_tool_use"].as_array_mut().context("Invalid legacy hook array")?.remove(index);
+        } else {
+            hooks.remove("pre_tool_use");
+        }
+    }
+    if desired.is_some() || matches!(location, Some(CodexLocation::Inline(..))) {
+        let groups = hooks.entry("PreToolUse").or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut().context("Use [[hooks.PreToolUse]] tables to edit Codex hooks")?;
+        if let Some(CodexLocation::Inline(i, j)) = location {
+            let group = groups.get_mut(i).context("Missing Codex hook group")?;
+            let handlers = group["hooks"].as_array_of_tables_mut()
+                .context("Use [[hooks.PreToolUse.hooks]] tables to edit Codex handlers")?;
+            if let Some(cmd) = desired {
+                let command = handlers.get_mut(j).context("Missing Codex handler")?
+                    .get_mut("command").and_then(Item::as_value_mut).context("Missing Codex command")?;
+                let decor = command.decor().clone();
+                *command = toml_edit::Value::from(cmd);
+                *command.decor_mut() = decor;
+            } else {
+                handlers.remove(j);
+                if handlers.is_empty() {
+                    groups.remove(i);
+                }
+            }
+        } else if let Some(cmd) = desired {
+            let mut handler = Table::new();
+            handler["type"] = value("command");
+            handler["command"] = value(cmd);
+            let mut handlers = ArrayOfTables::new();
+            handlers.push(handler);
+            let mut group = Table::new();
+            group["matcher"] = value("^Bash$");
+            group["hooks"] = Item::ArrayOfTables(handlers);
+            groups.push(group);
+        }
+    }
+    config.toml.publish_with_peer(document.to_string().as_bytes(), dry_run, Some(&config.json))?;
+    Ok(edit_result(true, dry_run, desired.is_some()))
+}
+
 fn codex_cli_config_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".codex").join("config.toml"))
+    AgentKind::CodexCli.default_config_path()
 }
 
 fn installed_codex_cli_hook_command_at_path(config_path: &std::path::Path) -> Option<String> {
-    let content = std::fs::read_to_string(config_path).ok()?;
-    let lines: Vec<&str> = content.lines().collect();
-    let (start, end) = find_toml_section_range(&lines, "hooks")?;
-    for line in &lines[start + 1..end] {
-        if let Some(cmd) = extract_pre_tool_use_rch_command(line) {
-            return Some(cmd);
-        }
-    }
-    None
+    let json_path = config_path.with_file_name("hooks.json");
+    let config = CodexSettings::read(config_path, &json_path).ok()?;
+    config.registration.map(|(_, command)| command)
 }
 
 fn check_codex_cli_hook() -> Result<HookStatus> {
-    let config_path = match codex_cli_config_path() {
-        Some(p) => p,
-        None => return Ok(HookStatus::NotInstalled),
-    };
+    let config_path = codex_cli_config_path().context("Set CODEX_HOME to an absolute path")?;
     let desired = preferred_hook_command();
     check_codex_cli_hook_at_path_with_preferred(&config_path, &desired)
 }
@@ -482,30 +624,13 @@ fn check_codex_cli_hook_at_path_with_preferred(
     config_path: &std::path::Path,
     desired_command: &str,
 ) -> Result<HookStatus> {
-    if !config_path.exists() {
-        return Ok(HookStatus::NotInstalled);
-    }
-
-    let content = std::fs::read_to_string(config_path)?;
-    let lines: Vec<&str> = content.lines().collect();
-
-    if let Some((start, end)) = find_toml_section_range(&lines, "hooks") {
-        for line in &lines[start + 1..end] {
-            if let Some(cmd) = extract_pre_tool_use_rch_command(line) {
-                if hook_command_needs_lean_upgrade(&cmd, desired_command) {
-                    return Ok(HookStatus::NeedsUpdate);
-                }
-                return Ok(HookStatus::Installed);
-            }
-        }
-    }
-
-    Ok(HookStatus::NotInstalled)
+    let json_path = config_path.with_file_name("hooks.json");
+    let config = CodexSettings::read(config_path, &json_path)?;
+    Ok(config.status(desired_command))
 }
 
 fn install_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
-    let config_path = codex_cli_config_path()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let config_path = codex_cli_config_path().context("Set CODEX_HOME to an absolute path")?;
     let desired = preferred_hook_command();
     install_codex_cli_hook_at_path_with_preferred(&config_path, &desired, dry_run)
 }
@@ -515,134 +640,15 @@ fn install_codex_cli_hook_at_path_with_preferred(
     desired_command: &str,
     dry_run: bool,
 ) -> Result<IdempotentResult> {
-    let current_status = check_codex_cli_hook_at_path_with_preferred(config_path, desired_command)?;
-    if current_status == HookStatus::Installed {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if dry_run {
-        let action = if current_status == HookStatus::NeedsUpdate {
-            format!(
-                "Would upgrade legacy RCH hook to {desired_command} in {}",
-                config_path.display()
-            )
-        } else {
-            format!("Would add RCH hook to {}", config_path.display())
-        };
-        return Ok(IdempotentResult::WouldChange(action));
-    }
-
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let content = if config_path.exists() {
-        create_backup(config_path)?;
-        std::fs::read_to_string(config_path)?
-    } else {
-        String::new()
-    };
-    let mut lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
-    let hook_assignment = format!(
-        "pre_tool_use = {}",
-        toml::Value::String(desired_command.to_string())
-    );
-
-    let mut changed = false;
-    if let Some((start, end)) = find_toml_section_range(
-        &lines.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        "hooks",
-    ) {
-        // Update existing pre_tool_use line (including upgrading plain legacy `rch`
-        // to `rch-hook`) or insert if missing.
-        let mut found = false;
-        for line in &mut lines[start + 1..end] {
-            if is_pre_tool_use_line(line) {
-                if let Some(upgraded) = upgrade_codex_pre_tool_use_line(line, desired_command) {
-                    *line = upgraded;
-                    changed = true;
-                } else if !is_pre_tool_use_rch(line) {
-                    *line = hook_assignment.clone();
-                    changed = true;
-                }
-                found = true;
-                break;
-            }
-        }
-
-        if !found {
-            lines.insert(end, hook_assignment.clone());
-            changed = true;
-        }
-    } else {
-        if !lines.is_empty() && !lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-            lines.push(String::new());
-        }
-        lines.push("[hooks]".to_string());
-        lines.push(hook_assignment);
-        changed = true;
-    }
-
-    if !changed {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    let updated = ensure_trailing_newline(lines.join("\n"));
-    atomic_write(config_path, updated.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    edit_codex_hook(config_path, Some(desired_command), dry_run)
 }
 
 fn uninstall_codex_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
-    let config_path = codex_cli_config_path()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
-
-    if !config_path.exists() {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would remove RCH hook from {}",
-            config_path.display()
-        )));
-    }
-
-    if check_codex_cli_hook()? == HookStatus::NotInstalled {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    create_backup(&config_path)?;
-
-    let content = std::fs::read_to_string(&config_path)?;
-    let mut lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
-
-    let mut changed = false;
-    if let Some((start, end)) = find_toml_section_range(
-        &lines.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-        "hooks",
-    ) {
-        let mut idx = start + 1;
-        while idx < end {
-            if is_pre_tool_use_rch(&lines[idx]) {
-                lines.remove(idx);
-                changed = true;
-                break;
-            }
-            idx += 1;
-        }
-    }
-
-    if !changed {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    let updated = ensure_trailing_newline(lines.join("\n"));
-    atomic_write(&config_path, updated.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    let config_path = codex_cli_config_path().context("Set CODEX_HOME to an absolute path")?;
+    edit_codex_hook(&config_path, None, dry_run)
 }
 
+#[cfg(test)]
 fn find_toml_section_range(lines: &[&str], section: &str) -> Option<(usize, usize)> {
     let header = format!("[{}]", section);
     let mut start = None;
@@ -662,6 +668,7 @@ fn find_toml_section_range(lines: &[&str], section: &str) -> Option<(usize, usiz
     start.map(|s| (s, lines.len()))
 }
 
+#[cfg(test)]
 fn has_pre_tool_use_key(line: &str) -> bool {
     let trimmed = line.trim_start();
     let Some(rest) = trimmed.strip_prefix("pre_tool_use") else {
@@ -674,10 +681,12 @@ fn has_pre_tool_use_key(line: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn is_pre_tool_use_line(line: &str) -> bool {
     has_pre_tool_use_key(line)
 }
 
+#[cfg(test)]
 fn extract_pre_tool_use_rch_command(line: &str) -> Option<String> {
     if let Ok(table) = toml::from_str::<toml::Table>(line) {
         return match table.get("pre_tool_use") {
@@ -704,55 +713,12 @@ fn extract_pre_tool_use_rch_command(line: &str) -> Option<String> {
     is_rch_hook_command(value).then(|| value.to_string())
 }
 
-fn upgrade_codex_pre_tool_use_line(line: &str, desired_command: &str) -> Option<String> {
-    if let Ok(table) = toml::from_str::<toml::Table>(line) {
-        match table.get("pre_tool_use") {
-            Some(toml::Value::String(command))
-                if hook_command_needs_lean_upgrade(command, desired_command) =>
-            {
-                return Some(format!(
-                    "pre_tool_use = {}",
-                    toml::Value::String(desired_command.to_string())
-                ));
-            }
-            Some(toml::Value::Array(commands)) => {
-                let mut changed = false;
-                let updated: Vec<toml::Value> = commands
-                    .iter()
-                    .map(|value| {
-                        if let Some(command) = value.as_str()
-                            && hook_command_needs_lean_upgrade(command, desired_command)
-                        {
-                            changed = true;
-                            toml::Value::String(desired_command.to_string())
-                        } else {
-                            value.clone()
-                        }
-                    })
-                    .collect();
-                if changed {
-                    return Some(format!("pre_tool_use = {}", toml::Value::Array(updated)));
-                }
-            }
-            _ => {}
-        }
-        return None;
-    }
-    if let Some(bare) = extract_pre_tool_use_rch_command(line)
-        && hook_command_needs_lean_upgrade(&bare, desired_command)
-    {
-        return Some(format!(
-            "pre_tool_use = {}",
-            toml::Value::String(desired_command.to_string())
-        ));
-    }
-    None
-}
-
+#[cfg(test)]
 fn is_pre_tool_use_rch(line: &str) -> bool {
     extract_pre_tool_use_rch_command(line).is_some()
 }
 
+#[cfg(test)]
 fn ensure_trailing_newline(content: String) -> String {
     if content.ends_with('\n') {
         content
@@ -773,107 +739,63 @@ fn check_continue_dev_hook() -> Result<HookStatus> {
         None => return Ok(HookStatus::NotInstalled),
     };
 
-    if !config_path.exists() {
-        return Ok(HookStatus::NotInstalled);
+    let config = HookSettings::read(&config_path)?.json_object()?;
+    Ok(match continue_command(&config)? {
+        Some(cmd) if is_rch_hook_command(cmd) => HookStatus::Configured,
+        _ => HookStatus::NotInstalled,
+    })
+}
+
+fn continue_command(config: &Value) -> Result<Option<&str>> {
+    let Some(experimental) = config.get("experimental") else {
+        return Ok(None);
+    };
+    ensure!(experimental.is_object(), "Expected an experimental settings object");
+    experimental.get("preCompileCommand")
+        .map(|cmd| cmd.as_str().context("Expected a preCompileCommand string"))
+        .transpose()
+}
+
+fn edit_continue_hook(
+    path: &std::path::Path,
+    desired: Option<&str>,
+    dry_run: bool,
+) -> Result<IdempotentResult> {
+    let file = HookSettings::read(path)?;
+    let mut config = file.json_object()?;
+    let current = continue_command(&config)?;
+    if let Some(command) = desired {
+        if let Some(cmd) = current {
+            ensure!(is_rch_hook_command(cmd), "Another tool owns preCompileCommand");
+            if !hook_command_needs_lean_upgrade(cmd, command) {
+                return Ok(IdempotentResult::Unchanged);
+            }
+        }
+        config["experimental"]["preCompileCommand"] = Value::from(command);
+    } else {
+        let Some(cmd) = current.filter(|cmd| is_rch_hook_command(cmd)) else {
+            return Ok(IdempotentResult::Unchanged);
+        };
+        ensure!(is_plain_rch_hook_command(cmd), "Review customized Continue RCH command");
+        config["experimental"].as_object_mut().context("Invalid experimental settings")?
+            .remove("preCompileCommand");
     }
-
-    let content = std::fs::read_to_string(&config_path)?;
-    let config: Value = serde_json::from_str(&content)?;
-
-    // Check for rch in experimental features or custom commands
-    if let Some(experimental) = config.get("experimental")
-        && let Some(pre_cmd) = experimental.get("preCompileCommand")
-        && pre_cmd.as_str().map(is_rch_hook_command).unwrap_or(false)
-    {
-        return Ok(HookStatus::Installed);
-    }
-
-    Ok(HookStatus::NotInstalled)
+    file.publish(&serde_json::to_vec_pretty(&config)?, dry_run)?;
+    Ok(edit_result(true, dry_run, desired.is_some()))
 }
 
 fn install_continue_dev_hook(dry_run: bool) -> Result<IdempotentResult> {
     let config_path = continue_dev_config_path()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
 
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would add RCH hook to {}",
-            config_path.display()
-        )));
-    }
-
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let mut config: Value = if config_path.exists() {
-        let content = std::fs::read_to_string(&config_path)?;
-        serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-
-    if check_continue_dev_hook()? == HookStatus::Installed {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if config_path.exists() {
-        create_backup(&config_path)?;
-    }
-
-    let experimental = config
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Config is not an object"))?
-        .entry("experimental")
-        .or_insert_with(|| serde_json::json!({}));
-
-    if let Some(exp_obj) = experimental.as_object_mut() {
-        exp_obj.insert(
-            "preCompileCommand".to_string(),
-            serde_json::json!(preferred_hook_command()),
-        );
-    }
-
-    let content = serde_json::to_string_pretty(&config)?;
-    atomic_write(&config_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    edit_continue_hook(&config_path, Some(&preferred_hook_command()), dry_run)
 }
 
 fn uninstall_continue_dev_hook(dry_run: bool) -> Result<IdempotentResult> {
     let config_path = continue_dev_config_path()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
 
-    if !config_path.exists() {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would remove RCH hook from {}",
-            config_path.display()
-        )));
-    }
-
-    if check_continue_dev_hook()? == HookStatus::NotInstalled {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    create_backup(&config_path)?;
-
-    let content = std::fs::read_to_string(&config_path)?;
-    let mut config: Value = serde_json::from_str(&content)?;
-
-    if let Some(experimental) = config.get_mut("experimental")
-        && let Some(exp_obj) = experimental.as_object_mut()
-    {
-        exp_obj.remove("preCompileCommand");
-    }
-
-    let content = serde_json::to_string_pretty(&config)?;
-    atomic_write(&config_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    edit_continue_hook(&config_path, None, dry_run)
 }
 
 #[cfg(test)]
@@ -1024,6 +946,8 @@ mod tests {
         eprintln!("TEST START: test_hook_status_serde_roundtrip");
         let statuses = [
             HookStatus::Installed,
+            HookStatus::Configured,
+            HookStatus::Disabled,
             HookStatus::NeedsUpdate,
             HookStatus::NotInstalled,
             HookStatus::NotSupported,
@@ -1101,11 +1025,14 @@ mod tests {
 
         for kind in supported {
             let status = check_hook_status(kind).expect("should not error");
-            // Status should be one of Installed, NeedsUpdate, or NotInstalled
             assert!(
                 matches!(
                     status,
-                    HookStatus::Installed | HookStatus::NeedsUpdate | HookStatus::NotInstalled
+                    HookStatus::Installed
+                        | HookStatus::Configured
+                        | HookStatus::Disabled
+                        | HookStatus::NeedsUpdate
+                        | HookStatus::NotInstalled
                 ),
                 "Unexpected status for {:?}: {:?}",
                 kind,
@@ -1423,8 +1350,8 @@ mod tests {
         eprintln!("TEST START: test_codex_cli_config_path");
         let path = codex_cli_config_path();
         if let Some(p) = &path {
-            assert!(p.to_string_lossy().contains(".codex"));
-            assert!(p.to_string_lossy().contains("config.toml"));
+            assert!(p.is_absolute());
+            assert!(p.ends_with("config.toml"));
             eprintln!("  Path: {:?}", p);
         } else {
             eprintln!("  Path: None (HOME not set)");
@@ -1922,7 +1849,7 @@ mod tests {
         assert_eq!(res, IdempotentResult::Changed);
         assert_eq!(
             check_gemini_cli_hook_at_path_with_preferred(&settings_path, lean).unwrap(),
-            HookStatus::Installed
+            HookStatus::Configured
         );
         assert_eq!(
             installed_gemini_cli_hook_command_at_path(&settings_path).as_deref(),
@@ -1957,7 +1884,7 @@ mod tests {
         assert_eq!(res, IdempotentResult::Changed);
         assert_eq!(
             check_codex_cli_hook_at_path_with_preferred(&config_path, lean).unwrap(),
-            HookStatus::Installed
+            HookStatus::Configured
         );
         assert_eq!(
             installed_codex_cli_hook_command_at_path(&config_path).as_deref(),
@@ -1971,5 +1898,113 @@ mod tests {
         let content = std::fs::read_to_string(&config_path).unwrap();
         assert!(content.contains("other-hook"));
         assert!(content.contains(lean));
+        let parsed: toml::Table = toml::from_str(&content).unwrap();
+        let hooks = &parsed["hooks"];
+        assert_eq!(hooks["pre_tool_use"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks["PreToolUse"][0]["matcher"].as_str(), Some("^Bash$"));
+        let handler = &hooks["PreToolUse"][0]["hooks"][0];
+        assert_eq!(handler["type"].as_str(), Some("command"));
+        assert_eq!(handler["command"].as_str(), Some(lean));
+    }
+
+    #[test]
+    fn codex_installs_a_single_nested_registration_and_preserves_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let desired = Some("'/home/test bin/rch-hook'");
+        for dry_run in [true, false] {
+            assert_eq!(edit_codex_hook(&path, None, dry_run).unwrap(), IdempotentResult::Unchanged);
+        }
+        assert!(matches!(edit_codex_hook(&path, desired, true).unwrap(), IdempotentResult::WouldChange(_)));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        let policy = "# operator policy\nmodel = 'custom' # keep this\n[hooks]\npre_tool_use = 'search'\n";
+        std::fs::write(&path, policy).unwrap();
+        assert_eq!(edit_codex_hook(&path, desired, false).unwrap(), IdempotentResult::Changed);
+        let installed = std::fs::read_to_string(&path).unwrap();
+        assert!(installed.starts_with(policy));
+        let doc = toml::from_str::<toml::Table>(&installed).unwrap();
+        let groups = doc["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["matcher"].as_str(), Some("^Bash$"));
+        assert_eq!(groups[0]["hooks"][0]["command"].as_str(), desired);
+        assert_eq!(edit_codex_hook(&path, desired, false).unwrap(), IdempotentResult::Unchanged);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(edit_codex_hook(&path, None, false).unwrap(), IdempotentResult::Changed);
+        let remaining = std::fs::read_to_string(&path).unwrap();
+        assert!(remaining.starts_with(policy));
+        assert!(!remaining.contains("rch-hook"));
+    }
+
+    #[test]
+    fn codex_json_registration_tracks_disable_state_and_preserves_other_handlers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let json = dir.path().join("hooks.json");
+        let cmd = Some("rch-hook");
+        let peer = serde_json::json!({"type": "command", "command": "search", "timeout": 7});
+        let document = serde_json::json!({"hooks": {"PreToolUse": [{
+            "matcher": "^Bash$", "hooks": [peer, {"type": "command", "command": "rch"}]
+        }]}});
+        std::fs::write(&json, document.to_string()).unwrap();
+        let state = format!("[hooks.state.'{}:pre_tool_use:0:1']\nenabled = false\n", json.display());
+        std::fs::write(&path, &state).unwrap();
+        assert_eq!(check_codex_cli_hook_at_path_with_preferred(&path, "rch-hook").unwrap(), HookStatus::Disabled);
+        assert!(edit_codex_hook(&path, cmd, false).is_err());
+        assert_eq!(std::fs::read_to_string(&json).unwrap(), document.to_string());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), state);
+        let enabled = "[features]\nhooks = true\n";
+        std::fs::write(&path, enabled).unwrap();
+        assert_eq!(edit_codex_hook(&path, cmd, false).unwrap(), IdempotentResult::Changed);
+        assert_eq!(installed_codex_cli_hook_command_at_path(&path).as_deref(), cmd);
+        assert_eq!(edit_codex_hook(&path, cmd, false).unwrap(), IdempotentResult::Unchanged);
+        assert_eq!(edit_codex_hook(&path, None, false).unwrap(), IdempotentResult::Changed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), enabled);
+        let saved = HookSettings::read(&json).unwrap().json_object().unwrap();
+        assert_eq!(saved["hooks"]["PreToolUse"][0]["hooks"], serde_json::json!([peer]));
+    }
+
+    #[test]
+    fn codex_ambiguous_disabled_and_invalid_config_never_gets_replaced() {
+        let native = r#"{"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[{"type":"command","command":"rch"}]}]}}"#;
+        for (toml, json) in [
+            ("[hooks]\npre_tool_use = 'rch'\n", native),
+            ("[hooks]\npre_tool_use = 'rch --custom'\n", "{}"),
+            ("[hooks]\npre_tool_use = ['rch', 'rch']\n", "{}"),
+            ("[hooks]\npre_tool_use = 'secret", "{}"),
+            ("[hooks]\npre_tool_use = 3\n", "{}"),
+            ("[features]\nhooks = false\n", native),
+            ("[features]\ncodex_hooks = false\n", "{}"),
+            ("[hooks]\n", "{"),
+            ("[hooks]\n", r#"{"hooks":{},"hooks":{}}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let external = dir.path().join("hooks.json");
+            std::fs::write(&path, toml).unwrap();
+            std::fs::write(&external, json).unwrap();
+            for dry_run in [true, false] {
+                let err = edit_codex_hook(&path, Some("rch-hook"), dry_run).unwrap_err();
+                assert!(!format!("{err:#}").contains("secret"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), toml);
+                assert_eq!(std::fs::read_to_string(&external).unwrap(), json);
+                assert_eq!(dir.path().read_dir().unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn other_agent_editors_refuse_malformed_or_conflicting_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for original in ["{", "[]", r#"{"hooks":false,"experimental":[]}"#,
+            r#"{"hooks":{"pre_tool_use":[{"command":"rch"},{"command":"rch-hook"}]},"experimental":{"preCompileCommand":"search"}}"#] {
+            std::fs::write(&path, original).unwrap();
+            for dry_run in [true, false] {
+                assert!(edit_gemini_hook(&path, Some("rch-hook"), dry_run).is_err());
+                assert!(edit_continue_hook(&path, Some("rch-hook"), dry_run).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+                assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            }
+        }
     }
 }

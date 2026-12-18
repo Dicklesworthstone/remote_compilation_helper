@@ -89,7 +89,8 @@ impl AgentKind {
         match self {
             AgentKind::ClaudeCode => HookSupport::Full,
             AgentKind::GeminiCli => HookSupport::Full,
-            AgentKind::CodexCli => HookSupport::Full,
+            // User registration alone cannot establish Codex trust or policy.
+            AgentKind::CodexCli => HookSupport::Partial,
             AgentKind::ContinueDev => HookSupport::Partial,
             AgentKind::Cursor => HookSupport::DetectionOnly,
             AgentKind::Windsurf => HookSupport::DetectionOnly,
@@ -100,6 +101,12 @@ impl AgentKind {
 
     /// Default configuration path for this agent.
     pub fn default_config_path(&self) -> Option<PathBuf> {
+        if *self == AgentKind::CodexCli
+            && let Some(root) = std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty())
+        {
+            let root = PathBuf::from(root);
+            return root.is_absolute().then(|| root.join("config.toml"));
+        }
         let home = dirs::home_dir()?;
         match self {
             AgentKind::ClaudeCode => Some(home.join(".claude").join("settings.json")),
@@ -434,7 +441,7 @@ mod tests {
         // Full support agents
         assert_eq!(AgentKind::ClaudeCode.hook_support(), HookSupport::Full);
         assert_eq!(AgentKind::GeminiCli.hook_support(), HookSupport::Full);
-        assert_eq!(AgentKind::CodexCli.hook_support(), HookSupport::Full);
+        assert_eq!(AgentKind::CodexCli.hook_support(), HookSupport::Partial);
 
         // Partial support
         assert_eq!(AgentKind::ContinueDev.hook_support(), HookSupport::Partial);
@@ -474,7 +481,7 @@ mod tests {
         assert_eq!(agent.kind, AgentKind::CodexCli);
         assert_eq!(agent.version, None);
         assert_eq!(agent.detection_method, DetectionMethod::NotDetected);
-        assert_eq!(agent.hook_support, HookSupport::Full);
+        assert_eq!(agent.hook_support, HookSupport::Partial);
         // Config path should be populated from default
         assert!(agent.config_path.is_some());
         eprintln!("  Default config_path: {:?}", agent.config_path);
@@ -694,7 +701,7 @@ mod tests {
                         match kind {
                             AgentKind::ClaudeCode => assert!(path_str.contains(".claude")),
                             AgentKind::GeminiCli => assert!(path_str.contains(".gemini")),
-                            AgentKind::CodexCli => assert!(path_str.contains(".codex")),
+                            AgentKind::CodexCli => assert!(path_str.ends_with("config.toml")),
                             AgentKind::ContinueDev => assert!(path_str.contains(".continue")),
                             AgentKind::Cursor => assert!(path_str.contains(".cursor")),
                             AgentKind::Windsurf => assert!(path_str.contains(".windsurf")),
