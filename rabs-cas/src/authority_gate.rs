@@ -2,15 +2,13 @@
 //!
 //! FrankenSQLite becomes the AUTHORITATIVE metadata engine only after
 //! matching the reference SQLite backend under the gate's executed
-//! lanes; until then it is dogfood/differential only. The gate is a
-//! runtime chokepoint, not a report: `open_authoritative_store` (available
-//! with the `fsqlite` feature) is
-//! the way to obtain an authoritative store, and it opens FrankenSQLite
-//! only when every lane passed in THIS process against THIS build.
+//! lanes. Production continues to open the reference engine directly.
+//! The opt-in `open_authoritative_store` (feature `fsqlite`) opens the
+//! candidate only when every lane passed in this process against this build.
 //! A verdict is never persisted or trusted across restarts — a
 //! regression in the candidate demotes it at the next startup.
 //!
-//! Lanes (all executed for real, per evaluation):
+//! Qualification runs in a fresh directory on every evaluation.
 //!
 //! - **Differential**: one deterministic operation script — success
 //!   paths AND typed-refusal probes across the full store surface —
@@ -29,6 +27,9 @@
 //! - **Concurrency**: a second connection to the same database while a
 //!   write transaction is open must behave like the reference (refuse
 //!   or serialize — and identically), and the final state must match.
+//! - **Publication recovery**: after the basic checks pass, inject H015
+//!   SQL failures throughout commit and divergence handling. Compare
+//!   cold snapshots and require reconciliation and retry at every step.
 //!
 //! Outcome normalization: engine-level error TEXT is presentation, not
 //! semantics, so `StoreError::Backend(_)` compares by class, never by
@@ -39,6 +40,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
 use rabs_protocol::generation::{
@@ -49,6 +51,7 @@ use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
 use rabs_protocol::wire_time::PeerId;
 use rabs_protocol::worker_fence::WorkerSessionOffer;
 
+use crate::crash_matrix::{CrashMatrixReport, run_crash_matrix};
 #[cfg(feature = "fsqlite")]
 use crate::metadata_store::FsqliteEngine;
 #[cfg(any(test, feature = "fsqlite"))]
@@ -84,15 +87,28 @@ pub enum GateLane {
     Crash,
     /// Second-connection behavior under an open write transaction.
     Concurrency,
+    /// Interrupted publication, quarantine, cold reconciliation and retry.
+    PublicationRecovery,
 }
 
 impl GateLane {
-    const fn name(self) -> &'static str {
+    const REQUIRED: [Self; 5] = [
+        Self::Differential,
+        Self::Migration,
+        Self::Crash,
+        Self::Concurrency,
+        Self::PublicationRecovery,
+    ];
+
+    /// Stable lane identifier used in qualification reports.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Differential => "differential",
             Self::Migration => "migration",
             Self::Crash => "crash",
             Self::Concurrency => "concurrency",
+            Self::PublicationRecovery => "publication-recovery",
         }
     }
 }
@@ -112,6 +128,8 @@ pub struct LaneReport {
 /// The full gate verdict: promotion requires EVERY lane to pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateVerdict {
+    /// Per-run evidence directory, absent if allocation failed.
+    pub evidence_dir: Option<PathBuf>,
     /// All lane reports, in evaluation order.
     pub lanes: Vec<LaneReport>,
 }
@@ -120,7 +138,13 @@ impl GateVerdict {
     /// Whether the candidate may serve authoritatively.
     #[must_use]
     pub fn promoted(&self) -> bool {
-        !self.lanes.is_empty() && self.lanes.iter().all(|lane| lane.passed)
+        self.evidence_dir.is_some()
+            && self
+                .lanes
+                .iter()
+                .map(|report| report.lane)
+                .eq(GateLane::REQUIRED)
+            && self.lanes.iter().all(|lane| lane.passed)
     }
 
     /// The failed lanes, for refusal reporting.
@@ -241,9 +265,7 @@ fn outcome<T: std::fmt::Debug>(
 /// refusal probes over the WHOLE store surface, recorded step by step.
 /// Returns the transcript and the final differential snapshot.
 #[allow(clippy::too_many_lines)]
-fn operation_script(
-    store: &mut dyn RabsMetadataStore,
-) -> (Vec<String>, Result<Vec<String>, StoreError>) {
+fn operation_script(store: &mut dyn RabsMetadataStore) -> Result<Vec<String>, StoreError> {
     let mut t = Vec::new();
     let active = authority(1).digest;
     let wrong = authority(2).digest;
@@ -757,8 +779,14 @@ fn operation_script(
     outcome(&mut t, "release", &store.release_authority(&active));
     outcome(&mut t, "handover", &store.acquire_authority(&authority(2)));
 
-    let snapshot = store.differential_snapshot();
-    (t, snapshot)
+    // Two engines failing to produce a snapshot is never evidence
+    // that their durable state matches. Even an empty store has epochs.
+    let snapshot = store.differential_snapshot()?;
+    if snapshot.is_empty() {
+        return Err(StoreError::Corruption("empty differential snapshot".into()));
+    }
+    t.extend(snapshot);
+    Ok(t)
 }
 
 fn open_store(
@@ -792,12 +820,7 @@ fn differential_lane(
 ) -> LaneReport {
     let run = |opener: &EngineOpener<'_>, path: PathBuf| -> Result<Vec<String>, StoreError> {
         let mut store = open_store(opener, &path)?;
-        let (mut transcript, snapshot) = operation_script(&mut store);
-        match snapshot {
-            Ok(mut lines) => transcript.append(&mut lines),
-            Err(error) => transcript.push(format!("snapshot: Err({error:?})")),
-        }
-        Ok(transcript)
+        operation_script(&mut store)
     };
     let reference_out = run(reference, root.join("differential-ref.db"));
     let candidate_out = run(candidate, root.join("differential-cand.db"));
@@ -869,14 +892,16 @@ fn migration_lane(
                     detail: divergence,
                 };
             }
-            let expected = format!("fresh-version: {SCHEMA_VERSION}");
-            if reference_lines.first() != Some(&expected) {
+            if reference_lines.first() != Some(&format!("fresh-version: {SCHEMA_VERSION}"))
+                || reference_lines.get(1) != Some(&format!("reopen-version: {SCHEMA_VERSION}"))
+            {
                 return LaneReport {
                     lane: GateLane::Migration,
                     passed: false,
                     detail: format!(
-                        "migration chain did not reach v{SCHEMA_VERSION}: {:?}",
-                        reference_lines.first()
+                        "expected schema v{SCHEMA_VERSION} before and after reopen, got {:?} and {:?}",
+                        reference_lines.first(),
+                        reference_lines.get(1)
                     ),
                 };
             }
@@ -1084,21 +1109,117 @@ fn concurrency_lane(
     }
 }
 
-/// Run every gate lane for a candidate engine against a reference
-/// engine. `root` must be a writable directory; each lane creates its
-/// own database files under it (nothing is deleted).
+fn compare_recovery(
+    reference: &CrashMatrixReport,
+    candidate: &CrashMatrixReport,
+) -> Result<String, String> {
+    for (name, report) in [("reference", reference), ("candidate", candidate)] {
+        report
+            .check_coverage()
+            .map_err(|why| format!("{name} {why}"))?;
+    }
+    if reference.commit_boundaries != candidate.commit_boundaries
+        || reference.divergence_boundaries != candidate.divergence_boundaries
+    {
+        return Err(format!(
+            "commit/divergence boundaries differ, reference={}/{} candidate={}/{}",
+            reference.commit_boundaries,
+            reference.divergence_boundaries,
+            candidate.commit_boundaries,
+            candidate.divergence_boundaries
+        ));
+    }
+    // Both traces have exactly the declared phase sequence and lengths.
+    for ((point, expected), (_, observed)) in reference.snapshots.iter().zip(&candidate.snapshots) {
+        if let Some(detail) = first_divergence(expected, observed) {
+            return Err(format!("{point}: {detail}"));
+        }
+    }
+    Ok(format!(
+        "{} commit and {} divergence boundaries, {} identical cold snapshots, reconciliation and retry passed",
+        reference.commit_boundaries,
+        reference.divergence_boundaries,
+        reference.snapshots.len()
+    ))
+}
+
+fn publication_recovery(
+    root: &Path,
+    reference: &EngineOpener<'_>,
+    candidate: &EngineOpener<'_>,
+) -> Result<String, String> {
+    let run = |side: &str, opener: &EngineOpener<'_>| {
+        let dir = root.join(format!("recovery-{side}"));
+        std::fs::create_dir(&dir).map_err(|e| format!("{side} recovery directory: {e}"))?;
+        run_crash_matrix(&dir, opener).map_err(|e| format!("{side} recovery failed: {e:?}"))
+    };
+    compare_recovery(&run("reference", reference)?, &run("candidate", candidate)?)
+}
+
+// Each run commits fixed primary keys. Reusing the previous run's files
+// would turn a restart into a duplicate-key refusal. Atomic creation also
+// keeps concurrent evaluations and reused process IDs independent.
+fn evaluation_root(root: &Path) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = root.join(format!("h024-{}-{n}", std::process::id()));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Qualify a candidate against a reference engine. Each evaluation creates
+/// a new directory under the caller's writable `root` and keeps its evidence.
 pub fn evaluate_gate(
     root: &Path,
     reference: &EngineOpener<'_>,
     candidate: &EngineOpener<'_>,
 ) -> GateVerdict {
+    let root = match evaluation_root(root) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return GateVerdict {
+                evidence_dir: None,
+                lanes: GateLane::REQUIRED
+                    .into_iter()
+                    .map(|lane| LaneReport {
+                        lane,
+                        passed: false,
+                        detail: format!("not run, cannot create qualification directory: {error}"),
+                    })
+                    .collect(),
+            };
+        }
+    };
+    let mut lanes = vec![
+        differential_lane(&root, reference, candidate),
+        migration_lane(&root, reference, candidate),
+        crash_lane(&root, reference, candidate),
+        concurrency_lane(&root, reference, candidate),
+    ];
+    let recovery = if lanes.iter().all(|report| report.passed) {
+        publication_recovery(&root, reference, candidate)
+    } else {
+        Err("not run, prerequisite checks failed".to_owned())
+    };
+    lanes.push(LaneReport {
+        lane: GateLane::PublicationRecovery,
+        passed: recovery.is_ok(),
+        detail: recovery.unwrap_or_else(std::convert::identity),
+    });
     GateVerdict {
-        lanes: vec![
-            differential_lane(root, reference, candidate),
-            migration_lane(root, reference, candidate),
-            crash_lane(root, reference, candidate),
-            concurrency_lane(root, reference, candidate),
-        ],
+        evidence_dir: Some(root),
+        lanes,
     }
 }
 
@@ -1119,7 +1240,7 @@ pub fn frankensqlite_gate(root: &Path) -> GateVerdict {
     evaluate_gate(root, &reference_opener(), &frankensqlite_opener())
 }
 
-/// THE runtime chokepoint (R59): open the authoritative metadata store
+/// Opt-in selection (R59). Open the authoritative metadata store
 /// at `db_path`, selecting FrankenSQLite only if it passes every gate
 /// lane executed under `gate_root` in this process. Any lane failure —
 /// including any differential mismatch — keeps the reference engine
@@ -1179,16 +1300,14 @@ pub fn render_verdict(verdict: &GateVerdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn fresh_root(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("rabs-h024-{}-{}-{}", std::process::id(), tag, n));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        tempfile::Builder::new()
+            .prefix(&format!("rabs-h024-{tag}-"))
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep()
     }
 
     #[test]
@@ -1196,24 +1315,98 @@ mod tests {
         // Self-check against false refusals: an engine differentially
         // compared with itself must pass every lane.
         let root = fresh_root("ref-ref");
+        let sentinel = root.join("concurrency-ref.db");
+        std::fs::write(&sentinel, b"evidence from an earlier release").unwrap();
         let verdict = evaluate_gate(&root, &reference_opener(), &reference_opener());
         assert!(
             verdict.promoted(),
             "reference-vs-reference must pass every lane:\n{}",
             render_verdict(&verdict)
         );
-        assert_eq!(verdict.lanes.len(), 4);
+        assert_eq!(verdict.lanes.len(), 5);
+        assert_eq!(
+            std::fs::read(sentinel).unwrap(),
+            b"evidence from an earlier release"
+        );
+        let evidence = verdict.evidence_dir.as_ref().unwrap();
+        assert_eq!(evidence.parent(), Some(root.as_path()));
+        assert!(evidence.join("recovery-candidate/commit-0.db").is_file());
+        assert!(verdict.lanes[4].detail.contains("identical cold snapshots"));
+        let mut missing = verdict.clone();
+        missing.lanes.pop();
+        assert!(!missing.promoted(), "a passing prefix is incomplete");
+        missing.lanes.push(verdict.lanes[0].clone());
+        assert!(!missing.promoted(), "a duplicate cannot replace recovery");
+        let mut failed = verdict;
+        failed.lanes[4].passed = false;
+        assert!(!failed.promoted());
     }
 
-    /// A candidate engine that silently drops every INSERT into `pins`
-    /// — the planted divergence the gate MUST catch.
+    #[test]
+    fn h024_repeated_qualification_never_reuses_previous_evidence() {
+        let root = fresh_root("restart");
+        let sentinel = root.join("concurrency-ref.db");
+        std::fs::write(&sentinel, b"evidence from an earlier release").unwrap();
+        let first = evaluation_root(&root).unwrap();
+        let second = evaluation_root(&root).unwrap();
+        assert_ne!(first, second);
+        for dir in [&first, &second] {
+            assert!(dir.is_dir());
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+        }
+        let unavailable = evaluate_gate(&sentinel, &reference_opener(), &reference_opener());
+        assert!(!unavailable.promoted());
+        assert!(unavailable.evidence_dir.is_none());
+        assert_eq!(unavailable.failures().len(), 5);
+        assert_eq!(
+            std::fs::read(sentinel).unwrap(),
+            b"evidence from an earlier release"
+        );
+    }
+
+    #[test]
+    fn h024_recovery_refuses_shared_violations_truncation_and_snapshot_drift() {
+        let root = fresh_root("recovery");
+        let reference = run_crash_matrix(&root, &reference_opener()).unwrap();
+        let mut candidate = reference.clone();
+        let last = candidate.snapshots.last_mut().unwrap();
+        let point = last.0.clone();
+        last.1.push("unrecorded object".to_owned());
+        let failure = compare_recovery(&reference, &candidate).unwrap_err();
+        assert!(failure.contains(&point) && failure.contains("unrecorded object"));
+
+        candidate.snapshots.pop();
+        let failure = compare_recovery(&candidate, &candidate).unwrap_err();
+        assert!(failure.contains("missing snapshot") && failure.contains(&point));
+
+        let mut broken = reference;
+        broken
+            .violations
+            .push("missing reachability pin".to_owned());
+        let failure = compare_recovery(&broken, &broken).unwrap_err();
+        assert!(failure.contains("missing reachability pin"));
+    }
+
+    enum Fault {
+        DropPins,
+        SnapshotRead,
+        RefuseAuthority,
+        ReopenedVersion { reads: u32 },
+    }
+
     struct SabotagedEngine {
         inner: RusqliteEngine,
+        fault: Fault,
     }
 
     impl SqlEngine for SabotagedEngine {
         fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, StoreError> {
-            if sql.contains("INSERT INTO pins") {
+            if matches!(self.fault, Fault::RefuseAuthority)
+                && sql.contains("INTO coordinator_authorities")
+            {
+                return Err(StoreError::Backend("authority write failed".to_owned()));
+            }
+            if matches!(self.fault, Fault::DropPins) && sql.contains("INSERT INTO pins") {
                 return Ok(1); // claims success, writes nothing
             }
             self.inner.execute(sql, params)
@@ -1224,8 +1417,73 @@ mod tests {
             sql: &str,
             params: &[SqlValue],
         ) -> Result<Vec<Vec<SqlValue>>, StoreError> {
+            if matches!(self.fault, Fault::SnapshotRead)
+                && sql.starts_with("SELECT version, applied_seq FROM schema_epochs")
+            {
+                return Err(StoreError::Backend("snapshot read failed".to_owned()));
+            }
+            if let Fault::ReopenedVersion { reads } = &mut self.fault
+                && sql == "SELECT MAX(version) FROM schema_epochs"
+            {
+                // A fresh file has one version read. Reopening first
+                // checks the migration high water, then reads it again.
+                *reads += 1;
+                if *reads == 2 {
+                    return Ok(vec![vec![SqlValue::Int(i64::from(SCHEMA_VERSION) + 1)]]);
+                }
+            }
             self.inner.query(sql, params)
         }
+    }
+
+    #[test]
+    fn h024_persistent_write_failure_stops_after_diagnosing_the_first_failed_retry() {
+        let root = fresh_root("persistent");
+        let report = run_crash_matrix(&root, &|path| {
+            Ok(SabotagedEngine {
+                inner: RusqliteEngine::open(path)?,
+                fault: Fault::RefuseAuthority,
+            })
+        })
+        .unwrap();
+        let failure = report.check_coverage().unwrap_err();
+        assert!(failure.contains("retry failed"), "{failure}");
+        assert!(failure.contains("authority write failed"), "{failure}");
+        assert_eq!(report.snapshots.len(), 1);
+        assert_eq!(report.snapshots[0].0, "commit-0");
+        assert!(!root.join("commit-1.db").exists());
+    }
+
+    #[test]
+    fn h024_identical_snapshot_failures_are_not_a_match() {
+        let root = fresh_root("snapshot");
+        let fail = |path: &Path| -> Result<Box<dyn SqlEngine>, StoreError> {
+            Ok(Box::new(SabotagedEngine {
+                inner: RusqliteEngine::open(path)?,
+                fault: Fault::SnapshotRead,
+            }))
+        };
+        let lane = differential_lane(&root, &fail, &fail);
+        assert!(!lane.passed, "{}", lane.detail);
+        assert!(
+            lane.detail.contains("snapshot read failed"),
+            "{}",
+            lane.detail
+        );
+    }
+
+    #[test]
+    fn h024_same_schema_drift_on_reopen_still_fails_migration() {
+        let root = fresh_root("migration");
+        let drift = |path: &Path| -> Result<Box<dyn SqlEngine>, StoreError> {
+            Ok(Box::new(SabotagedEngine {
+                inner: RusqliteEngine::open(path)?,
+                fault: Fault::ReopenedVersion { reads: 0 },
+            }))
+        };
+        let lane = migration_lane(&root, &drift, &drift);
+        assert!(!lane.passed, "{}", lane.detail);
+        assert!(lane.detail.contains("reopen-version"), "{}", lane.detail);
     }
 
     #[test]
@@ -1235,8 +1493,12 @@ mod tests {
         // differential lane and be refused promotion.
         let root = fresh_root("sabotage");
         let sabotaged = |path: &Path| -> Result<Box<dyn SqlEngine>, StoreError> {
-            RusqliteEngine::open(path)
-                .map(|inner| Box::new(SabotagedEngine { inner }) as Box<dyn SqlEngine>)
+            RusqliteEngine::open(path).map(|inner| {
+                Box::new(SabotagedEngine {
+                    inner,
+                    fault: Fault::DropPins,
+                }) as Box<dyn SqlEngine>
+            })
         };
         let verdict = evaluate_gate(&root, &reference_opener(), &sabotaged);
         assert!(!verdict.promoted(), "sabotaged candidate must not promote");
@@ -1263,13 +1525,14 @@ mod tests {
         let root = fresh_root("real");
         let verdict = frankensqlite_gate(&root);
         println!("{}", render_verdict(&verdict));
-        assert_eq!(verdict.lanes.len(), 4);
+        assert_eq!(verdict.lanes.len(), 5);
         for lane in &verdict.lanes {
             assert!(!lane.detail.is_empty(), "every lane must explain itself");
         }
         let db_root = fresh_root("real-db");
         let (selection, mut store) =
             open_authoritative_store(&root, &db_root.join("authoritative.db")).unwrap();
+        assert_ne!(selection.verdict.evidence_dir, verdict.evidence_dir);
         assert_eq!(
             selection.authority == SelectedAuthority::FrankenSqlite,
             selection.verdict.promoted(),

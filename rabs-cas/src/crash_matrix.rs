@@ -145,6 +145,45 @@ pub struct CrashMatrixReport {
     pub snapshots: Vec<(String, Vec<String>)>,
 }
 
+impl CrashMatrixReport {
+    /// Matching reports alone cannot establish that either run covered
+    /// the protocol. Check each trace against the driver's sequence, which
+    /// includes one final uninterrupted run after the injected failures.
+    pub(crate) fn check_coverage(&self) -> Result<(), String> {
+        if let Some(first) = self.violations.first() {
+            return Err(format!(
+                "{} violation(s), first: {first}",
+                self.violations.len()
+            ));
+        }
+        let mut snapshots = self.snapshots.iter();
+        for (phase, count) in [
+            (MatrixPhase::Commit, self.commit_boundaries),
+            (MatrixPhase::Divergence, self.divergence_boundaries),
+        ] {
+            // Same lower bound as the reference H015 acceptance test.
+            if count <= 20 || count >= KILL_POINT_CAP {
+                return Err(format!("{} reached {count} boundaries", phase.tag()));
+            }
+            for k in 0..=count {
+                let expected = format!("{}-{k}", phase.tag());
+                match snapshots.next() {
+                    Some((name, rows)) if name == &expected && !rows.is_empty() => {}
+                    Some((name, _)) if name == &expected => {
+                        return Err(format!("empty snapshot at {expected}"));
+                    }
+                    Some((name, _)) => return Err(format!("expected {expected}, found {name}")),
+                    None => return Err(format!("missing snapshot at {expected}")),
+                }
+            }
+        }
+        if let Some((name, _)) = snapshots.next() {
+            return Err(format!("unexpected snapshot at {name}"));
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------
 // Scenario fixtures (self-contained; the matrix is its own world).
 // ---------------------------------------------------------------------
@@ -600,16 +639,13 @@ pub fn run_crash_matrix<E: SqlEngine>(
             store.engine_mut().arm(k);
             let armed = run_phase(&mut store, phase, 0);
             drop(store);
-            let crashed = match &armed {
-                Ok(_) => false,
-                Err(e) if is_injected(e) => true,
-                Err(e) => {
-                    report
-                        .violations
-                        .push(format!("{}[k={k}]: non-crash error {e:?}", phase.tag()));
-                    true // still recover + retry below
-                }
-            };
+            if let Err(e) = &armed
+                && !is_injected(e)
+            {
+                report
+                    .violations
+                    .push(format!("{}[k={k}]: non-crash error {e:?}", phase.tag()));
+            }
 
             // Reopen cold; recovery invariants; snapshot for the
             // cross-engine differential.
@@ -630,7 +666,14 @@ pub fn run_crash_matrix<E: SqlEngine>(
                     .push(format!("{}[k={k}]: retry failed {e:?}", phase.tag())),
             }
 
-            if !crashed {
+            // A real failure makes the trace unusable. Finish diagnosing
+            // this boundary, then stop before a persistent backend error
+            // creates thousands of additional databases. check_coverage
+            // rejects the recorded violation and the incomplete trace.
+            if !report.violations.is_empty() {
+                return Ok(report);
+            }
+            if armed.is_ok() {
                 match phase {
                     MatrixPhase::Commit => report.commit_boundaries = k,
                     MatrixPhase::Divergence => report.divergence_boundaries = k,
@@ -654,15 +697,14 @@ mod tests {
     #[cfg(feature = "fsqlite")]
     use crate::metadata_store::FsqliteEngine;
     use crate::metadata_store::RusqliteEngine;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     fn fresh_root(tag: &str) -> PathBuf {
-        let n = DIR_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("rabs-h015-{}-{tag}-{n}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        root
+        tempfile::Builder::new()
+            .prefix(&format!("rabs-h015-{tag}-"))
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep()
     }
 
     #[test]
@@ -671,6 +713,7 @@ mod tests {
             RusqliteEngine::open(path)
         })
         .unwrap();
+        report.check_coverage().unwrap();
         assert!(
             report.violations.is_empty(),
             "violations: {:#?}",
@@ -701,6 +744,8 @@ mod tests {
             FsqliteEngine::open(path)
         })
         .unwrap();
+        reference.check_coverage().unwrap();
+        candidate.check_coverage().unwrap();
         assert!(
             candidate.violations.is_empty(),
             "candidate violations: {:#?}",

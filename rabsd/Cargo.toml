@@ -15,6 +15,10 @@ publish = false
 [lib]
 doctest = true
 
+[features]
+# Offline H024 comparison only. Live stores keep the production backend.
+fsqlite = ["rabs-cas/fsqlite"]
+
 # Daemon crate: composes the domain crates and (via rabs-asupersync) the
 # runtime. The edge/coord role split is structural (src/edge.rs, src/coord.rs)
 # even while both ship in one binary — invariant: authority, durable state,

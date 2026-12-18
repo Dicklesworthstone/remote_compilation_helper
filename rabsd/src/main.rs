@@ -8,6 +8,7 @@
 //!
 //! - `--version` / `--help`
 //! - `--check-config` — parse + validate config, print resolved values
+//! - `--qualify-cas-storage` — offline metadata engine comparison (fsqlite feature)
 //! - `--run-for-ms N` — auto-shutdown after N ms (acceptance harness)
 //! - `--worker-prepare` — capture an explicit source projection into a saved bundle
 //! - `--canonical-compile-local` — canonical local Cargo commands with dependency caching
@@ -702,6 +703,58 @@ fn deliver_reply(reply: impl std::fmt::Display) {
     }
 }
 
+// This command has no daemon state or configuration dependency. A refusal
+// must reach the caller even when the ordinary reference engine works.
+fn qualify_cas_storage(args: &[String]) {
+    let [_, root] = args else {
+        client_error(
+            2,
+            format_args!("usage: rabsd --qualify-cas-storage <absolute-evidence-directory>"),
+        );
+    };
+    let root = std::path::Path::new(root);
+    if !root.is_absolute() {
+        client_error(
+            2,
+            format_args!("rabsd: qualification requires an absolute evidence directory"),
+        );
+    }
+    #[cfg(not(feature = "fsqlite"))]
+    client_error(
+        2,
+        format_args!("rabsd: storage qualification requires a build with --features fsqlite"),
+    );
+    #[cfg(feature = "fsqlite")]
+    {
+        let verdict = rabs_cas::authority_gate::frankensqlite_gate(root);
+        let qualified = verdict.promoted();
+        let lanes: Vec<_> = verdict
+            .lanes
+            .iter()
+            .map(|lane| {
+                serde_json::json!({
+                    "name": lane.lane.name(),
+                    "passed": lane.passed,
+                    "detail": lane.detail,
+                })
+            })
+            .collect();
+        deliver_reply(serde_json::json!({
+            "v": 1,
+            "kind": "rabs-cas-storage-qualification",
+            "build_identity": rabs_protocol::release_authorization::default_build_identity(),
+            "reference": "rusqlite",
+            "candidate": "fsqlite",
+            "evidence_dir": verdict.evidence_dir,
+            "qualified": qualified,
+            "lanes": lanes,
+        }));
+        if !qualified {
+            std::process::exit(1);
+        }
+    }
+}
+
 fn run_operator(request: &serde_json::Value) {
     let config = load_config()
         .unwrap_or_else(|error| client_error(1, format_args!("rabsd: config error: {error}")));
@@ -909,6 +962,8 @@ fn main() {
                 "rabsd {VERSION} — RABS edge+coordinator daemon\n\
                  \n\
                  USAGE: rabsd [--version|--help|--check-config|--run-for-ms N]\n\
+                 OFFLINE: rabsd --qualify-cas-storage <absolute-evidence-directory> (requires --features fsqlite)\n\
+                 Compares metadata engines in a new directory. Leaves live stores unchanged.\n\
                  CANONICAL LOCAL: rabsd --canonical-compile-local <profile.json>\n\
                  Captures source/toolchain, then runs selected cargo check/build/clippy/doc/test/run/bench --offline --locked at canonical paths.\n\
                  profile version canonical-compile-local-v1 requires source_root, toolchain_root, state_root,\n\
@@ -1378,6 +1433,10 @@ fn main() {
                 "namespace": namespace,
             });
             run_operator(&request);
+            return;
+        }
+        Some("--qualify-cas-storage") => {
+            qualify_cas_storage(&args);
             return;
         }
         Some("--check-config") => match load_config() {

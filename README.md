@@ -1246,6 +1246,11 @@ command, pass `--cas-root` explicitly. Rollout commands take `--state-dir`
 for the parent directory. These flags take precedence and accept relative
 paths from the current directory.
 
+The daemon and inspection commands use SQLite through `rusqlite` for CAS
+metadata. To compare FrankenSQLite against that engine, see the
+[offline qualification command](docs/rabs-cas-maintenance.md#qualify-a-candidate-metadata-engine-offline).
+It uses separate test databases and leaves the live store unchanged.
+
 The following session inspects an existing store. The `jq` examples select
 fields from JSON so you can see the totals without a long list of paths.
 

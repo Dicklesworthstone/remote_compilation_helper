@@ -47,7 +47,6 @@ pub mod chunking;
 pub mod closure_validation;
 pub mod collision_policy;
 pub mod compression_policy;
-#[cfg(feature = "experimental-unwired-models")]
 pub mod crash_matrix;
 pub mod daemon_paths;
 pub mod dependency_snapshot;

@@ -6,6 +6,33 @@ A quota breach is advisory; it never enables physical deletion, releases a pin,
 or evicts a published result. The previous startup GC audit remains available
 in this default mode.
 
+## Qualify a candidate metadata engine offline
+
+The daemon and offline tools use rusqlite for production metadata.
+An optional daemon build can compare FrankenSQLite with that reference
+without opening the live index or starting a daemon. Build the candidate
+with `rch exec --require-remote -- cargo build --locked -p rabsd --features fsqlite`.
+Run the resulting binary against an existing, writable directory on a
+local filesystem with room for the test databases.
+
+```sh
+target/debug/rabsd --qualify-cas-storage "$evidence_directory"
+```
+
+Each invocation creates a separate directory and leaves the databases
+there. The JSON report identifies the build, evidence directory, engines
+and outcome of each check. Exit 0 requires all five checks to pass. Exit 1
+indicates a refusal or a failure to deliver the report. Exit 2 indicates
+invalid arguments or a build without the optional feature.
+
+The first four checks compare store operations, migrations, recovery
+after a dropped connection and competing writers. If they pass, the fifth
+injects SQL failures throughout publication and divergence handling,
+reopens each database, checks startup reconciliation and retries, and
+compares the two engines' recovered rows at each boundary.
+Power-loss testing and a sustained workload soak remain separate.
+Qualification leaves the production engine unchanged.
+
 ## Inspecting a store and running offline maintenance
 
 `rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `action show`,

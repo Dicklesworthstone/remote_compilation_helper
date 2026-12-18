@@ -77,6 +77,114 @@ fn build_info_ignores_runtime_configuration_and_creates_no_daemon_state() {
 }
 
 #[test]
+fn storage_qualification_rejects_bad_arguments_before_accessing_state() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["--qualify-cas-storage"],
+        vec!["--qualify-cas-storage", "relative"],
+        vec![
+            "--qualify-cas-storage",
+            dir.path().to_str().unwrap(),
+            "extra",
+        ],
+    ] {
+        let output = rabsd().args(args).current_dir(dir.path()).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(not(feature = "fsqlite"))]
+#[test]
+fn storage_qualification_requires_an_explicit_candidate_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = rabsd()
+        .arg("--qualify-cas-storage")
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features fsqlite"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[cfg(feature = "fsqlite")]
+#[test]
+fn storage_qualification_reports_refusals_and_preserves_prior_evidence() {
+    let dir = tempfile::Builder::new()
+        .prefix("rabs-qualification-")
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap()
+        .keep();
+    let config = dir.join("invalid.toml");
+    std::fs::write(&config, b"this is not TOML").unwrap();
+    let socket = dir.join("daemon.sock");
+    let run = |root: &Path| {
+        let output = rabsd()
+            .arg("--qualify-cas-storage")
+            .arg(root)
+            .env("RABS_CONFIG", &config)
+            .env("RABS_SOCKET_PATH", &socket)
+            .env("RABS_BUILD_IDENTITY", "must-not-override-binary")
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("invalid qualification report: {error}: {output:?}"));
+        assert_eq!(report["v"], 1);
+        assert_eq!(report["kind"], "rabs-cas-storage-qualification");
+        assert_eq!(
+            report["build_identity"],
+            rabs_protocol::release_authorization::default_build_identity()
+        );
+        assert_eq!(report["reference"], "rusqlite");
+        assert_eq!(report["candidate"], "fsqlite");
+        let lanes = report["lanes"].as_array().unwrap();
+        assert_eq!(
+            lanes
+                .iter()
+                .map(|lane| lane["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "differential",
+                "migration",
+                "crash",
+                "concurrency",
+                "publication-recovery"
+            ]
+        );
+        assert!(
+            lanes
+                .iter()
+                .all(|lane| !lane["detail"].as_str().unwrap().is_empty())
+        );
+        let passed = lanes.iter().all(|lane| lane["passed"].as_bool().unwrap());
+        assert_eq!(report["qualified"], passed);
+        assert_eq!(output.status.code(), Some(i32::from(!passed)), "{report}");
+        assert!(!socket.exists());
+        report
+    };
+
+    // A regular file cannot hold a run directory. Refusal must still be
+    // machine readable and must not fall through to daemon startup.
+    let refused = run(&config);
+    assert_eq!(refused["qualified"], false);
+    assert!(refused["evidence_dir"].is_null());
+    assert_eq!(std::fs::read(&config).unwrap(), b"this is not TOML");
+
+    let old = dir.join("concurrency-ref.db");
+    std::fs::write(&old, b"prior evidence").unwrap();
+    let report = run(&dir);
+    let evidence = Path::new(report["evidence_dir"].as_str().unwrap());
+    assert_eq!(evidence.parent(), Some(dir.as_path()));
+    assert!(evidence.join("concurrency-ref.db").is_file());
+    assert_eq!(std::fs::read(&old).unwrap(), b"prior evidence");
+}
+
+#[test]
 fn version_help_and_check_config_meet_the_10ms_budget() {
     // First call warms fs caches; budget measured on the second.
     let _ = run_capture(&["--version"], &[]);
