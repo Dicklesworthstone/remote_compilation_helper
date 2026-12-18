@@ -1689,8 +1689,20 @@ which test commands dominate the supplied file. The report sums elapsed
 time for Cargo test and Nextest run requests, including compilation and
 failed attempts. Concurrent requests can overlap. A package or test
 target appears in the label when the request selects it unambiguously.
+RCH groups requests by the recorded directory, explicit directory and
+manifest options, and selector type. When two groups would print the
+same label, a numbered suffix keeps their evidence separate without
+printing parent directories. The numbers are local to the report. Keep
+corpora from different homes separate when they use identical `~/…`
+paths. The recorded directory alone cannot distinguish those homes.
 The share describes whole commands across the file, so it cannot tell you
 how long an individual test function ran or how much time a change would save.
+
+`rch advise` uses `cargo metadata --frozen` to leave the workspace lockfile
+untouched and avoid fetching dependencies. If Cargo can only read workspace
+members, corpus analysis still works. Check `evidence_limits` for missing
+dependency information. Run `cargo metadata --frozen` in the manifest
+directory to see which lockfile or cache inputs Cargo needs.
 
 The `corpus_tests` summary counts `--no-run` builds separately as `compile_only`.
 Listing tests contributes no test time. Check `unclassified_commands` and
@@ -2248,6 +2260,16 @@ The example requires one receipt and all three identifiers. That prevents
 two missing fields from comparing equal. The admission reference carries
 the build ID as a decimal string. Comparing those strings preserves all
 64 bits in clients that round large JSON numbers.
+
+In TOON `jobs` reports, numeric build IDs from 9007199254740992 (2⁵³)
+upward are quoted decimal strings, including those in retained journals
+and recovery records. Smaller numeric IDs stay numeric. JSON keeps its
+original integer fields. Accept both TOON types and compare their exact
+decimal digits. If an older client has already rounded a number, use
+`jobs show <wrapper-id>` to read the decimal string for the current
+attempt and check it against the original admission and worker before
+taking action.
+
 Keep a missing `command_started` value distinct from `false`. A resource
 refusal can explicitly say that nothing started, while a program that ran
 and exited 120 can return a complete report and its own output files.

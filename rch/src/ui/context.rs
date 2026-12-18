@@ -674,7 +674,15 @@ impl OutputContext {
                 }
             }
             OutputFormat::Toon => {
-                let json_value = serde_json::to_value(value)?;
+                let mut json_value = serde_json::to_value(value)?;
+                if json_value
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|name| name == "jobs" || name.starts_with("jobs "))
+                    && let Some(data) = json_value.get_mut("data")
+                {
+                    preserve_toon_job_ids(data);
+                }
                 Ok(toon_rust::encode(json_value, None))
             }
         }
@@ -684,6 +692,38 @@ impl OutputContext {
     pub fn flush(&self) {
         self.stdout.flush();
         self.stderr.flush();
+    }
+}
+
+// tru converts numbers to f64. Above the safe integer range even a value
+// representable in binary may print with a different final decimal digit.
+// Change only the TOON presentation tree, including retained leases and
+// recovery recipes. The daemon's completed cancellation reply uses record.id.
+fn preserve_toon_job_ids(data: &mut serde_json::Value) {
+    use serde_json::Value;
+    fn preserve(value: &mut Value) {
+        if let Some(id) = value.as_u64().filter(|id| *id >= 1_u64 << 53) {
+            *value = Value::String(id.to_string());
+        }
+    }
+
+    match data {
+        Value::Array(rows) => rows.iter_mut().for_each(preserve_toon_job_ids),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(key.as_str(), "remote_build_id" | "build_id") {
+                    preserve(value);
+                } else {
+                    if key == "record"
+                        && let Some(id) = value.get_mut("id")
+                    {
+                        preserve(id);
+                    }
+                    preserve_toon_job_ids(value);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1039,6 +1079,68 @@ mod tests {
             json_values_loose_eq(&actual_json, &expected),
             "TOON output did not match expected JSON"
         );
+    }
+
+    #[test]
+    fn toon_jobs_keep_large_identity_digits_through_nested_reports() {
+        let (ctx, _, _) = make_test_context(OutputConfig {
+            json: true,
+            format: OutputFormat::Toon,
+            ..Default::default()
+        });
+        let boundary = 1_u64 << 53;
+        // A loose comparison alone would accept the wrong admission.
+        assert!(json_values_loose_eq(
+            &boundary.into(),
+            &(boundary + 1).into()
+        ));
+        for id in [
+            42,
+            boundary - 1,
+            boundary,
+            boundary + 1,
+            30_154_070_756_951_248,
+            30_154_070_756_951_249,
+            30_154_070_756_951_250,
+            (1_u64 << 63) - 1,
+        ] {
+            let data = serde_json::json!({
+                "jobs": [{"lease": {"identity": {"remote_build_id": id}}}],
+                "retained_evidence": [{"lease": {"recovery": {"build_id": id}}}],
+                "record": {"id": id},
+                "admission": {"remote_build_id": id.to_string()},
+                "duration_ms": id,
+                "identity": {"local_wrapper_id": "unadmitted"},
+            });
+            let report = rch_common::ApiResponse::ok("jobs", &data);
+            let text = ctx.encode_machine(&report, false).unwrap();
+            let digits = id.to_string();
+            let expected = if id >= boundary {
+                format!("\"{digits}\"")
+            } else {
+                digits.clone()
+            };
+            assert!(text.contains(&format!("build_id: {expected}\n")), "{text}");
+            let json = toon_rust::toon_to_json(&text).unwrap();
+            let doc: Value = serde_json::from_str(&json).unwrap();
+            let actual = &doc["data"];
+            for value in [
+                &actual["jobs"][0]["lease"]["identity"]["remote_build_id"],
+                &actual["retained_evidence"][0]["lease"]["recovery"]["build_id"],
+                &actual["record"]["id"],
+            ] {
+                if id >= boundary {
+                    assert_eq!(value.as_str(), Some(digits.as_str()), "{text}");
+                } else {
+                    assert!(value.is_number());
+                    assert_eq!(value.as_f64().unwrap().to_string(), digits);
+                }
+            }
+            assert!(actual["duration_ms"].is_number());
+            assert!(actual["identity"].get("remote_build_id").is_none());
+            assert_eq!(actual["admission"]["remote_build_id"], digits);
+            assert_eq!(data["jobs"][0]["lease"]["identity"]["remote_build_id"], id);
+        }
     }
 
     #[test]

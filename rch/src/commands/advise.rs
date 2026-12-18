@@ -235,9 +235,20 @@ fn host_platform() -> Option<String> {
 }
 
 pub(crate) fn cargo_metadata(manifest: &Path, platform: Option<&str>) -> anyhow::Result<Metadata> {
-    let output = metadata_command(manifest, platform)?
-        .output()
-        .context("cannot run cargo metadata")?;
+    let mut command = metadata_command(manifest, platform)?;
+    let mut output = command.output().context("cannot run cargo metadata")?;
+    if !output.status.success() {
+        // A missing/stale lock or an uncached dependency can prevent resolution.
+        // Keep workspace and corpus advice available, but never let Cargo repair
+        // the lock or fetch dependencies on behalf of a read-only query.
+        let members = command
+            .arg("--no-deps")
+            .output()
+            .context("cannot read Cargo workspace members")?;
+        if members.status.success() {
+            output = members;
+        }
+    }
     anyhow::ensure!(
         output.status.success(),
         "cargo metadata failed: {}",
@@ -256,7 +267,13 @@ fn metadata_command(manifest: &Path, platform: Option<&str>) -> anyhow::Result<C
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
-        .args(["metadata", "--format-version", "1", "--manifest-path"])
+        .args([
+            "metadata",
+            "--frozen",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
         .arg(&manifest);
     if let Some(platform) = platform {
         command.args(["--filter-platform", platform]);
@@ -496,7 +513,12 @@ fn attribute(metadata: &Metadata, times: &UnitTimes, timed: bool) -> Attribution
         .map(|resolve| resolve.nodes.iter().collect())
         .unwrap_or_default();
     if nodes.is_empty() {
-        limits.push("dependency graph: cargo metadata returned no resolve graph".to_owned());
+        limits.push(
+            "Frozen Cargo metadata did not provide a dependency graph. Duplicate dependencies \
+             and rebuild tails cannot be assessed. Check the workspace lockfile and cached \
+             dependencies with cargo metadata --frozen."
+                .to_owned(),
+        );
     }
 
     // Duplicate versions in the resolved (host-filtered) graph.
@@ -728,7 +750,58 @@ struct CorpusTestAnalysis {
 enum TestCommand {
     Other,
     CompileOnly,
-    Run(String),
+    Run(TestSuite),
+}
+
+// Keep the full observed directory and the selector roles private. Neither
+// the leaf directory nor the rendered label uniquely identifies a suite.
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct TestSuite {
+    cwd: String,
+    directories: Vec<String>,
+    manifest: Option<String>,
+    workspace: bool,
+    packages: BTreeSet<String>,
+    tests: BTreeSet<String>,
+    other_selectors: BTreeSet<(String, Option<String>)>,
+}
+
+impl TestSuite {
+    fn label(&self) -> String {
+        // A package selector can itself be a path or a URL. Never echo it.
+        let public = |value: &str| {
+            !value.contains(['/', '\\'])
+                && value.len() <= 80
+                && !value.chars().any(char::is_control)
+        };
+        let mut label = Path::new(&self.cwd)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty() && public(name))
+            .unwrap_or("workspace")
+            .to_owned();
+        // A wide scope still has a distinct key, even when naming a
+        // particular package or integration test would be misleading.
+        let ambiguous = |selectors: &BTreeSet<String>| {
+            selectors.len() > 1 || selectors.iter().any(|s| s.contains(['*', '?', '[']))
+        };
+        if self.workspace || ambiguous(&self.packages) {
+            return label;
+        }
+        let target = self
+            .tests
+            .first()
+            .filter(|_| self.other_selectors.is_empty() && !ambiguous(&self.tests));
+        for selector in self.packages.iter().chain(target) {
+            label.push_str("::");
+            label.push_str(if public(selector) {
+                selector
+            } else {
+                "selector"
+            });
+        }
+        label
+    }
 }
 
 /// A literal record retains word boundaries. Only older, single-string
@@ -773,13 +846,21 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
         let (index, _) = crate::hook::cargo_scheduling_prefix(words)?;
         index + 1
     };
+    // A wrapper can change cwd before Cargo starts. Do not silently use the
+    // caller's cwd when the wrapper's option ownership is ambiguous.
+    if words[..start - 1]
+        .iter()
+        .any(|arg| arg.starts_with("-C") || arg == "--chdir" || arg.starts_with("--chdir="))
+    {
+        return None;
+    }
     let mut args = words.get(start..)?.iter().map(String::as_str);
+    let mut suite = TestSuite {
+        cwd: cwd.to_owned(),
+        ..TestSuite::default()
+    };
     let mut nextest = standalone;
     let mut running = false;
-    let mut package: Option<&str> = None;
-    let mut target: Option<&str> = None;
-    let mut many_packages = false;
-    let mut many_targets = false;
     while let Some(word) = args.next() {
         if word == "--" {
             if args.any(|arg| matches!(arg, "--list" | "--help" | "-h")) {
@@ -799,37 +880,54 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
         let (option, attached) = word
             .split_once('=')
             .map_or((word, None), |(key, value)| (key, Some(value)));
-        many_packages |= matches!(option, "--workspace" | "--all");
-        many_targets |= matches!(
-            option,
-            "--all-targets"
-                | "--lib"
-                | "--bins"
-                | "--bin"
-                | "--examples"
-                | "--example"
-                | "--tests"
-                | "--benches"
-                | "--bench"
-                | "--doc"
-        );
-        let selector = match option {
-            "--package" => Some((&mut package, &mut many_packages, attached)),
-            "--test" => Some((&mut target, &mut many_targets, attached)),
-            _ => match short_value_option(word) {
-                Some(('p', offset)) => {
-                    Some((&mut package, &mut many_packages, offset.map(|i| &word[i..])))
+        match option {
+            "--workspace" | "--all" => suite.workspace = true,
+            "--all-targets" | "--lib" | "--bins" | "--examples" | "--tests" | "--benches"
+            | "--doc" => {
+                suite.other_selectors.insert((option.to_owned(), None));
+            }
+            "--bin" | "--example" | "--bench" | "--exclude" => {
+                let value = attached.or_else(|| args.next())?;
+                if value.is_empty() || value.starts_with('-') {
+                    return None;
                 }
+                suite
+                    .other_selectors
+                    .insert((option.to_owned(), Some(value.to_owned())));
+                continue;
+            }
+            _ => {}
+        }
+        let short = short_value_option(word);
+        if option == "--manifest-path" || matches!(short, Some(('C' | 'm', _))) {
+            let value = match short {
+                Some((_, Some(offset))) => &word[offset..],
+                _ => attached.or_else(|| args.next())?,
+            };
+            if value.is_empty() || value == "--" {
+                return None;
+            }
+            if matches!(short, Some(('C', _))) {
+                suite.directories.push(value.to_owned());
+            } else if suite.manifest.replace(value.to_owned()).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let selector = match option {
+            "--package" => Some((&mut suite.packages, attached)),
+            "--test" => Some((&mut suite.tests, attached)),
+            _ => match short {
+                Some(('p', offset)) => Some((&mut suite.packages, offset.map(|i| &word[i..]))),
                 _ => None,
             },
         };
-        if let Some((slot, multiple, operand)) = selector {
+        if let Some((slot, operand)) = selector {
             let value = operand.or_else(|| args.next())?;
             if value.is_empty() || value.starts_with('-') {
                 return None;
             }
-            *multiple |= value.contains(['*', '?', '['])
-                || slot.replace(value).is_some_and(|prior| prior != value);
+            slot.insert(value.to_owned());
         } else if takes_separate_value(word) {
             args.next()?;
         } else if !running && !word.starts_with(['-', '+']) {
@@ -844,22 +942,36 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
     if !running {
         return Some(TestCommand::Other);
     }
-    let repo = Path::new(cwd)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(cwd);
-    let mut label = repo.to_owned();
-    if !many_packages {
-        for selector in [package, target.filter(|_| !many_targets)]
-            .into_iter()
-            .flatten()
-        {
-            label.push_str("::");
-            label.push_str(selector);
+    Some(TestCommand::Run(suite))
+}
+
+// The advice engine joins evidence by display name. Assign collision suffixes
+// in key order and reserve literal names first, including names with suffixes.
+fn labeled_suites(
+    totals: BTreeMap<TestSuite, (u64, usize)>,
+) -> impl Iterator<Item = (String, (u64, usize))> {
+    let mut labels = BTreeSet::new();
+    let mut ambiguous = BTreeSet::new();
+    for key in totals.keys() {
+        let label = key.label();
+        if !labels.insert(label.clone()) {
+            ambiguous.insert(label);
         }
     }
-    Some(TestCommand::Run(label))
+    let mut group = 0_usize;
+    totals.into_iter().map(move |(key, totals)| {
+        let label = key.label();
+        if !ambiguous.contains(&label) {
+            return (label, totals);
+        }
+        loop {
+            group += 1;
+            let name = format!("{label} [group {group}]");
+            if labels.insert(name.clone()) {
+                return (name, totals);
+            }
+        }
+    })
 }
 
 fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
@@ -873,7 +985,7 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
     let mut compile_only = 0_usize;
     let mut unclassified_commands = 0_usize;
     let mut malformed_lines = 0_usize;
-    let mut per_suite_ms: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+    let mut per_suite_ms: BTreeMap<TestSuite, (u64, usize)> = BTreeMap::new();
     let mut total_test_wall_ms = 0_u64;
 
     for line in reader.split(b'\n') {
@@ -921,7 +1033,7 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
             continue;
         }
         let suite = match corpus_words(&value, words).and_then(|args| test_command(cwd, &args)) {
-            Some(TestCommand::Run(label)) => label,
+            Some(TestCommand::Run(suite)) => suite,
             Some(TestCommand::Other) => continue,
             Some(TestCommand::CompileOnly) => {
                 compile_only += 1;
@@ -944,7 +1056,7 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
     let mut dominance = Vec::new();
     let mut extra_evidence = BTreeMap::new();
     if total_test_wall_ms > 0 {
-        for (suite, (suite_ms, count)) in per_suite_ms {
+        for (suite, (suite_ms, count)) in labeled_suites(per_suite_ms) {
             let permille =
                 u32::try_from(u128::from(suite_ms) * 1_000 / u128::from(total_test_wall_ms))?;
             extra_evidence.insert(
@@ -1075,7 +1187,7 @@ fn build_report_with_sources(
         .map(|advice| row(advice, &attribution.extra_evidence))
         .collect();
     let mut evidence_limits = attribution.limits;
-    if platform.is_none() {
+    if platform.is_none() && metadata.resolve.is_some() {
         evidence_limits.push(
             "platform: rustc -vV was unavailable, so the dependency graph includes every \
              platform's dependencies"
@@ -1431,6 +1543,8 @@ const CONCURRENCY_DATA = [];
         )
         .unwrap();
         let args: Vec<_> = command.get_args().collect();
+        assert!(args.iter().any(|arg| *arg == "--frozen"));
+        assert!(!args.iter().any(|arg| *arg == "--no-deps"));
         let at = args
             .iter()
             .position(|arg| *arg == "--manifest-path")
@@ -1771,11 +1885,10 @@ const CONCURRENCY_DATA = [];
             ("cargo-nextest nextest run -p alpha", "repo::alpha"),
             ("cargo-nextest run --package alpha", "repo::alpha"),
         ] {
-            assert_eq!(
-                classify(command),
-                Some(TestCommand::Run(label.into())),
-                "{command}"
-            );
+            let Some(TestCommand::Run(suite)) = classify(command) else {
+                panic!("expected a test request for {command}");
+            };
+            assert_eq!(suite.label(), label, "{command}");
         }
         for command in [
             "cargo --manifest-path /tmp/Cargo.toml check",
@@ -1794,6 +1907,93 @@ const CONCURRENCY_DATA = [];
         for command in ["echo cargo test", "'cargo test' -p wrong", "cargo test -p"] {
             assert_eq!(classify(command), None, "{command}");
         }
+    }
+
+    #[test]
+    fn suite_keys_preserve_scope_without_disclosing_paths() {
+        let mut totals = BTreeMap::new();
+        for (index, command) in [
+            "cargo test",
+            "cargo test --workspace",
+            "cargo test -p alpha",
+            "cargo test --test alpha",
+            "cargo test -p alpha --test alpha",
+            "cargo test --manifest-path /private/a/Cargo.toml",
+            "cargo test -m/private/b/Cargo.toml",
+            "cargo -C /private/a test",
+            "cargo -C/private/b test",
+            "cargo test -p file:///private/sensitive",
+            "cargo test --lib",
+            "cargo test --tests",
+            "cargo test -p alpha -p beta",
+            "cargo test --workspace --exclude alpha",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let words = shell_words::split(command).unwrap();
+            let Some(TestCommand::Run(key)) = test_command("/private/app", &words) else {
+                panic!("{command}");
+            };
+            assert!(totals.insert(key, (0, index)).is_none(), "{command}");
+        }
+        let words = shell_words::split("cargo test").unwrap();
+        let Some(TestCommand::Run(literal)) = test_command("/private/app [group 1]", &words) else {
+            panic!("literal suffix");
+        };
+        totals.insert(literal, (0, 14));
+        let names: BTreeSet<_> = labeled_suites(totals).map(|(name, _)| name).collect();
+        assert_eq!(names.len(), 15);
+        assert!(names.contains("app [group 1]"));
+        assert!(names.iter().all(|name| !name.contains("private")));
+    }
+
+    #[test]
+    fn test_share_threshold_and_evidence_survive_input_permutations() -> anyhow::Result<()> {
+        let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+        for ms in [399_u64, 400, 401] {
+            let mut rows = [
+                ("/private/a/app", "cargo test -p a", ms),
+                ("/private/b/app", "cargo test -p a", 301),
+                ("/private/a/app", "cargo test --test a", 699 - ms),
+            ]
+            .map(|(cwd, command, duration)| {
+                serde_json::json!({
+                    "schema": "rabs.invocation-record", "tool": "CargoWholeCommand",
+                    "argv_redacted": [command], "cwd_redacted": cwd, "duration_ms": duration,
+                })
+                .to_string()
+            });
+            let mut previous = None;
+            for order in ["forward", "reverse"] {
+                let path = dir.path().join(format!("{ms}-{order}.ndjsonl"));
+                std::fs::write(&path, rows.join("\n"))?;
+                let result = analyze_corpus_tests(&path)?;
+                assert_eq!(result.summary.total_test_wall_ms, 1000);
+                assert_eq!(result.summary.test_invocations, 3);
+                let mut shares: Vec<_> = result
+                    .dominance
+                    .iter()
+                    .map(|(_, p)| u64::from(*p))
+                    .collect();
+                shares.sort_unstable();
+                assert_eq!(shares, [699 - ms, 301, ms]);
+                let advice = advise(&AdviseInputs {
+                    test_dominance: result.dominance.clone(),
+                    ..AdviseInputs::default()
+                });
+                assert_eq!(advice.len(), usize::from(ms >= 400));
+                for (name, share) in &result.dominance {
+                    let evidence = &result.extra_evidence[&("dominating_tests", name.clone())];
+                    assert!(evidence[0].contains(&format!("totaled {share}ms of 1000ms")));
+                }
+                if let Some(first) = previous.replace(result.dominance.clone()) {
+                    assert_eq!(first, result.dominance);
+                }
+                rows.reverse();
+            }
+        }
+        Ok(())
     }
 
     #[test]

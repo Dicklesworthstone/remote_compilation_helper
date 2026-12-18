@@ -1720,6 +1720,223 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use rch_common::job_identity::{
+        DURABLE_JOB_LEASE_SCHEMA_VERSION, DurableJobLease, JobIdentity, journal::JobJournalGate,
+    };
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let leases = root.join("job-leases");
+    std::fs::DirBuilder::new().mode(0o700).create(&leases)?;
+    let socket = root.join("absent.sock");
+    let run = |format: &str, args: &[&str]| -> anyhow::Result<(String, serde_json::Value)> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_STATE_HOME", &root)
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .args(["--no-self-healing", "--format", format, "jobs"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{args:?} {output:?}");
+        let raw = String::from_utf8(output.stdout)?;
+        let doc: serde_json::Value = if format == "toon" {
+            assert_eq!(raw.matches("api_version:").count(), 1);
+            serde_json::from_str(&toon_rust::toon_to_json(&raw).context("invalid TOON")?)?
+        } else {
+            serde_json::from_str(&raw)?
+        };
+        assert_eq!(doc["success"], true, "{raw}");
+        Ok((raw, doc["data"].clone()))
+    };
+    let ids = [
+        (1_u64 << 53) - 1,
+        1_u64 << 53,
+        (1_u64 << 53) + 1,
+        30_154_070_756_951_248,
+        30_154_070_756_951_249,
+        30_154_070_756_951_250,
+        (1_u64 << 63) - 1,
+    ];
+    let mut journals = Vec::new();
+    for id in ids {
+        let mut lease = DurableJobLease::new(
+            JobIdentity::new_local(),
+            4_200_022,
+            None,
+            None,
+            1,
+            true,
+            false,
+            "0123456789abcdef".into(),
+        );
+        lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        lease.daemon_socket_path = Some(socket.clone());
+        lease.admit(id, "worker-a".into(), 2);
+        lease.exit_code = Some(102);
+        lease.acknowledge_terminal(3);
+        let wrapper = &lease.identity.local_wrapper_id;
+        let path = leases.join(format!("{wrapper}.json"));
+        let bytes = serde_json::to_vec(&lease)?;
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        serde_json::to_writer(file, &lease)?;
+        let snapshot = JobJournalGate::try_acquire(&path)?
+            .context("busy")?
+            .retain_snapshot(&lease)?;
+        journals.push((id, wrapper.clone(), path, snapshot, bytes));
+    }
+    for format in ["json", "toon"] {
+        let (listing, data) = run(format, &[])?;
+        assert_eq!(data["complete"], true, "{listing}");
+        for (id, wrapper, path, snapshot, bytes) in &journals {
+            let digits = id.to_string();
+            let check = |value: &serde_json::Value| {
+                if format == "json" {
+                    assert_eq!(value.as_u64(), Some(*id));
+                } else if *id >= 1_u64 << 53 {
+                    assert_eq!(value.as_str(), Some(digits.as_str()));
+                } else {
+                    assert_eq!(value.as_f64().unwrap().to_string(), digits);
+                }
+            };
+            for key in ["jobs", "retained_evidence"] {
+                let rows = data[key].as_array().context("missing journals")?;
+                assert_eq!(rows.len(), ids.len());
+                let entry = rows
+                    .iter()
+                    .find(|row| row["lease"]["identity"]["local_wrapper_id"] == wrapper.as_str())
+                    .context("missing wrapper")?;
+                check(&entry["lease"]["identity"]["remote_build_id"]);
+            }
+            let (_, show) = run(format, &["show", wrapper])?;
+            assert_eq!(show["remote_build_id"], digits);
+            for action in ["attach", "recover"] {
+                let (raw, report) = run(format, &[action, wrapper, "--timeout-secs", "2"])?;
+                assert_eq!(raw.matches(&digits).count(), 2, "{raw}");
+                check(&report["identity"]["remote_build_id"]);
+                assert_eq!(report["admission"]["remote_build_id"], digits);
+                assert_eq!(report["admission"]["worker_id"], "worker-a");
+                assert_eq!(report["admission"]["local_wrapper_id"], wrapper.as_str());
+                assert_eq!(report["exit_code"].as_f64(), Some(102.0));
+            }
+            assert_eq!(&std::fs::read(path)?, bytes);
+            assert_eq!(&std::fs::read(snapshot)?, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn advise_does_not_change_the_workspace_lock_even_on_failure() -> anyhow::Result<()> {
+    for version in [None, Some("0.2.0"), Some("0.1.0")] {
+        check_advise_lock(version, false)?;
+    }
+    check_advise_lock(None, true)?;
+    Ok(())
+}
+
+fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()> {
+    let dir = tempfile::Builder::new().disable_cleanup(true).tempdir()?;
+    let root = dir.path();
+    let member = root.join("member");
+    std::fs::create_dir(&member)?;
+    let workspace = "[workspace]\nmembers=['member']\nresolver='3'\n";
+    let mut manifest = String::from(
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    );
+    if uncached {
+        manifest.push_str("[dependencies]\nrch-absent-offline-fixture='1'\n");
+    }
+    std::fs::write(root.join("Cargo.toml"), workspace)?;
+    std::fs::write(member.join("Cargo.toml"), &manifest)?;
+    std::fs::write(member.join("lib.rs"), "")?;
+    let lock = root.join("Cargo.lock");
+    let run = |missing_corpus: bool| -> anyhow::Result<serde_json::Value> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        command
+            .current_dir(root)
+            .env("RCH_CONFIG_DIR", root)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_TARGET_DIR")
+            .args([
+                "--no-self-healing",
+                "--format",
+                "json",
+                "advise",
+                "--manifest-path",
+                "member/Cargo.toml",
+                "--max-timings",
+                "0",
+            ]);
+        if missing_corpus {
+            command.args(["--corpus", "absent.ndjsonl"]);
+        }
+        if uncached {
+            command.env("CARGO_HOME", root.join("empty-cache"));
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.success(), !missing_corpus, "{output:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(doc["success"], !missing_corpus, "{doc}");
+        assert_eq!(std::fs::read_to_string(root.join("Cargo.toml"))?, workspace);
+        assert_eq!(
+            std::fs::read_to_string(member.join("Cargo.toml"))?,
+            manifest
+        );
+        assert!(!member.join("Cargo.lock").try_exists()?);
+        Ok(doc)
+    };
+    if let Some(version) = version {
+        std::fs::write(
+            &lock,
+            format!("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"{version}\"\n"),
+        )?;
+    }
+    let original = version.map(|_| std::fs::read(&lock)).transpose()?;
+    #[cfg(unix)]
+    let inode = || -> std::io::Result<Option<u64>> {
+        use std::os::unix::fs::MetadataExt as _;
+        version
+            .map(|_| std::fs::metadata(&lock).map(|m| m.ino()))
+            .transpose()
+    };
+    #[cfg(unix)]
+    let original_inode = inode()?;
+    for missing in [false, true] {
+        let doc = run(missing)?;
+        assert_eq!(lock.try_exists()?, original.is_some());
+        if let Some(bytes) = &original {
+            assert_eq!(std::fs::read(&lock)?.as_slice(), bytes.as_slice());
+        }
+        #[cfg(unix)]
+        assert_eq!(inode()?, original_inode);
+        if missing {
+            assert!(doc.to_string().contains("absent.ndjsonl"), "{doc}");
+        } else {
+            let partial = doc["data"]["evidence_limits"]
+                .as_array()
+                .expect("evidence limits")
+                .iter()
+                .any(|limit| limit.as_str().is_some_and(|s| s.contains("--frozen")));
+            assert_eq!(partial, version != Some("0.1.0"), "{doc}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() -> anyhow::Result<()>
 {
@@ -1780,7 +1997,7 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
     .map(|row| row.to_string())
     .join("\n");
     std::fs::write(root.join("invocations.ndjsonl"), corpus)?;
-    let run = |args: &[&str]| -> anyhow::Result<String> {
+    let run = |file: &str, args: &[&str]| -> anyhow::Result<String> {
         let output = Command::new(env!("CARGO_BIN_EXE_rch"))
             .current_dir(root)
             .env("RCH_CONFIG_DIR", root)
@@ -1797,14 +2014,15 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
                 "--max-timings",
                 "0",
                 "--corpus",
-                "invocations.ndjsonl",
+                file,
             ])
             .args(args)
             .output()?;
         assert!(output.status.success(), "{args:?} {output:?}");
         Ok(String::from_utf8(output.stdout)?)
     };
-    let plain = run(&[])?;
+    let plain = run("invocations.ndjsonl", &[])?;
+    assert!(!root.join("Cargo.lock").try_exists()?);
     for field in [
         "3 test invocations (1000ms total)",
         "1 compile-only",
@@ -1816,8 +2034,9 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
         assert!(plain.contains(field), "{plain}");
     }
     for doc in [
-        serde_json::from_str(&run(&["--json"])?)?,
-        decode_toon(&run(&["--format", "toon"])?).context("invalid TOON advice report")?,
+        serde_json::from_str(&run("invocations.ndjsonl", &["--json"])?)?,
+        decode_toon(&run("invocations.ndjsonl", &["--format", "toon"])?)
+            .context("invalid TOON advice report")?,
     ] {
         assert!(valid_envelope(&doc, "advise"), "{doc}");
         let summary = &doc["data"]["corpus_tests"];
@@ -1845,6 +2064,65 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
                 .is_some_and(|s| s.starts_with("NO_CLAIM_SAVINGS"))
         );
     }
+
+    let request = |cwd: &str, selector: &str, ms| {
+        let mut row = capture(cargo, &["cargo", "test", selector, "alpha"], ms);
+        row["cwd_redacted"] = cwd.into();
+        row
+    };
+    let a = "/private/red/app";
+    let b = "/private/blue/app";
+    for (file, second, expected) in [
+        ("paths", request(b, "-p", 250), false),
+        ("roles", request(a, "--test", 250), false),
+        ("repeat", request(a, "--package", 250), true),
+    ] {
+        let rows = [
+            request(a, "-p", 250),
+            second,
+            request("/private/green/web", "-p", 250),
+            request("/private/grey/api", "-p", 250),
+        ];
+        std::fs::write(root.join(file), rows.map(|row| row.to_string()).join("\n"))?;
+        let doc: serde_json::Value = serde_json::from_str(&run(file, &["--json"])?)?;
+        let data = &doc["data"];
+        assert_eq!(data["corpus_tests"]["total_test_wall_ms"], 1000, "{doc}");
+        let advice = data["advice"].as_array().context("missing advice")?;
+        assert_eq!(advice.len(), usize::from(expected), "{doc}");
+        if expected {
+            let share = advice[0]["evidence"][0].to_string();
+            assert!(share.contains("500 permille"));
+        }
+    }
+    let pair = [request(a, "-p", 450), request(b, "-p", 550)];
+    let contents = pair.map(|row| row.to_string()).join("\n");
+    std::fs::write(root.join("pair"), contents)?;
+    let plain = run("pair", &[])?;
+    assert_eq!(plain.matches("savings unknown").count(), 2, "{plain}");
+    assert!(!plain.contains("/private/red"), "{plain}");
+    for doc in [
+        serde_json::from_str(&run("pair", &["--json"])?)?,
+        decode_toon(&run("pair", &["--format", "toon"])?).context("invalid TOON pair")?,
+    ] {
+        let rows = doc["data"]["advice"].as_array().context("missing advice")?;
+        assert_eq!(rows.len(), 2, "{doc}");
+        assert_ne!(rows[0]["subject"], rows[1]["subject"]);
+        for (group, ms) in [(1, 550), (2, 450)] {
+            let name = format!("app::alpha [group {group}]");
+            let row = rows
+                .iter()
+                .find(|row| row["subject"] == name)
+                .context("missing group")?;
+            assert!(plain.contains(&name));
+            let evidence = &row["evidence"];
+            assert!(evidence[0].to_string().contains(&format!("{ms} permille")));
+            let ratio = format!("{ms}ms of 1000ms");
+            assert!(evidence[1].to_string().contains(&ratio));
+            assert_eq!(row["expected_saved_ms"], 0);
+            assert!(!row.to_string().contains("/private/"));
+        }
+    }
+    assert!(!root.join("Cargo.lock").try_exists()?);
     Ok(())
 }
 
