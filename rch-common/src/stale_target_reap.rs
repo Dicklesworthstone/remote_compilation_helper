@@ -1060,13 +1060,13 @@ __gc_walk() {
     printf 'RCH_GC_DISCOVERY_UNREADABLE_ROOT\n' >&2; return 1
   fi
   if [ "$__gc_prune_denied" -eq 1 ]; then
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} -type d \
-      \( \( "$@" \) -prune \
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+      -type d \( \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \
       -o \( ! -readable -o ! -executable \) -prune \)
   else
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} -type d \
-      \( "$@" \) -prune \
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+      -type d \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} +
   fi
 }; "#;
