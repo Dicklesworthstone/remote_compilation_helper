@@ -18079,25 +18079,9 @@ Number of files transferred: 42
         }
     }
 
-    /// A fixture root the guard can admit. On a worker TMPDIR is the mirror's
-    /// .rch-tmp, and where repo convergence made that mirror a Git checkout
-    /// the guard rightly refuses everything below it, so such fixtures move
-    /// to /tmp there.
-    fn checkout_free_tempdir() -> tempfile::TempDir {
-        let in_checkout = |root: &Path| {
-            root.ancestors()
-                .any(|directory| std::fs::symlink_metadata(directory.join(".git")).is_ok())
-        };
-        let mut root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        if in_checkout(&root) {
-            root = std::fs::canonicalize("/tmp").unwrap();
-        }
-        assert!(
-            !in_checkout(&root),
-            "every fixture root is inside a Git checkout: {root:?}"
-        );
-        tempfile::tempdir_in(root).unwrap()
-    }
+    // A fixture root the guard can admit: outside the worker mirror's Git
+    // checkout, which the guard rightly refuses everything below.
+    use rch_common::testing::checkout_free_tempdir;
 
     #[cfg(unix)]
     #[test]
@@ -18634,7 +18618,7 @@ Number of files transferred: 42
         use std::io::Write as _;
         use std::os::unix::fs::PermissionsExt;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        let retained = checkout_free_tempdir().keep();
         let _host = LiveCheckoutHostMarker::declared_in(&retained);
         let bin = retained.join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -23059,7 +23043,8 @@ cargo --version\n\"$RCH_TEST_TOOLCHAIN_CARGO\" --version\ncargo test --locked\n"
     #[tokio::test]
     async fn direct_go_guards_execute_with_real_remote_environment_outside_sources() {
         let _guard = test_guard!();
-        let retained = tempfile::tempdir().unwrap().keep();
+        // Outside the worker mirror's checkout, whose VCS status `go` would stamp.
+        let retained = checkout_free_tempdir().keep();
         let target = retained.join("granted target");
         let home = retained.join("caller home");
         std::fs::create_dir(&home).unwrap();

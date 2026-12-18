@@ -418,7 +418,9 @@ mod tests {
 
     #[tokio::test]
     async fn fresh_job_results_refuse_unverifiable_source_and_literal_metacharacters() {
-        let fixture = tempfile::tempdir().unwrap();
+        // Unverifiable means outside any Git checkout, including a worker
+        // mirror's, which would otherwise contain the default TMPDIR.
+        let fixture = rch_common::testing::checkout_free_tempdir();
         let root = fixture.path();
         assert!(
             validate_local_sources(root, &[PathBuf::from("out")])

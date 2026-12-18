@@ -104,6 +104,30 @@ pub fn short_socket_dir() -> tempfile::TempDir {
         })
 }
 
+/// A temporary directory outside every Git checkout.
+///
+/// On an RCH worker `TMPDIR` is the project mirror's `.rch-tmp`. Where repo
+/// convergence made that mirror a Git checkout, a fixture below it sits inside
+/// that checkout: rch's live-checkout guard refuses it, source validation sees
+/// the mirror's repository, and `go` stamps its VCS status. Such fixtures move
+/// to `/tmp` there; elsewhere `TMPDIR` is kept.
+#[track_caller]
+pub fn checkout_free_tempdir() -> tempfile::TempDir {
+    let in_checkout = |root: &std::path::Path| {
+        root.ancestors()
+            .any(|directory| std::fs::symlink_metadata(directory.join(".git")).is_ok())
+    };
+    let mut root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    if in_checkout(&root) {
+        root = std::fs::canonicalize("/tmp").unwrap();
+    }
+    assert!(
+        !in_checkout(&root),
+        "every fixture root is inside a Git checkout: {root:?}"
+    );
+    tempfile::tempdir_in(root).unwrap()
+}
+
 /// Write a program that the calling test is about to run.
 ///
 /// A child process does the writing, so the multithreaded test binary never
