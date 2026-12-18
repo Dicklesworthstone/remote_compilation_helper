@@ -6337,10 +6337,11 @@ pub async fn run_exec(
             .as_ref()
             .map(|ok| ok.exit_code)
             .unwrap_or_else(remote_failure_exit_code);
-        let resource_refusal = result
-            .as_ref()
-            .err()
-            .and_then(|error| ResourceRefusal::observed(error, &worker.id));
+        let resource = result.as_ref().err().and_then(|error| {
+            ResourceRefusal::observed(error, &worker.id)
+                .map(|cause| (cause, ExecRefusal::resource(cause, error)))
+        });
+        let resource_refusal = resource.map(|(cause, _)| cause);
         // A daemon can commit a release even if the reply is lost. Persist
         // no-start evidence first, but still free the worker if the local
         // journal write fails. Surface that failure before considering retry.
@@ -7483,9 +7484,8 @@ pub async fn run_exec(
                     measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code,
-                    refusal: resource_refusal.map(|cause| {
-                        ExecRefusal::new(cause.into()).with_history(&wrapper_id, &attempts)
-                    }),
+                    refusal: resource
+                        .map(|(_, refusal)| refusal.with_history(&wrapper_id, &attempts)),
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,

@@ -291,8 +291,9 @@ impl<'a> ExecRefusal<'a> {
             Classification | Configuration | Policy | ProjectTopology | SourceTopology => {
                 RefusalDisposition::Permanent
             }
-            Daemon | Capacity | QueueTimeout | DiskAdmission | CpuAdmission | SourceBusy
-            | SourceSyncStalled => RefusalDisposition::Transient,
+            Daemon | Capacity | QueueTimeout | SourceBusy | SourceSyncStalled => {
+                RefusalDisposition::Transient
+            }
             _ => RefusalDisposition::Unknown,
         };
         Self {
@@ -322,6 +323,27 @@ impl<'a> ExecRefusal<'a> {
             evidence_conflict: false,
             attempts: &[],
         }
+    }
+
+    /// A verified non-start can also mean the monitor failed or a warm
+    /// grant needs replacement. Only an observed capacity conflict is
+    /// evidence of contention. Never grant a retry from the exit status.
+    pub(super) fn resource(cause: ResourceRefusal, error: &anyhow::Error) -> Self {
+        let contention = match cause {
+            ResourceRefusal::Disk => error
+                .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+                .is_some_and(|disk| disk.is_prelaunch_admission_refusal()),
+            ResourceRefusal::Cpu => error
+                .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+                .is_some_and(|cpu| {
+                    cpu.reason == "capacity_busy" && cpu.requested_slots <= cpu.capacity_slots
+                }),
+        };
+        let mut evidence = Self::new(cause.into());
+        if contention {
+            evidence.disposition = RefusalDisposition::Transient;
+        }
+        evidence
     }
 
     pub(super) fn dependency(failure: &DependencyPreflightFailure) -> Self {

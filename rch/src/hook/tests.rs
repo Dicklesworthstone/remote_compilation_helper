@@ -10957,11 +10957,17 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             RemotePipelineFailurePolicy::AllowLocalFallback
         );
         assert!(remote_pipeline_failure_summary(&worker, &error).contains("did not start"));
-        assert_eq!(
-            ResourceRefusal::observed(&error, &worker),
-            Some(ResourceRefusal::Cpu)
-        );
         let observed = ResourceRefusal::observed(&error, &worker);
+        assert_eq!(observed, Some(ResourceRefusal::Cpu));
+        let evidence = ExecRefusal::resource(observed.unwrap(), &error);
+        assert_eq!(
+            evidence.disposition,
+            if reason == "capacity_busy" {
+                RefusalDisposition::Transient
+            } else {
+                RefusalDisposition::Unknown
+            }
+        );
         assert_eq!(
             RefusalSource::pipeline(&error, &worker, observed),
             RefusalSource::CpuAdmission
@@ -11053,6 +11059,20 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
     assert_eq!(
         RefusalSource::pipeline(&error, &worker.id, observed),
         RefusalSource::DiskAdmission
+    );
+    assert_eq!(
+        ExecRefusal::resource(observed.unwrap(), &error).disposition,
+        RefusalDisposition::Unknown
+    );
+    let contention = anyhow::Error::new(crate::transfer::RemoteBuildDiskBudgetExceeded {
+        reason: "admission".into(),
+        required_growth_bytes: None,
+        ..refusal.clone()
+    });
+    let cause = ResourceRefusal::observed(&contention, &worker.id).unwrap();
+    assert_eq!(
+        ExecRefusal::resource(cause, &contention).disposition,
+        RefusalDisposition::Transient
     );
     assert_eq!(cold_disk_retry_gib(&error, &worker, true, false), Some(105));
     assert_eq!(cold_disk_retry_gib(&error, &worker, false, false), None);
