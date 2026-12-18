@@ -1041,19 +1041,32 @@ done'; "#;
 /// before. The root itself must be listable, every other walk failure still
 /// aborts, and a find without `-readable`/`-executable` (BSD) keeps the
 /// strict walk.
+///
+/// The worker temp base is shared with every other job on the host, so a
+/// short-lived entry can vanish between find's readdir and its stat. Each
+/// such entry made find exit 1, and the whole sweep failed (a
+/// `/data/tmp/recovery-*.done.started` marker or a Chrome profile under
+/// `/var/folders`; 17 aborted sweeps on 8 workers in 36 hours, bd-putwo). A
+/// vanished entry can be neither measured nor removed, so a find that
+/// supports `-ignore_readdir_race` (GNU and BSD) skips only that error. It
+/// still reports a vanished starting point and every other walk failure.
 const DISCOVERY_WALK: &str = r#"__gc_prune_denied=0
 if find / -maxdepth 0 -readable -executable -prune >/dev/null 2>&1; then __gc_prune_denied=1; fi
+__gc_race=
+if find / -maxdepth 0 -ignore_readdir_race -prune >/dev/null 2>&1; then __gc_race=-ignore_readdir_race; fi
 __gc_walk() {
   __gc_walk_root=$1; __gc_walk_depth=$2; shift 2
   if [ ! -r "$__gc_walk_root" ] || [ ! -x "$__gc_walk_root" ]; then
     printf 'RCH_GC_DISCOVERY_UNREADABLE_ROOT\n' >&2; return 1
   fi
   if [ "$__gc_prune_denied" -eq 1 ]; then
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" -type d \( \( "$@" \) -prune \
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} -type d \
+      \( \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \
       -o \( ! -readable -o ! -executable \) -prune \)
   else
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" -type d \( "$@" \) -prune \
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} -type d \
+      \( "$@" \) -prune \
       -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} +
   fi
 }; "#;
@@ -3736,6 +3749,73 @@ exit "$TEST_CYGPATH_STATUS"
             assert!(
                 String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
             );
+            for candidate in &candidates {
+                assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
+            }
+        }
+    }
+
+    /// An entry that vanishes between readdir and stat must not abort the
+    /// sweep (bd-putwo). The wrapper reproduces what find does then: every
+    /// walk run without `-ignore_readdir_race` reports the entry and exits 1.
+    /// A find that rejects the option keeps the strict walk, which still
+    /// lists everything when nothing vanishes and still aborts when something
+    /// does.
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_ignores_entries_that_vanish_mid_walk() {
+        use std::fs;
+
+        const SUPPORTED: &str = "";
+        const UNSUPPORTED: &str = "for arg do if [ \"$arg\" = -ignore_readdir_race ]; then \
+             echo \"find: unknown predicate -ignore_readdir_race\" >&2; exit 1; fi; done\n";
+        const RACE: &str = "race=0\n\
+             for arg do if [ \"$arg\" = -ignore_readdir_race ]; then race=1; fi; done\n\
+             if [ \"${2:-}\" = -maxdepth ] && [ \"${3:-}\" != 0 ] && [ \"$race\" = 0 ]; then\n\
+             /usr/bin/find \"$@\" || exit $?\n\
+             echo \"find: '$1/recovery.done.started': No such file or directory\" >&2; exit 1\n\
+             fi\n";
+        for (support, race, complete) in [
+            (SUPPORTED, RACE, true),
+            (UNSUPPORTED, "", true),
+            (UNSUPPORTED, RACE, false),
+        ] {
+            let fixture = posix_inventory_fixture();
+            let root = fixture.path();
+            let base = root.join("projects");
+            let temp = root.join("worker-temp");
+            let candidates = [
+                base.join("repo/.rch-target-worker-job-1"),
+                temp.join("rch_target_legacy"),
+                temp.join("rch/project/hash/.rch-target-worker-pool-key"),
+            ];
+            for candidate in &candidates {
+                fs::create_dir_all(candidate).unwrap();
+                fs::write(candidate.join("artifact"), b"preserved").unwrap();
+            }
+            let wrapper = format!("#!/bin/sh\n{support}{race}exec /usr/bin/find \"$@\"\n");
+            let output = posix_inventory_fixture_output(root, &base, &temp, Some(&wrapper));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let entries = parse_target_entries(&stdout);
+            if complete {
+                assert!(output.status.success(), "{wrapper}: {output:?}");
+                assert_eq!(entries.len(), candidates.len(), "{wrapper}: {stdout}");
+                for candidate in &candidates {
+                    let physical = fs::canonicalize(candidate).unwrap();
+                    assert!(
+                        entries
+                            .iter()
+                            .any(|entry| entry.path == physical.to_str().unwrap()),
+                        "{wrapper}: {stdout}"
+                    );
+                }
+            } else {
+                assert!(!output.status.success(), "{wrapper}: {output:?}");
+                assert!(entries.is_empty(), "{wrapper}: {stdout}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("RCH_GC_DISCOVERY_INCOMPLETE")
+                );
+            }
             for candidate in &candidates {
                 assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
             }
@@ -7354,7 +7434,15 @@ esac
         use std::os::unix::fs::symlink;
         use std::process::Command;
 
-        let retained = tempfile::tempdir().unwrap().keep();
+        // Under RCH this TMPDIR lies inside a worker root that every
+        // stale-target sweep scans. A kept copy of the pool-named directory
+        // below "physical\n" made each sweep on vmi1156319 and hz4 fail with
+        // RCH_GC_DISCOVERY_INVALID_PATH (the bd-b9rjs trap). Nest the fixture
+        // deeper than either walk reaches and remove it when the test ends.
+        let fixture = tempfile::tempdir().unwrap();
+        let retained = (0..8u32.max(TMPBASE_MAXDEPTH))
+            .fold(fixture.path().to_owned(), |parent, _| parent.join("d"));
+        std::fs::create_dir_all(&retained).unwrap();
         let ordinary = retained.join("physical");
         let with_newline = retained.join("physical\n");
         let alias = retained.join("alias");

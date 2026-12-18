@@ -1079,7 +1079,12 @@ mod tests {
         use tempfile::tempdir;
 
         let tmp = tempdir().expect("create tmp root");
-        let base = tmp.path().join("projects");
+        // A run killed before the permissions are restored leaves this
+        // read-only parent inside the worker root, and every production sweep
+        // then fails to remove the job-named victim (hz4 since 2026-12-08,
+        // bd-rerjg). Nest the fixture deeper than either discovery walk.
+        let root = (0..8).fold(tmp.path().to_owned(), |parent, _| parent.join("d"));
+        let base = root.join("projects");
         let parent = base.join("repoA");
         let victim = parent.join(".rch-target-w-job-err-1-0");
         fs::create_dir_all(&victim).unwrap();
@@ -1107,8 +1112,8 @@ mod tests {
             );
             return;
         }
-        let cmd = isolated_sweep_command(tmp.path(), &base, None, None);
-        let out = run_sweep(&cmd, tmp.path());
+        let cmd = isolated_sweep_command(&root, &base, None, None);
+        let out = run_sweep(&cmd, &root);
         // Restore before asserting so tempdir cleanup works even on failure.
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
 
