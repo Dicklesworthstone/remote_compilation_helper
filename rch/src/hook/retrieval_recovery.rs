@@ -140,6 +140,11 @@ pub(crate) struct RecoveryRecipe {
     phases: Vec<RecoveryPhase>,
     exit_code: Option<i32>,
     returned: Option<i32>,
+    /// Optional, independently versioned observation. Recovery never uses
+    /// this to authorize publication, retirement or another execution. Keep
+    /// an unknown version intact when updating the surrounding v2 recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_job_delivery: Option<serde_json::Value>,
     /// Daemon accounting may have completed earlier through cancellation.
     /// Preserve its outcome independently of command and artifact delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -622,6 +627,145 @@ impl HeldRetrievalStage {
         directory.sync_all()?;
         self.verify()
     }
+}
+
+/// Decision taken by the original dispatcher. The attempt nonce binds this
+/// small observation to the surrounding recipe, including across readmission.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InitialJobDelivery<'a> {
+    version: u8,
+    attempt_id: &'a str,
+    payload_exit_code: i32,
+    result_count: usize,
+    collection_failed: bool,
+    terminal: bool,
+}
+
+/// Read only the small decision and existing phase checkpoints. In particular
+/// this never opens a publication journal, reads outputs, or grants recovery.
+/// Missing or contradictory observations remain unknown, including old 102s.
+pub(crate) fn retained_job_result(lease: &DurableJobLease) -> Option<serde_json::Value> {
+    use rch_common::job_identity::JobLifecycleState;
+
+    let recipe = lease.recovery.as_ref()?;
+    let initial = InitialJobDelivery::deserialize(recipe.get("initial_job_delivery")?).ok()?;
+    let build = lease.identity.remote_build_id?;
+    let worker = lease.worker_id.as_deref()?;
+    let phases = recipe.get("phases")?.as_array()?;
+    let payload = initial.payload_exit_code;
+    if !lease.has_supported_schema()
+        || !rch_common::job_identity::canonical_wrapper(&lease.identity.local_wrapper_id)
+        || !matches!(
+            lease.state,
+            JobLifecycleState::Running | JobLifecycleState::Abandoned | JobLifecycleState::Finished
+        )
+        || (lease.terminal_acknowledged && lease.state != JobLifecycleState::Finished)
+        || super::super::selection_is_pending(lease)
+        || super::super::ResourceRefusal::from_phase(&lease.phase).is_some()
+        || build == 0
+        || build >= (1_u64 << 63)
+        || worker.trim().is_empty()
+        || recipe["version"] != 2
+        || recipe["kind"] != "job"
+        || recipe["wrapper_id"].as_str()? != lease.identity.local_wrapper_id
+        || recipe["worker"]["id"].as_str()? != worker
+        || recipe["build_id"].as_u64()? != build
+        || !recipe["source_sync"].is_null()
+        || !recipe["source_cancellation_settled"].is_null()
+        || recipe["preparation_cancelled"].as_bool()?
+        || !recipe["prepared"].as_bool()?
+        || !recipe["execution_started"].as_bool()?
+        || initial.version != 1
+        || initial.attempt_id.is_empty()
+        || !(0..=255).contains(&payload)
+        || recipe["identity"].as_str()? != initial.attempt_id
+        || recipe["exit_code"].as_i64()? != i64::from(payload)
+        || initial.result_count != phases.len()
+    {
+        return None;
+    }
+
+    let mut complete = true;
+    for phase in phases {
+        let dir = phase["result_dir"].as_str()?;
+        let published = phase["complete"].as_bool()?;
+        let missing = &phase["missing_result"];
+        if dir.is_empty()
+            || phase["name"].as_str()?.strip_prefix("result:")? != dir
+            || (published && !phase["pending"].is_null())
+            || (!missing.is_null()
+                && (published
+                    || missing["command_exit"].as_i64()? != i64::from(payload)
+                    || missing["directory"].as_str()? != dir
+                    || missing["remote_root"].as_str()? != phase["remote"].as_str()?))
+        {
+            return None;
+        }
+        complete &= published;
+    }
+    let returned = Option::<i32>::deserialize(recipe.get("returned")?).ok()?;
+    let retired = recipe["retired"].as_bool()?;
+    let daemon_exit = recipe
+        .get("daemon_exit_code")
+        .map(i32::deserialize)
+        .transpose()
+        .ok()?;
+    let daemon_absent = recipe
+        .get("daemon_record_absent")
+        .map(bool::deserialize)
+        .transpose()
+        .ok()?
+        .unwrap_or(false);
+    if (retired
+        && (returned.is_none()
+            || !rch_common::job_identity::source_recovery_resources_retired(recipe)))
+        || (lease.terminal_acknowledged && (!retired || lease.exit_code != returned))
+        || (daemon_absent && (!retired || daemon_exit.is_some()))
+        || (daemon_exit.is_some() && !retired)
+    {
+        return None;
+    }
+    let success = if phases.is_empty() {
+        "not_requested"
+    } else {
+        "delivered"
+    };
+    let original = match (initial.collection_failed, initial.terminal) {
+        (false, true) if complete && returned == Some(payload) => success,
+        (true, false) if !phases.is_empty() => "pending",
+        (true, true) if !complete && returned == Some(EXIT_ARTIFACT_TRANSFER_FAILED) => {
+            "collection_error"
+        }
+        _ => return None,
+    };
+    // A resumed job can publish all outputs even when its payload exited 102.
+    // Only the publication checkpoints distinguish that from a terminal loss.
+    let current = match returned {
+        None if !initial.terminal => "pending",
+        Some(code) if complete && code == payload => success,
+        Some(EXIT_ARTIFACT_TRANSFER_FAILED) if !complete => "collection_error",
+        _ => return None,
+    };
+    let initial_exit = if initial.collection_failed {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    } else {
+        payload
+    };
+    if lease
+        .exit_code
+        .is_some_and(|code| code != initial_exit && Some(code) != returned)
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "version": 1,
+        "payload_exit_code": payload,
+        "initial_exit_code": initial_exit,
+        "initial_delivery": original,
+        "delivery": current,
+        "daemon_exit_code": daemon_exit,
+    }))
 }
 
 impl RecoveryRecipe {
@@ -2051,6 +2195,7 @@ impl RecoverySession {
             phases: Vec::new(),
             exit_code: None,
             returned: None,
+            initial_job_delivery: None,
             daemon_exit_code: None,
             daemon_record_absent: false,
             prepared: false,
@@ -2405,6 +2550,7 @@ impl RecoverySession {
             phases,
             exit_code: None,
             returned: None,
+            initial_job_delivery: None,
             daemon_exit_code: None,
             daemon_record_absent: false,
             prepared: true,
@@ -4444,7 +4590,60 @@ impl RecoverySession {
         }
         Ok(())
     }
+    /// Record the live job's decision, after the supervisor and prelaunch
+    /// refusal paths have returned. An exit of 102 alone cannot identify it.
+    /// Recovery updates the publication checkpoints and returned code, never
+    /// this first observation. A pending transfer still owns its source.
+    pub(super) fn record_job_delivery(
+        &mut self,
+        payload: i32,
+        collection_failed: bool,
+        terminal: bool,
+    ) -> anyhow::Result<()> {
+        let recipe = &self.recipe;
+        anyhow::ensure!(
+            recipe.kind == Some(CompilationKind::Job)
+                && recipe.prepared
+                && recipe.execution_started
+                && !recipe.preparation_cancelled
+                && recipe.exit_code == Some(payload)
+                && recipe.initial_job_delivery.is_none()
+                && recipe.returned.is_none()
+                && !recipe.retired
+                && (terminal || collection_failed),
+            "job delivery requires the original completed payload"
+        );
+        let initial = serde_json::to_value(InitialJobDelivery {
+            version: 1,
+            attempt_id: &recipe.identity,
+            payload_exit_code: payload,
+            result_count: recipe.phases.len(),
+            collection_failed,
+            terminal,
+        })?;
+        if terminal {
+            let exit = if collection_failed {
+                EXIT_ARTIFACT_TRANSFER_FAILED
+            } else {
+                payload
+            };
+            self.persist_returned(exit, Some(initial))
+        } else {
+            let mut next = recipe.clone();
+            next.initial_job_delivery = Some(initial);
+            self.persist_next_recipe(next)
+        }
+    }
+
     pub(crate) fn returned(&mut self, exit: i32) -> anyhow::Result<()> {
+        self.persist_returned(exit, None)
+    }
+
+    fn persist_returned(
+        &mut self,
+        exit: i32,
+        initial: Option<serde_json::Value>,
+    ) -> anyhow::Result<()> {
         self.recipe.validate_go_delivery(Some(exit))?;
         anyhow::ensure!(
             self.recipe
@@ -4513,6 +4712,9 @@ impl RecoverySession {
         );
         let mut next_recipe = self.recipe.clone();
         next_recipe.returned = Some(exit);
+        if initial.is_some() {
+            next_recipe.initial_job_delivery = initial;
+        }
         self.persist_next_recipe(next_recipe)
     }
     pub(crate) fn tree_retired(&mut self) -> anyhow::Result<()> {
@@ -12853,6 +13055,154 @@ func TestValue(t *testing.T) {{
             .verify_source_roots([separate_missing_source.as_path()])
             .unwrap();
         assert!(std::fs::read_dir(&output).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn job_outcomes_keep_the_original_decision_across_publication_and_retirement() {
+        for (payload, pending, deliver) in [
+            (102, false, true),
+            (0, true, false),
+            (17, true, false),
+            (102, true, false),
+            (17, true, true),
+            (102, true, true),
+        ] {
+            let (_source, _stage, output, mut session) = mapped_result_fixture();
+            assert!(session.record_job_delivery(payload, true, false).is_err());
+            session.starting_execution().unwrap();
+            session.completed(payload).unwrap();
+            assert!(retained_job_result(&session.writer.snapshot()).is_none());
+            if pending {
+                session.record_job_delivery(payload, true, false).unwrap();
+                session
+                    .writer
+                    .record_exit(EXIT_ARTIFACT_TRANSFER_FAILED)
+                    .unwrap();
+                let lease = session.writer.snapshot();
+                let observation = retained_job_result(&lease).unwrap();
+                assert_eq!(observation["delivery"], "pending");
+                assert_eq!(observation["payload_exit_code"], payload);
+                assert!(!lease.terminal_acknowledged);
+                assert!(session.record_job_delivery(payload, true, false).is_err());
+                session = reload_publication(&session);
+            }
+            if deliver {
+                let reports = session.stage(0).join("reports");
+                std::fs::create_dir_all(&reports).unwrap();
+                std::fs::write(reports.join("sample"), b"job output").unwrap();
+                session.publish("result:reports").await.unwrap();
+                assert_eq!(
+                    std::fs::read(output.path().join("reports/sample")).unwrap(),
+                    b"job output"
+                );
+            }
+            let exit = if deliver {
+                payload
+            } else {
+                EXIT_ARTIFACT_TRANSFER_FAILED
+            };
+            if pending {
+                session.returned(exit).unwrap();
+            } else {
+                session.record_job_delivery(payload, false, true).unwrap();
+            }
+            session.sources_released().unwrap();
+            session.retired().unwrap();
+            session.writer.record_exit(exit).unwrap();
+            let lease = session.writer.snapshot();
+            let observation = retained_job_result(&lease).unwrap();
+            assert!(!lease.terminal_acknowledged);
+            assert_eq!(observation["payload_exit_code"], payload);
+            assert_eq!(observation["initial_exit_code"], 102);
+            assert_eq!(
+                observation["initial_delivery"],
+                if pending { "pending" } else { "delivered" }
+            );
+            assert_eq!(
+                observation["delivery"],
+                if deliver {
+                    "delivered"
+                } else {
+                    "collection_error"
+                }
+            );
+            assert!(observation["daemon_exit_code"].is_null());
+            session.writer.acknowledge_terminal().unwrap();
+            let report = session
+                .writer
+                .terminal_job_report(
+                    &lease.identity.local_wrapper_id,
+                    if pending { "recovered" } else { "completed" },
+                    Some(exit),
+                )
+                .unwrap();
+            assert_eq!(report["job_result"], observation);
+            assert_eq!(report["exit_code"], exit);
+            assert_eq!(report["terminal_acknowledged"], true);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_without_result_directories_keeps_payload_102() {
+        let (_source, writer, _worker) = preparation_fixture();
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.prepared = true;
+        recipe.kind = Some(CompilationKind::Job);
+        let mut session = RecoverySession { writer, recipe };
+        session.starting_execution().unwrap();
+        session.completed(102).unwrap();
+        session.record_job_delivery(102, false, true).unwrap();
+        let observation = retained_job_result(&session.writer.snapshot()).unwrap();
+        assert_eq!(observation["payload_exit_code"], 102);
+        assert_eq!(observation["initial_exit_code"], 102);
+        assert_eq!(observation["initial_delivery"], "not_requested");
+        assert_eq!(observation["delivery"], "not_requested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_observation_rejects_unrelated_or_unsupported_checkpoints() {
+        let (_source, _stage, _output, mut session) = mapped_result_fixture();
+        session.starting_execution().unwrap();
+        session.completed(17).unwrap();
+        session.record_job_delivery(17, true, false).unwrap();
+        let original = session.writer.snapshot();
+        assert!(retained_job_result(&original).is_some());
+        for (field, value) in [
+            ("wrapper_id", serde_json::json!("another-wrapper")),
+            ("worker", serde_json::json!({"id":"another-worker"})),
+            ("build_id", serde_json::json!(42)),
+            ("identity", serde_json::json!("another-attempt")),
+            ("version", serde_json::json!(3)),
+            ("kind", serde_json::json!("cargo_build")),
+            ("exit_code", serde_json::json!(102)),
+            ("execution_started", serde_json::json!(false)),
+            ("preparation_cancelled", serde_json::json!(true)),
+            ("source_cancellation_settled", serde_json::json!(true)),
+            ("daemon_exit_code", serde_json::json!(130)),
+            ("daemon_record_absent", serde_json::json!("false")),
+            ("source_sync", serde_json::json!({})),
+            ("phases", serde_json::json!([])),
+            ("returned", serde_json::json!(17)),
+            ("initial_job_delivery", serde_json::Value::Null),
+        ] {
+            let mut changed = original.clone();
+            changed.recovery.as_mut().unwrap()[field] = value;
+            assert!(retained_job_result(&changed).is_none(), "{field}");
+        }
+        let mut future = original.clone();
+        future.recovery.as_mut().unwrap()["initial_job_delivery"]["version"] = 2.into();
+        assert!(retained_job_result(&future).is_none());
+        let mut wrong_exit = original.clone();
+        wrong_exit.recovery.as_mut().unwrap()["phases"][0]["missing_result"] = serde_json::json!({
+            "directory": "reports", "remote_root": "/unused/remote", "command_exit": 102
+        });
+        assert!(retained_job_result(&wrong_exit).is_none());
+        let mut refused = original;
+        refused.phase = "disk_admission_refused".into();
+        assert!(retained_job_result(&refused).is_none());
     }
 
     #[tokio::test]

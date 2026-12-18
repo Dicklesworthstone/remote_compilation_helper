@@ -2246,7 +2246,7 @@ rch --json jobs show "$wrapper" |
   jq -e --arg wrapper "$wrapper" '
     select(.success == true) | .data | select(.local_wrapper_id == $wrapper) |
     {local_wrapper_id, remote_build_id, worker_id, state, phase, owner_presence,
-     heartbeat_unix_ms, exit_code, terminal_acknowledged}'
+     heartbeat_unix_ms, exit_code, terminal_acknowledged, job_result}'
 ```
 
 The remote build ID is a decimal string, or `null` before admission. A wrapper
@@ -2295,7 +2295,8 @@ permission to replay the command.
 
 Use `rch jobs pending` on the dispatcher where you submitted the command. It
 lists wrappers that lack an acknowledged terminal state, including submissions
-that never received a build ID. Each row has the same fields as `jobs show`.
+that never received a build ID. Each row has the lifecycle fields from
+`jobs show`. Use `show` for the individual job's delivery evidence.
 For example, to find the oldest heartbeats first and keep a visible warning
 when the directory could only be read in part, run this in Bash.
 
@@ -2330,6 +2331,27 @@ example, a recovery request can succeed and return `status: recovered`,
 `terminal_acknowledged: true` and `exit_code: 102` together. A terminal
 record can describe a failed delivery. Once that attempt has retired,
 requesting the same record again cannot recreate a missing binary.
+
+If you lost the original stdout from `rch exec --job`, check `data.job_result`
+in `jobs show` or the terminal `attach` or `recover` report. Version 1
+distinguishes a program that exited 102 and delivered its outputs from a
+collection failure after any payload exit, including 102.
+
+| Field | What the dispatcher recorded |
+|---|---|
+| `payload_exit_code` | The worker's observed program exit. |
+| `initial_exit_code`, `initial_delivery` | The first wrapper decision, which stays fixed through recovery. It cannot prove the caller received stdout. |
+| `delivery` | The latest checkpoint for declared result directories. Values are `not_requested`, `pending`, `delivered` and `collection_error`. |
+| `daemon_exit_code` | The separate daemon accounting receipt when recorded, otherwise null. |
+
+For example, after a failed transfer and successful recovery of a program
+that exited 17, `initial_exit_code` remains 102 and `initial_delivery` remains
+`pending`. The current `delivery` becomes `delivered` and the terminal
+`exit_code` is 17. Publication records describe past delivery. Check the
+files before using them. A missing or null `job_result` means the evidence
+is unavailable, including for older journals, unsupported operations or
+conflicting records. Neither a number nor a missing observation authorizes
+replay.
 
 Keep the original `exec` receipt so you can compare the wrapper, worker
 and build, then inspect the output you plan to use. Run the following

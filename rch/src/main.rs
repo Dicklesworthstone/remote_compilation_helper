@@ -3506,6 +3506,25 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
     schema["if"] = json!({"properties":{"success":{"const":true}}});
     schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
     schema["else"] = json!({"required":["error"], "properties":{"error":{"type":"object"}}});
+    if matches!(path, "jobs show" | "jobs attach" | "jobs recover") {
+        // Optional for older peers and nonterminal reports. Null is an
+        // explicit absence of validated job delivery evidence.
+        schema["then"]["properties"]["data"] = json!({
+            "type":"object","properties":{"job_result":{"anyOf":[
+                {"type":"null"},
+                {"type":"object","required":["version","payload_exit_code","initial_exit_code",
+                    "initial_delivery","delivery","daemon_exit_code"],
+                 "properties":{
+                    "version":{"const":1},
+                    "payload_exit_code":{"type":"integer","minimum":0,"maximum":255},
+                    "initial_exit_code":{"type":"integer"},
+                    "initial_delivery":{"enum":["not_requested","pending","collection_error","delivered"]},
+                    "delivery":{"enum":["not_requested","pending","collection_error","delivered"]},
+                    "daemon_exit_code":{"type":["integer","null"]}
+                 }}
+            ]}}
+        });
+    }
     if path == "jobs" || path.starts_with("jobs ") {
         // Keep the generic error contract for usage, contention, deadlines
         // and older clients. Only the new lookup codes require a reason.

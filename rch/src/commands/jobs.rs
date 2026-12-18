@@ -1293,7 +1293,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let (_, lease) = DurableLeaseWriter::load_snapshot(&wrapper_id)?;
             // Report the recorded identity even for an unfinished attempt.
             // Only attach/recover can supply a reconciled terminal report.
-            return emit(ctx, "jobs show", &job_observation(&lease));
+            let mut report = job_observation(&lease);
+            report["job_result"] = json!(crate::hook::retained_job_result(&lease));
+            return emit(ctx, "jobs show", &report);
         }
         JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,
         JobsAction::Prune { older_than, apply } => return prune_jobs(older_than, apply, ctx).await,

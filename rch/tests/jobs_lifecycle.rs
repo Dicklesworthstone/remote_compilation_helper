@@ -1107,6 +1107,7 @@ fn jobs_show_reads_only_the_requested_wrapper_without_contacting_either_daemon()
         assert_eq!(result["daemon_socket_path"], json!(owner_socket));
         assert_eq!(result["terminal_acknowledged"], phase == "finished");
         assert_eq!(result["exit_code"], json!(fixture.lease.exit_code));
+        assert_eq!(result.get("job_result"), Some(&Value::Null));
         assert!(result.get("recovery").is_none());
         assert!(result.get("jobs").is_none());
         if phase == "admission" {
@@ -1124,11 +1125,105 @@ fn jobs_show_reads_only_the_requested_wrapper_without_contacting_either_daemon()
 }
 
 #[test]
-fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
-    let fixture = Fixture::new(true);
-    let before = fs::read(&fixture.lease_path).unwrap();
-    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
-    let absent = JobIdentity::new_local().local_wrapper_id;
+fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
+    let identity = "0123456789abcdef0123456789abcdef";
+    let transfer = TransferConfig::default();
+    let worker = WorkerConfig {
+        id: WorkerId::new("worker-a"),
+        host: "unavailable.invalid".into(),
+        user: "fixture".into(),
+        identity_file: "/unused/worker-key".into(),
+        ..WorkerConfig::default()
+    };
+    for (payload, delivered, pending) in [
+        (102, true, false),
+        (0, false, true),
+        (17, false, true),
+        (102, false, true),
+        (17, true, true),
+    ] {
+        let mut fixture = Fixture::new(true);
+        make_pre_admission_owner_absent(&mut fixture.lease);
+        fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+        fixture.lease.daemon_socket_path = Some(fixture.socket.clone());
+        let wrapper = fixture.lease.identity.local_wrapper_id.clone();
+        let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+        let exit = if delivered { payload } else { 102 };
+        // No remote source grant in this fixture. A historical nonzero
+        // completion with a grant requires explicit cancellation discovery.
+        fixture.lease.recovery = Some(json!({
+            "version":2, "wrapper_id":wrapper, "build_id":42, "worker":worker,
+            "identity":identity,
+            "completion":format!("{}/recovery-42-{identity}.done", transfer.remote_base.trim_end_matches('/')),
+            "source_roots":[], "source_authority_namespace":"current",
+            "pair":null, "retire_root":null, "transfer":transfer, "project_root":fixture.root.path(),
+            "kind":CompilationKind::Job, "expected_triple":"x86_64-unknown-linux-gnu",
+            "pinned_triple":null, "allow_foreign":false, "package_archive":false,
+            "phases":[{
+                "name":"result:private-output", "result_dir":"private-output",
+                "local":fixture.root.path(), "remote":"/private/fixture-source",
+                "patterns":[], "custom_target":false, "output_gate":false,
+                "baseline":{}, "published":{}, "complete":delivered
+            }],
+            "exit_code":payload, "returned":exit, "daemon_exit_code":102,
+            "prepared":true, "execution_started":true, "preparation_cancelled":false,
+            "sources_released":true, "pair_released":true, "tree_retired":true, "retired":true,
+            "initial_job_delivery":{
+                "version":1,"attempt_id":identity,"payload_exit_code":payload,
+                "result_count":1,"collection_failed":pending,"terminal":!pending
+            }
+        }));
+        fixture.lease.exit_code = Some(exit);
+        fixture.lease.acknowledge_terminal(2);
+        write_lease(&fixture.lease_path, &fixture.lease);
+        let before = fs::read(&fixture.lease_path).unwrap();
+        let expected = json!({
+            "version":1, "payload_exit_code":payload, "initial_exit_code":102,
+            "initial_delivery":if pending { "pending" } else { "delivered" },
+            "delivery":if delivered { "delivered" } else { "collection_error" },
+            "daemon_exit_code":102
+        });
+        for action in ["show", "attach", "recover"] {
+            for format in ["--json", "--format=toon"] {
+                let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+                    .env_clear()
+                    .env("HOME", fixture.root.path().join("home"))
+                    .env("XDG_CONFIG_HOME", fixture.root.path().join("config"))
+                    .env("RCH_STATE_HOME", fixture.root.path().join("state"))
+                    .env("RCH_SOCKET_PATH", &fixture.socket)
+                    .env("RCH_NO_UPDATE_CHECK", "1")
+                    .current_dir(fixture.root.path())
+                    .args([format, "jobs", action, &wrapper])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{action} {format}: {output:?}");
+                let raw = std::str::from_utf8(&output.stdout).unwrap();
+                assert!(!raw.contains("private-output") && !raw.contains("fixture-source"));
+                assert!(!raw.contains(identity));
+                let data = if format == "--json" {
+                    if action == "show" {
+                        let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                        let validator = jobs_show_validator(&fixture);
+                        validator.validate(&report).unwrap();
+                        report["data"]["job_result"]["delivery"] = json!("unknown-state");
+                        assert!(!validator.is_valid(&report));
+                    }
+                    output_json(&output)
+                } else {
+                    let json = toon_rust::toon_to_json(raw).unwrap();
+                    let envelope: Value = serde_json::from_str(&json).unwrap();
+                    envelope["data"].clone()
+                };
+                assert_eq!(data["exit_code"], exit);
+                assert_eq!(data["job_result"], expected, "{action} {format}");
+                assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+            }
+        }
+        assert!(daemon().is_empty());
+    }
+}
+
+fn jobs_show_validator(fixture: &Fixture) -> jsonschema::Validator {
     let schema = Command::new(env!("CARGO_BIN_EXE_rch"))
         .env_clear()
         .env("HOME", fixture.root.path())
@@ -1137,7 +1232,16 @@ fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
         .unwrap();
     assert!(schema.status.success(), "{schema:?}");
     let schema: Value = serde_json::from_slice(&schema.stdout).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+}
+
+#[test]
+fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
+    let fixture = Fixture::new(true);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+    let absent = JobIdentity::new_local().local_wrapper_id;
+    let validator = jobs_show_validator(&fixture);
     for action in ["show", "attach", "recover", "cancel", "forget"] {
         let output = fixture
             .jobs_command()

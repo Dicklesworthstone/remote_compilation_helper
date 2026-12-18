@@ -5382,8 +5382,18 @@ async fn execute_remote_compilation_inner(
             "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command."
         ));
     }
-    if retrieval_complete && let Some(session) = recovery_session.as_mut() {
-        session.returned(exit_code)?;
+    if let Some(session) = recovery_session.as_mut() {
+        if kind == Some(CompilationKind::Job) {
+            session
+                .record_job_delivery(
+                    result.exit_code,
+                    collection_error.is_some(),
+                    retrieval_complete,
+                )
+                .context(crate::transfer::RemoteExecutionUnconfirmed)?;
+        } else if retrieval_complete {
+            session.returned(exit_code)?;
+        }
     }
     let cargo_stdout = if reporter.cargo_json_stdout {
         let session = recovery_session
