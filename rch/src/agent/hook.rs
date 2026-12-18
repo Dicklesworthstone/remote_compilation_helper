@@ -407,7 +407,7 @@ fn edit_gemini_hook(
 
 // === Codex CLI Hook ===
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexLocation {
     Legacy(Option<usize>),
     Inline(usize, usize),
@@ -418,13 +418,45 @@ struct CodexSettings<'a> {
     toml: HookSettings<'a>,
     json: HookSettings<'a>,
     sidecar: Value,
-    registration: Option<(CodexLocation, String)>,
+    registrations: Vec<CodexRegistration>,
     disabled: bool,
     would_shift_state: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct CodexRegistration {
+    location: CodexLocation,
+    pub command: String,
+    pub matcher: Option<String>,
+}
+
+impl CodexRegistration {
+    pub fn source(&self) -> Option<(&'static str, usize, usize)> {
+        match self.location {
+            CodexLocation::Legacy(_) => None,
+            CodexLocation::Inline(i, j) => Some(("config.toml", i, j)),
+            CodexLocation::Json(i, j) => Some(("hooks.json", i, j)),
+        }
+    }
+}
+
+/// Read-only discovery must preserve duplicate registrations. Editors still
+/// require a unique owner and must never choose the first of several matches.
+pub(super) fn codex_registrations(home: &std::path::Path) -> Result<Vec<CodexRegistration>> {
+    Ok(CodexSettings::read_all(&home.join("config.toml"), &home.join("hooks.json"))?.registrations)
+}
+
 impl<'a> CodexSettings<'a> {
     fn read(path: &'a std::path::Path, json_path: &'a std::path::Path) -> Result<Self> {
+        let config = Self::read_all(path, json_path)?;
+        ensure!(
+            config.registrations.len() <= 1,
+            "Multiple RCH hooks. Review Codex config.toml and hooks.json before editing"
+        );
+        Ok(config)
+    }
+
+    fn read_all(path: &'a std::path::Path, json_path: &'a std::path::Path) -> Result<Self> {
         let toml = HookSettings::read(path)?;
         let json = HookSettings::read(json_path)?;
         let sidecar = json.json_object().context("Check Codex hooks.json")?;
@@ -444,15 +476,7 @@ impl<'a> CodexSettings<'a> {
             inline.is_null() || inline.is_object(),
             "Expected a Codex hooks table"
         );
-        let mut registration = None;
-        let mut record = |location, command: &str| -> Result<()> {
-            ensure!(
-                registration.is_none(),
-                "Multiple RCH hooks. Review Codex config.toml and hooks.json before editing"
-            );
-            registration = Some((location, command.to_owned()));
-            Ok(())
-        };
+        let mut registrations = Vec::new();
         if let Some(legacy) = inline.get("pre_tool_use") {
             let commands = legacy
                 .as_array()
@@ -462,10 +486,11 @@ impl<'a> CodexSettings<'a> {
                     .as_str()
                     .context("Invalid legacy pre_tool_use command")?;
                 if is_rch_hook_command(command) {
-                    record(
-                        CodexLocation::Legacy(legacy.is_array().then_some(index)),
-                        command,
-                    )?;
+                    registrations.push(CodexRegistration {
+                        location: CodexLocation::Legacy(legacy.is_array().then_some(index)),
+                        command: command.to_owned(),
+                        matcher: None,
+                    });
                 }
             }
         }
@@ -514,7 +539,11 @@ impl<'a> CodexSettings<'a> {
                         } else {
                             CodexLocation::Inline(i, j)
                         };
-                        record(location, cmd)?;
+                        registrations.push(CodexRegistration {
+                            location,
+                            command: cmd.to_owned(),
+                            matcher: group["matcher"].as_str().map(str::to_owned),
+                        });
                     }
                 }
             }
@@ -522,7 +551,7 @@ impl<'a> CodexSettings<'a> {
 
         // Codex keys reviews by source path and positional indices. Never move
         // a peer under another handler's saved review or disablement.
-        let (source, groups, i, j) = match registration.as_ref().map(|r| r.0) {
+        let (source, groups, i, j) = match registrations.first().map(|r| r.location) {
             Some(CodexLocation::Json(i, j)) => (json_path, &sidecar["hooks"]["PreToolUse"], i, j),
             Some(CodexLocation::Inline(i, j)) => (path, &inline["PreToolUse"], i, j),
             _ => {
@@ -552,7 +581,7 @@ impl<'a> CodexSettings<'a> {
             toml,
             json,
             sidecar,
-            registration,
+            registrations,
             disabled,
             would_shift_state,
         })
@@ -562,10 +591,10 @@ impl<'a> CodexSettings<'a> {
         if self.disabled {
             return HookStatus::Disabled;
         }
-        match &self.registration {
+        match self.registrations.first() {
             None => HookStatus::NotInstalled,
-            Some((CodexLocation::Legacy(_), _)) => HookStatus::NeedsUpdate,
-            Some((_, cmd)) if hook_command_needs_lean_upgrade(cmd, desired) => {
+            Some(r) if matches!(r.location, CodexLocation::Legacy(_)) => HookStatus::NeedsUpdate,
+            Some(r) if hook_command_needs_lean_upgrade(&r.command, desired) => {
                 HookStatus::NeedsUpdate
             }
             Some(_) => HookStatus::Configured,
@@ -591,7 +620,7 @@ fn edit_codex_hook(
             return Ok(IdempotentResult::Unchanged);
         }
     } else {
-        if config.registration.is_none() {
+        if config.registrations.is_empty() {
             return Ok(IdempotentResult::Unchanged);
         }
         ensure!(
@@ -599,23 +628,25 @@ fn edit_codex_hook(
             "Removal would shift saved Codex hook reviews. Review /hooks first"
         );
     }
-    if let Some((_, cmd)) = &config.registration {
+    let registration = config.registrations.first();
+    if let Some(r) = registration {
         ensure!(
-            is_plain_rch_hook_command(cmd),
+            is_plain_rch_hook_command(&r.command),
             "Review customized Codex RCH command before editing"
         );
     }
     // Migration fixes the registration shape. Keep an operator's pinned
     // executable unless this is specifically a legacy-to-lean upgrade.
-    let desired = match (&config.registration, desired) {
-        (Some((CodexLocation::Legacy(_), current)), Some(next))
-            if !hook_command_needs_lean_upgrade(current, next) =>
+    let desired = match (registration, desired) {
+        (Some(r), Some(next))
+            if matches!(r.location, CodexLocation::Legacy(_))
+                && !hook_command_needs_lean_upgrade(&r.command, next) =>
         {
-            Some(current.as_str())
+            Some(r.command.as_str())
         }
         _ => desired,
     };
-    let location = config.registration.as_ref().map(|r| r.0);
+    let location = registration.map(|r| r.location);
     if let Some(CodexLocation::Json(i, j)) = location {
         let groups = config.sidecar["hooks"]["PreToolUse"]
             .as_array_mut()
@@ -718,7 +749,7 @@ fn codex_cli_config_path() -> Option<PathBuf> {
 fn installed_codex_cli_hook_command_at_path(config_path: &std::path::Path) -> Option<String> {
     let json_path = config_path.with_file_name("hooks.json");
     let config = CodexSettings::read(config_path, &json_path).ok()?;
-    config.registration.map(|(_, command)| command)
+    config.registrations.into_iter().next().map(|r| r.command)
 }
 
 fn check_codex_cli_hook() -> Result<HookStatus> {

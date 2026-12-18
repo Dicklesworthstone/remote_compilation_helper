@@ -5,11 +5,10 @@
 use super::types::{AgentKind, DetectedAgent, DetectionMethod};
 use anyhow::Result;
 use std::path::Path;
-use std::process::Command;
 
 /// Detect all installed AI coding agents.
 ///
-/// Returns a list of detected agents with their version and configuration info.
+/// Inspect paths only. Listing agents must never launch a host or its plugins.
 pub fn detect_agents() -> Result<Vec<DetectedAgent>> {
     let mut agents = Vec::new();
 
@@ -41,9 +40,8 @@ pub fn detect_single_agent(kind: AgentKind) -> Result<Option<DetectedAgent>> {
 /// Detect Claude Code installation.
 fn detect_claude_code() -> Result<Option<DetectedAgent>> {
     // Try to find claude in PATH
-    if let Some(version) = get_command_version("claude", &["--version"]) {
+    if which::which("claude").is_ok() {
         let agent = DetectedAgent::new(AgentKind::ClaudeCode)
-            .with_version(version)
             .with_detection_method(DetectionMethod::PathLookup);
         return Ok(Some(agent));
     }
@@ -63,9 +61,8 @@ fn detect_claude_code() -> Result<Option<DetectedAgent>> {
 /// Detect Gemini CLI installation.
 fn detect_gemini_cli() -> Result<Option<DetectedAgent>> {
     // Try to find gemini in PATH
-    if let Some(version) = get_command_version("gemini", &["--version"]) {
+    if which::which("gemini").is_ok() {
         let agent = DetectedAgent::new(AgentKind::GeminiCli)
-            .with_version(version)
             .with_detection_method(DetectionMethod::PathLookup);
         return Ok(Some(agent));
     }
@@ -85,9 +82,8 @@ fn detect_gemini_cli() -> Result<Option<DetectedAgent>> {
 /// Detect Codex CLI installation.
 fn detect_codex_cli() -> Result<Option<DetectedAgent>> {
     // Try to find codex in PATH
-    if let Some(version) = get_command_version("codex", &["--version"]) {
+    if which::which("codex").is_ok() {
         let agent = DetectedAgent::new(AgentKind::CodexCli)
-            .with_version(version)
             .with_detection_method(DetectionMethod::PathLookup);
         return Ok(Some(agent));
     }
@@ -163,10 +159,9 @@ fn detect_windsurf() -> Result<Option<DetectedAgent>> {
 /// Detect Aider installation.
 fn detect_aider() -> Result<Option<DetectedAgent>> {
     // Try to find aider in PATH
-    if let Some(version) = get_command_version("aider", &["--version"]) {
-        let agent = DetectedAgent::new(AgentKind::Aider)
-            .with_version(version)
-            .with_detection_method(DetectionMethod::PathLookup);
+    if which::which("aider").is_ok() {
+        let agent =
+            DetectedAgent::new(AgentKind::Aider).with_detection_method(DetectionMethod::PathLookup);
         return Ok(Some(agent));
     }
 
@@ -208,30 +203,8 @@ fn detect_cline() -> Result<Option<DetectedAgent>> {
     Ok(None)
 }
 
-/// Get version from a command.
-fn get_command_version(cmd: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(cmd).args(args).output().ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Try stdout first, then stderr (some tools output version to stderr)
-    let version_str = if !stdout.trim().is_empty() {
-        stdout
-    } else {
-        stderr
-    };
-
-    // Extract version number from output
-    extract_version(&version_str)
-}
-
 /// Extract version number from a version string.
-fn extract_version(s: &str) -> Option<String> {
+pub(super) fn extract_version(s: &str) -> Option<String> {
     // Common patterns:
     // "claude 1.0.0"
     // "v1.0.0"
@@ -667,7 +640,8 @@ mod tests {
         for agent in &agents {
             match agent.detection_method {
                 DetectionMethod::PathLookup => {
-                    // PATH lookup should typically provide a version
+                    // Presence on PATH is independent of host startup and version.
+                    assert!(agent.version.is_none());
                     eprintln!("  {:?} via PATH: version={:?}", agent.kind, agent.version);
                 }
                 DetectionMethod::ConfigFile => {

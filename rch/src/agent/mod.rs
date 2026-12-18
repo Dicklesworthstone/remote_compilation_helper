@@ -9,7 +9,7 @@
 //! |-------|--------------|-----------|
 //! | Claude Code | PreToolUse (JSON) | Full |
 //! | Gemini CLI | Legacy pre_tool_use settings (JSON) | Partial |
-//! | Codex CLI | User PreToolUse settings (TOML or JSON), trust unverified | Partial |
+//! | Codex CLI | User PreToolUse settings and opt-in 0.179.0 host discovery | Partial |
 //! | Cursor | Unknown | Detection only |
 //! | Continue.dev | config.json | Partial |
 //! | Windsurf | Unknown | Detection only |
@@ -29,10 +29,12 @@
 //! ```
 
 mod detect;
+mod discovery;
 mod hook;
 mod types;
 
 pub use detect::{detect_agents, detect_single_agent};
+pub use discovery::{HookDiscovery, inspect_hook};
 pub use hook::{
     HookStatus, check_hook_status, install_hook, installed_hook_command, uninstall_hook,
 };
