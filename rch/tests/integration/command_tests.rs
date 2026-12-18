@@ -1863,7 +1863,7 @@ fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()
     std::fs::write(member.join("Cargo.toml"), &manifest)?;
     std::fs::write(member.join("lib.rs"), "")?;
     let lock = root.join("Cargo.lock");
-    let run = |missing_corpus: bool| -> anyhow::Result<serde_json::Value> {
+    let advise = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
             .current_dir(root)
@@ -1871,21 +1871,27 @@ fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()
             .env("RCH_NO_UPDATE_CHECK", "1")
             .env("CARGO_NET_OFFLINE", "true")
             .env_remove("CARGO_TARGET_DIR")
+            .env_remove("RCH_JSON")
+            .env_remove("RCH_OUTPUT_FORMAT")
+            .env_remove("TOON_DEFAULT_FORMAT")
             .args([
                 "--no-self-healing",
-                "--format",
-                "json",
                 "advise",
                 "--manifest-path",
                 "member/Cargo.toml",
                 "--max-timings",
                 "0",
             ]);
-        if missing_corpus {
-            command.args(["--corpus", "absent.ndjsonl"]);
-        }
         if uncached {
             command.env("CARGO_HOME", root.join("empty-cache"));
+        }
+        command
+    };
+    let run = |missing_corpus: bool| -> anyhow::Result<serde_json::Value> {
+        let mut command = advise();
+        command.arg("--format=json");
+        if missing_corpus {
+            command.args(["--corpus", "absent.ndjsonl"]);
         }
         let output = command.output()?;
         assert_eq!(output.status.success(), !missing_corpus, "{output:?}");
@@ -1915,14 +1921,18 @@ fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()
     };
     #[cfg(unix)]
     let original_inode = inode()?;
-    for missing in [false, true] {
-        let doc = run(missing)?;
+    let assert_unchanged = || -> anyhow::Result<()> {
         assert_eq!(lock.try_exists()?, original.is_some());
         if let Some(bytes) = &original {
             assert_eq!(std::fs::read(&lock)?.as_slice(), bytes.as_slice());
         }
         #[cfg(unix)]
         assert_eq!(inode()?, original_inode);
+        Ok(())
+    };
+    for missing in [false, true] {
+        let doc = run(missing)?;
+        assert_unchanged()?;
         if missing {
             assert!(doc.to_string().contains("absent.ndjsonl"), "{doc}");
         } else {
@@ -1933,6 +1943,18 @@ fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()
                 .any(|limit| limit.as_str().is_some_and(|s| s.contains("--frozen")));
             assert_eq!(partial, version != Some("0.1.0"), "{doc}");
         }
+    }
+    #[cfg(target_os = "linux")]
+    for format in [None, Some("--json"), Some("--format=toon")] {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+        let out = advise().args(format).stdout(full).output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{format:?}: {err}");
+        assert!(
+            err.contains("could not be delivered") && !err.contains("panicked"),
+            "{err}"
+        );
+        assert_unchanged()?;
     }
     Ok(())
 }
@@ -6231,9 +6253,56 @@ fn cli_envelope_contract_self_test_run_and_preview() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let run = |blocked: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_STATE_HOME", home.path())
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .current_dir(home.path())
+            .args([
+                "--json",
+                "exec",
+                "--require-remote",
+                "--",
+                "printf",
+                "should-not-run",
+            ]);
+        if blocked {
+            cmd.stderr(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            );
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        if !blocked {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("RCH-E301"));
+        }
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(receipt["outcome"], "refused");
+        assert_eq!(receipt["fallback_reason"], "non-compilation command");
+        assert!(receipt["remote_exit_code"].is_null());
+        receipt
+    };
+    assert_eq!(run(false), run(true));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn cli_envelope_contract_refuses_full_stdout() {
     let home = rch_common::testing::short_socket_dir();
     for args in [
+        "jobs",
+        "jobs pending",
         "doctor --runbook RCH-R002",
         "workers discover",
         "completions generate bash",

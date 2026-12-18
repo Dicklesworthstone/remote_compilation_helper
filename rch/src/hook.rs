@@ -7551,7 +7551,7 @@ impl HookReporter {
 
     fn summary(&self, message: &str) {
         if self.visibility != OutputVisibility::None {
-            eprintln!("{}", message);
+            let _ = writeln!(io::stderr().lock(), "{message}");
         }
     }
 
@@ -7562,12 +7562,14 @@ impl HookReporter {
     /// always-on-stderr contract as the RCH-E309 artifact-transfer diagnostic
     /// (rch#31).
     fn summary_critical(&self, message: &str) {
-        eprintln!("{}", message);
+        // Even a full diagnostic sink must leave the exit status and the
+        // execution receipt on stdout intact.
+        let _ = writeln!(io::stderr().lock(), "{message}");
     }
 
     fn verbose(&self, message: &str) {
         if self.visibility == OutputVisibility::Verbose {
-            eprintln!("{}", message);
+            let _ = writeln!(io::stderr().lock(), "{message}");
         }
     }
 }

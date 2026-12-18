@@ -167,7 +167,7 @@ pub fn run(args: &AdviseArgs, ctx: &OutputContext) -> anyhow::Result<()> {
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok("advise", &report))?;
     } else {
-        println!("{}", format_report(&report));
+        ctx.write_document(&format_report(&report))?;
     }
     Ok(())
 }
