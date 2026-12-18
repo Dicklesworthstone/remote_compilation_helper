@@ -236,6 +236,15 @@ with the saved admission, wrapper and worker. In `bd-eh0nw.49`, check the
 The [floating-point comparison](rch/src/ui/context.rs#L898) can miss the
 collision.
 
+Check the [full listing](rch/src/commands/jobs.rs#L941) too. In a separate
+v2.1.44 trial, six different build IDs became three in `rch --format toon jobs`.
+One printed value belonged to none of the six journals. These rows lacked
+the separate admission string. JSON preserved all six integer tokens.
+`jobs pending` reported all three pending IDs exactly as strings in both
+formats. For `.49`, compare each displayed identity with the original
+integer using the wrapper as the lookup key. Include retained snapshots
+in the test. Never use a rounded value to select a job.
+
 **What if the caller lost stdout?** The [exec receipt](rch/src/hook/remote_result.rs#L275)
 can show that a program exited 17 and collection failed with 102. At
 `eeed4005`, [show](rch/src/commands/jobs.rs#L892) and the [terminal report](rch/src/hook.rs#L2550)
@@ -253,6 +262,15 @@ can coexist with incomplete outputs. In `.25`, have a real program exit
 The payload and caller exits can coincide in both trials. Check delivery
 separately, retain uncertainty on older journals and never start another
 command to resolve a missing receipt.
+
+In `.25` and `.44`, separate the test harness's knowledge from the
+caller's. The [wrapper ID exists before selection](rch/src/hook.rs#L5806).
+That alone cannot establish that the caller received it. Run two
+look-alike submissions. In one trial the caller saves the admission and
+later loses access to the rest of the response. In another the output
+pipe closes before the caller learns the identity. In the latter case,
+the latest matching command or the sole pending row cannot establish
+which submission to recover.
 
 **Check the report the caller will actually read.** A fresh worker directory
 can be empty and the [local merge](README.md#starting-a-job-with-fresh-result-directories)

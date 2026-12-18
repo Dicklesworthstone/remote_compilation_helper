@@ -76,6 +76,27 @@ corrupt bytes from a failed read. Require the candidate's
 surviving records available for diagnosis without giving an incomplete
 cohort release credit.
 
+**Ten tool names with zero parsed records.** On the older debug reader,
+ten rows containing only a tool, duration and working directory produced
+`parsed_records=0`, `malformed_lines=10` and
+`satisfies_two_repo_all_contexts=true`. The two directories were
+`/isolated/demo` and `/isolated/demo/src`. Removing one tool changed the
+answer to false. At `ea1d98ad`, the [audit](rabs-replay/src/stratified_selection.rs#L247)
+uses [sampling fields](rabs-replay/src/stratified_selection.rs#L85) and
+counts distinct directory strings. A record can have enough fields to
+sample and still lack evidence of a tool invocation. This experiment
+tested the [coverage flag](rabs-replay/src/cli.rs#L879) only.
+
+The reopened B003 (`.20.3`) owns actual capture. The [existing fixture](rabs-replay/src/stratified_selection.rs#L288)
+classifies twenty constructed examples. The [RCH recorder](rch/src/hook/rabs_recorder.rs#L46)
+maps five of ten tool contexts. In the earlier controlled build recorded
+in B003 comment 1254, only the Cargo command appeared. Repeat on the
+candidate with independently observed tool starts and completions in
+RCH and a second repository. In `.64` and `.49`, show coverage by repository
+and class, preserving valid redacted observations and identifying
+unverified origins. Require capture and reader evidence together for
+the full B003 claim in `.20.13`.
+
 ### Order the remaining engineering by the user-visible result
 
 1. **Correctness under failure (M0–M3).** Compare stock Cargo output and
@@ -196,7 +217,29 @@ passes from the historical assessments below.
 | M9 and M10, §§159–160 | **Partial.** .11.1, .52 and .12.2–.12.4 need a complete restored target, correct pipelined metadata order and matching diagnostics through both Cargo and IDE cancellation. Use the [canonical driver](docs/rabs-canonical-cargo.md) with one eligible check and an excluded side-effecting command. |
 | M11 and M12, §§161–162 | **Serving unproven.** Keep [channel-specific interception](docs/rabs-n001-feasibility-matrix.md#L112) and test isolation separate. Change one environment input and one previously absent file. Verify build-script outputs, test side effects and nextest selection against direct execution under .13.1 and .14.1. |
 | M13 and M14, §§163–164 | **Deferred loss and unproven speculation.** Keep the branch loss. Under .16 compare [speculation](rabsd/src/edge/server/speculation.rs) on and off, supersede an edit, measure foreground tail, unused compiler time and disk growth. |
-| M15 and M16, §§165–166 | **Partial explanations, frontier unproven.** Under .17.2–.17.4 compare [why](rch/src/commands/why.rs) and [advise](rch/src/commands/advise.rs) to an independently known cause, including lost history. Under .18.1 measure each proposed feature separately or retain its deferral. |
+| M15 and M16, §§165–166 | **Partial explanations, frontier unproven.** Under .17.2–.17.6 compare [why](rch/src/commands/why.rs) and [advise](rch/src/commands/advise.rs) to an independently known cause, including lost history. Check for workspace writes and merged recommendations. Under .18.1 measure each proposed feature separately or retain its deferral. |
+
+#### Can an operator trust a read-only recommendation?
+
+**Workspace writes.** In two private copies of the dependency-free
+hello-world fixture, v2.1.44 `rch advise` created a 155-byte `Cargo.lock`.
+One command succeeded. The other failed on a missing corpus. Both ran
+offline. The [metadata request](rch/src/commands/advise.rs#L259) precedes
+the corpus read. A direct `cargo metadata --frozen` control left a lockless
+copy unchanged and exited 101. It succeeded with a matching lock. In
+`.17.5`, preserve [read-only operation](rch/src/main.rs#L623) on success
+and failure, including when a member manifest uses a workspace lock.
+
+**Unrelated tests with the same name.** With four 250 ms requests, two
+unrelated projects ending in `app` became one 50% recommendation.
+Renaming one leaf removed it. A package named `alpha` and a test target
+named `alpha` also merged. The separate 39.9%, 40% and 40.1% controls
+behaved as expected. At `ea1d98ad`, the [display label](rch/src/commands/advise.rs#L847)
+still serves as the [grouping key](rch/src/commands/advise.rs#L939).
+In `.17.6`, distinguish the project and selector kind before rendering
+labels. Preserve exact repeats, the [40% threshold](rabs-key/src/advise.rs#L75)
+and the existing correction for unknown savings. Verify both fixes in
+`.17.4` using real CLI processes and independent input counts.
 
 #### Avoid misleading performance results
 
