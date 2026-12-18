@@ -199,6 +199,23 @@ before release. The installed classifier routed `cargo run --bin diagnostic`
 as a build in preview. Its payload could have side effects. These observations
 establish ambiguity and a risk of replay. No second remote start was observed.
 
+At `876e4ed6`, test the retry decision inside exec. The [full hook](rch/src/hook.rs#L7976)
+and [lightweight hook](rch-hook/src/main.rs#L112) both use the shared
+[rewrite](rch-common/src/hook_decision.rs#L473). In an isolated home,
+tracing six decisions per installed frontend showed four rewrites and
+two pass-throughs each. Neither frontend launched another executable or
+wrote a corpus row. Observe the actual host applying or declining the
+rewrite separately. Count starts independently of the visible output.
+
+Use 254 as a high-exit control with confirmed remote completion.
+The [SSH check](rch/src/hook/transfer_orchestration.rs#L307) excludes 255
+and missing status [before reading completion](rch/src/hook/transfer_orchestration.rs#L4255).
+Even when a fixture deliberately exits 255, that SSH status alone cannot
+prove the command stopped. Retain ownership and inspect the same attempt.
+Check the [process observation failure](rch/src/hook.rs#L597) separately
+from a SIGILL report. Neither a normal completion nor a signal diagnosis
+follows from an unconfirmed transport.
+
 In `bd-eh0nw.46` → `.47`, preserve the numeric exit and the actual parent
 observation separately. Identify the shell, Cargo and payload layers. Check
 health reporting, cache warmth and retry permission independently. Preserve
@@ -275,9 +292,18 @@ late refusals in the model but changes the first winner eight times. At
 55 GiB both fit in every order. A stalled holder can delay another caller.
 These counts predict no fleet rate.
 
-First measure bytes at the [completed upload](rch/src/hook/transfer_orchestration.rs#L3404).
-The [release calculation](rch/src/hook.rs#L670) omits transfer counts on a
-pipeline error, and the final receipt cannot reconstruct earlier attempts.
+Measure each completed transfer before [combining roots](rch/src/hook/transfer_orchestration.rs#L3119).
+The [rsync parser](rch/src/transfer.rs#L11656) returns zero for missing
+or invalid counters. The [archive path](rch/src/transfer.rs#L8767) reports
+payload length. The [aggregate](rch/src/hook/dependency_closure.rs#L41)
+saturates on overflow. By the [end of sync](rch/src/hook/transfer_orchestration.rs#L3404)
+these values cannot establish an exact total in one unit. The [release calculation](rch/src/hook.rs#L670)
+also omits transfer counts on a pipeline error.
+
+Two local rsync 3.5.2 runs with `--ignore-existing --stats` sent 1,896
+and 53 protocol bytes while transferring 1,800 and zero file bytes.
+Neither measured SSH traffic. Keep protocol and payload totals separate,
+including on a no-op, and distinguish missing observations from zero.
 In `bd-xehux.6` → `.7`, vary the first upload while keeping the final
 delivery fixed. Compare against independent transport counters. Missing
 counts remain unknown. The installed client's cached capabilities view
