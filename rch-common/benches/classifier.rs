@@ -132,6 +132,47 @@ fn bench_complex_commands(c: &mut Criterion) {
     group.finish();
 }
 
+/// Time both shell protocols through decoding, policy and the response.
+/// Config is already in memory. Process startup and disk IO are excluded.
+fn bench_shell_events(c: &mut Criterion) {
+    let mut group = c.benchmark_group("hook_decision");
+    let config = rch_common::RchConfig::default();
+    for (event, tool, field) in [
+        ("PreToolUse", "Bash", "updatedInput"),
+        ("BeforeTool", "run_shell_command", "tool_input"),
+    ] {
+        for (case, command) in [("pass", "git status"), ("rewrite", "cargo check")] {
+            let input = serde_json::json!({
+                "hook_event_name":event, "tool_name":tool,
+                "tool_input":{"command":command,"description":"Benchmark","timeout":120000}
+            })
+            .to_string();
+            let decide = |raw: &str| {
+                rch_common::hook_decision::process_hook_json_with_jobs_hint(
+                    raw,
+                    || false,
+                    || Ok(config.clone()),
+                )
+                .response_for_request(raw)
+                .unwrap()
+            };
+            let control = decide(&input);
+            if case == "pass" {
+                assert!(control.is_none());
+            } else {
+                let reply: serde_json::Value = serde_json::from_str(&control.unwrap()).unwrap();
+                let updated = &reply["hookSpecificOutput"][field];
+                assert_eq!(updated["command"], "rch exec -- cargo check");
+                assert_eq!(updated["timeout"], 120000);
+            }
+            group.bench_function(BenchmarkId::new(event, case), |b| {
+                b.iter(|| decide(black_box(&input)))
+            });
+        }
+    }
+    group.finish();
+}
+
 /// Batch benchmark simulating realistic workload.
 fn bench_batch_throughput(c: &mut Criterion) {
     let all_commands: Vec<&str> = TIER0_REJECT
@@ -158,6 +199,7 @@ criterion_group!(
     bench_compilation_match,
     bench_never_intercept,
     bench_complex_commands,
+    bench_shell_events,
     bench_batch_throughput,
 );
 

@@ -35,7 +35,7 @@ fn main() -> ExitCode {
             }
             if argument == "--help" || argument == "-h" {
                 println!(
-                    "rch-hook: synchronous RCH PreToolUse frontend\n\n\
+                    "rch-hook: synchronous RCH PreToolUse and BeforeTool frontend\n\n\
                      Reads one JSON hook request on stdin. Use rch for CLI commands."
                 );
                 return ExitCode::SUCCESS;
@@ -60,7 +60,7 @@ fn run_hook() {
     let mut overflow: Option<Vec<u8>> = None;
     loop {
         if let Some(ref mut buf) = overflow {
-            let remaining = (HOOK_INPUT_LIMIT as usize).saturating_sub(buf.len());
+            let remaining = (HOOK_INPUT_LIMIT as usize + 1).saturating_sub(buf.len());
             if remaining == 0 {
                 break;
             }
@@ -89,6 +89,9 @@ fn run_hook() {
         }
     }
     let bytes = overflow.as_deref().unwrap_or(&stack_buf[..filled]);
+    if bytes.len() as u64 > HOOK_INPUT_LIMIT {
+        return;
+    }
     let Ok(input) = std::str::from_utf8(bytes) else {
         return;
     };
@@ -104,8 +107,6 @@ fn run_hook() {
 
 #[cfg(unix)]
 fn write_decision(input: &str) {
-    use rch_common::HookOutput;
-
     if input.is_empty() {
         return;
     }
@@ -114,16 +115,7 @@ fn write_decision(input: &str) {
         config::may_have_configured_job_rules,
         config::load_config,
     );
-    if matches!(output, HookOutput::Allow(_)) {
-        return;
-    }
-    // `updatedInput` replaces the whole input object. Carry timeout,
-    // run_in_background and future fields through without interpreting them.
-    let original_tool_input = matches!(output, HookOutput::AllowWithModifiedCommand(_))
-        .then(|| serde_json::from_str::<serde_json::Value>(input).ok())
-        .flatten()
-        .and_then(|mut raw| raw.get_mut("tool_input").map(serde_json::Value::take));
-    if let Ok(json) = output.to_hook_json(original_tool_input.as_ref()) {
+    if let Ok(Some(json)) = output.response_for_request(input) {
         let mut stdout = std::io::stdout().lock();
         let _ = writeln!(stdout, "{json}");
         let _ = stdout.flush();

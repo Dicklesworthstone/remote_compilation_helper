@@ -161,6 +161,59 @@ fn compilation_rewrite_preserves_all_tool_input_fields_and_literal_command() {
 }
 
 #[test]
+fn gemini_before_tool_rewrites_once_without_approving_or_executing() {
+    let fixture = Fixture::new();
+    let request = |command: &str| {
+        json!({
+            "hook_event_name":"BeforeTool", "tool_name":"run_shell_command",
+            "tool_input":{"command":command, "directory":"sub dir", "timeout":72000,
+                "description":"run tests", "extra":[true, null, {"number":7}]}
+        })
+    };
+    let run = |input: &Value| fixture.run(input.to_string().as_bytes(), &[]);
+    let command = r#"cargo test -- "filter with spaces""#;
+    let mut input = request(command);
+    let reply = response(&run(&input));
+    input["tool_input"]["command"] = json!(format!("rch exec -- {command}"));
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput":{"tool_input":input["tool_input"]}})
+    );
+    assert_plain_allow(run(&input));
+    for command in ["git status", "cargo build ; cargo test"] {
+        assert_plain_allow(run(&request(command)));
+    }
+    for (field, invalid) in [
+        ("hook_event_name", json!("AfterTool")),
+        ("hook_event_name", json!("PreToolUse")),
+        ("hook_event_name", Value::Null),
+        ("tool_name", json!("Bash")),
+        ("tool_name", json!("read_file")),
+        ("tool_name", json!("mcp_server_run_shell_command")),
+        ("mcp_context", json!({"server":"other"})),
+        ("tool_input", json!({"command":["cargo","build"]})),
+    ] {
+        let mut bad = request("cargo build");
+        bad[field] = invalid;
+        assert_plain_allow(run(&bad));
+    }
+    let mut exact = request("cargo check").to_string().into_bytes();
+    exact.resize(rch_common::hook_decision::HOOK_INPUT_LIMIT as usize, b' ');
+    assert_eq!(
+        response(&fixture.run(&exact, &[]))["hookSpecificOutput"]["tool_input"]["command"],
+        "rch exec -- cargo check"
+    );
+    exact.push(b'!');
+    assert_plain_allow(fixture.run(&exact, &[]));
+    fixture.configure("[general]\nenabled = false\n");
+    assert_plain_allow(run(&request("cargo test")));
+    let refusal = response(&run(&request("RCH_REQUIRE_REMOTE=1 cargo check")));
+    assert_eq!(refusal["decision"], "deny");
+    assert!(refusal["reason"].as_str().unwrap().contains("RCH-E301"));
+    assert!(refusal.get("hookSpecificOutput").is_none());
+}
+
+#[test]
 fn discovery_flags_in_cargo_test_arguments_survive_the_hook() {
     let fixture = Fixture::new();
     for flag in ["--capabilities", "--help-json"] {

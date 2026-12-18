@@ -8,7 +8,7 @@
 //! | Agent | Hook Support | Detection |
 //! |-------|--------------|-----------|
 //! | Claude Code | PreToolUse (JSON) | Full |
-//! | Gemini CLI | Legacy pre_tool_use settings (JSON) | Partial |
+//! | Gemini CLI | BeforeTool shell settings and input overrides (0.49.0 format) | Partial |
 //! | Codex CLI | User PreToolUse settings and opt-in 0.179.0 host discovery | Partial |
 //! | Cursor | Unknown | Detection only |
 //! | Continue.dev | config.json | Partial |

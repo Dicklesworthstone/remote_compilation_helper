@@ -710,6 +710,15 @@ Omit `--verify` to skip the client check. Ordinary status and `agents list`
 look for executables and settings without launching agents, so the version
 can be null.
 
+For Gemini CLI, preview with `rch agents install-hook gemini --dry-run`,
+then run `rch agents install-hook gemini`. RCH uses the Gemini CLI 0.49.0
+[`BeforeTool` format](https://geminicli.com/docs/hooks/reference/#beforetool)
+for `run_shell_command` in `~/.gemini/settings.json`. An absolute
+`GEMINI_CLI_HOME` replaces `~`. An unambiguous old RCH `pre_tool_use`
+entry can be migrated. Check the command and its enablement in Gemini
+`/hooks` before relying on it. `rch agents status gemini` reports local
+settings. RCH cannot verify Gemini discovery or execution.
+
 Dispatcher source installs build `rch` with `wrapper-release` and `rch-hook`
 with `hook-release`. Both allow panic unwinding. Separate Cargo invocations
 keep the CLI's UI features out of the lean frontend. The core DSR archive recipe is

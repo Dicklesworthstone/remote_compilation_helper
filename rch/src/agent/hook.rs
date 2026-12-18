@@ -261,40 +261,94 @@ fn uninstall_claude_code_hook(dry_run: bool) -> Result<IdempotentResult> {
 // === Gemini CLI Hook ===
 
 fn gemini_cli_settings_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".gemini").join("settings.json"))
+    AgentKind::GeminiCli.default_config_path()
 }
 
 fn installed_gemini_cli_hook_command_at_path(settings_path: &std::path::Path) -> Option<String> {
     let settings = HookSettings::read(settings_path).ok()?.json_object().ok()?;
     gemini_registration(&settings)
         .ok()?
-        .map(|(_, cmd)| cmd.to_owned())
+        .map(|reg| reg.command.to_owned())
 }
 
-fn gemini_registration(settings: &Value) -> Result<Option<(usize, &str)>> {
+const GEMINI_SHELL: &str = "^run_shell_command$";
+const GEMINI_HOOK_NAME: &str = "rch";
+
+#[derive(Clone, Copy)]
+enum GeminiLocation {
+    Legacy(usize),
+    BeforeTool(usize, usize),
+}
+
+#[derive(Clone, Copy)]
+struct GeminiRegistration<'a> {
+    location: GeminiLocation,
+    command: &'a str,
+    name: Option<&'a str>,
+}
+
+fn gemini_registration(settings: &Value) -> Result<Option<GeminiRegistration<'_>>> {
     let Some(hooks) = settings.get("hooks") else {
         return Ok(None);
     };
     ensure!(hooks.is_object(), "Expected an object at Gemini hooks");
+    let mut found = None;
     if let Some(before) = hooks.get("BeforeTool") {
-        for group in before
+        for (i, group) in before
             .as_array()
             .context("Expected Gemini BeforeTool groups")?
+            .iter()
+            .enumerate()
         {
+            ensure!(
+                group.get("matcher").is_none_or(Value::is_string)
+                    && group.get("sequential").is_none_or(Value::is_boolean),
+                "Invalid Gemini BeforeTool group"
+            );
             let handlers = group
                 .get("hooks")
                 .and_then(Value::as_array)
                 .context("Invalid Gemini BeforeTool handlers")?;
-            ensure!(
-                !handlers.iter().any(|h| h
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_rch_hook_command)),
-                "Review the existing Gemini BeforeTool RCH command before editing legacy hooks"
-            );
+            for (j, handler) in handlers.iter().enumerate() {
+                let kind = handler["type"]
+                    .as_str()
+                    .context("Missing Gemini handler type")?;
+                let name = handler
+                    .get("name")
+                    .map(|n| n.as_str().context("Invalid Gemini hook name"))
+                    .transpose()?
+                    .filter(|s| !s.is_empty());
+                if matches!(kind, "plugin" | "runtime") && handler.get("command").is_none() {
+                    ensure!(name != Some(GEMINI_HOOK_NAME), "Gemini hook name conflict");
+                    continue;
+                }
+                let command = handler["command"]
+                    .as_str()
+                    .context("Invalid Gemini command")?;
+                ensure!(
+                    kind == "command" && !command.is_empty(),
+                    "Invalid Gemini command handler"
+                );
+                if is_rch_hook_command(command) {
+                    ensure!(found.is_none(), "Review duplicate Gemini RCH commands");
+                    ensure!(
+                        group["matcher"].as_str() == Some(GEMINI_SHELL),
+                        "Review the existing Gemini RCH matcher before editing"
+                    );
+                    found = Some(GeminiRegistration {
+                        location: GeminiLocation::BeforeTool(i, j),
+                        command,
+                        name,
+                    });
+                } else {
+                    ensure!(
+                        name != Some(GEMINI_HOOK_NAME),
+                        "Review the conflicting Gemini hook named rch"
+                    );
+                }
+            }
         }
     }
-    let mut found = None;
     if let Some(entries) = hooks.get("pre_tool_use") {
         let entries = entries
             .as_array()
@@ -306,18 +360,57 @@ fn gemini_registration(settings: &Value) -> Result<Option<(usize, &str)>> {
                 .context("Invalid Gemini pre_tool_use command")?;
             if is_rch_hook_command(cmd) {
                 ensure!(found.is_none(), "Review duplicate Gemini RCH commands");
-                found = Some((index, cmd));
+                ensure!(
+                    entry.as_object().is_some_and(|fields| fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "command" | "description")))
+                        && entry.get("description").is_none_or(Value::is_string),
+                    "Review customized legacy Gemini hook before migration"
+                );
+                found = Some(GeminiRegistration {
+                    location: GeminiLocation::Legacy(index),
+                    command: cmd,
+                    name: None,
+                });
             }
         }
     }
     Ok(found)
 }
 
+// Gemini disables named hooks by name and unnamed hooks by command. Check
+// both the previous and proposed identity so an upgrade cannot undo a choice.
+fn gemini_disabled(settings: &Value, name: &str) -> Result<bool> {
+    let mut disabled = false;
+    for key in ["hooksConfig", "hooks"] {
+        let Some(policy) = settings.get(key) else {
+            continue;
+        };
+        ensure!(
+            policy.is_object(),
+            "Expected an object for Gemini hook settings"
+        );
+        if let Some(flag) = policy.get("enabled") {
+            disabled |= !flag.as_bool().context("Invalid Gemini hook enablement")?;
+        }
+        if let Some(names) = policy.get("disabled") {
+            for entry in names
+                .as_array()
+                .context("Expected disabled Gemini hook names")?
+            {
+                disabled |= entry
+                    .as_str()
+                    .context("Invalid disabled Gemini hook name")?
+                    == name;
+            }
+        }
+    }
+    Ok(disabled)
+}
+
 fn check_gemini_cli_hook() -> Result<HookStatus> {
-    let settings_path = match gemini_cli_settings_path() {
-        Some(p) => p,
-        None => return Ok(HookStatus::NotInstalled),
-    };
+    let settings_path =
+        gemini_cli_settings_path().context("Set GEMINI_CLI_HOME to an absolute path")?;
     let desired = preferred_hook_command();
     check_gemini_cli_hook_at_path_with_preferred(&settings_path, &desired)
 }
@@ -327,9 +420,17 @@ fn check_gemini_cli_hook_at_path_with_preferred(
     desired_command: &str,
 ) -> Result<HookStatus> {
     let settings = HookSettings::read(settings_path)?.json_object()?;
-    Ok(match gemini_registration(&settings)? {
+    let registration = gemini_registration(&settings)?;
+    let name = registration.map_or(GEMINI_HOOK_NAME, |r| r.name.unwrap_or(r.command));
+    if gemini_disabled(&settings, name)? {
+        return Ok(HookStatus::Disabled);
+    }
+    Ok(match registration {
         None => HookStatus::NotInstalled,
-        Some((_, cmd)) if hook_command_needs_lean_upgrade(cmd, desired_command) => {
+        Some(reg)
+            if matches!(reg.location, GeminiLocation::Legacy(_))
+                || hook_command_needs_lean_upgrade(reg.command, desired_command) =>
+        {
             HookStatus::NeedsUpdate
         }
         Some(_) => HookStatus::Configured,
@@ -337,8 +438,8 @@ fn check_gemini_cli_hook_at_path_with_preferred(
 }
 
 fn install_gemini_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
-    let settings_path = gemini_cli_settings_path()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let settings_path =
+        gemini_cli_settings_path().context("Set GEMINI_CLI_HOME to an absolute path")?;
     let desired = preferred_hook_command();
     install_gemini_cli_hook_at_path_with_preferred(&settings_path, &desired, dry_run)
 }
@@ -352,8 +453,8 @@ fn install_gemini_cli_hook_at_path_with_preferred(
 }
 
 fn uninstall_gemini_cli_hook(dry_run: bool) -> Result<IdempotentResult> {
-    let settings_path = gemini_cli_settings_path()
-        .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
+    let settings_path =
+        gemini_cli_settings_path().context("Set GEMINI_CLI_HOME to an absolute path")?;
 
     edit_gemini_hook(&settings_path, None, dry_run)
 }
@@ -365,41 +466,90 @@ fn edit_gemini_hook(
 ) -> Result<IdempotentResult> {
     let file = HookSettings::read(path)?;
     let mut settings = file.json_object()?;
-    let index = match (gemini_registration(&settings)?, desired) {
+    let registration = gemini_registration(&settings)?;
+    let location = registration.map(|r| r.location);
+    let mut command = desired.map(str::to_owned);
+    let current = registration.map_or(GEMINI_HOOK_NAME, |r| r.name.unwrap_or(r.command));
+    let disabled = gemini_disabled(&settings, current)?;
+    if let Some(next) = desired {
+        let proposed = match registration {
+            Some(r) if matches!(r.location, GeminiLocation::BeforeTool(..)) => {
+                r.name.unwrap_or(next)
+            }
+            _ => GEMINI_HOOK_NAME,
+        };
+        ensure!(
+            !disabled && !gemini_disabled(&settings, proposed)?,
+            "Gemini hooks are disabled. Review hooksConfig and /hooks"
+        );
+    }
+    match (registration, desired) {
         (None, None) => return Ok(IdempotentResult::Unchanged),
-        (Some((_, cmd)), Some(next)) if !hook_command_needs_lean_upgrade(cmd, next) => {
+        (Some(reg), Some(next))
+            if matches!(reg.location, GeminiLocation::BeforeTool(..))
+                && !hook_command_needs_lean_upgrade(reg.command, next) =>
+        {
             return Ok(IdempotentResult::Unchanged);
         }
-        (Some((i, cmd)), _) => {
+        (Some(reg), _) => {
             ensure!(
-                is_plain_rch_hook_command(cmd),
+                is_plain_rch_hook_command(reg.command),
                 "Review customized Gemini RCH command"
             );
-            Some(i)
+            if let Some(next) = desired
+                && !hook_command_needs_lean_upgrade(reg.command, next)
+            {
+                command = Some(reg.command.to_owned());
+            }
         }
-        (None, Some(_)) => None,
-    };
-    let handlers = settings
+        (None, Some(_)) => {}
+    }
+    let hooks = settings
         .as_object_mut()
         .context("Invalid Gemini settings")?
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
-        .context("Invalid Gemini hooks")?
-        .entry("pre_tool_use")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .context("Invalid Gemini handlers")?;
-    match (index, desired) {
-        (Some(i), Some(next)) => handlers[i]["command"] = Value::from(next),
-        (Some(i), None) => {
-            handlers.remove(i);
+        .context("Invalid Gemini hooks")?;
+    if let Some(GeminiLocation::BeforeTool(i, j)) = location {
+        let groups = hooks
+            .get_mut("BeforeTool")
+            .and_then(Value::as_array_mut)
+            .context("Missing Gemini BeforeTool groups")?;
+        let handlers = groups[i]["hooks"]
+            .as_array_mut()
+            .context("Missing Gemini handlers")?;
+        if let Some(next) = command {
+            handlers[j]["command"] = Value::from(next);
+        } else {
+            handlers.remove(j);
+            if handlers.is_empty() {
+                groups.remove(i);
+            }
         }
-        (None, Some(next)) => handlers.push(serde_json::json!({
-            "command": next,
-            "description": "Remote Compilation Helper"
-        })),
-        (None, None) => return Ok(IdempotentResult::Unchanged),
+    } else {
+        let mut handler = serde_json::json!({});
+        if let Some(GeminiLocation::Legacy(i)) = location {
+            let entries = hooks
+                .get_mut("pre_tool_use")
+                .and_then(Value::as_array_mut)
+                .context("Missing legacy Gemini hooks")?;
+            handler = entries.remove(i);
+            if entries.is_empty() {
+                hooks.remove("pre_tool_use");
+            }
+        }
+        if let Some(next) = command {
+            handler["type"] = Value::from("command");
+            handler["name"] = Value::from(GEMINI_HOOK_NAME);
+            handler["command"] = Value::from(next);
+            hooks
+                .entry("BeforeTool")
+                .or_insert_with(|| serde_json::json!([]))
+                .as_array_mut()
+                .context("Invalid Gemini groups")?
+                .push(serde_json::json!({"matcher": GEMINI_SHELL, "hooks": [handler]}));
+        }
     }
     file.publish(&serde_json::to_vec_pretty(&settings)?, dry_run)?;
     Ok(edit_result(true, dry_run, desired.is_some()))
@@ -1909,6 +2059,88 @@ mod tests {
         );
         let content = std::fs::read_to_string(&settings_path).unwrap();
         assert!(content.contains("other-hook"));
+        let updated: Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(
+            updated["hooks"]["pre_tool_use"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(updated["hooks"]["pre_tool_use"][0]["command"], "other-hook");
+        let before = &updated["hooks"]["BeforeTool"];
+        assert_eq!(before.as_array().unwrap().len(), 1);
+        assert_eq!(before[0]["matcher"], "^run_shell_command$");
+        assert_eq!(before[0]["hooks"][0]["type"], "command");
+        assert_eq!(before[0]["hooks"][0]["command"], lean);
+        assert_eq!(
+            before[0]["hooks"][0]["description"],
+            "Remote Compilation Helper"
+        );
+    }
+
+    #[test]
+    fn gemini_native_upgrade_and_removal_preserve_peers_and_policy() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut expected = json!({
+            "policy":{"keep":true}, "hooksConfig":{"disabled":["another"]},
+            "hooks":{
+                "AfterTool":[{"hooks":[{"type":"command","command":"other"}]}],
+                "BeforeTool":[{"matcher":"^run_shell_command$","sequential":true,"hooks":[
+                    {"type":"command","command":"rch-hook-helper"},
+                    {"type":"command","name":"mine","command":"'/opt/My RCH/rch'","timeout":430},
+                    {"type":"command","command":"search"}
+                ]}]
+            }
+        });
+        let original = expected.to_string();
+        std::fs::write(&path, &original).unwrap();
+        let install = |dry| edit_gemini_hook(&path, Some("rch-hook"), dry);
+        assert!(matches!(
+            install(true).unwrap(),
+            IdempotentResult::WouldChange(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(install(false).unwrap(), IdempotentResult::Changed);
+        expected["hooks"]["BeforeTool"][0]["hooks"][1]["command"] = json!("rch-hook");
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(read(), expected);
+        assert_eq!(install(false).unwrap(), IdempotentResult::Unchanged);
+        edit_gemini_hook(&path, None, false).unwrap();
+        expected["hooks"]["BeforeTool"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .remove(1);
+        assert_eq!(read(), expected);
+    }
+
+    #[test]
+    fn gemini_declines_ambiguous_disabled_and_custom_migrations_without_writes() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let legacy = json!([{"command":"rch"}]);
+        let native = json!([{"matcher":"^run_shell_command$","hooks":[
+            {"type":"command","command":"rch","name":"pinned"}
+        ]}]);
+        for input in [
+            json!({"hooksConfig":{"enabled":false}}),
+            json!({"hooksConfig":{"disabled":["rch"]}}),
+            json!({"hooksConfig":{"disabled":["pinned"]},"hooks":{"BeforeTool":native}}),
+            json!({"hooks":{"BeforeTool":native,"pre_tool_use":legacy}}),
+            json!({"hooks":{"pre_tool_use":[{"command":"rch --private"}]}}),
+            json!({"hooks":{"pre_tool_use":[{"command":"rch","custom":true}]}}),
+            json!({"hooks":{"BeforeTool":[{"matcher":".*","hooks":[{"type":"command","command":"rch"}]}]}}),
+            json!({"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":42}]}]}}),
+            json!({"hooks":{"BeforeTool":[{"hooks":[{"name":"rch","type":"command","command":"user"}]}]}}),
+        ] {
+            let original = input.to_string();
+            std::fs::write(&path, &original).unwrap();
+            for dry in [true, false] {
+                let err = edit_gemini_hook(&path, Some("rch-hook"), dry).unwrap_err();
+                assert!(!err.to_string().contains("--private"));
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            }
+        }
     }
 
     #[test]

@@ -59,6 +59,23 @@ fn configured_hook(
     project_config: Option<&str>,
     command: &str,
 ) -> std::process::Output {
+    let input = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": command,
+            "description": "Run the mutation gate",
+            "timeout": 240000,
+            "run_in_background": true
+        }
+    });
+    configured_request(user_config, project_config, input.to_string().as_bytes())
+}
+
+fn configured_request(
+    user_config: &str,
+    project_config: Option<&str>,
+    input: &[u8],
+) -> std::process::Output {
     use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
@@ -73,15 +90,6 @@ fn configured_hook(
         std::fs::create_dir_all(project.join(".rch")).unwrap();
         std::fs::write(project.join(".rch/config.toml"), contents).unwrap();
     }
-    let input = serde_json::json!({
-        "tool_name": "Bash",
-        "tool_input": {
-            "command": command,
-            "description": "Run the mutation gate",
-            "timeout": 240000,
-            "run_in_background": true
-        }
-    });
     let mut child = Command::new(env!("CARGO_BIN_EXE_rch"))
         .env_clear()
         .env("HOME", &home)
@@ -98,7 +106,7 @@ fn configured_hook(
         .spawn()
         .expect("spawn native hook");
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    stdin.write_all(input).unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -107,6 +115,54 @@ fn configured_hook(
         String::from_utf8_lossy(&output.stderr)
     );
     output
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_before_tool_preserves_arguments_and_applies_project_policy() {
+    use serde_json::{Value, json};
+    let request = |command: &str| {
+        json!({
+            "hook_event_name":"BeforeTool", "tool_name":"run_shell_command",
+            "tool_input":{"command":command, "directory":"sub dir", "timeout":72000,
+                "description":"run tests", "extra":[true, null, {"number":7}]}
+        })
+    };
+    let run = |input: &Value, project| {
+        configured_request(JOB_RULES, project, input.to_string().as_bytes()).stdout
+    };
+    let command = r#"cargo test -- "filter with spaces""#;
+    let mut input = request(command);
+    let reply: Value = serde_json::from_slice(&run(&input, None)).unwrap();
+    input["tool_input"]["command"] = json!(format!("rch exec -- {command}"));
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput":{"tool_input":input["tool_input"]}})
+    );
+    assert!(run(&input, None).is_empty());
+    for pass in ["ls", "cargo build ; cargo test", "rch exec -- cargo check"] {
+        assert!(run(&request(pass), None).is_empty());
+    }
+    let disabled = Some("[general]\nenabled = false\n");
+    assert!(run(&request("cargo test"), disabled).is_empty());
+    let strict = run(&request("RCH_REQUIRE_REMOTE=1 cargo check"), disabled);
+    let refused: Value = serde_json::from_slice(&strict).unwrap();
+    assert_eq!(refused["decision"], "deny");
+    assert!(refused["reason"].as_str().unwrap().contains("RCH-E301"));
+    assert!(refused.get("hookSpecificOutput").is_none());
+    let job = "gate-fixture gate --mutation --output 'reports/run with spaces' -- '' 'a;$HOME'";
+    let changed: Value = serde_json::from_slice(&run(&request(job), None)).unwrap();
+    let updated = &changed["hookSpecificOutput"]["tool_input"];
+    let argv = shell_words::split(updated["command"].as_str().unwrap()).unwrap();
+    assert_eq!(&argv[..3], ["rch", "exec", "--job"]);
+    assert_eq!(&argv[6..], shell_words::split(job).unwrap().as_slice());
+    assert_eq!(updated["extra"], input["tool_input"]["extra"]);
+    assert!(run(&request(job), Some("[jobs]\nintercept_enabled = false")).is_empty());
+    let mut exact = request("cargo check").to_string().into_bytes();
+    exact.resize(rch_common::hook_decision::HOOK_INPUT_LIMIT as usize, b' ');
+    assert!(!configured_request("", None, &exact).stdout.is_empty());
+    exact.push(b'!');
+    assert!(configured_request("", None, &exact).stdout.is_empty());
 }
 
 #[test]
@@ -475,6 +531,56 @@ fn codex_hook_uses_the_selected_home_and_never_promises_host_trust() {
             .contains("rch-hook")
     );
     assert!(!fixture.root.path().join("home/.codex/config.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn gemini_install_uses_its_own_home_and_status_does_not_assert_host_discovery() {
+    use serde_json::{Value, json};
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let root = fixture.root.path().canonicalize().unwrap();
+    let custom = root.join("custom-gemini");
+    let file = custom.join(".gemini/settings.json");
+    let run = |args: &[&str]| {
+        let result = fixture
+            .command()
+            .env("GEMINI_CLI_HOME", &custom)
+            .args(["--json", "agents"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()["data"].clone()
+    };
+    run(&["install-hook", "gemini", "--dry-run"]);
+    assert!(!file.exists());
+    assert_eq!(run(&["install-hook", "gemini"])["result"], "Changed");
+    let installed = std::fs::read(&file).unwrap();
+    let settings: Value = serde_json::from_slice(&installed).unwrap();
+    let hook = &settings["hooks"]["BeforeTool"][0];
+    assert_eq!(hook["matcher"], "^run_shell_command$");
+    assert_eq!(hook["hooks"][0]["type"], "command");
+    let command = hook["hooks"][0]["command"].as_str().unwrap();
+    assert_eq!(
+        shell_words::split(command).unwrap(),
+        [fixture.frontend.to_str().unwrap()]
+    );
+    assert!(settings["hooks"].get("pre_tool_use").is_none());
+    assert_eq!(run(&["install-hook", "gemini"])["result"], "Unchanged");
+    let status = run(&["status", "gemini", "--verify"]);
+    assert_eq!(status["hook_status"], "Configured (trust unverified)");
+    assert_eq!(status["verification"]["discovery"], "unknown");
+    assert_eq!(std::fs::read(&file).unwrap(), installed);
+    let mut disabled = settings;
+    disabled["hooksConfig"] = json!({"disabled":["rch"]});
+    std::fs::write(&file, disabled.to_string()).unwrap();
+    assert_eq!(run(&["status", "gemini"])["hook_status"], "Disabled");
+    run(&["uninstall-hook", "gemini"]);
+    let removed: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(removed["hooks"]["BeforeTool"], json!([]));
+    assert_eq!(removed["hooksConfig"], disabled["hooksConfig"]);
+    assert!(!root.join("home/.gemini/settings.json").exists());
 }
 
 #[cfg(unix)]

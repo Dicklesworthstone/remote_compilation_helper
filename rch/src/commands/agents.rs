@@ -267,9 +267,15 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
     }
 
     let result = install_hook(kind, dry_run)?;
-    let review = (kind == AgentKind::CodexCli).then_some(
-        "Check /hooks in Codex for discovery, enablement and trust before relying on this hook.",
-    );
+    let review = match kind {
+        AgentKind::CodexCli => Some(
+            "Check /hooks in Codex for discovery, enablement and trust before relying on this hook.",
+        ),
+        AgentKind::GeminiCli => Some(
+            "Review the BeforeTool command and enablement in Gemini /hooks. Execution is unverified.",
+        ),
+        _ => None,
+    };
 
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok(

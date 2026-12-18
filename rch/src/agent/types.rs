@@ -107,6 +107,15 @@ impl AgentKind {
             let root = PathBuf::from(root);
             return root.is_absolute().then(|| root.join("config.toml"));
         }
+        if *self == AgentKind::GeminiCli
+            && let Some(root) = std::env::var_os("GEMINI_CLI_HOME").filter(|p| !p.is_empty())
+        {
+            // Gemini 0.49 uses this as the home directory, then adds .gemini.
+            let root = PathBuf::from(root);
+            return root
+                .is_absolute()
+                .then(|| root.join(".gemini/settings.json"));
+        }
         let home = dirs::home_dir()?;
         match self {
             AgentKind::ClaudeCode => Some(home.join(".claude").join("settings.json")),

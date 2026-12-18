@@ -1,8 +1,25 @@
-//! Claude Code hook protocol definitions.
-//!
-//! Defines the JSON structures for PreToolUse hook input/output.
+//! PreToolUse and Gemini BeforeTool wire formats for shell hooks.
 
 use serde::{Deserialize, Serialize};
+
+/// Older Bash callers omit the event. Gemini requires both its explicit
+/// event and its own tool name, never a guess based on a command field.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(variant_identifier)] // Only a string, never {"BeforeTool": null}.
+pub(crate) enum ShellEvent {
+    #[default]
+    PreToolUse,
+    BeforeTool,
+}
+
+impl ShellEvent {
+    pub(crate) fn matches(self, tool: &str) -> bool {
+        matches!(
+            (self, tool),
+            (Self::PreToolUse, "Bash") | (Self::BeforeTool, "run_shell_command")
+        )
+    }
+}
 
 /// Input received from Claude Code PreToolUse hook.
 #[derive(Debug, Clone, Deserialize)]
@@ -150,6 +167,48 @@ impl HookOutput {
         matches!(self, Self::Allow(_) | Self::AllowWithModifiedCommand(_))
     }
 
+    /// Encode a decision for the request that produced it. Only a rewrite
+    /// or refusal needs a second parse. Ordinary allows emit no bytes.
+    pub fn response_for_request(&self, input: &str) -> serde_json::Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Request<T> {
+            #[serde(default)]
+            hook_event_name: ShellEvent,
+            tool_input: T,
+        }
+        let value = match self {
+            Self::Allow(_) => return Ok(None),
+            Self::Deny(output) => {
+                // Unrelated arguments need not fit in a JSON Value to refuse
+                // local execution. In particular, do not lose a strict denial.
+                let request: Request<serde::de::IgnoredAny> = serde_json::from_str(input)?;
+                match request.hook_event_name {
+                    ShellEvent::PreToolUse => return self.to_hook_json(None).map(Some),
+                    ShellEvent::BeforeTool => serde_json::json!({
+                        "decision": "deny",
+                        "reason": output.hook_specific_output.permission_decision_reason,
+                    }),
+                }
+            }
+            Self::AllowWithModifiedCommand(output) => {
+                let mut request: Request<serde_json::Value> = serde_json::from_str(input)?;
+                if matches!(request.hook_event_name, ShellEvent::PreToolUse) {
+                    return self.to_hook_json(Some(&request.tool_input)).map(Some);
+                }
+                let Some(fields) = request.tool_input.as_object_mut() else {
+                    return Ok(None);
+                };
+                let command = &output.hook_specific_output.updated_input.command;
+                fields.insert("command".into(), serde_json::Value::from(command.as_str()));
+                // Gemini merges this override and retains its permission flow.
+                let mut response = serde_json::json!({"hookSpecificOutput":{}});
+                response["hookSpecificOutput"]["tool_input"] = request.tool_input;
+                response
+            }
+        };
+        serde_json::to_string(&value).map(Some)
+    }
+
     /// Serialize for Claude Code, carrying the original tool input through.
     ///
     /// `updatedInput` replaces the entire tool input, so a rewrite that sends
@@ -179,6 +238,23 @@ impl HookOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_denials_do_not_require_decoding_unrelated_tool_arguments() {
+        let denial = HookOutput::deny("RCH-E301");
+        for (event, pointer) in [
+            ("BeforeTool", "/decision"),
+            ("PreToolUse", "/hookSpecificOutput/permissionDecision"),
+        ] {
+            let request = format!(
+                r#"{{"hook_event_name":"{event}","tool_input":{{"command":"cargo build","future":1e999}}}}"#
+            );
+            let json = denial.response_for_request(&request).unwrap().unwrap();
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(value.pointer(pointer).unwrap(), "deny");
+            assert!(!json.contains("future"));
+        }
+    }
 
     #[test]
     fn test_parse_hook_input() {

@@ -1,6 +1,6 @@
-//! PreToolUse hook implementation.
+//! PreToolUse and BeforeTool hook implementation.
 //!
-//! Handles incoming hook requests from Claude Code, classifies commands,
+//! Handles incoming shell hook requests, classifies commands,
 //! and routes compilation commands to remote workers.
 
 use crate::config::load_config;
@@ -16,6 +16,8 @@ use crate::transfer::{
 };
 use crate::ui::console::RchConsole;
 use anyhow::Context;
+#[cfg(test)]
+use rch_common::HookInput;
 use rch_common::errors::catalog::ErrorCode;
 pub(crate) use rch_common::hook_decision::{ConfigLocalPolicy, config_local_policy};
 use rch_common::hook_decision::{HOOK_INPUT_LIMIT, env_flag_enabled, inline_remote_program};
@@ -41,9 +43,9 @@ use rch_common::repo_updater_contract::{
 use rch_common::ui::RchTheme;
 use rch_common::{
     BuildHeartbeatPhase, BuildHeartbeatRequest, Classification, ColorMode, CommandPriority,
-    CommandTimingBreakdown, CompilationKind, ControlState, DependencyClosurePlan, HookInput,
-    HookOutput, IncidentEvent, IncidentEventType, IncidentLedger, IncidentLedgerConfig,
-    IncidentReasonCode, IncidentSource, OutputVisibility, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
+    CommandTimingBreakdown, CompilationKind, ControlState, DependencyClosurePlan, HookOutput,
+    IncidentEvent, IncidentEventType, IncidentLedger, IncidentLedgerConfig, IncidentReasonCode,
+    IncidentSource, OutputVisibility, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
     RepoUpdaterAdapterCommand, RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest,
     RepoUpdaterOutputFormat, RequestedWorkerFacts, RequestedWorkerOutcome, RequestedWorkerStatus,
     RequiredRuntime, SelectedMode, SelectedWorker, SelectionDiagnostics, SelectionReason,
@@ -859,7 +861,7 @@ static PRE_READ_HOOK_INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::n
 /// loading), against a 1ms budget (bd-1nhd).
 ///
 /// Returns true when the request is fully answered (allow: empty stdout,
-/// exit 0), exactly as [`process_hook`] would answer it. Anything else,
+/// exit 0), exactly as [`run_hook`] would answer it. Anything else,
 /// including a compilation hidden behind shell structure (which reports a
 /// summary), falls back to the full path with the input already read.
 pub fn try_fast_passthrough() -> bool {
@@ -875,22 +877,22 @@ pub fn try_fast_passthrough() -> bool {
     install_hook_mode_panic_handler();
     let mut input = String::new();
     if std::io::stdin()
-        .take(HOOK_INPUT_LIMIT)
+        .take(HOOK_INPUT_LIMIT + 1)
         .read_to_string(&mut input)
         .is_err()
     {
         // The full path also allows on an unreadable stdin.
         return true;
     }
-    if fast_passthrough_allows(input.trim()) {
+    if input.len() as u64 > HOOK_INPUT_LIMIT || fast_passthrough_allows(input.trim()) {
         return true;
     }
     let _ = PRE_READ_HOOK_INPUT.set(input);
     false
 }
 
-/// Whether [`process_hook`] would answer this input with a plain allow and
-/// no other effect. Unparseable input goes to the full path, which logs it.
+/// Whether [`run_hook`] would answer this input with a plain allow and
+/// no other effect. Unparseable input goes to the full path.
 fn fast_passthrough_allows(input: &str) -> bool {
     rch_common::hook_decision::fast_passthrough_allows(input, load_config)
 }
@@ -917,7 +919,7 @@ pub async fn run_hook() -> anyhow::Result<()> {
     if PRE_READ_HOOK_INPUT.get().is_none() {
         use tokio::io::{AsyncReadExt, stdin};
         if let Err(e) = stdin()
-            .take(HOOK_INPUT_LIMIT)
+            .take(HOOK_INPUT_LIMIT + 1)
             .read_to_string(&mut input)
             .await
         {
@@ -926,65 +928,28 @@ pub async fn run_hook() -> anyhow::Result<()> {
         }
     }
 
+    if input.len() as u64 > HOOK_INPUT_LIMIT {
+        return Ok(());
+    }
     let input = input.trim();
     if input.is_empty() {
         // No input - just allow
         return Ok(());
     }
 
-    // Parse the hook input
-    let hook_input: HookInput = match serde_json::from_str(input) {
-        Ok(hi) => hi,
-        Err(e) => {
-            warn!("Failed to parse hook input: {}", e);
-            // On parse error, allow the command (fail-open)
-            return Ok(());
-        }
-    };
-
-    // Process the hook request
-    let output = process_hook(hook_input).await;
-
-    // Write output:
-    //   - Deny: write JSON to block the command
-    //   - AllowWithModifiedCommand: write JSON to replace the command (transparent interception)
-    //   - Allow: output nothing (empty stdout = allow unchanged)
-    //
-    // serde / writeln errors here would be near-impossible (we just
-    // built the value from typed Rust), but if they occur we log and
-    // fall open rather than non-zero-exit and block the agent's Bash.
-    match &output {
-        HookOutput::Deny(_) | HookOutput::AllowWithModifiedCommand(_) => {
-            // Only a rewrite needs the original tool input (to carry `timeout`,
-            // `run_in_background`, ... through `updatedInput`), so the second
-            // parse stays off the non-compilation hot path.
-            let original_tool_input = matches!(output, HookOutput::AllowWithModifiedCommand(_))
-                .then(|| serde_json::from_str::<serde_json::Value>(input).ok())
-                .flatten()
-                .and_then(|mut raw| raw.get_mut("tool_input").map(serde_json::Value::take));
-            match output.to_hook_json(original_tool_input.as_ref()) {
-                Ok(json) => {
-                    if let Err(e) = writeln!(stdout, "{}", json) {
-                        warn!(target: "rch::hook", error = %e, "stdout write failed; falling open");
-                        return Ok(());
-                    }
-                    if let Err(e) = stdout.flush() {
-                        // Explicit flush: io::stdout() is fully buffered when
-                        // attached to a pipe (Claude Code reads via pipe).
-                        // Without this flush, abnormal exit could lose the JSON.
-                        warn!(target: "rch::hook", error = %e, "stdout flush failed; falling open");
-                        return Ok(());
-                    }
-                }
-                Err(e) => {
-                    warn!(target: "rch::hook", error = %e, "JSON serialization failed; falling open");
-                    return Ok(());
-                }
+    let output = rch_common::hook_decision::process_hook_json_with_jobs_hint(
+        input,
+        crate::config::may_have_configured_job_rules,
+        load_config,
+    );
+    match output.response_for_request(input) {
+        Ok(Some(json)) => {
+            if let Err(e) = writeln!(stdout, "{json}").and_then(|()| stdout.flush()) {
+                warn!(target: "rch::hook", error = %e, "stdout write failed; falling open");
             }
         }
-        HookOutput::Allow(_) => {
-            // Empty stdout = allow command unchanged
-        }
+        Ok(None) => {}
+        Err(e) => warn!(target: "rch::hook", error = %e, "JSON serialization failed; falling open"),
     }
 
     Ok(())
@@ -7975,7 +7940,8 @@ fn emit_first_run_message(worker: &SelectedWorker, remote_ms: u64, local_ms: Opt
     ));
 }
 
-/// Process a hook request and return the output.
+/// Exercise the owned Bash API with the same config loader as the raw hook.
+#[cfg(test)]
 async fn process_hook(input: HookInput) -> HookOutput {
     rch_common::hook_decision::process_hook_with_jobs_hint(
         input,

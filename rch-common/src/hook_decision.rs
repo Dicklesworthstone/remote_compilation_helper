@@ -1,4 +1,4 @@
-//! Synchronous PreToolUse policy shared by the CLI and the small hook binary.
+//! Synchronous shell hook policy shared by the CLI and the small hook binary.
 //!
 //! This layer only classifies and rewrites. It never starts a runtime, contacts
 //! the daemon, or executes a command. Configuration is supplied by the existing
@@ -70,12 +70,22 @@ impl<'de> serde::Deserialize<'de> for IgnoredOptionalStr {
 /// open identically.
 #[derive(Debug, serde::Deserialize)]
 struct BorrowedHookInput<'a> {
+    #[serde(default)]
+    hook_event_name: crate::protocol::ShellEvent,
+    #[serde(default)]
+    mcp_context: Option<serde::de::IgnoredAny>,
     #[serde(borrow)]
     tool_name: Cow<'a, str>,
     #[serde(borrow)]
     tool_input: BorrowedToolInput<'a>,
     #[serde(default, rename = "session_id")]
     _session_id: IgnoredOptionalStr,
+}
+
+impl BorrowedHookInput<'_> {
+    fn is_shell(&self) -> bool {
+        self.mcp_context.is_none() && self.hook_event_name.matches(&self.tool_name)
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -86,7 +96,7 @@ struct BorrowedToolInput<'a> {
     _description: IgnoredOptionalStr,
 }
 
-/// Maximum stdin bytes consumed by either hook entry point.
+/// Maximum accepted request. Readers take one additional byte to detect overflow.
 pub const HOOK_INPUT_LIMIT: u64 = 10 * 1024 * 1024;
 pub const RCH_REQUIRE_REMOTE_ENV: &str = "RCH_REQUIRE_REMOTE";
 
@@ -227,7 +237,7 @@ pub fn fast_passthrough_allows(
     let Ok(hook_input) = serde_json::from_str::<BorrowedHookInput<'_>>(input) else {
         return false;
     };
-    if hook_input.tool_name != "Bash" {
+    if !hook_input.is_shell() {
         return true;
     }
     let command = hook_input.tool_input.command.as_ref();
@@ -277,7 +287,7 @@ pub fn process_hook(
 }
 
 /// Decide a raw JSON hook request using borrowed deserialization so unescaped
-/// non-Bash and ordinary Bash passthrough requests avoid heap string
+/// non-shell and ordinary shell passthrough requests avoid heap string
 /// allocations. Invalid JSON fails open with [`HookOutput::allow`].
 pub fn process_hook_json_with_jobs_hint(
     input: &str,
@@ -287,8 +297,10 @@ pub fn process_hook_json_with_jobs_hint(
     let Ok(request) = serde_json::from_str::<BorrowedHookInput<'_>>(input) else {
         return HookOutput::allow();
     };
-    process_hook_command_with_jobs_hint(
-        request.tool_name.as_ref(),
+    if !request.is_shell() {
+        return HookOutput::allow();
+    }
+    decide_shell_command(
         request.tool_input.command.as_ref(),
         may_have_job_rules,
         load_config,
@@ -322,11 +334,19 @@ pub fn process_hook_command_with_jobs_hint(
     tool_name: &str,
     command: &str,
     may_have_job_rules: impl FnOnce() -> bool,
-    mut load_config: impl FnMut() -> anyhow::Result<RchConfig>,
+    load_config: impl FnMut() -> anyhow::Result<RchConfig>,
 ) -> HookOutput {
     if tool_name != "Bash" {
         return HookOutput::allow();
     }
+    decide_shell_command(command, may_have_job_rules, load_config)
+}
+
+fn decide_shell_command(
+    command: &str,
+    may_have_job_rules: impl FnOnce() -> bool,
+    mut load_config: impl FnMut() -> anyhow::Result<RchConfig>,
+) -> HookOutput {
     let trimmed = command.trim();
     let classify_start = Instant::now();
     let classification = classify_command(trimmed);
@@ -488,6 +508,40 @@ mod tests {
             "tool_name": tool, "tool_input": {"command": command}
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn gemini_shell_requires_the_exact_event_and_tool_before_any_config_lookup() {
+        let valid = r#"{"hook_event_name":"BeforeTool","tool_name":"run_shell_command","tool_input":{"command":"cargo check"}}"#;
+        let no_config = || panic!("unexpected config read");
+        assert!(!fast_passthrough_allows(valid, no_config));
+        let changed =
+            process_hook_json_with_jobs_hint(valid, || false, || Ok(RchConfig::default()));
+        let reply = changed.response_for_request(valid).unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            reply["hookSpecificOutput"]["tool_input"]["command"],
+            "rch exec -- cargo check"
+        );
+        for input in [
+            valid.replace("cargo check", "git status"),
+            valid.replace("BeforeTool", "AfterTool"),
+            valid.replace("BeforeTool", "PreToolUse"),
+            valid.replace("run_shell_command", "Bash"),
+            valid.replace("run_shell_command", "run_shell_command_other"),
+            valid.replace("\"hook_event_name\":\"BeforeTool\",", ""),
+            valid.replace("\"BeforeTool\"", "null"),
+            valid.replace("\"BeforeTool\"", r#"{"BeforeTool":null}"#),
+            valid.replace(
+                "\"BeforeTool\"",
+                "\"BeforeTool\",\"hook_event_name\":\"BeforeTool\"",
+            ),
+            valid.replace("\"tool_input\"", "\"mcp_context\":{},\"tool_input\""),
+        ] {
+            let output = process_hook_json_with_jobs_hint(&input, || false, no_config);
+            assert!(matches!(output, HookOutput::Allow(_)), "{input}");
+            assert_eq!(output.response_for_request(&input).unwrap(), None);
+        }
     }
 
     #[test]
