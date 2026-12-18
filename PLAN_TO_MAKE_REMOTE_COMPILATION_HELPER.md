@@ -4,6 +4,87 @@
 
 ---
 
+## What can an agent safely run? December 18, 2026
+
+**Keep ordinary RCH available. Prioritize admission and recovery before claiming a throughput gain.**
+The next release operator and the engineers working on `bd-4bq1z` and `bd-eh0nw.7` need to
+distinguish a worker reservation, a program start and a delivered result. A false retry
+can execute a job twice. A prelaunch refusal after upload can spend a minute without
+executing anything. Retire this section after those two checks and `bd-yl5uv` have
+independent results for a matched release, including unsuccessful requests.
+
+### What was actually exercised
+
+The [published v2.1.44 assets](https://github.com/Dicklesworthstone/remote_compilation_helper/releases/tag/v2.1.44)
+include Linux GNU x86-64 and ARM64 and Darwin ARM64 core archives, each with a checksum
+and Minisign sidecar. The listing contains no Windows or separate RABS archive.
+The installed `rch`, `rch-hook`, `rchd` and local `rch-wkr` all printed `fecff7e406fd`.
+The answering daemon reported 2.1.44. Remote binary identities were not independently
+verified. The source review is pinned to `00404ff6`, 327 commits beyond the tag, still
+labelled 2.1.44. Compare build identities when reproducing a discrepancy.
+
+After that review, [`9fe7635a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/9fe7635a)
+added a preference for the dispatcher's exact Rust release on POSIX workers,
+with a warning on fallback. Verify the compiler actually selected before
+comparing builds. Account for the extra storage under `bd-39sk8` when planning
+toolchain sync. The live probes below did not exercise that change.
+
+**Ten strict SSH requests yielded one delivery and nine prelaunch refusals.** This
+was a small, deliberately selected sample on a busy fleet. Eight requests named
+a worker, two used automatic placement. Each used a fresh nonce in a private copy
+of the hello-world fixture, requested one slot, disabled queueing and ran a shell
+job to checksum the manifest and return the argument bytes. No compiler was involved.
+The initial `rch check --json` exited 1 with 10 available workers, 36 slots and two
+unreachable endpoints. A healthy pool reading cannot establish that a particular
+worker can honor the budget when the job arrives.
+
+| Observed outcome | Evidence on the dispatcher |
+|---|---|
+| One completed request | On `vmi1156319`, build `30154070756951249` took 5,743 ms by the wrapper clock. One exact start marker, two files, matching local checksum and NUL-delimited arguments including `--help-json`, `--capabilities` and a spaced value. Attach agreed on wrapper, worker, build, exit 0 and acknowledgment. |
+| Nine requests refused | Each returned 120 and `RCH-E330`, no start marker, acknowledgment and `command_started=false` on attach. Their wrapper times summed to 178,220 ms. Both automatic requests tried three workers. The ten requests therefore made 14 pipeline attempts. See `bd-yl5uv` for the individual builds. |
+| Two distinct ordinary local commands | `rch --json exec` of a shell that printed a marker and exited 103, then a second command exiting 102, each produced one marker and a completed local receipt. The process returned the program's number. Strict `exec` of a plain `printf` instead refused before launch with exit 1 and E301 only on stderr. |
+
+This sample cannot establish compilation success, nonzero remote delivery, wrapper-loss
+recovery, a fleet rate or a performance comparison. `sbh check --need 20G` failed on the
+dispatcher. Formatting passed. No fresh workspace compile, Clippy or Rust test result
+is claimed here. The documented [strict delivery test](tests/true_e2e/performance_tests.rs)
+remains the compiled control. Do not remove the launch guard to improve a result.
+
+### What to verify next
+
+The table gives the order within each row. Independent rows can proceed together.
+The December 14 work list below is historical. Before adding the new issues,
+the reviewed snapshot held 2,355 closed, 92 in progress, 46 open, eight blocked and
+one deferred. Only two appeared in `br ready`. Completion of that queue alone would
+have left the concrete retry and classification defects below.
+
+| Goal and current status | Evidence and the next decisive test |
+|---|---|
+| 1. Preserve the caller's command. Partial | The installed hook preserved timeout and description and kept a supported output filter local. It also offered `rustc --print sysroot`, `make --help` and `cargo test --help` to workers. Moving `-v` from the start to the end of `gcc -c hi.c` changed local to remote. [The prefix rules](rch-common/src/patterns.rs#L560) are unchanged since the release. `bd-eh0nw.24` → `.26` must distinguish driver queries from real compiles and arguments after `--` across hook, shim, preview and execution. |
+| 2. Avoid duplicate execution. High priority | [Capabilities](rch/src/main.rs#L4181) prescribe rerunning 102 and say 103 means nothing ran. [A test](rch/src/main.rs#L8456) requires that imperative. `bd-eh0nw.22` and `.23` → `.25` must preserve numeric codes, expose typed prelaunch evidence, and check completed 102/103/120 against missing results, interrupted retrieval, deadline and refusal. Inspect the original job before considering a new submission. Both this and row 1 feed `bd-4bq1z`. |
+| 3. Admit useful work under contention. Partial | [Worker accounting](rch-wkr/src/disk_supervisor/ledger.rs#L549) protects concurrent reservations. Source includes the earlier reservation probe. Compare matched and mixed versions for pre-upload deferral, bytes already spent, late races, release and eventual progress under `bd-yl5uv`, `bd-4h757` and `bd-cdlw9`. Record slot availability separately from eligible capacity. |
+| 4. Return the right files and retain recoverable ownership. Partial | Exercise named Cargo JSON, Go build/test/coverage, Make, CMake and Ninja, fresh job reports, Yarn preparation, Git overlays and exact-source receipts against direct tool output. Include missing files, old local binaries, unrelated edits and lost wrappers. Use `bd-eh0nw.8`, `bd-0xuvl`, `bd-u3y6y`, `bd-os348`, `bd-xjgfy` and `bd-j77zi`. Compare bytes, exit and owner, including a failure after compile. No new platform or tool qualification follows from the shell job. |
+| 5. Bound storage without losing work. Partial | Keep the worker's open-file, active-process, ownership and pressure checks. Verify preview versus actual eligible trees on isolated cases with pins, failed exits, conflicting claims and stale mirrors. `bd-ne9r9`, `bd-7hkyq`, `bd-7896d`, `bd-psywj`, `bd-rqyhi`, `bd-7442e` and `bd-t0gc7` cover different owners. Report retained bytes and incorrect reclamations separately. |
+| 6. Install and upgrade a compatible fleet. Partial | The installed `--schema self-test` has no schema and JSON runbook lookup emitted Markdown. [Source has envelope support](rch/src/main.rs#L3342). Exercise the actual staged bundle, failure propagation, admission drain and rollback under `bd-dvsjc`, `bd-4gi3f`, `bd-306ep` and `bd-eh0nw.20`. Verify effective Rust versions on the worker under `bd-g4ho1`. |
+| 7. Respect host boundaries. Partial | [Windows with a disk budget](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/transfer.rs#L6955) still refuses before execution. Native inventory and archive code do not resolve that. Qualify deployment `bd-3bh1b` → supervision `bd-wlkkr`, including cancellation and retrieval. On Darwin independently validate the launcher, worker staging, OS fence and cleanup under `bd-quf5o`, `bd-jp071` and `bd-nknnm`. |
+| 8. Give operators consistent answers. Partial | Dashboard TypeScript and the snapshot, fleet CLI and parity test files passed locally. The installed TUI dump separated 100 retained from 20 recent builds and 10 transfer samples. Test stale observations, partial failures, real alerts, OTLP and API parity on two dispatchers in `bd-eh0nw.18` and `.19`. Keep logical offload share unknown until `.14` → `.21` can count one caller command across retries. |
+| 9. Publish a reproducible demo. Unverified | The [public page](https://rch-tool.com/) responded with older dated captures. Locally the provenance check rejected hook WASM built from `ffc66148` against inputs at `08e34f5b`. The site suite also stopped at missing `markdown-it`. Rebuild pinned dependencies and engines, compare classifier cases and inspect the deployed bundle under `bd-eh0nw.16` → `.20`. Do not bypass the provenance check or infer a public outage. |
+| 10. Reduce caller time. Unproven | `bd-ejgqv` → `bd-3y0hp` measures hook latency. `bd-eh0nw.7` needs a live ordinary RCH baseline, candidate, direct worker and repeated baseline in the same trial. Measure the separate optional [RABS targets](RABS_BRIDGE_PLAN.md) only after confirming equivalent delivery. |
+
+For row 10, 100 alternating pairs on this Linux dispatcher timed process launch
+through exit via Node `spawnSync` with real hook JSON. `git status` p50/p95 were
+2.34/2.75 ms, zero of 100 below 1 ms. `cargo test --lib` was 2.56/3.47 ms,
+98 of 100 below 5 ms. All decisions agreed with the two intended routes.
+These times include parent and process overhead. Isolate that cost before
+attributing time to parsing. Check selection below 10 ms separately from
+admission. For transfer and execution, retain every attempt, toolchain,
+warmth, queue wait and final output digest. Measure the 100 MB first upload
+under 30 s, a typical edit under 3 s, debug retrieval under 10 s and less
+than 15% overhead against direct execution on the same worker. Report failures
+and useful deliveries per elapsed interval alongside latency.
+
+---
+
 ## Reality check and Wave B bridge plan, December 14, 2026 (`b5414d3b` / `v2.1.44`)
 
 > **Provenance & retirement (`AGENTS.md` anti-ceremony):** Created at explicit operator request (`/reality-check-for-project` end to end, 2026-12-14). Consumer: release/architecture operators and agents picking up Wave B via `br ready`. Gates: `bd-4bq1z` (Wave B cross-surface contract/anti-theater/E2E gate) and `bd-znmuo` (post-`v2.1.44` reconciliation + RULE 1 manifest). Retire this section once `bd-4bq1z`, `bd-eh0nw`, `bd-3y0hp`, `bd-wlkkr`, and `bd-znmuo` close on verified live evidence.

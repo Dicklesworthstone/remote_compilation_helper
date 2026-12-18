@@ -1,5 +1,86 @@
 # RABS Bridge Plan — From Proven Library to Living System
 
+## What would justify enabling RABS? December 18, 2026
+
+**Keep RABS opt-in.** For the operator deciding whether to expand S7 or count
+W2 results, the immediate risks are ambiguous recorded outcomes and missing
+measurements. The release comparison in `.20.13` and performance comparison
+in `.54` need evidence from the actual writer. Retire this section when both
+have independently verified candidate results, including the failures and
+excluded cases. Dotted IDs here extend `remote_compilation_helper-rabs-root-4pidu`.
+Source references use `00404ff6`. Earlier entries describe their own revisions.
+
+The [Linux worker experiment](docs/rabs-rch-worker-cache.md#L289) returned
+eight matching dependency outputs but took 27.98 seconds warm versus 22.75
+and 22.80 seconds for ordinary RCH, about 23% slower. This is a historical
+loss on fresh Cargo targets. It cannot determine the speed of a persistent
+target, the canonical route or today's candidate. [Branch snapshots](benchmarks/M13_BRANCH_PING_PONG_REPORT.md#L52)
+also lost against exact artifacts at 0.38× for check and 0.28× for build.
+Keep M13 deferred. Current [target accounting](benchmarks/GATE_LEDGER.md)
+has eight pending rows out of eleven. The wrapper, metadata and divergence
+checks cover narrower questions than release readiness.
+
+### Can the existing observations answer the performance question?
+
+No. A read-only structural count on the dispatcher's private spool found
+24,111 nonempty lines. Of these, 29 failed line-level JSON parsing, 23,594
+had no timing version and 488 had v2 timing but neither session nor agent
+identity. No row supplied a full stage sample. The pre-existing local replay
+binary reported zero eligible overlap records. **Actual overlap is unknown.**
+The binary predates some current CLI fields. No historical command was run,
+no raw content was exported and these counts are not a benchmark of the candidate.
+
+| What changed since the previous review | Remaining decision and acceptance |
+|---|---|
+| [Both recorder paths](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L6639) feed the caller status into [integer normalization](rch/src/hook/rabs_recorder.rs#L60). A shell exit of 137 becomes signal 9. A collection failure can replace the tool's status with 102. One historical row even said signal 127. Its producer is unknown. | **.55 → .57 → .20.13 → .45.** Preserve independently observed tool termination, the observed process layer, delivery and caller exit. Compare true signal death to normal exit with the same number. Keep legacy ambiguity visible and ineligible for exact parity. Exercise both real producers before allowing a release verdict. |
+| [Replay reads ten stages](rabs-replay/src/intent_to_green.rs#L33) and exposes them in [inspect](rabs-replay/src/cli.rs#L873). The [standard writer](rch/src/hook/rabs_recorder.rs#L139) still supplies invocation boundaries and optional tags. | **.56 → .58 → .54.** Instrument tagged experiments at the actual owners. Correlate attempts and check sequence completeness. Measure overlapping intervals on the same clock once. Inject a delay in one stage, then lose an event. The first must appear in that stage and the second must invalidate attribution without losing elapsed time. |
+| [The coverage listing](docs/rabs-coverage-ledger.md#L28) now includes all 12 crates and 187 compiled suites. That listing records 7,099 discovered, 134 ignored and zero executed. Other runs can supply separate evidence. | **bd-edpqp, .49, .45.** Match test identities to actual outcomes. Keep failures, omissions and ignored cases distinct. Require fresh tagged sessions and independent starts. Include malformed neighbors, rotation, privacy, restart and export refusal. Never count discovery as a pass. |
+| [Linux packaging](packaging/rabs/dsr-split-profile.toml) now targets GNU 2.28, a [worker service](packaging/rabs/rabs-wkr.service) exists and the release target script accepts `--with-rabs`. [v2.1.44](https://github.com/Dicklesworthstone/remote_compilation_helper/releases/tag/v2.1.44) has no companion archive. | **bd-n8qt3, .46, .50, bd-rb754.** Verify a matched installation, active daemon identity and store, skew rejection and rollback. Exercise isolated crashes and 24 hours of shadow load. Retain the separate continuous seven-day requirement. A package build alone cannot authorize serving. |
+
+### Order the remaining engineering by the user-visible result
+
+1. **Correctness under failure (M0–M3).** Compare stock Cargo output and
+   cancellation with the wrapper present and absent. Preserve the active
+   coordinator's fence, journal, destination and jobserver ownership. The
+   measured on-disk lookup in `.43` is useful. Keep production SQLite and the
+   candidate backend separate in `bd-jl416`. Exercise mixed replicas, pending
+   writes and GC through `.47` and `.48`. Require zero stale deliveries,
+   unresolved ownership or leaked work before promotion.
+2. **Useful reuse (M4–M8).** Split the old shared-deps and newer Cargo layouts
+   in `bd-jwes2` and pin exact toolchains. Preserve the file-open oracle and
+   key soundness. A newer layout cannot qualify an older one. Measure population,
+   verification, actual compiler starts, native links, SDK transfer and usable
+   outputs under `.6.1`, `.53` and `.54`. For `.42` and M6–M8 use two independent
+   edges against one authority, a simultaneous identical request, a different
+   input and an authority restart. Check one producer per eligible lineage,
+   resumed bytes and terminal obligations. Identify the negotiated transport.
+   Loopback TLS alone cannot establish multi-host service or QUIC.
+3. **Cargo behavior (M9–M12).** Compare both native frontends, including
+   failed and relocated builds, under `.11.1` and `.52`. A bounded whole-command
+   hit can still require planning. Verify Linux containment and exact inputs
+   before expanding to IDE, build-script and test-result reuse under `.12.2`
+   through `.14.1`. The [canonical event](rabsd/src/coord/canonical_local.rs#L2733)
+   explicitly disables test-result reuse. Keep actual tests running outside
+   proven classes. No native macOS or Windows serving qualification follows.
+4. **Foreground value (M13–M16).** Keep the snapshot loss visible. Require
+   speculation to yield under load. Validate explanations against the actual
+   recorded history after restart in `.17.2` through `.17.4`. Admit frontier
+   work only on its own evidence in `.18.1`. Count completed installations
+   that authorized a compiler skip separately from lookup hits.
+
+Run stock, ordinary RCH, candidate and repeated incumbent controls in the same
+trial. Separate cold, warm, edit and branch cases. Retain every attempted
+command and unresolved loop. Compare exit, diagnostics, output bytes and
+actual compiler starts before timing. Require zero served divergence, wrapper
+p95 below 10 ms, small hits below 50 ms plus unavoidable filesystem cost,
+under 2% overhead for admitted non-tiny misses and a separate tiny-work bound.
+Keep the median 3× and p90 2× loop targets (`bd-3wscg`), 15-agent 3× useful
+throughput (`bd-hjhe3`), cold wide 1.5× (`.44`), branch 3× and long-run
+served fraction above 90% independent. Report a loss or unavailable evidence
+in the affected case without promoting another case in its place.
+
+---
+
 ## Reality check and Wave B hot-path bridge plan, December 14, 2026 (`b5414d3b` / `v2.1.44`)
 
 > **Provenance & retirement (`AGENTS.md` anti-ceremony):** Created at explicit operator request (`/reality-check-for-project` end to end, 2026-12-14). Consumer: RABS engineering and release-canary operators. Gate: `remote_compilation_helper-rabs-root-4pidu.54` (paired live-incumbent hot-path physics proof) before any canary expansion or M4–M16 milestone closure. Retire once `.54`, `bd-n8qt3` (S7), `bd-rb754` (S8), and W2 gates (`bd-yb4ib`, `bd-hjhe3`, `bd-3wscg`, `.44`) report verified verdicts.
