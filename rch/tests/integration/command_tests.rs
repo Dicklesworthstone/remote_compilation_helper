@@ -61,6 +61,7 @@ fn unsupported_artifact_verification_is_rejected_before_execution_and_can_be_dis
             "workers stale-mirror-state",
             &["workers", "stale-mirror-state", "--all"],
         ),
+        ("workers toolchains", &["workers", "toolchains", "--all"]),
         ("fleet status", &["fleet", "status"]),
         ("fleet verify", &["fleet", "verify"]),
     ] {
@@ -6903,9 +6904,11 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
         "workers list" | "workers discover" => (path, "", Success),
         "workers capabilities" => (path, "", Failure),
-        "workers benchmark" | "workers probe" | "workers policy" | "workers stale-mirror-state" => {
-            (path, "missing", Failure)
-        }
+        "workers benchmark"
+        | "workers probe"
+        | "workers policy"
+        | "workers stale-mirror-state"
+        | "workers toolchains" => (path, "missing", Failure),
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
             (path, "missing --dry-run", Failure)

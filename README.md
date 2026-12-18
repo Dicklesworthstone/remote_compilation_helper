@@ -975,6 +975,31 @@ command returns `RCH-E104`. If every selected worker is Windows and
 enumeration succeeds, `--apply` reports `RCH-E215`. The measurements remain
 available, and every directory stays in place.
 
+#### Measuring rustup toolchains on workers
+
+Workers never remove a rustup toolchain, so old ones accumulate.
+`rch workers toolchains builder-1` or `rch workers toolchains --all --json`
+lists each Linux worker's toolchains with their size, and marks each one
+`keep` or `prunable` with a reason. The command is read-only and has no way
+to remove anything. It needs no `rch-wkr` support.
+
+A toolchain is kept when any of these hold:
+
+- it is a floating channel (`stable`, `beta`, `nightly`);
+- it is the worker's rustup default, or a rustup directory override names it;
+- it is this dispatcher's exact release of a floating channel;
+- a `rust-toolchain` or `rust-toolchain.toml` file pins it, under this
+  dispatcher's canonical root or in the worker's project mirror;
+- it is linked, or not built for the worker's host;
+- a build used it in the last 14 days. Use `--used-within-days` to change
+  the window.
+
+A build's last use is when it last read the toolchain's `libstd` or
+`libcore`. Running `rustc` does not count, because the capability probe runs
+every toolchain's `rustc -vV`. A volume mounted `noatime`, unknown mount
+options or an incomplete pin search keep every toolchain. Other dispatchers'
+releases are protected only through recent use.
+
 #### Capability refreshes
 
 Capability refreshes skip duplicate requests for a worker while its probe is
