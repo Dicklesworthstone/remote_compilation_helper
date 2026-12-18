@@ -54,6 +54,28 @@ abbreviates it to a path beginning with `~`, which the [replay reader](rabs-repl
 rejects. Separately test a spaced argument in the original project.
 Count all these attempts and keep replay eligibility separate from timing.
 
+**Can one damaged row hide a whole run?** On the same older debug reader
+used for the overlap tests below, I ran `inspect` and `stratify` on 14
+synthetic files containing two good records each. With a lone opening
+brace between them, the reader counted one malformed line and selected
+indexes `[0,2]`. Replacing the brace with the byte `0xff` made both commands
+exit 2 without a report. A final partial UTF-8 character also hid the
+complete prefix. All seven files with invalid encoding failed both reads.
+The other seven retained both records, including a complete last record
+without a newline. This experiment says nothing about the encoding of the
+29 historical parse failures.
+
+At `eeed4005`, [inspection](rabs-replay/src/cli.rs#L638) and
+[selection](rabs-replay/src/cli.rs#L995) share a [reader](rabs-replay/src/cli.rs#L531)
+that requires every line to decode before either command can count
+rejections. In **.63 → .49 and .57**, reject damaged records individually
+and preserve [original nonempty indexes](rabs-replay/src/stratified_selection.rs#L149).
+Never substitute replacement characters into a command. Distinguish
+corrupt bytes from a failed read. Require the candidate's
+`--replayable-only` check separately. The older binary lacks it. Keep
+surviving records available for diagnosis without giving an incomplete
+cohort release credit.
+
 ### Order the remaining engineering by the user-visible result
 
 1. **Correctness under failure (M0–M3).** Compare stock Cargo output and

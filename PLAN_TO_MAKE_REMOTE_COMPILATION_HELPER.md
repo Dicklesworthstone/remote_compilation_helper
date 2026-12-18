@@ -63,7 +63,7 @@ have left the concrete retry and classification defects below.
 | Goal and current status | Evidence and the next decisive test |
 |---|---|
 | 1. Preserve the caller's command. Partial | The installed hook preserved timeout and description and kept a supported output filter local. It also offered `rustc --print sysroot`, `make --help` and `cargo test --help` to workers. Moving `-v` from the start to the end of `gcc -c hi.c` changed local to remote. [The prefix rules](rch-common/src/patterns.rs#L560) are unchanged since the release. `bd-eh0nw.24` → `.26` must distinguish driver queries from real compiles and arguments after `--` across hook, shim, preview and execution. |
-| 2. Avoid duplicate execution. High priority | [Capabilities](rch/src/main.rs#L4181) prescribe rerunning 102 and say 103 means nothing ran. [A test](rch/src/main.rs#L8455) requires that imperative. `bd-eh0nw.22` and `.23` → `.25` must preserve numeric codes, expose typed prelaunch evidence, and check completed 102/103/120 against missing results, interrupted retrieval, deadline and refusal. Inspect the original job before considering a new submission. Both this and row 1 feed `bd-4bq1z`. |
+| 2. Avoid duplicate execution. High priority | [Capabilities](rch/src/main.rs#L4181) prescribe rerunning 102 and say 103 means nothing ran. [A test](rch/src/main.rs#L8455) requires that imperative. `bd-eh0nw.22`, `.23`, `.48` and `.49` feed `.25`. Preserve numeric exits, expose typed prelaunch evidence and verify the exact job after losing stdout. Check completed 102/103/120 against missing results, interrupted retrieval, deadline and refusal. Both this and row 1 feed `bd-4bq1z`. |
 | 3. Admit useful work under contention. Partial | [Worker accounting](rch-wkr/src/disk_supervisor/ledger.rs#L549) protects concurrent reservations. Source includes the earlier reservation probe. Compare matched and mixed versions for pre-upload deferral, bytes already spent, late races, release and eventual progress under `bd-yl5uv`, `bd-4h757` and `bd-cdlw9`. Record slot availability separately from eligible capacity. |
 | 4. Return the right files and retain recoverable ownership. Partial | Exercise named Cargo JSON, Go build/test/coverage, Make, CMake and Ninja, fresh job reports, Yarn preparation, Git overlays and exact-source receipts against direct tool output. Include missing files, old local binaries, unrelated edits and lost wrappers. Use `bd-eh0nw.8`, `bd-0xuvl`, `bd-u3y6y`, `bd-os348`, `bd-xjgfy` and `bd-j77zi`. Compare bytes, exit and owner, including a failure after compile. No new platform or tool qualification follows from the shell job. |
 | 5. Bound storage without losing work. Partial | Keep the worker's open-file, active-process, ownership and pressure checks. Verify preview versus actual eligible trees on isolated cases with pins, failed exits, conflicting claims and stale mirrors. `bd-ne9r9`, `bd-7hkyq`, `bd-7896d`, `bd-psywj`, `bd-rqyhi`, `bd-7442e` and `bd-t0gc7` cover different owners. Report retained bytes and incorrect reclamations separately. |
@@ -224,6 +224,35 @@ verified fault recovery and terminal job and deadline behavior. Keep the
 It requires one attempt and nonempty output. Run a separate case with
 two eligible workers, an allowed relocation and independent launch counts
 before crediting `bd-4bq1z` with duplicate prevention.
+
+**Identify the attempt before interpreting its exit.** In seven synthetic
+terminal journals, v2.1.44 `jobs attach` printed four incorrect numeric
+`identity.remote_build_id` values in TOON. Three consecutive IDs from
+`30154070756951248` through `30154070756951250` all printed as
+`30154070756951250`. JSON preserved all seven integer tokens. The quoted
+`admission.remote_build_id` was exact in both formats. Compare that string
+with the saved admission, wrapper and worker. In `bd-eh0nw.49`, check the
+[encoded output](rch/src/ui/context.rs#L673) and the decoded fields.
+The [floating-point comparison](rch/src/ui/context.rs#L898) can miss the
+collision.
+
+**What if the caller lost stdout?** The [exec receipt](rch/src/hook/remote_result.rs#L275)
+can show that a program exited 17 and collection failed with 102. At
+`eeed4005`, [show](rch/src/commands/jobs.rs#L892) and the [terminal report](rch/src/hook.rs#L2550)
+expose only one exit. In a separate v2.1.44 test, four synthetic journals
+shared a terminal 102. Varying the nested exit between 0, 17, 102 and absent
+left each command's answer unchanged apart from timestamps and journal
+locations. Attach reported `completed` for all four. These inputs tested
+display only. No worker ran and no recovery was attempted.
+
+In `bd-eh0nw.48`, use the [recorded command exit](rch/src/hook/retrieval_recovery.rs#L3700)
+and preserve the [collection decision](rch/src/hook/transfer_orchestration.rs#L5354)
+for the same attempt. [Daemon acknowledgment](rch/src/hook/recovery_completion.rs#L857)
+can coexist with incomplete outputs. In `.25`, have a real program exit
+102 twice in separate trials, once with the report and once without it.
+The payload and caller exits can coincide in both trials. Check delivery
+separately, retain uncertainty on older journals and never start another
+command to resolve a missing receipt.
 
 **Check the report the caller will actually read.** A fresh worker directory
 can be empty and the [local merge](README.md#starting-a-job-with-fresh-result-directories)
