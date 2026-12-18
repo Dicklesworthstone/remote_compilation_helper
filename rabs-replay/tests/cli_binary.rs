@@ -84,6 +84,7 @@ fn check_replay_selection(base: &std::path::Path, original: &str) {
     valid["argv_redacted"] = json!(["printf", "%s", marker]);
     // Independent FNV-1a over the three words including each terminating NUL.
     valid["argv_correlation"] = 10_442_605_906_462_618_464_u64.into();
+    check_damaged_corpus(base, &valid);
     let mut lines = vec![valid.clone(); 6];
     for (index, row) in lines.iter_mut().enumerate() {
         row["timing"]["agent"] = (index + 1).into();
@@ -178,6 +179,75 @@ fn check_replay_selection(base: &std::path::Path, original: &str) {
     assert_eq!(report["intent_to_green"]["completed_loops"], 0);
     assert_eq!(report["intent_to_green"]["unresolved_loops"], 0);
     assert_eq!(report["intent_to_green"]["unknown_timing_or_identity"], 2);
+}
+
+fn check_damaged_corpus(base: &std::path::Path, valid: &serde_json::Value) {
+    use serde_json::{Value, json};
+    let mut second = valid.clone();
+    second["timing"]["agent"] = 2.into();
+    let prefix = format!("{valid}\r\n  \n");
+    let suffix = second.to_string();
+    let mut damaged = serde_json::to_vec(valid).unwrap();
+    let at = damaged.windows(6).position(|w| w == b"printf").unwrap();
+    damaged[at] = 0xff;
+    for (name, contents, indexes, invalid) in [
+        (
+            "bad-first",
+            [b"\xff\n".as_slice(), prefix.as_bytes(), suffix.as_bytes()].concat(),
+            [1, 2],
+            0,
+        ),
+        (
+            "bad-middle",
+            [prefix.as_bytes(), &damaged, b"\n", suffix.as_bytes()].concat(),
+            [0, 2],
+            1,
+        ),
+        (
+            "split-last",
+            [prefix.as_bytes(), suffix.as_bytes(), b"\n\xe2\x82"].concat(),
+            [0, 1],
+            2,
+        ),
+    ] {
+        let path = base.join(format!("{name}.ndjsonl"));
+        fs::write(&path, &contents).unwrap();
+        let text = inspect(&path, true);
+        assert!(!text.contains("do-not-print-this-argument"));
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["non_empty_lines"], 3);
+        assert_eq!(doc["parsed_records"], 2);
+        assert_eq!(doc["malformed_lines"], 1);
+        assert_eq!(doc["read_errors"]["invalid_utf8_indexes"], json!([invalid]));
+        assert_eq!(doc["replay_eligibility"]["replayable"], 2);
+        assert_eq!(doc["replay_eligibility"]["malformed"], 1);
+        assert_eq!(doc["durations_ms"]["total"], 2400);
+        assert_eq!(doc["outcomes"]["exited_zero"], 2);
+        assert_eq!(doc["intent_to_green"]["skipped_malformed"], 1);
+        assert_eq!(doc["concurrency"]["peak_overlap"], 2);
+        assert_eq!(
+            doc["b003_coverage"]["satisfies_two_repo_all_contexts"],
+            false
+        );
+        assert!(inspect(&path, false).contains("1 invalid UTF-8"));
+        for extra in [vec![], vec!["--replayable-only", "--min-overlap", "2"]] {
+            let output = Command::new(replay_bin())
+                .arg("stratify")
+                .arg(&path)
+                .args(["--per-stratum", "3", "--json"])
+                .args(extra)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let selection: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(selection["read_errors"], doc["read_errors"]);
+            assert_eq!(selection["total_lines"], 3);
+            assert_eq!(selection["skipped_malformed"], 1);
+            assert_eq!(selection["excluded_unreplayable"], 0);
+            assert_eq!(selection["selected_indexes"], json!(indexes));
+        }
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
 }
 
 #[test]

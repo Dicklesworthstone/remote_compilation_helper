@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -139,6 +139,8 @@ pub struct CorpusInspectReport {
     pub path: String,
     /// Total non-empty lines read from the file.
     pub non_empty_lines: usize,
+    /// Byte-level rejections included in the malformed count.
+    pub read_errors: CorpusReadErrors,
     /// Records successfully parsed.
     pub parsed_records: usize,
     /// Malformed lines skipped (counted, never silent).
@@ -198,6 +200,8 @@ pub struct CorpusStratifyReport {
     pub per_stratum: usize,
     /// Total non-empty lines read.
     pub total_lines: usize,
+    /// Byte-level rejections included in the sample's malformed count.
+    pub read_errors: CorpusReadErrors,
     /// Full-corpus concurrency before sampling.
     pub concurrency: StormEvidence,
     /// Requested participation threshold, if present.
@@ -528,18 +532,84 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     })
 }
 
-fn read_non_empty_lines(path: &Path) -> Result<Vec<String>, String> {
-    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let reader = BufReader::new(file);
-    let mut lines = Vec::new();
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            lines.push(trimmed.to_owned());
+// Allow up to one complete recorder generation in a single row. The cap
+// applies before decoding and excludes the line terminator.
+const MAX_CORPUS_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Locations use the same zero-based nonempty positions as selected_indexes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CorpusReadErrors {
+    /// Invalid byte sequences, never repaired into command text.
+    pub invalid_utf8: Vec<usize>,
+    /// Rows drained without parsing after exceeding the byte limit.
+    pub oversized: Vec<usize>,
+}
+
+impl CorpusReadErrors {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "invalid_utf8_indexes": self.invalid_utf8,
+            "oversized_indexes": self.oversized,
+            "max_line_bytes": MAX_CORPUS_LINE_BYTES,
+        })
+    }
+
+    fn describe(&self, lines: &mut Vec<String>) {
+        if !self.invalid_utf8.is_empty() || !self.oversized.is_empty() {
+            lines.push(format!(
+                "  Incomplete corpus ({} invalid UTF-8, {} oversized). Timing and loops cover surviving records only.",
+                self.invalid_utf8.len(),
+                self.oversized.len()
+            ));
         }
     }
-    Ok(lines)
+}
+
+fn read_non_empty_lines(path: &Path) -> Result<(Vec<String>, CorpusReadErrors), String> {
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    read_corpus(BufReader::new(file), MAX_CORPUS_LINE_BYTES)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+fn read_corpus(
+    mut reader: impl BufRead,
+    limit: usize,
+) -> std::io::Result<(Vec<String>, CorpusReadErrors)> {
+    let mut lines = Vec::new();
+    let mut errors = CorpusReadErrors::default();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        let count = (&mut reader)
+            .take(limit as u64 + 2)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            break;
+        }
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        } else if count > limit {
+            reader.skip_until(b'\n')?;
+        }
+        if bytes.len() > limit {
+            errors.oversized.push(lines.len());
+        } else if let Ok(line) = std::str::from_utf8(&bytes) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+            continue;
+        } else {
+            errors.invalid_utf8.push(lines.len());
+        }
+        // All downstream readers already count malformed JSON. A nonempty
+        // invalid token reserves the original index without inventing fields.
+        lines.push("!".to_owned());
+    }
+    Ok((lines, errors))
 }
 
 fn exact_percentile(durations: &[u64], percent: u64) -> Option<u64> {
@@ -635,7 +705,7 @@ fn inspect_with_bounds(
     top: usize,
     bounds: &ClockBounds,
 ) -> Result<CorpusInspectReport, String> {
-    let lines = read_non_empty_lines(path)?;
+    let (lines, read_errors) = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
 
     let mut parsed_records = 0_usize;
@@ -763,6 +833,7 @@ fn inspect_with_bounds(
     Ok(CorpusInspectReport {
         path: path.display().to_string(),
         non_empty_lines: lines.len(),
+        read_errors,
         parsed_records,
         malformed_lines,
         replay_eligibility,
@@ -832,6 +903,7 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         "schema": INSPECT_SCHEMA,
         "path": report.path,
         "non_empty_lines": report.non_empty_lines,
+        "read_errors": report.read_errors.json(),
         "parsed_records": report.parsed_records,
         "malformed_lines": report.malformed_lines,
         "replay_eligibility": {
@@ -868,6 +940,7 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         "intent_to_green": {
             "completed_loops": report.intent_to_green.loops.len(),
             "unknown_timing_or_identity": report.intent_to_green.unknown_timing_or_identity,
+            "skipped_malformed": report.intent_to_green.skipped_malformed,
             "unresolved_loops": report.intent_to_green.unresolved_loops,
             "percentiles": percentiles_json(report.intent_to_green.intent_to_green),
             "stage_breakdown": report.intent_to_green.stage_breakdown_json(),
@@ -905,6 +978,7 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
             report.exited_zero, report.exited_nonzero, report.signaled
         ),
     ];
+    report.read_errors.describe(&mut lines);
     if let Some(p) = &report.duration_percentiles {
         lines.push(format!(
             "  duration_ms: p50={} p90={} p95={} p99={} max={} (samples={}, total={}ms)",
@@ -992,7 +1066,7 @@ fn stratify_with_bounds(
     replayable_only: bool,
     bounds: &ClockBounds,
 ) -> Result<CorpusStratifyReport, String> {
-    let lines = read_non_empty_lines(path)?;
+    let (lines, read_errors) = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
     let concurrency = corpus_evidence(&line_refs, bounds, min_overlap.unwrap_or(2));
     let mut excluded_unreplayable = 0;
@@ -1024,6 +1098,7 @@ fn stratify_with_bounds(
         path: path.display().to_string(),
         per_stratum,
         total_lines: lines.len(),
+        read_errors,
         concurrency,
         min_overlap,
         replayable_only,
@@ -1050,6 +1125,7 @@ pub fn stratify_to_json(report: &CorpusStratifyReport) -> serde_json::Value {
         "path": report.path,
         "per_stratum": report.per_stratum,
         "total_lines": report.total_lines,
+        "read_errors": report.read_errors.json(),
         "concurrency": concurrency_json(&report.concurrency),
         "min_overlap": report.min_overlap,
         "replayable_only": report.replayable_only,
@@ -1080,6 +1156,7 @@ pub fn format_stratify(report: &CorpusStratifyReport) -> String {
             report.sample.skipped_malformed
         ),
     ];
+    report.read_errors.describe(&mut lines);
     if report.replayable_only {
         lines.push(format!(
             "  replayable only: {} otherwise stratifiable records excluded",
@@ -3022,6 +3099,88 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_reader_preserves_framing_and_rejects_bad_rows_once() {
+        let input = " \r\n\u{2003}\nαβ\r\n12345\n1234567890\n{}\n雪".as_bytes();
+        for size in 1..=input.len() {
+            let (lines, errors) = read_corpus(BufReader::with_capacity(size, input), 4).unwrap();
+            assert_eq!(lines, ["αβ", "!", "!", "{}", "雪"]);
+            assert_eq!(errors.oversized, [1, 2]);
+            assert!(errors.invalid_utf8.is_empty());
+        }
+        let (lines, errors) = read_corpus(&b"\xff\n\n\xfe\r\n\xe2\x82"[..], 4).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(errors.invalid_utf8, [0, 1, 2]);
+        assert!(
+            lines
+                .iter()
+                .all(|s| serde_json::from_str::<serde_json::Value>(s).is_err())
+        );
+        for empty in ["", "\r\n\t \n"] {
+            let (lines, errors) = read_corpus(empty.as_bytes(), 4).unwrap();
+            assert!(lines.is_empty());
+            assert_eq!(errors, CorpusReadErrors::default());
+        }
+    }
+
+    #[test]
+    fn corpus_reader_corruption_alone_disqualifies_complete_coverage() {
+        let corpus = crate::stratified_selection::canonical_b003_multi_repo_corpus();
+        let inspect = |input: &[u8]| {
+            let (lines, errors) = read_corpus(input, MAX_CORPUS_LINE_BYTES).unwrap();
+            let refs: Vec<_> = lines.iter().map(String::as_str).collect();
+            (audit_multi_repo_corpus(&refs), errors)
+        };
+        let intact = corpus.join("\n");
+        let (control, errors) = inspect(intact.as_bytes());
+        assert!(control.satisfies_b003(2));
+        assert_eq!(errors, CorpusReadErrors::default());
+        let damaged = [intact.as_bytes(), b"\n\xff"].concat();
+        let (partial, errors) = inspect(&damaged);
+        assert_eq!(errors.invalid_utf8, [corpus.len()]);
+        assert_eq!(partial.repos, control.repos);
+        assert_eq!(partial.tools_present, control.tools_present);
+        assert_eq!(partial.malformed_lines, 1);
+        assert!(!partial.satisfies_b003(2));
+    }
+
+    #[test]
+    fn corpus_reader_retries_interrupts_and_propagates_read_errors() {
+        use std::io::{self, ErrorKind, Read};
+
+        struct InterruptedReader {
+            remaining: &'static [u8],
+            interrupt_at: usize,
+            error: Option<ErrorKind>,
+        }
+        impl Read for InterruptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.remaining.len() == self.interrupt_at
+                    && let Some(kind) = self.error.take()
+                {
+                    return Err(kind.into());
+                }
+                self.remaining.read(buf)
+            }
+        }
+        // Interrupt both the first read and the drain of an oversized row.
+        for interrupt_at in [12, 8, 5, 2, 0] {
+            let reader = |kind| {
+                let source = InterruptedReader {
+                    remaining: b"{}\nabcdef\n[]",
+                    interrupt_at,
+                    error: Some(kind),
+                };
+                BufReader::with_capacity(1, source)
+            };
+            let (rows, errors) = read_corpus(reader(ErrorKind::Interrupted), 2).unwrap();
+            assert_eq!(rows, ["{}", "!", "[]"]);
+            assert_eq!(errors.oversized, [1]);
+            let err = read_corpus(reader(ErrorKind::PermissionDenied), 2).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+    }
 
     fn timing(agent: u64, start: u64, end: u64) -> serde_json::Value {
         serde_json::json!({

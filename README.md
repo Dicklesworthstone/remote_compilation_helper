@@ -1617,6 +1617,14 @@ the fields needed to form a stratum, including missing durations.
 `excluded_unreplayable` counts additional lines rejected by the replay
 reader across the whole input, before the overlap filter.
 
+Both readers skip a line with invalid UTF-8 or more than 64 MiB of
+content. Each such line counts once as malformed and keeps its position.
+JSON reports list the zero-based indexes in `read_errors.invalid_utf8_indexes`
+and `read_errors.oversized_indexes`. Like `selected_indexes`, these indexes
+exclude blank lines. Timing and loop statistics describe the surviving
+records only. Check the original attempt count before drawing conclusions
+about a trial. An I/O error still stops the read.
+
 The [release gate](rabs-replay/src/release_gate.rs) requires an actual stock
 execution and a candidate result for each comparison. If both processes fail
 to start, their empty outputs cannot authorize serving. For old shell records
