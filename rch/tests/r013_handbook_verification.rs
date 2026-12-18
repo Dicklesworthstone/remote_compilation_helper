@@ -248,7 +248,9 @@ fn isolated_cli(cwd: &Path) -> Command {
 
 #[test]
 fn rabs_state_fleet_doctor_selects_the_daemon_socket_before_probing() {
-    let dir = TempDir::new().unwrap();
+    // The decoy and probed sockets live under this root; a worker's TMPDIR
+    // inside the project mirror is too long for sun_path.
+    let dir = rch_common::testing::short_socket_dir();
     let root = dir.path();
     let decoy = std::os::unix::net::UnixListener::bind(root.join("rabsd.sock")).unwrap();
     decoy.set_nonblocking(true).unwrap();
