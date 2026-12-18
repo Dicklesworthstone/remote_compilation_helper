@@ -402,7 +402,7 @@ pub use ssh::{KnownHostsPolicy, SshClient, SshOptions, SshPool};
 #[cfg(feature = "full")]
 pub use test_change::{TestChangeGuard, TestCodeChange};
 pub use toolchain::{
-    ToolchainInfo, UnresolvedCommandToolchain, rustup_toolchain_from_command,
+    ExactRelease, ToolchainInfo, UnresolvedCommandToolchain, rustup_toolchain_from_command,
     wrap_command_with_color, wrap_command_with_toolchain,
 };
 #[cfg(feature = "full")]

@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use rch_common::ToolchainInfo;
+use rch_common::{ExactRelease, ToolchainInfo};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -254,47 +254,140 @@ pub fn parse_channel_string(channel: &str) -> Result<ToolchainInfo, ToolchainErr
     if let Some(date) = channel.strip_prefix("nightly-")
         && is_valid_date(date)
     {
-        return Ok(ToolchainInfo {
-            channel: "nightly".to_string(),
-            date: Some(date.to_string()),
-            full_version: channel.to_string(),
-        });
+        return Ok(ToolchainInfo::new(
+            "nightly",
+            Some(date.to_string()),
+            channel,
+        ));
     }
 
     // Handle beta-YYYY-MM-DD format
     if let Some(date) = channel.strip_prefix("beta-")
         && is_valid_date(date)
     {
-        return Ok(ToolchainInfo {
-            channel: "beta".to_string(),
-            date: Some(date.to_string()),
-            full_version: channel.to_string(),
-        });
+        return Ok(ToolchainInfo::new("beta", Some(date.to_string()), channel));
     }
 
     // Handle simple channel names
     if channel == "stable" || channel == "beta" || channel == "nightly" {
-        return Ok(ToolchainInfo {
-            channel: channel.to_string(),
-            date: None,
-            full_version: channel.to_string(),
-        });
+        return Ok(ToolchainInfo::new(channel, None, channel));
     }
 
     // Handle specific version like "1.75.0"
     if is_version_number(channel) {
-        return Ok(ToolchainInfo {
-            channel: channel.to_string(),
-            date: None,
-            full_version: channel.to_string(),
-        });
+        return Ok(ToolchainInfo::new(channel, None, channel));
     }
 
     // Unknown format, treat as channel name
-    Ok(ToolchainInfo {
-        channel: channel.to_string(),
-        date: None,
-        full_version: channel.to_string(),
+    Ok(ToolchainInfo::new(channel, None, channel))
+}
+
+/// Attach the release a floating channel names on this dispatcher (bd-g4ho1).
+/// Workers keep their own, often much older, release of "stable", "beta" and
+/// "nightly"; the release lets them run the same compiler or say they cannot.
+/// Dated and numbered pins already name one release and pass unchanged, as
+/// does a channel that is not installed here.
+pub fn with_local_release(info: ToolchainInfo) -> ToolchainInfo {
+    let Some(home) = rustup_home() else {
+        return info;
+    };
+    with_release_in(info, &home, std::env::consts::ARCH, std::env::consts::OS)
+}
+
+/// Rustup's own default: `RUSTUP_HOME`, else `~/.rustup`.
+fn rustup_home() -> Option<PathBuf> {
+    match std::env::var_os("RUSTUP_HOME") {
+        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
+        _ => dirs::home_dir().map(|home| home.join(".rustup")),
+    }
+}
+
+fn with_release_in(mut info: ToolchainInfo, home: &Path, arch: &str, os: &str) -> ToolchainInfo {
+    if info.release.is_none()
+        && info.date.is_none()
+        && matches!(info.channel.as_str(), "stable" | "beta" | "nightly")
+    {
+        info.release = installed_channel_dir(home, &info.channel, arch, os)
+            .and_then(|dir| release_from_manifest(&info.channel, &dir));
+    }
+    info
+}
+
+/// The one installation rustup resolves the bare channel to on this host,
+/// `<home>/toolchains/<channel>-<host triple>`. Dated installs of the channel
+/// and other hosts' installs do not count; an ambiguous match counts as none.
+fn installed_channel_dir(home: &Path, channel: &str, arch: &str, os: &str) -> Option<PathBuf> {
+    let os_part = match os {
+        "linux" => "-linux",
+        "macos" => "-apple-darwin",
+        "windows" => "-windows",
+        _ => return None,
+    };
+    let host_prefix = format!("{arch}-");
+    let mut matches = std::fs::read_dir(home.join("toolchains"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix(channel)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|host| host.starts_with(&host_prefix) && host.contains(os_part))
+            })
+        })
+        .map(|entry| entry.path());
+    let dir = matches.next()?;
+    matches.next().is_none().then_some(dir)
+}
+
+/// Rustup records each installation's dist manifest. Its `date` is the dist
+/// archive date that names a nightly or beta release (the compiler's commit
+/// date can be a day or more earlier), and its `[pkg.rustc]` version is what
+/// that rustc prints after "rustc ". A stable release is named by its number.
+fn release_from_manifest(channel: &str, dir: &Path) -> Option<ExactRelease> {
+    use std::io::BufRead;
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    let manifest =
+        std::fs::File::open(dir.join("lib/rustlib/multirust-channel-manifest.toml")).ok()?;
+    let mut date = None;
+    let mut top_level = true;
+    let mut in_rustc = false;
+    let mut version = None;
+    for line in std::io::BufReader::new(manifest.take(MAX_MANIFEST_BYTES)).lines() {
+        let line = line.ok()?;
+        let line = line.trim();
+        if line.starts_with('[') {
+            top_level = false;
+            in_rustc = line == "[pkg.rustc]";
+            continue;
+        }
+        let quoted = |key: &str| {
+            line.strip_prefix(key)?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .strip_prefix('"')?
+                .strip_suffix('"')
+                .map(str::to_owned)
+        };
+        if top_level && date.is_none() {
+            date = quoted("date");
+        }
+        if in_rustc && let Some(found) = quoted("version") {
+            version = Some(found);
+            break;
+        }
+    }
+    let version = version?;
+    let number = version.split_whitespace().next()?;
+    let toolchain = match channel {
+        "stable" if is_version_number(number) => number.to_owned(),
+        "beta" | "nightly" => format!("{channel}-{}", date.filter(|d| is_valid_date(d))?),
+        _ => return None,
+    };
+    let rustc_version = format!("rustc {version}");
+    (!rustc_version.chars().any(char::is_control)).then_some(ExactRelease {
+        toolchain,
+        rustc_version,
     })
 }
 
@@ -620,11 +713,7 @@ pub fn parse_rustc_version(version_str: &str) -> Result<ToolchainInfo, Toolchain
         // This is the compiler commit date, which can precede the archive
         // date even for nightly/beta. Only a declared or active rustup
         // identity can establish an archive date.
-        return Ok(ToolchainInfo {
-            channel,
-            date: None,
-            full_version: version_str.to_string(),
-        });
+        return Ok(ToolchainInfo::new(channel, None, version_str));
     }
 
     // Fallback: simple parsing for edge cases
@@ -632,25 +721,14 @@ pub fn parse_rustc_version(version_str: &str) -> Result<ToolchainInfo, Toolchain
         let parts: Vec<&str> = version_str.split_whitespace().collect();
         if parts.len() >= 2 {
             let version_part = parts[1];
-            if version_part.contains("-nightly") {
-                return Ok(ToolchainInfo {
-                    channel: "nightly".to_string(),
-                    date: None,
-                    full_version: version_str.to_string(),
-                });
+            let channel = if version_part.contains("-nightly") {
+                "nightly"
             } else if version_part.contains("-beta") {
-                return Ok(ToolchainInfo {
-                    channel: "beta".to_string(),
-                    date: None,
-                    full_version: version_str.to_string(),
-                });
+                "beta"
             } else {
-                return Ok(ToolchainInfo {
-                    channel: "stable".to_string(),
-                    date: None,
-                    full_version: version_str.to_string(),
-                });
-            }
+                "stable"
+            };
+            return Ok(ToolchainInfo::new(channel, None, version_str));
         }
     }
 
@@ -769,6 +847,7 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "rustc 1.76.0-nightly".to_string(),
+            release: None,
         };
         let json = serde_json::to_string(&info).unwrap();
         let parsed: ToolchainInfo = serde_json::from_str(&json).unwrap();
@@ -1583,6 +1662,7 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "rustc 1.76.0-nightly".to_string(),
+            release: None,
         };
         assert_eq!(format!("{}", info), "nightly-2024-01-15");
 
@@ -1590,6 +1670,7 @@ mod tests {
             channel: "stable".to_string(),
             date: None,
             full_version: "rustc 1.75.0".to_string(),
+            release: None,
         };
         assert_eq!(format!("{}", info), "stable");
     }
@@ -1600,11 +1681,13 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "a".to_string(),
+            release: None,
         };
         let info2 = ToolchainInfo {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "b".to_string(),
+            release: None,
         };
         // Different full_version means not equal
         assert_ne!(info1, info2);
@@ -1635,5 +1718,145 @@ mod tests {
         assert!(!custom.is_nightly());
         assert!(!custom.is_stable());
         assert!(!custom.is_beta());
+    }
+
+    // === The dispatcher's release of a floating channel (bd-g4ho1) ===
+
+    /// A rustup installation as rustup records it: the dist date at the top,
+    /// a nested `date` key that is not it, and rustc's version in [pkg.rustc].
+    fn fake_install(home: &Path, name: &str, date: Option<&str>, rustc: &str) {
+        let dir = home.join("toolchains").join(name).join("lib/rustlib");
+        std::fs::create_dir_all(&dir).unwrap();
+        let top = date.map_or_else(String::new, |date| format!("date = \"{date}\"\n"));
+        std::fs::write(
+            dir.join("multirust-channel-manifest.toml"),
+            format!(
+                "manifest-version = \"2\"\n{top}\n[artifacts.installer-msi]\ndate = \"1999-01-01\"\n\
+                 [pkg.cargo]\nversion = \"0.1.0 (decoy 1999-01-01)\"\n\n[pkg.rustc]\nversion = \"{rustc}\"\n\n\
+                 [pkg.rustc.target.x86_64-unknown-linux-gnu]\navailable = true\n"
+            ),
+        )
+        .unwrap();
+    }
+
+    fn release_of(home: &Path, channel: &str, arch: &str, os: &str) -> Option<ExactRelease> {
+        with_release_in(parse_channel_string(channel).unwrap(), home, arch, os).release
+    }
+
+    #[test]
+    fn floating_nightly_names_its_dist_date_not_its_commit_date() {
+        let home = TempDir::new().unwrap();
+        fake_install(
+            home.path(),
+            "nightly-x86_64-unknown-linux-gnu",
+            Some("2026-12-17"),
+            "1.102.0-nightly (09a4ad6b6 2026-12-16)",
+        );
+        // Dated installs of the channel and other hosts' installs are not
+        // what rustup resolves the bare channel to on this host.
+        fake_install(
+            home.path(),
+            "nightly-2026-09-24-x86_64-unknown-linux-gnu",
+            Some("2026-09-24"),
+            "1.100.0-nightly (1a2b3c4d5 2026-09-23)",
+        );
+        fake_install(
+            home.path(),
+            "nightly-aarch64-apple-darwin",
+            Some("2026-11-01"),
+            "1.101.0-nightly (5e6f7a8b9 2026-10-31)",
+        );
+        assert_eq!(
+            release_of(home.path(), "nightly", "x86_64", "linux"),
+            Some(ExactRelease {
+                toolchain: "nightly-2026-12-17".into(),
+                rustc_version: "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)".into(),
+            })
+        );
+        assert_eq!(
+            release_of(home.path(), "nightly", "aarch64", "macos"),
+            Some(ExactRelease {
+                toolchain: "nightly-2026-11-01".into(),
+                rustc_version: "rustc 1.101.0-nightly (5e6f7a8b9 2026-10-31)".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn floating_stable_names_its_release_number() {
+        let home = TempDir::new().unwrap();
+        fake_install(
+            home.path(),
+            "stable-x86_64-unknown-linux-gnu",
+            Some("2026-11-27"),
+            "1.100.1 (20ddd0171 2026-11-25)",
+        );
+        assert_eq!(
+            release_of(home.path(), "stable", "x86_64", "linux"),
+            Some(ExactRelease {
+                toolchain: "1.100.1".into(),
+                rustc_version: "rustc 1.100.1 (20ddd0171 2026-11-25)".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn pins_and_unreadable_installs_keep_the_floating_name_alone() {
+        let home = TempDir::new().unwrap();
+        fake_install(
+            home.path(),
+            "nightly-x86_64-unknown-linux-gnu",
+            Some("2026-12-17"),
+            "1.102.0-nightly (09a4ad6b6 2026-12-16)",
+        );
+        fake_install(
+            home.path(),
+            "stable-x86_64-unknown-linux-gnu",
+            Some("2026-11-27"),
+            "1.100.1 (20ddd0171 2026-11-25)",
+        );
+        // Dated and numbered pins already name one release.
+        assert_eq!(
+            release_of(home.path(), "nightly-2026-12-12", "x86_64", "linux"),
+            None
+        );
+        assert_eq!(release_of(home.path(), "1.95.0", "x86_64", "linux"), None);
+        // A channel not installed here, or not for this host.
+        assert_eq!(release_of(home.path(), "beta", "x86_64", "linux"), None);
+        assert_eq!(release_of(home.path(), "nightly", "aarch64", "linux"), None);
+        // Two installs rustup could mean for this host: name neither.
+        fake_install(
+            home.path(),
+            "nightly-x86_64-unknown-linux-musl",
+            Some("2026-12-01"),
+            "1.102.0-nightly (0000000aa 2026-11-30)",
+        );
+        assert_eq!(release_of(home.path(), "nightly", "x86_64", "linux"), None);
+
+        let broken = TempDir::new().unwrap();
+        // Only a nested date: the dist date is unknown.
+        fake_install(
+            broken.path(),
+            "beta-x86_64-unknown-linux-gnu",
+            None,
+            "1.101.0-beta.3 (abcdef012 2026-12-10)",
+        );
+        assert_eq!(release_of(broken.path(), "beta", "x86_64", "linux"), None);
+        // No manifest at all.
+        std::fs::create_dir_all(
+            broken
+                .path()
+                .join("toolchains/nightly-x86_64-unknown-linux-gnu"),
+        )
+        .unwrap();
+        assert_eq!(
+            release_of(broken.path(), "nightly", "x86_64", "linux"),
+            None
+        );
+        // No rustup home.
+        assert_eq!(
+            release_of(&broken.path().join("absent"), "nightly", "x86_64", "linux"),
+            None
+        );
     }
 }

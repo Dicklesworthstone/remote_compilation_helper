@@ -314,7 +314,8 @@ pub(crate) fn required_runtime_for_job(command: &str) -> RequiredRuntime {
 
 /// The Unix hook's toolchain precedence without clean overlays, which need the
 /// Unix transport (no overlay value exists here): an explicit command pin, then
-/// the project tree. Non-Rust jobs need no Rust toolchain.
+/// the project tree. Non-Rust jobs need no Rust toolchain. A floating channel
+/// also carries the release installed here (bd-g4ho1).
 pub(crate) async fn resolve_command_toolchain(
     command: &str,
     required_runtime: RequiredRuntime,
@@ -324,11 +325,12 @@ pub(crate) async fn resolve_command_toolchain(
     if !required_runtime.needs_rust_toolchain() {
         return Ok(None);
     }
-    match rch_common::rustup_toolchain_from_command(command) {
-        Ok(Some(name)) => Ok(crate::toolchain::parse_channel_string(&name).ok()),
-        Ok(None) => Ok(project_root.and_then(|root| crate::toolchain::detect_toolchain(root).ok())),
-        Err(_) => Ok(None),
-    }
+    let toolchain = match rch_common::rustup_toolchain_from_command(command) {
+        Ok(Some(name)) => crate::toolchain::parse_channel_string(&name).ok(),
+        Ok(None) => project_root.and_then(|root| crate::toolchain::detect_toolchain(root).ok()),
+        Err(_) => None,
+    };
+    Ok(toolchain.map(crate::toolchain::with_local_release))
 }
 
 /// What `rch diagnose` reports about the bd-2spi4 speed gate. The gate runs

@@ -25,6 +25,24 @@ pub struct ToolchainInfo {
     pub date: Option<String>,
     /// Full version string from rustc --version.
     pub full_version: String,
+    /// For a floating channel, the release of it installed on the dispatcher.
+    /// Absent for dated and numbered pins, which already name one release,
+    /// and when the dispatcher has no installation of the channel. Daemons
+    /// and hooks that predate it ignore it and keep the floating name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ExactRelease>,
+}
+
+/// One release of a floating channel (bd-g4ho1). Each worker keeps its own
+/// release of "stable", "beta" or "nightly", which can be months older than
+/// the dispatcher's, so the floating name alone does not pick a compiler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactRelease {
+    /// The rustup name that installs exactly this release, such as
+    /// "1.100.1" or "nightly-2026-12-17".
+    pub toolchain: String,
+    /// What this release's `rustc --version` prints.
+    pub rustc_version: String,
 }
 
 impl ToolchainInfo {
@@ -38,7 +56,21 @@ impl ToolchainInfo {
             channel: channel.into(),
             date,
             full_version: full_version.into(),
+            release: None,
         }
+    }
+
+    /// The dispatcher's release of this floating channel, when it is known
+    /// and safe to name on a worker. A dated or numbered pin has none.
+    pub fn exact_release(&self) -> Option<&ExactRelease> {
+        self.release.as_ref().filter(|release| {
+            self.date.is_none()
+                && matches!(self.channel.as_str(), "stable" | "beta" | "nightly")
+                && release.toolchain != self.channel
+                && valid_toolchain_argument(&release.toolchain)
+                && !release.rustc_version.is_empty()
+                && !release.rustc_version.chars().any(char::is_control)
+        })
     }
 
     /// Format for rustup run command.
@@ -355,6 +387,10 @@ fn literal_shell_word(word: &str) -> Option<Cow<'_, str>> {
 /// prepares worker-local RABS for literal Cargo commands. Preparation runs
 /// after environment prefixes, preserving the original toolchain runner and
 /// Cargo executable selection. No preparation runs on the dispatcher.
+///
+/// When a floating channel carries the dispatcher's release, the worker picks
+/// the toolchain as the command starts (see [`exact_release_toolchain_word`]).
+/// That runner is POSIX sh, so callers send it only to POSIX workers.
 pub fn wrap_command_with_toolchain(command: &str, toolchain: Option<&ToolchainInfo>) -> String {
     #[cfg(feature = "full")]
     let worker_cache = worker_cache::enabled();
@@ -386,6 +422,12 @@ fn wrap_command_with_toolchain_policy(
     {
         return command.to_owned();
     }
+    // The dispatcher's release applies only to the floating name it was
+    // resolved for, not to a different literal pin on the command.
+    let release = toolchain.and_then(|tc| {
+        tc.exact_release()
+            .filter(|_| selected.as_deref() == Some(tc.rustup_toolchain().as_str()))
+    });
     // Rustup run executes the toolchain binary directly. The + argument belongs
     // to its proxy, not to Cargo, rustc, or an authenticated direct toolchain shim.
     let command = if let Some(selector) = explicit.as_ref().and_then(|pin| pin.selector.as_ref()) {
@@ -397,6 +439,12 @@ fn wrap_command_with_toolchain_policy(
     } else {
         Cow::Borrowed(command)
     };
+    let selected = selected.map(|name| match release {
+        Some(release) => {
+            exact_release_toolchain_word(&name, release, required_component_binary(&command))
+        }
+        None => shell_escape::escape(Cow::Owned(name)).into_owned(),
+    });
     #[cfg(feature = "full")]
     let cache_runner = worker_cache
         .then(|| worker_cache::runner_for(&command))
@@ -408,21 +456,68 @@ fn wrap_command_with_toolchain_policy(
     };
     if let Some(cache_runner) = cache_runner {
         let runner = match selected {
-            Some(name) => format!(
-                "{cache_runner} rustup run {}",
-                shell_escape::escape(Cow::Owned(name))
-            ),
+            Some(word) => format!("{cache_runner} rustup run {word}"),
             None => cache_runner,
         };
         return insert_toolchain_runner(&command, &runner);
     }
     match selected {
-        Some(name) => insert_toolchain_runner(
-            &command,
-            &format!("rustup run {}", shell_escape::escape(Cow::Owned(name))),
-        ),
+        Some(word) => insert_toolchain_runner(&command, &format!("rustup run {word}")),
         None => command.into_owned(),
     }
+}
+
+/// A POSIX sh word naming the toolchain a worker runs for a floating channel
+/// (bd-g4ho1). In order of preference:
+/// 1. the worker's own release of the channel, when its rustc is the dispatcher's;
+/// 2. the dispatcher's exact release, when it is installed with `component`;
+/// 3. the worker's own release, after one stderr line naming both compilers.
+///
+/// It never installs a toolchain. Rustup's own messages are discarded so that
+/// a missing release cannot read as a failed build (`is_toolchain_failure`).
+fn exact_release_toolchain_word(
+    channel: &str,
+    release: &ExactRelease,
+    component: Option<&str>,
+) -> String {
+    let channel = shell_escape::escape(Cow::Borrowed(channel));
+    let exact = shell_escape::escape(Cow::Borrowed(release.toolchain.as_str()));
+    let expected = shell_escape::escape(Cow::Borrowed(release.rustc_version.as_str()));
+    let component = component.map_or_else(String::new, |binary| {
+        format!(
+            " && rustup run {exact} {} --version >/dev/null 2>&1",
+            shell_escape::escape(Cow::Borrowed(binary))
+        )
+    });
+    format!(
+        "\"$(export RUSTUP_AUTO_INSTALL=0; \
+rch_v=$(rustup run {channel} rustc --version 2>/dev/null); \
+if [ \"$rch_v\" = {expected} ]; then printf '%s\\n' {channel}; \
+elif rustup run {exact} rustc --version >/dev/null 2>&1 && \
+rustup run {exact} cargo --version >/dev/null 2>&1{component}; then printf '%s\\n' {exact}; \
+else printf '%s\\n' \"[RCH] warning: this worker lacks \"{exact}\" (\"{expected}\"), the local \"{channel}\"; \
+building with its own \"{channel}\": ${{rch_v:-an unknown release}}. \
+rch workers sync-toolchain installs it.\" >&2; printf '%s\\n' {channel}; fi)\""
+    )
+}
+
+/// The rustup component binary a Cargo subcommand needs beyond rustc and
+/// Cargo, as the daemon's component gate reads it: clippy, or rustfmt for
+/// `cargo fmt`.
+fn required_component_binary(command: &str) -> Option<&'static str> {
+    if matches!(
+        crate::patterns::classify_command(command).kind,
+        Some(crate::patterns::CompilationKind::CargoClippy)
+    ) {
+        return Some("cargo-clippy");
+    }
+    let mut tokens = command
+        .split_whitespace()
+        .map(|token| token.trim_matches(['\'', '"']))
+        .skip_while(|token| *token != "cargo" && !token.ends_with("/cargo"))
+        .skip(1)
+        .skip_while(|token| token.starts_with('+'));
+    (tokens.next() == Some("fmt")).then_some("rustfmt")
 }
 
 fn insert_toolchain_runner(command: &str, runner: &str) -> String {
@@ -674,6 +769,7 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "".to_string(),
+            release: None,
         };
         assert_eq!(tc.rustup_toolchain(), "nightly-2024-01-15");
     }
@@ -684,6 +780,7 @@ mod tests {
             channel: "stable".to_string(),
             date: None,
             full_version: "".to_string(),
+            release: None,
         };
         assert_eq!(tc.rustup_toolchain(), "stable");
     }
@@ -694,6 +791,7 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "".to_string(),
+            release: None,
         };
         assert_eq!(tc.to_string(), "nightly-2024-01-15");
     }
@@ -720,6 +818,7 @@ mod tests {
             channel: "nightly".to_string(),
             date: Some("2024-01-15".to_string()),
             full_version: "rustc 1.76.0-nightly (abc123 2024-01-15)".to_string(),
+            release: None,
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: ToolchainInfo = serde_json::from_str(&json).unwrap();
@@ -1144,6 +1243,7 @@ mod tests {
             channel: "beta".to_string(),
             date: Some("2024-02-01".to_string()),
             full_version: "".to_string(),
+            release: None,
         };
         assert_eq!(tc.rustup_toolchain(), "beta-2024-02-01");
     }
@@ -1154,6 +1254,7 @@ mod tests {
             channel: "1.75.0".to_string(),
             date: None,
             full_version: "rustc 1.75.0".to_string(),
+            release: None,
         };
         assert_eq!(tc.rustup_toolchain(), "1.75.0");
     }
@@ -1220,6 +1321,287 @@ mod tests {
             // Should have at most one true (custom channels have none)
             assert!(count <= 1, "Multiple channel types for: {}", channel);
         }
+    }
+
+    // === Exact release of a floating channel (bd-g4ho1) ===
+
+    const LOCAL_NIGHTLY: &str = "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)";
+    const STALE_NIGHTLY: &str = "rustc 1.100.0-nightly (1a2b3c4d5 2026-09-23)";
+
+    fn floating_nightly_with_release() -> ToolchainInfo {
+        ToolchainInfo {
+            release: Some(ExactRelease {
+                toolchain: "nightly-2026-12-17".into(),
+                rustc_version: LOCAL_NIGHTLY.into(),
+            }),
+            ..ToolchainInfo::new("nightly", None, "nightly")
+        }
+    }
+
+    #[test]
+    fn release_is_off_the_wire_when_absent_and_optional_when_read() {
+        let plain = ToolchainInfo::new("nightly", None, "nightly");
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("release"), "{json}");
+        let old: ToolchainInfo =
+            serde_json::from_str(r#"{"channel":"nightly","date":null,"full_version":"nightly"}"#)
+                .unwrap();
+        assert_eq!(old, plain);
+
+        let exact = floating_nightly_with_release();
+        let json = serde_json::to_string(&exact).unwrap();
+        assert!(
+            json.contains(r#""toolchain":"nightly-2026-12-17""#),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<ToolchainInfo>(&json).unwrap(), exact);
+    }
+
+    #[test]
+    fn exact_release_belongs_only_to_a_floating_channel() {
+        let floating = floating_nightly_with_release();
+        assert_eq!(
+            floating.exact_release().map(|r| r.toolchain.as_str()),
+            Some("nightly-2026-12-17")
+        );
+        let dated = ToolchainInfo {
+            date: Some("2026-12-12".into()),
+            ..floating.clone()
+        };
+        let numbered = ToolchainInfo {
+            channel: "1.95.0".into(),
+            ..floating.clone()
+        };
+        assert_eq!(dated.exact_release(), None);
+        assert_eq!(numbered.exact_release(), None);
+        for (toolchain, rustc_version) in [
+            ("nightly", LOCAL_NIGHTLY),
+            ("-nightly-2026-12-17", LOCAL_NIGHTLY),
+            ("nightly 2026", LOCAL_NIGHTLY),
+            ("nightly-2026-12-17", ""),
+            ("nightly-2026-12-17", "rustc 1.102.0\nrustc 1.0"),
+        ] {
+            let unusable = ToolchainInfo {
+                release: Some(ExactRelease {
+                    toolchain: toolchain.into(),
+                    rustc_version: rustc_version.into(),
+                }),
+                ..floating.clone()
+            };
+            assert_eq!(
+                unusable.exact_release(),
+                None,
+                "{toolchain:?} {rustc_version:?}"
+            );
+            assert_eq!(
+                wrap_command_with_toolchain_policy("cargo build", Some(&unusable), false),
+                "rustup run nightly cargo build"
+            );
+        }
+    }
+
+    #[test]
+    fn a_different_literal_pin_ignores_the_resolved_release() {
+        let tc = floating_nightly_with_release();
+        assert_eq!(
+            wrap_command_with_toolchain_policy("cargo +stable build", Some(&tc), false),
+            "rustup run stable cargo build"
+        );
+        assert!(
+            wrap_command_with_toolchain_policy("cargo +nightly build", Some(&tc), false)
+                .contains("nightly-2026-12-17")
+        );
+    }
+
+    #[test]
+    fn component_binary_follows_the_cargo_subcommand() {
+        assert_eq!(
+            required_component_binary("cargo clippy --workspace -- -D warnings"),
+            Some("cargo-clippy")
+        );
+        assert_eq!(
+            required_component_binary("RUSTFLAGS=-Dwarnings cargo clippy"),
+            Some("cargo-clippy")
+        );
+        assert_eq!(
+            required_component_binary("cargo fmt --check"),
+            Some("rustfmt")
+        );
+        assert_eq!(
+            required_component_binary("/usr/bin/cargo fmt --check"),
+            Some("rustfmt")
+        );
+        assert_eq!(
+            required_component_binary("cargo build --features fmt"),
+            None
+        );
+        assert_eq!(
+            required_component_binary("cargo test -p clippy_lints"),
+            None
+        );
+    }
+
+    /// Run a wrapped command under /bin/sh against a fake `rustup` that knows
+    /// "nightly" (`FAKE_NIGHTLY`) and, when `FAKE_EXACT` is set, the dated
+    /// release. Version checks fail if automatic installation is enabled.
+    #[cfg(unix)]
+    fn run_with_fake_rustup(
+        wrapped: &str,
+        env: &[(&str, &str)],
+    ) -> (String, String, tempfile::TempDir) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = dir.path().join("rustup");
+        std::fs::write(
+            &rustup,
+            r#"#!/bin/sh
+[ "$1" = run ] || exit 2
+tc=$2; prog=$3; shift 3
+if [ "$*" = --version ] && [ "${RUSTUP_AUTO_INSTALL-}" != 0 ]; then
+  echo AUTO_INSTALL_ENABLED >&2; exit 9
+fi
+case "$tc" in
+  nightly) ver=$FAKE_NIGHTLY ;;
+  nightly-2026-12-17)
+    if [ -z "${FAKE_EXACT-}" ]; then
+      echo "error: toolchain 'nightly-2026-12-17' is not installed" >&2; exit 1
+    fi
+    ver=$FAKE_EXACT ;;
+  *) echo "error: toolchain '$tc' is not installed" >&2; exit 1 ;;
+esac
+case "$prog" in
+  rustc) printf '%s\n' "$ver" ;;
+  cargo)
+    if [ "$*" = --version ]; then echo "cargo 1.0"; else printf 'RAN %s %s\n' "$tc" "$*"; fi ;;
+  cargo-clippy)
+    if [ -z "${FAKE_CLIPPY-}" ]; then
+      echo "error: 'cargo-clippy' is not installed for the toolchain '$tc'" >&2; exit 1
+    fi
+    echo clippy ;;
+  *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(wrapped)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+            dir,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_runs_its_own_channel_when_it_is_the_local_release() {
+        let wrapped = wrap_command_with_toolchain_policy(
+            "cargo build",
+            Some(&floating_nightly_with_release()),
+            false,
+        );
+        let (stdout, stderr, _dir) = run_with_fake_rustup(
+            &wrapped,
+            &[
+                ("FAKE_NIGHTLY", LOCAL_NIGHTLY),
+                ("FAKE_EXACT", LOCAL_NIGHTLY),
+            ],
+        );
+        assert_eq!(stdout, "RAN nightly build\n");
+        assert_eq!(stderr, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_runs_the_installed_exact_release_over_its_stale_channel() {
+        let wrapped = wrap_command_with_toolchain_policy(
+            "cargo build",
+            Some(&floating_nightly_with_release()),
+            false,
+        );
+        let (stdout, stderr, _dir) = run_with_fake_rustup(
+            &wrapped,
+            &[
+                ("FAKE_NIGHTLY", STALE_NIGHTLY),
+                ("FAKE_EXACT", LOCAL_NIGHTLY),
+            ],
+        );
+        assert_eq!(stdout, "RAN nightly-2026-12-17 build\n");
+        assert_eq!(stderr, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_without_the_release_builds_on_its_channel_and_names_both() {
+        let wrapped = wrap_command_with_toolchain_policy(
+            "cargo build",
+            Some(&floating_nightly_with_release()),
+            false,
+        );
+        let (stdout, stderr, _dir) =
+            run_with_fake_rustup(&wrapped, &[("FAKE_NIGHTLY", STALE_NIGHTLY)]);
+        assert_eq!(stdout, "RAN nightly build\n");
+        assert_eq!(
+            stderr,
+            format!(
+                "[RCH] warning: this worker lacks nightly-2026-12-17 ({LOCAL_NIGHTLY}), the local \
+nightly; building with its own nightly: {STALE_NIGHTLY}. rch workers sync-toolchain installs it.\n"
+            )
+        );
+        // Rustup's own "error: toolchain ... is not installed" stays out of
+        // the log: the hook would read it as a worker without a toolchain.
+        assert!(!stderr.contains("error:"), "{stderr}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_release_without_the_commands_component_is_not_used() {
+        let tc = floating_nightly_with_release();
+        let wrapped =
+            wrap_command_with_toolchain_policy("cargo clippy -- -D warnings", Some(&tc), false);
+        let env = [
+            ("FAKE_NIGHTLY", STALE_NIGHTLY),
+            ("FAKE_EXACT", LOCAL_NIGHTLY),
+        ];
+        let (stdout, stderr, _dir) = run_with_fake_rustup(&wrapped, &env);
+        assert_eq!(stdout, "RAN nightly clippy -- -D warnings\n");
+        assert!(
+            stderr.starts_with("[RCH] warning: this worker lacks"),
+            "{stderr}"
+        );
+
+        let with_clippy = [env[0], env[1], ("FAKE_CLIPPY", "1")];
+        let (stdout, stderr, _dir) = run_with_fake_rustup(&wrapped, &with_clippy);
+        assert_eq!(stdout, "RAN nightly-2026-12-17 clippy -- -D warnings\n");
+        assert_eq!(stderr, "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_text_is_compared_literally_never_run() {
+        let hostile = "rustc 1.0 ('$(touch pwned)' `touch pwned2` \"x\")";
+        let tc = ToolchainInfo {
+            release: Some(ExactRelease {
+                toolchain: "nightly-2026-12-17".into(),
+                rustc_version: hostile.into(),
+            }),
+            ..ToolchainInfo::new("nightly", None, "nightly")
+        };
+        let wrapped = wrap_command_with_toolchain_policy("cargo build", Some(&tc), false);
+        let (stdout, stderr, dir) = run_with_fake_rustup(&wrapped, &[("FAKE_NIGHTLY", hostile)]);
+        assert_eq!(stdout, "RAN nightly build\n");
+        assert_eq!(stderr, "");
+        assert!(!dir.path().join("pwned").exists());
+        assert!(!dir.path().join("pwned2").exists());
     }
 
     // === Color wrapping tests ===

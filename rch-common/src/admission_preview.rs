@@ -264,6 +264,7 @@ mod tests {
                 channel: "nightly".into(),
                 date: None,
                 full_version: "nightly".into(),
+                release: None,
             }),
             required_runtime: RequiredRuntime::Rust,
             job_mode: true,

@@ -32,7 +32,6 @@ use crate::workers::{
     is_definitive_failure,
 };
 use rand::RngExt;
-#[cfg(test)]
 use rch_common::WorkerCapabilities;
 use rch_common::timing::{MAX_CONTROL_TIMEOUT, scale_duration};
 use rch_common::types::CircuitSelectionPermit;
@@ -1320,6 +1319,31 @@ impl WorkerSelector {
                 if eligible.is_empty() {
                     std::mem::swap(&mut eligible, &mut deferred);
                 }
+            }
+        }
+
+        // A floating channel can carry the dispatcher's exact release
+        // (bd-g4ho1). Workers whose inventory lists it run the same compiler,
+        // so try them first; the rest stay admitted behind them, so a build
+        // never waits for the release (the worker then says it fell back).
+        if let Some(release) = request
+            .toolchain
+            .as_ref()
+            .and_then(rch_common::ToolchainInfo::exact_release)
+        {
+            let mut lacking = Vec::new();
+            for candidate in std::mem::take(&mut eligible) {
+                if lists_rustup_toolchain(&candidate.0.capabilities().await, &release.toolchain) {
+                    eligible.push(candidate);
+                } else {
+                    lacking.push(candidate);
+                }
+            }
+            if eligible.is_empty() {
+                eligible = lacking;
+            } else {
+                lacking.append(&mut deferred);
+                deferred = lacking;
             }
         }
 
@@ -5287,6 +5311,16 @@ where
     }
 }
 
+/// Whether the worker's rustup inventory lists `toolchain`, with or without
+/// the host triple rustup appends ("nightly-2026-12-17-x86_64-...").
+fn lists_rustup_toolchain(capabilities: &WorkerCapabilities, toolchain: &str) -> bool {
+    capabilities.rustup_toolchains.iter().any(|installed| {
+        installed
+            .strip_prefix(toolchain)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+    })
+}
+
 async fn probe_worker_toolchain(
     worker_config: rch_common::WorkerConfig,
     toolchain_name: &str,
@@ -8213,6 +8247,97 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         assert_eq!(worker.used_slots(), 0);
     }
 
+    /// bd-g4ho1: a floating channel's exact release moves selection to the
+    /// workers whose inventory lists it, and never makes a build wait for one.
+    #[tokio::test]
+    async fn floating_channel_prefers_workers_listing_its_exact_release() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        for (id, speed, release) in [
+            ("stale-fast", 95.0, None),
+            (
+                "exact-slow",
+                20.0,
+                Some("nightly-2026-12-17-x86_64-unknown-linux-gnu"),
+            ),
+        ] {
+            let worker = make_worker(id, 4, speed);
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    rustc_version: Some("rustc 1.100.0-nightly (worker default)".into()),
+                    rustup_toolchains: std::iter::once("nightly-x86_64-unknown-linux-gnu")
+                        .chain(release)
+                        .map(str::to_owned)
+                        .collect(),
+                    ..Default::default()
+                })
+                .await;
+            pool.add_worker_state(worker).await;
+        }
+        let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+        // Published capabilities revoke toolchain verdicts, so record the
+        // channel's preflight only after the fixture's last capability write.
+        for worker in pool.all_workers().await {
+            worker
+                .record_toolchain_preflight("nightly".into(), true, None)
+                .await;
+        }
+        async fn selected(
+            selector: &WorkerSelector,
+            pool: &WorkerPool,
+            request: &SelectionRequest,
+        ) -> String {
+            let result = selector.select(pool, request).await;
+            let Some(worker) = result.worker else {
+                panic!("no worker admitted: {:?}", result.reason);
+            };
+            worker.config.read().await.id.as_str().to_string()
+        }
+
+        let mut request = pinned_component_request("floating-project", "cargo build");
+        request.toolchain = Some(ToolchainInfo::new("nightly", None, "nightly"));
+        assert_eq!(
+            selected(&selector, &pool, &request).await,
+            "stale-fast",
+            "without a release the faster worker wins"
+        );
+        let mut exact = request.toolchain.clone().unwrap();
+        exact.release = Some(rch_common::ExactRelease {
+            toolchain: "nightly-2026-12-17".into(),
+            rustc_version: "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)".into(),
+        });
+        request.toolchain = Some(exact.clone());
+        assert_eq!(selected(&selector, &pool, &request).await, "exact-slow");
+
+        // A release no worker lists, or a busy worker that lists it, leaves
+        // the build on the floating channel rather than waiting.
+        let mut unlisted = exact.clone();
+        unlisted.release.as_mut().unwrap().toolchain = "nightly-2026-12-18".into();
+        request.toolchain = Some(unlisted);
+        assert_eq!(selected(&selector, &pool, &request).await, "stale-fast");
+        request.toolchain = Some(exact);
+        let busy = pool.get(&WorkerId::new("exact-slow")).await.unwrap();
+        assert!(busy.reserve_slots(4).await);
+        assert_eq!(selected(&selector, &pool, &request).await, "stale-fast");
+        busy.release_slots(4).await;
+    }
+
+    #[test]
+    fn inventory_match_needs_the_whole_toolchain_name() {
+        let capabilities = WorkerCapabilities {
+            rustup_toolchains: vec![
+                "1.100.10-x86_64-unknown-linux-gnu".into(),
+                "nightly-2026-12-17-x86_64-unknown-linux-gnu".into(),
+                "1.95.0".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(lists_rustup_toolchain(&capabilities, "nightly-2026-12-17"));
+        assert!(lists_rustup_toolchain(&capabilities, "1.95.0"));
+        assert!(!lists_rustup_toolchain(&capabilities, "1.100.1"));
+        assert!(!lists_rustup_toolchain(&capabilities, "nightly-2026-12-1"));
+    }
+
     fn pinned_component_request(project: &str, command: &str) -> SelectionRequest {
         SelectionRequest {
             source_topology: None,
@@ -8229,6 +8354,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 channel: "nightly".to_string(),
                 date: Some("2026-07-05".to_string()),
                 full_version: "nightly-2026-07-05".to_string(),
+                release: None,
             }),
             required_runtime: RequiredRuntime::Rust,
             classification_duration_us: None,
@@ -9090,6 +9216,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 channel: "nightly".to_string(),
                 date: None,
                 full_version: "rustc 1.97.0-nightly (fixture 2026-05-16)".to_string(),
+                release: None,
             }),
             required_runtime: RequiredRuntime::Rust,
             classification_duration_us: Some(42),
@@ -13156,6 +13283,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 channel: "nightly".to_string(),
                 date: Some("2026-04-30".to_string()),
                 full_version: "nightly-2026-04-30".to_string(),
+                release: None,
             }),
             required_runtime: RequiredRuntime::Rust,
             classification_duration_us: None,
@@ -13226,6 +13354,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 channel: "nightly".to_string(),
                 date: Some("2026-04-30".to_string()),
                 full_version: "nightly-2026-04-30".to_string(),
+                release: None,
             }),
             required_runtime: RequiredRuntime::Rust,
             classification_duration_us: None,
@@ -15076,6 +15205,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             channel: "stable".to_string(),
             date: None,
             full_version: "rustc 1.88.0".to_string(),
+            release: None,
         });
         let busy = pool.get(&WorkerId::new("busy-rust")).await.unwrap();
         let mut capabilities = busy.capabilities().await;

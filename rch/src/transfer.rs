@@ -4725,10 +4725,11 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     ) -> String {
         let root = self.remote_path();
         let env = self.build_remote_env_plan(&root);
+        let toolchain = self.toolchain_for_worker(toolchain);
         let command = format!(
             "{}{}",
             env.env_prefix.prefix,
-            wrap_command_with_toolchain(query, toolchain)
+            wrap_command_with_toolchain(query, toolchain.as_deref())
         );
         self.output_probe_script(&command)
     }
@@ -7487,6 +7488,24 @@ exit \"$__rch_disk_status\"; }}"
         self.build_remote_command_with_preparation(command, toolchain, true)
     }
 
+    /// The runner that picks a floating channel's exact release on the worker
+    /// (bd-g4ho1) is POSIX sh. A Windows worker keeps the floating name.
+    fn toolchain_for_worker<'a>(
+        &self,
+        toolchain: Option<&'a ToolchainInfo>,
+    ) -> Option<Cow<'a, ToolchainInfo>> {
+        toolchain.map(|tc| {
+            if tc.release.is_some() && self.worker_platform.is_windows() {
+                Cow::Owned(ToolchainInfo {
+                    release: None,
+                    ..tc.clone()
+                })
+            } else {
+                Cow::Borrowed(tc)
+            }
+        })
+    }
+
     fn build_remote_command_with_preparation(
         &self,
         command: &str,
@@ -7495,7 +7514,8 @@ exit \"$__rch_disk_status\"; }}"
     ) -> String {
         let remote_path = self.remote_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
-        let toolchain_command = wrap_command_with_toolchain(command, toolchain);
+        let toolchain = self.toolchain_for_worker(toolchain);
+        let toolchain_command = wrap_command_with_toolchain(command, toolchain.as_deref());
         let preparation_uses_script_descriptor = prepare_dependencies
             && self.dependency_runtime().is_some()
             && toolchain_command.len() > 64 * 1024;
@@ -14639,6 +14659,35 @@ esac
         )
         .with_worker_platform(WorkerPlatform::Windows);
         assert_eq!(win.remote_path(), "C:/rch/myproject/abc123");
+    }
+
+    #[test]
+    fn exact_release_runner_reaches_posix_workers_only() {
+        let toolchain = ToolchainInfo {
+            release: Some(rch_common::ExactRelease {
+                toolchain: "nightly-2026-12-17".to_string(),
+                rustc_version: "rustc 1.102.0-nightly (09a4ad6b6 2026-12-16)".to_string(),
+            }),
+            ..ToolchainInfo::new("nightly", None, "nightly")
+        };
+        let pipeline = || {
+            TransferPipeline::new(
+                PathBuf::from("/p"),
+                "p".to_string(),
+                "abc".to_string(),
+                TransferConfig::default(),
+            )
+        };
+        let posix = pipeline().build_remote_command("cargo build", Some(&toolchain));
+        assert!(posix.contains("nightly-2026-12-17"), "{posix}");
+        let windows = pipeline()
+            .with_worker_platform(WorkerPlatform::Windows)
+            .build_remote_command("cargo build", Some(&toolchain));
+        assert!(
+            windows.contains("rustup run nightly cargo build"),
+            "{windows}"
+        );
+        assert!(!windows.contains("nightly-2026-12-17"), "{windows}");
     }
 
     #[test]

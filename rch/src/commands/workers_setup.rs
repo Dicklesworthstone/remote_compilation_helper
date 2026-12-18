@@ -47,6 +47,13 @@ pub async fn workers_sync_toolchain(
             style.muted("→"),
             style.highlight(&toolchain.channel)
         );
+        if let Some(release) = &toolchain.release {
+            println!(
+                "  {} Exact release (non-Windows workers): {}",
+                style.muted("→"),
+                style.highlight(release)
+            );
+        }
         println!(
             "  {} Required components: {}",
             style.muted("→"),
@@ -83,6 +90,7 @@ pub async fn workers_sync_toolchain(
             "workers sync-toolchain",
             serde_json::json!({
                 "toolchain": toolchain.channel,
+                "release": toolchain.release,
                 "components": toolchain.components,
                 "targets": toolchain.targets,
                 "dry_run": dry_run,
@@ -164,6 +172,13 @@ pub async fn workers_setup(
                 style.highlight(&tc.channel),
                 tc.components.join(", ")
             );
+            if let Some(release) = &tc.release {
+                println!(
+                    "  {} Exact release (non-Windows workers): {}",
+                    style.muted("→"),
+                    style.highlight(release)
+                );
+            }
             if !tc.targets.is_empty() {
                 println!(
                     "  {} Required targets: {}",
@@ -223,6 +238,7 @@ pub async fn workers_setup(
             "workers setup",
             serde_json::json!({
                 "toolchain": toolchain.as_ref().map(|tc| tc.channel.as_str()),
+                "release": toolchain.as_ref().and_then(|tc| tc.release.as_deref()),
                 "components": toolchain.as_ref().map(|tc| tc.components.as_slice()).unwrap_or(&[]),
                 "targets": toolchain.as_ref().map(|tc| tc.targets.as_slice()).unwrap_or(&[]),
                 "dry_run": dry_run,
@@ -396,61 +412,42 @@ async fn setup_single_worker(
             let _ = std::io::stdout().flush();
         }
 
-        if dry_run {
-            // Check the compiler AND all required components/targets without installing.
-            match check_remote_toolchain(worker, tc).await {
-                Ok(true) => {
-                    if !ctx.is_json() {
-                        println!("{}", style.muted("already installed"));
-                    }
-                    result.toolchain_synced = true;
-                }
-                Ok(false) => {
-                    if !ctx.is_json() {
-                        println!("{}", style.muted("would install"));
-                    }
-                }
-                Err(e) => {
-                    result.success = false;
-                    result.errors.push(format!("Toolchain check: {}", e));
-                    if !ctx.is_json() {
-                        println!("{} ({})", style.warning("check failed"), e);
-                    }
+        // Check the compiler AND all required components/targets, for the
+        // channel and its exact release; install what is missing unless dry.
+        match ensure_remote_toolchains(worker, tc, dry_run, |_| {}).await {
+            Ok(missing) if missing.is_empty() => {
+                result.toolchain_synced = true;
+                if !ctx.is_json() {
+                    println!("{}", style.muted("already installed"));
                 }
             }
-        } else {
-            // Check and install
-            match check_remote_toolchain(worker, tc).await {
-                Ok(true) => {
-                    result.toolchain_synced = true;
-                    if !ctx.is_json() {
-                        println!("{}", style.muted("already installed"));
-                    }
+            Ok(missing) if dry_run => {
+                if !ctx.is_json() {
+                    println!(
+                        "{}",
+                        style.muted(&format!("would install {}", missing.join(", ")))
+                    );
                 }
-                Ok(false) => {
-                    // Install
-                    match install_remote_toolchain(worker, tc).await {
-                        Ok(()) => {
-                            result.toolchain_synced = true;
-                            if !ctx.is_json() {
-                                println!("{}", style.success("installed"));
-                            }
-                        }
-                        Err(e) => {
-                            result.success = false;
-                            result.errors.push(format!("Toolchain install: {}", e));
-                            if !ctx.is_json() {
-                                println!("{} ({})", style.error("FAILED"), e);
-                            }
-                        }
-                    }
+            }
+            Ok(installed) => {
+                result.toolchain_synced = true;
+                if !ctx.is_json() {
+                    println!(
+                        "{}",
+                        style.success(&format!("installed {}", installed.join(", ")))
+                    );
                 }
-                Err(e) => {
-                    result.success = false;
-                    result.errors.push(format!("Toolchain check: {}", e));
-                    if !ctx.is_json() {
-                        println!("{} ({})", style.error("FAILED"), e);
-                    }
+            }
+            Err(e) => {
+                result.success = false;
+                result.errors.push(format!("{e:#}"));
+                if !ctx.is_json() {
+                    let failed = if dry_run {
+                        style.warning("check failed")
+                    } else {
+                        style.error("FAILED")
+                    };
+                    println!("{} ({:#})", failed, e);
                 }
             }
         }
@@ -1358,6 +1355,66 @@ struct ProjectToolchain {
     channel: String,
     components: Vec<String>,
     targets: Vec<String>,
+    /// bd-g4ho1: the exact release this machine's floating `channel` names
+    /// (`nightly-2026-12-17`, `1.100.1`). Remote builds prefer it, so setup
+    /// installs it beside the channel; admission still checks the channel.
+    release: Option<String>,
+}
+
+impl ProjectToolchain {
+    /// The toolchains a POSIX worker needs: the channel, then its exact
+    /// release with the same components and targets. Windows workers keep the
+    /// channel alone, since their builds always run it.
+    fn install_plans(&self, worker: &WorkerConfig) -> Vec<Self> {
+        let windows = rch_common::declared_os(&worker.tags).as_deref() == Some("windows");
+        let release = self
+            .release
+            .iter()
+            .filter(|_| !windows)
+            .map(|release| Self {
+                channel: release.clone(),
+                release: None,
+                ..self.clone()
+            });
+        std::iter::once(Self {
+            release: None,
+            ..self.clone()
+        })
+        .chain(release)
+        .collect()
+    }
+}
+
+/// Check every toolchain `plan` needs on `worker` and install the missing
+/// ones (none on a dry run). Returns the names that were, or would be,
+/// installed.
+async fn ensure_remote_toolchains(
+    worker: &WorkerConfig,
+    plan: &ProjectToolchain,
+    dry_run: bool,
+    installing: impl Fn(&str),
+) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for toolchain in plan.install_plans(worker) {
+        if !check_remote_toolchain(worker, &toolchain)
+            .await
+            .context("Toolchain check")?
+        {
+            missing.push(toolchain);
+        }
+    }
+    if !dry_run {
+        for toolchain in &missing {
+            installing(&toolchain.channel);
+            install_remote_toolchain(worker, toolchain)
+                .await
+                .context("Toolchain install")?;
+        }
+    }
+    Ok(missing
+        .into_iter()
+        .map(|toolchain| toolchain.channel)
+        .collect())
 }
 
 fn normalize_toolchain_channel(channel: &str) -> Result<String> {
@@ -1377,6 +1434,11 @@ fn project_toolchain_for_root(root: &Path) -> Result<ProjectToolchain> {
     let info = crate::toolchain::detect_toolchain(root)
         .with_context(|| format!("Failed to resolve Rust toolchain in {}", root.display()))?;
     let channel = normalize_toolchain_channel(&info.rustup_toolchain())?;
+    // Builds send the same release (bd-g4ho1), so the two stay in step.
+    let release = crate::toolchain::with_local_release(info)
+        .exact_release()
+        .map(|release| normalize_toolchain_channel(&release.toolchain))
+        .transpose()?;
     let mut components = crate::toolchain::detect_declared_components(root);
     // Preserve RCH's existing rust-src requirement, including on workers whose
     // compiler was already installed before setup (GitHub #67).
@@ -1394,6 +1456,7 @@ fn project_toolchain_for_root(root: &Path) -> Result<ProjectToolchain> {
         components,
         targets: crate::toolchain::detect_declared_targets(root)
             .context("Failed to read project Rust target requirements")?,
+        release,
     })
 }
 
@@ -1512,84 +1575,78 @@ async fn sync_toolchain_to_worker(
     } else {
         None
     };
+    let release = toolchain
+        .install_plans(worker)
+        .into_iter()
+        .nth(1)
+        .map(|plan| plan.channel);
 
     // A runnable compiler without its required components/targets is not ready.
-    match check_remote_toolchain(worker, toolchain).await {
-        Ok(true) => {
+    let result = ensure_remote_toolchains(worker, toolchain, dry_run, |name| {
+        if let Some(s) = &spinner {
+            s.set_message(&format!("{}: Installing {}...", worker_id, name));
+        }
+    })
+    .await;
+    match result {
+        Ok(missing) if missing.is_empty() => {
             if let Some(s) = spinner {
                 s.finish_success(&format!("{}: Already installed", worker_id));
             }
-            return ToolchainSyncResult {
+            ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: true,
                 already_installed: true,
                 installed_toolchain: Some(toolchain.channel.clone()),
+                release,
                 error: None,
-            };
+            }
         }
-        Ok(false) => {
-            // Need to install - update spinner message
-            if let Some(ref s) = spinner {
-                s.set_message(&format!(
-                    "{}: Installing {}...",
-                    worker_id, toolchain.channel
+        Ok(missing) if dry_run => {
+            if let Some(s) = spinner {
+                s.finish_warning(&format!(
+                    "{}: Would install {}",
+                    worker_id,
+                    missing.join(", ")
                 ));
             }
-        }
-        Err(e) => {
-            if let Some(s) = spinner {
-                s.finish_error(&format!("{}: {}", worker_id, e));
-            }
-            return ToolchainSyncResult {
+            ToolchainSyncResult {
                 worker_id: worker_id.clone(),
-                success: false,
+                success: true,
                 already_installed: false,
                 installed_toolchain: None,
-                error: Some(e.to_string()),
-            };
+                release,
+                error: None,
+            }
         }
-    }
-
-    if dry_run {
-        if let Some(s) = spinner {
-            s.finish_warning(&format!(
-                "{}: Would install {}",
-                worker_id, toolchain.channel
-            ));
-        }
-        return ToolchainSyncResult {
-            worker_id: worker_id.clone(),
-            success: true,
-            already_installed: false,
-            installed_toolchain: None,
-            error: None,
-        };
-    }
-
-    // Install the toolchain
-    match install_remote_toolchain(worker, toolchain).await {
-        Ok(()) => {
+        Ok(installed) => {
             if let Some(s) = spinner {
-                s.finish_success(&format!("{}: Installed {}", worker_id, toolchain.channel));
+                s.finish_success(&format!(
+                    "{}: Installed {}",
+                    worker_id,
+                    installed.join(", ")
+                ));
             }
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: true,
                 already_installed: false,
                 installed_toolchain: Some(toolchain.channel.clone()),
+                release,
                 error: None,
             }
         }
         Err(e) => {
             if let Some(s) = spinner {
-                s.finish_error(&format!("{}: {}", worker_id, e));
+                s.finish_error(&format!("{}: {:#}", worker_id, e));
             }
             ToolchainSyncResult {
                 worker_id: worker_id.clone(),
                 success: false,
                 already_installed: false,
                 installed_toolchain: None,
-                error: Some(e.to_string()),
+                release,
+                error: Some(format!("{e:#}")),
             }
         }
     }
@@ -1676,6 +1733,9 @@ struct ToolchainSyncResult {
     already_installed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     installed_toolchain: Option<String>,
+    /// The exact release ensured beside the channel (bd-g4ho1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -2169,6 +2229,15 @@ mod tests {
                 .rustup_toolchain(),
             "setup must use the same channel resolution as builds, including ambient overrides"
         );
+        assert_eq!(
+            plan.release,
+            crate::toolchain::with_local_release(
+                crate::toolchain::detect_toolchain(&child).unwrap()
+            )
+            .exact_release()
+            .map(|release| release.toolchain.clone()),
+            "setup installs the exact release that builds send"
+        );
         fs::write(child.join("rust-toolchain"), "stable\n").unwrap();
         let nearer = project_toolchain_for_root(&child).unwrap();
         assert_eq!(
@@ -2184,12 +2253,62 @@ mod tests {
         assert!(normalize_toolchain_channel("").is_err());
     }
 
+    /// bd-g4ho1: setup keeps the channel (admission checks it) and adds the
+    /// exact release with the same components and targets, except on Windows
+    /// workers, whose builds never use the release.
+    #[test]
+    fn install_plans_add_the_exact_release_beside_the_channel() {
+        let worker = |tags: &[&str]| WorkerConfig {
+            id: rch_common::WorkerId::new("w"),
+            host: "h".into(),
+            user: "u".into(),
+            identity_file: "~/.ssh/id".into(),
+            total_slots: 4,
+            priority: 100,
+            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            tools: Vec::new(),
+            remote_base: None,
+        };
+        let plan = ProjectToolchain {
+            channel: "nightly".into(),
+            components: vec!["clippy".into(), "rust-src".into()],
+            targets: vec!["wasm32-wasip1".into()],
+            release: Some("nightly-2026-12-17".into()),
+        };
+        let names = |plans: Vec<ProjectToolchain>| {
+            plans
+                .into_iter()
+                .map(|plan| {
+                    assert_eq!(plan.components, ["clippy", "rust-src"]);
+                    assert_eq!(plan.targets, ["wasm32-wasip1"]);
+                    assert_eq!(plan.release, None);
+                    plan.channel
+                })
+                .collect::<Vec<_>>()
+        };
+        let linux = worker(&[]);
+        assert_eq!(
+            names(plan.install_plans(&linux)),
+            ["nightly", "nightly-2026-12-17"]
+        );
+        let darwin = worker(&[rch_common::os_tag("darwin").as_str()]);
+        assert_eq!(names(plan.install_plans(&darwin)).len(), 2);
+        let windows = worker(&[rch_common::os_tag("windows").as_str()]);
+        assert_eq!(names(plan.install_plans(&windows)), ["nightly"]);
+        let pinned = ProjectToolchain {
+            release: None,
+            ..plan
+        };
+        assert_eq!(names(pinned.install_plans(&linux)), ["nightly"]);
+    }
+
     #[test]
     fn remote_toolchain_commands_escape_channel_values() {
         let plan = ProjectToolchain {
             channel: "-nightly".to_string(),
             components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
             targets: Vec::new(),
+            release: None,
         };
         let check = check_toolchain_command(&plan);
         assert!(check.contains("rustup run -- '-nightly' rustc -vV"));
@@ -2212,6 +2331,7 @@ mod tests {
             channel: "nightly".into(),
             components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
             targets: Vec::new(),
+            release: None,
         };
         let header = "RCH_TOOLCHAIN_FOUND\nrustc 1.99.0\nhost: x86_64-unknown-linux-gnu\nRCH_TOOLCHAIN_COMPONENTS\n";
         for (inventory, expected) in [
@@ -2260,6 +2380,7 @@ mod tests {
             channel: "nightly-2026-08-31".into(),
             components: vec!["rust-src".into()],
             targets: vec!["aarch64-unknown-linux-musl".into(), "wasm32-wasip1".into()],
+            release: None,
         };
         // Component inventory entries cannot masquerade as installed targets.
         let header = "RCH_TOOLCHAIN_FOUND\nrustc 1.99.0\nhost: x86_64-unknown-linux-gnu\nRCH_TOOLCHAIN_COMPONENTS\nrust-src\naarch64-unknown-linux-musl\nwasm32-wasip1\n";
@@ -2327,6 +2448,7 @@ mod tests {
             channel: channel.into(),
             components: vec!["clippy".into(), "rust-src".into(), "rustfmt".into()],
             targets: vec!["wasm32-wasip1".into()],
+            release: None,
         };
         let script = format!("{fake}{}", check_toolchain_command(&required));
         for (present, list_exit, target_exit, expected_exit) in [
@@ -2361,6 +2483,7 @@ mod tests {
             channel: "nightly-2026-08-31".into(),
             components: vec!["rust-src".into()],
             targets: vec!["aarch64-unknown-linux-musl".into(), "wasm32-wasip1".into()],
+            release: None,
         };
         let fake = r#"rustup() {
     case "$1" in
@@ -2453,6 +2576,7 @@ mod tests {
                 "literal' $name; `echo no`".into(),
             ],
             targets: vec!["wasm32-wasip1".into(), "literal' $name; `echo no`".into()],
+            release: None,
         };
         let fake = r#"rustup() { printf '%s\0' "$@"; return "$RCH_TEST_EXIT"; }; "#;
         let script = format!("{fake}{}", install_toolchain_command(&plan));

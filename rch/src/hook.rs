@@ -1099,6 +1099,7 @@ fn rustup_toolchain_from_command_tokens(
 /// explicit command pin outranks the selected source tree, which in turn
 /// outranks the ambient worktree. An opaque command is not evidence that the
 /// ambient toolchain will run, and non-Rust jobs need no Rust preflight.
+/// A floating channel also carries the release installed here (bd-g4ho1).
 pub(crate) async fn resolve_command_toolchain(
     command: &str,
     required_runtime: RequiredRuntime,
@@ -1108,14 +1109,15 @@ pub(crate) async fn resolve_command_toolchain(
     if !required_runtime.needs_rust_toolchain() {
         return Ok(None);
     }
-    match rch_common::rustup_toolchain_from_command(command) {
-        Ok(Some(name)) => Ok(parse_channel_string(&name).ok()),
+    let toolchain = match rch_common::rustup_toolchain_from_command(command) {
+        Ok(Some(name)) => parse_channel_string(&name).ok(),
         Ok(None) => match clean_overlay {
-            Some(spec) => detect_clean_overlay_toolchain(&spec.repository_root, spec).await,
-            None => Ok(project_root.and_then(|root| detect_toolchain(root).ok())),
+            Some(spec) => detect_clean_overlay_toolchain(&spec.repository_root, spec).await?,
+            None => project_root.and_then(|root| detect_toolchain(root).ok()),
         },
-        Err(_) => Ok(None),
-    }
+        Err(_) => None,
+    };
+    Ok(toolchain.map(crate::toolchain::with_local_release))
 }
 
 /// rchd's select-worker refusal while a restart holds admission closed.
