@@ -8,7 +8,8 @@ use rch_common::job_identity::{DurableJobLease, default_job_lease_directory};
 use rch_common::process_identity::OwnerPresence;
 use serde_json::{Value, json};
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Debug, Subcommand)]
 pub enum JobsAction {

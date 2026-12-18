@@ -121,18 +121,19 @@ pub fn recover_after_lineage_failure(
         if row.state != "installed" {
             continue; // already recovered in an earlier sweep
         }
-        let os_string: std::ffi::OsString =
-            std::os::unix::ffi::OsStringExt::from_vec(row.installed_path.clone());
-        let path: PathBuf = PathBuf::from(os_string);
-        let outcome = match std::fs::metadata(&path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Already gone: bookkeep, never error.
-                Ok(true)
-            }
-            Err(_) => Err(()),
-            Ok(_) => match recompute_file_digest(&path) {
-                Ok(current) if current == row.object => fs_remove(&path),
-                _ => Err(()),
+        let outcome = match journaled_path(&row.installed_path) {
+            // A path this platform cannot rebuild exactly cannot be verified.
+            None => Err(()),
+            Some(path) => match std::fs::metadata(&path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Already gone: bookkeep, never error.
+                    Ok(true)
+                }
+                Err(_) => Err(()),
+                Ok(_) => match recompute_file_digest(&path) {
+                    Ok(current) if current == row.object => fs_remove(&path),
+                    _ => Err(()),
+                },
             },
         };
         match outcome {
@@ -158,6 +159,21 @@ pub fn recover_after_lineage_failure(
         }
     }
     Ok(summary)
+}
+
+/// Rebuild a path from the bytes [`record_installed_output`] journaled.
+/// Unix paths are arbitrary bytes, so every journaled path comes back exactly.
+#[cfg(unix)]
+fn journaled_path(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+}
+
+/// Elsewhere only UTF-8 journal bytes are rebuilt. Any other bytes yield
+/// `None`, and recovery marks the row dirty instead of guessing a path.
+#[cfg(not(unix))]
+fn journaled_path(bytes: &[u8]) -> Option<PathBuf> {
+    std::str::from_utf8(bytes).ok().map(PathBuf::from)
 }
 
 fn fs_remove(path: &std::path::Path) -> Result<bool, ()> {
@@ -494,5 +510,28 @@ mod tests {
             }
         );
         std::fs::remove_dir_all(missing.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m019_non_utf8_install_paths_are_recovered_exactly() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut store = fixture();
+        let dir = unique_tmp("non-utf8");
+        let (_, pin_key, utf8_path) =
+            pin_with_installing_dependent(&mut store, &dir, "out.rmeta", b"installed-bytes");
+        let raw = dir.join(std::ffi::OsStr::from_bytes(b"lib\xffcrate.rlib"));
+        std::fs::write(&raw, b"raw-name-bytes").unwrap();
+        record_installed_output(&mut store, &pin_key, "worker-b", AttemptId(31), &raw, 8).unwrap();
+
+        assert_eq!(
+            recover_after_lineage_failure(&mut store, std::slice::from_ref(&pin_key)).unwrap(),
+            RecoverySummary {
+                removed: 2,
+                marked_dirty: 0
+            }
+        );
+        assert!(!utf8_path.exists() && !raw.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

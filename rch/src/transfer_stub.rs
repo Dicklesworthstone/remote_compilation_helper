@@ -6,6 +6,66 @@
 //! Unix dependencies.
 
 use std::path::Path;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+/// The remote worker's OS family, derived exactly as the Unix transfer module
+/// does from the worker's declared `os`. CLI commands that inspect or refuse
+/// Windows workers need it on every client platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkerPlatform {
+    #[default]
+    Posix,
+    Windows,
+}
+
+impl WorkerPlatform {
+    #[must_use]
+    pub fn from_worker(worker: &rch_common::WorkerConfig) -> Self {
+        match rch_common::declared_os(&worker.tags).as_deref() {
+            Some("windows") => Self::Windows,
+            _ => Self::Posix,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_windows(self) -> bool {
+        matches!(self, Self::Windows)
+    }
+}
+
+pub(crate) use rch_common::gc_roots::WINDOWS_REMOTE_BASE as WINDOWS_DEFAULT_REMOTE_BASE;
+
+/// The Unix transfer module's bounded reader. `rch update` probes an installed
+/// binary's version with it on every platform.
+pub(crate) async fn read_bounded_output_stream<R>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::new();
+    let mut chunk = vec![0_u8; 16 * 1024];
+    loop {
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(output);
+        }
+        let next_len = output.len().checked_add(read).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "command output size overflow",
+            )
+        })?;
+        if next_len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("command output exceeded {max_bytes} bytes"),
+            ));
+        }
+        output.extend_from_slice(&chunk[..read]);
+    }
+}
 
 /// Parse a `.rchignore` file into a list of exclude patterns.
 ///

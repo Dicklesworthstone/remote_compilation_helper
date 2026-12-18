@@ -28,6 +28,12 @@ pub(crate) use command_parsing::{
     role_requires_remote,
 };
 
+// The Unix hook's exit-code contract (hook.rs). `rch` lists these codes on
+// every platform, and a Unix test pins their values.
+pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
+pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
+pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+
 /// Install the fail-open hook-mode panic handler.
 ///
 /// On Unix this prevents a panic in classify/serde/cache from surfacing as a
@@ -294,5 +300,110 @@ pub(crate) fn required_runtime_for_kind(kind: Option<CompilationKind>) -> Requir
             _ => RequiredRuntime::None,
         },
         None => RequiredRuntime::None,
+    }
+}
+
+/// Runtime of a direct `rch exec --job` command, derived as the Unix hook does.
+pub(crate) fn required_runtime_for_job(command: &str) -> RequiredRuntime {
+    let classification = rch_common::classify_command(command);
+    if classification.command_prefix.is_some() {
+        return RequiredRuntime::None;
+    }
+    required_runtime_for_kind(classification.kind)
+}
+
+/// The Unix hook's toolchain precedence without clean overlays, which need the
+/// Unix transport (no overlay value exists here): an explicit command pin, then
+/// the project tree. Non-Rust jobs need no Rust toolchain.
+pub(crate) async fn resolve_command_toolchain(
+    command: &str,
+    required_runtime: RequiredRuntime,
+    project_root: Option<&std::path::Path>,
+    _clean_overlay: Option<&std::convert::Infallible>,
+) -> anyhow::Result<Option<ToolchainInfo>> {
+    if !required_runtime.needs_rust_toolchain() {
+        return Ok(None);
+    }
+    match rch_common::rustup_toolchain_from_command(command) {
+        Ok(Some(name)) => Ok(crate::toolchain::parse_channel_string(&name).ok()),
+        Ok(None) => Ok(project_root.and_then(|root| crate::toolchain::detect_toolchain(root).ok())),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What `rch diagnose` reports about the bd-2spi4 speed gate. The gate runs
+/// only in the Unix hook, and this client never runs a build locally because
+/// of measured history, so `enabled` is always false and `reason` says why.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct SpeedGateDiagnosis {
+    pub enabled: bool,
+    pub local_slots: u32,
+    pub decision: Option<String>,
+    pub reason: Option<String>,
+    // Read only when `enabled`; never measured here.
+    #[serde(skip)]
+    pub free_memory_pct: Option<u8>,
+    #[serde(skip)]
+    pub min_free_memory_pct: u8,
+}
+
+pub(crate) fn diagnose_speed_gate(
+    config: &rch_common::RchConfig,
+    _project: &str,
+    _kind: Option<CompilationKind>,
+) -> SpeedGateDiagnosis {
+    SpeedGateDiagnosis {
+        enabled: false,
+        local_slots: config.compilation.local_slots,
+        decision: None,
+        reason: Some("the speed gate runs only in the Unix hook".to_string()),
+        free_memory_pct: None,
+        min_free_memory_pct: 0,
+    }
+}
+
+/// The incident ledger as `[remediation.incident_ledger]` configures it, or
+/// the defaults when config cannot load. Same as the Unix hook.
+pub(crate) fn configured_incident_ledger() -> rch_common::IncidentLedger {
+    let config = crate::config::load_config()
+        .map(|config| rch_common::IncidentLedgerConfig::from(&config.remediation.incident_ledger))
+        .unwrap_or_default();
+    rch_common::IncidentLedger::new(config)
+}
+
+/// Worker setup changes take the Unix transport's source-authority lock, so
+/// nothing runs from this client.
+pub(crate) async fn run_owned_worker_topology_command(
+    _worker: &rch_common::WorkerConfig,
+    _canonical_root: &std::path::Path,
+    _alias_root: &std::path::Path,
+    _command: &str,
+) -> anyhow::Result<std::process::Output> {
+    anyhow::bail!("worker topology changes need the Unix SSH transport; nothing was changed")
+}
+
+/// Worker SSH probes need the Unix transport. `rch doctor` gets an explicit
+/// unprobeable outcome instead.
+pub(crate) mod ssh {
+    /// The Unix hook's mirror-ownership outcomes, so `rch doctor` renders
+    /// every client's report alike. Only `Unprobeable` is produced here.
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum MirrorOwnershipProbe {
+        Skipped { reason: &'static str },
+        Healthy,
+        Drift { count: u64 },
+        BoundedPartial { count: u64, scanned: u64 },
+        CheckUnavailable,
+        Unprobeable(String),
+    }
+
+    pub(crate) async fn probe_worker_mirror_ownership(
+        _worker: &rch_common::WorkerConfig,
+        _canonical_root: &std::path::Path,
+    ) -> MirrorOwnershipProbe {
+        MirrorOwnershipProbe::Unprobeable(
+            "mirror ownership probes need the Unix SSH transport".to_string(),
+        )
     }
 }
