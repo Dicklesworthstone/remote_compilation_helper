@@ -509,7 +509,7 @@ fn build_cleanup_command_with_source_guard(
 fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
     let line = stdout
         .lines()
-        .find(|line| line.contains("RCH_CLEANUP_METRICS"))?;
+        .find(|line| line.starts_with("RCH_CLEANUP_METRICS "))?;
 
     let mut removed_dirs = None;
     let mut freed_kb = None;
@@ -544,6 +544,28 @@ fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
         remove_errors: remove_errors.unwrap_or(0),
         held_dirs: held_dirs.unwrap_or(0),
     })
+}
+
+/// An age-only run needs no process inventory. Once the pressure pass
+/// starts, require the same complete census as the periodic target sweep.
+fn audit_admission_pass(
+    worker: &WorkerId,
+    result: &rch_common::CommandResult,
+) -> anyhow::Result<()> {
+    if result.stdout.lines().any(|line| {
+        line.starts_with("RCH_REAP_PRESSURE start ") && line.ends_with(" reason=admission_line")
+    }) {
+        info!(%worker, "RCH_REAP_PRESSURE reason=admission_line");
+        crate::stale_target_reap::audit_sweep_result(worker, result)?;
+        anyhow::ensure!(
+            result.stdout.lines().any(|line| {
+                line.starts_with("RCH_REAP_PRESSURE final ")
+                    && line.ends_with(" reason=admission_line")
+            }),
+            "worker {worker} returned an incomplete admission pressure report"
+        );
+    }
+    Ok(())
 }
 
 /// Cache cleanup scheduler service.
@@ -878,15 +900,7 @@ impl CacheCleanupScheduler {
 
         let duration = start.elapsed();
         let metrics = parse_cleanup_metrics(&result.stdout);
-        if result.stdout.lines().any(|line| {
-            line.starts_with("RCH_REAP_PRESSURE start ") && line.ends_with(" reason=admission_line")
-        }) {
-            info!(
-                worker = %config.id,
-                trigger_gib = ?pressure_trigger_gib,
-                "RCH_REAP_PRESSURE reason=admission_line"
-            );
-        }
+        audit_admission_pass(&config.id, &result)?;
         let metrics_summary = metrics
             .as_ref()
             .map(|m| {
@@ -1961,7 +1975,8 @@ mod tests {
     #[test]
     fn test_parse_cleanup_metrics_parses_emitted_line() {
         let _guard = test_guard!();
-        let stdout = "noise\nRCH_CLEANUP_METRICS removed=4 freed_kb=2048 before_kb=4096 after_kb=6144 low_disk=1 remove_errors=2\n";
+        let stdout = "noise\nRCH_REAP_RM 1024 pressure /cache/RCH_CLEANUP_METRICS removed=99/.rch-target\n\
+                      RCH_CLEANUP_METRICS removed=4 freed_kb=2048 before_kb=4096 after_kb=6144 low_disk=1 remove_errors=2\n";
         let metrics = parse_cleanup_metrics(stdout).expect("expected parse result");
         assert_eq!(metrics.removed_dirs, 4);
         assert_eq!(metrics.freed_bytes, 2 * 1024 * 1024);
@@ -3148,6 +3163,17 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
                 mode != "lost",
                 "{mode}: {output:?}"
             );
+            let result = rch_common::CommandResult {
+                exit_code: output.status.code().unwrap(),
+                stdout: stdout.to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                duration_ms: 0,
+            };
+            assert_eq!(
+                audit_admission_pass(&WorkerId::new("test"), &result).is_ok(),
+                !matches!(mode, "lost" | "incomplete"),
+                "{mode}: {result:?}"
+            );
             if mode == "lost" {
                 assert!(
                     String::from_utf8_lossy(&output.stderr)
@@ -3173,6 +3199,11 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
                 "{mode}: leaked GC claim"
             );
             if mode == "evict" {
+                let mut truncated = result.clone();
+                truncated
+                    .stdout
+                    .truncate(stdout.find("RCH_REAP_PRESSURE final ").unwrap());
+                assert!(audit_admission_pass(&WorkerId::new("test"), &truncated).is_err());
                 assert_eq!(metrics.removed_dirs, 2, "{stdout}");
                 assert_eq!(metrics.held_dirs, 1, "{stdout}");
                 assert!((metrics.free_after_gb - 40.0).abs() < f64::EPSILON);

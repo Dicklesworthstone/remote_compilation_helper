@@ -188,7 +188,13 @@ fn parse_reap_metrics(stdout: &str) -> Option<ReapMetrics> {
     })
 }
 
-fn ensure_sweep_command_success(result: &CommandResult) -> anyhow::Result<()> {
+/// Preserve per-target events even when the worker fails or returns only
+/// part of the census. Both target sweep schedulers use this protocol.
+pub(crate) fn audit_sweep_result(
+    worker_id: &WorkerId,
+    result: &CommandResult,
+) -> anyhow::Result<()> {
+    log_reap_audit(worker_id, &result.stdout);
     if result.success() {
         // A worker can finish discovery and emit zero removals even when
         // every target was ineligible because the census failed.
@@ -481,9 +487,7 @@ impl StaleTargetReaper {
             .ok_or_else(|| {
                 anyhow::anyhow!("stale-target sweep cancelled by worker state change")
             })??;
-        // Preserve the audit trail even if the final report is incomplete.
-        log_reap_audit(&worker_id, &result.stdout);
-        ensure_sweep_command_success(&result)?;
+        audit_sweep_result(&worker_id, &result)?;
         let metrics = parse_reap_metrics(&result.stdout)
             .ok_or_else(|| anyhow::anyhow!("stale-target sweep did not report complete metrics"))?;
 
@@ -1154,7 +1158,7 @@ mod tests {
             };
             assert_eq!(parse_reap_metrics(&result.stdout).unwrap().removed, 0);
             assert_eq!(
-                ensure_sweep_command_success(&result).is_ok(),
+                audit_sweep_result(&WorkerId::new("test"), &result).is_ok(),
                 success,
                 "{report}"
             );
@@ -1170,7 +1174,8 @@ mod tests {
             duration_ms: 10,
         };
 
-        let error = ensure_sweep_command_success(&result).expect_err("nonzero exit is an error");
+        let error = audit_sweep_result(&WorkerId::new("test"), &result)
+            .expect_err("nonzero exit is an error");
 
         assert!(error.to_string().contains("exited with code 2"));
         assert!(error.to_string().contains("find failed"));
