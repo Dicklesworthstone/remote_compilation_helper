@@ -428,6 +428,7 @@ pub(super) struct CodexRegistration {
     location: CodexLocation,
     pub command: String,
     pub matcher: Option<String>,
+    pub disabled: bool,
 }
 
 impl CodexRegistration {
@@ -440,10 +441,35 @@ impl CodexRegistration {
     }
 }
 
-/// Read-only discovery must preserve duplicate registrations. Editors still
-/// require a unique owner and must never choose the first of several matches.
-pub(super) fn codex_registrations(home: &std::path::Path) -> Result<Vec<CodexRegistration>> {
-    Ok(CodexSettings::read_all(&home.join("config.toml"), &home.join("hooks.json"))?.registrations)
+/// Keep every registration for discovery and detect changes to review state
+/// even if the command and its position have stayed the same.
+#[derive(PartialEq, Eq)]
+pub(super) struct CodexSnapshot {
+    pub registrations: Vec<CodexRegistration>,
+    files: [Option<blake3::Hash>; 2],
+}
+
+pub(super) fn codex_snapshot(home: &std::path::Path) -> Result<CodexSnapshot> {
+    let path = home.join("config.toml");
+    let json_path = home.join("hooks.json");
+    let config = CodexSettings::read_all(&path, &json_path)?;
+    Ok(CodexSnapshot {
+        registrations: config.registrations,
+        files: [config.toml, config.json].map(|file| {
+            file.contents().map(|text| blake3::hash(text.as_bytes()))
+        }),
+    })
+}
+
+fn codex_hook_disabled(state: &Value, key: &str) -> Result<bool> {
+    let Some(entry) = state.get(key) else {
+        return Ok(false);
+    };
+    ensure!(entry.is_object(), "Invalid Codex hook review");
+    match entry.get("enabled") {
+        None => Ok(false),
+        Some(enabled) => Ok(!enabled.as_bool().context("Invalid Codex hook enabled flag")?),
+    }
 }
 
 impl<'a> CodexSettings<'a> {
@@ -490,6 +516,7 @@ impl<'a> CodexSettings<'a> {
                         location: CodexLocation::Legacy(legacy.is_array().then_some(index)),
                         command: command.to_owned(),
                         matcher: None,
+                        disabled,
                     });
                 }
             }
@@ -539,10 +566,13 @@ impl<'a> CodexSettings<'a> {
                         } else {
                             CodexLocation::Inline(i, j)
                         };
+                        let source = if is_json { json_path } else { path };
+                        let key = format!("{}:pre_tool_use:{i}:{j}", source.display());
                         registrations.push(CodexRegistration {
                             location,
                             command: cmd.to_owned(),
                             matcher: group["matcher"].as_str().map(str::to_owned),
+                            disabled: disabled || codex_hook_disabled(&inline["state"], &key)?,
                         });
                     }
                 }
@@ -561,21 +591,14 @@ impl<'a> CodexSettings<'a> {
         };
         let mut would_shift_state = false;
         if let Some(state) = inline.get("state") {
-            let state = state.as_object().context("Invalid Codex hooks.state")?;
+            let entries = state.as_object().context("Invalid Codex hooks.state")?;
             let prefix = format!("{}:pre_tool_use:", source.display());
-            if let Some(entry) = state.get(&format!("{prefix}{i}:{j}")) {
-                ensure!(entry.is_object(), "Invalid Codex hook review");
-                if let Some(enabled) = entry.get("enabled") {
-                    disabled |= !enabled
-                        .as_bool()
-                        .context("Invalid Codex hook enabled flag")?;
-                }
-            }
+            disabled |= codex_hook_disabled(state, &format!("{prefix}{i}:{j}"))?;
             let shifts = groups[i]["hooks"].as_array().is_some_and(|handlers| {
                 j + 1 < handlers.len()
                     || (handlers.len() == 1 && groups.as_array().is_some_and(|g| i + 1 < g.len()))
             });
-            would_shift_state = shifts && state.keys().any(|key| key.starts_with(&prefix));
+            would_shift_state = shifts && entries.keys().any(|key| key.starts_with(&prefix));
         }
         Ok(Self {
             toml,

@@ -257,19 +257,25 @@ impl HookInstallFixture {
         std::fs::set_permissions(&self.frontend, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn output(&self, args: &[&str]) -> std::process::Output {
-        let home = self.root.path().join("home");
+    fn command(&self) -> Command {
+        let root = self.root.path().canonicalize().unwrap();
+        let home = root.join("home");
         let mut command = Command::new(&self.rch);
         command
             .env_clear()
             .env("HOME", &home)
-            .env("CODEX_HOME", self.root.path().join("custom-user"))
+            .env("CODEX_HOME", root.join("custom-user"))
             .env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env("RCH_NO_SELF_HEALING", "1")
-            .current_dir(self.root.path())
-            .args(["--json", "--no-self-healing"])
+            .current_dir(root);
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> std::process::Output {
+        self.command()
+            .args(["--no-self-healing", "--json"])
             .args(args)
             .output()
             .unwrap()
@@ -472,6 +478,121 @@ fn codex_hook_uses_the_selected_home_and_never_promises_host_trust() {
 }
 
 #[cfg(unix)]
+#[test]
+fn hook_discovery_is_explicit_redacted_and_consistent_across_formats() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = HookInstallFixture::new();
+    let root = fixture.root.path().canonicalize().unwrap();
+    let home = root.join("private-location");
+    std::fs::create_dir(&home).unwrap();
+    let config = home.join("config.toml");
+    let content = "[[hooks.PreToolUse]]\nmatcher = '^Bash$'\n\
+                   [[hooks.PreToolUse.hooks]]\ntype = 'command'\ncommand = 'rch-hook'\n";
+    std::fs::write(&config, content).unwrap();
+    let init = json!({"id":1, "result":{
+        "codexHome":home, "userAgent":"rch_discovery/0.179.0 (fixture)"
+    }});
+    let response = json!({"id":2,"result":{"data":[{
+        "cwd": root, "errors":[], "warnings":[], "hooks":[{
+            "key":format!("{}:pre_tool_use:0:0",config.display()),
+            "source":"user","sourcePath":config,"isManaged":false,
+            "eventName":"preToolUse","handlerType":"command","async":false,
+            "command":"rch-hook","matcher":"^Bash$","enabled":false,"trustStatus":"untrusted"
+        }]
+    }]}});
+    let program = root.join("codex");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> calls
+test "$1" = app-server
+test "$CODEX_HOME" = {}
+printf '%s\n' 'private-diagnostic' >&2
+read -r request
+printf '%s\n' {}
+read -r ready
+read -r list
+printf '%s\n' "$request" "$ready" "$list" >> requests
+printf '%s\n' '{{"method":"notice","params":"private-diagnostic"}}'
+printf '%s\n' {}
+"#,
+        shell_words::quote(home.to_str().unwrap()),
+        shell_words::quote(&init.to_string()),
+        shell_words::quote(&response.to_string())
+    );
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        let result = fixture
+            .command()
+            .env("PATH", &root)
+            .env("CODEX_HOME", &home)
+            .env("NO_COLOR", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "failed {args:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        for output in [&stdout, &String::from_utf8(result.stderr).unwrap()] {
+            assert!(!output.contains("private-diagnostic"));
+            if args.contains(&"--verify") {
+                assert!(!output.contains("private-location"));
+            }
+        }
+        stdout
+    };
+    let calls = root.join("calls");
+    run(&["--json", "agents", "list", "--all"]);
+    run(&["--json", "hook", "status"]);
+    let quiet = run(&["--json", "agents", "status", "codex"]);
+    let quiet: Value = serde_json::from_str(&quiet).unwrap();
+    assert_eq!(quiet["data"]["verification"]["discovery"], "unknown");
+    assert!(quiet["data"]["verification"]["matched_count"].is_null());
+    assert!(!calls.exists());
+    let json = run(&["--json", "agents", "status", "codex", "--verify"]);
+    let doc: Value = serde_json::from_str(&json).unwrap();
+    let facts = &doc["data"]["verification"];
+    assert_eq!(facts["discovery"], "discovered");
+    assert_eq!(facts["matched_count"], 1);
+    assert_eq!(facts["execution"], "unknown");
+    assert_eq!(facts["matches"][0]["enabled"], false);
+    assert_eq!(facts["matches"][0]["authorization"], "untrusted");
+    let schema = run(&["--schema", "agents", "status"]);
+    let schema = serde_json::from_str(&schema).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&doc));
+    let mut invalid = doc.clone();
+    invalid["data"]["verification"]["execution"] = json!("verified");
+    assert!(!validator.is_valid(&invalid));
+    let toon = run(&["--format=toon", "agents", "status", "codex", "--verify"]);
+    let decoded: Value = serde_json::from_str(&toon_rust::toon_to_json(&toon).unwrap()).unwrap();
+    let reported = &decoded["data"]["verification"];
+    assert_eq!(reported["matches"], facts["matches"]);
+    assert_eq!(reported["discovery"], facts["discovery"]);
+    assert_eq!(reported["execution"], facts["execution"]);
+    let human = run(&["agents", "status", "codex", "--verify"]);
+    for token in ["config.toml", "Bash", "disabled", "untrusted", "Execution unknown"] {
+        assert!(human.contains(token), "{human}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(calls).unwrap(),
+        "app-server --listen stdio://\n".repeat(3)
+    );
+    let requests = std::fs::read_to_string(root.join("requests")).unwrap();
+    let messages: Vec<Value> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(messages.len(), 9);
+    for session in messages.chunks_exact(3) {
+        assert_eq!(session[0]["method"], "initialize");
+        assert_eq!(session[1]["method"], "initialized");
+        assert_eq!(session[2]["method"], "hooks/list");
+        assert_eq!(session[2]["params"]["cwds"], json!([root]));
+    }
+    assert_eq!(std::fs::read_to_string(config).unwrap(), content);
+}
+
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires codex-cli 0.179.0 on PATH"]
 async fn codex_hook_client_discovers_the_installed_command_without_approval() {
@@ -544,6 +665,16 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     let root = fixture.root.path().canonicalize().unwrap();
     let config = root.join("custom-user/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let inspect = || {
+        let output = fixture
+            .command()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args(["--json", "agents", "status", "codex", "--verify"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["verification"].clone()
+    };
     let command = shell_words::quote(fixture.frontend.to_str().unwrap()).into_owned();
     let old = format!(
         "[hooks]\npre_tool_use = {}\n",
@@ -555,6 +686,7 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
         .await
         .unwrap();
     assert!(before.is_empty());
+    assert_eq!(inspect()["discovery"], "absent");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), old);
     let install = fixture.output(&["agents", "install-hook", "codex"]);
     assert!(install.status.success());
@@ -572,6 +704,11 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     assert_eq!(hook["command"], command);
     assert_eq!(hook["enabled"], true);
     assert_eq!(hook["trustStatus"], "untrusted");
+    let facts = inspect();
+    assert_eq!(facts["matched_count"], 1);
+    assert_eq!(facts["matches"][0]["authorization"], hook["trustStatus"]);
+    assert_eq!(facts["matches"][0]["enabled"], hook["enabled"]);
+    assert_eq!(facts["execution"], "unknown");
     assert_eq!(std::fs::read(&config).unwrap(), installed);
 }
 

@@ -136,8 +136,10 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
 }
 
 /// Show detailed status for a specific agent or all detected agents.
-pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
-    use crate::agent::{AgentKind, HookStatus, check_hook_status, detect_single_agent};
+pub async fn agents_status(agent: Option<String>, verify: bool, ctx: &OutputContext) -> Result<()> {
+    use crate::agent::{
+        AgentKind, HookStatus, check_hook_status, detect_single_agent, inspect_hook,
+    };
 
     let style = ctx.theme();
 
@@ -151,8 +153,18 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
             )
         })?;
 
-        let detected = detect_single_agent(kind)?;
+        let mut detected = detect_single_agent(kind)?;
         let hook_status = check_hook_status(kind).unwrap_or(HookStatus::NeedsUpdate);
+        let verification = inspect_hook(kind, verify).await;
+        if let Some(agent) = detected.as_mut() {
+            if verify {
+                // Client-selected paths may include private directory names.
+                agent.config_path = None;
+            }
+            if let Some(version) = verification.client_version {
+                agent.version = Some(version.to_owned());
+            }
+        }
 
         let info = serde_json::json!({
             "name": kind.name(),
@@ -160,6 +172,7 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
             "detected": detected.is_some(),
             "version": detected.as_ref().and_then(|d| d.version.clone()),
             "config_path": detected.as_ref().and_then(|d| d.config_path.as_ref().map(|p| p.display().to_string())),
+            "verification": verification,
             "detection_method": detected.as_ref().map(|d| format!("{:?}", d.detection_method)),
             "hook_support": format!("{}", kind.hook_support()),
             "hook_status": hook_status.to_string(),
@@ -217,6 +230,7 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
             }
         );
 
+        println!("  {verification}");
         return Ok(());
     }
 

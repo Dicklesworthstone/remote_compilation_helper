@@ -695,6 +695,20 @@ by Codex CLI 0.179.0. `rch agents status codex` checks user settings only.
 its source, and its enablement in [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks)
 from the intended project. RCH never approves the hook on your behalf.
 
+Run `rch agents status codex --verify` in that project to ask Codex CLI
+0.179.0 which user hooks it sees. This starts one local
+[app-server](https://learn.chatgpt.com/docs/app-server) session with a
+two-second budget and a 256 KiB reply limit. It does not run the hook.
+With `--json` or `--format=toon`, `data.verification.matched_count` is zero
+when the client found no matching command and null when discovery is unknown,
+including on timeout or an unsupported version. Each match reports its
+source, scope, enablement and authorization separately. Even an enabled,
+trusted hook has unknown execution until you observe it run.
+
+Omit `--verify` to skip the client check. Ordinary status and `agents list`
+look for executables and settings without launching agents, so the version
+can be null.
+
 Dispatcher source installs build `rch` with `wrapper-release` and `rch-hook`
 with `hook-release`. Both allow panic unwinding. Separate Cargo invocations
 keep the CLI's UI features out of the lean frontend. The core DSR archive recipe is

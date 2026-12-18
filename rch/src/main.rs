@@ -837,10 +837,12 @@ compilation commands to remote workers."#)]
     rch agents list --all         # Include non-installed agents
     rch agents status             # Check hook status for all agents
     rch agents status claude-code # Check specific agent
+    rch agents status codex --verify  # Ask Codex which hooks it discovered here
     rch agents install-hook codex --dry-run  # Preview a user registration
 
 Codex uses CODEX_HOME or ~/.codex. Review the Bash hook with /hooks in Codex.
-Configured status does not establish client discovery or trust."#)]
+Configured status does not establish client discovery or trust.
+Only --verify starts a local Codex app-server. It never approves or runs hooks."#)]
     Agents {
         #[command(subcommand)]
         action: AgentsAction,
@@ -1999,6 +2001,9 @@ enum AgentsAction {
     Status {
         /// Agent to check (e.g., claude-code, gemini-cli)
         agent: Option<String>,
+        /// Query local hook discovery for this project (Codex 0.179.0, two seconds)
+        #[arg(long, requires = "agent")]
+        verify: bool,
     },
     /// Install RCH hook for an agent
     InstallHook {
@@ -3407,6 +3412,23 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         _ => json!({"enum":names}),
     };
     schema["required"] = json!(["api_version", "timestamp", "command", "success"]);
+    if path == "agents status" {
+        let verification = SchemaSettings::draft07()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<agent::HookDiscovery>();
+        // The no-argument form delegates to agents list. Permit status
+        // records produced before the optional verification field existed.
+        schema["properties"]["data"] = json!({"anyOf":[
+            {"type":"object","required":["kind","hook_status"],"properties":{
+                "kind":{"type":"string"}, "hook_status":{"type":"string"},
+                "verification":verification
+            }},
+            {"type":"object","required":["agents","total","detected"],"properties":{
+                "agents":{"type":"array"}, "total":{"type":"integer"}, "detected":{"type":"integer"}
+            }}
+        ]});
+    }
     // The following views are built from dynamic records. Constrain the
     // stable fields without freezing every worker's optional telemetry.
     let fields = match path {
@@ -4051,7 +4073,7 @@ fn build_capabilities_output() -> CapabilitiesOutput {
             },
             FeatureCapability {
                 name: "codex-user-hook-registration".to_string(),
-                description: "Codex Bash PreToolUse settings only. Verify discovery and trust with /hooks in Codex."
+                description: "Codex Bash PreToolUse settings. Use rch agents status codex --verify for local discovery on Codex 0.179.0. Review trust in /hooks."
                     .to_string(),
                 enabled: true,
             },
@@ -7765,8 +7787,8 @@ async fn handle_agents(action: AgentsAction, ctx: &OutputContext) -> Result<()> 
         AgentsAction::List { all } => {
             commands::agents_list(all, ctx)?;
         }
-        AgentsAction::Status { agent } => {
-            commands::agents_status(agent, ctx)?;
+        AgentsAction::Status { agent, verify } => {
+            commands::agents_status(agent, verify, ctx).await?;
         }
         AgentsAction::InstallHook { agent, dry_run } => {
             commands::agents_install_hook(&agent, dry_run, ctx)?;
@@ -13576,12 +13598,21 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "agents", "status"]).unwrap();
         match cli.command {
             Some(Commands::Agents {
-                action: AgentsAction::Status { agent },
+                action: AgentsAction::Status { agent, verify },
             }) => {
                 assert!(agent.is_none());
+                assert!(!verify);
             }
             _ => fail_expected("Expected agents status command"),
         }
+        assert!(Cli::try_parse_from(["rch", "agents", "status", "--verify"]).is_err());
+        let cli = Cli::try_parse_from(["rch", "agents", "status", "codex", "--verify"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Agents {
+                action: AgentsAction::Status { agent: Some(agent), verify: true },
+            }) if agent == "codex"
+        ));
     }
 
     #[test]

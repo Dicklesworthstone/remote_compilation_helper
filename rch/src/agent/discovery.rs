@@ -2,11 +2,11 @@
 //! trust update is part of discovery. Never put host text in diagnostics.
 
 use super::AgentKind;
-use super::hook::{CodexRegistration, codex_registrations};
+use super::hook::{CodexRegistration, codex_snapshot};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -156,13 +156,16 @@ async fn run_probe(
     let query_deadline = deadline - Duration::from_millis(150);
     let load = || {
         let root = home.to_owned();
-        tokio::task::spawn_blocking(move || codex_registrations(&root))
+        tokio::task::spawn_blocking(move || codex_snapshot(&root))
     };
     let expected = timeout_at(query_deadline, load())
         .await
         .map_err(|_| TIMEOUT)?
         .map_err(|_| SETTINGS)?
         .map_err(|_| SETTINGS)?;
+    if Instant::now() >= query_deadline {
+        return Err(TIMEOUT);
+    }
     let mut child = Command::new(executable)
         .args(["app-server", "--listen", "stdio://"])
         .current_dir(cwd)
@@ -173,27 +176,29 @@ async fn run_probe(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "Could not start Codex discovery")?;
-    let result = timeout_at(query_deadline, exchange(&mut child, home, cwd, &expected))
-        .await
-        .unwrap_or(Err(TIMEOUT));
-    if result.is_err() {
-        let _ = child.start_kill();
-    }
-    let status = timeout_at(deadline, child.wait())
-        .await
-        .map_err(|_| TIMEOUT)?
-        .map_err(|_| INVALID)?;
-    let report = result?;
-    if !status.success() {
-        return Err(INVALID);
-    }
+    let query = async {
+        let report = exchange(&mut child, home, cwd, &expected.registrations).await?;
+        if !child.wait().await.map_err(|_| INVALID)?.success() {
+            return Err(INVALID);
+        }
+        Ok(report)
+    };
+    let report = match timeout_at(query_deadline, query).await.unwrap_or(Err(TIMEOUT)) {
+        Ok(report) => report,
+        Err(reason) => {
+            // A client may close stdout after a complete answer but never exit.
+            let _ = child.start_kill();
+            let _ = timeout_at(deadline, child.wait()).await;
+            return Err(reason);
+        }
+    };
     let current = timeout_at(deadline, load())
         .await
         .map_err(|_| TIMEOUT)?
         .map_err(|_| SETTINGS)?
         .map_err(|_| SETTINGS)?;
     if current != expected {
-        return Err("Codex registrations changed during discovery");
+        return Err("Codex settings changed during discovery");
     }
     Ok(report)
 }
@@ -202,8 +207,18 @@ async fn run_probe(
 struct Reply {
     id: Option<u64>,
     method: Option<String>,
-    result: Option<Value>,
+    result: Option<Payload>,
     error: Option<Value>,
+}
+
+// Decode straight from the wire. An intermediate Value would silently accept
+// contradictory duplicate keys such as two different enabled flags.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Payload {
+    user_agent: Option<String>,
+    codex_home: Option<PathBuf>,
+    data: Option<Vec<Row>>,
 }
 
 async fn exchange(
@@ -252,16 +267,17 @@ async fn exchange(
         match (reply.id, reply.method, reply.result) {
             // Host notifications can include private paths. Never relay them.
             (None, Some(_), None) => continue,
-            (Some(1), None, Some(result)) if !initialized => {
-                let agent = result["userAgent"].as_str().ok_or(INVALID)?;
+            (Some(1), None, Some(result)) if !initialized && result.data.is_none() => {
+                let agent = result.user_agent.as_deref().ok_or(INVALID)?;
                 let version = agent
                     .strip_prefix("rch_discovery/")
                     .and_then(|s| s.split_once(' '))
+                    .filter(|(token, _)| token.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
                     .and_then(|(token, _)| super::detect::extract_version(token));
                 if version.as_deref() != Some(CLIENT_VERSION) {
                     return Err("Unsupported Codex client version");
                 }
-                if result["codexHome"].as_str().map(Path::new) != Some(home) {
+                if result.codex_home.as_deref() != Some(home) {
                     return Err(INVALID);
                 }
                 initialized = true;
@@ -288,16 +304,11 @@ async fn exchange(
 }
 
 #[derive(Deserialize)]
-struct Listing {
-    data: Vec<Row>,
-}
-
-#[derive(Deserialize)]
 struct Row {
     cwd: PathBuf,
     hooks: Vec<HostHook>,
     errors: Vec<Value>,
-    warnings: Vec<Value>,
+    warnings: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -317,18 +328,21 @@ struct HostHook {
 }
 
 fn evaluate(
-    result: Value,
+    result: Payload,
     home: &Path,
     cwd: &Path,
     expected: &[CodexRegistration],
 ) -> ProbeResult<HookDiscovery> {
-    let listing: Listing = serde_json::from_value(result).map_err(|_| INVALID)?;
-    let [row] = listing.data.as_slice() else {
+    let [row] = result.data.as_deref().ok_or(INVALID)? else {
         return Err(INVALID);
     };
-    if row.cwd != cwd || !row.errors.is_empty() {
+    if result.user_agent.is_some() || result.codex_home.is_some() || row.cwd != cwd || !row.errors.is_empty() {
         return Err(INVALID);
     }
+    let registrations: HashMap<_, _> = expected.iter().filter_map(|reg| {
+        let (file, i, j) = reg.source()?;
+        Some((format!("{file}:pre_tool_use:{i}:{j}"), reg))
+    }).collect();
     let mut keys = HashSet::new();
     let mut matches = Vec::new();
     for hook in &row.hooks {
@@ -345,17 +359,18 @@ fn evaluate(
         if hook.is_managed || hook.source != "user" || hook.r#async {
             return Err("Unexpected RCH registration source or execution mode");
         }
-        let Some(file) = expected.iter().find_map(|r| {
-            let (file, i, j) = r.source()?;
-            let path = home.join(file);
-            (r.command == command
-                && r.matcher == hook.matcher
-                && path == hook.source_path
-                && hook.key == format!("{}:pre_tool_use:{i}:{j}", path.display()))
-            .then_some(file)
-        }) else {
+        let key = Path::new(&hook.key).strip_prefix(home).map_err(|_| INVALID)?;
+        let reg = registrations.get(key.to_str().ok_or(INVALID)?).ok_or(INVALID)?;
+        let (file, i, j) = reg.source().ok_or(INVALID)?;
+        let path = home.join(file);
+        if hook.source_path != path
+            || hook.key != format!("{}:pre_tool_use:{i}:{j}", path.display())
+            || reg.command != command
+            || reg.matcher != hook.matcher
+            || (reg.disabled && hook.enabled)
+        {
             return Err("Codex discovery differs from user settings");
-        };
+        }
         let authorization = match hook.trust_status.as_str() {
             "untrusted" => "untrusted",
             "trusted" => "trusted",
@@ -369,11 +384,18 @@ fn evaluate(
             authorization,
         });
     }
-    if matches.len() == 1 && expected.len() > 1 {
-        return Err("Codex discovered only one of several user registrations");
+    if !matches.is_empty() && matches.len() != expected.len() {
+        return Err("Codex discovered only some user registrations");
     }
-    if !row.warnings.is_empty() && matches.len() < 2 {
-        return Err("Codex reported a discovery warning");
+    if !row.warnings.is_empty() {
+        let both_sources = format!(
+            "loading hooks from both {} and {}; prefer a single representation for this layer",
+            home.join("hooks.json").display(),
+            home.join("config.toml").display()
+        );
+        if row.warnings.as_slice() != [both_sources] {
+            return Err("Codex reported a discovery warning");
+        }
     }
     Ok(HookDiscovery::observed(matches))
 }
@@ -397,11 +419,15 @@ mod tests {
         let inline = "[[hooks.PreToolUse]]\nmatcher = '^Bash$'\n\
                       [[hooks.PreToolUse.hooks]]\ntype = 'command'\ncommand = 'rch-hook'\n";
         fs::write(home.join("config.toml"), inline.repeat(count)).unwrap();
-        codex_registrations(home).unwrap()
+        codex_snapshot(home).unwrap().registrations
     }
 
     fn listing(cwd: &Path, hooks: Vec<Value>) -> Value {
         json!({"data":[{"cwd":cwd,"hooks":hooks,"errors":[],"warnings":[]}]})
+    }
+
+    fn check_listing(result: Value, home: &Path, cwd: &Path, expected: &[CodexRegistration]) -> ProbeResult<HookDiscovery> {
+        evaluate(serde_json::from_value(result).map_err(|_| INVALID)?, home, cwd, expected)
     }
 
     #[test]
@@ -410,7 +436,7 @@ mod tests {
         let home = dir.path();
         let cwd = home.join("project");
         let expected = registrations(home, 1);
-        let check = |hook| evaluate(listing(&cwd, vec![hook]), home, &cwd, &expected);
+        let check = |hook| check_listing(listing(&cwd, vec![hook]), home, &cwd, &expected);
         let valid = handler(home, 0);
         let report = check(valid.clone()).unwrap();
         assert_eq!(report.discovery, Discovery::Discovered);
@@ -439,10 +465,10 @@ mod tests {
         other["command"] = json!("rch-hook-helper");
         assert_eq!(check(other).unwrap().matched_count, Some(0));
         let wrong_cwd = listing(home, vec![valid.clone()]);
-        assert!(evaluate(wrong_cwd, home, &cwd, &expected).is_err());
+        assert!(check_listing(wrong_cwd, home, &cwd, &expected).is_err());
         let mut errors = listing(&cwd, vec![valid]);
         errors["data"][0]["errors"] = json!(["PRIVATE"]);
-        assert!(evaluate(errors, home, &cwd, &expected).is_err());
+        assert!(check_listing(errors, home, &cwd, &expected).is_err());
     }
 
     #[test]
@@ -454,7 +480,7 @@ mod tests {
         let mut second = handler(home, 1);
         second["trustStatus"] = json!("trusted");
         second["enabled"] = json!(false);
-        let check = |hooks| evaluate(listing(home, hooks), home, home, &expected);
+        let check = |hooks| check_listing(listing(home, hooks), home, home, &expected);
         let report = check(vec![first.clone(), second]).unwrap();
         assert_eq!(report.discovery, Discovery::Multiple);
         assert_eq!(report.matched_count, Some(2));
@@ -465,6 +491,41 @@ mod tests {
         assert!(check(vec![first.clone()]).is_err());
         assert!(check(vec![first.clone(), first]).is_err());
         assert_eq!(check(vec![]).unwrap().discovery, Discovery::Absent);
+    }
+
+    #[test]
+    fn both_sources_require_exact_positions_and_respect_per_hook_disablement() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let config = home.join("config.toml");
+        let json = home.join("hooks.json");
+        registrations(home, 1);
+        fs::write(&json, json!({"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[
+            {"type":"command","command":"other"},
+            {"type":"command","command":"rch-hook"}
+        ]}]}}).to_string()).unwrap();
+        let key = format!("{}:pre_tool_use:0:1", json.display());
+        let content = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{content}[hooks.state.'{key}']\nenabled = false\n")).unwrap();
+        let expected = codex_snapshot(home).unwrap().registrations;
+        let mut external = handler(home, 0);
+        external["key"] = json!(key);
+        external["sourcePath"] = json!(json);
+        let check = |value| check_listing(value, home, home, &expected);
+        let mut response = listing(home, vec![external, handler(home, 0)]);
+        response["data"][0]["warnings"] = json!([format!(
+            "loading hooks from both {} and {}; prefer a single representation for this layer",
+            json.display(), config.display()
+        )]);
+        assert!(check(response.clone()).is_err());
+        response["data"][0]["hooks"][0]["enabled"] = json!(false);
+        let report = check(response.clone()).unwrap();
+        assert_eq!(report.discovery, Discovery::Multiple);
+        assert_eq!(report.matches[0].source, "hooks.json");
+        assert!(!report.matches[0].enabled);
+        assert!(report.matches[1].enabled);
+        response["data"][0]["warnings"] = json!(["PRIVATE"]);
+        assert!(check(response).is_err());
     }
 
     #[tokio::test]
@@ -488,6 +549,34 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn dialog(home: &Path) -> String {
+        let init = json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
+        let list = json!({"id":2,"result":listing(home, vec![])});
+        format!("read -r request\nprintf '%s\\n' {}\nread -r ready\nread -r list\nprintf '%s\\n' {}",
+            shell_words::quote(&init.to_string()), shell_words::quote(&list.to_string()))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn require_clean_exit_stable_settings_and_bounded_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        registrations(home, 1);
+        let valid = dialog(home);
+        let run = |program| run_probe(program, home, home, Instant::now() + BUDGET);
+        let program = fixture_program(home, &valid);
+        assert_eq!(run(&program).await.unwrap().discovery, Discovery::Absent);
+        for script in [
+            format!("{valid}\nexit 1"),
+            format!("printf '%300000s\\n' '{{\"method\":\"notice\"}}'\n{valid}"),
+            format!("{valid}\nprintf '\\n[features]\\nhooks = false\\n' >> config.toml"),
+        ] {
+            fixture_program(home, &script);
+            assert!(run(&program).await.is_err());
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn malformed_out_of_order_and_truncated_streams_never_report_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -507,9 +596,9 @@ mod tests {
             format!("read -r request\n{first}\nread -r ready\nread -r list\n{last}\n{last}"),
             format!("read -r request\n{}", reply(&wrong_home)),
             format!("read -r request\n{}", reply(&unsupported)),
+            format!("read -r request\n{first}\nread -r ready\nread -r list\nprintf '%s\\n' '{{\"id\":2,\"result\":{{\"data\":[],\"data\":[{{\"cwd\":\".\",\"hooks\":[],\"warnings\":[],\"errors\":[]}}]}}}}'"),
             format!("read -r request\nprintf '%s' {}", shell_words::quote(&init.to_string())),
             "read -r request\nprintf '%s\\n' '{malformed'".to_owned(),
-            "read -r request\nprintf '%300000s' x".to_owned(),
         ] {
             let executable = fixture_program(home, &script);
             let result = run_probe(&executable, home, home, Instant::now() + BUDGET).await;
@@ -519,22 +608,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn timeout_on_partial_line_reaps_only_the_spawned_probe() {
+    async fn timeout_on_partial_line_or_stalled_exit_reaps_the_spawned_probe() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let executable = fixture_program(
-            home,
-            "printf '%s' \"$$\" > probe.pid\nread -r request\nprintf '{'\nexec sleep 20",
-        );
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let error = run_probe(&executable, home, home, deadline).await.unwrap_err();
-        assert_eq!(error, TIMEOUT);
-        assert!(Instant::now() < deadline + Duration::from_millis(500));
-        let pid = fs::read_to_string(home.join("probe.pid")).unwrap();
-        let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
-        assert_eq!(
-            rustix::process::test_kill_process(pid),
-            Err(rustix::io::Errno::SRCH)
-        );
+        for prefix in [
+            "read -r request\nprintf '{'".to_owned(),
+            format!("{}\nexec 1>&-", dialog(home)),
+        ] {
+            let script = format!("printf '%s' \"$$\" > probe.pid\n{prefix}\nexec sleep 20");
+            let executable = fixture_program(home, &script);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let error = run_probe(&executable, home, home, deadline).await.unwrap_err();
+            assert_eq!(error, TIMEOUT);
+            assert!(Instant::now() < deadline + Duration::from_millis(500));
+            let pid = fs::read_to_string(home.join("probe.pid")).unwrap();
+            let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH)
+            );
+        }
     }
 }
