@@ -82,6 +82,10 @@ fn request_key(decisions: &[serde_json::Value], decision: &str) -> String {
 
 #[test]
 fn config_only_build_script_dependency_metadata_is_served_across_real_cargo_worktrees() {
+    let _case = daemon_binary::trace_case!(
+        config_only_build_script_dependency_metadata_is_served_across_real_cargo_worktrees,
+        "checked config-only build script reuse and immediate freshness"
+    );
     let dir = tempfile::Builder::new()
         .prefix("rc-cfg")
         .tempdir_in("/tmp")
@@ -167,6 +171,10 @@ fn config_only_build_script_dependency_metadata_is_served_across_real_cargo_work
 
 #[test]
 fn tracked_out_dir_reads_never_become_cross_worktree_cache_hits() {
+    let _case = daemon_binary::trace_case!(
+        tracked_out_dir_reads_never_become_cross_worktree_cache_hits,
+        "checked env and option_env reads of OUT_DIR across worktrees"
+    );
     for expression in ["env!(\"OUT_DIR\")", "option_env!(\"OUT_DIR\").unwrap()"] {
         let dir = tempfile::Builder::new()
             .prefix("rc-read")
@@ -222,6 +230,10 @@ fn tracked_out_dir_reads_never_become_cross_worktree_cache_hits() {
 
 #[test]
 fn generated_file_consumers_keep_the_exact_path_lane_with_reuse_enabled() {
+    let _case = daemon_binary::trace_case!(
+        generated_file_consumers_keep_the_exact_path_lane_with_reuse_enabled,
+        "verified path-specific identity for generated file consumers"
+    );
     let dir = tempfile::Builder::new()
         .prefix("rc-gen")
         .tempdir_in("/tmp")

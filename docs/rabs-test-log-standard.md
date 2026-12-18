@@ -65,6 +65,19 @@ A suite MUST NOT bypass the library to print raw JSON (e.g. hand-formatted
   set `RABS_TEST_LOG_DIR` and `RABS_TEST_BUILD_IDENTITY`, preserve exact child
   process exit codes and signal deaths, write `<output>/t053-runner.jsonl`, and
   verify suite JSONL files via `verify_emitted_diagnostics` into `run.json`.
+- The default `worktrees` suite prepares the daemon, then obtains the wrapper
+  and `live_cargo_worktrees` test executable together from Cargo's `test --no-run`
+  artifact stream. Both suites list the compiled tests and ignored cases before
+  execution and check the prepared executables again afterward.
+- Check `independent_validation.corrected_accept` in `run.json` for complete
+  acceptance. Cargo can exit successfully for a filter that selects zero tests.
+  The independent check requires a compiled inventory, execution, and a matching
+  case log for each reported pass in a suite that declares diagnostic families.
+  Missing, unrelated or different-build logs cannot establish a pass. Filtered
+  runs retain their actual process status and identify skipped runnable cases.
+  The runner forwards both process streams, retaining up to 4 MiB of each for
+  validation. Incomplete captures and unreadable or empty suite log files
+  disqualify the run.
 - Equivalent structured emitters (such as `rch_common::e2e::logging` JSONL) are
   accepted and normalized by `parse_test_log_line` without fabricating absent
   `region` or `operation` fields.

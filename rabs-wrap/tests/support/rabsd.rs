@@ -6,6 +6,7 @@
 //! directory rather than the test's ambient cwd/CARGO_TARGET_DIR. A failed or
 //! ambiguous build never falls back to a stale installed daemon.
 
+use rabs_protocol::test_log::{CausalAttribution, TestLogger, TestOutcome};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
@@ -16,6 +17,74 @@ use std::sync::OnceLock;
 const MANIFEST_ENV: &str = "RABS_TEST_BINARIES";
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024;
 const MAX_CARGO_FRAME_BYTES: u64 = 4 * 1024 * 1024;
+
+// The process runner needs evidence from the case itself. Keep one stream
+// per case so concurrent tests cannot interleave JSON writes. Direct Cargo
+// tests without a log directory perform no filesystem work here.
+#[must_use]
+pub(super) struct CaseLog {
+    logger: Option<TestLogger<std::fs::File>>,
+    evidence: &'static str,
+}
+
+pub(super) fn start_case(path: &str, evidence: &'static str) -> CaseLog {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let logger = std::env::var_os("RABS_TEST_LOG_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
+            let trace = format!("{}-{path}", std::process::id());
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(PathBuf::from(dir).join(format!("{trace}.jsonl")))
+                .expect("create per-case RABS test log");
+            let build = std::env::var("RABS_TEST_BUILD_IDENTITY")
+                .unwrap_or_else(|_| rabs_protocol::release_authorization::default_build_identity());
+            TestLogger::start_with_build(
+                file,
+                concat!("process/", env!("CARGO_CRATE_NAME")),
+                &format!("{}::test::{path}", env!("CARGO_PKG_NAME")),
+                &trace,
+                Some(build),
+                None,
+                CausalAttribution::default(),
+            )
+            .expect("start RABS test case")
+        });
+    CaseLog { logger, evidence }
+}
+
+impl Drop for CaseLog {
+    fn drop(&mut self) {
+        let Some(logger) = self.logger.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            // Never replace a failing assertion with a second panic.
+            let _ = logger.finish(&TestOutcome::Fail {
+                evidence: "test unwound before completing its assertions".into(),
+            });
+        } else {
+            logger
+                .finish(&TestOutcome::Pass {
+                    evidence: self.evidence.into(),
+                })
+                .expect("finish RABS test case");
+        }
+    }
+}
+
+macro_rules! trace_case {
+    ($case:ident, $evidence:literal) => {{
+        let _: fn() = $case;
+        $crate::daemon_binary::start_case(
+            concat!(module_path!(), "::", stringify!($case)),
+            $evidence,
+        )
+    }};
+}
+pub(super) use trace_case;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Identity {
@@ -344,6 +413,10 @@ mod tests {
 
     #[test]
     fn companion_build_uses_the_wrapper_profile_and_target_root() {
+        let _case = super::trace_case!(
+            companion_build_uses_the_wrapper_profile_and_target_root,
+            "verified profile and target root for companion builds"
+        );
         for (path, target, profile) in [
             ("/repo/target/debug/rabs-wrap", "/repo/target", "dev"),
             (
@@ -368,6 +441,10 @@ mod tests {
 
     #[test]
     fn only_the_real_workspace_binary_artifact_is_accepted() {
+        let _case = super::trace_case!(
+            only_the_real_workspace_binary_artifact_is_accepted,
+            "checked Cargo source and executable selection"
+        );
         let mut value = serde_json::json!({"reason": "compiler-artifact", "target": {
             "name": "rabsd", "kind": ["bin"], "src_path": "/repo/rabsd/src/main.rs"
         }, "profile": {"test": false}, "executable": "/target/daemon-release/rabsd"});
@@ -387,6 +464,10 @@ mod tests {
 
     #[test]
     fn prepared_pair_binds_both_actual_binary_contents_and_workspace() {
+        let _case = super::trace_case!(
+            prepared_pair_binds_both_actual_binary_contents_and_workspace,
+            "refused a different workspace and changed daemon contents"
+        );
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let wrapper = executable(&root, "rabs-wrap", b"wrapper\0bytes");
@@ -405,6 +486,10 @@ mod tests {
 
     #[test]
     fn prepared_artifacts_refuse_bad_hashes_symlinks_and_nonexecutables() {
+        let _case = super::trace_case!(
+            prepared_artifacts_refuse_bad_hashes_symlinks_and_nonexecutables,
+            "refused hash mismatch, symlink and non-executable"
+        );
         let dir = tempfile::tempdir().unwrap();
         let mut item = executable(dir.path(), "binary", b"abc");
         item["sha256"] = serde_json::json!("0".repeat(64));

@@ -2182,6 +2182,28 @@ pub fn validate_independent_runner_run(
     let mut corrected_rejection_reasons = Vec::new();
     let mut adverse_evidence = Vec::new();
 
+    // A passing process-level log cannot stand in for the compiled tests.
+    // Preserve the child's exit code separately from this evidence decision.
+    for target in &targets {
+        if target.build_status != SuiteBuildStatus::Built {
+            continue;
+        }
+        for reason in &target.missing_data_reasons {
+            corrected_rejection_reasons.push(reason.clone());
+            adverse_evidence.push(reason.clone());
+        }
+        if !target.declared_families.is_empty() {
+            for case in &target.cases {
+                if case.outcome == ValidatedCaseOutcome::Passed {
+                    for reason in &case.missing_data_reasons {
+                        corrected_rejection_reasons.push(reason.clone());
+                        adverse_evidence.push(reason.clone());
+                    }
+                }
+            }
+        }
+    }
+
     for omitted in &coverage_ledger.omitted_targets {
         let msg = format!("omitted Cargo target: {omitted}");
         corrected_rejection_reasons.push(msg.clone());
@@ -2378,6 +2400,25 @@ fn build_target_validation_record(
                     "target {target_id} missing compiled binary identity fingerprint"
                 ));
             }
+            let listed: BTreeSet<_> = exec.listed_all.iter().collect();
+            if listed.is_empty() {
+                target_missing.push(format!("target {target_id} has no compiled test listing"));
+            }
+            for name in parsed_exec
+                .passed
+                .iter()
+                .chain(&parsed_exec.failed)
+                .chain(&parsed_exec.ignored)
+                .chain(&exec.listed_ignored)
+            {
+                if !listed.contains(name) {
+                    target_missing
+                        .push(format!("target {target_id} reported unlisted test {name}"));
+                }
+            }
+            if parsed_exec.passed.is_empty() && parsed_exec.failed.is_empty() {
+                target_missing.push(format!("target {target_id} executed no tests"));
+            }
             if !has_execution {
                 target_missing.push(format!(
                     "target {target_id} was built but never executed by runner"
@@ -2501,6 +2542,14 @@ fn build_target_validation_record(
 
         // Reconcile causal log adverse outcome against libtest stdout (prevents hidden failures).
         if let Some(run) = matched_run {
+            if let Some(expected) = exec
+                .binary_identity
+                .as_ref()
+                .and_then(|binary| binary.build_identity.as_deref())
+                && run.build.as_deref() != Some(expected)
+            {
+                case_missing.push(format!("T053 build identity mismatch for {test_key}"));
+            }
             match run.outcome {
                 Some(ObservedOutcome::Fail) if outcome == ValidatedCaseOutcome::Passed => {
                     outcome = ValidatedCaseOutcome::Failed;
@@ -2521,6 +2570,11 @@ fn build_target_validation_record(
                     );
                     hidden_failures.push(msg.clone());
                     case_missing.push(msg);
+                }
+                Some(ObservedOutcome::Skipped) | None
+                    if outcome == ValidatedCaseOutcome::Passed =>
+                {
+                    case_missing.push(format!("no T053 pass for executed test {test_key}"));
                 }
                 _ => {}
             }
@@ -3516,5 +3570,61 @@ fn active_probe() {
         assert_eq!(alpha_ok.display_name, "dup");
         assert_eq!(alpha_ok.seed, Some(0xABCD));
         assert!(alpha_ok.attribution.is_none());
+
+        // The live runner has no floor or named requirements. Preserve a
+        // real passing log and a zero exit while removing one proof at a time.
+        let validate = |execution: &IndependentTargetExecution| {
+            validate_independent_runner_run(&IndependentValidationRequest {
+                expected_targets: std::slice::from_ref(&execution.target),
+                executions: std::slice::from_ref(execution),
+                floors: &[],
+                required_executed: &[],
+                required_families: &[TestFamily::Unit],
+                require_build_identity: true,
+                require_seed_for_randomized: false,
+                forbidden_canaries: &[],
+                legacy_scans: &[],
+                target_triple: "x86_64-unknown-linux-gnu",
+                features_summary: "default",
+            })
+        };
+        let valid = &valid_execs[0];
+        assert!(validate(valid).is_valid());
+        let refuse = |execution: &IndependentTargetExecution, reason: &str| {
+            let report = validate(execution);
+            assert_eq!(report.original_exit_status, 0);
+            assert!(!report.decision.corrected_accept, "{reason}");
+            assert!(
+                report.adverse_evidence.iter().any(|e| e.contains(reason)),
+                "expected {reason:?} in {:?}",
+                report.adverse_evidence
+            );
+        };
+        let mut missing = valid.clone();
+        missing.binary_identity = None;
+        refuse(&missing, "missing compiled binary identity");
+        let mut empty = valid.clone();
+        empty.listed_all.clear();
+        empty.listed_ignored.clear();
+        empty.runner_stdout = "running 0 tests\n".into();
+        refuse(&empty, "no compiled test listing");
+        refuse(&empty, "executed no tests");
+        let mut unrelated = valid.clone();
+        unrelated.runner_stdout.push_str("test absent ... ok\n");
+        refuse(&unrelated, "unlisted test absent");
+        let mut wrong_build = valid.clone();
+        wrong_build.binary_identity.as_mut().unwrap().build_identity = Some("other".into());
+        refuse(&wrong_build, "build identity mismatch");
+        let mut partial = valid.clone();
+        partial.emitted_jsonl = partial
+            .emitted_jsonl
+            .lines()
+            .filter(|line| !line.contains("tr-beta-ok"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        refuse(
+            &partial,
+            "no T053 causal log matched test key rabs-demo::lib::rabs_demo::beta::dup",
+        );
     }
 }

@@ -67,7 +67,8 @@ mod runner {
     const MANIFEST_ENV: &str = "RABS_TEST_BINARIES";
     const MAX_FRAME: usize = 4 * 1024 * 1024;
     const MAX_LOG: usize = 64 * 1024 * 1024;
-    const WORKTREE_NAMES: [&str; 2] = ["rabs-wrap", "rabsd"];
+    const WORKTREE_BUILD_NAMES: [&str; 1] = ["rabsd"];
+    const WORKTREE_TEST_NAMES: [&str; 2] = ["rabs-wrap", "live_cargo_worktrees"];
     const CANONICAL_BUILD_NAMES: [&str; 3] = ["rabs-wrap", "rabs-wkr", "rabs-cargo-root"];
     const CANONICAL_TEST_NAMES: [&str; 2] = ["rabsd", "canonical_check_local"];
 
@@ -77,6 +78,7 @@ mod runner {
             "rabsd" => Some("rabsd/src/main.rs"),
             "rabs-wkr" => Some("rabs-wkr/src/main.rs"),
             "rabs-cargo-root" => Some("rabs-wkr/src/bin/rabs-cargo-root.rs"),
+            "live_cargo_worktrees" => Some("rabs-wrap/tests/live_cargo_worktrees.rs"),
             "canonical_check_local" => Some("rabsd/tests/canonical_check_local.rs"),
             _ => None,
         }
@@ -89,6 +91,13 @@ mod runner {
     }
 
     impl Suite {
+        fn harness(self) -> &'static str {
+            match self {
+                Self::Canonical => "canonical_check_local",
+                Self::Worktrees => "live_cargo_worktrees",
+            }
+        }
+
         fn as_str(self) -> &'static str {
             match self {
                 Self::Worktrees => "worktrees",
@@ -361,7 +370,7 @@ mod runner {
             let Some(profile) = value.get("profile").and_then(Value::as_object) else {
                 return Ok(());
             };
-            let harness = name == "canonical_check_local";
+            let harness = matches!(name, "canonical_check_local" | "live_cargo_worktrees");
             let expected_kind = if harness { "test" } else { "bin" };
             let kind_matches = target
                 .get("kind")
@@ -851,42 +860,29 @@ mod runner {
             args.profile.clone(),
         ];
         let canonical = args.suite == Suite::Canonical;
-        let packages = if canonical {
-            vec![
-                "-p".to_owned(),
-                "rabs-wrap".to_owned(),
-                "-p".to_owned(),
-                "rabs-wkr".to_owned(),
-            ]
-        } else {
-            vec![
-                "-p".to_owned(),
-                "rabs-wrap".to_owned(),
-                "-p".to_owned(),
-                "rabsd".to_owned(),
-            ]
-        };
         let mut build = vec![cargo_str.clone(), "build".to_owned()];
         build.extend(common.iter().cloned());
-        build.extend(packages);
+        // Cargo builds the integration test's own package binaries in the
+        // --no-run step. Collect that exact pair together: in particular the
+        // worktrees harness embeds CARGO_BIN_EXE_rabs-wrap, whose features
+        // can differ from a wrapper built in the daemon's dependency graph.
+        let (build_names, test_names): (&[&'static str], &[&'static str]) = if canonical {
+            build.extend(["-p", "rabs-wrap", "-p", "rabs-wkr"].map(str::to_owned));
+            (&CANONICAL_BUILD_NAMES, &CANONICAL_TEST_NAMES)
+        } else {
+            build.extend(["-p", "rabsd"].map(str::to_owned));
+            (&WORKTREE_BUILD_NAMES, &WORKTREE_TEST_NAMES)
+        };
         build.push("--bins".to_owned());
         build.push("--message-format=json-render-diagnostics".to_owned());
 
-        let test_target = if canonical {
-            vec![
-                "-p".to_owned(),
-                "rabsd".to_owned(),
-                "--test".to_owned(),
-                "canonical_check_local".to_owned(),
-            ]
-        } else {
-            vec![
-                "-p".to_owned(),
-                "rabs-wrap".to_owned(),
-                "--test".to_owned(),
-                "live_cargo_worktrees".to_owned(),
-            ]
-        };
+        let test_target = [
+            "-p",
+            if canonical { "rabsd" } else { "rabs-wrap" },
+            "--test",
+            args.suite.harness(),
+        ]
+        .map(str::to_owned);
         let mut test_options = vec!["--nocapture".to_owned()];
         if canonical {
             test_options.push("--include-ignored".to_owned());
@@ -905,16 +901,11 @@ mod runner {
         test.extend(test_options);
         test.extend(args.test_args.iter().cloned());
 
-        let test_preparation = if canonical {
-            let mut prep = vec![cargo_str, "test".to_owned()];
-            prep.extend(common);
-            prep.extend(test_target);
-            prep.push("--no-run".to_owned());
-            prep.push("--message-format=json-render-diagnostics".to_owned());
-            Some(prep)
-        } else {
-            None
-        };
+        let mut test_preparation = vec![cargo_str, "test".to_owned()];
+        test_preparation.extend(common);
+        test_preparation.extend(test_target);
+        test_preparation.push("--no-run".to_owned());
+        test_preparation.push("--message-format=json-render-diagnostics".to_owned());
 
         let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         for key in [
@@ -950,11 +941,6 @@ mod runner {
                 output.display()
             );
             let mut build_log = create_private_log(&output.join("cargo-build.jsonl"))?;
-            let build_names: &[&'static str] = if canonical {
-                &CANONICAL_BUILD_NAMES
-            } else {
-                &WORKTREE_NAMES
-            };
             let (status, maybe_binaries) = collect_build(
                 &cargo,
                 &build[1..],
@@ -977,33 +963,34 @@ mod runner {
                 if wkr_parent != root_parent {
                     return Err("worker and Cargo supervisor artifacts are not siblings".to_owned());
                 }
-                let prep_cmd = test_preparation
-                    .as_ref()
-                    .expect("canonical suite prepares integration binary");
-                let mut test_log = create_private_log(&output.join("cargo-test-build.jsonl"))?;
-                let (prep_status, maybe_test_bins) = collect_build(
-                    &cargo,
-                    &prep_cmd[1..],
-                    &workspace,
-                    &env,
-                    &mut test_log,
-                    &CANONICAL_TEST_NAMES,
-                )?;
-                drop(test_log);
-                report["test_preparation_exit"] = json!(prep_status);
-                if prep_status != 0 {
-                    return Ok(prep_status);
-                }
-                for (name, artifact) in &binaries {
-                    if &fingerprint(Path::new(&artifact.path))? != artifact {
-                        return Err(format!("test preparation changed the prepared {name}"));
-                    }
-                }
-                let (test_bins, test_feats) = maybe_test_bins
-                    .ok_or_else(|| "Cargo did not report canonical test binaries".to_owned())?;
-                binaries.extend(test_bins);
-                binary_features.extend(test_feats);
             }
+            let mut test_log = create_private_log(&output.join("cargo-test-build.jsonl"))?;
+            let (prep_status, maybe_test_bins) = collect_build(
+                &cargo,
+                &test_preparation[1..],
+                &workspace,
+                &env,
+                &mut test_log,
+                test_names,
+            )?;
+            drop(test_log);
+            report["test_preparation_exit"] = json!(prep_status);
+            if prep_status != 0 {
+                return Ok(prep_status);
+            }
+            for (name, artifact) in &binaries {
+                if &fingerprint(Path::new(&artifact.path))? != artifact {
+                    return Err(format!("test preparation changed the prepared {name}"));
+                }
+            }
+            let (test_bins, test_feats) =
+                maybe_test_bins.ok_or_else(|| "Cargo did not report test binaries".to_owned())?;
+            binaries.extend(test_bins);
+            binary_features.extend(test_feats);
+            // Enumerate the prepared artifact before running the suite. Never
+            // launch a replacement binary to explain an earlier execution.
+            let listing =
+                try_list_compiled_test_binary(Path::new(&binaries[args.suite.harness()].path));
             report["preparation_seconds"] = json!(start.elapsed().as_secs_f64());
 
             let manifest_path = output.join("binaries.json");
@@ -1097,8 +1084,7 @@ mod runner {
                 .env_clear()
                 .envs(&env)
                 .stdin(Stdio::inherit());
-            let (test_status, captured_stdout, captured_stderr) =
-                run_and_tee_command(&mut test_cmd, MAX_FRAME)?;
+            let (test_status, stdout, stderr) = run_and_tee_command(&mut test_cmd, MAX_FRAME)?;
             let test_elapsed = started_test.elapsed();
             let test_code = status_to_code(test_status);
             let test_signal = test_status.signal();
@@ -1108,7 +1094,7 @@ mod runner {
             let diag_summary = finalize_runner_t053_log(
                 &mut runner_log,
                 &suite_log_dir,
-                &captured_stderr,
+                &stderr.text,
                 &suite_name,
                 args.suite.as_str(),
                 &trace_id,
@@ -1124,26 +1110,39 @@ mod runner {
                 "non_compliant_lines": diag_summary.non_compliant_lines,
                 "missing_evidence": diag_summary.missing_evidence,
             });
+            let verification = binaries.iter().try_for_each(|(name, artifact)| {
+                if &fingerprint(Path::new(&artifact.path))? != artifact {
+                    return Err(format!("test execution changed the prepared {name}"));
+                }
+                Ok(())
+            });
+            let mut evidence_errors = diag_summary.collection_errors;
+            if let Err(error) = &verification {
+                evidence_errors.push(error.clone());
+            }
+            for (name, stream) in [("stdout", &stdout), ("stderr", &stderr)] {
+                if !stream.complete {
+                    evidence_errors.push(format!("incomplete test {name} capture"));
+                }
+            }
             report["independent_validation"] = build_independent_validation_json(
                 &workspace,
                 args.suite,
                 &binaries,
                 &binary_features,
+                listing,
+                evidence_errors,
                 &build_id,
-                &captured_stdout,
-                &captured_stderr,
+                &stdout.text,
+                &stderr.text,
                 &diag_summary.collected_jsonl,
                 test_code,
                 test_signal,
                 u64::try_from(test_elapsed.as_micros()).unwrap_or(u64::MAX),
             );
 
-            if canonical {
-                for (name, artifact) in &binaries {
-                    if &fingerprint(Path::new(&artifact.path))? != artifact {
-                        return Err(format!("test execution changed the prepared {name}"));
-                    }
-                }
+            if test_code == 0 {
+                verification?;
             }
             Ok(test_code)
         })();
@@ -1167,13 +1166,22 @@ mod runner {
         observed_runs: usize,
         non_compliant_lines: Vec<String>,
         missing_evidence: Vec<String>,
+        collection_errors: Vec<String>,
         collected_jsonl: String,
+    }
+
+    // A failed reader thread defaults to incomplete evidence. Never approve
+    // a prefix of a transcript that may have omitted a later failure.
+    #[derive(Default)]
+    struct CapturedStream {
+        text: String,
+        complete: bool,
     }
 
     fn run_and_tee_command(
         cmd: &mut Command,
         capture_limit: usize,
-    ) -> Result<(ExitStatus, String, String), String> {
+    ) -> Result<(ExitStatus, CapturedStream, CapturedStream), String> {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
@@ -1187,8 +1195,10 @@ mod runner {
             .take()
             .ok_or_else(|| "Cargo test stderr pipe unavailable".to_owned())?;
 
-        let out_handle = thread::spawn(move || tee_stream(child_stdout, true, capture_limit));
-        let err_handle = thread::spawn(move || tee_stream(child_stderr, false, capture_limit));
+        let out_handle =
+            thread::spawn(move || tee_stream(child_stdout, io::stdout(), capture_limit));
+        let err_handle =
+            thread::spawn(move || tee_stream(child_stderr, io::stderr(), capture_limit));
 
         let status = child
             .wait()
@@ -1198,30 +1208,35 @@ mod runner {
         Ok((status, captured_stdout, captured_stderr))
     }
 
-    fn tee_stream<R: Read>(mut reader: R, is_stdout: bool, capture_limit: usize) -> String {
+    fn tee_stream(
+        mut reader: impl Read,
+        mut output: impl Write,
+        capture_limit: usize,
+    ) -> CapturedStream {
         let mut captured = Vec::new();
+        let mut complete = true;
         let mut buf = [0_u8; 16 * 1024];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
                 Ok(n) => {
-                    if is_stdout {
-                        let mut out = io::stdout().lock();
-                        let _ = out.write_all(&buf[..n]);
-                        let _ = out.flush();
-                    } else {
-                        let mut err = io::stderr().lock();
-                        let _ = err.write_all(&buf[..n]);
-                        let _ = err.flush();
-                    }
-                    if captured.len() < capture_limit {
-                        let take = (capture_limit - captured.len()).min(n);
-                        captured.extend_from_slice(&buf[..take]);
-                    }
+                    let _ = output.write_all(&buf[..n]);
+                    let _ = output.flush();
+                    let take = (capture_limit - captured.len()).min(n);
+                    complete &= take == n;
+                    captured.extend_from_slice(&buf[..take]);
                 }
             }
         }
-        String::from_utf8_lossy(&captured).into_owned()
+        CapturedStream {
+            text: String::from_utf8_lossy(&captured).into_owned(),
+            complete,
+        }
     }
 
     fn try_list_compiled_test_binary(exe: &Path) -> Result<(Vec<String>, Vec<String>), String> {
@@ -1240,12 +1255,33 @@ mod runner {
             .args(["--list", "--format", "terse", "--ignored"])
             .output()
             .map_err(|err| format!("cannot execute {} --list --ignored: {err}", exe.display()))?;
-        let all = parse_libtest_terse_list(&String::from_utf8_lossy(&all_out.stdout));
-        let ignored = if ign_out.status.success() {
-            parse_libtest_terse_list(&String::from_utf8_lossy(&ign_out.stdout))
-        } else {
-            Vec::new()
+        if !ign_out.status.success() {
+            return Err(format!(
+                "{} --list --ignored exited {:?}",
+                exe.display(),
+                ign_out.status.code()
+            ));
+        }
+        let parse = |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|err| format!("invalid test listing for {}: {err}", exe.display()))?;
+            let tests = parse_libtest_terse_list(text);
+            if tests.len() != text.lines().filter(|line| !line.trim().is_empty()).count() {
+                return Err(format!(
+                    "invalid or duplicate test listing for {}",
+                    exe.display()
+                ));
+            }
+            Ok(tests)
         };
+        let all = parse(&all_out.stdout)?;
+        let ignored = parse(&ign_out.stdout)?;
+        if all.is_empty() || ignored.iter().any(|name| all.binary_search(name).is_err()) {
+            return Err(format!(
+                "empty or inconsistent test listing for {}",
+                exe.display()
+            ));
+        }
         Ok((all, ignored))
     }
 
@@ -1255,6 +1291,8 @@ mod runner {
         suite: Suite,
         binaries: &BTreeMap<String, Fingerprint>,
         binary_features: &BTreeMap<String, Vec<String>>,
+        listing: Result<(Vec<String>, Vec<String>), String>,
+        mut errors: Vec<String>,
         build_id: &str,
         runner_stdout: &str,
         runner_stderr: &str,
@@ -1263,28 +1301,12 @@ mod runner {
         signal: Option<i32>,
         duration_us: u64,
     ) -> Value {
-        let (crate_name, target_name, rel_src, exe_fp, features) = match suite {
-            Suite::Canonical => (
-                "rabsd",
-                "canonical_check_local",
-                "rabsd/tests/canonical_check_local.rs",
-                binaries.get("canonical_check_local"),
-                binary_features
-                    .get("canonical_check_local")
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
-            Suite::Worktrees => (
-                "rabs-wrap",
-                "live_cargo_worktrees",
-                "rabs-wrap/tests/live_cargo_worktrees.rs",
-                None,
-                binary_features
-                    .get("rabs-wrap")
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+        let crate_name = match suite {
+            Suite::Canonical => "rabsd",
+            Suite::Worktrees => "rabs-wrap",
         };
+        let target_name = suite.harness();
+        let rel_src = binary_source(target_name).expect("known integration test source");
 
         let target = CargoTargetSpec {
             crate_name: crate_name.to_owned(),
@@ -1295,23 +1317,12 @@ mod runner {
             required_features: Vec::new(),
         };
 
-        let mut list_missing_reason = None;
-        let (listed_all, listed_ignored) = if let Some(fp) = exe_fp {
-            match try_list_compiled_test_binary(Path::new(&fp.path)) {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    list_missing_reason = Some(reason);
-                    (Vec::new(), Vec::new())
-                }
-            }
-        } else {
-            list_missing_reason = Some(format!(
-                "test binary for {target_name} was built inline by `cargo test` without a pre-fingerprinted test artifact"
-            ));
+        let (listed_all, listed_ignored) = listing.unwrap_or_else(|reason| {
+            errors.push(reason);
             (Vec::new(), Vec::new())
-        };
+        });
 
-        let binary_identity = exe_fp.map(|fp| BinaryIdentity {
+        let binary_identity = binaries.get(target_name).map(|fp| BinaryIdentity {
             path: fp.path.clone(),
             sha256: Some(fp.sha256.clone()),
             size_bytes: Some(fp.size),
@@ -1322,7 +1333,10 @@ mod runner {
             target: target.clone(),
             build_status: SuiteBuildStatus::Built,
             binary_identity,
-            features,
+            features: binary_features
+                .get(target_name)
+                .cloned()
+                .unwrap_or_default(),
             listed_all,
             listed_ignored,
             runner_stdout: runner_stdout.to_owned(),
@@ -1335,7 +1349,7 @@ mod runner {
             declared_families: vec![TestFamily::Process],
         };
 
-        let report = validate_independent_runner_run(&IndependentValidationRequest {
+        let mut report = validate_independent_runner_run(&IndependentValidationRequest {
             expected_targets: std::slice::from_ref(&target),
             executions: std::slice::from_ref(&exec),
             floors: &[],
@@ -1348,6 +1362,14 @@ mod runner {
             target_triple: &format!("{}-unknown-linux-gnu", std::env::consts::ARCH),
             features_summary: "default",
         });
+        if !errors.is_empty() {
+            report.decision.corrected_accept = false;
+            report
+                .decision
+                .corrected_rejection_reasons
+                .extend_from_slice(&errors);
+            report.adverse_evidence.extend_from_slice(&errors);
+        }
 
         let prepared_binaries: Vec<Value> = binaries
             .iter()
@@ -1368,9 +1390,7 @@ mod runner {
             .iter()
             .map(|t| {
                 let mut missing = t.missing_data_reasons.clone();
-                if let Some(ref extra) = list_missing_reason {
-                    missing.push(extra.clone());
-                }
+                missing.extend_from_slice(&errors);
                 let cases_json: Vec<Value> = t
                     .cases
                     .iter()
@@ -1431,19 +1451,36 @@ mod runner {
         exit_code: i32,
     ) -> io::Result<RunnerDiagnosticsSummary> {
         let mut collected_jsonl = String::new();
-        if let Ok(entries) = fs::read_dir(suite_log_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
-                .collect();
-            paths.sort();
-            for path in paths {
-                if let Ok(content) = fs::read_to_string(&path) {
+        let mut collection_errors = Vec::new();
+        let mut paths = Vec::new();
+        match fs::read_dir(suite_log_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => {
+                            let path = entry.path();
+                            if path.extension().is_some_and(|ext| ext == "jsonl") {
+                                paths.push(path);
+                            }
+                        }
+                        Err(error) => collection_errors.push(format!("read log entry: {error}")),
+                    }
+                }
+            }
+            Err(error) => collection_errors.push(format!("read suite log directory: {error}")),
+        }
+        paths.sort();
+        for path in paths {
+            match fs::read_to_string(&path) {
+                Ok(content) if !content.trim().is_empty() => {
                     collected_jsonl.push_str(&content);
                     if !collected_jsonl.ends_with('\n') {
                         collected_jsonl.push('\n');
                     }
+                }
+                Ok(_) => collection_errors.push(format!("empty suite log {}", path.display())),
+                Err(error) => {
+                    collection_errors.push(format!("read suite log {}: {error}", path.display()))
                 }
             }
         }
@@ -1466,6 +1503,7 @@ mod runner {
             },
         );
         let mut missing_evidence = report.missing_evidence.clone();
+        missing_evidence.extend_from_slice(&collection_errors);
         if report.runs.is_empty() {
             missing_evidence.push(format!(
                 "suite {suite_name} emitted 0 T053 JSONL diagnostics in {}",
@@ -1513,6 +1551,7 @@ mod runner {
             observed_runs: report.runs.len(),
             non_compliant_lines: report.non_compliant_lines,
             missing_evidence,
+            collection_errors,
             collected_jsonl,
         })
     }
@@ -1521,6 +1560,19 @@ mod runner {
     mod tests {
         use super::*;
         use std::os::unix::fs::{PermissionsExt, symlink};
+
+        #[test]
+        fn tee_preserves_both_sides_of_the_capture_limit_and_marks_incomplete_evidence() {
+            let input = "a".repeat(16 * 1024 + 1);
+            for limit in [0, input.len() - 1, input.len(), input.len() + 1] {
+                let mut delivered = Vec::new();
+                let capture = tee_stream(input.as_bytes(), &mut delivered, limit);
+                assert_eq!(delivered, input.as_bytes());
+                assert_eq!(capture.text, input[..limit.min(input.len())]);
+                assert_eq!(capture.complete, limit >= input.len());
+            }
+            assert!(!CapturedStream::default().complete);
+        }
 
         #[test]
         fn decode_frame_rejects_duplicate_keys_and_non_objects() {

@@ -379,6 +379,10 @@ fn assert_preparing(decisions: &[serde_json::Value], reason: &str) {
 
 #[test]
 fn real_cargo_worktrees_receive_served_dependencies_that_stay_fresh() {
+    let _case = daemon_binary::trace_case!(
+        real_cargo_worktrees_receive_served_dependencies_that_stay_fresh,
+        "verified stock bytes, served dependencies and Cargo freshness"
+    );
     // Short root: the daemon socket path must fit sun_path.
     let dir = tempfile::Builder::new()
         .prefix("rc")
@@ -390,6 +394,10 @@ fn real_cargo_worktrees_receive_served_dependencies_that_stay_fresh() {
 
 #[test]
 fn real_cargo_binary_dep_info_worktrees_serve_exact_dependencies_and_stay_fresh() {
+    let _case = daemon_binary::trace_case!(
+        real_cargo_binary_dep_info_worktrees_serve_exact_dependencies_and_stay_fresh,
+        "checked served dep-info against sysroot, dependencies and subscriber paths"
+    );
     let dir = tempfile::Builder::new()
         .prefix("rc-binary")
         .tempdir_in("/tmp")
@@ -596,6 +604,10 @@ fn admitted_key(decisions: &[serde_json::Value], unit: &str) -> String {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn real_cargo_vendored_dependencies_serve_and_invalidate_actual_source_changes() {
+    let _case = daemon_binary::trace_case!(
+        real_cargo_vendored_dependencies_serve_and_invalidate_actual_source_changes,
+        "observed key changes for edited and unlisted vendored files"
+    );
     let dir = tempfile::Builder::new()
         .prefix("rc-vendor")
         .tempdir_in("/tmp")
@@ -664,6 +676,10 @@ fn real_cargo_vendored_dependencies_serve_and_invalidate_actual_source_changes()
 #[test]
 #[allow(clippy::too_many_lines)]
 fn real_cargo_warms_large_packages_and_prebuilt_dependencies_before_execution() {
+    let _case = daemon_binary::trace_case!(
+        real_cargo_warms_large_packages_and_prebuilt_dependencies_before_execution,
+        "verified cold inputs warmed before serving large dependencies"
+    );
     let dir = tempfile::Builder::new()
         .prefix("rc-large")
         .tempdir_in("/tmp")
