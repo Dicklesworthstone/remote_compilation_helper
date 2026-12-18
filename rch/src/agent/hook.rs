@@ -699,9 +699,15 @@ fn edit_codex_hook(
             groups.push(group);
         }
     }
+    // toml_edit emits trailing trivia verbatim, including an unterminated
+    // comment. A later appended table header must start on its own line.
+    let mut rendered = document.to_string();
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
     config
         .toml
-        .publish_with_peer(document.to_string().as_bytes(), dry_run, Some(&config.json))?;
+        .publish_with_peer(rendered.as_bytes(), dry_run, Some(&config.json))?;
     Ok(edit_result(true, dry_run, desired.is_some()))
 }
 
@@ -1269,7 +1275,15 @@ mod tests {
             );
             edit_codex_hook(&path, Some("rch-hook"), false).unwrap();
             let installed = std::fs::read_to_string(&path).unwrap();
-            assert!(installed.ends_with('\n'));
+            assert!(installed.ends_with('\n'), "input {original:?}");
+            for comment in original.lines().filter(|line| line.starts_with('#')) {
+                assert!(installed.lines().any(|line| line == comment));
+            }
+            assert_eq!(
+                edit_codex_hook(&path, Some("rch-hook"), false).unwrap(),
+                IdempotentResult::Unchanged
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
             let mut actual = toml::from_str::<toml::Table>(&installed).unwrap();
             let hooks = actual.get_mut("hooks").unwrap().as_table_mut().unwrap();
             let groups = hooks.remove("PreToolUse").unwrap();
