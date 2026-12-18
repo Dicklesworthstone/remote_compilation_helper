@@ -11,7 +11,9 @@ The next release operator and the engineers working on `bd-4bq1z` and `bd-eh0nw.
 distinguish a worker reservation, a program start and a delivered result. A false retry
 can execute a job twice. A prelaunch refusal after upload can spend a minute without
 executing anything. Retire this section after those two checks and `bd-yl5uv` have
-independent results for a matched release, including unsuccessful requests.
+independent results for a matched release, including unsuccessful requests. Keep
+the four decisions below with their implementation issues until independently
+verified or ruled out by the stated controls.
 
 ### What was actually exercised
 
@@ -114,8 +116,9 @@ Keep `.8` and `.9` as explicit prerequisites of `bd-4bq1z`.
 
 #### From registration to execution
 
-Resolve `bd-eh0nw.27` (preservation), `.28` (Codex) and `.29` (Gemini)
-before the three-host test `.30` contributes to `bd-4bq1z`. Share the
+Resolve `bd-eh0nw.27` (preservation), `.28` (Codex) and `.29` (Gemini).
+Run the cross-installer tests in `.33` and the independent discovery
+check in `.32` before the three-host test `.30` contributes to `bd-4bq1z`. Share the
 ownership rules. Keep the adapters specific to each host. A wrapper path
 that contains the letters `rch`, a disabled entry and a registration in
 another profile must all fail the active-hook check.
@@ -150,6 +153,70 @@ degraded prelaunch free-space check. Verify the low-space and unknown-space
 refusals, the warning and a real delivery on a matching worker. Report
 whether growth was supervised during execution separately. The reviewed
 code and the proposed change have different behavior.
+
+#### Four decisions for the next implementation pass
+
+**Start with the host's own answer.** A real Codex installation and a
+known-good control already give different answers to the same query. In
+`bd-eh0nw.32`, make inspection explicit and local. Allow one bounded host
+query per client, initially two seconds including teardown. Unknown stays
+unknown. Keep ordinary status and the hook itself free of new processes.
+In `.33` generate and shrink settings that exercise every writer. Compare
+unrelated permissions, handler order and behavior independently. Refusal
+and a second identical install must preserve bytes. Allow each adapter to
+prove discovery before any human approval or authorized execution test.
+
+**Find the single owner of a retry.** The receipt fixes in `bd-eh0nw.22`
+and `.23` can proceed while `.34` tests the [current owner](rch/src/hook.rs#L2918).
+Two readers checking then acting can grant twice in four of six orders in a
+small model. That is a counterexample to the algorithm, not evidence that
+RCH does so. Exercise all six orders with real ownership. In `.35`, keep
+positive observations for the exact attempt independent of arrival order.
+Only the owner can establish that the history is complete, the prelaunch
+refusals were transient, nothing ran, release and retirement succeeded, disk
+growth was zero where applicable, and policy and time still permit another
+attempt. Persist intent before sending. A confirmed empty selection can
+restore eligibility. An unanswered query requires reconciliation. In `.36`
+interrupt the owner on both sides of dispatch. Require one legitimate
+successor, no duplicate payload and no leaked allocation.
+
+**Check the report the caller will actually read.** A fresh worker directory
+can be empty and the [local merge](README.md#starting-a-job-with-fresh-result-directories)
+can still leave an older report visible. On build `30154070756951249` the
+installed `jobs show` exposed no individual filenames or hashes. The local
+1,204-byte publication journal survived retirement. Independent recomputation
+matched the phase binding, all seven frame checksums, the terminal seal and
+both published file hashes. This proves that usable evidence existed for
+one job. No incorrect delivery was observed.
+
+In `bd-eh0nw.37` → `.38` → `.39`, answer two questions on explicit
+inspection. Did this exact attempt publish the requested relative path,
+and do the bytes match now? Reuse the [bound recipe](rch/src/hook/publication_state.rs#L34)
+and [sealed replay](rch/src/hook/publication_journal.rs#L375). The proposed
+`rch jobs show WRAPPER --verify-result reports/test.json` must not create
+a lock file, change permissions, start recovery or scan unrelated outputs.
+Only a complete verified history can establish absence. Check two jobs that
+share a destination, identical bytes under different names, an empty second
+result, interrupted collection, later edits and unavailable evidence.
+Publication alone cannot establish that the payload authored the file.
+
+**Measure before reserving space.** `bd-xehux.1` and `.2` investigate
+the interval between the existing reservation probe and the final locked
+check. At 54 GiB free with an 8 GiB floor, requests for 22 and 25 GiB fit
+individually. In 18 of 20 interleavings of two probe, upload and launch
+sequences one upload is wasted. A provisional reservation prevents those
+late refusals in the model but changes the first winner eight times. At
+55 GiB both fit in every order. A stalled holder can delay another caller.
+These counts predict no fleet rate.
+
+Keep `bd-xehux.3` deferred unless matched tools show material losses caused
+by new competing reservations. Separate stale samples, overlapping charges,
+external writes and CPU contention. Keep the [worker's launch check](rch-wkr/src/disk_supervisor/ledger.rs#L528)
+and protect both staging and project devices. Expiry cannot retire a live
+writer. Compare against the live matched probe in `.4`, including missed
+deadlines, useful deliveries, wasted bytes and tail waits by job size.
+Stop on a loss. Race expiry against retry ownership in `.5` only after
+the separate tests pass. No joint rollout follows from a model.
 
 #### Release checks for the original ten goals
 
