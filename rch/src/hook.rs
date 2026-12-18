@@ -1017,7 +1017,9 @@ pub fn install_hook_mode_panic_handler() {
                 // Hook mode: log to stderr quietly, then exit 0 so the
                 // agent's Bash command runs locally. Don't print the
                 // backtrace to stderr (Claude Code may surface it).
-                eprintln!("[rch] hook panicked; falling open. (set RUST_BACKTRACE=1 to see)");
+                HookReporter::stream_stderr(
+                    "[rch] hook panicked; falling open. (set RUST_BACKTRACE=1 to see)\n",
+                );
                 if std::env::var("RUST_BACKTRACE")
                     .ok()
                     .as_deref()
@@ -1360,7 +1362,8 @@ fn remote_required_refusal_exit(reason: &str, retryable: Option<bool>) -> (Strin
         // A transient cause alone grants no permission to submit new work.
         format!(
             "[RCH] remote required; refusing local fallback ({reason}) — retryable \
-             only after confirming every attempt was released without starting"
+             only if the owner confirms every attempt was released without starting, \
+             policy allows it and retry budget remains"
         )
     } else {
         format!("[RCH] remote required; refusing local fallback ({reason})")
@@ -6182,7 +6185,7 @@ pub async fn run_exec(
                 )
                 .reservation_failed(),
             );
-            eprintln!("{}", serde_json::to_string(&warning)?);
+            reporter.summary_critical(&serde_json::to_string(&warning)?);
             release_worker(&config.general.socket_path, &worker.id, estimated_cores,
                 Some(remote_build_id), Some(EXIT_BUILD_ERROR), None, None, None, Some(&wrapper_id)).await
                 .context("reservation release failed after durable admission failure; command was not executed")?;
@@ -7357,7 +7360,9 @@ pub async fn run_exec(
                     .join(", ");
                 reporter.summary_critical(&format!(
                     "[RCH] incompatible worker {} remains excluded for this mapping; \
-                     other workers are temporarily busy ({workers}); remote admission is retryable",
+                     other workers are temporarily busy ({workers}); remote admission is retryable \
+                     only if the owner confirms every attempt was released without starting, \
+                     policy allows it and retry budget remains",
                     fault.failed_worker
                 ));
                 emit_exec_envelope(&ExecResultEnvelope {
@@ -7555,12 +7560,13 @@ impl HookReporter {
         }
     }
 
-    /// Emit a message that MUST reach the operator/agent regardless of the
-    /// configured output visibility. Reserved for the one line explaining a
-    /// non-zero exit — a fail-closed refusal or a hard error — which visibility
-    /// settings (progress/celebration chrome) must never suppress. Same
-    /// always-on-stderr contract as the RCH-E309 artifact-transfer diagnostic
-    /// (rch#31).
+    /// Stream worker output verbatim, including partial lines. Failure to
+    /// display it must never interrupt receipt capture or worker release.
+    fn stream_stderr(chunk: &str) {
+        let _ = io::stderr().lock().write_all(chunk.as_bytes());
+    }
+
+    /// Critical diagnostics must bypass the progress visibility setting.
     fn summary_critical(&self, message: &str) {
         // Even a full diagnostic sink must leave the exit status and the
         // execution receipt on stdout intact.
@@ -7953,27 +7959,20 @@ fn emit_first_run_message(worker: &SelectedWorker, remote_ms: u64, local_ms: Opt
     let divider = "----------------------------------------";
     let remote = format_duration_ms(Duration::from_millis(remote_ms));
 
-    eprintln!();
-    eprintln!("{}", divider);
-    eprintln!("First remote build complete!");
-    eprintln!();
-
-    if let Some(local_ms) = local_ms {
+    let estimate = if let Some(local_ms) = local_ms {
         let local = format_duration_ms(Duration::from_millis(local_ms));
-        eprintln!(
-            "Your build ran on '{}' in {} (local estimate ~{}).",
-            worker.id, remote, local
-        );
+        format!(" (local estimate ~{local})")
     } else {
-        eprintln!("Your build ran on '{}' in {}.", worker.id, remote);
-    }
-
-    eprintln!("RCH will run silently in the background from now on.");
-    eprintln!();
-    eprintln!("To see build activity: rch status --jobs");
-    eprintln!("To disable this message: rch config set first_run_complete true");
-    eprintln!("{}", divider);
-    eprintln!();
+        String::new()
+    };
+    HookReporter::stream_stderr(&format!(
+        "\n{divider}\nFirst remote build complete!\n\n\
+         Your build ran on '{}' in {remote}{estimate}.\n\
+         RCH will run silently in the background from now on.\n\n\
+         To see build activity: rch status --jobs\n\
+         To disable this message: rch config set first_run_complete true\n{divider}\n\n",
+        worker.id
+    ));
 }
 
 /// Process a hook request and return the output.
@@ -9072,7 +9071,7 @@ mod requested_worker_retry_tests {
             let reason = format!("job admission exhausted: {}", refusal.summary);
             let (summary, exit_code) = remote_required_refusal_exit(&reason, refusal.retryable);
             assert_eq!(exit_code, EXIT_BUILD_ERROR);
-            assert!(!summary.ends_with("— retryable"));
+            assert!(!summary.contains("— retryable"));
             assert!(summary.contains("insufficient_capacity"));
         }
     }
@@ -9093,7 +9092,7 @@ mod requested_worker_retry_tests {
             let (summary, exit_code) =
                 remote_required_refusal_exit(&refusal.summary, refusal.retryable);
             assert_eq!(exit_code, EXIT_BUILD_ERROR);
-            assert!(!summary.ends_with("— retryable"));
+            assert!(!summary.contains("— retryable"));
         }
     }
 
@@ -9115,7 +9114,10 @@ mod requested_worker_retry_tests {
             let (summary, exit_code) =
                 remote_required_refusal_exit(&refusal.summary, refusal.retryable);
             assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
-            assert!(summary.ends_with("— retryable"));
+            assert!(summary.ends_with(
+                "— retryable only if the owner confirms every attempt was released without starting, \
+                 policy allows it and retry budget remains"
+            ));
         }
 
         // The aggregate daemon reason may describe the permanent member, but
@@ -9191,7 +9193,7 @@ mod requested_worker_retry_tests {
         let (summary, exit_code) =
             remote_required_refusal_exit(&refusal.summary, refusal.retryable);
         assert_eq!(exit_code, EXIT_BUILD_ERROR);
-        assert!(!summary.ends_with("— retryable"));
+        assert!(!summary.contains("— retryable"));
     }
 }
 

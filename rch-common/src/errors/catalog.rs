@@ -951,7 +951,9 @@ impl ErrorCode {
                 "Try full rebuild with --release",
             ],
             Self::BuildArtifactMissing => &[
-                "Verify build completed successfully",
+                "Check the original exec receipt and preserve payload_exit_code even when delivery failed",
+                "Use `rch jobs show <wrapper-id>` to inspect the original job and `rch jobs recover <wrapper-id>` only for pending delivery",
+                "Verify the files before using them. A terminal acknowledgement does not prove delivery",
                 "Check artifact path configuration",
                 "Review build output for artifact location",
             ],

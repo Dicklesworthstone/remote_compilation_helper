@@ -172,6 +172,7 @@ export function check(diag: Diagnose, caps: Capabilities, read: (path: string) =
   const hook = read("rch/src/hook.rs");
   if (!hook.includes("const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;") || !hook.includes("const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;") || !hook.includes("const EXIT_RESOURCE_REFUSED: i32 = 120;"))
     problems.push("rch/src/hook.rs changed the delivery or refusal exit codes");
+  const windows = read("rch/src/hook_windows.rs");
   // The table `rch capabilities` prints is `exit_code_capabilities()` in rch/src/main.rs: one `ExitCodeCapability` per
   // code, the code a number or one of hook.rs's EXIT_* constants, each string a literal however rustfmt wraps it.
   const main = read("rch/src/main.rs");
@@ -186,11 +187,19 @@ export function check(diag: Diagnose, caps: Capabilities, read: (path: string) =
       const meaning = literal(block, "meaning");
       const action = literal(block, "agent_action");
       if (Number.isNaN(code) || meaning === undefined || action === undefined) problems.push(`can't read rch capabilities' entry for ${expr || "an exit code"}`);
-      else table.set(code, { meaning, action });
+      else {
+        if (table.has(code)) problems.push(`rch capabilities lists exit ${code} twice`);
+        if (expr.startsWith("hook::") && !windows.includes(`const ${expr.slice(6)}: i32 = ${code};`))
+          problems.push(`rch/src/hook_windows.rs disagrees with ${expr} for exit ${code}`);
+        table.set(code, { meaning, action });
+      }
     }
   }
+  const seen = new Set<number>();
   for (const x of caps.data.exit_codes) {
     if (x === CUT) continue;
+    if (seen.has(x.code)) problems.push(`the capture lists exit ${x.code} twice`);
+    seen.add(x.code);
     const real = table.get(x.code);
     if (real?.meaning !== x.meaning) problems.push(`rch capabilities no longer means "${x.meaning}" by exit ${x.code}`);
     else if (real.action !== x.agent_action) problems.push(`rch capabilities no longer tells an agent "${x.agent_action}" for exit ${x.code}`);

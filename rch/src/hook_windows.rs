@@ -11,7 +11,7 @@ use rch_common::{
     CommandPriority, CommandTimingBreakdown, CompilationKind, RequiredRuntime, SelectionResponse,
     ToolchainInfo, WorkerId,
 };
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 // The pure command-parsing / project-identity helpers are platform-neutral
@@ -161,7 +161,10 @@ pub async fn run_exec(
             "{reason}: remote execution requires the Unix daemon transport; no local command was started"
         )
     })?;
-    eprintln!("[RCH] local ({reason}; Unix daemon transport unavailable)");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "[RCH] local ({reason}; Unix daemon transport unavailable)"
+    );
 
     let status = std::process::Command::new("cmd") // ubs:ignore — explicit local execution permitted by the policy above.
         .arg("/C")

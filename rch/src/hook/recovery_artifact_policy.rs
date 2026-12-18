@@ -390,7 +390,8 @@ fn apply(
         .retrieval_min_free_bytes
         .max(recipe.transfer.retrieval_min_free_bytes);
     let previous = stage.publish(writer, &lease, next.storage_value()?, reserve)?;
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr().lock(),
         "[RCH] refined implicit Make artifact selection for {}: excluded directories {:?}; prior journal {}; prior staging retained; compilation was not replayed",
         request.wrapper_id,
         request.directories,

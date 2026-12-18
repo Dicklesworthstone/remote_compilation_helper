@@ -228,6 +228,52 @@ pub struct InvocationRecord {
 /// Current schema version.
 pub const INVOCATION_RECORD_VERSION: u32 = 1;
 
+/// Allow one complete recorder generation per row, excluding LF or CRLF.
+pub const MAX_CORPUS_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One physical corpus row. Invalid bytes must never become command text.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CorpusRow<'a> {
+    /// Strict UTF-8, excluding the line terminator. May be blank.
+    Text(&'a str),
+    /// A bounded row containing invalid UTF-8.
+    InvalidUtf8,
+    /// The entire row was consumed without decoding its prefix.
+    Oversized,
+}
+
+/// Frame before decoding so a damaged record cannot absorb the next record.
+/// Returns `None` only at EOF. Errors reading or draining a row propagate.
+pub fn read_corpus_row<'a>(
+    reader: &mut impl std::io::BufRead,
+    scratch: &'a mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<Option<CorpusRow<'a>>> {
+    use std::io::BufRead as _;
+
+    scratch.clear();
+    let mut bounded = std::io::Read::take(&mut *reader, (limit as u64).saturating_add(2));
+    let count = bounded.read_until(b'\n', scratch)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if scratch.last() == Some(&b'\n') {
+        scratch.pop();
+        if scratch.last() == Some(&b'\r') {
+            scratch.pop();
+        }
+    } else if count > limit {
+        reader.skip_until(b'\n')?;
+    }
+    Ok(Some(if scratch.len() > limit {
+        CorpusRow::Oversized
+    } else if let Ok(text) = std::str::from_utf8(scratch) {
+        CorpusRow::Text(text)
+    } else {
+        CorpusRow::InvalidUtf8
+    }))
+}
+
 /// B002 correlates original arguments, including a zero after every word.
 /// A match checks consistency with the display, never authenticity.
 #[must_use]
@@ -361,6 +407,25 @@ impl InvocationRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corpus_framing_drains_only_the_oversized_row() {
+        let mut input = &b"\r\n1234\r\n12345\n123456789\n\xff\nlast"[..];
+        let mut scratch = Vec::new();
+        for expected in [
+            CorpusRow::Text(""),
+            CorpusRow::Text("1234"),
+            CorpusRow::Oversized,
+            CorpusRow::Oversized,
+            CorpusRow::InvalidUtf8,
+            CorpusRow::Text("last"),
+        ] {
+            let row = read_corpus_row(&mut input, &mut scratch, 4).unwrap();
+            assert_eq!(row, Some(expected));
+            assert!(scratch.len() <= 6);
+        }
+        assert_eq!(read_corpus_row(&mut input, &mut scratch, 4).unwrap(), None);
+    }
 
     fn record_with(argv: &[&str], env: &[(&str, &str)]) -> InvocationRecord {
         let argv: Vec<RawBytes> = argv.iter().map(|s| RawBytes::from(*s)).collect();

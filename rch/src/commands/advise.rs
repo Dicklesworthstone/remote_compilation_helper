@@ -19,7 +19,8 @@ use std::process::Command;
 use anyhow::Context as _;
 use rabs_key::advise::{Advice, AdviceKind, AdviseInputs, advise};
 use rabs_protocol::invocation_record::{
-    INVOCATION_RECORD_VERSION, ToolKind, argv_correlation, unchanged_display,
+    CorpusRow, INVOCATION_RECORD_VERSION, MAX_CORPUS_LINE_BYTES, ToolKind, argv_correlation,
+    read_corpus_row, unchanged_display,
 };
 use serde::Deserialize;
 
@@ -147,7 +148,7 @@ pub fn run(args: &AdviseArgs, ctx: &OutputContext) -> anyhow::Result<()> {
         "no Cargo manifest at {}; pass --manifest-path",
         manifest.display()
     );
-    let platform = host_platform();
+    let platform = host_platform(&manifest);
     let metadata = cargo_metadata(&manifest, platform.as_deref())?;
     let reports = if args.timings.is_empty() {
         discover_timing_reports(
@@ -222,9 +223,15 @@ struct DepKind {
     kind: Option<String>,
 }
 
-fn host_platform() -> Option<String> {
+fn host_platform(manifest: &Path) -> Option<String> {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc).arg("-vV").output().ok()?;
+    // Let rustup select the same workspace toolchain as cargo metadata.
+    let manifest = std::path::absolute(manifest).ok()?;
+    let output = Command::new(rustc)
+        .current_dir(manifest.parent()?)
+        .arg("-vV")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -237,8 +244,9 @@ fn host_platform() -> Option<String> {
 pub(crate) fn cargo_metadata(manifest: &Path, platform: Option<&str>) -> anyhow::Result<Metadata> {
     let mut command = metadata_command(manifest, platform)?;
     let mut output = command.output().context("cannot run cargo metadata")?;
-    if !output.status.success() {
+    if output.status.code() == Some(101) {
         // A missing/stale lock or an uncached dependency can prevent resolution.
+        // Only retry Cargo's command error. Preserve interrupts and strict refusals.
         // Keep workspace and corpus advice available, but never let Cargo repair
         // the lock or fetch dependencies on behalf of a read-only query.
         let members = command
@@ -760,10 +768,12 @@ struct TestSuite {
     cwd: String,
     directories: Vec<String>,
     manifest: Option<String>,
+    nextest: bool,
     workspace: bool,
     packages: BTreeSet<String>,
     tests: BTreeSet<String>,
     other_selectors: BTreeSet<(String, Option<String>)>,
+    filters: BTreeSet<(String, String)>,
 }
 
 impl TestSuite {
@@ -880,6 +890,28 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
         let (option, attached) = word
             .split_once('=')
             .map_or((word, None), |(key, value)| (key, Some(value)));
+        let short = short_value_option(word);
+        // Preserve request scope without echoing private filter expressions,
+        // target paths or archive names in the rendered recommendation.
+        let scope = match option {
+            "--target" => Some((option, attached)),
+            "--filterset" | "--filter-expr" if nextest => Some(("--filterset", attached)),
+            "--partition" | "--archive-file" | "--profile" if nextest => Some((option, attached)),
+            _ if nextest => match short {
+                Some(('E', offset)) => Some(("--filterset", offset.map(|i| &word[i..]))),
+                Some(('P', offset)) => Some(("--profile", offset.map(|i| &word[i..]))),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((key, operand)) = scope {
+            let value = operand.or_else(|| args.next())?;
+            if value.is_empty() || value == "--" {
+                return None;
+            }
+            suite.filters.insert((key.to_owned(), value.to_owned()));
+            continue;
+        }
         match option {
             "--workspace" | "--all" => suite.workspace = true,
             "--all-targets" | "--lib" | "--bins" | "--examples" | "--tests" | "--benches"
@@ -898,7 +930,6 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
             }
             _ => {}
         }
-        let short = short_value_option(word);
         if option == "--manifest-path" || matches!(short, Some(('C' | 'm', _))) {
             let value = match short {
                 Some((_, Some(offset))) => &word[offset..],
@@ -930,6 +961,8 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
             slot.insert(value.to_owned());
         } else if takes_separate_value(word) {
             args.next()?;
+        } else if running && !word.starts_with('-') {
+            suite.filters.insert(("filter".to_owned(), word.to_owned()));
         } else if !running && !word.starts_with(['-', '+']) {
             match word {
                 "test" | "t" if !nextest => running = true,
@@ -942,6 +975,7 @@ fn test_command(cwd: &str, words: &[String]) -> Option<TestCommand> {
     if !running {
         return Some(TestCommand::Other);
     }
+    suite.nextest = nextest;
     Some(TestCommand::Run(suite))
 }
 
@@ -975,11 +1009,11 @@ fn labeled_suites(
 }
 
 fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
-    use std::io::{BufRead as _, BufReader};
+    use std::io::BufReader;
 
     let file = std::fs::File::open(path)
         .with_context(|| format!("cannot open B002 corpus {}", path.display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut records_parsed = 0_usize;
     let mut test_invocations = 0_usize;
     let mut compile_only = 0_usize;
@@ -988,12 +1022,18 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
     let mut per_suite_ms: BTreeMap<TestSuite, (u64, usize)> = BTreeMap::new();
     let mut total_test_wall_ms = 0_u64;
 
-    for line in reader.split(b'\n') {
-        let line = line.with_context(|| format!("read {}", path.display()))?;
-        if line.iter().all(u8::is_ascii_whitespace) {
+    let mut bytes = Vec::new();
+    while let Some(row) = read_corpus_row(&mut reader, &mut bytes, MAX_CORPUS_LINE_BYTES)
+        .with_context(|| format!("read {}", path.display()))?
+    {
+        let CorpusRow::Text(line) = row else {
+            malformed_lines += 1;
+            continue;
+        };
+        if line.trim().is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             malformed_lines += 1;
             continue;
         };
@@ -1196,7 +1236,7 @@ fn build_report_with_sources(
     }
     Ok(AdviseReport {
         workspace_root: metadata.workspace_root.display().to_string(),
-        platform,
+        platform: platform.filter(|_| metadata.resolve.is_some()),
         profile,
         timing_reports,
         skipped_reports: skipped,
@@ -1691,7 +1731,7 @@ const CONCURRENCY_DATA = [];
             assert!(status.success(), "cargo build -p {member}");
         }
         let manifest = root.join("Cargo.toml");
-        let platform = host_platform();
+        let platform = host_platform(&manifest);
         let meta = cargo_metadata(&manifest, platform.as_deref()).unwrap();
         let reports = discover_timing_reports(&target.join("cargo-timings"), 20);
         assert_eq!(reports.len(), 3, "one report per build");
@@ -1907,6 +1947,48 @@ const CONCURRENCY_DATA = [];
         for command in ["echo cargo test", "'cargo test' -p wrong", "cargo test -p"] {
             assert_eq!(classify(command), None, "{command}");
         }
+    }
+
+    #[test]
+    fn runner_scope_and_filters_are_private_and_aliases_group_together() {
+        let suite = |cmd: &str| {
+            let words = shell_words::split(cmd).unwrap();
+            let Some(TestCommand::Run(key)) = test_command("/work/app", &words) else {
+                panic!("{cmd}");
+            };
+            key
+        };
+        let mut totals = BTreeMap::new();
+        for cmd in [
+            "cargo test",
+            "cargo test private_a",
+            "cargo test private_b",
+            "cargo test --target private_a",
+            "cargo test --target=private_b",
+            "cargo nextest run",
+            "cargo nextest run --partition hash:1/2",
+            "cargo nextest run --partition=hash:2/2",
+            "cargo nextest run -E 'test(private_a)'",
+            "cargo nextest run --filterset 'test(private_b)'",
+            "cargo nextest run --profile private_a",
+            "cargo nextest run --archive-file /private_a",
+        ] {
+            let key = suite(cmd);
+            assert_eq!(key.label(), "app");
+            assert!(totals.insert(key, (250, 1)).is_none(), "{cmd}");
+        }
+        for cmd in [
+            "cargo nextest run -qE=test(private_a)",
+            "cargo-nextest nextest run --filter-expr=test(private_a)",
+            "cargo-nextest run --filterset test(private_a)",
+        ] {
+            assert_eq!(suite(cmd), suite("cargo nextest run -E test(private_a)"));
+        }
+        assert_eq!(
+            suite("cargo nextest run -Pprivate_a"),
+            suite("cargo nextest run --profile=private_a")
+        );
+        assert!(labeled_suites(totals).all(|(name, _)| !name.contains("private")));
     }
 
     #[test]

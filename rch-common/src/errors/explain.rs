@@ -266,7 +266,9 @@ fn incident_remediation(v: IncidentReasonCode) -> Vec<String> {
             "If persistent, exclude churny build dirs via `[transfer] exclude_patterns`.",
         ],
         I::ArtifactMiss => &[
-            "Re-run the build; inspect the remote target dir and artifact patterns with `rch diagnose \"<command>\" --json`.",
+            "Inspect the original job with `rch jobs show <wrapper-id>`. Keep the exec receipt and payload_exit_code.",
+            "Use `rch jobs recover <wrapper-id>` only for pending delivery. Verify the files before using them.",
+            "Inspect the remote target dir and artifact patterns with `rch diagnose \"<command>\" --json`.",
             "Ensure the worker has disk headroom: `rch doctor --reliability --scope pressure`.",
         ],
         I::QueueAmbiguity => &[
@@ -428,6 +430,25 @@ mod tests {
         assert_eq!(e.category, "config");
         assert!(!e.description.is_empty());
         assert!(e.requires_restart.is_none());
+    }
+
+    #[test]
+    fn missing_artifacts_preserve_the_original_job_and_payload() {
+        for code in ["RCH-I014", "RCH-E309"] {
+            let steps = lookup(code).unwrap().remediation.join(" ");
+            for required in [
+                "jobs show <wrapper-id>",
+                "payload_exit_code",
+                "jobs recover <wrapper-id>` only for pending delivery",
+                "Verify the files",
+            ] {
+                assert!(
+                    steps.contains(required),
+                    "{code} missing {required}: {steps}"
+                );
+            }
+            assert!(!steps.to_lowercase().contains("re-run"), "{code}: {steps}");
+        }
     }
 
     #[test]

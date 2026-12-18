@@ -1140,6 +1140,12 @@ mod tests {
             assert!(actual["identity"].get("remote_build_id").is_none());
             assert_eq!(actual["admission"]["remote_build_id"], digits);
             assert_eq!(data["jobs"][0]["lease"]["identity"]["remote_build_id"], id);
+            let other = rch_common::ApiResponse::ok("status", &data);
+            let text = ctx.encode_machine(&other, false).unwrap();
+            let json = toon_rust::toon_to_json(&text).unwrap();
+            let doc: Value = serde_json::from_str(&json).unwrap();
+            assert!(doc["data"]["record"]["id"].is_number());
+            assert!(doc["data"]["jobs"][0]["lease"]["identity"]["remote_build_id"].is_number());
         }
     }
 

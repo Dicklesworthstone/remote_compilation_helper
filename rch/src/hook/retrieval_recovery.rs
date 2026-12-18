@@ -6398,7 +6398,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
     let go_coverage_present = match session.collect_go_coverage(&base, &worker).await {
         Ok(present) => present,
         Err(error) if error.is::<GoCoverageEvidenceRejected>() => {
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[RCH] recovered Go coverage evidence was rejected: {error:#}; \
                  no report published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
             );
@@ -6450,7 +6451,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                     if !error.is::<CargoOutputContractRejected>() {
                         return Err(error);
                     }
-                    eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "[RCH] recovered Cargo output evidence is invalid: {error:#}; \
                          no build artifacts published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
                     );
@@ -6458,14 +6460,16 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 }
             }
             Err(error) if error.is::<crate::transfer::CargoArtifactEvidenceRejected>() => {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "[RCH] recovered Cargo output evidence was rejected: {error:#}; \
                      no build artifacts published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
                 );
                 rejected_cargo_evidence = true;
             }
             Err(error) if base.remote_path_absent(&worker, &root).await? => {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "[RCH] recovered Cargo output root is gone ({root}): {error:#}; \
                      no build artifacts published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
                 );
@@ -6552,13 +6556,14 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 .await;
                 match preflight {
                     Ok(Some(rejection)) => {
-                        eprintln!("[RCH] {rejection}");
+                        let _ = writeln!(std::io::stderr().lock(), "[RCH] {rejection}");
                         exit = EXIT_ARTIFACT_TRANSFER_FAILED;
                         break;
                     }
                     Ok(None) => {}
                     Err(error) if pipeline.remote_path_absent(&worker, &phase.remote).await? => {
-                        eprintln!(
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
                             "[RCH] recovered output root is gone before platform preflight: {error:#}"
                         );
                         exit = EXIT_ARTIFACT_TRANSFER_FAILED;
@@ -6574,7 +6579,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 // worker-side source claim on every retry. Like a rejected
                 // output set, it is a terminal build failure.
                 Err(error) if pipeline.remote_path_absent(&worker, &phase.remote).await? => {
-                    eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "[RCH] recovered outputs are gone from the worker ({}): {error:#}; \
                          treating the recovered build as failed (exit {EXIT_ARTIFACT_TRANSFER_FAILED})",
                         phase.remote
@@ -6585,7 +6591,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 Err(error) => return Err(error),
             };
             if let Err(error) = session.verify_native_outputs(index) {
-                eprintln!(
+                let _ = writeln!(
+                    std::io::stderr().lock(),
                     "[RCH] recovered native outputs are incomplete: {error:#}; \
                      no build artifacts published (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
                 );
@@ -6630,7 +6637,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                     None
                 };
                 if let Some(rejection) = rejection {
-                    eprintln!(
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
                         "[RCH] {rejection}; treating the recovered build as failed \
                          (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
                     );
@@ -6643,7 +6651,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
             if !publication_failure_is_terminal_in_recovery(&error) {
                 return Err(error);
             }
-            eprintln!(
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "[RCH] recovered output publication refused ({}): {error:#}; \
                  treating the recovered build as failed (exit {EXIT_ARTIFACT_TRANSFER_FAILED})",
                 phase.name

@@ -344,7 +344,8 @@ pub(super) fn relocate(
         .retrieval_min_free_bytes
         .max(recipe.transfer.retrieval_min_free_bytes);
     let previous = stage.publish(writer, &lease, next, reserve)?;
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr().lock(),
         "[RCH] relocated collection for {wrapper} to {}; prior journal {}; \
          old staging {}; publication checkpoints preserved; compilation was not replayed",
         new_stage.display(),

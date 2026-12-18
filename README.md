@@ -1698,10 +1698,13 @@ which test commands dominate the supplied file. The report sums elapsed
 time for Cargo test and Nextest run requests, including compilation and
 failed attempts. Concurrent requests can overlap. A package or test
 target appears in the label when the request selects it unambiguously.
-RCH groups requests by the recorded directory, explicit directory and
-manifest options, and selector type. When two groups would print the
-same label, a numbered suffix keeps their evidence separate without
-printing parent directories. The numbers are local to the report. Keep
+RCH groups requests by runner, recorded directory, explicit directory
+and manifest options, and selector type. It keeps different `--target`
+values, positional filters, Nextest partitions and filter expressions
+separate. Arguments after `--` belong to the test harness and do not
+define a group. When two groups would print the same label, a numbered
+suffix separates their evidence without exposing parent directories or
+filter text. The numbers are local to the report. Keep
 corpora from different homes separate when they use identical `~/…`
 paths. The recorded directory alone cannot distinguish those homes.
 The share describes whole commands across the file, so it cannot tell you
@@ -1716,7 +1719,9 @@ directory to see which lockfile or cache inputs Cargo needs.
 The `corpus_tests` summary counts `--no-run` builds separately as `compile_only`.
 Listing tests contributes no test time. Check `unclassified_commands` and
 `malformed_lines` for excluded evidence, including redacted arguments and
-damaged records. For `dominating_tests` advice, JSON and TOON use
+damaged records. A row with invalid UTF-8 or more than 64 MiB of content
+counts once as malformed. Analysis continues at the next line.
+For `dominating_tests` advice, JSON and TOON use
 `expected_saved_ms: 0` with `NO_CLAIM_SAVINGS` to indicate unknown savings.
 
 #### Where did a warm build spend its time?

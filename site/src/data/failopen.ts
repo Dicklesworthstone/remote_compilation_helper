@@ -26,6 +26,9 @@ export const OUTCOME: Record<Outcome, string> = {
   held: "Kept for recovery",
 };
 
+const refusal = (reason: string) =>
+  `[RCH] remote required; refusing local fallback (${reason}) — retryable only if the owner confirms every attempt was released without starting, policy allows it and retry budget remains`;
+
 export const scenarios: Scenario[] = [
   {
     id: "notbuild",
@@ -54,7 +57,7 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (daemon unavailable) — retryable only after confirming every attempt was released without starting",
+      line: refusal("daemon unavailable"),
       exit: "103",
       text: "If the restart fails before launch, strict mode refuses the request. Check the receipt and every earlier attempt before retrying. A program can also exit 103.",
     },
@@ -71,7 +74,7 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (selection error: queue_timeout) — retryable only after confirming every attempt was released without starting",
+      line: refusal("selection error: queue_timeout"),
       exit: "103",
       text: "Same queue and wait. When the wait runs out, rch refuses instead of using your cores.",
     },
@@ -88,7 +91,7 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (toolchain missing on bolt; remote retries exhausted) — retryable only after confirming every attempt was released without starting",
+      line: refusal("toolchain missing on bolt; remote retries exhausted"),
       exit: "103",
       text: "The same retries on other workers. If they all fail, rch refuses instead of running locally. Run in the project, `rch workers sync-toolchain --all` installs its Rust toolchain on every worker.",
     },

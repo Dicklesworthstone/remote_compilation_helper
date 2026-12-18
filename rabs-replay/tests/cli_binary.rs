@@ -377,7 +377,8 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
         report["intent_to_green"],
         serde_json::json!({
             "completed_loops": 0, "unresolved_loops": 1,
-            "unknown_timing_or_identity": 1, "percentiles": null,
+            "unknown_timing_or_identity": 1, "skipped_malformed": 0,
+            "percentiles": null,
             "stage_breakdown": {"not_instrumented": "at least one completed loop"}
         })
     );

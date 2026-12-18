@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rabs_protocol::dashboards::{
     TerminalActionDisposition, TerminalActionOutcome, terminal_served_telemetry_from_outcomes,
 };
-use rabs_protocol::invocation_record::NormalizedOutcome;
+use rabs_protocol::invocation_record::{
+    CorpusRow, MAX_CORPUS_LINE_BYTES, NormalizedOutcome, read_corpus_row,
+};
 use rabs_protocol::redaction::REDACTED;
 use rabs_protocol::rolling_upgrade::parse_action_class_token;
 
@@ -532,10 +534,6 @@ fn parse_pair_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     })
 }
 
-// Allow up to one complete recorder generation in a single row. The cap
-// applies before decoding and excludes the line terminator.
-const MAX_CORPUS_LINE_BYTES: usize = 64 * 1024 * 1024;
-
 /// Locations use the same zero-based nonempty positions as selected_indexes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CorpusReadErrors {
@@ -578,32 +576,17 @@ fn read_corpus(
     let mut lines = Vec::new();
     let mut errors = CorpusReadErrors::default();
     let mut bytes = Vec::new();
-    loop {
-        bytes.clear();
-        let count = (&mut reader)
-            .take(limit as u64 + 2)
-            .read_until(b'\n', &mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
+    while let Some(row) = read_corpus_row(&mut reader, &mut bytes, limit)? {
+        match row {
+            CorpusRow::Oversized => errors.oversized.push(lines.len()),
+            CorpusRow::InvalidUtf8 => errors.invalid_utf8.push(lines.len()),
+            CorpusRow::Text(line) => {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_owned());
+                }
+                continue;
             }
-        } else if count > limit {
-            reader.skip_until(b'\n')?;
-        }
-        if bytes.len() > limit {
-            errors.oversized.push(lines.len());
-        } else if let Ok(line) = std::str::from_utf8(&bytes) {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                lines.push(trimmed.to_owned());
-            }
-            continue;
-        } else {
-            errors.invalid_utf8.push(lines.len());
         }
         // All downstream readers already count malformed JSON. A nonempty
         // invalid token reserves the original index without inventing fields.

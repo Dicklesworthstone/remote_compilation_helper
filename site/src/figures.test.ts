@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { captured } from "./data/captured";
+import { scenarios } from "./data/failopen";
 import { resolveImage, resolveLink, slugify } from "./docs";
 import { highlight } from "./parts";
 import * as F from "./facts";
@@ -452,6 +453,28 @@ describe("agents: the captured output, drawn", () => {
       "rch capabilities now also lists exit 103",
       "rch capabilities now also lists exit 120",
     ]);
+  });
+  test("the capture rejects duplicate codes and disagreements between platforms", () => {
+    const duplicate = structuredClone(caps);
+    duplicate.data.exit_codes.push(duplicate.data.exit_codes[4]!);
+    expect(T.check(diag, duplicate, read)).toEqual(["the capture lists exit 102 twice"]);
+    const drift = (path: string) => path.endsWith("hook_windows.rs")
+      ? read(path).replace("EXIT_RESOURCE_REFUSED: i32 = 120;", "EXIT_RESOURCE_REFUSED: i32 = 121;")
+      : read(path);
+    expect(T.check(diag, caps, drift)).toEqual(["rch/src/hook_windows.rs disagrees with hook::EXIT_RESOURCE_REFUSED for exit 120"]);
+    const repeated = (path: string) => path.endsWith("main.rs")
+      ? read(path).replace("code: hook::EXIT_RESOURCE_REFUSED,", "code: hook::EXIT_TEST_FAILURES,")
+      : read(path);
+    expect(T.check(diag, caps, repeated)).toContain("rch capabilities lists exit 101 twice");
+  });
+  test("strict refusal examples use the hook's full retry condition", () => {
+    const source = read("rch/src/hook.rs").replace(/\\\r?\n\s*/g, "");
+    const refusals = scenarios.filter((s) => s.strict.exit === "103");
+    expect(refusals).toHaveLength(3);
+    for (const { strict } of refusals) {
+      expect(strict.line).toContain("policy allows it and retry budget remains");
+      expect(source).toContain(strict.line!.replace(/fallback \(.*?\) —/, "fallback ({reason}) —"));
+    }
   });
 });
 

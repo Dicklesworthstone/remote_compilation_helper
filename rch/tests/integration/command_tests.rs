@@ -1766,8 +1766,7 @@ fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Re
         30_154_070_756_951_250,
         (1_u64 << 63) - 1,
     ];
-    let mut journals = Vec::new();
-    for id in ids {
+    let write_lease = |id, terminal: bool| -> anyhow::Result<_> {
         let mut lease = DurableJobLease::new(
             JobIdentity::new_local(),
             4_200_022,
@@ -1781,8 +1780,10 @@ fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Re
         lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
         lease.daemon_socket_path = Some(socket.clone());
         lease.admit(id, "worker-a".into(), 2);
-        lease.exit_code = Some(102);
-        lease.acknowledge_terminal(3);
+        if terminal {
+            lease.exit_code = Some(102);
+            lease.acknowledge_terminal(3);
+        }
         let wrapper = &lease.identity.local_wrapper_id;
         let path = leases.join(format!("{wrapper}.json"));
         let bytes = serde_json::to_vec(&lease)?;
@@ -1792,10 +1793,15 @@ fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Re
             .mode(0o600)
             .open(&path)?;
         serde_json::to_writer(file, &lease)?;
+        Ok((lease, path, bytes))
+    };
+    let mut journals = Vec::new();
+    for id in ids {
+        let (lease, path, bytes) = write_lease(id, true)?;
         let snapshot = JobJournalGate::try_acquire(&path)?
             .context("busy")?
             .retain_snapshot(&lease)?;
-        journals.push((id, wrapper.clone(), path, snapshot, bytes));
+        journals.push((id, lease.identity.local_wrapper_id, path, snapshot, bytes));
     }
     for format in ["json", "toon"] {
         let (listing, data) = run(format, &[])?;
@@ -1834,6 +1840,25 @@ fn jobs_machine_output_preserves_exact_terminal_and_retained_ids() -> anyhow::Re
             assert_eq!(&std::fs::read(path)?, bytes);
             assert_eq!(&std::fs::read(snapshot)?, bytes);
         }
+    }
+    // The pending and show views use decimal strings even in JSON. Neither
+    // observation may acknowledge or otherwise mutate a live admission.
+    let id = (1_u64 << 53) + 3;
+    let (lease, path, bytes) = write_lease(id, false)?;
+    let wrapper = lease.identity.local_wrapper_id;
+    for format in ["json", "toon"] {
+        let (raw, listing) = run(format, &["pending"])?;
+        assert_eq!(listing["complete"], true, "{raw}");
+        let pending = listing["jobs"].as_array().context("missing pending jobs")?;
+        assert_eq!(pending.len(), 1, "{raw}");
+        let (_, show) = run(format, &["show", &wrapper])?;
+        for entry in [&pending[0], &show] {
+            assert_eq!(entry["local_wrapper_id"], wrapper);
+            assert_eq!(entry["worker_id"], "worker-a");
+            assert_eq!(entry["remote_build_id"], id.to_string());
+            assert_eq!(entry["terminal_acknowledged"], false);
+        }
+        assert_eq!(std::fs::read(&path)?, bytes);
     }
     Ok(())
 }
@@ -1942,6 +1967,9 @@ fn check_advise_lock(version: Option<&str>, uncached: bool) -> anyhow::Result<()
                 .iter()
                 .any(|limit| limit.as_str().is_some_and(|s| s.contains("--frozen")));
             assert_eq!(partial, version != Some("0.1.0"), "{doc}");
+            if partial {
+                assert_eq!(doc["data"]["platform"], serde_json::Value::Null, "{doc}");
+            }
         }
     }
     #[cfg(target_os = "linux")]
@@ -2094,13 +2122,40 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
     };
     let a = "/private/red/app";
     let b = "/private/blue/app";
-    for (file, second, expected) in [
-        ("paths", request(b, "-p", 250), false),
-        ("roles", request(a, "--test", 250), false),
-        ("repeat", request(a, "--package", 250), true),
+    let package = || request(a, "-p", 250);
+    let nextest = |args: &[&str]| capture(ToolKind::Nextest, args, 250);
+    let partition = || nextest(&["cargo", "nextest", "run", "--partition", "hash:1/2"]);
+    for (file, first, second, expected) in [
+        ("paths", package(), request(b, "-p", 250), false),
+        ("roles", package(), request(a, "--test", 250), false),
+        ("repeat", package(), request(a, "--package", 250), true),
+        (
+            "runner",
+            capture(cargo, &["cargo", "test"], 250),
+            nextest(&["cargo", "nextest", "run"]),
+            false,
+        ),
+        (
+            "partition",
+            partition(),
+            nextest(&["cargo", "nextest", "run", "--partition=hash:2/2"]),
+            false,
+        ),
+        (
+            "filter",
+            nextest(&["cargo", "nextest", "run", "-E", "test(private)"]),
+            nextest(&["cargo", "nextest", "run", "--filterset=test(other)"]),
+            false,
+        ),
+        (
+            "alias",
+            partition(),
+            nextest(&["cargo-nextest", "run", "--partition=hash:1/2"]),
+            true,
+        ),
     ] {
         let rows = [
-            request(a, "-p", 250),
+            first,
             second,
             request("/private/green/web", "-p", 250),
             request("/private/grey/api", "-p", 250),
@@ -2112,8 +2167,12 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
         let advice = data["advice"].as_array().context("missing advice")?;
         assert_eq!(advice.len(), usize::from(expected), "{doc}");
         if expected {
-            let share = advice[0]["evidence"][0].to_string();
-            assert!(share.contains("500 permille"));
+            assert!(
+                advice[0]["evidence"][0]
+                    .to_string()
+                    .contains("500 permille")
+            );
+            assert!(!advice[0].to_string().contains("hash:1/2"));
         }
     }
     let pair = [request(a, "-p", 450), request(b, "-p", 550)];
@@ -4114,6 +4173,7 @@ enum FallbackDaemonFixture {
         exit_code: i32,
         stderr: &'static str,
         fail_collection: bool,
+        full_stderr: bool,
     },
 }
 
@@ -4631,6 +4691,7 @@ fn run_isolated_exec_with_socket(
         exit_code,
         stderr,
         fail_collection,
+        full_stderr,
     } = daemon_fixture
     {
         command
@@ -4643,6 +4704,14 @@ fn run_isolated_exec_with_socket(
             .env("RCH_MOCK_RSYNC_BYTES", "128");
         if fail_collection {
             command.env("RCH_MOCK_RSYNC_FAIL_ARTIFACTS", "1");
+        }
+        if full_stderr {
+            command.stderr(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open("/dev/full")
+                    .unwrap(),
+            );
         }
     }
     let output = command.output().expect("run rch exec");
@@ -4936,6 +5005,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             exit_code: 101,
             stderr: "compile failed",
             fail_collection: false,
+            full_stderr: false,
         },
     );
     let after = now();
@@ -5644,11 +5714,15 @@ fn exec_require_remote_flag_outranks_force_local_config() {
 fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
     let job = ["--job", "--result-dir=reports", "--", "gate-fixture"];
     let cargo = ["--", "cargo", "build"];
-    for (args, classified, exit_code) in [
-        (cargo.as_slice(), true, 0),
-        (job.as_slice(), false, 0),
-        (job.as_slice(), false, 17),
-        (job.as_slice(), false, 102),
+    for (args, classified, exit_code, full_stderr) in [
+        (cargo.as_slice(), true, 0, false),
+        (job.as_slice(), false, 0, false),
+        (job.as_slice(), false, 17, false),
+        (job.as_slice(), false, 102, false),
+        // A failed worker-output or diagnostic write must not interrupt
+        // collection, the machine receipt, or the release of the original job.
+        #[cfg(target_os = "linux")]
+        (job.as_slice(), false, 17, true),
     ] {
         let run = run_isolated_exec_with_socket(
             "",
@@ -5662,6 +5736,7 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
                 // failure after successful execution into a second build.
                 stderr: "error: toolchain example is not installed",
                 fail_collection: true,
+                full_stderr,
             },
         );
         let output = run.envelope();
@@ -5674,11 +5749,15 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
         let admission = &output["admission"];
         let wrapper = admission["local_wrapper_id"].as_str().unwrap();
         let build = admission["remote_build_id"].as_str().unwrap();
-        let payload = format!("build {build} returned {exit_code}.");
-        assert!(run.stderr.contains(&payload), "{}", run.stderr);
-        assert!(run.stderr.contains(&format!("rch jobs show {wrapper}")));
-        assert!(run.stderr.contains(&format!("rch jobs recover {wrapper}")));
-        assert!(run.stderr.contains("only for pending delivery"));
+        assert_eq!(build, "42");
+        assert_eq!(output["worker_id"], "mock-job-worker");
+        if !full_stderr {
+            let payload = format!("build {build} returned {exit_code}.");
+            assert!(run.stderr.contains(&payload), "{}", run.stderr);
+            assert!(run.stderr.contains(&format!("rch jobs show {wrapper}")));
+            assert!(run.stderr.contains(&format!("rch jobs recover {wrapper}")));
+            assert!(run.stderr.contains("only for pending delivery"));
+        }
         #[cfg(target_os = "linux")]
         assert_eq!(run.successful_builds, 0, "{output}");
         assert!(
@@ -5688,6 +5767,8 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
         );
         assert_eq!(run.job_leases.len(), 1);
         assert_eq!(run.job_leases[0].exit_code, Some(102));
+        assert_eq!(run.job_leases[0].identity.local_wrapper_id, wrapper);
+        assert_eq!(run.job_leases[0].identity.remote_build_id, Some(42));
         assert_eq!(
             output["admission"]["terminal_acknowledged"],
             run.job_leases[0].terminal_acknowledged
@@ -5756,6 +5837,7 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
                 exit_code,
                 stderr,
                 fail_collection: false,
+                full_stderr: false,
             },
         );
         let context = format!("job exit {exit_code}: stderr={}", run.stderr);
@@ -6258,7 +6340,7 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
         .disable_cleanup(true)
         .tempdir()
         .unwrap();
-    let run = |blocked: bool| {
+    let run = |blocked: bool, bad_log: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
         cmd.env_clear()
             .env("HOME", home.path())
@@ -6274,6 +6356,9 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
                 "printf",
                 "should-not-run",
             ]);
+        if bad_log {
+            cmd.env("RCH_LOG_FILE", "/dev/null/rch.log");
+        }
         if blocked {
             cmd.stderr(
                 std::fs::OpenOptions::new()
@@ -6285,7 +6370,13 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         if !blocked {
-            assert!(String::from_utf8_lossy(&out.stderr).contains("RCH-E301"));
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("RCH-E301"), "{err}");
+            assert_eq!(
+                err.contains("logging initialization failed"),
+                bad_log,
+                "{err}"
+            );
         }
         let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(receipt["outcome"], "refused");
@@ -6293,7 +6384,10 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
         assert!(receipt["remote_exit_code"].is_null());
         receipt
     };
-    assert_eq!(run(false), run(true));
+    let control = run(false, false);
+    for (blocked, bad_log) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(run(blocked, bad_log), control);
+    }
 }
 
 #[cfg(target_os = "linux")]

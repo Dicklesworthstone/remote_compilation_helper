@@ -4155,7 +4155,7 @@ async fn execute_remote_compilation_inner(
                 }
             } else {
                 // Write stdout lines to stderr (hook stdout is for protocol)
-                eprint!("{}", line);
+                HookReporter::stream_stderr(line);
             }
         },
         move |line| {
@@ -4169,7 +4169,7 @@ async fn execute_remote_compilation_inner(
                     line,
                     &mut stderr_capture_stderr.borrow_mut(),
                     true,
-                    |line| eprint!("{line}"),
+                    HookReporter::stream_stderr,
                 );
                 return;
             }
@@ -4178,7 +4178,7 @@ async fn execute_remote_compilation_inner(
                 line,
                 &mut ui_state_stderr.borrow_mut(),
                 &mut stderr_capture_stderr.borrow_mut(),
-                |line| eprint!("{line}"),
+                HookReporter::stream_stderr,
             ) {
                 let mut captured = cpu_failure_stderr.borrow_mut();
                 if captured
@@ -4195,7 +4195,7 @@ async fn execute_remote_compilation_inner(
                 line,
                 &mut ui_state_stderr.borrow_mut(),
                 &mut stderr_capture_stderr.borrow_mut(),
-                |line| eprint!("{line}"),
+                HookReporter::stream_stderr,
             ) {
                 *disk_guardian_stderr.borrow_mut() = Some(event);
                 return;
@@ -4205,7 +4205,7 @@ async fn execute_remote_compilation_inner(
                 line,
                 &mut ui_state_stderr.borrow_mut(),
                 &mut stderr_capture_stderr.borrow_mut(),
-                |line| eprint!("{line}"),
+                HookReporter::stream_stderr,
             ) {
                 *disk_failure_stderr.borrow_mut() = Some(failure);
                 return;
@@ -4243,7 +4243,7 @@ async fn execute_remote_compilation_inner(
                 line,
                 &mut stderr_capture_stderr.borrow_mut(),
                 false,
-                |line| eprint!("{line}"),
+                HookReporter::stream_stderr,
             );
         },
     ))
@@ -4553,9 +4553,9 @@ async fn execute_remote_compilation_inner(
         }
 
         if use_compile_progress && !result.success() && !state.output.is_empty() {
-            eprintln!("{}", state.output);
+            reporter.summary_critical(&state.output);
             if state.output_truncated {
-                eprintln!("[RCH] output truncated (increase buffer if needed)");
+                reporter.summary_critical("[RCH] output truncated (increase buffer if needed)");
             }
         }
     }
@@ -4570,10 +4570,10 @@ async fn execute_remote_compilation_inner(
             Err(error) if error.is::<recovery::GoCoverageEvidenceRejected>() => {
                 artifacts_failed = true;
                 go_evidence_terminal = true;
-                eprintln!(
+                reporter.summary_critical(&format!(
                     "[RCH] Go coverage evidence was rejected: {error:#}; no report published \
                      (exit {EXIT_ARTIFACT_TRANSFER_FAILED})"
-                );
+                ));
                 false
             }
             Err(error) => return Err(error),
@@ -4595,10 +4595,10 @@ async fn execute_remote_compilation_inner(
             .await
     {
         artifacts_failed = true;
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] cannot establish completed build-system outputs: {error:#}; \
              no artifacts published; use jobs recover for this attempt"
-        );
+        ));
     }
     if result.success()
         && let Some(session) = recovery_session.as_mut()
@@ -4625,15 +4625,15 @@ async fn execute_remote_compilation_inner(
             cargo_evidence_terminal = error.is::<crate::transfer::CargoArtifactEvidenceRejected>()
                 || error.is::<recovery::CargoOutputContractRejected>();
             if cargo_evidence_terminal {
-                eprintln!(
+                reporter.summary_critical(&format!(
                     "[RCH] requested Cargo executable evidence is invalid: {error:#}; \
                      no build artifacts were published; delivery failed"
-                );
+                ));
             } else {
-                eprintln!(
+                reporter.summary_critical(&format!(
                     "[RCH] cannot establish the requested Cargo executable set: {error:#}; \
                      no build artifacts were published; use jobs recover for this attempt"
-                );
+                ));
             }
         }
     }
@@ -4750,7 +4750,7 @@ async fn execute_remote_compilation_inner(
                         .await?
                     {
                         platform_rejected = true;
-                        eprintln!("[RCH] {rejection}");
+                        reporter.summary_critical(&format!("[RCH] {rejection}"));
                         anyhow::bail!(rejection);
                     }
                     if let Some(progress) = &mut download_progress {
@@ -4935,7 +4935,7 @@ async fn execute_remote_compilation_inner(
                             .await?
                         {
                             platform_rejected = true;
-                            eprintln!("[RCH] {rejection}");
+                            reporter.summary_critical(&format!("[RCH] {rejection}"));
                             anyhow::bail!(rejection);
                         }
                         if let Some(progress) = &mut target_progress {
@@ -5204,7 +5204,7 @@ async fn execute_remote_compilation_inner(
         let code = ErrorCode::BuildArtifactMissing;
         // stderr, not just `warn!`: this MUST reach the operator/agent even
         // when tracing is silenced. stderr is the diagnostics stream.
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] {} job on {} exited {} but declared result directories could \
          not be retrieved — the invocation's outputs are INCOMPLETE: {}. \
          Treating as a transfer failure (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
@@ -5212,7 +5212,7 @@ async fn execute_remote_compilation_inner(
             worker_config.id,
             result.exit_code,
             result_dir_failures.join("; "),
-        );
+        ));
         warn!(
             "Result-dir retrieval failed on {} after remote exit {}; \
          returning exit {} so the caller knows declared outputs are missing",
@@ -5222,11 +5222,11 @@ async fn execute_remote_compilation_inner(
     } else if go_evidence_terminal {
         Some(ErrorCode::BuildArtifactMissing)
     } else if go_coverage_present && artifacts_failed {
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] Go tests on {} exited {} but their fresh coverage report could not be \
              published; use jobs recover for this attempt (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
             worker_config.id, result.exit_code,
-        );
+        ));
         Some(ErrorCode::BuildArtifactMissing)
     } else if result.success() && platform_rejected {
         // The preflight already reported E327 and left local outputs untouched.
@@ -5239,14 +5239,14 @@ async fn execute_remote_compilation_inner(
         let code = ErrorCode::BuildArtifactMissing;
         // stderr, not just `warn!`: this MUST reach the operator/agent even when
         // tracing is silenced. stderr is the diagnostics stream (AGENTS.md).
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] {} remote compile on {} SUCCEEDED but build artifacts could not be \
              retrieved — the local build is INCOMPLETE (expected binaries/libraries are \
              missing). Check local disk space and worker connectivity \
              (exit {EXIT_ARTIFACT_TRANSFER_FAILED}).",
             code.code_string(),
             worker_config.id,
-        );
+        ));
         warn!(
             "Artifact transfer failed after a successful remote compile on {} [{}]; \
              returning exit {} so the caller knows the local build is incomplete",
@@ -5287,7 +5287,7 @@ async fn execute_remote_compilation_inner(
         let expected = expected_output_patterns.join(", ");
         // stderr, not just `warn!`: this MUST reach the operator/agent even
         // when tracing is silenced. stderr is the diagnostics stream (AGENTS.md).
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] {} remote compile on {} SUCCEEDED but the artifact sync-back \
              matched ZERO build outputs ({} of {} matched file(s): {}) — the local \
              build is INCOMPLETE and any existing local artifacts may be STALE. \
@@ -5300,7 +5300,7 @@ async fn execute_remote_compilation_inner(
             retrieval_matched_regular.unwrap_or(0),
             retrieval_manifest.join(", "),
             expected,
-        );
+        ));
         warn!(
             "Artifact sync-back matched zero build outputs after a successful remote \
              compile on {} [{}]; returning exit {} so the caller knows local \
@@ -5320,7 +5320,7 @@ async fn execute_remote_compilation_inner(
         let code = ErrorCode::BuildArtifactForeignTarget;
         // stderr, not just `warn!`: this MUST reach the operator/agent even
         // when tracing is silenced. stderr is the diagnostics stream (AGENTS.md).
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] {} remote compile on {} SUCCEEDED but returned executables for the \
              WRONG PLATFORM: this build targets {} and the retrieved artifact(s) are \
              {}. Offending file(s): {}. The local target directory now holds \
@@ -5338,7 +5338,7 @@ async fn execute_remote_compilation_inner(
                 .map_or("of another platform", |f| f.found.label()),
             describe_findings(&foreign_artifacts),
             expected_triple,
-        );
+        ));
         warn!(
             "Retrieved artifacts do not match the requesting host's target triple {} \
              after a successful remote compile on {} [{}]; returning exit {}",
@@ -5378,9 +5378,9 @@ async fn execute_remote_compilation_inner(
         && recovery_session.is_some()
         && let Some(wrapper) = local_wrapper_id
     {
-        eprintln!(
+        reporter.summary_critical(&format!(
             "[RCH] Delivery is pending. Run `rch jobs recover {wrapper}` to resume this attempt without replaying the command."
-        );
+        ));
     }
     if retrieval_complete && let Some(session) = recovery_session.as_mut() {
         session.returned(exit_code)?;

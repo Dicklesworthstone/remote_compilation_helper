@@ -2575,7 +2575,7 @@ fn discovery_request(args: &[OsString]) -> Option<Discovery> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    use std::io::IsTerminal;
+    use std::io::{IsTerminal, Write as _};
     use tracing_subscriber::Layer;
 
     // br-4zf3p: track CLI self-healing overrides in a process-global atomic
@@ -2605,7 +2605,10 @@ async fn run(cli: Cli) -> Result<()> {
         match rch_telemetry::otlp::OtelMetrics::from_env() {
             Ok(exporter) => exporter,
             Err(error) => {
-                eprintln!("rch: OTLP metrics initialization failed ({error:#}); continuing");
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "rch: OTLP metrics initialization failed ({error:#}); continuing"
+                );
                 None
             }
         }
@@ -2619,7 +2622,10 @@ async fn run(cli: Cli) -> Result<()> {
                     metrics.with_otel(Some(exporter.clone())),
                 )),
                 Err(error) => {
-                    eprintln!("rch: metrics initialization failed ({error}); continuing");
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "rch: metrics initialization failed ({error}); continuing"
+                    );
                     None
                 }
             });
@@ -2640,7 +2646,10 @@ async fn run(cli: Cli) -> Result<()> {
     let _logging_guards = match logging {
         Ok(guards) => Some(guards),
         Err(error) => {
-            eprintln!("rch: logging initialization failed ({error:#}); continuing without logging");
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "rch: logging initialization failed ({error:#}); continuing without logging"
+            );
             None
         }
     };
@@ -2681,7 +2690,10 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(exporter) = otel
         && let Err(error) = tokio::task::spawn_blocking(move || exporter.shutdown()).await
     {
-        eprintln!("rch: OTLP metrics shutdown task failed ({error})");
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "rch: OTLP metrics shutdown task failed ({error})"
+        );
     }
     // Older handlers may discard a writer result. Never append a second
     // document to a partial one or report success after losing stdout.

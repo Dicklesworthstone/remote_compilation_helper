@@ -325,7 +325,8 @@ async fn maintain_durable_lease(
         let warning = rch_common::job_recovery::diagnose_stuck_wrapper(&evidence.identity, &state);
         if warning.stuck && last_warning != Some(warning.class) {
             if let Ok(json) = serde_json::to_string(&warning) {
-                eprintln!("{json}");
+                // A failed warning must not stop durable heartbeats.
+                let _ = writeln!(io::stderr().lock(), "{json}");
             }
             last_warning = Some(warning.class);
         }

@@ -272,7 +272,8 @@ async fn settle_result_phase(
         session.recipe.phases[index].missing_result = None;
         return Err(error);
     }
-    eprintln!(
+    let _ = writeln!(
+        std::io::stderr().lock(),
         "[RCH] required result directory '{}' {} after remote completion \
          (command exit {command_exit}); delivery remains failed (exit {EXIT_ARTIFACT_TRANSFER_FAILED})",
         session.recipe.phases[index]

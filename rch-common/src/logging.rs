@@ -3,7 +3,7 @@
 //! Provides a shared logging configuration and initialization routine for
 //! binaries (rch, rchd, rch-wkr) and libraries that need consistent output.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -177,6 +177,15 @@ fn build_writer(
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let file_name = path.file_name().unwrap_or_else(|| OsStr::new("rch.log"));
+        // The rolling appender scans for old logs before it creates the
+        // directory. Its scan error uses eprintln!, which can panic when the
+        // diagnostics sink is full. Surface setup failures to the caller.
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create log directory {}", dir.display()))?;
+        drop(
+            std::fs::read_dir(dir)
+                .with_context(|| format!("cannot list log directory {}", dir.display()))?,
+        );
         // Retention cap for daily-rotated logs. The bare `rolling::daily`
         // helper keeps every file forever, which is how a file-logging
         // setup would silently fill the disk. Default to a week; allow
@@ -407,7 +416,7 @@ mod tests {
                 BoxMakeWriter::new(move || writer.clone()),
                 false,
                 EnvFilter::new("error"),
-                collector,
+                Some(collector),
             );
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(target: "rch::doctor::verdict", "quiet doctor verdict");
