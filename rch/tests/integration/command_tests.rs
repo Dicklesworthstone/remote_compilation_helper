@@ -5649,6 +5649,14 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
         assert_eq!(output["error_code"], "RCH-E309");
         assert_eq!(output["remote_exit_code"], 102);
         assert_eq!(output["payload_exit_code"], exit_code);
+        let admission = &output["admission"];
+        let wrapper = admission["local_wrapper_id"].as_str().unwrap();
+        let build = admission["remote_build_id"].as_str().unwrap();
+        let payload = format!("build {build} returned {exit_code}.");
+        assert!(run.stderr.contains(&payload), "{}", run.stderr);
+        assert!(run.stderr.contains(&format!("rch jobs show {wrapper}")));
+        assert!(run.stderr.contains(&format!("rch jobs recover {wrapper}")));
+        assert!(run.stderr.contains("only for pending delivery"));
         #[cfg(target_os = "linux")]
         assert_eq!(run.successful_builds, 0, "{output}");
         assert!(
@@ -5702,6 +5710,9 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
     for (exit_code, stderr) in [
         (0, "fixture delivery succeeded"),
         (102, "fixture payload returned 102"),
+        (103, "fixture payload returned 103"),
+        (120, "fixture payload returned 120"),
+        (120, "fixture payload printed RCH-E330 and returned 120"),
         (132, "fixture job exit 132"),
         (137, "fixture job exit 137"),
         (143, "fixture job exit 143"),

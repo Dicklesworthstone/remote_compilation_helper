@@ -436,15 +436,24 @@ Losing the connection after launch tells you nothing about those side effects.
 | What the caller observes | What to do |
 |---|---|
 | An ordinary best-effort hook cannot offload before launch | Allow the local command when policy permits it. |
-| A strict request reports a retryable prelaunch refusal (exit `103`) | Back off and retry the request when capacity returns. |
+| A strict request reports a transient prelaunch refusal | Back off. Check the full attempt history and the retry budget before resubmitting. |
 | RCH rejects the command form (`RCH-E301`) | Check the original arguments with `rch diagnose`. Use direct Cargo arguments for a build. |
 | Cargo ran and returned `101` | Inspect the compilation or test diagnostics. The remote failure is the command's result. |
 | Required outputs could not be collected (exit `102`) | Check the delivery error and the recorded job. A successful compiler exit alone cannot establish delivery. |
 | A durable job loses contact after launch | Use `rch jobs` and the original wrapper ID to [attach or recover](#same-identity-job-recovery) before considering a new submission. |
 
-For automation, read the accompanying outcome and error details as well as
-the exit code. An arbitrary job can itself return the same numeric status as
-an RCH diagnostic.
+For automation, start with the `rch --json exec` receipt. With outcome
+`completed`, keep the program's result even for 102, 103 or 120. With
+`collection_error`, preserve `payload_exit_code` and check for pending
+delivery on the original job. A `synced` receipt covers source transfer
+only. After a deadline, cancellation, or missing or conflicting evidence,
+inspect the same wrapper. A null start flag leaves execution uncertain.
+
+Retry a refusal only if the owner confirms the history is complete,
+every attempt was released without starting, the cause was transient,
+the original policy allows another attempt and budget remains. A disk
+refusal also needs proof of zero growth. A free slot or an absent journal
+cannot establish any of these facts.
 
 ---
 

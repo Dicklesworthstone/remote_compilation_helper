@@ -5292,8 +5292,8 @@ async fn execute_remote_compilation_inner(
              matched ZERO build outputs ({} of {} matched file(s): {}) — the local \
              build is INCOMPLETE and any existing local artifacts may be STALE. \
              Expected outputs under: {}. Treating as a build failure \
-             (exit {EXIT_ARTIFACT_TRANSFER_FAILED}); re-run to retry the sync, or \
-             build locally before trusting any binary.",
+             (exit {EXIT_ARTIFACT_TRANSFER_FAILED}). Inspect the original job and \
+             verify delivery before trusting any binary.",
             code.code_string(),
             worker_config.id,
             retrieval_manifest.len(),

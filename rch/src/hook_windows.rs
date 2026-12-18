@@ -33,6 +33,7 @@ pub(crate) use command_parsing::{
 pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
 pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+pub(crate) const EXIT_RESOURCE_REFUSED: i32 = 120;
 
 /// Install the fail-open hook-mode panic handler.
 ///

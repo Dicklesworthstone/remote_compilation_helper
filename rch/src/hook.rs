@@ -122,23 +122,16 @@ pub(crate) const EXIT_TEST_FAILURES: i32 = 101;
 #[allow(dead_code)] // Used in run_exec
 const EXIT_SIGNAL_BASE: i32 = 128;
 
-/// Process exit code returned when the remote compile SUCCEEDED but the build
-/// artifacts could NOT be transferred back, leaving the local build incomplete
-/// (no binary/lib where the agent expects one). From the caller's perspective the
-/// build did not actually complete, so this must be a NON-zero, build-failure-class
-/// code rather than the remote command's exit 0 — re-running locally is the right
-/// recovery, exactly like the AGENTS.md "Build failed (remote compilation)" case.
-/// Pairs with the `RCH-E309 BuildArtifactMissing` diagnostic on stderr.
+/// Collection failures including RCH-E309 can supersede a nonzero payload
+/// exit. A completed command can also return this code with full delivery.
 pub(crate) const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;
 
-/// Exit code for a fail-closed refusal that is *retryable* — the build did not run
-/// because no worker could be assigned right now (all slots busy) or the daemon was
-/// momentarily unavailable, NOT because the toolchain crashed or the build failed.
-/// A distinct code lets wrapper scripts and agents back off and retry instead of
-/// treating a transient refusal as a real failure (rch#31). Refusals that are
-/// *permanent* for the current invocation (a non-compilation command, unreadable
-/// config) keep [`EXIT_BUILD_ERROR`].
+/// A transient strict refusal can return this code. Only the original
+/// attempt history can establish whether another submission is safe.
 pub(crate) const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;
+
+/// Worker resource refusal. A completed command may return the same value.
+pub(crate) const EXIT_RESOURCE_REFUSED: i32 = 120;
 
 /// Opt-out knob for remote target-dir REUSE. When set to a truthy value the hook
 /// falls back to the legacy unique-per-job remote target dir name
@@ -610,14 +603,16 @@ fn remote_failure_exit_code(error: &anyhow::Error) -> i32 {
         return cancelled.exit_code;
     }
     if error.is::<crate::transfer::RemoteBuildCpuBudgetExceeded>() {
-        return 120;
+        return EXIT_RESOURCE_REFUSED;
     }
     error
         .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
         .map_or(EXIT_BUILD_ERROR, |failure| {
-            failure
-                .exit_code
-                .unwrap_or(if failure.started { 137 } else { 120 })
+            failure.exit_code.unwrap_or(if failure.started {
+                137
+            } else {
+                EXIT_RESOURCE_REFUSED
+            })
         })
 }
 
@@ -1362,10 +1357,11 @@ fn remote_required_refusal_exit(reason: &str, retryable: Option<bool>) -> (Strin
             ErrorCode::BuildUnknownCommand.code_string()
         )
     } else if retryable {
-        // Typed, retryable marker so agents react to a signal instead of encoding
-        // folklore ("empty rc=1 means slot busy") — the message is now always
-        // emitted (summary_critical) and the exit code is distinct.
-        format!("[RCH] remote required; refusing local fallback ({reason}) — retryable")
+        // A transient cause alone grants no permission to submit new work.
+        format!(
+            "[RCH] remote required; refusing local fallback ({reason}) — retryable \
+             only after confirming every attempt was released without starting"
+        )
     } else {
         format!("[RCH] remote required; refusing local fallback ({reason})")
     };
@@ -6752,6 +6748,12 @@ pub async fn run_exec(
                     {
                         warn!("Output delivery remains unacknowledged: {error}");
                     }
+                    reporter.summary_critical(&format!(
+                        "[RCH] Worker {} build {remote_build_id} returned {}. Delivery failed. \
+                         Inspect `rch jobs show {wrapper_id}` and verify the files. \
+                         Use `rch jobs recover {wrapper_id}` only for pending delivery.",
+                        worker.id, failure.payload_exit_code,
+                    ));
                     remote_result::emit_collection_error(
                         &ExecResultEnvelope {
                             api_version: "1.0",
@@ -8228,7 +8230,7 @@ async fn handle_selection_response(
                     worker.id, result.exit_code
                 ));
                 HookOutput::deny(format!(
-                    "Remote compilation exceeded its configured deadline (exit {}). Do not rerun locally; adjust the deadline before retrying.",
+                    "Remote compilation exceeded its configured deadline (exit {}). Do not rerun locally. Inspect the original job and verify its outputs.",
                     result.exit_code
                 ))
             } else if is_toolchain_failure(&result.stderr, result.exit_code) {

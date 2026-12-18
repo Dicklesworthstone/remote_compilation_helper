@@ -957,7 +957,7 @@ impl ErrorCode {
             ],
             Self::BuildArtifactSyncEmpty => &[
                 "Treat the local build as INCOMPLETE: local binaries may be stale",
-                "Re-run the build (or build locally) before trusting any binary",
+                "Inspect the original job and verify delivery before trusting any binary",
                 "Check that the cargo profile's output directory matches the artifact patterns",
             ],
             Self::BuildArtifactForeignTarget => &[

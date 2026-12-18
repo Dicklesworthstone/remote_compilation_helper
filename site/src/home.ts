@@ -20,7 +20,7 @@ const stats = (): [n: string, label: string, note: string, to: string][] => {
     [String(F.kinds.length), "kinds of build caught", "Cargo, rustc, gcc and g++, clang, make, CMake, Ninja, Meson, Go, Bun tests, tsc and Nix.", "#hook"],
     // facts.ts stops the build on a weight this list doesn't name.
     [String(F.signals.length), "signals pick the worker", "Speed, free slots, failures, cache warmth, latency, priority and free disk.", "#fleet"],
-    [String(F.exits.testFailures), `stays ${F.exits.testFailures}`, `A failing cargo test exits ${F.exits.testFailures} on the worker and ${F.exits.testFailures} on your machine. rch keeps ${F.exits.artifacts} for outputs that didn’t come back and ${F.exits.refused} for a refusal worth retrying.`, "#trip"],
+    [String(F.exits.testFailures), `stays ${F.exits.testFailures}`, `When delivery succeeds, a failing cargo test returns ${F.exits.testFailures} on both machines. For ${F.exits.artifacts} or ${F.exits.refused}, check the receipt. The program itself can return either code.`, "#trip"],
     [String(F.secretExcludes.length), "credential patterns", "Keys, .env files and registry tokens stay out of every upload by default.", "#leaves"],
     [String(D.catalogCounts().codes), "codes with next steps", "Errors, doctor findings and incidents, each with what to do, in text or JSON.", "#codes"],
     [`${deps}/${deps}`, "registry dependencies served by RABS", "From its verified cache in a real cargo check, metadata byte-identical to stock Cargo’s.", "#rabs"],

@@ -310,8 +310,8 @@ function trip() {
     section({
       id: "recover",
       eyebrow: "Dropped connections",
-      title: "A lost link *never compiles twice*.",
-      kicker: "The job lease is written before any worker is asked, so a build that may have run is collected later, never rerun.",
+      title: "A lost link? *Find the original job.*",
+      kicker: "RCH records the wrapper ID before asking a worker to build. Use `rch jobs show <wrapper-id>` to inspect it. Recovery can collect pending files without running the build again. A finished job can still have missing outputs.",
       body: figure({ name: "recover", todo: "One build, from its lease to its report, with the link cut mid-build.", className: "recover", still: true, body: D.recovery() }),
     }) +
     chapterClose
@@ -344,7 +344,7 @@ function failopen() {
         kinds: ["live", "example"],
         className: "failopen",
         body: `<div class="rx fo"><div class="rx-picks"><p class="micro rx-g" id="fo-g"><i aria-hidden="true"></i>Something goes wrong</p><div class="rx-list" role="group" aria-labelledby="fo-g">${picks}</div><p class="fo-key" aria-hidden="true"><span>Default</span><span>Strict</span></p></div>
-<div class="rx-main"><div class="fo-mode" data-needs-js>${seg("mode", "Mode", [["normal", "Default"], ["strict", "Strict"]], "normal")}</div><div class="fo-cases">${cases}</div><p class="fo-strict">${copy(`Strict is \`RCH_REQUIRE_REMOTE=1\` or \`--require-remote\`: for a laptop on battery, or a gate that must prove the build ran remotely. Exit ${F.exits.refused} tells the agent to try again later.`)}</p></div></div>`,
+<div class="rx-main"><div class="fo-mode" data-needs-js>${seg("mode", "Mode", [["normal", "Default"], ["strict", "Strict"]], "normal")}</div><div class="fo-cases">${cases}</div><p class="fo-strict">${copy(`Use \`RCH_REQUIRE_REMOTE=1\` or \`--require-remote\` to forbid local fallback. Exit ${F.exits.refused} can also come from the program. Check the receipt and the original job before retrying.`)}</p></div></div>`,
         note: "Worker names are examples; each line is what rch prints on that path. The hook stays quiet by default: `RCH_VISIBILITY=summary` shows the `[RCH] local (…)` lines, and refusals and failures always print.",
       }),
     ) +
@@ -390,21 +390,24 @@ function agents() {
   // Panels after the first start hidden, as tabs.ts leaves them, so the figure is its final height from the first paint;
   // home.css shows them all when scripts don't run.
   const panels = captured
-    .map(
-      (c, i) =>
-        `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"${i === 0 ? "" : " hidden"}><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p><p class="cap-from">Captured from rch ${escape(c.from.build)} on ${escape(c.from.date)}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>The raw JSON, as printed <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`,
-    )
+    .map((c, i) => {
+      const source = c.from.source !== undefined
+        ? `Exit codes from ${escape(c.from.source)}`
+        : `Captured from rch ${escape(c.from.build)} on ${escape(c.from.date)}`;
+      const summary = c.from.source !== undefined ? "JSON example" : "The raw JSON, as printed";
+      return `<div role="tabpanel" id="cap-${c.id}" aria-labelledby="cap-tab-${c.id}"${i === 0 ? "" : " hidden"}><div class="cap-head"><p class="cmd"><span aria-hidden="true">$ </span>${escape(c.command)}</p><p class="why">${copy(c.note)}</p><p class="cap-from">${source}</p></div>${drawn[c.id] ?? fail(`no drawing for ${c.id}`)}<details class="cap-raw"><summary>${summary} <small>${c.text.split("\n").length} lines, abridged</small></summary><pre tabindex="0"><code>${highlightJson(c.text)}</code></pre></details></div>`;
+    })
     .join("");
   return (
     chapterOpen(ch("agents")) +
     wrap(
       figure({
         name: "agents",
-        todo: "Real output from rch, laid out for reading. The JSON is one click away.",
-        kinds: ["captured"],
+        todo: "See how RCH chose a worker and how to interpret the exit code.",
+        kinds: ["captured", "source"],
         className: "agents",
         body: `<div class="term"><div class="term-bar"><div class="term-tabs" role="tablist" aria-label="Commands">${tabs}</div><a class="term-link" href="#codes"><code>rch error explain</code><span>runs live in chapter 05</span>${icon("right")}</a></div>${panels}</div>`,
-        note: "Each tab names the rch build it was captured from. Worker names are changed, fields trimmed to the ones shown and long lists cut at “…”. Every reason code, policy and exit code shown is checked against RCH’s source when this site is built.",
+        note: "The routing example uses a real run with renamed workers. The exit codes come from the CLI source. Both examples omit fields and mark shortened lists with “…”. The site checks each reason code, policy and exit code against RCH’s source.",
       }),
     ) +
     section({

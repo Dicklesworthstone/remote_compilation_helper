@@ -227,8 +227,8 @@ export function recovery() {
     ["there", "Build running", "output streaming"],
     ["break", "Connection lost", "completion unconfirmed"],
     ["here", "No local rerun", "it may already have run"],
-    ["link", "rch jobs recover", "collects the outputs"],
-    ["here", "Status reported", "never compiled twice"],
+    ["link", "rch jobs recover", "for pending delivery"],
+    ["here", "Check the files", "verify the outputs"],
   ];
   // A lane for each place the job lives: your machine, the link, the worker. A lost link breaks in the link's lane.
   const lane: Record<string, number> = { here: 1, link: 2, break: 2, there: 3 };

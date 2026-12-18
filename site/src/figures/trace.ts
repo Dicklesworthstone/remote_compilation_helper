@@ -168,10 +168,10 @@ export function check(diag: Diagnose, caps: Capabilities, read: (path: string) =
     problems.push("placement.rs no longer documents the queue policies as the trace words them");
   if (!/^Compilation command with confidence [\d.]+ >= threshold [\d.]+$/.test(diag.data.decision.reason) || !read("rch/src/commands/status.rs").includes('"Compilation command with confidence {:.2} >= threshold {:.2}"'))
     problems.push("rch diagnose no longer words its decision this way");
-  // The capture's note names the two codes rch keeps for a build of its own (src/data/captured.ts).
+  // The same status can be a program exit, a refusal or a delivery failure.
   const hook = read("rch/src/hook.rs");
-  if (!hook.includes("const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;") || !hook.includes("const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;"))
-    problems.push("rch/src/hook.rs no longer exits 102 when outputs don't come back and 103 for a refusal worth retrying");
+  if (!hook.includes("const EXIT_ARTIFACT_TRANSFER_FAILED: i32 = 102;") || !hook.includes("const EXIT_REMOTE_REQUIRED_REFUSED: i32 = 103;") || !hook.includes("const EXIT_RESOURCE_REFUSED: i32 = 120;"))
+    problems.push("rch/src/hook.rs changed the delivery or refusal exit codes");
   // The table `rch capabilities` prints is `exit_code_capabilities()` in rch/src/main.rs: one `ExitCodeCapability` per
   // code, the code a number or one of hook.rs's EXIT_* constants, each string a literal however rustfmt wraps it.
   const main = read("rch/src/main.rs");

@@ -417,9 +417,17 @@ describe("agents: the captured output, drawn", () => {
   });
   test("the capabilities capture: rch's own exit codes and what each tells an agent", () => {
     const rows = caps.data.exit_codes.filter((x) => x !== T.CUT);
-    expect(rows.map((x) => x.code)).toEqual([0, 1, 2, 101, 102, 103]);
+    expect(rows.map((x) => x.code)).toEqual([0, 1, 2, 101, 102, 103, 120]);
     expect(rows[1]!.meaning).toBe("general error or degraded health");
     expect(rows[4]!.meaning).toContain("did not come back (RCH-E309)");
+    for (const row of rows.slice(4)) {
+      expect(row.meaning).toContain(`program returned ${row.code}`);
+      expect(row.agent_action).toContain("Check outcome. Keep a completed result.");
+      expect(row.agent_action).not.toContain("Re-run");
+    }
+    expect(rows[4]!.agent_action).toContain("only for pending delivery");
+    expect(rows[5]!.agent_action).toContain("confirmed transient prelaunch refusal");
+    expect(rows[6]!.agent_action).toContain("zero disk growth");
     expect(caps.data.exit_codes).not.toContain(T.CUT);
     // text() leaves a space where a tag was, so a full stop after a closing </code> is joined back up.
     const t = text(T.capabilities(caps)).replaceAll(" .", ".");
@@ -435,13 +443,14 @@ describe("agents: the captured output, drawn", () => {
     renamed.data.placement.queue_policy = "queue_forever";
     const moved = structuredClone(caps);
     (moved.data.exit_codes[2] as { meaning: string }).meaning = "network trouble";
-    // A whole-table capture that drops a code rch still prints is caught too (103 here).
-    moved.data.exit_codes.pop();
+    // Drop both the strict and resource refusal entries.
+    moved.data.exit_codes.splice(-2);
     expect(T.check(renamed, moved, read)).toEqual([
       "rchd no longer writes the reason code slots.too_few",
       "placement.rs has no policy token queue_forever",
       'rch capabilities no longer means "network trouble" by exit 2',
       "rch capabilities now also lists exit 103",
+      "rch capabilities now also lists exit 120",
     ]);
   });
 });

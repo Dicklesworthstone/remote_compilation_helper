@@ -54,9 +54,9 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (daemon unavailable) — retryable",
+      line: "[RCH] remote required; refusing local fallback (daemon unavailable) — retryable only after confirming every attempt was released without starting",
       exit: "103",
-      text: "Same restart attempt, but if it fails nothing runs. Exit 103 marks the refusal as worth retrying.",
+      text: "If the restart fails before launch, strict mode refuses the request. Check the receipt and every earlier attempt before retrying. A program can also exit 103.",
     },
   },
   {
@@ -71,7 +71,7 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (selection error: queue_timeout) — retryable",
+      line: "[RCH] remote required; refusing local fallback (selection error: queue_timeout) — retryable only after confirming every attempt was released without starting",
       exit: "103",
       text: "Same queue and wait. When the wait runs out, rch refuses instead of using your cores.",
     },
@@ -88,7 +88,7 @@ export const scenarios: Scenario[] = [
     },
     strict: {
       outcome: "refused",
-      line: "[RCH] remote required; refusing local fallback (toolchain missing on bolt; remote retries exhausted) — retryable",
+      line: "[RCH] remote required; refusing local fallback (toolchain missing on bolt; remote retries exhausted) — retryable only after confirming every attempt was released without starting",
       exit: "103",
       text: "The same retries on other workers. If they all fail, rch refuses instead of running locally. Run in the project, `rch workers sync-toolchain --all` installs its Rust toolchain on every worker.",
     },
@@ -101,7 +101,7 @@ export const scenarios: Scenario[] = [
       outcome: "held",
       line: "[RCH] remote bolt completion unconfirmed; ownership retained for recovery (no local fallback)",
       exit: "1",
-      text: "Once a build may have started, running it again here could do the work twice. rch keeps the job’s lease, and `rch jobs recover <id>` collects its outputs later without compiling again.",
+      text: "Once a build may have started, running it again here could do the work twice. Check `rch jobs show <wrapper-id>` and use `rch jobs recover <wrapper-id>` for pending delivery. Verify the files afterward.",
     },
     strict: {
       outcome: "held",

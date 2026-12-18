@@ -21,6 +21,10 @@ pub enum JobsAction {
         wrapper_id: String,
     },
     /// Follow the original wrapper/result, without starting another build
+    ///
+    /// An acknowledged exit 102 alone leaves the program result and delivery
+    /// uncertain. Compare the saved exec receipt and inspect the files. Use
+    /// jobs show on the original dispatcher if the wrapper cannot be found.
     Attach {
         wrapper_id: String,
         #[arg(long, default_value_t = 300)]
@@ -51,6 +55,9 @@ pub enum JobsAction {
         apply: bool,
     },
     /// Reconcile completion and retrieve outstanding outputs; never replay
+    ///
+    /// Use the original wrapper ID for pending delivery. Reading an already
+    /// terminal report cannot restore files from a retired attempt.
     Recover {
         wrapper_id: String,
         #[arg(long, default_value_t = 300)]

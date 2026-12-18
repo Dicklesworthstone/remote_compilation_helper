@@ -1,5 +1,5 @@
 /**
- * Real rch output, each capture labelled with the build it came from (`from`). Worker names are replaced, fields are
+ * A real diagnose capture and the exit-code table from the CLI source. Worker names are replaced, fields are
  * trimmed to the ones shown, and long lists are cut where marked with "…". Reason strings, codes and field names are as
  * printed. src/figures/trace.ts draws each one from this text and checks it against RCH's source when the site is
  * built, so a capture that no longer matches the source stops the build until it is taken again.
@@ -48,9 +48,9 @@ export const captured = [
   },
   {
     id: "capabilities",
-    from: { build: "main (79ca4735)", date: "2026-12-08" },
+    from: { source: "rch/src/main.rs" },
     command: "rch capabilities --json",
-    note: "One call tells an agent the commands, environment variables and output formats, and what every exit code means for its next step: `rch check` answers 0, 1 or 2 for ready, degraded or not ready, and a build through `rch exec` keeps 101 for its own failure, 102 when its outputs didn’t come back and 103 for a refusal worth retrying.",
+    note: "Read the outcome in the original `rch --json exec` receipt before deciding what to do. A completed command can return the same number as a refusal or a delivery error.",
     lang: "json",
     text: `{
   "data": {
@@ -63,10 +63,12 @@ export const captured = [
         "agent_action": "Correct the command shape, or run \`rch doctor --json\` when this came from \`rch check\`." },
       { "code": 101, "meaning": "the command itself failed on the worker; rch passes its code through (cargo exits 101 when compilation or tests fail)",
         "agent_action": "Treat it as the build/test result: read the output and fix the code; retrying or re-running locally will fail the same way." },
-      { "code": 102, "meaning": "the remote build succeeded but its artifacts or result dirs did not come back (RCH-E309), so the local build is incomplete",
-        "agent_action": "Re-run the command (through rch or locally); the code was fine but the outputs are missing here." },
-      { "code": 103, "meaning": "refused for now under strict remote: no worker slot was free or the daemon was briefly unavailable; nothing ran",
-        "agent_action": "Back off and retry; \`rch status --workers --json\` shows when slots free up." }
+      { "code": 102, "meaning": "The program returned 102 or required outputs did not come back (RCH-E309).",
+        "agent_action": "Check outcome. Keep a completed result. For collection_error preserve payload_exit_code and inspect the original admission. Use \`rch jobs recover <wrapper-id>\` only for pending delivery. Verify the files. Never replay on exit code alone." },
+      { "code": 103, "meaning": "The program returned 103 or strict remote execution was refused.",
+        "agent_action": "Check outcome. Keep a completed result. Retry only a confirmed transient prelaunch refusal after the owner verifies every attempt was unstarted and released, policy permits it and budget remains. Otherwise inspect the original job." },
+      { "code": 120, "meaning": "The program returned 120 or a worker reported a resource limit.",
+        "agent_action": "Check outcome. Keep a completed result. RCH-E330 alone cannot establish non-start. Apply the same prelaunch checks as for 103 and require zero disk growth for a disk refusal. Otherwise inspect the original job." }
     ],
     "commands": […], "env_vars": […], "output_formats": […], "recommended_commands": […]
   }

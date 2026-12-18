@@ -744,9 +744,10 @@ USAGE:
         /// Admit an arbitrary NON-compilation job (sharded tests, fuzzing,
         /// benchmarks, mutation testing). Bypasses ONLY the compilation
         /// classifier: the command rides the normal selection/sync/execute/
-        /// heartbeat/release rails, syncs no artifacts back, and its remote
-        /// exit status surfaces verbatim (no toolchain/worker-env rerun
-        /// heuristics). The PreToolUse hook never sets this flag.
+        /// heartbeat/release rails. Completed jobs return the program's exit
+        /// status, including 102, 103 and 120. Check --json outcome and the
+        /// original admission before considering a retry. The PreToolUse
+        /// hook never sets this flag.
         // The whole clean-overlay family is listed, not just --clean-overlay:
         // clap stops enforcing `requires = "clean_overlay"` once --job conflicts
         // it away, so `--job --base X --no-overlay` parsed and then died as an
@@ -768,7 +769,9 @@ USAGE:
         /// fuzz corpora, sharded test output). Repeatable; duplicates are
         /// collapsed. Requires --job. A declared directory that is missing or
         /// only partially transferable on the worker fails the invocation
-        /// loudly (exit 102) regardless of the job's own exit status.
+        /// loudly (exit 102) regardless of the job's own exit status. Check
+        /// payload_exit_code on collection_error. For pending delivery, use
+        /// rch jobs recover with the original wrapper ID.
         #[arg(long, value_name = "DIR", requires = "job")]
         result_dir: Vec<PathBuf>,
         /// Publish declared result directories under this existing absolute
@@ -4182,16 +4185,23 @@ fn exit_code_capabilities() -> Vec<ExitCodeCapability> {
         },
         ExitCodeCapability {
             code: hook::EXIT_ARTIFACT_TRANSFER_FAILED,
-            meaning: "the remote build succeeded but its artifacts or result dirs did not come back (RCH-E309), so the local build is incomplete"
+            meaning: "The program returned 102 or required outputs did not come back (RCH-E309)."
                 .to_string(),
-            agent_action: "Re-run the command (through rch or locally); the code was fine but the outputs are missing here."
+            agent_action: "Check outcome. Keep a completed result. For collection_error preserve payload_exit_code and inspect the original admission. Use `rch jobs recover <wrapper-id>` only for pending delivery. Verify the files. Never replay on exit code alone."
                 .to_string(),
         },
         ExitCodeCapability {
             code: hook::EXIT_REMOTE_REQUIRED_REFUSED,
-            meaning: "refused for now under strict remote: no worker slot was free or the daemon was briefly unavailable; nothing ran"
+            meaning: "The program returned 103 or strict remote execution was refused."
                 .to_string(),
-            agent_action: "Back off and retry; `rch status --workers --json` shows when slots free up."
+            agent_action: "Check outcome. Keep a completed result. Retry only a confirmed transient prelaunch refusal after the owner verifies every attempt was unstarted and released, policy permits it and budget remains. Otherwise inspect the original job."
+                .to_string(),
+        },
+        ExitCodeCapability {
+            code: hook::EXIT_RESOURCE_REFUSED,
+            meaning: "The program returned 120 or a worker reported a resource limit."
+                .to_string(),
+            agent_action: "Check outcome. Keep a completed result. RCH-E330 alone cannot establish non-start. Apply the same prelaunch checks as for 103 and require zero disk growth for a disk refusal. Otherwise inspect the original job."
                 .to_string(),
         },
     ]
@@ -4522,9 +4532,24 @@ fn robot_docs_guide_text() -> &'static str {
     r#"RCH Agent Guide
 
 Primary contract:
-  RCH transparently offloads build/test commands to remote workers. If remote
-  execution is unavailable or unsafe, it fails open and lets the command run
-  locally.
+  RCH offloads build and test commands to remote workers. Best-effort
+  requests may fall back locally before launch when policy permits it.
+  Strict remote requests forbid local replay.
+
+Before retrying rch exec:
+  Keep the original --json receipt. With outcome completed, even 102, 103
+  and 120 can be program exits. A synced receipt covers source transfer only.
+  For collection_error preserve payload_exit_code and verify delivery.
+  Match the original wrapper, worker and decimal build ID. Inspect with
+  rch jobs show <wrapper-id> and attach to observe the same attempt.
+  Use rch jobs recover <wrapper-id> only for pending delivery. A terminal
+  acknowledgement can still mean outputs are missing.
+  After cancellation, deadline_exceeded, a missing or contradictory receipt,
+  or uncertain start, inspect the same job. Never infer non-start from a
+  missing journal, a null field, a status number or RCH-E330 alone.
+  Retry only a transient refusal when the owner confirms a complete history,
+  non-start and release of every attempt, zero disk growth for disk refusals,
+  permission under the original policy and remaining retry budget.
 
 First commands to try:
   rch --robot-triage --json       One-call quick_ref and recommended commands
@@ -8430,10 +8455,7 @@ mod tests {
     use super::*;
     use rch_common::test_guard;
 
-    /// The exit codes `rch capabilities` hands agents must be the ones rch can actually exit with: 0/1/2 from any
-    /// command, and the three `rch exec` codes from hook.rs. The table once advertised 100 "network or SSH failure"
-    /// and 101 "worker error", which nothing emits, and told agents a 102 needed no re-run when it means the
-    /// artifacts never arrived.
+    /// Keep the numeric contract and distinguish program exits from RCH diagnostics.
     #[test]
     fn capability_exit_codes_are_the_codes_rch_exits_with() {
         let codes: Vec<i32> = exit_code_capabilities().iter().map(|c| c.code).collect();
@@ -8445,16 +8467,54 @@ mod tests {
                 2,
                 hook::EXIT_TEST_FAILURES,
                 hook::EXIT_ARTIFACT_TRANSFER_FAILED,
-                hook::EXIT_REMOTE_REQUIRED_REFUSED
+                hook::EXIT_REMOTE_REQUIRED_REFUSED,
+                hook::EXIT_RESOURCE_REFUSED
             ]
         );
-        assert_eq!(codes[3..], [101, 102, 103]);
+        assert_eq!(codes[3..], [101, 102, 103, 120]);
         let artifacts = exit_code_capabilities()
             .into_iter()
             .find(|c| c.code == hook::EXIT_ARTIFACT_TRANSFER_FAILED)
             .expect("102 is listed");
         assert!(artifacts.meaning.contains("RCH-E309"));
-        assert!(artifacts.agent_action.starts_with("Re-run"));
+        for (code, required) in [
+            (
+                102,
+                &[
+                    "collection_error",
+                    "payload_exit_code",
+                    "pending delivery",
+                    "jobs recover",
+                ][..],
+            ),
+            (
+                103,
+                &[
+                    "transient prelaunch",
+                    "every attempt",
+                    "released",
+                    "policy",
+                    "budget",
+                ],
+            ),
+            (
+                120,
+                &["RCH-E330 alone", "prelaunch checks", "zero disk growth"],
+            ),
+        ] {
+            let entry = exit_code_capabilities()
+                .into_iter()
+                .find(|c| c.code == code)
+                .unwrap();
+            assert!(entry.meaning.contains(&format!("program returned {code}")));
+            assert!(!entry.meaning.contains("nothing ran"));
+            let action = entry.agent_action;
+            assert!(action.starts_with("Check outcome. Keep a completed result."));
+            assert!(!action.contains("Re-run") && !action.contains("locally"));
+            for term in required {
+                assert!(action.contains(*term), "{code} missing {term}: {action}");
+            }
+        }
     }
 
     #[test]
