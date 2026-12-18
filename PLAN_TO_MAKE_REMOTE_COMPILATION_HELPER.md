@@ -63,7 +63,7 @@ have left the concrete retry and classification defects below.
 | Goal and current status | Evidence and the next decisive test |
 |---|---|
 | 1. Preserve the caller's command. Partial | The installed hook preserved timeout and description and kept a supported output filter local. It also offered `rustc --print sysroot`, `make --help` and `cargo test --help` to workers. Moving `-v` from the start to the end of `gcc -c hi.c` changed local to remote. [The prefix rules](rch-common/src/patterns.rs#L560) are unchanged since the release. `bd-eh0nw.24` → `.26` must distinguish driver queries from real compiles and arguments after `--` across hook, shim, preview and execution. |
-| 2. Avoid duplicate execution. High priority | [Capabilities](rch/src/main.rs#L4181) prescribe rerunning 102 and say 103 means nothing ran. [A test](rch/src/main.rs#L8456) requires that imperative. `bd-eh0nw.22` and `.23` → `.25` must preserve numeric codes, expose typed prelaunch evidence, and check completed 102/103/120 against missing results, interrupted retrieval, deadline and refusal. Inspect the original job before considering a new submission. Both this and row 1 feed `bd-4bq1z`. |
+| 2. Avoid duplicate execution. High priority | [Capabilities](rch/src/main.rs#L4181) prescribe rerunning 102 and say 103 means nothing ran. [A test](rch/src/main.rs#L8455) requires that imperative. `bd-eh0nw.22` and `.23` → `.25` must preserve numeric codes, expose typed prelaunch evidence, and check completed 102/103/120 against missing results, interrupted retrieval, deadline and refusal. Inspect the original job before considering a new submission. Both this and row 1 feed `bd-4bq1z`. |
 | 3. Admit useful work under contention. Partial | [Worker accounting](rch-wkr/src/disk_supervisor/ledger.rs#L549) protects concurrent reservations. Source includes the earlier reservation probe. Compare matched and mixed versions for pre-upload deferral, bytes already spent, late races, release and eventual progress under `bd-yl5uv`, `bd-4h757` and `bd-cdlw9`. Record slot availability separately from eligible capacity. |
 | 4. Return the right files and retain recoverable ownership. Partial | Exercise named Cargo JSON, Go build/test/coverage, Make, CMake and Ninja, fresh job reports, Yarn preparation, Git overlays and exact-source receipts against direct tool output. Include missing files, old local binaries, unrelated edits and lost wrappers. Use `bd-eh0nw.8`, `bd-0xuvl`, `bd-u3y6y`, `bd-os348`, `bd-xjgfy` and `bd-j77zi`. Compare bytes, exit and owner, including a failure after compile. No new platform or tool qualification follows from the shell job. |
 | 5. Bound storage without losing work. Partial | Keep the worker's open-file, active-process, ownership and pressure checks. Verify preview versus actual eligible trees on isolated cases with pins, failed exits, conflicting claims and stale mirrors. `bd-ne9r9`, `bd-7hkyq`, `bd-7896d`, `bd-psywj`, `bd-rqyhi`, `bd-7442e` and `bd-t0gc7` cover different owners. Report retained bytes and incorrect reclamations separately. |
@@ -188,6 +188,26 @@ restore eligibility. An unanswered query requires reconciliation. In `.36`
 interrupt the owner on both sides of dispatch. Require one legitimate
 successor, no duplicate payload and no leaked allocation.
 
+**Check what actually stopped after launch.** Two local children gave
+different wait results, an ordinary exit 141 and death by SIGPIPE. The
+[worker conversion](rch-wkr/src/disk_supervisor/mod.rs#L1155) maps both
+to 141. At `dba44587` the [dispatcher](rch/src/hook/remote_result.rs#L476)
+interprets either as a signal. A non-job [exec failure](rch/src/hook.rs#L6912)
+can then enter retry selection if release, budget and placement permit.
+An exit of 132 can also trigger a [health report](rch/src/hook.rs#L6390)
+before release. The installed classifier routed `cargo run --bin diagnostic`
+as a build in preview. Its payload could have side effects. These observations
+establish ambiguity and a risk of replay. No second remote start was observed.
+
+In `bd-eh0nw.46` → `.47`, preserve the numeric exit and the actual parent
+observation separately. Identify the shell, Cargo and payload layers. Check
+health reporting, cache warmth and retry permission independently. Preserve
+verified fault recovery and terminal job and deadline behavior. Keep the
+[pinned delivery test](tests/true_e2e/performance_tests.rs#L545) intact.
+It requires one attempt and nonempty output. Run a separate case with
+two eligible workers, an allowed relocation and independent launch counts
+before crediting `bd-4bq1z` with duplicate prevention.
+
 **Check the report the caller will actually read.** A fresh worker directory
 can be empty and the [local merge](README.md#starting-a-job-with-fresh-result-directories)
 can still leave an older report visible. On build `30154070756951249` the
@@ -208,6 +228,13 @@ share a destination, identical bytes under different names, an empty second
 result, interrupted collection, later edits and unavailable evidence.
 Publication alone cannot establish that the payload authored the file.
 
+For `.39`, keep the [original fixture](tests/true_e2e/fixtures/hello_world/src/main.rs#L24)
+as a duplicate-start check within one checkout. It creates the report
+directory itself. The fresh mode prepares an empty directory before launch,
+so use a distinct fixture mode that checks the directory, records its
+start elsewhere and deliberately leaves it empty. Verify the intended
+exit before crediting an empty result.
+
 **Keep evidence for the reports a caller will need later.** The two files
 from `30154070756951249` still matched their recorded hashes when a later
 `jobs show` on the same dispatcher returned exit 1 and `RCH-E504`. The
@@ -219,7 +246,11 @@ identify the cause of the missing history. Keep normal reclamation intact.
    The installed binary returned the same internal error in JSON and TOON
    for an invalid wrapper, missing record, truncated JSON, an empty object
    and a directory in place of a lease. Preserve the [safe reader](rch/src/state/primitives.rs#L16).
-   Missing history cannot establish that nothing ran or that a report was absent.
+   The [lookup](rch/src/hook.rs#L2453) accepts compact and uppercase UUIDs.
+   [Journal validation](rch-common/src/job_identity.rs#L574) requires the
+   canonical spelling. Test each spelling against a real canonical lease
+   without silently switching identity. Missing history cannot establish
+   that nothing ran or that a report was absent.
 2. In `.37` → `.42` → `.43`, let an explicit job caller request selected
    relative paths in its original [machine receipt](rch/src/hook/remote_result.rs#L222).
    The proposed `--result-digest reports/test.json` would ask whether the

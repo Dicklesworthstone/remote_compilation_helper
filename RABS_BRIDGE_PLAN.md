@@ -32,8 +32,8 @@ no raw content was exported and these counts are not a benchmark of the candidat
 
 | What changed since the previous review | Remaining decision and acceptance |
 |---|---|
-| [Both recorder paths](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L6639) feed the caller status into [integer normalization](rch/src/hook/rabs_recorder.rs#L60). A shell exit of 137 becomes signal 9. A collection failure can replace the tool's status with 102. One historical row even said signal 127. Its producer is unknown. | **.55 → .57 → .20.13 → .45.** Preserve independently observed tool termination, the observed process layer, delivery and caller exit. Compare true signal death to normal exit with the same number. Keep legacy ambiguity visible and ineligible for exact parity. Exercise both real producers before allowing a release verdict. |
-| [Replay reads ten stages](rabs-replay/src/intent_to_green.rs#L33) and exposes them in [inspect](rabs-replay/src/cli.rs#L873). The [standard writer](rch/src/hook/rabs_recorder.rs#L139) still supplies invocation boundaries and optional tags. | **.56 → .58 → .54.** Instrument tagged experiments at the actual owners. Correlate attempts and check sequence completeness. Measure overlapping intervals on the same clock once. Inject a delay in one stage, then lose an event. The first must appear in that stage and the second must invalidate attribution without losing elapsed time. |
+| [Exec](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L6640) and the [direct hook](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L8168) feed the caller status into [integer normalization](rch/src/hook/rabs_recorder.rs#L67). A shell exit of 137 becomes signal 9. A collection failure can replace the tool's status with 102. One historical row even said signal 127. Its producer is unknown. | **.55 → .57 → .20.13 → .45.** Preserve independently observed tool termination, the observed process layer, delivery and caller exit. Compare true signal death to normal exit with the same number. Keep legacy ambiguity visible and ineligible for exact parity. Exercise both real producers. Count [opaque hook arguments](rch/src/hook/rabs_recorder.rs#L306) as excluded from literal replay. Preserve redaction. |
+| [Replay reads ten stages](rabs-replay/src/intent_to_green.rs#L33) and exposes them in [inspect](rabs-replay/src/cli.rs#L873). The [standard writer](rch/src/hook/rabs_recorder.rs#L143) still supplies invocation boundaries and optional tags. | **.56 → .58 → .54.** Instrument tagged experiments at the actual owners. Correlate attempts and check sequence completeness. Measure overlapping intervals on the same clock once. Inject a delay in one stage, then lose an event. The first must appear in that stage and the second must invalidate attribution without losing elapsed time. |
 | [The coverage listing](docs/rabs-coverage-ledger.md#L28) now includes all 12 crates and 187 compiled suites. That listing records 7,099 discovered, 134 ignored and zero executed. Other runs can supply separate evidence. | **bd-edpqp, .49, .45.** Match test identities to actual outcomes. Keep failures, omissions and ignored cases distinct. Require fresh tagged sessions and independent starts. Include malformed neighbors, rotation, privacy, restart and export refusal. Never count discovery as a pass. |
 | [Linux packaging](packaging/rabs/dsr-split-profile.toml) now targets GNU 2.28, a [worker service](packaging/rabs/rabs-wkr.service) exists and the release target script accepts `--with-rabs`. [v2.1.44](https://github.com/Dicklesworthstone/remote_compilation_helper/releases/tag/v2.1.44) has no companion archive. | **bd-n8qt3, .46, .50, bd-rb754.** Verify a matched installation, active daemon identity and store, skew rejection and rollback. Exercise isolated crashes and 24 hours of shadow load. Retain the separate continuous seven-day requirement. A package build alone cannot authorize serving. |
 
@@ -72,13 +72,23 @@ no raw content was exported and these counts are not a benchmark of the candidat
 Run stock, ordinary RCH, candidate and repeated incumbent controls in the same
 trial. Separate cold, warm, edit and branch cases. Retain every attempted
 command and unresolved loop. Compare exit, diagnostics, output bytes and
-actual compiler starts before timing. Require zero served divergence, wrapper
-p95 below 10 ms, small hits below 50 ms plus unavoidable filesystem cost,
-under 2% overhead for admitted non-tiny misses and a separate tiny-work bound.
-Keep the median 3× and p90 2× loop targets (`bd-3wscg`), 15-agent 3× useful
-throughput (`bd-hjhe3`), cold wide 1.5× (`.44`), branch 3× and long-run
-served fraction above 90% independent. Report a loss or unavailable evidence
-in the affected case without promoting another case in its place.
+actual compiler starts before timing. Apply the [product targets](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L350)
+independently. Require zero served divergence, wrapper p95 below 10 ms,
+local metadata lookup in sub-millisecond to low single-digit milliseconds
+and local small hits below 50 ms plus unavoidable filesystem cost. For
+admitted non-tiny misses above the configured break-even floor, declare the
+applicable `< 1–2%` limit before measuring. Use a separate absolute p95
+cap for tiny and local pass-through actions. The [ledger](benchmarks/GATE_LEDGER.md#L13)
+uses below 10 ms for tiny probes.
+
+Keep the median ≥3× and p90 ≥2× loop targets (`bd-3wscg`). Section 6 allows
+≥3× useful throughput or equivalent tail reduction for a 15-agent storm.
+`bd-hjhe3` specifically requires ≥3× useful throughput against ordinary RCH.
+Tail latency alone cannot close it. Measure ≥1.5× for a cold wide workspace
+on a suitable fleet (`.44`) and ≥3× for branch switching after snapshot
+support. The long-run goal above 90% counts fleet rustc invocations served
+instead of executed on warm, converged workloads. Report losses and missing
+evidence in each workload.
 
 ### What survives loss of coordinator metadata?
 
@@ -123,6 +133,13 @@ without trusting old publications. Deliver a fresh verified result, restart
 and try the delayed offer again. Check consumer bytes and actual compiler
 starts alongside the database history.
 
+Rehearse [identity recovery](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L5435)
+separately with isolated test keys. Withhold the old keys, verify refusal
+without authority, then exercise the documented recovery or rotation path.
+Repeat with a returning peer and a [new peer](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L1738)
+that has no stored generation. Both must reject the old owner before and
+after restart and accept a fresh authorized publication.
+
 ### Which milestones could justify serving a real request?
 
 Use the [native milestone definitions](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L4908)
@@ -160,6 +177,15 @@ Keep the stage breakdown incomplete when events are lost, clock alignment
 is missing or a retry changes owners. Report end-to-end time independently.
 Do not count a coalesced subscriber, Cargo freshness, shadow lookup or
 failed installation as a verified materialization that skipped rustc.
+
+At `dba44587`, exec samples [one start](rch/src/hook.rs#L5362) before the
+retry loop and [an end](rch/src/hook.rs#L6318) on each attempt. Two recorded
+spans can therefore share the same start. Delay the first attempt alone.
+Check the second attempt against its own clock and count one caller loop.
+The [bounded append wait](rch/src/hook.rs#L6653) cannot guarantee a row
+survived. Omit a whole row and compare the remaining rows with an independent
+list of expected attempts. A truncation flag on a surviving row cannot
+establish that every invocation was recorded.
 
 ---
 
