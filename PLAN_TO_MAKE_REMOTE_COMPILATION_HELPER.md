@@ -12,7 +12,7 @@ distinguish a worker reservation, a program start and a delivered result. A fals
 can execute a job twice. A prelaunch refusal after upload can spend a minute without
 executing anything. Retire this section after those two checks and `bd-yl5uv` have
 independent results for a matched release, including unsuccessful requests. Keep
-the four decisions below with their implementation issues until independently
+the decisions below with their implementation issues until independently
 verified or ruled out by the stated controls.
 
 ### What was actually exercised
@@ -154,7 +154,7 @@ refusals, the warning and a real delivery on a matching worker. Report
 whether growth was supervised during execution separately. The reviewed
 code and the proposed change have different behavior.
 
-#### Four decisions for the next implementation pass
+#### Decisions for the next implementation pass
 
 **Start with the host's own answer.** A real Codex installation and a
 known-good control already give different answers to the same query. In
@@ -165,6 +165,14 @@ In `.33` generate and shrink settings that exercise every writer. Compare
 unrelated permissions, handler order and behavior independently. Refusal
 and a second identical install must preserve bytes. Allow each adapter to
 prove discovery before any human approval or authorized execution test.
+
+With the same home and working directory, changing only `CODEX_HOME` gave
+**zero, one, two and zero** discovered hooks in Codex 0.179.0 for the
+obsolete scalar, one nested command, two identical nested commands and
+an empty profile. All discovered entries were untrusted. The installed
+`fecff7e4` status command reported Installed and the same default path
+four times. Count actual registrations even when their commands match.
+There was no host approval or payload execution in this check.
 
 **Find the single owner of a retry.** The receipt fixes in `bd-eh0nw.22`
 and `.23` can proceed while `.34` tests the [current owner](rch/src/hook.rs#L2918).
@@ -200,6 +208,33 @@ share a destination, identical bytes under different names, an empty second
 result, interrupted collection, later edits and unavailable evidence.
 Publication alone cannot establish that the payload authored the file.
 
+**Keep evidence for the reports a caller will need later.** The two files
+from `30154070756951249` still matched their recorded hashes when a later
+`jobs show` on the same dispatcher returned exit 1 and `RCH-E504`. The
+lease, sidecar and gate were then absent. The [daemon](rchd/src/api.rs#L5886)
+can reclaim eligible history after an hour. This observation does not
+identify the cause of the missing history. Keep normal reclamation intact.
+
+1. In `bd-eh0nw.40` → `.41`, give a caller an actionable local lookup error.
+   The installed binary returned the same internal error in JSON and TOON
+   for an invalid wrapper, missing record, truncated JSON, an empty object
+   and a directory in place of a lease. Preserve the [safe reader](rch/src/state/primitives.rs#L16).
+   Missing history cannot establish that nothing ran or that a report was absent.
+2. In `.37` → `.42` → `.43`, let an explicit job caller request selected
+   relative paths in its original [machine receipt](rch/src/hook/remote_result.rs#L222).
+   The proposed `--result-digest reports/test.json` would ask whether the
+   acknowledged attempt published that path and, if so, with what digest.
+   Use the existing sealed evidence. Bound the request before admission.
+   Keep the default receipt unchanged. An unrequested path stays unknown.
+3. If stdout breaks, `.44` should let the caller inspect the same retained
+   attempt without resubmitting. In `.45` compare the saved response with
+   independently known bytes, then repeat against an empty state home.
+   The caller needs a matching identity, a bound complete seal and terminal
+   acknowledgment. After history disappears, the caller also needs to
+   have selected the path and kept the complete response intact. Current
+   file equality is a separate check. This evidence depends on the caller
+   protecting its saved copy.
+
 **Measure before reserving space.** `bd-xehux.1` and `.2` investigate
 the interval between the existing reservation probe and the final locked
 check. At 54 GiB free with an 8 GiB floor, requests for 22 and 25 GiB fit
@@ -208,6 +243,15 @@ sequences one upload is wasted. A provisional reservation prevents those
 late refusals in the model but changes the first winner eight times. At
 55 GiB both fit in every order. A stalled holder can delay another caller.
 These counts predict no fleet rate.
+
+First measure bytes at the [completed upload](rch/src/hook/transfer_orchestration.rs#L3404).
+The [release calculation](rch/src/hook.rs#L670) omits transfer counts on a
+pipeline error, and the final receipt cannot reconstruct earlier attempts.
+In `bd-xehux.6` → `.7`, vary the first upload while keeping the final
+delivery fixed. Compare against independent transport counters. Missing
+counts remain unknown. The installed client's cached capabilities view
+showed no reservation objects in 12 worker records. That view cannot
+establish which worker versions supplied them or how much space was held.
 
 Keep `bd-xehux.3` deferred unless matched tools show material losses caused
 by new competing reservations. Separate stale samples, overlapping charges,
