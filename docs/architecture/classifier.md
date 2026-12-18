@@ -74,7 +74,7 @@ If none of these keywords appear in the command, it's instantly rejected without
 **Latency:** ~0.5ms
 **Purpose:** Reject commands that contain compilation keywords but shouldn't be intercepted
 
-**NEVER_INTERCEPT patterns (71 patterns):**
+**NEVER_INTERCEPT patterns (58 patterns):**
 
 | Category | Examples |
 |----------|----------|
@@ -83,8 +83,7 @@ If none of these keywords appear in the command, it's instantly rejected without
 | **Local execution** | `cargo run`, `bun run`, `bun dev`, `bun repl` |
 | **Bundling** | `bun build` (creates local bundles) |
 | **Package runners** | `bun x`, `bunx` (like npx) |
-| **Version checks** | `cargo --version`, `rustc -V`, `gcc --version` |
-| **Help** | `cargo --help`, `make --help` |
+| **Version checks** | `cargo --version`, `rustc -V`, `gcc --version`, `make --version` |
 | **Maintenance** | `cargo clean`, `make clean` |
 | **Interactive** | `bun test --watch`, `bun typecheck --watch` |
 
@@ -95,6 +94,22 @@ for pattern in NEVER_INTERCEPT {
     }
 }
 ```
+
+Help and other tool information queries are decided in Tier 4, which parses
+the arguments instead of matching a prefix. A query stays local wherever its
+flag appears, and a real build that carries the same flag is still offloaded
+(`bd-eh0nw.24`):
+
+| Tool | Runs locally | Still a build |
+|------|--------------|---------------|
+| Cargo | `cargo test --help`, `cargo build -qh`, `cargo --help build`, `cargo -V test`, `cargo clippy -V` | `cargo test -- --help`, `cargo test -p h` |
+| rustc | no input file: `rustc --print sysroot`, `rustc -vV`, `rustc --explain E0502`, `rustc -C help` | `rustc --print link-args main.rs` (compiles) |
+| GCC/Clang | `--help`, `-###`, `-dumpmachine`, `-dumpversion`, `-print-*`, a bare `gcc -v` | `gcc -v -c hi.c`, `gcc -c hi.c -v` |
+| make | `--help`, `-h`, `--version`, `-v` anywhere | `make -f --help` (a makefile named `--help`) |
+| bun | `bun test --help`, `bun test -h` | `bun test -t --help` (a test-name pattern) |
+
+The `cargo` shim makes the same Cargo decision before starting RCH and runs
+these queries locally even when remote execution is required.
 
 ### Tier 4: Full Classification
 

@@ -68,13 +68,13 @@ pub static NEVER_INTERCEPT: &[&str] = &[
     "cargo watch",
     "cargo --version",
     "cargo -V",
-    // Compiler version checks
+    // Compiler version checks. A bare `gcc -v` or `clang -v` is local through
+    // c_family_information_query: as a prefix here it also kept a real compile
+    // such as `gcc -v -c hi.c` local, while `gcc -c hi.c -v` was offloaded.
     "rustc --version",
     "rustc -V",
     "gcc --version",
-    "gcc -v",
     "clang --version",
-    "clang -v",
     "make --version",
     "make -v",
     "cmake --version",
@@ -2122,6 +2122,225 @@ fn positional_build_targets<'a>(cmd: &'a str, value_flags: &[&str]) -> Vec<&'a s
     targets
 }
 
+/// Argv words for a query-flag scan: shell words when the command quotes or
+/// escapes anything, so quoted data such as `CFLAGS="-v -h"` stays one word,
+/// else whitespace-separated words. An unexpanded `$X` or glob is a word of
+/// its own and never equals a query flag. `None` (unbalanced quoting) keeps
+/// the caller's build path.
+fn query_scan_words(cmd: &str) -> Option<Vec<String>> {
+    if cmd.len() > 65_536 {
+        return None;
+    }
+    if cmd.contains(['\'', '"', '\\']) {
+        return shell_words::split(cmd).ok();
+    }
+    Some(cmd.split_whitespace().map(str::to_owned).collect())
+}
+
+/// Whether the argv of `cmd`, after its first `skip` words and before a `--`,
+/// contains one of `flags`. Each option in `value_options` consumes the
+/// following word, so `make -f --help` names a file.
+fn argv_has_flag(cmd: &str, skip: usize, value_options: &[&str], flags: &[&str]) -> bool {
+    let Some(words) = query_scan_words(cmd) else {
+        return false;
+    };
+    let mut args = words.iter().skip(skip).map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return false;
+        }
+        if flags.contains(&arg) {
+            return true;
+        }
+        if value_options.contains(&arg) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
+/// The GCC/Clang drivers that share the information options below.
+const C_FAMILY_DRIVERS: [&str; 6] = ["gcc", "g++", "clang", "clang++", "cc", "c++"];
+
+/// GCC/Clang options whose operand is the following word.
+const C_FAMILY_VALUE_OPTIONS: &[&str] = &[
+    "-o",
+    "-I",
+    "-D",
+    "-U",
+    "-L",
+    "-l",
+    "-x",
+    "-include",
+    "-imacros",
+    "-isystem",
+    "-idirafter",
+    "-iquote",
+    "-iprefix",
+    "-isysroot",
+    "-MF",
+    "-MT",
+    "-MQ",
+    "-Xlinker",
+    "-Xassembler",
+    "-Xpreprocessor",
+    "-Xclang",
+    "-arch",
+    "-target",
+    "-T",
+    "-u",
+    "-z",
+    "-e",
+    "--param",
+];
+
+/// Whether a GCC/Clang driver command only prints information. With
+/// `--help`, `-###`, `-dumpmachine`, `-dumpversion`, `-dumpfullversion` or
+/// any `-print-*`/`--print-*` option the driver prints and compiles nothing,
+/// even with sources on the line (GCC 15 and Apple clang, 2026-12-18). A bare
+/// `-v` is a version query; `-v` beside a compilation is a verbose compile,
+/// in either order.
+fn c_family_information_query(cmd: &str) -> bool {
+    if !cmd
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| C_FAMILY_DRIVERS.contains(&word))
+    {
+        return false;
+    }
+    let Some(words) = query_scan_words(cmd) else {
+        return false;
+    };
+    if words.len() == 2 && words[1] == "-v" {
+        return true;
+    }
+    let mut args = words.iter().skip(1).map(String::as_str);
+    while let Some(arg) = args.next() {
+        if C_FAMILY_VALUE_OPTIONS.contains(&arg) {
+            let _ = args.next();
+            continue;
+        }
+        if matches!(
+            arg,
+            "--help" | "-###" | "-dumpmachine" | "-dumpversion" | "-dumpfullversion"
+        ) || arg.starts_with("--help=")
+            || arg.starts_with("-print-")
+            || arg.starts_with("--print-")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// rustc options whose operand is the following word.
+const RUSTC_VALUE_OPTIONS: &[&str] = &[
+    "-o",
+    "-L",
+    "-l",
+    "-A",
+    "-W",
+    "-D",
+    "-F",
+    "-C",
+    "-Z",
+    "--cfg",
+    "--check-cfg",
+    "--crate-type",
+    "--crate-name",
+    "--edition",
+    "--emit",
+    "--print",
+    "--out-dir",
+    "--explain",
+    "--target",
+    "--allow",
+    "--warn",
+    "--force-warn",
+    "--deny",
+    "--forbid",
+    "--cap-lints",
+    "--codegen",
+    "--extern",
+    "--sysroot",
+    "--error-format",
+    "--json",
+    "--color",
+    "--diagnostic-width",
+    "--remap-path-prefix",
+    "--remap-path-scope",
+    "--env-set",
+];
+
+/// Whether a literal rustc command names an input file (`-` is stdin and an
+/// `@argfile` may hold one). Without an input rustc answers a query (`--help`,
+/// `-vV`, `--print sysroot`, `--explain E0502`, `-C help`) or fails; it never
+/// compiles. With an input some `--print` kinds compile (`link-args`,
+/// `native-static-libs`), so every such command keeps the build path. An
+/// unexpanded `$X` or glob may name an input, and so does unbalanced quoting.
+fn rustc_names_input(cmd: &str) -> bool {
+    let Some(words) = query_scan_words(cmd) else {
+        return true;
+    };
+    let mut args = words.iter().skip(1).map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "-" || !arg.starts_with('-') {
+            return true;
+        }
+        if RUSTC_VALUE_OPTIONS.contains(&arg) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
+/// Whether `word` is a cluster of Cargo's valueless short flags (`-qvh`)
+/// that contains `flag`. A value-taking short option ends the cluster: the
+/// rest of the word is its operand, so the `h` in `-phello` is data.
+fn cargo_short_cluster_has(word: &str, flag: char) -> bool {
+    let Some(flags) = word.strip_prefix('-') else {
+        return false;
+    };
+    if flags.is_empty() || flags.starts_with('-') {
+        return false;
+    }
+    for option in flags.chars() {
+        match option {
+            'q' | 'v' | 'r' | 'n' | 'l' | 'h' | 'V' if option == flag => return true,
+            'q' | 'v' | 'r' | 'n' | 'l' | 'h' | 'V' => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether Cargo words after the subcommand ask for its help before `--`:
+/// `--help`, `-h` or a flag cluster such as `-qh`, as Cargo reads them.
+/// Clippy also answers `--version`/`-V` there (`with_version`); Cargo's own
+/// subcommands reject them. Operands of value-taking options are data
+/// (`-p h`, `--test help`), and `cargo test -- --help` passes the flag to the
+/// test binary after a build.
+fn cargo_words_request_help<'a>(
+    mut args: impl Iterator<Item = &'a str>,
+    with_version: bool,
+) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return false;
+        }
+        if arg == "--help"
+            || cargo_short_cluster_has(arg, 'h')
+            || (with_version && (arg == "--version" || cargo_short_cluster_has(arg, 'V')))
+        {
+            return true;
+        }
+        if crate::cargo_args::takes_separate_value(arg) {
+            let _ = args.next();
+        }
+    }
+    false
+}
+
 /// Full classification of a command (Tier 4).
 fn classify_full(cmd: &str) -> Classification {
     // Cargo commands
@@ -2145,7 +2364,18 @@ fn classify_full(cmd: &str) -> Classification {
 
     // rustc
     if cmd.starts_with("rustc ") || cmd.eq("rustc") {
+        if !rustc_names_input(cmd) {
+            return Classification::not_compilation(
+                "rustc information query without an input file (runs locally)",
+            );
+        }
         return Classification::compilation(CompilationKind::Rustc, 0.95, "rustc invocation");
+    }
+
+    // GCC/Clang driver queries (`--help`, `-###`, `-dump*`, `-print-*`, bare
+    // `-v`) compile nothing, and their answers describe the local toolchain.
+    if c_family_information_query(cmd) {
+        return Classification::not_compilation("compiler information query (runs locally)");
     }
 
     // GCC
@@ -2217,6 +2447,16 @@ fn classify_full(cmd: &str) -> Classification {
             "--include-dir",
         ];
         const MAKE_MAINTENANCE_TARGETS: [&str; 4] = ["clean", "install", "distclean", "uninstall"];
+        // GNU make prints help or its version and builds nothing, wherever
+        // the flag appears (`make -C dir --help`); `make -f --help` names a file.
+        if argv_has_flag(
+            cmd,
+            1,
+            &MAKE_VALUE_FLAGS,
+            &["--help", "-h", "--version", "-v"],
+        ) {
+            return Classification::not_compilation("make help or version query (runs locally)");
+        }
         let is_maintenance = positional_build_targets(cmd, &MAKE_VALUE_FLAGS)
             .iter()
             .any(|target| MAKE_MAINTENANCE_TARGETS.contains(target));
@@ -2283,6 +2523,25 @@ fn classify_full(cmd: &str) -> Classification {
     if tokens.next().is_some_and(|token| token.eq("bun")) {
         match tokens.next() {
             Some("test") => {
+                // `bun test --help` prints usage and runs nothing.
+                if argv_has_flag(
+                    cmd,
+                    2,
+                    &[
+                        "-t",
+                        "--test-name-pattern",
+                        "--timeout",
+                        "--preload",
+                        "--rerun-each",
+                        "--coverage-reporter",
+                        "--coverage-dir",
+                        "--reporter",
+                        "--reporter-outfile",
+                    ],
+                    &["--help", "-h"],
+                ) {
+                    return Classification::not_compilation("bun test --help (runs locally)");
+                }
                 // Check for --watch flag - don't intercept interactive mode
                 // Clone the iterator to check remaining args
                 if tokens.any(|a| a.eq("-w") || a.eq("--watch")) {
@@ -3504,6 +3763,9 @@ fn classify_cargo_args<'a>(
     // non-compilation and silently run locally. Value-taking global flags
     // written without `=` consume their following value token.
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
+    // Cargo answers a global help or version flag before any subcommand that
+    // follows it: `cargo --help build` and `cargo -V test` build nothing.
+    let mut global_query = false;
     let subcommand = loop {
         let Some(tok) = tokens.next() else {
             return Classification::not_compilation("bare cargo command");
@@ -3516,11 +3778,20 @@ fn classify_cargo_args<'a>(
             if !tok.contains('=') && CARGO_VALUE_FLAGS.contains(&tok) {
                 // Consume the separate value token (e.g. `--color never`).
                 let _ = tokens.next();
+            } else if matches!(tok, "--help" | "--version")
+                || cargo_short_cluster_has(tok, 'h')
+                || cargo_short_cluster_has(tok, 'V')
+            {
+                global_query = true;
             }
             continue;
         }
         break tok;
     };
+
+    if global_query || cargo_words_request_help(tokens.clone(), subcommand == "clippy") {
+        return Classification::not_compilation("Cargo help or version query (runs locally)");
+    }
 
     if matches!(subcommand, "build" | "b" | "zigbuild")
         && cargo_requests_artifact_dir(tokens.clone())
@@ -3626,10 +3897,13 @@ fn classify_cargo_zigbuild(cmd: &str) -> Classification {
     classify_cargo_zigbuild_args(cmd.split_whitespace().skip(1))
 }
 
-fn classify_cargo_zigbuild_args<'a>(mut tokens: impl Iterator<Item = &'a str>) -> Classification {
+fn classify_cargo_zigbuild_args<'a>(
+    mut tokens: impl Iterator<Item = &'a str> + Clone,
+) -> Classification {
     // Skip an optional +toolchain override and leading global flags, mirroring
     // classify_cargo so `cargo-zigbuild +nightly zigbuild ...` still classifies.
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
+    let mut global_query = false;
     let subcommand = loop {
         let Some(tok) = tokens.next().map(unquote_whole_word) else {
             return Classification::not_compilation("bare cargo-zigbuild command");
@@ -3640,12 +3914,20 @@ fn classify_cargo_zigbuild_args<'a>(mut tokens: impl Iterator<Item = &'a str>) -
         if tok.starts_with('-') {
             if !tok.contains('=') && CARGO_VALUE_FLAGS.contains(&tok) {
                 let _ = tokens.next();
+            } else if matches!(tok, "--help" | "--version")
+                || cargo_short_cluster_has(tok, 'h')
+                || cargo_short_cluster_has(tok, 'V')
+            {
+                global_query = true;
             }
             continue;
         }
         break tok;
     };
 
+    if global_query || cargo_words_request_help(tokens.clone(), false) {
+        return Classification::not_compilation("Cargo help or version query (runs locally)");
+    }
     if cargo_requests_artifact_dir(tokens) {
         return Classification::not_compilation(
             "Cargo artifact export requires a caller-local directory",
@@ -3992,6 +4274,139 @@ mod tests {
                 assert!(classification.is_compilation, "{command}");
                 assert_eq!(classification.kind, Some(kind), "{command}");
             }
+        }
+    }
+
+    /// bd-eh0nw.24: tool-owned queries run locally, and each is paired with
+    /// the build forms it must not swallow. Behavior checked against cargo and
+    /// rustc 1.100 nightly, GCC 15, Apple clang, GNU make 3.81 and bun on
+    /// 2026-12-18 (help after `--` reaches the test binary; option operands
+    /// are data; `--print link-args main.rs` compiles).
+    #[test]
+    fn tool_information_queries_stay_local_and_build_forms_stay_remote() {
+        for command in [
+            "cargo test --help",
+            "cargo test -h",
+            "cargo t --help",
+            "cargo build -qh",
+            "cargo  test   --help",
+            "cargo +nightly test --help",
+            "cargo test -p foo --help",
+            "cargo --locked check --help",
+            "cargo test --features 'a b' --help",
+            "cargo run --help",
+            "cargo bench -h",
+            "cargo doc --help",
+            "cargo clippy --help",
+            "cargo clippy -qh",
+            "cargo clippy -V",
+            "cargo clippy --version",
+            "cargo nextest run --help",
+            "cargo zigbuild --help",
+            "cargo --help build",
+            "cargo -h test",
+            "cargo -V build",
+            "cargo --version test",
+            "cargo -vV check",
+            "cargo-zigbuild zigbuild --help",
+            "cargo-zigbuild -V build",
+            "rustc",
+            "rustc --print sysroot",
+            "rustc --print=sysroot",
+            "rustc -vV",
+            "rustc -Vv",
+            "rustc --version --verbose",
+            "rustc --help",
+            "rustc -h",
+            "rustc --explain E0502",
+            "rustc -C help",
+            "rustc -Z help",
+            "rustc --print cfg --target x86_64-unknown-linux-gnu",
+            "rustc --print target-list",
+            "make --help",
+            "make -h",
+            "make -C build --help",
+            "make -j4 --version",
+            "make -C build -v",
+            "make '--help'",
+            "bun test --help",
+            "bun test -h",
+            "bun test src --help",
+            "gcc -v",
+            "clang -v",
+            "cc -v",
+            "gcc --help",
+            "gcc --help=optimizers",
+            "gcc -### -c hi.c",
+            "gcc -dumpmachine",
+            "gcc -dumpversion",
+            "gcc -dumpfullversion",
+            "gcc -print-file-name=libc.a",
+            "gcc -print-search-dirs",
+            "gcc -c hi.c -print-prog-name=cc1",
+            "clang -print-resource-dir",
+            "clang --print-resource-dir",
+            "clang++ -### -c hi.cpp",
+            "g++ --help -c hi.cpp",
+        ] {
+            let result = classify_command(command);
+            assert!(!result.is_compilation, "{command}: {result:?}");
+        }
+        for (command, kind) in [
+            ("cargo test -- --help", CompilationKind::CargoTest),
+            ("cargo run -- --help", CompilationKind::CargoBuild),
+            ("cargo run -- -h", CompilationKind::CargoBuild),
+            ("cargo test -p h", CompilationKind::CargoTest),
+            ("cargo test --test help", CompilationKind::CargoTest),
+            ("cargo build -phelp", CompilationKind::CargoBuild),
+            (
+                "cargo test --features '--help x'",
+                CompilationKind::CargoTest,
+            ),
+            ("cargo nextest run -- --help", CompilationKind::CargoNextest),
+            ("cargo clippy -- -V", CompilationKind::CargoClippy),
+            ("cargo -v build", CompilationKind::CargoBuild),
+            ("cargo -q test", CompilationKind::CargoTest),
+            (
+                "cargo-zigbuild zigbuild --release",
+                CompilationKind::CargoZigbuild,
+            ),
+            ("rustc main.rs", CompilationKind::Rustc),
+            ("rustc --print link-args main.rs", CompilationKind::Rustc),
+            (
+                "rustc --crate-type staticlib --print native-static-libs lib.rs",
+                CompilationKind::Rustc,
+            ),
+            ("rustc -C opt-level=3 main.rs", CompilationKind::Rustc),
+            ("rustc -Copt-level=3 -o out main.rs", CompilationKind::Rustc),
+            (
+                "rustc --edition 2024 --crate-type lib lib.rs",
+                CompilationKind::Rustc,
+            ),
+            (
+                "rustc --cfg 'feature=\"x\"' main.rs",
+                CompilationKind::Rustc,
+            ),
+            ("rustc -", CompilationKind::Rustc),
+            ("rustc @args.txt", CompilationKind::Rustc),
+            ("rustc $FILE", CompilationKind::Rustc),
+            ("make", CompilationKind::Make),
+            ("make -C build all", CompilationKind::Make),
+            ("make -f --help", CompilationKind::Make),
+            ("make CFLAGS='-v -h' all", CompilationKind::Make),
+            ("make help", CompilationKind::Make),
+            ("bun test --timeout 5000", CompilationKind::BunTest),
+            ("bun test -t --help", CompilationKind::BunTest),
+            ("gcc -v -c hi.c", CompilationKind::Gcc),
+            ("gcc -c hi.c -v", CompilationKind::Gcc),
+            ("clang -v -c hi.c", CompilationKind::Clang),
+            ("clang -c hi.c -v", CompilationKind::Clang),
+            ("gcc -DMSG=--help -c hi.c", CompilationKind::Gcc),
+            ("gcc -Xlinker --help -o app main.c", CompilationKind::Gcc),
+        ] {
+            let result = classify_command(command);
+            assert!(result.is_compilation, "{command}: {result:?}");
+            assert_eq!(result.kind, Some(kind), "{command}");
         }
     }
 
@@ -8113,7 +8528,7 @@ mod regression_classification {
                 cmd: "gcc -v",
                 expect_compilation: false,
                 expected_kind: None,
-                reason_contains: "never-intercept",
+                reason_contains: "information query",
                 min_confidence: 0.0,
             },
             Case {
@@ -8127,7 +8542,7 @@ mod regression_classification {
                 cmd: "clang -v",
                 expect_compilation: false,
                 expected_kind: None,
-                reason_contains: "never-intercept",
+                reason_contains: "information query",
                 min_confidence: 0.0,
             },
             Case {

@@ -92,7 +92,10 @@ use crate::ui::theme::{StatusIndicator, Theme};
 /// paths and grouped short options, before sending a build to RCH.
 ///
 /// `14` keeps explicit Cargo artifact exports with their caller.
-const SHIM_VERSION: &str = "14";
+///
+/// `15` runs Cargo help and version queries locally, even under a remote-only
+/// policy, as the shared classifier does (bd-eh0nw.24).
+const SHIM_VERSION: &str = "15";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -140,14 +143,20 @@ export RCH_QUEUE_WHEN_BUSY
 }
 
 /// Shared argv prefilter for both Cargo entrypoints. It mirrors the shared
-/// classifier's single-file and artifact-export exclusions without starting RCH for every Cargo
-/// call. Option values and test/program arguments are not routing flags.
+/// classifier's single-file, artifact-export and help/version decisions
+/// without starting RCH for every Cargo call. Option values and test/program
+/// arguments are not routing flags.
 /// -Zscript only enables the feature; a .rs manifest/command selects a script.
+/// `--help`/`-h` before the program's `--`, or `--version`/`-V` before the
+/// subcommand (or after `clippy`), is a query that compiles nothing; it runs
+/// locally even under a remote-only policy (bd-eh0nw.24).
 fn cargo_local_path_routing(command_prefix: &str) -> String {
     format!(
         r#"# RFC 3424 single-file packages have no remotely plannable Cargo.toml.
 cargo_needs_local_path() {{
   rch_script_subcommand=0
+  rch_subcommand=
+  rch_local_query=0
   rch_export_build=0
   rch_local_path_reason='Cargo single-file Rust packages are not supported remotely'
   case "${{1:-}}" in +?*) shift ;; esac
@@ -176,6 +185,15 @@ cargo_needs_local_path() {{
       --index|--registry|--token)
         [ "$#" -ge 2 ] || return 1
         shift 2 ;;
+      --help)
+        rch_local_query=1
+        return 0 ;;
+      --version)
+        if [ "$rch_script_subcommand" = 0 ] || [ "$rch_subcommand" = clippy ]; then
+          rch_local_query=1
+          return 0
+        fi
+        shift ;;
       --*) shift ;;
       -?*)
         # Cargo permits -mfile.rs, -m=file.rs, and groups like -vvm file.rs.
@@ -183,7 +201,16 @@ cargo_needs_local_path() {{
         rch_script_flags=${{1#-}}
         while :; do
           case "$rch_script_flags" in
-            [qvrnlhV]*) rch_script_flags=${{rch_script_flags#?}} ;;
+            h*)
+              rch_local_query=1
+              return 0 ;;
+            V*)
+              if [ "$rch_script_subcommand" = 0 ] || [ "$rch_subcommand" = clippy ]; then
+                rch_local_query=1
+                return 0
+              fi
+              rch_script_flags=${{rch_script_flags#?}} ;;
+            [qvrnl]*) rch_script_flags=${{rch_script_flags#?}} ;;
             m)
               [ "$#" -ge 2 ] || return 1
               case "$2" in *.rs) return 0 ;; esac
@@ -207,6 +234,7 @@ cargo_needs_local_path() {{
             xwin) [ "${{2:-}}" = build ] && rch_export_build=1 ;;
           esac
           rch_script_subcommand=1
+          rch_subcommand=$1
         fi
         shift ;;
     esac
@@ -214,6 +242,8 @@ cargo_needs_local_path() {{
   return 1
 }}
 if cargo_needs_local_path {command_prefix}"$@"; then
+  # A help or version query compiles nothing: local even under remote-only.
+  [ "$rch_local_query" = 0 ] || exec_local "$@"
   # The installation's default remote policy applies only to supported builds.
   # A caller's explicit remote-only request still forbids local compilation.
   case "${{RCH_REQUIRE_REMOTE:-}}" in
@@ -2920,6 +2950,74 @@ exit "${STUB_RCH_EXIT:-0}"
                     assert_eq!(recorded_fields(&output)[0], b"LOCAL");
                 }
             }
+        }
+    }
+
+    /// bd-eh0nw.24: Cargo help and version queries run the real Cargo
+    /// locally under every policy, matching the shared classifier. Help after
+    /// the program's `--` and option operands named like flags still reach RCH.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_help_and_version_queries_run_locally_and_match_the_classifier() {
+        let local: &[&[&str]] = &[
+            &["test", "--help"],
+            &["test", "-h"],
+            &["build", "-qh"],
+            &["+nightly", "test", "--help"],
+            &["test", "-p", "foo", "--help"],
+            &["--locked", "check", "--help"],
+            &["nextest", "run", "--help"],
+            &["--help", "build"],
+            &["-V", "build"],
+            &["--version", "test"],
+            &["-vV", "check"],
+            &["clippy", "-V"],
+            &["clippy", "--version"],
+        ];
+        let remote: &[&[&str]] = &[
+            &["test", "--", "--help"],
+            &["run", "--", "-h"],
+            &["test", "-p", "h"],
+            &["test", "--test", "help"],
+            &["build", "-phelp"],
+            &["test", "--features", "--help x"],
+            &["clippy", "--", "-V"],
+        ];
+        for strict in [false, true] {
+            for args in local {
+                let command =
+                    shell_words::join(std::iter::once("cargo").chain(args.iter().copied()));
+                assert!(
+                    !rch_common::classify_command(&command).is_compilation,
+                    "{command}"
+                );
+                for env in [&[][..], &[("RCH_REQUIRE_REMOTE", "1")][..]] {
+                    let output = record_shim(&cargo_shim_body(strict), &argv_bytes(args), env);
+                    assert!(output.status.success(), "{args:?} {env:?}: {output:?}");
+                    assert_eq!(recorded_fields(&output)[0], b"LOCAL", "{args:?} {env:?}");
+                }
+            }
+            for args in remote {
+                let command =
+                    shell_words::join(std::iter::once("cargo").chain(args.iter().copied()));
+                assert!(
+                    rch_common::classify_command(&command).is_compilation,
+                    "{command}"
+                );
+                let output = record_shim(&cargo_shim_body(strict), &argv_bytes(args), &[]);
+                assert!(output.status.success(), "{args:?}: {output:?}");
+                assert_eq!(recorded_fields(&output)[0], b"RCH", "{args:?}");
+            }
+        }
+        // The direct cargo-clippy entrypoint answers its own help and version.
+        for args in [&["--help"][..], &["-V"][..]] {
+            let output = record_shim(
+                &cargo_clippy_shim_body(true),
+                &argv_bytes(args),
+                &[("RCH_REQUIRE_REMOTE", "1")],
+            );
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(recorded_fields(&output)[0], b"LOCAL", "{args:?}");
         }
     }
 
