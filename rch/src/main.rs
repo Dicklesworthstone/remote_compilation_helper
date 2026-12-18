@@ -3506,6 +3506,47 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
     schema["if"] = json!({"properties":{"success":{"const":true}}});
     schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
     schema["else"] = json!({"required":["error"], "properties":{"error":{"type":"object"}}});
+    if path == "jobs" || path.starts_with("jobs ") {
+        // Keep the generic error contract for usage, contention, deadlines
+        // and older clients. Only the new lookup codes require a reason.
+        let lookup = |code: ErrorCode, reasons: &[&str]| {
+            json!({
+                "if":{"required":["code"],"properties":{"code":{"const":code.code_string()}}},
+                "then":{"required":["context"],"properties":{"context":{
+                    "type":"object","required":["reason"],"properties":{"reason":{"enum":reasons}}
+                }}}
+            })
+        };
+        schema["else"]["properties"]["error"]["allOf"] = json!([
+            lookup(
+                ErrorCode::BuildJobHistoryNotFound,
+                &["directory_not_found", "journal_not_found"]
+            ),
+            lookup(
+                ErrorCode::BuildJobHistoryUnreadable,
+                &[
+                    "unsafe_directory",
+                    "unsafe_journal",
+                    "non_regular",
+                    "directory_access_denied",
+                    "journal_access_denied",
+                    "directory_open_failed",
+                    "journal_open_failed",
+                    "directory_unverified",
+                    "journal_read_failed"
+                ]
+            ),
+            lookup(
+                ErrorCode::BuildJobHistoryInvalid,
+                &[
+                    "oversized_journal",
+                    "malformed_journal",
+                    "unsupported_journal",
+                    "identity_mismatch"
+                ]
+            )
+        ]);
+    }
     Ok(schema)
 }
 

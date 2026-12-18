@@ -9,6 +9,23 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
+/// Only NOENT while opening a directory or its child is a lookup miss.
+/// A lost binding after open is an incomplete observation.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JournalReadError {
+    #[error("journal directory open without following symlinks failed")]
+    Directory(#[source] rustix::io::Errno),
+    #[error("journal open without following symlinks failed")]
+    Leaf(#[source] rustix::io::Errno),
+    #[error("journal directory changed during observation")]
+    Changed,
+    #[error("journal directory verification failed")]
+    Verification,
+    #[error("journal document read failed")]
+    Read,
+}
+
 /// Read a regular file relative to an already held directory. The descriptor
 /// binds the namespace; NOFOLLOW and NONBLOCK reject symlinks and special
 /// files without waiting for a FIFO writer. Preserve complete large receipts.
@@ -24,8 +41,9 @@ pub(crate) fn read_regular_file_at(
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY,
         Mode::empty(),
     )
-    .context("journal open without following symlinks failed")?;
+    .map_err(JournalReadError::Leaf)?;
     rch_common::job_identity::journal::read_journal_document(&mut File::from(descriptor))
+        .context(JournalReadError::Read)
 }
 
 /// Open the journal's parent without following its final symlink, then use the
@@ -57,16 +75,20 @@ pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
                 | OFlags::NONBLOCK,
             Mode::empty(),
         )
-        .context("journal directory open without following symlinks failed")?,
+        .map_err(JournalReadError::Directory)?,
     );
-    let bytes = read_regular_file_at(directory.as_fd(), &name)?;
-    let held = directory.metadata()?;
-    let named = fs::symlink_metadata(parent)?;
+    // Verify the parent even on ENOENT. A miss in a detached directory
+    // cannot establish absence from the caller's current namespace.
+    let bytes = read_regular_file_at(directory.as_fd(), &name);
+    let held = directory
+        .metadata()
+        .context(JournalReadError::Verification)?;
+    let named = fs::symlink_metadata(parent).context(JournalReadError::Verification)?;
     anyhow::ensure!(
         named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
-        "journal directory changed during observation"
+        JournalReadError::Changed
     );
-    Ok(bytes)
+    bytes
 }
 
 /// Result of an idempotent operation.

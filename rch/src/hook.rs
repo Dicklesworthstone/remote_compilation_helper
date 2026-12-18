@@ -2348,6 +2348,18 @@ struct RetrySelectionIntent {
 )]
 pub(crate) struct JobJournalBusy;
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JobLookupError {
+    #[error("invalid wrapper identity")]
+    InvalidWrapper,
+    #[error("malformed job journal")]
+    Malformed,
+    #[error("unsupported job journal schema or missing daemon ownership")]
+    Unsupported,
+    #[error("durable lease identity or schema mismatch: different wrapper")]
+    IdentityMismatch,
+}
+
 /// Tests only: retry an operation that re-acquires a job-journal gate the test
 /// has just released. While the gate was held, another test in this process
 /// may have spawned a child, which shares every descriptor until it execs
@@ -2407,17 +2419,12 @@ impl DurableLeaseWriter {
     /// or cloning the recovery recipe for a read-only observation.
     pub(crate) fn load_snapshot(wrapper_id: &str) -> anyhow::Result<(PathBuf, DurableJobLease)> {
         anyhow::ensure!(
-            wrapper_id.starts_with("rchw-") && uuid::Uuid::parse_str(&wrapper_id[5..]).is_ok(),
-            "invalid wrapper identity"
+            rch_common::job_identity::canonical_wrapper(wrapper_id),
+            JobLookupError::InvalidWrapper
         );
         let path = absolute_lease_path(durable_lease_path(wrapper_id))?;
-        // Name the lease: a bare ENOENT read as a daemon fault (bd-ilds6).
-        let lease = Self::read_journal(&path, wrapper_id).with_context(|| {
-            format!(
-                "no readable job lease for wrapper {wrapper_id} at {}",
-                path.display()
-            )
-        })?;
+        let lease = Self::read_journal(&path, wrapper_id)
+            .with_context(|| format!("no readable job lease for wrapper {wrapper_id}"))?;
         Ok((path, lease))
     }
 
@@ -2432,10 +2439,12 @@ impl DurableLeaseWriter {
     }
 
     fn decode_journal(bytes: &[u8], wrapper_id: &str) -> anyhow::Result<DurableJobLease> {
-        let lease: DurableJobLease = serde_json::from_slice(bytes)?;
+        let lease: DurableJobLease =
+            serde_json::from_slice(bytes).context(JobLookupError::Malformed)?;
+        anyhow::ensure!(lease.has_supported_schema(), JobLookupError::Unsupported);
         anyhow::ensure!(
-            lease.has_supported_schema() && lease.identity.local_wrapper_id == wrapper_id,
-            "durable lease identity or schema mismatch"
+            lease.identity.local_wrapper_id == wrapper_id,
+            JobLookupError::IdentityMismatch
         );
         Ok(lease)
     }

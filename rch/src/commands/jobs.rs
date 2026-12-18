@@ -17,7 +17,8 @@ pub enum JobsAction {
     Pending,
     /// Read one local journal immediately, without waiting or contacting the daemon
     Show {
-        /// Local wrapper ID (rchw-…) from the original dispatcher
+        /// Exact rchw- ID with the lowercase, hyphenated UUID from the
+        /// original dispatcher. Missing history leaves execution and delivery unknown.
         wrapper_id: String,
     },
     /// Follow the original wrapper/result, without starting another build
@@ -119,9 +120,7 @@ pub async fn run(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()> 
             return run_daemon_managed_recovery(*can_disable_background, run_unix(action, ctx))
                 .await;
         }
-        run_unix(action, ctx)
-            .await
-            .map_err(manual_journal_busy_error)
+        run_unix(action, ctx).await.map_err(manual_journal_error)
     }
     #[cfg(not(unix))]
     {
@@ -156,18 +155,120 @@ fn automatic_recovery_result(result: Result<()>) -> Result<()> {
     })
 }
 
+/// Classify only errors witnessed by the journal reader. In particular,
+/// ENOENT on a sidecar, socket or subsequent verification proves nothing
+/// about the presence of the original journal. Keep paths and bytes private.
+#[cfg(unix)]
+fn journal_lookup_error(error: &anyhow::Error) -> Option<rch_common::ApiError> {
+    use crate::hook::JobLookupError;
+    use crate::state::primitives::JournalReadError;
+    use rch_common::ErrorCode::{
+        BuildJobHistoryInvalid as Invalid, BuildJobHistoryNotFound as Missing,
+        BuildJobHistoryUnreadable as Unreadable,
+    };
+    use rch_common::job_identity::journal::JournalDocumentError;
+    use rustix::io::Errno;
+
+    let (code, reason, detail) = if let Some(failure) = error.downcast_ref::<JobLookupError>() {
+        match failure {
+            JobLookupError::InvalidWrapper => {
+                let mut api =
+                    rch_common::ApiError::from_code(rch_common::ErrorCode::ConfigValidationError)
+                        .with_context("reason", "invalid_wrapper");
+                api.message = "Invalid job wrapper ID".into();
+                let advice = "Use the exact rchw- ID with a lowercase, hyphenated UUID from the original exec receipt";
+                api.details = Some(advice.into());
+                api.remediation = vec![advice.into()];
+                return Some(api);
+            }
+            JobLookupError::Malformed => (Invalid, "malformed_journal", failure.to_string()),
+            JobLookupError::Unsupported => (Invalid, "unsupported_journal", failure.to_string()),
+            JobLookupError::IdentityMismatch => (Invalid, "identity_mismatch", failure.to_string()),
+        }
+    } else if let Some(document) = error.downcast_ref::<JournalDocumentError>() {
+        match document {
+            JournalDocumentError::NonRegular => (Unreadable, "non_regular", document.to_string()),
+            JournalDocumentError::Oversized { .. } | JournalDocumentError::Grew { .. } => {
+                (Invalid, "oversized_journal", document.to_string())
+            }
+        }
+    } else {
+        let stage = error.downcast_ref::<JournalReadError>()?;
+        match stage {
+            JournalReadError::Directory(Errno::NOENT) => (
+                Missing,
+                "directory_not_found",
+                "job history directory not found".into(),
+            ),
+            JournalReadError::Leaf(Errno::NOENT) => (
+                Missing,
+                "journal_not_found",
+                "no journal under the supplied wrapper ID".into(),
+            ),
+            JournalReadError::Directory(errno) | JournalReadError::Leaf(errno) => {
+                let directory = matches!(stage, JournalReadError::Directory(_));
+                let reason = match (*errno, directory) {
+                    (Errno::ACCESS | Errno::PERM, true) => "directory_access_denied",
+                    (Errno::ACCESS | Errno::PERM, false) => "journal_access_denied",
+                    (Errno::LOOP | Errno::NOTDIR, true) => "unsafe_directory",
+                    (Errno::LOOP | Errno::NOTDIR, false) => "unsafe_journal",
+                    (_, true) => "directory_open_failed",
+                    (_, false) => "journal_open_failed",
+                };
+                let target = if directory {
+                    "journal directory"
+                } else {
+                    "journal"
+                };
+                (
+                    Unreadable,
+                    reason,
+                    format!("cannot open {target} ({errno})"),
+                )
+            }
+            JournalReadError::Changed | JournalReadError::Verification => (
+                Unreadable,
+                "directory_unverified",
+                "cannot verify the journal directory".into(),
+            ),
+            JournalReadError::Read => {
+                let io = error.downcast_ref::<std::io::Error>()?;
+                (
+                    Unreadable,
+                    "journal_read_failed",
+                    format!("journal read failed ({})", io.kind()),
+                )
+            }
+        }
+    };
+    Some(
+        rch_common::ApiError::from_code(code)
+            .with_context("reason", reason)
+            .with_details(format!(
+                "{detail}. Check the original dispatcher, RCH_STATE_HOME and saved exec receipt. Execution and delivery remain unknown. Do not resubmit or release work based on this error."
+            )),
+    )
+}
+
 /// A manual command that meets the journal gate's exact contention result
 /// lost a race with another owner, most often rchd's own recovery of an
 /// orphaned wrapper. That is a retryable observation, not the RCH-E504
 /// internal-state error the generic boundary would report. Only the typed
 /// error qualifies; diagnostics that merely mention a busy lock stay as they are.
 #[cfg(unix)]
-fn manual_journal_busy_error(error: anyhow::Error) -> anyhow::Error {
+fn manual_journal_error(error: anyhow::Error) -> anyhow::Error {
+    // Keep an already classified cancellation or deadline authoritative.
+    if error.is::<rch_common::ApiError>() {
+        return error;
+    }
     if !error
         .chain()
         .any(|cause| cause.is::<crate::hook::JobJournalBusy>())
     {
-        return error;
+        return match journal_lookup_error(&error) {
+            Some(api) => api.into(),
+            None => error,
+        };
     }
     rch_common::ApiError::from_code(rch_common::ErrorCode::BuildJobJournalBusy)
         .with_details(format!("{error:#}"))
@@ -1908,7 +2009,7 @@ mod tests {
             } else {
                 busy
             };
-            let api = crate::top_level_api_error(&manual_journal_busy_error(busy));
+            let api = crate::top_level_api_error(&manual_journal_error(busy));
             assert_eq!(api.code, "RCH-E331");
             assert_eq!(api.category, rch_common::ErrorCategory::Build);
             assert!(
@@ -1929,9 +2030,41 @@ mod tests {
             anyhow::anyhow!(crate::hook::JobJournalBusy.to_string()),
             anyhow::anyhow!("remote completion identity mismatch"),
         ] {
-            let api = crate::top_level_api_error(&manual_journal_busy_error(error));
+            let api = crate::top_level_api_error(&manual_journal_error(error));
             assert_eq!(api.code, "RCH-E504");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_only_errors_bound_to_the_lookup_stage() {
+        use crate::state::primitives::JournalReadError;
+        use rustix::io::Errno;
+        for (stage, reason) in [
+            (
+                JournalReadError::Directory(Errno::ACCESS),
+                "directory_access_denied",
+            ),
+            (JournalReadError::Leaf(Errno::PERM), "journal_access_denied"),
+            (
+                JournalReadError::Directory(Errno::NOTDIR),
+                "unsafe_directory",
+            ),
+            (JournalReadError::Leaf(Errno::IO), "journal_open_failed"),
+            (JournalReadError::Changed, "directory_unverified"),
+        ] {
+            let error = anyhow::Error::new(stage).context("private-root");
+            let api = crate::top_level_api_error(&manual_journal_error(error));
+            assert_eq!(api.code, "RCH-E333");
+            assert_eq!(api.context.fields["reason"], reason);
+            assert!(!api.to_string().contains("private-root"));
+        }
+        let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        let sidecar = anyhow::Error::new(missing()).context("missing sidecar");
+        assert!(journal_lookup_error(&sidecar).is_none());
+        let changed = anyhow::Error::new(missing()).context(JournalReadError::Verification);
+        assert_eq!(journal_lookup_error(&changed).unwrap().code, "RCH-E333");
+        assert!(journal_lookup_error(&anyhow::anyhow!("invalid wrapper identity")).is_none());
     }
 
     #[cfg(unix)]

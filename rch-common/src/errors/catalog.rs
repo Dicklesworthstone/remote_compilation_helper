@@ -207,6 +207,12 @@ pub enum ErrorCode {
     /// Another rch process owns a durable job's journal (usually rchd's own
     /// recovery of an orphaned wrapper); nothing was changed.
     BuildJobJournalBusy,
+    /// The dispatcher has no local journal at this exact wrapper name.
+    BuildJobHistoryNotFound,
+    /// I/O, permissions or an unsafe filesystem binding prevent observation.
+    BuildJobHistoryUnreadable,
+    /// The journal cannot establish the requested job's identity and state.
+    BuildJobHistoryInvalid,
 
     // -- Process Triage (E310-E319) --
     /// Process triage adapter binary unavailable or not installed
@@ -384,6 +390,9 @@ impl ErrorCode {
             Self::BuildCargoWorkspaceInheritance => 329,
             Self::BuildDiskBudgetExceeded => 330,
             Self::BuildJobJournalBusy => 331,
+            Self::BuildJobHistoryNotFound => 332,
+            Self::BuildJobHistoryUnreadable => 333,
+            Self::BuildJobHistoryInvalid => 334,
 
             // Process Triage (310-319)
             Self::ProcessTriageAdapterUnavailable => 310,
@@ -566,6 +575,9 @@ impl ErrorCode {
             }
             Self::BuildDiskBudgetExceeded => "Remote build disk budget could not be maintained",
             Self::BuildJobJournalBusy => "Another rch process owns this job's journal",
+            Self::BuildJobHistoryNotFound => "Local job history was not found",
+            Self::BuildJobHistoryUnreadable => "Cannot safely read local job history",
+            Self::BuildJobHistoryInvalid => "Local job history failed validation",
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => {
@@ -982,6 +994,18 @@ impl ErrorCode {
                 "Wait, then run `rch jobs show <wrapper-id>`; repeat the same `rch jobs` command only if the job is still pending",
                 "Nothing was replayed or changed; leave the job's lock files in place",
             ],
+            Self::BuildJobHistoryNotFound => &[
+                "Check the original dispatcher, RCH_STATE_HOME and the wrapper ID in the saved exec receipt",
+                "History can be unavailable even after a command ran. Verify execution and delivery independently before taking any action",
+            ],
+            Self::BuildJobHistoryUnreadable => &[
+                "Check the original dispatcher's state directory, file type and read permissions",
+                "Keep the original journal and locks in place. Do not retry the job based on this error",
+            ],
+            Self::BuildJobHistoryInvalid => &[
+                "Check the saved receipt and the RCH version on the original dispatcher",
+                "Preserve the journal and its sidecars. Do not rename a record, release a worker or resubmit the job based on this error",
+            ],
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => &[
@@ -1325,6 +1349,9 @@ impl ErrorCode {
             Self::BuildCargoWorkspaceInheritance,
             Self::BuildDiskBudgetExceeded,
             Self::BuildJobJournalBusy,
+            Self::BuildJobHistoryNotFound,
+            Self::BuildJobHistoryUnreadable,
+            Self::BuildJobHistoryInvalid,
             // Process Triage
             Self::ProcessTriageAdapterUnavailable,
             Self::ProcessTriageDetectorUncertain,
@@ -1738,6 +1765,19 @@ mod tests {
             ErrorCode::BuildJobJournalBusy.category(),
             ErrorCategory::Build
         );
+    }
+
+    #[test]
+    fn job_history_codes_are_stable_and_discoverable() {
+        for (error, code) in [
+            (ErrorCode::BuildJobHistoryNotFound, "RCH-E332"),
+            (ErrorCode::BuildJobHistoryUnreadable, "RCH-E333"),
+            (ErrorCode::BuildJobHistoryInvalid, "RCH-E334"),
+        ] {
+            assert_eq!(error.code_string(), code);
+            assert_eq!(error.category(), ErrorCategory::Build);
+            assert!(ErrorCode::all().contains(&error));
+        }
     }
 
     /// Contract test: artifact-sync-emptiness build error code is stable.

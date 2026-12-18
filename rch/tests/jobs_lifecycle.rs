@@ -1124,6 +1124,162 @@ fn jobs_show_reads_only_the_requested_wrapper_without_contacting_either_daemon()
 }
 
 #[test]
+fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
+    let fixture = Fixture::new(true);
+    let before = fs::read(&fixture.lease_path).unwrap();
+    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+    let absent = JobIdentity::new_local().local_wrapper_id;
+    let schema = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .env_clear()
+        .env("HOME", fixture.root.path())
+        .args(["--schema", "jobs", "show"])
+        .output()
+        .unwrap();
+    assert!(schema.status.success(), "{schema:?}");
+    let schema: Value = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for action in ["show", "attach", "recover", "cancel", "forget"] {
+        let output = fixture
+            .jobs_command()
+            .args([action, &absent])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{action}: {output:?}");
+        let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["command"], format!("jobs {action}"));
+        assert_eq!(report["success"], false);
+        assert!(report.get("data").is_none());
+        assert_eq!(report["error"]["code"], "RCH-E332", "{report}");
+        assert_eq!(report["error"]["context"]["reason"], "journal_not_found");
+        assert!(
+            !report
+                .to_string()
+                .contains(fixture.root.path().to_str().unwrap())
+        );
+        assert!(!report.to_string().contains("expired"));
+        if action == "show" {
+            validator.validate(&report).unwrap();
+            report["error"]["context"]["reason"] = json!("identity_mismatch");
+            assert!(!validator.is_valid(&report));
+        }
+    }
+
+    // The same lookup in an empty state home must not initialize a directory.
+    let state = fixture.root.path().join("private-other-dispatcher");
+    fs::create_dir(&state).unwrap();
+    for format in ["--format=toon", "--quiet"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", fixture.root.path())
+            .env("NO_COLOR", "1")
+            .env("RCH_STATE_HOME", &state)
+            .env("RCH_SOCKET_PATH", &fixture.socket)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .args([format, "jobs", "show", &absent])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = output_text(&output);
+        assert!(
+            text.contains("RCH-E332") && text.contains("RCH_STATE_HOME"),
+            "{text}"
+        );
+        assert!(!text.contains("private-other-dispatcher"));
+        if format == "--quiet" {
+            assert!(output.stdout.is_empty());
+        } else {
+            let toon = std::str::from_utf8(&output.stdout).unwrap();
+            let json = toon_rust::toon_to_json(toon).unwrap();
+            let report: Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(report["error"]["context"]["reason"], "directory_not_found");
+            validator.validate(&report).unwrap();
+        }
+    }
+    assert!(!state.join("job-leases").exists());
+    // Even an alias to the correct ledger is unsafe as the final directory.
+    // Use a real record behind it so following the link would produce success.
+    std::os::unix::fs::symlink(
+        fixture.lease_path.parent().unwrap(),
+        state.join("job-leases"),
+    )
+    .unwrap();
+    let output = fixture
+        .command("show", None)
+        .env("RCH_STATE_HOME", &state)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "RCH-E333");
+    assert_eq!(report["error"]["context"]["reason"], "unsafe_directory");
+    validator.validate(&report).unwrap();
+    assert!(daemon().is_empty());
+    assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+}
+
+#[test]
+fn job_lookup_rejects_noncanonical_names_and_distinguishes_unsafe_or_invalid_records() {
+    let fixture = Fixture::new(true);
+    let check = |selector: &str, code: &str, reason: &str| {
+        let output = fixture
+            .jobs_command()
+            .args(["show", selector])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["error"]["code"], code, "{report}");
+        assert_eq!(report["error"]["context"]["reason"], reason, "{report}");
+        assert!(!report.to_string().contains("private-record"));
+    };
+    for selector in [
+        "../private-record",
+        "rchw-12345678123412341234123456789abc",
+        "rchw-12345678-1234-1234-1234-123456789ABC",
+        "rchw-{12345678-1234-1234-1234-123456789abc}",
+    ] {
+        check(selector, "RCH-E004", "invalid_wrapper");
+    }
+    let alternate = || {
+        let id = JobIdentity::new_local().local_wrapper_id;
+        let path = fixture.lease_path.with_file_name(format!("{id}.json"));
+        (id, path)
+    };
+    let (id, path) = alternate();
+    fs::write(&path, br#"{"private-record":"truncated"#).unwrap();
+    check(&id, "RCH-E334", "malformed_journal");
+    let (id, path) = alternate();
+    let mut future = fixture.lease.clone();
+    future.identity.local_wrapper_id = id.clone();
+    future.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION + 1;
+    write_lease(&path, &future);
+    check(&id, "RCH-E334", "unsupported_journal");
+    let (id, path) = alternate();
+    write_lease(&path, &fixture.lease);
+    check(&id, "RCH-E334", "identity_mismatch");
+    let (id, path) = alternate();
+    fs::create_dir(&path).unwrap();
+    check(&id, "RCH-E333", "non_regular");
+    let (id, path) = alternate();
+    std::os::unix::fs::symlink(&fixture.lease_path, &path).unwrap();
+    check(&id, "RCH-E333", "unsafe_journal");
+    let (id, path) = alternate();
+    fs::write(&path, b"private-record").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    // A privileged reader can bypass mode bits. Check the actual denial
+    // separately from the unconditional errno mapping test.
+    if let Err(error) = fs::File::open(&path) {
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        check(&id, "RCH-E333", "journal_access_denied");
+    }
+    let valid = output_json(&fixture.spawn("show", None).finish());
+    assert_eq!(
+        valid["local_wrapper_id"],
+        fixture.lease.identity.local_wrapper_id
+    );
+}
+
+#[test]
 fn jobs_show_rejects_missing_mismatched_and_oversized_journals() {
     let fixture = Fixture::new(true);
     let other = JobIdentity::new_local();
@@ -1152,6 +1308,9 @@ fn jobs_show_rejects_missing_mismatched_and_oversized_journals() {
     let output = fixture.spawn("show", None).finish();
     assert!(!output.status.success());
     assert!(output_text(&output).contains("exceeding"), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "RCH-E334");
+    assert_eq!(report["error"]["context"]["reason"], "oversized_journal");
     let listing = fixture.jobs_command().output().unwrap();
     assert!(!listing.status.success());
     let document: Value = serde_json::from_slice(&listing.stdout).unwrap();

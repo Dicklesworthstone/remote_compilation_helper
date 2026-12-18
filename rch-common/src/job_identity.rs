@@ -34,6 +34,15 @@ pub type RemoteBuildId = u64;
 /// Prefix of every local wrapper id, so logs and cleanup can recognise them.
 pub const LOCAL_WRAPPER_ID_PREFIX: &str = "rchw-";
 
+/// Exactly the spelling minted by RCH. A second spelling of the same UUID
+/// would name a different journal and a different ownership lock.
+#[must_use]
+pub fn canonical_wrapper(wrapper: &str) -> bool {
+    wrapper
+        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
+        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix))
+}
+
 /// Maximum size of one journal document read for observation or reclamation.
 /// Payload receipts have their own independent bound. Oversized documents
 /// remain evidence; rejecting them must not imply an absent or terminal job.
@@ -98,6 +107,7 @@ pub fn default_job_lease_directory() -> PathBuf {
 pub mod journal {
     use super::{
         DurableJobLease, JobLeasePayload, LOCAL_WRAPPER_ID_PREFIX, MAX_JOB_LEASE_JOURNAL_BYTES,
+        canonical_wrapper,
     };
     use anyhow::{Context, Result, ensure};
     use rustix::fs::{Mode, OFlags};
@@ -151,11 +161,26 @@ pub mod journal {
         Ok((file, bytes))
     }
 
+    /// Structural read failures are distinct from I/O errors on the open file.
+    #[derive(Debug, thiserror::Error)]
+    pub enum JournalDocumentError {
+        #[error("journal is not a regular file")]
+        NonRegular,
+        #[error(
+            "job lease journal is {observed_len} bytes, exceeding the {limit}-byte limit; evidence retained"
+        )]
+        Oversized { observed_len: u64, limit: u64 },
+        #[error(
+            "job lease journal grew beyond the {limit}-byte limit while reading; evidence retained"
+        )]
+        Grew { limit: u64 },
+    }
+
     /// Read one freshly opened journal, enforcing the same limits for the CLI
     /// and daemon. The caller opens the descriptor with NOFOLLOW and NONBLOCK.
     pub fn read_journal_document(file: &mut File) -> Result<Vec<u8>> {
         let metadata = file.metadata()?;
-        ensure!(metadata.is_file(), "journal is not a regular file");
+        ensure!(metadata.is_file(), JournalDocumentError::NonRegular);
         read_bounded_journal_bytes(file, metadata.len(), MAX_JOB_LEASE_JOURNAL_BYTES)
     }
 
@@ -169,7 +194,10 @@ pub mod journal {
         // must never replace the independent streaming bound below.
         ensure!(
             observed_len <= limit,
-            "job lease journal is {observed_len} bytes, exceeding the {limit}-byte limit; evidence retained"
+            JournalDocumentError::Oversized {
+                observed_len,
+                limit
+            }
         );
         let read_limit = limit
             .checked_add(1)
@@ -180,7 +208,7 @@ pub mod journal {
             .context("journal read failed")?;
         ensure!(
             u64::try_from(bytes.len()).is_ok_and(|length| length <= limit),
-            "job lease journal grew beyond the {limit}-byte limit while reading; evidence retained"
+            JournalDocumentError::Grew { limit }
         );
         Ok(bytes)
     }
@@ -569,14 +597,6 @@ pub mod journal {
         /// legacy names do not contain a stored digest to verify against.
         pub digest: String,
         pub kind: RetainedSnapshotKind,
-    }
-
-    fn canonical_wrapper(wrapper: &str) -> bool {
-        wrapper
-            .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
-            .is_some_and(|suffix| {
-                uuid::Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix)
-            })
     }
 
     fn owned_regular(metadata: &Metadata) -> bool {
@@ -2904,13 +2924,10 @@ impl JobLeaseCustodyRelease {
         use anyhow::{Context, ensure};
 
         let wrapper = &lease.identity.local_wrapper_id;
-        let canonical_wrapper = wrapper
-            .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
-            .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
         ensure!(
             self.version == 1
                 && lease.has_supported_schema()
-                && canonical_wrapper
+                && canonical_wrapper(wrapper)
                 && lease.state == JobLifecycleState::Finished
                 && lease.terminal_acknowledged
                 && lease.exit_code == Some(0),
@@ -3411,13 +3428,8 @@ pub const PRE_ADMISSION_SETTLEMENT_MIN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 /// code. No worker, execution, recovery or custody evidence may be discarded.
 #[must_use]
 pub fn pre_admission_settlement_candidate(lease: &DurableJobLease, now_unix_ms: u64) -> bool {
-    let canonical_wrapper = lease
-        .identity
-        .local_wrapper_id
-        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
-        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
     lease.has_supported_schema()
-        && canonical_wrapper
+        && canonical_wrapper(&lease.identity.local_wrapper_id)
         && lease.state == JobLifecycleState::Queued
         && matches!(
             lease.phase.as_str(),
@@ -3450,11 +3462,6 @@ pub fn pre_admission_settlement_candidate(lease: &DurableJobLease, now_unix_ms: 
 pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
     use serde_json::Value;
 
-    let canonical_wrapper = lease
-        .identity
-        .local_wrapper_id
-        .strip_prefix(LOCAL_WRAPPER_ID_PREFIX)
-        .is_some_and(|suffix| Uuid::parse_str(suffix).is_ok_and(|id| id.to_string() == suffix));
     let Some(build_id) = lease.identity.remote_build_id.filter(|id| *id > 0) else {
         return false;
     };
@@ -3465,7 +3472,7 @@ pub fn local_terminal_settlement_candidate(lease: &DurableJobLease) -> bool {
         return false;
     };
     if !lease.has_supported_schema()
-        || !canonical_wrapper
+        || !canonical_wrapper(&lease.identity.local_wrapper_id)
         || !matches!(
             lease.state,
             JobLifecycleState::Running | JobLifecycleState::Finished | JobLifecycleState::Abandoned

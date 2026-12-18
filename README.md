@@ -2256,11 +2256,27 @@ process on this dispatcher. An absent wrapper can leave work running elsewhere.
 The recorded phase and heartbeat can also lag behind the worker. Use
 `jobs attach` to follow the job or `jobs recover` to reconcile it.
 
-An unreadable, mismatched or oversized journal returns an error. The CLI
-checks the 64 MiB limit before allocating the document and while reading it.
+Use the exact `rchw-` prefix and lowercase, hyphenated UUID from the receipt.
+The CLI checks the 64 MiB limit before allocating the document and while reading it.
 The full `rch jobs --json` listing reports unreadable entries in `journal_errors`
-and still includes readable neighbors. A missing file by itself tells you
-nothing about whether a command finished.
+and still includes readable neighbors.
+
+Single-job lookup errors still exit 1. Read `error.code` and
+`error.context.reason` in JSON or TOON. `rch --schema jobs show` describes
+the machine response.
+
+| Code | Observation | Next check |
+|---|---|---|
+| `RCH-E004` | `invalid_wrapper` | Copy the ID exactly from the original receipt. |
+| `RCH-E332` | `directory_not_found` or `journal_not_found` | Check the original dispatcher and its state directory, including `RCH_STATE_HOME`. |
+| `RCH-E333` | Access denied, unsafe file type or failed read | Check ownership, permissions and the directory binding. Leave the journal and locks in place. |
+| `RCH-E334` | Malformed, unsupported, oversized or mismatched journal | Preserve the evidence and check the original client version and wrapper ID. |
+
+Eligible terminal history can be reaped after one hour. A missing journal
+cannot distinguish retention from a wrong dispatcher or an ID never seen
+there. It establishes nothing about execution or output delivery. Keep the
+saved receipt and check the outputs. Do not retry, forget, release or change
+daemons on the strength of a lookup miss.
 
 #### Finding jobs after losing a receipt
 
