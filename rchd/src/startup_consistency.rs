@@ -129,18 +129,17 @@ pub struct ConsistencyInputs {
     pub home_dir: Option<PathBuf>,
 }
 
-/// First whitespace-separated token of a command line (the program path).
-fn command_program(cmd: &str) -> &str {
-    cmd.split_whitespace().next().unwrap_or(cmd)
-}
-
 /// Pure startup consistency check. No filesystem access — operates entirely on
 /// the gathered [`ConsistencyInputs`].
 pub fn check_startup_consistency(inputs: &ConsistencyInputs) -> StartupConsistencyReport {
     let mut findings = Vec::new();
 
     // 1. Is the PreToolUse hook installed at all?
-    match &inputs.installed_hook_command {
+    match inputs
+        .installed_hook_command
+        .as_deref()
+        .and_then(rch_common::hooks::rch_hook_program)
+    {
         None => {
             findings.push(ConsistencyFinding::drift(
                 "hook_installed",
@@ -148,24 +147,23 @@ pub fn check_startup_consistency(inputs: &ConsistencyInputs) -> StartupConsisten
                 "no rch PreToolUse hook found in Claude Code settings; builds will not offload",
             ));
         }
-        Some(cmd) => {
+        Some(program) => {
             findings.push(ConsistencyFinding::ok(
                 "hook_installed",
                 "hook_present",
-                format!("rch PreToolUse hook present: {cmd}"),
+                format!("rch PreToolUse hook present: {program}"),
             ));
 
             // 2. Does the hook point at the same rch install as this daemon's
             //    sibling? Only meaningful when the hook uses an absolute path
             //    and we know our own exe location.
-            let program = command_program(cmd);
-            let program_path = PathBuf::from(program);
+            let program_path = PathBuf::from(&program);
             if program_path.is_absolute() {
                 match inputs
                     .current_exe
                     .as_ref()
                     .and_then(|exe| exe.parent())
-                    .map(|dir| dir.join("rch"))
+                    .and_then(|dir| program_path.file_name().map(|name| dir.join(name)))
                 {
                     Some(expected) if expected == program_path => {
                         findings.push(ConsistencyFinding::ok(
@@ -179,7 +177,7 @@ pub fn check_startup_consistency(inputs: &ConsistencyInputs) -> StartupConsisten
                             "hook_binary",
                             "hook_binary_mismatch",
                             format!(
-                                "hook invokes {} but the running daemon's sibling rch is {}",
+                                "hook invokes {} but the running daemon's sibling is {}",
                                 program_path.display(),
                                 expected.display()
                             ),
@@ -200,7 +198,7 @@ pub fn check_startup_consistency(inputs: &ConsistencyInputs) -> StartupConsisten
                 findings.push(ConsistencyFinding::ok(
                     "hook_binary",
                     "hook_binary_path_resolved",
-                    format!("hook invokes PATH-resolved rch ({program})"),
+                    format!("hook invokes PATH-resolved {program}"),
                 ));
             }
         }
@@ -383,6 +381,22 @@ mod tests {
         assert_eq!(f.status, ConsistencyStatus::Drift);
         assert_eq!(f.reason_code, "hook_not_installed");
         assert!(report.has_drift());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quoted_lean_program_checks_the_matching_sibling_without_logging_arguments() {
+        let mut inputs = base_inputs();
+        inputs.current_exe = Some(PathBuf::from("/opt/RCH Tools/rchd"));
+        for (dir, status) in [
+            ("/opt/RCH Tools", ConsistencyStatus::Ok),
+            ("/opt/other install", ConsistencyStatus::Drift),
+        ] {
+            inputs.installed_hook_command = Some(format!("'{dir}/rch-hook' --token PRIVATE"));
+            let report = check_startup_consistency(&inputs);
+            assert_eq!(finding(&report, "hook_binary").status, status);
+            assert!(!format!("{report:?}").contains("PRIVATE"));
+        }
     }
 
     #[test]

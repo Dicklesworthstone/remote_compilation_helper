@@ -8,8 +8,8 @@
 //! | Agent | Hook Support | Detection |
 //! |-------|--------------|-----------|
 //! | Claude Code | PreToolUse (JSON) | Full |
-//! | Gemini CLI | pre_tool_use (JSON) | Full |
-//! | Codex CLI | Hooks (TOML) | Full |
+//! | Gemini CLI | Legacy pre_tool_use settings (JSON) | Partial |
+//! | Codex CLI | User PreToolUse settings (TOML or JSON), trust unverified | Partial |
 //! | Cursor | Unknown | Detection only |
 //! | Continue.dev | config.json | Partial |
 //! | Windsurf | Unknown | Detection only |

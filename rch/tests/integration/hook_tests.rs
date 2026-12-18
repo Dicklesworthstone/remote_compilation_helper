@@ -227,7 +227,7 @@ struct HookInstallFixture {
 impl HookInstallFixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let install = root.path().join("install bin's");
+        let install = root.path().canonicalize().unwrap().join("install bin's");
         let home = root.path().join("home");
         std::fs::create_dir_all(&install).unwrap();
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -257,22 +257,30 @@ impl HookInstallFixture {
         std::fs::set_permissions(&self.frontend, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn run(&self, action: &str) -> serde_json::Value {
+    fn output(&self, args: &[&str]) -> std::process::Output {
         let home = self.root.path().join("home");
         let mut command = Command::new(&self.rch);
         command
             .env_clear()
             .env("HOME", &home)
+            .env("CODEX_HOME", self.root.path().join("custom-user"))
             .env("PATH", "/usr/bin:/bin")
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env("RCH_NO_SELF_HEALING", "1")
             .current_dir(self.root.path())
-            .args(["--json", "--no-self-healing", "hook", action]);
-        if action == "uninstall" {
-            command.arg("--yes");
-        }
-        let output = command.output().unwrap();
+            .args(["--json", "--no-self-healing"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn run(&self, action: &str) -> serde_json::Value {
+        let output = if action == "uninstall" {
+            self.output(&["hook", action, "--yes"])
+        } else {
+            self.output(&["hook", action])
+        };
         assert!(
             output.status.success(),
             "{action}: {}\n{}",
@@ -294,7 +302,7 @@ fn lean_hook_install_migrates_plain_entries_preserves_other_hooks_and_uninstalls
             "PreToolUse": [{"matcher": "Bash", "hooks": [
                 {"type": "command", "command": "search", "timeout": 4},
                 {"type": "command", "command": "'/old install/rch'", "timeout": 7},
-                {"type": "command", "command": "rch --custom-operator-argument", "timeout": 9}
+                {"type": "command", "command": "rch-wrapper --custom-operator-argument", "timeout": 9}
             ]}],
             "PostToolUse": [{"command": "rch"}]
         }
@@ -321,13 +329,250 @@ fn lean_hook_install_migrates_plain_entries_preserves_other_hooks_and_uninstalls
     let removed = fixture.run("uninstall");
     assert_eq!(
         removed["hooks"]["PreToolUse"][0]["hooks"],
-        serde_json::json!([hooks[0]])
+        serde_json::json!([hooks[0], hooks[2]])
     );
     assert_eq!(
         removed["hooks"]["PostToolUse"],
         original["hooks"]["PostToolUse"]
     );
     assert_eq!(removed["custom"], original["custom"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_install_refuses_invalid_or_ambiguous_policy_through_every_cli() {
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let dir = fixture.settings.parent().unwrap();
+    let cases: &[&[&str]] = &[
+        &["hook", "install", "--dry-run"],
+        &["hook", "install"],
+        &["hook", "uninstall", "--yes"],
+        &["agents", "install-hook", "claude-code", "--dry-run"],
+        &["agents", "install-hook", "claude-code"],
+        &["agents", "uninstall-hook", "claude-code", "--dry-run"],
+        &["agents", "uninstall-hook", "claude-code"],
+    ];
+    assert!(fixture.output(cases[0]).status.success());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    for original in [
+        r#"{"env":{"TOKEN":"private-example"},"permissions":["#,
+        r#"{"permissions":{"allow":[]},"permissions":{"deny":[]}}"#,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"'/old install/rch'"},{"command":"rch --custom-operator-argument"}]}]}}"#,
+    ] {
+        std::fs::write(&fixture.settings, original).unwrap();
+        for args in cases {
+            let output = fixture.output(args);
+            assert!(
+                !output.status.success(),
+                "{args:?} accepted ambiguous settings"
+            );
+            for bytes in [&output.stdout, &output.stderr] {
+                assert!(!String::from_utf8_lossy(bytes).contains("private-example"));
+            }
+            assert_eq!(
+                std::fs::read(&fixture.settings).unwrap(),
+                original.as_bytes()
+            );
+            assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hook_shell_installer_uses_the_same_editor_even_without_jq() {
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let installer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../install.sh");
+    let invoke = |path: &std::path::Path| {
+        Command::new("bash")
+            .env_clear()
+            .env("HOME", fixture.root.path().join("home"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_INSTALLER_LIB", "1")
+            .env("RCH_INSTALL_DIR", fixture.rch.parent().unwrap())
+            .current_dir(fixture.root.path())
+            .args([
+                "-c",
+                r#"source "$1"; PATH=$2; configure_claude_hook"#,
+                "test",
+            ])
+            .arg(&installer)
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    for path in [std::path::Path::new("/usr/bin:/bin"), fixture.root.path()] {
+        std::fs::write(&fixture.settings, b"{").unwrap();
+        assert!(!invoke(path).status.success());
+        assert_eq!(std::fs::read(&fixture.settings).unwrap(), b"{");
+        std::fs::write(
+            &fixture.settings,
+            br#"{"permissions":{"deny":["example"]}}"#,
+        )
+        .unwrap();
+        assert!(invoke(path).status.success());
+        let bytes = std::fs::read(&fixture.settings).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved["permissions"]["deny"][0], "example");
+        let cmd = saved["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            shell_words::split(cmd).unwrap(),
+            [fixture.frontend.to_string_lossy().to_string()]
+        );
+        assert!(invoke(path).status.success());
+        assert_eq!(std::fs::read(&fixture.settings).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_hook_uses_the_selected_home_and_never_promises_host_trust() {
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let config = fixture.root.path().join("custom-user/config.toml");
+    let run = |args: &[&str]| {
+        let output = fixture.output(args);
+        assert!(output.status.success(), "{args:?} failed");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    run(&["agents", "install-hook", "codex", "--dry-run"]);
+    assert!(!config.parent().unwrap().exists());
+    run(&["agents", "install-hook", "codex"]);
+    let bytes = std::fs::read_to_string(&config).unwrap();
+    let doc: toml::Table = toml::from_str(&bytes).unwrap();
+    let groups = doc["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["matcher"].as_str(), Some("^Bash$"));
+    let handler = &groups[0]["hooks"][0];
+    assert_eq!(handler["type"].as_str(), Some("command"));
+    let cmd = handler["command"].as_str().unwrap();
+    assert_eq!(
+        shell_words::split(cmd).unwrap(),
+        [fixture.frontend.to_string_lossy().to_string()]
+    );
+    assert!(doc["hooks"].get("state").is_none());
+    let status = run(&["agents", "status", "codex"]);
+    assert_eq!(status["hook_status"], "Configured (trust unverified)");
+    assert_eq!(
+        run(&["agents", "install-hook", "codex"])["result"],
+        "Unchanged"
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), bytes);
+    run(&["agents", "uninstall-hook", "codex"]);
+    assert!(
+        !std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("rch-hook")
+    );
+    assert!(!fixture.root.path().join("home/.codex/config.toml").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires codex-cli 0.179.0 on PATH"]
+async fn codex_hook_client_discovers_the_installed_command_without_approval() {
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    async fn discover(fixture: &HookInstallFixture) -> Vec<Value> {
+        let cwd = fixture.root.path().canonicalize().unwrap();
+        let mut child = tokio::process::Command::new("codex")
+            .args(["app-server", "--listen", "stdio://"])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", cwd.join("home"))
+            .env("CODEX_HOME", cwd.join("custom-user"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap().take(262_144)).lines();
+        let initialize = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "clientInfo": {"name": "rch_discovery", "title": "RCH discovery", "version": "0.1.0"},
+                "capabilities": {"experimentalApi": true}
+            }
+        });
+        input
+            .write_all(format!("{initialize}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut initialized = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == 1 {
+                assert!(!initialized);
+                assert!(
+                    message["result"]["userAgent"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("rch_discovery/0.179.0 ")
+                );
+                initialized = true;
+                let ready = json!({"jsonrpc":"2.0","method":"initialized","params":{}});
+                let list =
+                    json!({"jsonrpc":"2.0","id":2,"method":"hooks/list","params":{"cwds":[cwd]}});
+                input
+                    .write_all(format!("{ready}\n{list}\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if message["id"] == 2 {
+                assert!(initialized);
+                let rows = message["result"]["data"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["cwd"], json!(cwd));
+                assert_eq!(rows[0]["errors"], json!([]));
+                drop(input);
+                assert!(child.wait().await.unwrap().success());
+                return rows[0]["hooks"].as_array().unwrap().clone();
+            }
+        }
+        panic!("Codex discovery ended without a complete hooks/list reply");
+    }
+
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let root = fixture.root.path().canonicalize().unwrap();
+    let config = root.join("custom-user/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let command = shell_words::quote(fixture.frontend.to_str().unwrap()).into_owned();
+    let old = format!(
+        "[hooks]\npre_tool_use = {}\n",
+        toml::Value::String(command.clone())
+    );
+    std::fs::write(&config, &old).unwrap();
+    let budget = std::time::Duration::from_secs(2);
+    let before = tokio::time::timeout(budget, discover(&fixture))
+        .await
+        .unwrap();
+    assert!(before.is_empty());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), old);
+    let install = fixture.output(&["agents", "install-hook", "codex"]);
+    assert!(install.status.success());
+    let installed = std::fs::read(&config).unwrap();
+    let after = tokio::time::timeout(budget, discover(&fixture))
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 1);
+    let hook = &after[0];
+    assert_eq!(hook["sourcePath"], json!(config));
+    assert_eq!(hook["source"], "user");
+    assert_eq!(hook["eventName"], "preToolUse");
+    assert_eq!(hook["matcher"], "^Bash$");
+    assert_eq!(hook["handlerType"], "command");
+    assert_eq!(hook["command"], command);
+    assert_eq!(hook["enabled"], true);
+    assert_eq!(hook["trustStatus"], "untrusted");
+    assert_eq!(std::fs::read(&config).unwrap(), installed);
 }
 
 #[cfg(unix)]

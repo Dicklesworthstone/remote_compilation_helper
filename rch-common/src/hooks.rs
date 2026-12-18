@@ -97,19 +97,34 @@ impl<'a> HookSettings<'a> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self { path, original: None });
+                return Ok(Self {
+                    path,
+                    original: None,
+                });
             }
             Err(error) => return Err(error).context("Cannot inspect agent settings"),
         };
-        ensure!(metadata.is_file(), "Expected a regular agent settings file, not a link or directory");
+        ensure!(
+            metadata.is_file(),
+            "Expected a regular agent settings file, not a link or directory"
+        );
         let file = fs::File::open(path).context("Cannot open agent settings")?;
         let mut text = String::new();
         const LIMIT: u64 = 16 * 1024 * 1024;
-        (&file).take(LIMIT + 1).read_to_string(&mut text).context("Cannot read UTF-8 agent settings")?;
+        (&file)
+            .take(LIMIT + 1)
+            .read_to_string(&mut text)
+            .context("Cannot read UTF-8 agent settings")?;
         ensure!(text.len() as u64 <= LIMIT, "Agent settings exceed 16 MiB");
         let observed = file.metadata()?;
-        ensure!(same_file(&metadata, &observed), "Agent settings changed during read. Retry after other edits finish");
-        Ok(Self { path, original: Some((text, observed)) })
+        ensure!(
+            same_file(&metadata, &observed),
+            "Agent settings changed during read. Retry after other edits finish"
+        );
+        Ok(Self {
+            path,
+            original: Some((text, observed)),
+        })
     }
 
     /// Original text, including comments and whitespace, for TOML edits.
@@ -128,7 +143,10 @@ impl<'a> HookSettings<'a> {
                 error.line(), error.column()
             )
         })?;
-        ensure!(value.is_object(), "Expected an object at the root of agent settings");
+        ensure!(
+            value.is_object(),
+            "Expected an object at the root of agent settings"
+        );
         Ok(value)
     }
 
@@ -139,7 +157,10 @@ impl<'a> HookSettings<'a> {
             (Some((before, a)), Some((now, b))) => before == now && same_file(a, b),
             _ => false,
         };
-        ensure!(unchanged, "Agent settings changed. Inspect the new version before retrying");
+        ensure!(
+            unchanged,
+            "Agent settings changed. Inspect the new version before retrying"
+        );
         Ok(())
     }
 
@@ -168,25 +189,54 @@ impl<'a> HookSettings<'a> {
             self.check_predecessor()
         };
         if let Some((_, metadata)) = &self.original {
-            ensure!(!metadata.permissions().readonly(), "Agent settings are read-only");
+            ensure!(
+                !metadata.permissions().readonly(),
+                "Agent settings are read-only"
+            );
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                ensure!(metadata.nlink() == 1, "Refusing to replace hard-linked agent settings");
+                ensure!(
+                    metadata.nlink() == 1,
+                    "Refusing to replace hard-linked agent settings"
+                );
             }
         }
-        if dry_run {
+        let parent = self.path.parent().context("Settings path has no parent")?;
+        if !dry_run {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        if dry_run && !parent.try_exists()? {
+            let ancestor = parent
+                .ancestors()
+                .find(|path| path.is_dir())
+                .context("No directory for agent settings")?;
+            rustix::fs::access(ancestor, rustix::fs::Access::WRITE_OK)
+                .context("Cannot create the agent settings directory")?;
             return validate();
         }
-        let parent = self.path.parent().context("Settings path has no parent")?;
-        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        rustix::fs::access(parent, rustix::fs::Access::WRITE_OK)
+            .context("Cannot write to the agent settings directory")?;
         #[cfg(unix)]
         let gate = fs::File::open(parent)?;
         #[cfg(not(unix))]
-        let gate = fs::OpenOptions::new().create(true).truncate(false).write(true)
+        if dry_run {
+            return validate();
+        }
+        #[cfg(not(unix))]
+        let gate = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
             .open(parent.join(".rch-settings.lock"))?;
-        gate.try_lock().context("Agent settings are busy. Retry after other edits finish")?;
+        gate.try_lock()
+            .context("Agent settings are busy. Retry after other edits finish")?;
         validate()?;
+        if dry_run {
+            return Ok(());
+        }
         if let Some((text, _)) = &self.original {
             create_backup(self.path, text.as_bytes())?;
         }
@@ -204,7 +254,9 @@ fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
             return false;
         }
     }
-    a.len() == b.len() && a.modified().ok() == b.modified().ok() && a.permissions() == b.permissions()
+    a.len() == b.len()
+        && a.modified().ok() == b.modified().ok()
+        && a.permissions() == b.permissions()
 }
 
 /// Result of hook verification/installation.
@@ -255,15 +307,19 @@ fn claude_code_settings_path_in(home: &Path) -> PathBuf {
 /// Recognize an exact RCH hook executable, including quoted paths and the lean frontend.
 #[must_use]
 pub fn is_rch_hook_command(command: &str) -> bool {
-    let Ok(argv) = shell_words::split(command) else {
-        return false;
-    };
-    argv.first().is_some_and(|program| {
-        matches!(
-            program.rsplit(['/', '\\']).next(),
-            Some("rch" | "rch-hook" | "rch.exe" | "rch-hook.exe")
-        )
-    })
+    rch_hook_program(command).is_some()
+}
+
+/// Return just the recognized program path. Diagnostics must never print
+/// arbitrary hook arguments, which may contain private configuration.
+#[must_use]
+pub fn rch_hook_program(command: &str) -> Option<String> {
+    let program = shell_words::split(command).ok()?.into_iter().next()?;
+    matches!(
+        program.rsplit(['/', '\\']).next(),
+        Some("rch" | "rch-hook" | "rch.exe" | "rch-hook.exe")
+    )
+    .then_some(program)
 }
 
 fn executable_file(path: &Path) -> bool {
@@ -386,7 +442,10 @@ pub fn rch_pretooluse_hook_command(settings: &Value) -> Option<String> {
 #[must_use]
 pub fn installed_rch_hook_command() -> Option<String> {
     let settings_path = claude_code_settings_path()?;
-    let settings = HookSettings::read(&settings_path).ok()?.claude_json().ok()?;
+    let settings = HookSettings::read(&settings_path)
+        .ok()?
+        .claude_json()
+        .ok()?;
     rch_pretooluse_hook_command(&settings)
 }
 
@@ -403,13 +462,25 @@ impl HookSettings<'_> {
             return Ok(settings);
         };
         let mut owned = false;
-        for entry in entries.as_array().context("Expected an array at hooks.PreToolUse")? {
+        for entry in entries
+            .as_array()
+            .context("Expected an array at hooks.PreToolUse")?
+        {
             let matcher = entry.get("matcher");
-            ensure!(matcher.is_none_or(Value::is_string), "Invalid PreToolUse matcher");
+            ensure!(
+                matcher.is_none_or(Value::is_string),
+                "Invalid PreToolUse matcher"
+            );
             let nested = entry.get("hooks");
             let handlers = if let Some(inner) = nested {
-                ensure!(entry.get("command").is_none(), "Ambiguous flat and nested PreToolUse commands");
-                inner.as_array().context("Expected an array of PreToolUse handlers")?.as_slice()
+                ensure!(
+                    entry.get("command").is_none(),
+                    "Ambiguous flat and nested PreToolUse commands"
+                );
+                inner
+                    .as_array()
+                    .context("Expected an array of PreToolUse handlers")?
+                    .as_slice()
             } else {
                 std::slice::from_ref(entry)
             };
@@ -426,13 +497,20 @@ impl HookSettings<'_> {
                         }
                         ensure!(kind == "command", "Ambiguous PreToolUse command type");
                     }
-                    handler.get("command").and_then(Value::as_str)
+                    handler
+                        .get("command")
+                        .and_then(Value::as_str)
                         .context("Expected a PreToolUse command string")?
                 };
                 if is_rch_hook_command(command) {
-                    ensure!(!owned, "Multiple RCH PreToolUse commands. Select one registration before editing");
-                    ensure!(entry_is_bash_matcher(entry) || (nested.is_none() && matcher.is_none()),
-                        "RCH has a custom PreToolUse matcher. Review its scope before editing");
+                    ensure!(
+                        !owned,
+                        "Multiple RCH PreToolUse commands. Select one registration before editing"
+                    );
+                    ensure!(
+                        entry_is_bash_matcher(entry) || (nested.is_none() && matcher.is_none()),
+                        "RCH has a custom PreToolUse matcher. Review its scope before editing"
+                    );
                     owned = true;
                 }
             }
@@ -447,13 +525,23 @@ impl HookSettings<'_> {
         self.apply_claude(settings, desired, dry_run)
     }
 
-    fn apply_claude(&self, mut settings: Value, desired: Option<&str>, dry_run: bool) -> Result<bool> {
+    fn apply_claude(
+        &self,
+        mut settings: Value,
+        desired: Option<&str>,
+        dry_run: bool,
+    ) -> Result<bool> {
         let changed = if let Some(command) = desired {
-            install_rch_hook_in_settings(&mut settings, serde_json::json!({"type":"command","command":command}))?
+            install_rch_hook_in_settings(
+                &mut settings,
+                serde_json::json!({"type":"command","command":command}),
+            )?
         } else {
             if let Some(command) = rch_pretooluse_hook_command(&settings) {
-                ensure!(plain_hook_program(&command).is_some(),
-                    "Customized RCH command. Review it before removing it manually");
+                ensure!(
+                    is_plain_rch_hook_command(&command),
+                    "Customized RCH command. Review it before removing it manually"
+                );
             }
             uninstall_rch_hook_from_settings(&mut settings)
         };
@@ -528,7 +616,10 @@ pub fn hook_command_needs_lean_upgrade(installed_command: &str, desired_command:
 }
 
 fn entry_is_bash_matcher(entry: &Value) -> bool {
-    matches!(entry.get("matcher").and_then(Value::as_str), Some("Bash" | "^Bash$"))
+    matches!(
+        entry.get("matcher").and_then(Value::as_str),
+        Some("Bash" | "^Bash$")
+    )
 }
 
 fn entry_has_current_rch_hook(entry: &Value) -> bool {
@@ -672,8 +763,11 @@ pub fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Re
         .iter_mut()
         .find(|entry| entry_is_bash_matcher(entry) && entry.get("hooks").is_some())
     {
-        entry.get_mut("hooks").and_then(Value::as_array_mut)
-            .context("Expected an array of Bash handlers")?.push(rch_hook);
+        entry
+            .get_mut("hooks")
+            .and_then(Value::as_array_mut)
+            .context("Expected an array of Bash handlers")?
+            .push(rch_hook);
     } else {
         entries.push(serde_json::json!({"matcher": "Bash", "hooks": [rch_hook]}));
     }
@@ -743,18 +837,22 @@ fn atomic_write(
     let mut file = private_file(&temp_path)?;
     let mut guard = TempGuard(Some(temp_path.as_path()));
 
-    file.write_all(content).context("Failed to stage agent settings")?;
+    file.write_all(content)
+        .context("Failed to stage agent settings")?;
     if let Some((_, metadata)) = &settings.original {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             let staged = file.metadata()?;
-            ensure!((metadata.uid(), metadata.gid()) == (staged.uid(), staged.gid()),
-                "Refusing to change agent settings ownership");
+            ensure!(
+                (metadata.uid(), metadata.gid()) == (staged.uid(), staged.gid()),
+                "Refusing to change agent settings ownership"
+            );
         }
         file.set_permissions(metadata.permissions())?;
     }
-    file.sync_all().context("Failed to sync staged agent settings")?;
+    file.sync_all()
+        .context("Failed to sync staged agent settings")?;
     drop(file);
 
     validate()?;
@@ -777,7 +875,9 @@ fn private_file(path: &Path) -> Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path).context("Cannot create private agent settings file")
+    options
+        .open(path)
+        .context("Cannot create private agent settings file")
 }
 
 /// Never follow or overwrite an earlier backup, even within the same second.
@@ -794,8 +894,10 @@ fn create_backup(path: &Path, original: &[u8]) -> Result<PathBuf> {
         .unwrap_or_else(|| PathBuf::from(&backup_name));
 
     let mut file = private_file(&backup_path)?;
-    file.write_all(original).context("Failed to back up agent settings")?;
-    file.sync_all().context("Failed to sync agent settings backup")?;
+    file.write_all(original)
+        .context("Failed to back up agent settings")?;
+    file.sync_all()
+        .context("Failed to sync agent settings backup")?;
 
     debug!("Created backup: {:?}", backup_path);
     Ok(backup_path)
@@ -922,77 +1024,15 @@ fn verify_and_install_claude_code_hook_at_path(
     Ok(HookResult::Installed)
 }
 
-/// Internal helper to check if RCH hook is present in a settings Value.
-/// Used for testing and by the main verification function.
-#[allow(dead_code)]
+#[cfg(test)]
 fn settings_has_rch_hook(settings: &Value) -> bool {
-    if let Some(hooks) = settings.get("hooks")
-        && let Some(pre_tool_use) = hooks.get("PreToolUse")
-        && let Some(arr) = pre_tool_use.as_array()
-    {
-        for hook in arr {
-            // Check new format: {"matcher": "Bash", "hooks": [{"type": "command", "command": "rch"}]}
-            if let Some(inner_hooks) = hook.get("hooks").and_then(|h| h.as_array()) {
-                for inner in inner_hooks {
-                    if let Some(cmd) = inner.get("command").and_then(|c| c.as_str())
-                        && is_rch_hook_command(cmd)
-                    {
-                        return true;
-                    }
-                }
-            }
-            // Check old format: {"command": "rch"} (for backwards compatibility)
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-                && is_rch_hook_command(cmd)
-            {
-                return true;
-            }
-            if let Some(cmd) = hook.as_str()
-                && is_rch_hook_command(cmd)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    rch_pretooluse_hook_command(settings).is_some()
 }
 
-/// Internal helper to add RCH hook to settings Value.
-/// Returns the modified settings.
-#[allow(dead_code)]
+#[cfg(test)]
 fn add_rch_hook_to_settings(mut settings: Value) -> Result<Value> {
-    let hook_entry = serde_json::json!({
-        "matcher": "Bash",
-        "hooks": [
-            {
-                "type": "command",
-                "command": "rch"
-            }
-        ]
-    });
-
-    let hooks = settings
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Settings is not an object"))?
-        .entry("hooks")
-        .or_insert_with(|| serde_json::json!({}));
-
-    let hooks_obj = hooks
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("Hooks is not an object"))?;
-
-    let pre_tool_use = hooks_obj
-        .entry("PreToolUse")
-        .or_insert_with(|| serde_json::json!([]));
-
-    if !pre_tool_use.is_array() {
-        *pre_tool_use = serde_json::json!([]);
-    }
-    pre_tool_use
-        .as_array_mut()
-        .ok_or_else(|| anyhow::anyhow!("PreToolUse should be an array after initialization"))?
-        .push(hook_entry);
-
+    let hook = serde_json::json!({"type": "command", "command": "rch"});
+    install_rch_hook_in_settings(&mut settings, hook)?;
     Ok(settings)
 }
 
@@ -1349,6 +1389,97 @@ mod tests {
     }
 
     #[test]
+    fn stale_hook_snapshots_never_publish_or_back_up_over_a_newer_policy() {
+        let directory = TempDir::new().unwrap();
+        let primary = directory.path().join("settings.json");
+        let peer = directory.path().join("hooks.json");
+        let missing = HookSettings::read(&primary).unwrap();
+        fs::write(&primary, b"{}").unwrap();
+        assert!(missing.edit_claude(Some("rch"), false).is_err());
+        let snapshot = HookSettings::read(&primary).unwrap();
+        let other = HookSettings::read(&peer).unwrap();
+        fs::write(&peer, b"{}").unwrap();
+        for dry in [true, false] {
+            assert!(
+                snapshot
+                    .publish_with_peer(b"[]", dry, Some(&other))
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read(&primary).unwrap(), b"{}");
+        let policy = br#"{"permissions":{"deny":["example"]}}"#;
+        fs::write(&primary, policy).unwrap();
+        for dry in [true, false] {
+            assert!(snapshot.edit_claude(Some("rch"), dry).is_err());
+        }
+        assert_eq!(fs::read(&primary).unwrap(), policy);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_edit_preserves_mode_and_refuses_symlinks_locks_and_custom_removal() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("settings.json");
+        let read = || HookSettings::read(&path).unwrap();
+        assert!(read().edit_claude(Some("rch"), true).unwrap());
+        assert!(!path.exists());
+        assert!(read().edit_claude(Some("rch"), false).unwrap());
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let lock = fs::File::open(directory.path()).unwrap();
+        lock.try_lock().unwrap();
+        assert!(read().edit_claude(Some("rch-hook"), true).is_err());
+        assert!(read().edit_claude(Some("rch-hook"), false).is_err());
+        drop(lock);
+        assert_eq!(directory.path().read_dir().unwrap().count(), 1);
+        assert!(read().edit_claude(Some("rch-hook"), false).unwrap());
+        assert_eq!(mode(), 0o640);
+        let before = fs::metadata(&path).unwrap();
+        assert!(!read().edit_claude(Some("rch-hook"), false).unwrap());
+        assert!(same_file(&before, &fs::metadata(&path).unwrap()));
+        assert_eq!(directory.path().read_dir().unwrap().count(), 2);
+        let link = directory.path().join("link");
+        symlink(&path, &link).unwrap();
+        assert!(HookSettings::read(&link).is_err());
+        let custom = br#"{"hooks":{"PreToolUse":["rch --custom"]}}"#;
+        fs::write(&path, custom).unwrap();
+        assert!(read().edit_claude(None, false).is_err());
+        assert_eq!(fs::read(&path).unwrap(), custom);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn claude_hook_round_trip_preserves_peer_order_and_policy(
+            names in proptest::collection::vec("[a-z]{0,20}", 1..16),
+            deny in proptest::collection::vec(".{0,30}", 0..8),
+        ) {
+            let peers: Vec<_> = names.iter().enumerate().map(|(index, name)| {
+                json!({"command": format!("search-{name}"), "type": "command", "timeout": index})
+            }).collect();
+            let original = json!({
+                "permissions": {"deny": deny},
+                "hooks": {
+                    "PreToolUse": [{"matcher": "Bash", "hooks": peers}],
+                    "PostToolUse": [{"command": "rch"}]
+                }
+            });
+            let mut edited = original.clone();
+            let hook = json!({"type": "command", "command": "'/custom path/rch-hook'"});
+            proptest::prop_assert!(install_rch_hook_in_settings(&mut edited, hook.clone()).unwrap());
+            let entries = edited["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+            proptest::prop_assert_eq!(entries.len(), peers.len() + 1);
+            proptest::prop_assert_eq!(&entries[..peers.len()], peers.as_slice());
+            proptest::prop_assert_eq!(&edited["permissions"], &original["permissions"]);
+            proptest::prop_assert!(!install_rch_hook_in_settings(&mut edited, hook).unwrap());
+            proptest::prop_assert!(uninstall_rch_hook_from_settings(&mut edited));
+            proptest::prop_assert_eq!(edited, original);
+        }
+    }
+
+    #[test]
     fn uninstall_lean_hook_keeps_peers_and_other_events() {
         let mut settings = json!({"hooks": {
             "PreToolUse": [{"matcher": "Bash", "statusMessage": "checking", "hooks": [
@@ -1495,60 +1626,18 @@ mod tests {
         );
     }
 
-    #[allow(unsafe_code)]
     mod install_tests {
         use super::*;
-        use crate::config::env_test_lock;
-
-        fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-            env_test_lock()
-        }
-
-        fn set_env(key: &str, value: &str) {
-            // SAFETY: Tests are serialized with env_guard().
-            unsafe { std::env::set_var(key, value) };
-        }
-
-        fn remove_env(key: &str) {
-            // SAFETY: Tests are serialized with env_guard().
-            unsafe { std::env::remove_var(key) };
-        }
-
-        struct EnvVarGuard {
-            key: &'static str,
-            old: Option<String>,
-        }
-
-        impl EnvVarGuard {
-            fn set(key: &'static str, value: &str) -> Self {
-                let old = std::env::var(key).ok();
-                set_env(key, value);
-                Self { key, old }
-            }
-        }
-
-        impl Drop for EnvVarGuard {
-            fn drop(&mut self) {
-                if let Some(old) = &self.old {
-                    set_env(self.key, old);
-                } else {
-                    remove_env(self.key);
-                }
-            }
-        }
 
         #[test]
         fn test_verify_and_install_not_applicable_does_not_create_claude_dir() {
-            let _guard = env_guard();
-
             let tmp = TempDir::new().unwrap();
-            let home = tmp.path().to_string_lossy().to_string();
-            let _home = EnvVarGuard::set("HOME", &home);
 
             let claude_dir = tmp.path().join(".claude");
             assert!(!claude_dir.exists());
 
-            let result = verify_and_install_claude_code_hook().unwrap();
+            let path = claude_code_settings_path_in(tmp.path());
+            let result = verify_and_install_claude_code_hook_at_path(&path, "rch").unwrap();
             assert_eq!(result, HookResult::NotApplicable);
 
             // Critical: the function must NOT create ~/.claude when absent.
@@ -1557,18 +1646,15 @@ mod tests {
 
         #[test]
         fn test_verify_and_install_installs_hook_when_claude_dir_exists() {
-            let _guard = env_guard();
-
             let tmp = TempDir::new().unwrap();
-            let home = tmp.path().to_string_lossy().to_string();
-            let _home = EnvVarGuard::set("HOME", &home);
 
             let claude_dir = tmp.path().join(".claude");
             fs::create_dir_all(&claude_dir).unwrap();
             let settings_path = claude_dir.join("settings.json");
             assert!(!settings_path.exists());
 
-            let result = verify_and_install_claude_code_hook().unwrap();
+            let result =
+                verify_and_install_claude_code_hook_at_path(&settings_path, "rch").unwrap();
             assert_eq!(result, HookResult::Installed);
 
             let settings_str = fs::read_to_string(&settings_path).unwrap();
@@ -1581,11 +1667,7 @@ mod tests {
 
         #[test]
         fn test_verify_and_install_already_installed_does_not_modify_file() {
-            let _guard = env_guard();
-
             let tmp = TempDir::new().unwrap();
-            let home = tmp.path().to_string_lossy().to_string();
-            let _home = EnvVarGuard::set("HOME", &home);
 
             let claude_dir = tmp.path().join(".claude");
             fs::create_dir_all(&claude_dir).unwrap();
@@ -1610,7 +1692,8 @@ mod tests {
             .unwrap();
             let before = fs::read_to_string(&settings_path).unwrap();
 
-            let result = verify_and_install_claude_code_hook().unwrap();
+            let result =
+                verify_and_install_claude_code_hook_at_path(&settings_path, "rch").unwrap();
             assert_eq!(result, HookResult::AlreadyInstalled);
 
             let after = fs::read_to_string(&settings_path).unwrap();
@@ -1622,11 +1705,7 @@ mod tests {
 
         #[test]
         fn test_verify_and_install_rejects_non_array_without_overwriting_policy() {
-            let _guard = env_guard();
-
             let tmp = TempDir::new().unwrap();
-            let home = tmp.path().to_string_lossy().to_string();
-            let _home = EnvVarGuard::set("HOME", &home);
 
             let claude_dir = tmp.path().join(".claude");
             fs::create_dir_all(&claude_dir).unwrap();
@@ -1658,7 +1737,10 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let file_path = temp_dir.path().join("test.json");
 
-        HookSettings::read(&file_path).unwrap().publish(b"test content", false).unwrap();
+        HookSettings::read(&file_path)
+            .unwrap()
+            .publish(b"test content", false)
+            .unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "test content");
@@ -1670,7 +1752,10 @@ mod tests {
         let file_path = temp_dir.path().join("existing.json");
 
         fs::write(&file_path, "old content").unwrap();
-        HookSettings::read(&file_path).unwrap().publish(b"new content", false).unwrap();
+        HookSettings::read(&file_path)
+            .unwrap()
+            .publish(b"new content", false)
+            .unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "new content");
@@ -1683,7 +1768,10 @@ mod tests {
         fs::create_dir_all(&nested_dir).unwrap();
         let file_path = nested_dir.join("test.json");
 
-        HookSettings::read(&file_path).unwrap().publish(b"nested content", false).unwrap();
+        HookSettings::read(&file_path)
+            .unwrap()
+            .publish(b"nested content", false)
+            .unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "nested content");
@@ -1926,7 +2014,12 @@ mod tests {
         let result = add_rch_hook_to_settings(settings);
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("not an object"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("must be an object")
+        );
     }
 
     // =========================================================================
@@ -1987,7 +2080,10 @@ mod tests {
         if !settings_has_rch_hook(&settings) {
             let modified = add_rch_hook_to_settings(settings).unwrap();
             let content = serde_json::to_string_pretty(&modified).unwrap();
-            HookSettings::read(&env.settings_path()).unwrap().publish(content.as_bytes(), false).unwrap();
+            HookSettings::read(&env.settings_path())
+                .unwrap()
+                .publish(content.as_bytes(), false)
+                .unwrap();
         }
 
         // Verify
@@ -2055,7 +2151,10 @@ mod tests {
         let settings: Value = serde_json::from_str(&content).unwrap();
         let modified = add_rch_hook_to_settings(settings).unwrap();
         let content = serde_json::to_string_pretty(&modified).unwrap();
-        HookSettings::read(&env.settings_path()).unwrap().publish(content.as_bytes(), false).unwrap();
+        HookSettings::read(&env.settings_path())
+            .unwrap()
+            .publish(content.as_bytes(), false)
+            .unwrap();
 
         // Verify all other settings preserved
         let final_settings = env.read_settings();

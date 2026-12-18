@@ -5997,6 +5997,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "admit" => (path, "-- printf ok", Success),
         "exec" => return Some(DocumentedCustomEnvelope("-- printf passthrough")),
         "hook test" | "hook status" | "agents list" | "shim status" => (path, "", Success),
+        "hook install" => (path, "--dry-run", Success),
         "agents status" => (path, "claude-code", Success),
         "agents install-hook" | "agents uninstall-hook" => (path, "claude-code --dry-run", Success),
         "completions generate" => return Some(DocumentedCustomEnvelope("bash")),
@@ -6042,7 +6043,6 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         | "rabs canary evaluate"
         | "rabs canary peer-ack"
         | "rabs rollback"
-        | "hook install"
         | "hook uninstall"
         | "shim install"
         | "shim uninstall" => {

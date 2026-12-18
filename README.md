@@ -679,6 +679,22 @@ Running `rch hook install` upgrades ordinary legacy `rch` hook entries while
 preserving custom arguments and other tools' hooks. An installation without an
 executable sibling `rch-hook` continues to use `rch`.
 
+Use `rch hook install --dry-run` to preview a Claude Code edit. The installer
+and daemon preserve other handlers and permissions. If a file is malformed,
+contains duplicate keys or has multiple RCH registrations, inspect it before
+retrying. The installer also stops if the installed CLI lacks the preview
+command. Use `RCH_NO_HOOK=1` to skip this installer step.
+
+For Codex CLI, run `rch agents install-hook codex --dry-run`, then
+`rch agents install-hook codex`. RCH reads both `config.toml` and `hooks.json`
+under an absolute `CODEX_HOME` or the default `~/.codex`. It registers a Bash
+`PreToolUse` command, migrates an unambiguous old `pre_tool_use` entry and
+leaves project and managed settings alone. The older scalar form was ignored
+by Codex CLI 0.179.0. `rch agents status codex` checks user settings only.
+**Configured (trust unverified)** means you still need to check the command,
+its source, and its enablement in [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks)
+from the intended project. RCH never approves the hook on your behalf.
+
 Dispatcher source installs build `rch` with `wrapper-release` and `rch-hook`
 with `hook-release`. Both allow panic unwinding. Separate Cargo invocations
 keep the CLI's UI features out of the lean frontend. The core DSR archive recipe is

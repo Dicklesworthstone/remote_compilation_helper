@@ -88,7 +88,7 @@ impl AgentKind {
     pub fn hook_support(&self) -> HookSupport {
         match self {
             AgentKind::ClaudeCode => HookSupport::Full,
-            AgentKind::GeminiCli => HookSupport::Full,
+            AgentKind::GeminiCli => HookSupport::Partial,
             // User registration alone cannot establish Codex trust or policy.
             AgentKind::CodexCli => HookSupport::Partial,
             AgentKind::ContinueDev => HookSupport::Partial,
@@ -440,10 +440,10 @@ mod tests {
         eprintln!("TEST START: test_agent_hook_support_mapping");
         // Full support agents
         assert_eq!(AgentKind::ClaudeCode.hook_support(), HookSupport::Full);
-        assert_eq!(AgentKind::GeminiCli.hook_support(), HookSupport::Full);
-        assert_eq!(AgentKind::CodexCli.hook_support(), HookSupport::Partial);
 
         // Partial support
+        assert_eq!(AgentKind::GeminiCli.hook_support(), HookSupport::Partial);
+        assert_eq!(AgentKind::CodexCli.hook_support(), HookSupport::Partial);
         assert_eq!(AgentKind::ContinueDev.hook_support(), HookSupport::Partial);
 
         // Detection only

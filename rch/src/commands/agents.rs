@@ -253,6 +253,9 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
     }
 
     let result = install_hook(kind, dry_run)?;
+    let review = (kind == AgentKind::CodexCli).then_some(
+        "Check /hooks in Codex for discovery, enablement and trust before relying on this hook.",
+    );
 
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok(
@@ -261,6 +264,7 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
                 "agent": kind.id(),
                 "action": "install",
                 "result": format!("{:?}", result),
+                "review": review,
                 "dry_run": dry_run
             }),
         ))?;
@@ -268,14 +272,14 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
         match result {
             IdempotentResult::Changed => {
                 println!(
-                    "{} RCH hook installed for {}",
+                    "{} RCH hook configured for {}",
                     StatusIndicator::Success.display(style),
                     kind.name()
                 );
             }
             IdempotentResult::Unchanged => {
                 println!(
-                    "{} RCH hook already installed for {}",
+                    "{} RCH hook already configured for {}",
                     StatusIndicator::Success.display(style),
                     kind.name()
                 );
@@ -294,6 +298,9 @@ pub fn agents_install_hook(agent: &str, dry_run: bool, ctx: &OutputContext) -> R
                     other
                 );
             }
+        }
+        if let Some(review) = review {
+            println!("{review}");
         }
     }
 

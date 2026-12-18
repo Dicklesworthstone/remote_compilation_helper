@@ -837,7 +837,10 @@ compilation commands to remote workers."#)]
     rch agents list --all         # Include non-installed agents
     rch agents status             # Check hook status for all agents
     rch agents status claude-code # Check specific agent
-    rch agents install-hook gemini-cli --dry-run  # Preview hook install"#)]
+    rch agents install-hook codex --dry-run  # Preview a user registration
+
+Codex uses CODEX_HOME or ~/.codex. Review the Bash hook with /hooks in Codex.
+Configured status does not establish client discovery or trust."#)]
     Agents {
         #[command(subcommand)]
         action: AgentsAction,
@@ -4044,6 +4047,12 @@ fn build_capabilities_output() -> CapabilitiesOutput {
             FeatureCapability {
                 name: "schema-introspection".to_string(),
                 description: "JSON Schema generation via --schema flag".to_string(),
+                enabled: true,
+            },
+            FeatureCapability {
+                name: "codex-user-hook-registration".to_string(),
+                description: "Codex Bash PreToolUse settings only. Verify discovery and trust with /hooks in Codex."
+                    .to_string(),
                 enabled: true,
             },
             FeatureCapability {

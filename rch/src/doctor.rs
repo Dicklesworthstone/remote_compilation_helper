@@ -3582,7 +3582,10 @@ fn reliability_hook_consistency_diagnostics(
                 "Claude Code PreToolUse rch hook is installed",
                 ReliabilityReasonCode::HookInstalled,
             )
-            .with_details(format!("hook command: {cmd}")),
+            .with_details(format!(
+                "hook executable: {}",
+                rch_common::hooks::hook_command_executable_kind(cmd)
+            )),
         ),
         None => diagnostics.push(
             ReliabilityDiagnostic::new(
@@ -7294,6 +7297,18 @@ mod tests {
                 "command: {command}"
             );
         }
+    }
+
+    #[test]
+    fn hook_diagnostics_hide_custom_command_arguments() {
+        let diagnostics = reliability_hook_consistency_diagnostics(
+            Some("'/opt/RCH Tools/rch-hook' --token PRIVATE"),
+            None,
+            "/c/rch.sock",
+        );
+        let report = format!("{diagnostics:?}");
+        assert!(report.contains("rch-hook"));
+        assert!(!report.contains("PRIVATE"));
     }
 
     #[test]
