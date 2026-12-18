@@ -83,6 +83,111 @@ under 30 s, a typical edit under 3 s, debug retrieval under 10 s and less
 than 15% overhead against direct execution on the same worker. Report failures
 and useful deliveries per elapsed interval alongside latency.
 
+### Which promises still lack a working path?
+
+This second pass uses source `096f517c` and the same installed `fecff7e4`
+tools. It extends the ten goals above. Numbers in the source column refer to
+the [README](README.md) at that revision or to sections of this plan. Tests of
+the installed tools cover their own version. A real hook starts with the
+agent discovering the configuration and ends with the original caller seeing
+the correct result. RCH reading its own settings establishes only one step.
+
+| Goal and source | Observed boundary and next test |
+|---|---|
+| 11. Claude integration, README 197 and 870, ADR 005 | **Partial.** In an empty private home with a Claude directory the installer produced a Bash matcher and a nested command. Both hook executables rewrote a Bash event once to `rch exec -- cargo check` with its description intact. No agent launched a build in this exercise. Test the actual host, preservation of existing hooks and one payload start. The old ADR's example uses different fields from [the shared input](rch-common/src/protocol.rs#L8). |
+| 12. Codex installation, README 870 | **Incorrect.** [The installer](rch/src/agent/hook.rs#L555) writes a scalar under `[hooks]`. RCH said Installed. In an isolated home, Codex 0.179.0 [hooks/list](https://learn.chatgpt.com/docs/app-server) returned zero hooks, warnings and errors. A sibling home with the same executable and [nested PreToolUse tables](https://learn.chatgpt.com/docs/hooks) returned one untrusted Bash hook from the same probe directory. Preserve that trust boundary. No approval or model session was requested. |
+| 13. Gemini installation and execution, README 870 | **Incorrect.** [The installer](rch/src/agent/hook.rs#L369) writes `hooks.pre_tool_use`. RCH detected Gemini 0.49.0 and said Installed. Feeding [BeforeTool](https://geminicli.com/docs/hooks/reference/) with `run_shell_command` and the same build to each executable produced zero stdout bytes. [The Bash guard](rch-common/src/hook_decision.rs#L230) and the response shape both matter. Test the native input override and unchanged pass-through for unrelated tools. |
+| 14. Preserve user configuration, §§11–12 | **Unsafe on malformed input.** [An existing test](rch/src/agent/hook.rs#L1783) expects replacement of invalid JSON. [The other CLI path](rch/src/commands/hook.rs#L70) also substitutes an empty object. [The installer](install.sh#L2469) accepts a substring match and can replace invalid settings. Stop before writing, explain the exact file and preserve unrelated registrations. Source finding only. No damaged user file was exercised. |
+| 15. Discoverability, README 2564 | **Working for names.** All 35 top-level names matched capabilities. Each of 146 paths enumerated recursively by `--help-json` resolved to the expected final name, including 120 leaves. That does not establish operational support, schemas or agent discovery. Compare each advertised adapter to the active executable and host in `bd-eh0nw.20`. |
+| 16. Machine and color output, README 3126 and the [rich output plan](PLAN_RICH_RUST_INTEGRATION.md#L79) | **Partial.** Of 37 read-only cases, 35 exposed envelope fields in each format, including usage errors. Two exceptions on the installed build were `completions status` and `doctor --runbook RCH-R002`. Source has handlers for both. The latter and `--runbook-list` emitted ANSI diagnostics under `NO_COLOR=1`. [The tracing setup](rch-common/src/logging.rs#L215) tests file logging alone. Verify stdout and stderr separately, including errors and a colored child. |
+| 17. Repair and cancellation, README 388, §§6 and 14 | **Partial.** A convergence snapshot showed five ready, five stale and two untracked workers. The preview for `ovh-a` deferred repair with one active build. Do not repair a shared mirror for this test. Exercise closure drift, a concurrent owner and post-release repair in isolation. Follow [live cancellation](rchd/src/cancellation.rs) through process identity, TERM, bounded escalation and audit. [The older triage module](rchd/src/process_triage.rs#L6) is superseded. Use `bd-eh0nw.18`, `bd-jp071` and `bd-0grcc`. |
+| 18. Share only equivalent work, §6.6 and README 928 | **Partial.** Pooled directories allow Cargo freshness. The old project-and-command sketch cannot identify equivalent source, environment or side effects. Keep ordinary jobs distinct. Demonstrate validated dependency sharing under RABS M4 and M6 and bounded whole-command reuse under M9. Race a changed input and cancellation of one subscriber. Count actual starts under `bd-hjhe3`. |
+
+The existing `bd-ejgqv` covers migrating the executable path and hook cost.
+It does not prove that the agent discovers or applies the replacement. The
+previously open work also lacked a complete preservation test across all
+installers and a check of tracing color independent of child output.
+For the latter use `bd-eh0nw.31` → `.9`. The two-format probe checked
+field presence on stdout, with diagnostics observed separately. Repeat with
+typed decoding, alternate log styles and a terminal before claiming parity.
+Keep `.8` and `.9` as explicit prerequisites of `bd-4bq1z`.
+
+#### From registration to execution
+
+Resolve `bd-eh0nw.27` (preservation), `.28` (Codex) and `.29` (Gemini)
+before the three-host test `.30` contributes to `bd-4bq1z`. Share the
+ownership rules. Keep the adapters specific to each host. A wrapper path
+that contains the letters `rch`, a disabled entry and a registration in
+another profile must all fail the active-hook check.
+
+1. In two fresh private homes, run the packaged installer and an independent
+   documented registration. Use the same binary and a third directory as
+   the working directory. Compare the host's discovery result before and
+   after a second installation. Record source, matcher, enabled state and
+   trust separately. Never auto-approve a registration.
+2. Observe the actual event, effective arguments and permission outcome at
+   the host boundary. Compare a Bash build, Gemini shell build, unsupported
+   tool, plain command, disabled policy, quoted paths and nested shim. Include
+   an unrelated pre-existing hook. Misrouting an unrelated command fails
+   even if every build is delivered.
+3. Use a unique invocation marker and a declared artifact. Match one launch
+   and one terminal receipt to the intended command. On refusal require no
+   launch. After lost contact inspect the same identity. A working Cargo
+   shim can mask a missing agent hook, so compare shim-only, hook-only and
+   combined runs in isolated profiles. Missing trusted-host coverage stays
+   visible. Keep hook cost separate from installer and discovery time.
+
+The [daemon startup writer](rch-common/src/hooks.rs#L599) can also replace
+malformed settings or a malformed hook array. Include an unattended restart
+in `.27` and `.30` so invalid input cannot disappear between two manual
+checks. Keep the existing missing-directory policy. Include the packaged
+[agent support table](.claude/skills/rch/references/HOOKS.md#L42) in the
+release comparison. A language client described as detection-only must
+receive an actionable unsupported-operation error.
+
+The Windows direction recorded in `63afe03e` for `bd-wlkkr` permits a
+degraded prelaunch free-space check. Verify the low-space and unknown-space
+refusals, the warning and a real delivery on a matching worker. Report
+whether growth was supervised during execution separately. The reviewed
+code and the proposed change have different behavior.
+
+#### Release checks for the original ten goals
+
+These are the sources and controls for the decisions above. The existing
+test suites supply starting points. They were not compiled during this audit.
+
+| Checklist source | Comparison that can change the verdict |
+|---|---|
+| 1–2. README 76, 197, 430 and 2109, [hook tests](rch-hook/tests/protocol.rs) | Match same-input direct argv, hook, shim, preview, terminal receipt and recovery. Vary strictness independently of daemon availability. Require one invocation when admitted, none on refusal and no second invocation on reconnection. |
+| 3. README 342 and 400, §6, ADR 003 | Compare [eligibility and scoring](rchd/src/selection.rs#L2597) to worker reservations on the same volumes. Hold free slots constant and vary disk floor, external reservation, stale probe, circuit state, toolchain and affinity individually. Include automatic retry and pinned queue progress after release. |
+| 4–5. README 1751, 1814, 3519 and 3613, §§7–9, ADR 006 | Compare [explicit outputs](rch/src/hook/artifact_patterns/direct_compiler.rs) to a clean reference on each supported tool and OS. Preserve output freshness through cancellation, lost receipt, restart and reclamation. Charge growth to the correct filesystem. Verify the [pool isolation design](docs/design/pooled-target-dirs.md#L179) with both a busy and an idle target. |
+| 6–7. README 451, 2490, 3085 and 3826, §§10–12 and 15 | Stage the installer and matching signed core archive, first offline and then against isolated workers. Test wrong checksum, wrong identity, missing component, mixed protocol and interrupted rollback. Check daemon and worker identities after restart, effective compiler and platform-specific supervision. Never infer platform support from an asset name. |
+| 8–9. README 2564, 3126 and 3216, §16 | At a single observation time compare the actual queue, terminal records, socket, metrics, TUI and snapshots. Preserve unknown measurements. Check typed CLI output separately from diagnostic color. Compare the deployed demo's engine inputs and outputs against the same candidate. |
+| 10. README 3440 and 3481, §§6.7 and 13 | With [the speed gate](rch/src/hook/speed_gate.rs), include missing history, a small warm build, remote-only policy and pressure. Attribute preflight, transfer, useful work, retrieval and queue delay. Compare equal results on the same worker before claiming any savings. |
+
+#### Count what the caller experiences
+
+Of the 183,963 summed wrapper milliseconds in the ten requests, 178,220
+(96.9%) belonged to requests that never started a program. This is a share
+of sampled caller time. It cannot establish worker utilization, projected
+savings or a cause for any individual delay. Counting only delivered jobs
+would have hidden almost the entire cost.
+
+For `bd-eh0nw.7` and `bd-yl5uv`, randomize incumbent and candidate order
+within worker, project, cache state and load. Repeat the incumbent to check
+drift. Include an identical-version control. For each caller ID retain every
+attempt, bytes sent before a refusal, time waiting, the first observed start
+and verified delivery. Count any duplicate starts separately. Stop promotion
+on a duplicate, wrong bytes or an ambiguous retry. Use independent run
+windows for uncertainty estimates. Retrying one request on three workers
+does not yield three independent samples.
+
+Report verified logical completions per wall-clock interval, the fraction
+still unresolved at the declared deadline and total caller waiting time
+through that deadline. Pair overhead only on semantically matching direct
+and remote results. Publish the omitted pairs and reasons. A faster median
+among survivors with fewer deliveries needs investigation.
+
 ---
 
 ## Reality check and Wave B bridge plan, December 14, 2026 (`b5414d3b` / `v2.1.44`)

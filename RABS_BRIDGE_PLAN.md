@@ -46,8 +46,9 @@ no raw content was exported and these counts are not a benchmark of the candidat
    candidate backend separate in `bd-jl416`. Exercise mixed replicas, pending
    writes and GC through `.47` and `.48`. Require zero stale deliveries,
    unresolved ownership or leaked work before promotion.
-2. **Useful reuse (M4–M8).** Split the old shared-deps and newer Cargo layouts
-   in `bd-jwes2` and pin exact toolchains. Preserve the file-open oracle and
+2. **Useful reuse (M4–M8).** Record the selected toolchain and actual output
+   layout. The operator closed `bd-jwes2` as superseded for Cargo 1.100 in
+   `9cde3c13`. Keep older layouts outside the resulting claim. Preserve the file-open oracle and
    key soundness. A newer layout cannot qualify an older one. Measure population,
    verification, actual compiler starts, native links, SDK transfer and usable
    outputs under `.6.1`, `.53` and `.54`. For `.42` and M6–M8 use two independent
@@ -78,6 +79,87 @@ Keep the median 3× and p90 2× loop targets (`bd-3wscg`), 15-agent 3× useful
 throughput (`bd-hjhe3`), cold wide 1.5× (`.44`), branch 3× and long-run
 served fraction above 90% independent. Report a loss or unavailable evidence
 in the affected case without promoting another case in its place.
+
+### What survives loss of coordinator metadata?
+
+**Partial recovery. No verified disaster restore.** The [backup requirement](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L5430)
+and §206 require safe service after losing more than a replica. Epic .36 is
+closed and describes periodic consistent backups. The open .8 requires an
+operator to fence the old authority. Neither a closed epic nor that condition
+supplies an executable backup and restore path. The following source check
+uses `096f517c`. No shared store was opened for mutation.
+
+| Failure to distinguish | What exists and what the on-call operator needs |
+|---|---|
+| An unavailable object or lost index hint | [Startup reconciliation](rabs-cas/src/startup_reconciliation.rs#L343) distinguishes drift from incomplete authority. Exercise .47 and .48 with a still-valid replica, an irrecoverable object, a packed member and a concurrent pin. Report a miss or quarantine where content cannot be verified. |
+| Incomplete authority records on a surviving database | [The live mount](rabsd/src/janitor/store.rs#L102) locks the root, opens SQLite, inventories files and checks startup consistency. [The reset primitive](rabs-cas/src/startup_reconciliation.rs#L537) has direct tests. I found no production operator call to it. Reproduce refusal through an actual daemon, then demonstrate authorized recovery in a separate destination. |
+| Loss of a whole database, or an internally consistent old copy | **Uncovered operational path.** A new empty database and a store that has lost every authoritative row can look alike to an internal scan. An old, consistent backup can predate an acknowledged generation or a quarantine. Compare to durable evidence outside the lost store, or require an explicitly fenced fresh identity and keep old publications ineligible. This is a failure scenario to test, not an observed split brain. |
+
+First make periodic, bounded, consistent backups verifiable under concurrent
+publication. Then validate an isolated restore against the original store's
+identity, schema, generation and trust history. Before resuming authority,
+require a proven fence against the old owner, reject delayed offers and verify
+reachable content. Recovery must survive another crash. Test the positive
+case with an independently checked delivered artifact. A service that refuses
+every request fails this exercise. Measure the age of the last usable backup
+and elapsed recovery time. Retire this addition when .8 can cite a repeatable
+isolated drill that proves those properties.
+
+Use **.59 → .60 → .61 → .8** for backup, recovery, independent drill and
+the M6 decision. Retain the local exclusive mount and manual cross-host
+fence. The backup must come from the owner while publications and pins
+change. A copied database filename cannot prove the transaction boundary.
+Verify the last good backup after a failed or cancelled successor and
+expose its age. Carry no private signing or transport keys into ordinary
+backup output. Prove a wrong store, unsupported schema, stale operator
+proof and unauthenticated manifest all leave the source untouched.
+
+In the recovery drill let a consumer acknowledge generation A, take the
+backup, then quarantine A and publish B. Restore the earlier image to a new
+owner while a delayed worker still offers A. Require an independent way to
+exclude the old authority and reconstruct decisions after the cut. Where
+that is impossible, start only an explicitly authorized new identity,
+without trusting old publications. Deliver a fresh verified result, restart
+and try the delayed offer again. Check consumer bytes and actual compiler
+starts alongside the database history.
+
+### Which milestones could justify serving a real request?
+
+Use the [native milestone definitions](COMPREHENSIVE_MASTER_PLAN_FOR_RABS_ASUPERSYNC_NATIVE.md#L4908)
+and §206, with independent decisions for each serving class. These checks
+connect the operational work to user-visible results. They do not inherit
+passes from the historical assessments below.
+
+| Milestone and source boundary | Status and decisive control |
+|---|---|
+| M−1 and M0, §§149–150 | **Partial.** Pin the configuration pack and record a stock, ordinary RCH and shadow run with identical source. Check wrapper overhead and [recording](rch/src/hook/rabs_recorder.rs) through process exit and restart in .45 and .49. A discovered test count or untagged session cannot qualify a workload. |
+| M1 and M2, §§151–152 | **Partial.** Compare [canonical environment](docs/rabs-canonical-environment.md), conveyed diagnostics, relative paths and jobserver ownership across relocated inputs. Cancel at compile and link under load, then verify every [root permit](rabs-asupersync/src/root_permits.rs) and owned process drains. Use .11.1, .12.2 and S8. |
+| M3, §153 | **Partial.** Verify [publication](rabs-cas/src/publication.rs), evidence, serving state and pin transitions independently through a crash and a corrupted replica. Check .47, .48 and .59–.61 on the actual backend. |
+| M4 and M5, §§154–155 | **Partial, performance loss recorded.** Require immutable inputs, a correct delivered hit after restart, and a miss when a header, tool, linker input or negative dependency changes. Trace a [native archive](rabsd/src/coord/live_dependency/native_archive.rs) into a real consuming link in .7 and .53. Preserve the .6.1 timing loss until remeasured. |
+| M6–M8, §§156–158 | **Partial.** Join two requests on independent hosts. Cancel one subscriber. Resume an interrupted [object transfer](rabsd/src/coord/atp_object_transfer.rs) and reject stale publication. Verify transport, fairness and actual bytes through .42, .8, .9 and .10. A local registry alone cannot qualify this case. |
+| M9 and M10, §§159–160 | **Partial.** .11.1, .52 and .12.2–.12.4 need a complete restored target, correct pipelined metadata order and matching diagnostics through both Cargo and IDE cancellation. Use the [canonical driver](docs/rabs-canonical-cargo.md) with one eligible check and an excluded side-effecting command. |
+| M11 and M12, §§161–162 | **Serving unproven.** Keep [channel-specific interception](docs/rabs-n001-feasibility-matrix.md#L112) and test isolation separate. Change one environment input and one previously absent file. Verify build-script outputs, test side effects and nextest selection against direct execution under .13.1 and .14.1. |
+| M13 and M14, §§163–164 | **Deferred loss and unproven speculation.** Keep the branch loss. Under .16 compare [speculation](rabsd/src/edge/server/speculation.rs) on and off, supersede an edit, measure foreground tail, unused compiler time and disk growth. |
+| M15 and M16, §§165–166 | **Partial explanations, frontier unproven.** Under .17.2–.17.4 compare [why](rch/src/commands/why.rs) and [advise](rch/src/commands/advise.rs) to an independently known cause, including lost history. Under .18.1 measure each proposed feature separately or retain its deferral. |
+
+#### Avoid two misleading wins
+
+**Faster survivors.** For each arm keep the original cohort of edit loops.
+At time `t`, divide verified correct greens by all submitted loops. An
+unresolved loop has not reached green. If fewer than 90% reach green by
+the horizon, report p90 as beyond the horizon or unidentified. Do not rank
+only the successes. Compare like quantiles and retain the independent
+throughput measure. Resample whole concurrent runs together because agents
+sharing an authority, caches and workers are dependent.
+
+**Double-counted work.** For .56 and .58, clip monotonic spans to their
+own attempt. On one clock, overlapping intervals of 0–40 and 20–60 ms
+cover 60 ms. They contribute 80 ms of summed work. A 100 ms invocation
+then has 40 ms outside those spans. A gap does not identify a queue.
+Keep the stage breakdown incomplete when events are lost, clock alignment
+is missing or a retry changes owners. Report end-to-end time independently.
+Do not count a coalesced subscriber, Cargo freshness, shadow lookup or
+failed installation as a verified materialization that skipped rustc.
 
 ---
 
