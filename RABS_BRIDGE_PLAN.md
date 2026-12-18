@@ -32,10 +32,27 @@ no raw content was exported and these counts are not a benchmark of the candidat
 
 | What changed since the previous review | Remaining decision and acceptance |
 |---|---|
-| [Exec](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L6640) and the [direct hook](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L8168) feed the caller status into [integer normalization](rch/src/hook/rabs_recorder.rs#L67). A shell exit of 137 becomes signal 9. A collection failure can replace the tool's status with 102. One historical row even said signal 127. Its producer is unknown. | **.55 → .57 → .20.13 → .45.** Preserve independently observed tool termination, the observed process layer, delivery and caller exit. Compare true signal death to normal exit with the same number. Keep legacy ambiguity visible and ineligible for exact parity. Exercise both real producers. Count [opaque hook arguments](rch/src/hook/rabs_recorder.rs#L306) as excluded from literal replay. Preserve redaction. |
+| [Exec](https://github.com/Dicklesworthstone/remote_compilation_helper/blob/00404ff66c965da513bbcb7046c8ce873e9cefca/rch/src/hook.rs#L6640) feeds the effective attempt status into [integer normalization](rch/src/hook/rabs_recorder.rs#L67). A shell exit of 137 becomes signal 9. A collection failure can replace the tool's status with 102. One historical row even said signal 127. Its producer is unknown. | **.55 → .57 → .20.13 → .45.** Preserve independently observed tool termination, the observed process layer, delivery and caller exit. Compare true signal death to normal exit with the same number. Keep legacy ambiguity visible and ineligible for exact parity. Check both direct exec and host-applied rewrites. Exclude [opaque arguments](rch/src/hook/rabs_recorder.rs#L306) from literal replay. Preserve redaction. |
 | [Replay reads ten stages](rabs-replay/src/intent_to_green.rs#L33) and exposes them in [inspect](rabs-replay/src/cli.rs#L873). The [standard writer](rch/src/hook/rabs_recorder.rs#L143) still supplies invocation boundaries and optional tags. | **.56 → .58 → .54.** Instrument tagged experiments at the actual owners. Correlate attempts and check sequence completeness. Measure overlapping intervals on the same clock once. Inject a delay in one stage, then lose an event. The first must appear in that stage and the second must invalidate attribution without losing elapsed time. |
 | [The coverage listing](docs/rabs-coverage-ledger.md#L28) now includes all 12 crates and 187 compiled suites. That listing records 7,099 discovered, 134 ignored and zero executed. Other runs can supply separate evidence. | **bd-edpqp, .49, .45.** Match test identities to actual outcomes. Keep failures, omissions and ignored cases distinct. Require fresh tagged sessions and independent starts. Include malformed neighbors, rotation, privacy, restart and export refusal. Never count discovery as a pass. |
 | [Linux packaging](packaging/rabs/dsr-split-profile.toml) now targets GNU 2.28, a [worker service](packaging/rabs/rabs-wkr.service) exists and the release target script accepts `--with-rabs`. [v2.1.44](https://github.com/Dicklesworthstone/remote_compilation_helper/releases/tag/v2.1.44) has no companion archive. | **bd-n8qt3, .46, .50, bd-rb754.** Verify a matched installation, active daemon identity and store, skew rejection and rollback. Exercise isolated crashes and 24 hours of shadow load. Retain the separate continuous seven-day requirement. A package build alone cannot authorize serving. |
+
+For .49 and .57, follow the command through the host. At `876e4ed6`
+both frontends return a [rewrite](rch-common/src/hook_decision.rs#L473).
+Only the subsequent [exec](rch/src/hook.rs#L6641) can record the offload.
+The [other call](rch/src/hook.rs#L8169) is inside `handle_selection_response`.
+Its only caller is a [cancellation test](rch/src/hook/tests.rs#L76) that
+returns before recording. Verify zero writes to the spool at decision time,
+including on denial. Then follow one approved command per frontend to the
+same writer used by explicit exec. A row can precede both terminal
+acknowledgment and delivery of stdout.
+
+Use an isolated [cache directory](rch/src/hook/rabs_recorder.rs#L217) and
+a private project outside the test home. Keep the arguments identical while
+moving the project under that home. The [path redactor](rabs-protocol/src/redaction.rs#L111)
+abbreviates it to a path beginning with `~`, which the [replay reader](rabs-replay/src/lib.rs#L172)
+rejects. Separately test a spaced argument in the original project.
+Count all these attempts and keep replay eligibility separate from timing.
 
 ### Order the remaining engineering by the user-visible result
 
@@ -159,7 +176,7 @@ passes from the historical assessments below.
 | M13 and M14, §§163–164 | **Deferred loss and unproven speculation.** Keep the branch loss. Under .16 compare [speculation](rabsd/src/edge/server/speculation.rs) on and off, supersede an edit, measure foreground tail, unused compiler time and disk growth. |
 | M15 and M16, §§165–166 | **Partial explanations, frontier unproven.** Under .17.2–.17.4 compare [why](rch/src/commands/why.rs) and [advise](rch/src/commands/advise.rs) to an independently known cause, including lost history. Under .18.1 measure each proposed feature separately or retain its deferral. |
 
-#### Avoid two misleading wins
+#### Avoid misleading performance results
 
 **Faster survivors.** For each arm keep the original cohort of edit loops.
 At time `t`, divide verified correct greens by all submitted loops. An
@@ -186,6 +203,19 @@ The [bounded append wait](rch/src/hook.rs#L6653) cannot guarantee a row
 survived. Omit a whole row and compare the remaining rows with an independent
 list of expected attempts. A truncation flag on a surviving row cannot
 establish that every invocation was recorded.
+
+**A success while another command is still running.** In an isolated
+reader test, the same agent started A at 100 ms and B at 110 ms. B
+succeeded at 130 ms. A failed at 200 ms. In both input orders the local
+debug binary reported one 30 ms green loop and zero unresolved loops.
+Giving B a different agent produced a 20 ms green and one unresolved
+loop. This was synthetic input on an older binary. The [current reader](rabs-replay/src/intent_to_green.rs#L241)
+also sorts by start and closes on success. A success alone cannot establish
+that a still-running sibling belonged to the same intent or was resolved.
+Use **.62 → .58 → .54** alongside the .56 writer work. With separate intents
+retain the outstanding failure. With ambiguous identities report uncertainty.
+Preserve the sequential control in which A fails at 200 ms and a retry
+runs from 210 to 230 ms, giving one 130 ms loop.
 
 ---
 
