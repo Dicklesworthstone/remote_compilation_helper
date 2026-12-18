@@ -3147,6 +3147,12 @@ Environment controls:
 - `NO_COLOR=1`, `FORCE_COLOR=1`, `FORCE_COLOR=0`
 - `RCH_OUTPUT_FORMAT=json|toon`, `TOON_DEFAULT_FORMAT`
 
+The CLI checks stderr separately for pretty and compact tracing. Use
+`--no-color` or `--color=never` for plain diagnostics and `--color=always`
+to force color. In auto mode, even an empty `NO_COLOR` disables color and
+takes precedence over `FORCE_COLOR`. JSON logs and logs shared with a
+rotating file stay plain. These controls do not strip a child's own colors.
+
 JSON responses use a stable envelope (`api_version`, `timestamp`, `success`, `data`, `error`).
 
 ---

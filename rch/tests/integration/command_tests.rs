@@ -2845,6 +2845,143 @@ fn test_global_color_flag_accepted() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn tracing_color_preserves_early_diagnostics_and_machine_responses() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let run = |style: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("RUST_LOG", "info")
+            .env("RCH_LOG_FORMAT", style)
+            .arg("--no-self-healing");
+        cmd
+    };
+    for style in ["pretty", "compact", "json"] {
+        for (flag, env, value, colored) in [
+            ("--color=auto", "TERM", "xterm", false),
+            ("--color=auto", "NO_COLOR", "", false),
+            ("--color=auto", "FORCE_COLOR", "0", false),
+            ("--no-color", "FORCE_COLOR", "1", false),
+            ("--color=never", "FORCE_COLOR", "1", false),
+            ("--color=always", "NO_COLOR", "1", true),
+            ("--color=auto", "FORCE_COLOR", "1", true),
+        ] {
+            let out = run(style)
+                .env(env, value)
+                .args([flag, "--json", "doctor", "--runbook-list"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(doc["success"], true);
+            let log = String::from_utf8(out.stderr).unwrap();
+            assert!(log.contains("CLI self-healing overrides active"), "{log}");
+            assert!(log.contains("doctor.runbook.listed"), "{log}");
+            assert_eq!(
+                log.contains('\x1b'),
+                colored && style != "json",
+                "{flag} {env}={value} {style}: {log}"
+            );
+            if style == "json" {
+                for line in log.lines() {
+                    let _: serde_json::Value = serde_json::from_str(line).unwrap();
+                }
+            }
+        }
+        let out = run(style)
+            .env("FORCE_COLOR", "1")
+            .args(["--no-color", "doctor", "--runbook=RCH-R999"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let log = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            log.contains("RCH-R999") && log.contains("--runbook-list"),
+            "{log}"
+        );
+        assert!(!log.contains('\x1b'), "{log}");
+    }
+
+    let logs = home.path().join("logs");
+    let out = run("json")
+        .env("RCH_LOG_FILE", logs.join("rch.log"))
+        .args(["--color=always", "--json", "doctor", "--runbook-list"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let mut listed = false;
+    for entry in std::fs::read_dir(logs).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!text.contains('\x1b'));
+        for line in text.lines() {
+            let event: serde_json::Value = serde_json::from_str(line).unwrap();
+            listed |= event["fields"]["message"] == "doctor.runbook.listed";
+        }
+    }
+    assert!(listed, "rolling file missed the runbook event");
+}
+
+#[cfg(unix)]
+#[test]
+fn tracing_color_leaves_child_bytes_and_fast_passthrough_alone() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(home.path());
+        cmd
+    };
+    let out = command()
+        .env("RUST_LOG", "off")
+        .args([
+            "--no-color",
+            "exec",
+            "--",
+            "sh",
+            "-c",
+            r"printf '\033[32mout\033[0m\n'; printf '\033[31merr\033[0m\n' >&2; exit 42",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(out.stdout, b"\x1b[32mout\x1b[0m\n");
+    assert_eq!(out.stderr, b"\x1b[31merr\x1b[0m\n");
+
+    let logs = home.path().join("hook-logs");
+    let mut hook = command()
+        .env("RCH_LOG_FILE", logs.join("rch.log"))
+        .env("RUST_LOG", "trace")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"pwd"}}"#)
+        .unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "{out:?}"
+    );
+    assert!(!logs.exists(), "passthrough initialized the log appender");
+}
+
+#[test]
 fn test_global_format_flag_accepted() -> Result<(), Box<dyn std::error::Error>> {
     init_test_logging();
     crate::test_log!("TEST START: test_global_format_flag_accepted");

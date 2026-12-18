@@ -144,7 +144,7 @@ pub struct LoggingGuards {
 /// Returns guards that must be kept alive for the duration of the program
 /// (particularly when file logging is enabled).
 pub fn init_logging(config: &LogConfig) -> Result<LoggingGuards> {
-    init_with_layer(config, None::<Identity>, true)
+    init_logging_with_options(config, None::<Identity>, true)
 }
 
 /// Initialize logging with an independently filtered event or span layer.
@@ -156,7 +156,7 @@ pub fn init_logging_with_layer<L>(config: &LogConfig, layer: L) -> Result<Loggin
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
-    init_with_layer(config, layer, false)
+    init_logging_with_options(config, Some(layer), true)
 }
 
 fn build_writer(
@@ -202,31 +202,37 @@ fn build_writer(
     }
 }
 
-fn init_with_layer<L>(
+/// Initialize diagnostics using the caller's console color decision. A supplied
+/// layer has its own filter and must attach successfully. As in `init_logging`,
+/// an existing subscriber is tolerated only when no extra layer is requested.
+pub fn init_logging_with_options<L>(
     config: &LogConfig,
-    layer: L,
-    allow_already_initialized: bool,
+    layer: Option<L>,
+    console_ansi: bool,
 ) -> Result<LoggingGuards>
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
+    let allow_already_initialized = layer.is_none();
     let filter = config.env_filter();
     let (writer, file_guard) = build_writer(config)?;
-    let ansi = file_guard.is_none();
-    let subscriber = build_subscriber(config, writer, ansi, filter, layer);
+    let subscriber = build_subscriber(config, writer, console_ansi, filter, layer);
     finish_subscriber(subscriber, file_guard, allow_already_initialized)
 }
 
 fn build_subscriber<L>(
     config: &LogConfig,
     writer: BoxMakeWriter,
-    ansi: bool,
+    console_ansi: bool,
     filter: EnvFilter,
     layer: L,
 ) -> impl Subscriber + Send + Sync + 'static
 where
     L: Layer<Registry> + Send + Sync + 'static,
 {
+    // The rolling appender and console share a formatter. Never put terminal
+    // escapes in a log file, even when the console explicitly requests color.
+    let ansi = console_ansi && config.file_path.is_none();
     let formatting: Box<dyn Layer<Registry> + Send + Sync> = match config.format {
         LogFormat::Pretty => fmt::layer()
             .with_writer(writer)
@@ -340,6 +346,42 @@ mod tests {
             _context: tracing_subscriber::layer::Context<'_, Registry>,
         ) {
             self.0.lock().unwrap().push(event.metadata().target());
+        }
+    }
+
+    #[test]
+    fn tracing_color_is_limited_to_pretty_or_compact_console_output() {
+        for format in [LogFormat::Pretty, LogFormat::Compact, LogFormat::Json] {
+            for (requested, file) in [(true, false), (false, false), (true, true)] {
+                let output = Arc::new(Mutex::new(Vec::new()));
+                let writer = CapturedWriter(output.clone());
+                let config = LogConfig {
+                    format,
+                    file_path: file.then(|| PathBuf::from("rch.log")),
+                    ..LogConfig::default()
+                };
+                let subscriber = build_subscriber(
+                    &config,
+                    BoxMakeWriter::new(move || writer.clone()),
+                    requested,
+                    EnvFilter::new("info"),
+                    None::<Identity>,
+                );
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::info!("visible diagnostic");
+                });
+                let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+                assert!(text.contains("visible diagnostic"), "{format:?}: {text}");
+                assert_eq!(
+                    text.contains('\x1b'),
+                    requested && !file && format != LogFormat::Json,
+                    "{format:?} file={file} requested={requested}: {text}"
+                );
+                if format == LogFormat::Json {
+                    let event: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+                    assert_eq!(event["fields"]["message"], "visible diagnostic");
+                }
+            }
         }
     }
 

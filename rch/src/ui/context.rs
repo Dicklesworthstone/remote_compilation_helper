@@ -139,30 +139,7 @@ impl TerminalCaps {
 
     /// Check if the terminal supports colors.
     fn detect_color_support() -> bool {
-        // NO_COLOR disables colors (https://no-color.org/)
-        if env::var("NO_COLOR").is_ok() {
-            return false;
-        }
-
-        // FORCE_COLOR is an explicit request either way.
-        if let Some(forced) = force_color_env() {
-            return forced;
-        }
-
-        // Check TERM environment variable
-        if let Ok(term) = env::var("TERM")
-            && term == "dumb"
-        {
-            return false;
-        }
-
-        // CLICOLOR_FORCE enables colors
-        if env::var("CLICOLOR_FORCE").is_ok() {
-            return true;
-        }
-
-        // Default to checking if stdout is a TTY
-        is_terminal::is_terminal(std::io::stdout())
+        ColorChoice::Auto.enabled_for(is_terminal::is_terminal(std::io::stdout()))
     }
 
     /// Check if the terminal supports unicode.
@@ -230,6 +207,32 @@ pub enum ColorChoice {
 }
 
 impl ColorChoice {
+    /// Resolve against the destination of this particular stream. The CLI
+    /// writes tracing to stderr even when stdout carries a machine response.
+    pub(crate) fn enabled_for(self, is_terminal: bool) -> bool {
+        self.resolve(is_terminal, |key| env::var_os(key))
+    }
+
+    fn resolve(self, is_terminal: bool, get: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+        match self {
+            Self::Always => return true,
+            Self::Never => return false,
+            Self::Auto => {}
+        }
+        if get("NO_COLOR").is_some() {
+            return false;
+        }
+        let force = get("FORCE_COLOR");
+        if let Some(forced) = parse_force_color(force.as_deref().and_then(std::ffi::OsStr::to_str))
+        {
+            return forced;
+        }
+        if get("TERM").as_deref() == Some(std::ffi::OsStr::new("dumb")) {
+            return false;
+        }
+        get("CLICOLOR_FORCE").is_some() || is_terminal
+    }
+
     /// Parse from CLI string argument.
     pub fn parse(s: &str) -> Self {
         match s.to_lowercase().as_str() {
@@ -701,7 +704,37 @@ fn parse_force_color(value: Option<&str>) -> Option<bool> {
 
 #[cfg(test)]
 mod force_color_tests {
-    use super::parse_force_color;
+    use super::{ColorChoice, parse_force_color};
+
+    #[test]
+    fn stream_color_respects_flags_environment_and_destination() {
+        let enabled = |choice: ColorChoice, tty, vars: &[(&str, &str)]| {
+            choice.resolve(tty, |key| {
+                vars.iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).into())
+            })
+        };
+        use ColorChoice::{Always, Auto, Never};
+        assert!(enabled(Auto, true, &[]));
+        assert!(!enabled(Auto, false, &[]));
+        assert!(!enabled(
+            Auto,
+            true,
+            &[("NO_COLOR", ""), ("FORCE_COLOR", "1")]
+        ));
+        assert!(!enabled(Auto, true, &[("FORCE_COLOR", "0")]));
+        assert!(!enabled(Auto, true, &[("FORCE_COLOR", "false")]));
+        assert!(!enabled(Auto, true, &[("TERM", "dumb")]));
+        assert!(enabled(
+            Auto,
+            false,
+            &[("FORCE_COLOR", "1"), ("TERM", "dumb")]
+        ));
+        assert!(enabled(Auto, false, &[("CLICOLOR_FORCE", "1")]));
+        assert!(enabled(Always, false, &[("NO_COLOR", "1")]));
+        assert!(!enabled(Never, true, &[("FORCE_COLOR", "1")]));
+    }
 
     #[test]
     fn force_color_values_follow_the_documented_contract() {

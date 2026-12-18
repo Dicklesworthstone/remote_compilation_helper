@@ -35,7 +35,7 @@ mod update;
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::CompleteEnv;
-use rch_common::{ApiError, ApiResponse, ErrorCode, LogConfig, init_logging};
+use rch_common::{ApiError, ApiResponse, ErrorCode, LogConfig};
 use schemars::generate::SchemaSettings;
 use std::env;
 use std::ffi::OsString;
@@ -2572,6 +2572,9 @@ fn discovery_request(args: &[OsString]) -> Option<Discovery> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
+    use std::io::IsTerminal;
+    use tracing_subscriber::Layer;
+
     // br-4zf3p: track CLI self-healing overrides in a process-global atomic
     // registry so config-loading sites can observe them without threading a
     // parameter through every command handler. Priority: CLI > env > config.
@@ -2617,17 +2620,20 @@ async fn run(cli: Cli) -> Result<()> {
                     None
                 }
             });
-    let logging = if let Some(layer) = metrics_layer {
-        use tracing_subscriber::Layer;
-        rch_common::init_logging_with_layer(
-            &log_config,
+    let color = if cli.no_color {
+        ColorChoice::Never
+    } else {
+        ColorChoice::parse(&cli.color)
+    };
+    let logging = rch_common::logging::init_logging_with_options(
+        &log_config,
+        metrics_layer.map(|layer| {
             layer.with_filter(tracing_subscriber::filter::filter_fn(
                 reliability_metrics_event_filter,
-            )),
-        )
-    } else {
-        init_logging(&log_config)
-    };
+            ))
+        }),
+        color.enabled_for(std::io::stderr().is_terminal()),
+    );
     let _logging_guards = match logging {
         Ok(guards) => Some(guards),
         Err(error) => {
@@ -2660,11 +2666,7 @@ async fn run(cli: Cli) -> Result<()> {
         format,
         verbose: cli.verbose,
         quiet: cli.quiet,
-        color: if cli.no_color {
-            ColorChoice::Never
-        } else {
-            ColorChoice::parse(&cli.color)
-        },
+        color,
         ..Default::default()
     };
     let ctx = Arc::new(OutputContext::new(output_config));
