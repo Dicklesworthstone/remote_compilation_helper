@@ -89,10 +89,11 @@ hi
 
 | Field | Meaning |
 |---|---|
-| `outcome` | `completed` (the command ran; check its exit code), `refused`, `deadline_exceeded`, `transport_error`, `collection_error`, or `synced` for `--sync-only` |
+| `outcome` | `completed`, `refused`, `deadline_exceeded`, `cancelled`, `disk_budget_exceeded`, `transport_error`, `collection_error`, or `synced` for `--sync-only` |
 | `location` | `remote` or `local` |
-| `worker_id` | Worker that ran it (remote only) |
-| `fallback_reason` | Why it ran locally |
+| `worker_id` | Selected worker when known. A reservation can precede a refusal. |
+| `fallback_reason` | Human explanation of a local run or refusal |
+| `refusal` | Versioned evidence for `refused`. Older clients may omit it. |
 | `remote_exit_code`, `duration_ms` | Exit status and wall time |
 | `payload_exit_code` | Original command status when remote output collection failed, including zero. The effective status remains 102 in `remote_exit_code`. |
 | `timing`, `result_dirs`, `error_code`, `admission` | Present when they apply |
@@ -100,6 +101,26 @@ hi
 | `remote_attempts` | Number of remote pipeline entries, including attempts that stop before execution |
 | `admission_ms`, `pipeline_ms` | Final attempt's admission wait and pipeline wall time |
 | `transfer` | Final attempt's `upload_bytes`, `upload_files`, `download_bytes` and `download_files`. Downloads include declared result directories. |
+
+Use `rch --schema exec` to validate the JSON receipt or decoded TOON.
+Argument and dispatch errors can instead return an API error with
+`success: false` and `error.code`. A refusal has no payload exit. A
+completed program can itself exit 103 or 120.
+
+With `refusal.schema_version` 1, check `source`, `disposition` and the
+top-level `error_code` when available. `attempts` lists reservations in
+order for this invocation. Associate each `worker_id` and decimal string
+`remote_build_id` with `refusal.local_wrapper_id`. An empty list is normal
+for classifier rejection or a queue timeout. An attempt can have
+`command_started: false` and still lack a release acknowledgement.
+`release_acknowledged` describes the reservation only. The terminal journal
+and delivery to stdout have separate failure modes.
+
+Treat a missing, null, conflicting or unfamiliar observation as unknown.
+Before resubmitting, require a transient cause, owner verification of
+the complete history, no starts, acknowledged releases, zero `growth_bytes`
+for disk refusals, and permission and budget under the original policy.
+An expired deadline alone proves none of these.
 
 When present, `timing.total` matches `duration_ms` and covers earlier attempts
 as well. The daemon release uses `pipeline_ms` as its own timing total. Keep

@@ -3838,9 +3838,19 @@ fn remote_required_non_compilation_shell_wrapped_cargo_has_stable_refusal_code()
         ),
         "RCH_REQUIRE_REMOTE must prevent the shell from running locally even when classification rejects it"
     );
-    assert!(remote_required_refusal_summary("non-compilation command").contains("RCH-E301"));
+    let classify = ExecRefusal::new(RefusalSource::Classification);
     assert!(
-        !remote_required_refusal_summary("dependency preflight failed").contains("RCH-E301"),
+        remote_required_refusal_exit("non-compilation command", classify)
+            .0
+            .contains("RCH-E301")
+    );
+    assert!(
+        !remote_required_refusal_exit(
+            "dependency preflight failed",
+            ExecRefusal::new(RefusalSource::DependencyPreflight)
+        )
+        .0
+        .contains("RCH-E301"),
         "dependency-topology refusals should remain distinguishable from command-classification refusals"
     );
 }
@@ -5073,28 +5083,33 @@ fn test_remote_required_refusal_retryable_classification() {
     let _guard = test_guard!();
     // rch#31: transient capacity/daemon refusals are retryable (distinct exit
     // code 103); permanent per-invocation refusals stay EXIT_BUILD_ERROR.
-    for retryable in [
-        "daemon unavailable",
-        "no worker assigned",
-        "transfer skipped",
-        "remote execution failed",
+    for (retryable, source) in [
+        ("daemon unavailable", RefusalSource::Daemon),
+        ("no worker assigned", RefusalSource::Capacity),
+        ("transfer skipped", RefusalSource::TransferSkipped),
+        ("remote execution failed", RefusalSource::Pipeline),
     ] {
+        let (summary, status) = remote_required_refusal_exit(retryable, ExecRefusal::new(source));
         assert!(
-            remote_required_refusal_is_retryable(retryable),
+            status == EXIT_REMOTE_REQUIRED_REFUSED,
             "{retryable} should be retryable"
         );
         assert!(
-            remote_required_refusal_summary(retryable).contains("retryable"),
+            summary.contains("retryable"),
             "{retryable} summary should carry the typed retryable marker"
         );
     }
-    for permanent in ["non-compilation command", "config unavailable"] {
+    for (permanent, source) in [
+        ("non-compilation command", RefusalSource::Classification),
+        ("config unavailable", RefusalSource::Configuration),
+    ] {
+        let (summary, status) = remote_required_refusal_exit(permanent, ExecRefusal::new(source));
         assert!(
-            !remote_required_refusal_is_retryable(permanent),
+            status == EXIT_BUILD_ERROR,
             "{permanent} should NOT be retryable"
         );
         assert!(
-            !remote_required_refusal_summary(permanent).contains("retryable"),
+            !summary.contains("retryable"),
             "{permanent} summary must not claim retryable"
         );
     }
@@ -10946,6 +10961,11 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
             ResourceRefusal::observed(&error, &worker),
             Some(ResourceRefusal::Cpu)
         );
+        let observed = ResourceRefusal::observed(&error, &worker);
+        assert_eq!(
+            RefusalSource::pipeline(&error, &worker, observed),
+            RefusalSource::CpuAdmission
+        );
         let result = Err(error);
         let faults = remote_release_faults(&result, &worker);
         assert!(faults.prelaunch_refused);
@@ -10968,6 +10988,10 @@ fn cpu_admission_busy_is_not_worker_or_disk_failure_and_needs_confirmed_ownershi
         );
         assert_eq!(reported_refusal_phase(&unconfirmed, "foreign"), None);
         assert_eq!(ResourceRefusal::observed(&unconfirmed, &worker), None);
+        assert_eq!(
+            RefusalSource::pipeline(&unconfirmed, &worker, None),
+            RefusalSource::Pipeline
+        );
         assert!(requires_recovery_before_release(&unconfirmed));
         assert_eq!(remote_failure_exit_code(&unconfirmed), EXIT_BUILD_ERROR);
         assert_eq!(
@@ -11025,6 +11049,11 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         exit_code: None,
     };
     let error = anyhow::Error::new(refusal.clone());
+    let observed = ResourceRefusal::observed(&error, &worker.id);
+    assert_eq!(
+        RefusalSource::pipeline(&error, &worker.id, observed),
+        RefusalSource::DiskAdmission
+    );
     assert_eq!(cold_disk_retry_gib(&error, &worker, true, false), Some(105));
     assert_eq!(cold_disk_retry_gib(&error, &worker, false, false), None);
     assert_eq!(cold_disk_retry_gib(&error, &worker, true, true), None);
@@ -13188,6 +13217,12 @@ fn test_e2e_dependency_preflight_stale_fallback_path_maps_reason_code() {
         report.remediation,
         Some(DEPENDENCY_PREFLIGHT_REMEDIATION_STALE)
     );
+    let failure = DependencyPreflightFailure::from_report(report);
+    let evidence = ExecRefusal::dependency(&failure);
+    assert_eq!(evidence.error_code().as_deref(), Some("RCH-E411"));
+    let (summary, status) = remote_required_refusal_exit("non-compilation command", evidence);
+    assert_eq!(status, EXIT_REMOTE_REQUIRED_REFUSED);
+    assert!(summary.contains("RCH-E411") && !summary.contains("RCH-E301"));
 }
 
 #[test]
@@ -15881,11 +15916,20 @@ fn config_local_policy_matches_hook_semantics() {
         ConfigLocalPolicy::NotAllowlisted("go"),
     ] {
         assert!(
-            !remote_required_refusal_is_retryable(&policy.reason()),
+            remote_required_refusal_exit(&policy.reason(), ExecRefusal::new(RefusalSource::Policy))
+                .1
+                == EXIT_BUILD_ERROR,
             "{policy:?} must not be retryable"
         );
     }
-    assert!(remote_required_refusal_is_retryable("no workers available"));
+    assert_eq!(
+        remote_required_refusal_exit(
+            "no workers available",
+            ExecRefusal::new(RefusalSource::Capacity)
+        )
+        .1,
+        EXIT_REMOTE_REQUIRED_REFUSED
+    );
     assert_eq!(
         ConfigLocalPolicy::NotAllowlisted("nix").reason(),
         "command 'nix' not in execution.allowlist"
@@ -20536,8 +20580,9 @@ fn job_admission_exhausted_is_a_typed_retryable_refusal() {
 
     // The job-refusal reason routes through the retryable refusal lane.
     let reason = "job admission exhausted: no admissible workers: missing_toolchain_component=14";
-    assert!(remote_required_refusal_is_retryable(reason));
-    let summary = remote_required_refusal_summary(reason);
+    let (summary, status) =
+        remote_required_refusal_exit(reason, ExecRefusal::new(RefusalSource::Selection));
+    assert_eq!(status, EXIT_REMOTE_REQUIRED_REFUSED);
     assert!(summary.contains("refusing local fallback"));
     assert!(summary.contains("retryable"));
 }

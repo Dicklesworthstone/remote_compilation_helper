@@ -811,6 +811,8 @@ USAGE:
         /// also outranks config that would run the command locally (force_local,
         /// a disabled offload, the execution allowlist). A non-compilation
         /// command is refused (RCH-E301) unless --job admits it to a worker.
+        /// In machine output inspect outcome and refusal.disposition. A
+        /// transient cause alone never authorizes a retry. See rch --schema exec.
         #[arg(long)]
         require_remote: bool,
         /// The compilation command to execute remotely
@@ -3248,6 +3250,7 @@ fn write_stdout_line(document: &str) -> Result<()> {
 /// The wire names include historical spellings used by existing clients.
 const ENVELOPE_SCHEMAS: &[(&str, &[&str])] = &[
     ("init", &["init"]),
+    ("exec", &["exec"]),
     ("status", &["status", "status-fleet", "status-remediation"]),
     ("check", &["check"]),
     (
@@ -3359,10 +3362,53 @@ fn response_schema<T: serde::Serialize + schemars::JsonSchema>() -> serde_json::
     )
 }
 
+/// Exec preserves the workload command in a terminal receipt. Argument and
+/// dispatch errors use the regular API failure envelope with command "exec".
+fn exec_response_schema() -> serde_json::Value {
+    use serde_json::json;
+    let settings = || {
+        SchemaSettings::draft07()
+            .for_serialize()
+            .with(|s| s.inline_subschemas = true)
+            .into_generator()
+    };
+    let mut receipt = json!(settings().into_root_schema_for::<hook::ExecResultEnvelope<'static>>());
+    receipt["properties"]["api_version"] = json!({"const":"1.0"});
+    receipt["properties"]["location"] = json!({"enum":["local","remote"]});
+    receipt["properties"]["outcome"] = json!({"enum":[
+        "completed", "refused", "synced", "collection_error", "deadline_exceeded",
+        "cancelled", "disk_budget_exceeded", "transport_error"
+    ]});
+    receipt["properties"]["payload_exit_code"] = json!({"type":"integer"});
+    receipt["properties"]["source_sync"] = json!({
+        "type":"object","required":["roots"],"properties":{"roots":{"type":"array"}}
+    });
+    // Older refused receipts lack evidence. New evidence is meaningful only
+    // on a refusal, which never reports a payload status.
+    receipt["if"] = json!({"properties":{"outcome":{"const":"refused"}}});
+    receipt["then"] = json!({
+        "properties":{"refusal":{"type":"object"}},
+        "not":{"anyOf":[{"required":["remote_exit_code"]},{"required":["payload_exit_code"]}]}
+    });
+    receipt["else"] = json!({"not":{"required":["refusal"]}});
+    let mut failure = json!(settings().into_root_schema_for::<ApiResponse<()>>());
+    failure["properties"]["command"] = json!({"const":"exec"});
+    failure["properties"]["success"] = json!({"const":false});
+    failure["allOf"] = json!([{
+        "required":["command","error"], "properties":{"error":{"type":"object"}},
+        "not":{"anyOf":[{"required":["outcome"]},{"required":["refusal"]}]}
+    }]);
+    json!({
+        "$schema":"http://json-schema.org/draft-07/schema#",
+        "title":"rch exec", "oneOf":[receipt, failure]
+    })
+}
+
 fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json::Value> {
     use serde_json::json;
     let names = envelope_commands(path).ok_or_else(|| anyhow::anyhow!("No schema for {path}"))?;
     let mut schema = match path {
+        "exec" => return Ok(exec_response_schema()),
         "init" => response_schema::<commands::InitResult>(),
         "check" => response_schema::<commands::CheckResponse>(),
         "cache warm" => response_schema::<CacheWarmResponse>(),
@@ -4593,6 +4639,8 @@ Primary contract:
 Before retrying rch exec:
   Keep the original --json receipt. With outcome completed, even 102, 103
   and 120 can be program exits. A synced receipt covers source transfer only.
+  For refused, check refusal.disposition and refusal.attempts. Older
+  receipts can omit this evidence. See rch --schema exec for both formats.
   For collection_error preserve payload_exit_code and verify delivery.
   Match the original wrapper, worker and decimal build ID. Inspect with
   rch jobs show <wrapper-id> and attach to observe the same attempt.

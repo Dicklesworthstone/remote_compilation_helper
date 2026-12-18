@@ -93,7 +93,7 @@ pub(super) struct SourceSyncReport {
 }
 
 /// Collection outcome of one declared job result directory (bd-uoh4x).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct ExecResultDirStat {
     pub path: String,
     /// Exact worker source and caller destination for this collection.
@@ -136,7 +136,7 @@ pub(super) fn transfer_counts(
 /// Observed admission/journal reference, not a source, SDK or slot attestation.
 /// Decimal build IDs preserve the daemon's complete u64 identity in JS clients.
 /// Journal acknowledgement is not an acknowledgement of this stdout delivery.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct ExecAdmissionReference {
     pub local_wrapper_id: String,
     pub remote_build_id: String,
@@ -147,16 +147,281 @@ pub(crate) struct ExecAdmissionReference {
     pub caller_command_fingerprint: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RefusalSource {
+    Classification,
+    Configuration,
+    Policy,
+    ProjectTopology,
+    Daemon,
+    Selection,
+    Capacity,
+    QueueTimeout,
+    RequestedWorker,
+    Reservation,
+    SourceTopology,
+    SourceBusy,
+    SourceSyncStalled,
+    DependencyPreflight,
+    TransferSkipped,
+    DiskAdmission,
+    CpuAdmission,
+    Pipeline,
+}
+
+impl RefusalSource {
+    pub(super) fn pipeline(
+        error: &anyhow::Error,
+        worker: &WorkerId,
+        resource: Option<ResourceRefusal>,
+    ) -> Self {
+        if let Some(refusal) = resource {
+            return refusal.into();
+        }
+        if classify_remote_pipeline_failure(error)
+            == RemotePipelineFailurePolicy::AllowLocalFallback
+        {
+            if source_topology_preflight_failure(error, worker).is_some() {
+                return Self::SourceTopology;
+            }
+            if error.is::<DependencyPreflightFailure>() {
+                return Self::DependencyPreflight;
+            }
+            if matches!(
+                error.downcast_ref::<TransferError>(),
+                Some(TransferError::TransferSkipped { .. })
+            ) {
+                return Self::TransferSkipped;
+            }
+            if crate::transfer::source_authority_busy(error) {
+                return Self::SourceBusy;
+            }
+            if crate::transfer::find_source_sync_stall(error)
+                .is_some_and(|stall| stall.worker_id == worker.as_str())
+            {
+                return Self::SourceSyncStalled;
+            }
+        }
+        Self::Pipeline
+    }
+}
+
+impl From<ResourceRefusal> for RefusalSource {
+    fn from(value: ResourceRefusal) -> Self {
+        match value {
+            ResourceRefusal::Disk => Self::DiskAdmission,
+            ResourceRefusal::Cpu => Self::CpuAdmission,
+        }
+    }
+}
+
+/// Cause of the refusal only. Even a transient cause cannot authorize replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RefusalDisposition {
+    Permanent,
+    Transient,
+    Unknown,
+}
+
+/// One actual reservation. Release, journal acknowledgement and receipt
+/// delivery are independent. Never infer a start from a supervisor exit.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct RefusalAttempt {
+    remote_build_id: String,
+    worker_id: String,
+    source: RefusalSource,
+    command_started: Option<bool>,
+    release_acknowledged: Option<bool>,
+    growth_bytes: Option<u64>,
+}
+
+impl RefusalAttempt {
+    pub(super) fn new(
+        build: u64,
+        worker: &WorkerId,
+        source: RefusalSource,
+        released: bool,
+    ) -> Self {
+        Self {
+            remote_build_id: build.to_string(),
+            worker_id: worker.as_str().to_owned(),
+            source,
+            command_started: matches!(
+                source,
+                RefusalSource::Reservation
+                    | RefusalSource::SourceTopology
+                    | RefusalSource::SourceBusy
+                    | RefusalSource::SourceSyncStalled
+                    | RefusalSource::DependencyPreflight
+                    | RefusalSource::TransferSkipped
+                    | RefusalSource::DiskAdmission
+                    | RefusalSource::CpuAdmission
+            )
+            .then_some(false),
+            release_acknowledged: released.then_some(true),
+            growth_bytes: (source == RefusalSource::DiskAdmission).then_some(0),
+        }
+    }
+}
+
+/// Optional extension to the 1.0 exec receipt. Missing or null evidence is
+/// unknown. The attempt list covers this invocation, in admission order.
+#[derive(Debug, Clone, Copy, serde::Serialize, schemars::JsonSchema)]
+pub(super) struct ExecRefusal<'a> {
+    #[schemars(range(min = 1, max = 1))]
+    schema_version: u8,
+    pub(super) source: RefusalSource,
+    pub(super) disposition: RefusalDisposition,
+    // This code is reported in the existing top-level error_code field.
+    #[serde(skip)]
+    dependency_code: Option<&'static str>,
+    incident_code: Option<&'static str>,
+    local_wrapper_id: Option<&'a str>,
+    command_started: Option<bool>,
+    evidence_conflict: bool,
+    attempts: &'a [RefusalAttempt],
+}
+
+impl<'a> ExecRefusal<'a> {
+    pub(super) fn new(source: RefusalSource) -> Self {
+        use RefusalSource::*;
+        let disposition = match source {
+            Classification | Configuration | Policy | ProjectTopology | SourceTopology => {
+                RefusalDisposition::Permanent
+            }
+            Daemon | Capacity | QueueTimeout | DiskAdmission | CpuAdmission | SourceBusy
+            | SourceSyncStalled => RefusalDisposition::Transient,
+            _ => RefusalDisposition::Unknown,
+        };
+        Self {
+            schema_version: 1,
+            source,
+            disposition,
+            dependency_code: None,
+            incident_code: match source {
+                Daemon => Some(IncidentReasonCode::DaemonSocketRefused.code()),
+                DiskAdmission | CpuAdmission => {
+                    Some(IncidentReasonCode::NoAdmissibleWorkers.code())
+                }
+                _ => None,
+            },
+            local_wrapper_id: None,
+            command_started: matches!(
+                source,
+                Classification
+                    | Configuration
+                    | Policy
+                    | ProjectTopology
+                    | Daemon
+                    | Capacity
+                    | QueueTimeout
+            )
+            .then_some(false),
+            evidence_conflict: false,
+            attempts: &[],
+        }
+    }
+
+    pub(super) fn dependency(failure: &DependencyPreflightFailure) -> Self {
+        Self {
+            dependency_code: Some(failure.reason_code),
+            ..Self::new(RefusalSource::DependencyPreflight)
+        }
+    }
+
+    pub(super) fn selection(
+        response: &SelectionResponse,
+        requested: Option<&RequestedWorkerRefusal>,
+    ) -> Self {
+        use SelectionReason::*;
+        let mut evidence = match &response.reason {
+            SourceTopologyIncompatible => Self::new(RefusalSource::SourceTopology),
+            SelectionError(tag) if tag == "queue_timeout" => Self::new(RefusalSource::QueueTimeout),
+            _ if requested.is_some() => Self::new(RefusalSource::RequestedWorker),
+            AllWorkersBusy => Self::new(RefusalSource::Capacity),
+            _ => Self::new(RefusalSource::Selection),
+        };
+        if let Some(refusal) = requested {
+            evidence.incident_code = Some(refusal.reason_code.code());
+            if let Some(retryable) = refusal.retryable {
+                evidence.disposition = if retryable {
+                    RefusalDisposition::Transient
+                } else {
+                    RefusalDisposition::Permanent
+                };
+            }
+        } else if matches!(
+            response.reason,
+            AllWorkersUnreachable | AllCircuitsOpen | NoWorkersPassedHealth
+        ) {
+            evidence.disposition = RefusalDisposition::Transient;
+        }
+        evidence.evidence_conflict = response.worker.is_some()
+            || response.build_id.is_some()
+            || matches!(response.reason, Success | AffinityPinned | AffinityFallback);
+        // A new/unknown selection error is not proof of a negative answer.
+        evidence.command_started = (!evidence.evidence_conflict
+            && (!matches!(response.reason, SelectionError(_))
+                || evidence.source == RefusalSource::QueueTimeout))
+            .then_some(false);
+        evidence
+    }
+
+    pub(super) fn with_history(mut self, wrapper: &'a str, attempts: &'a [RefusalAttempt]) -> Self {
+        self.local_wrapper_id = (!wrapper.is_empty()).then_some(wrapper);
+        self.attempts = attempts;
+        let mut ids = std::collections::HashSet::new();
+        self.evidence_conflict |= attempts.iter().any(|a| !ids.insert(&a.remote_build_id));
+        if let Some(last) = attempts.last()
+            && last.source == self.source
+            && self.source != RefusalSource::Pipeline
+        {
+            self.command_started = last.command_started;
+        }
+        if self.local_wrapper_id.is_none()
+            || self.evidence_conflict
+            || attempts.iter().any(|attempt| {
+                attempt.worker_id.is_empty()
+                    || attempt.command_started != Some(false)
+                    || attempt.release_acknowledged != Some(true)
+            })
+        {
+            self.command_started = None;
+        }
+        self
+    }
+
+    pub(super) fn code_label(self) -> String {
+        self.error_code()
+            .map(|code| format!(" [{code}]"))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn error_code(self) -> Option<String> {
+        match self.source {
+            RefusalSource::Classification => Some(ErrorCode::BuildUnknownCommand.code_string()),
+            RefusalSource::DiskAdmission => ResourceRefusal::Disk.error_code().map(str::to_owned),
+            RefusalSource::SourceTopology => Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE".to_owned()),
+            RefusalSource::DependencyPreflight => self.dependency_code.map(str::to_owned),
+            _ => None,
+        }
+    }
+}
+
 /// Caller measurements for one invocation. Only the last admitted pipeline
 /// contributes phases and transfer counters. Earlier attempts still cost time
 /// in the wrapper total. A missing remote result cannot establish zero bytes.
-#[derive(Debug, Default, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize, schemars::JsonSchema)]
 pub(super) struct ExecMeasurements {
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<std::collections::BTreeMap<String, Option<u64>>>")]
     timing: Option<CommandTimingBreakdown>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<std::collections::BTreeMap<String, u64>>")]
     transfer: Option<rch_common::ReleaseTransferCounts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     remote_attempts: Option<usize>,
@@ -218,7 +483,7 @@ impl ExecMeasurements {
 /// supervisor returned 120. `deadline_exceeded` means the launcher enforced
 /// its deadline (exit 137). Transport and collection errors denote failure
 /// to deliver the result.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct ExecResultEnvelope<'a> {
     pub api_version: &'static str,
     pub command: &'a str,
@@ -238,6 +503,8 @@ pub(crate) struct ExecResultEnvelope<'a> {
     pub error_code: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<ExecAdmissionReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) refusal: Option<ExecRefusal<'a>>,
 }
 
 /// Source-only success extends the usual envelope without inventing a command
@@ -641,6 +908,135 @@ fn extract_workspace_package_field(line: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod refusal_output_tests {
+    use super::*;
+
+    #[test]
+    fn selection_requires_an_unambiguous_negative_answer() {
+        for (wire, disposition, started, conflict) in [
+            (
+                r#"{"worker":null,"reason":{"selection_error":"queue_timeout"}}"#,
+                "transient",
+                Some(false),
+                false,
+            ),
+            (
+                r#"{"worker":null,"reason":"all_workers_busy","selection_protocol_version":1}"#,
+                "transient",
+                Some(false),
+                false,
+            ),
+            (
+                r#"{"worker":null,"reason":"newer_reason"}"#,
+                "unknown",
+                None,
+                false,
+            ),
+            (
+                r#"{"worker":null,"reason":{"selection_error":"queue_timeout after deadline"}}"#,
+                "unknown",
+                None,
+                false,
+            ),
+            (
+                r#"{"worker":null,"reason":"success"}"#,
+                "unknown",
+                None,
+                true,
+            ),
+            (
+                r#"{"worker":null,"build_id":12,"reason":"all_workers_busy"}"#,
+                "transient",
+                None,
+                true,
+            ),
+        ] {
+            let response = parse_selection_response(wire).unwrap();
+            let evidence = ExecRefusal::selection(&response, None).with_history("wrapper", &[]);
+            assert_eq!(evidence.command_started, started, "{wire}");
+            assert_eq!(evidence.evidence_conflict, conflict, "{wire}");
+            assert!(evidence.attempts.is_empty());
+            assert_eq!(
+                serde_json::to_value(evidence).unwrap()["disposition"],
+                disposition,
+                "{wire}"
+            );
+        }
+        assert!(
+            parse_selection_response(
+                r#"{"reason":"all_workers_busy","selection_protocol_version":99}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cold_retry_preserves_distinct_admissions_and_exact_ids_in_both_formats() {
+        let worker = WorkerId::new("same-worker");
+        let attempts = [
+            RefusalAttempt::new(u64::MAX - 1, &worker, RefusalSource::DiskAdmission, true),
+            RefusalAttempt::new(u64::MAX, &worker, RefusalSource::CpuAdmission, true),
+        ];
+        let evidence =
+            ExecRefusal::new(RefusalSource::CpuAdmission).with_history("one-wrapper", &attempts);
+        assert_eq!(evidence.command_started, Some(false));
+        assert_eq!(evidence.error_code(), None);
+        assert!(!evidence.evidence_conflict);
+        let json = serde_json::to_value(evidence).unwrap();
+        let toon = toon_rust::encode(json.clone(), None);
+        let decoded: serde_json::Value =
+            serde_json::from_str(&toon_rust::toon_to_json(&toon).unwrap()).unwrap();
+        for doc in [json, decoded] {
+            let history = doc["attempts"].as_array().unwrap();
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["remote_build_id"], (u64::MAX - 1).to_string());
+            assert_eq!(history[1]["remote_build_id"], u64::MAX.to_string());
+            assert_eq!(history[0]["source"], "disk_admission");
+            assert_eq!(history[0]["growth_bytes"].as_f64(), Some(0.0));
+            assert_eq!(history[1]["source"], "cpu_admission");
+            assert!(history[1]["growth_bytes"].is_null());
+            for attempt in history {
+                assert_eq!(attempt["worker_id"], "same-worker");
+                assert_eq!(attempt["release_acknowledged"], true);
+                assert_eq!(attempt["command_started"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn later_refusal_cannot_erase_uncertain_or_conflicting_history() {
+        let worker = WorkerId::new("a");
+        let disk = RefusalSource::DiskAdmission;
+        let evidence = ExecRefusal::new(disk);
+        assert_eq!(evidence.error_code().as_deref(), Some("RCH-E330"));
+        assert_eq!(evidence.command_started, None);
+        for (first, conflict) in [
+            (
+                RefusalAttempt::new(1, &worker, RefusalSource::Pipeline, true),
+                false,
+            ),
+            (RefusalAttempt::new(1, &worker, disk, false), false),
+            (
+                RefusalAttempt::new(1, &WorkerId::new(""), disk, true),
+                false,
+            ),
+            (
+                RefusalAttempt::new(2, &WorkerId::new("b"), disk, true),
+                true,
+            ),
+        ] {
+            let attempts = [first, RefusalAttempt::new(2, &worker, disk, true)];
+            let receipt = evidence.with_history("wrapper", &attempts);
+            assert_eq!(receipt.command_started, None, "{receipt:?}");
+            assert_eq!(receipt.evidence_conflict, conflict);
+            assert_eq!(receipt.attempts[1].command_started, Some(false));
+        }
+        let attempt = [RefusalAttempt::new(1, &worker, disk, true)];
+        assert_eq!(evidence.with_history("", &attempt).command_started, None);
+    }
+}
+
+#[cfg(test)]
 mod source_sync_output_tests {
     use super::*;
 
@@ -750,6 +1146,7 @@ mod source_sync_output_tests {
             result_dirs: None,
             error_code: None,
             admission: None,
+            refusal: None,
         };
         let output = serde_json::to_value(SourceSyncResultEnvelope {
             execution: &envelope,

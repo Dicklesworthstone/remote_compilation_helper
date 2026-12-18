@@ -1305,33 +1305,22 @@ fn local_fallback_command_for_policy(
     }
 }
 
-/// Whether a fail-closed refusal for `reason` is retryable (transient capacity /
-/// daemon unavailability) versus permanent for this invocation (a non-compilation
-/// command, unreadable config). Retryable refusals get [`EXIT_REMOTE_REQUIRED_REFUSED`]
-/// so wrappers can back off; permanent ones keep [`EXIT_BUILD_ERROR`] (rch#31).
-fn remote_required_refusal_is_retryable(reason: &str) -> bool {
-    !matches!(reason, "non-compilation command" | "config unavailable")
-        && !ConfigLocalPolicy::is_policy_reason(reason)
-}
-
 /// Keep the message and exit class together: a typed admission refusal must
 /// survive human-readable prefixes such as "job admission exhausted".
-fn remote_required_refusal_exit(reason: &str, retryable: Option<bool>) -> (String, i32) {
-    let retryable = retryable.unwrap_or_else(|| remote_required_refusal_is_retryable(reason));
-    let summary = if reason == "non-compilation command" {
-        format!(
-            "[RCH] remote required; refusing local fallback [{}] ({reason})",
-            ErrorCode::BuildUnknownCommand.code_string()
-        )
-    } else if retryable {
+fn remote_required_refusal_exit(reason: &str, refusal: ExecRefusal<'_>) -> (String, i32) {
+    // Unknown causes retain the legacy 103. The status alone cannot tell
+    // a caller whether the failed operation is safe to repeat.
+    let retryable = refusal.disposition != RefusalDisposition::Permanent;
+    let code = refusal.code_label();
+    let summary = if retryable {
         // A transient cause alone grants no permission to submit new work.
         format!(
-            "[RCH] remote required; refusing local fallback ({reason}) — retryable \
+            "[RCH] remote required; refusing local fallback{code} ({reason}) — retryable \
              only if the owner confirms every attempt was released without starting, \
              policy allows it and retry budget remains"
         )
     } else {
-        format!("[RCH] remote required; refusing local fallback ({reason})")
+        format!("[RCH] remote required; refusing local fallback{code} ({reason})")
     };
     let exit_code = if retryable {
         EXIT_REMOTE_REQUIRED_REFUSED
@@ -1339,11 +1328,6 @@ fn remote_required_refusal_exit(reason: &str, retryable: Option<bool>) -> (Strin
         EXIT_BUILD_ERROR
     };
     (summary, exit_code)
-}
-
-#[cfg(test)]
-fn remote_required_refusal_summary(reason: &str) -> String {
-    remote_required_refusal_exit(reason, None).0
 }
 
 /// A stored mapping refusal is permanent for this worker/topology pair. Keep
@@ -1384,8 +1368,16 @@ fn exit_with_local_fallback(
     reporter: &HookReporter,
     reason: &str,
     require_remote: bool,
+    source: RefusalSource,
 ) -> ! {
-    exit_with_local_fallback_recording(command, reporter, reason, require_remote, None, None)
+    exit_with_local_fallback_recording(
+        command,
+        reporter,
+        reason,
+        require_remote,
+        None,
+        ExecRefusal::new(source),
+    )
 }
 
 /// [`exit_with_local_fallback`] that also records the underlying error chain
@@ -1397,7 +1389,7 @@ fn exit_with_local_fallback_recording(
     reason: &str,
     require_remote: bool,
     error: Option<&str>,
-    refusal_retryable: Option<bool>,
+    refusal: ExecRefusal<'_>,
 ) -> ! {
     exit_with_local_run(
         command,
@@ -1406,7 +1398,7 @@ fn exit_with_local_fallback_recording(
         require_remote,
         error,
         None,
-        refusal_retryable,
+        refusal,
     )
 }
 
@@ -1561,7 +1553,7 @@ fn exit_with_local_run(
     require_remote: bool,
     error: Option<&str>,
     timing: Option<LocalRunTiming<'_>>,
-    refusal_retryable: Option<bool>,
+    refusal: ExecRefusal<'_>,
 ) -> ! {
     // bd-uoh4x: exactly ONE envelope per invocation, emitted at the
     // TERMINAL path only. A pre-run emit here would double-emit on the
@@ -1577,7 +1569,7 @@ fn exit_with_local_run(
     // A non-compilation command running locally is not a build falling back,
     // so it must not inflate `rch status`'s local-fallback-build count. Under
     // require-remote it is refused instead, and that refusal is recorded.
-    if reason != "non-compilation command" || require_remote {
+    if refusal.source != RefusalSource::Classification || require_remote {
         record_hook_incident(&build_local_fallback_incident(
             command,
             reason,
@@ -1593,7 +1585,7 @@ fn exit_with_local_run(
             // stock `output.visibility = "none"` — otherwise a fail-closed refusal
             // is an indistinguishable empty rc=1 (rch#31). Route it through the
             // always-on stderr channel, and give retryable refusals a distinct code.
-            let (summary, exit_code) = remote_required_refusal_exit(reason, refusal_retryable);
+            let (summary, exit_code) = remote_required_refusal_exit(reason, refusal);
             reporter.summary_critical(&summary);
             emit_exec_envelope(&ExecResultEnvelope {
                 api_version: "1.0",
@@ -1605,8 +1597,9 @@ fn exit_with_local_run(
                 remote_exit_code: None,
                 measurements: ExecMeasurements::default(),
                 result_dirs: None,
-                error_code: None,
+                error_code: refusal.error_code().as_deref(),
                 admission: None,
+                refusal: Some(refusal),
             });
             std::process::exit(exit_code);
         }
@@ -1649,6 +1642,7 @@ fn exit_with_local_run(
                 result_dirs: None,
                 error_code: None,
                 admission: None,
+                refusal: None,
             });
             std::process::exit(code)
         }
@@ -1666,6 +1660,7 @@ fn exit_with_local_run(
                 result_dirs: None,
                 error_code: None,
                 admission: None,
+                refusal: None,
             });
             std::process::exit(EXIT_BUILD_ERROR);
         }
@@ -1727,24 +1722,19 @@ fn exit_with_gated_local_fallback(
     require_remote: bool,
     allow_local_fallback: bool,
     error: Option<&str>,
-    refusal_retryable: Option<bool>,
+    refusal: ExecRefusal<'_>,
 ) -> ! {
     match remote_failure_local_policy(require_remote, allow_local_fallback) {
         // Canonical remote-required refusal (proof mode / RCH_REQUIRE_REMOTE).
-        RemoteFailureLocalPolicy::RefuseRemoteRequired => exit_with_local_fallback_recording(
-            command,
-            reporter,
-            reason,
-            true,
-            error,
-            refusal_retryable,
-        ),
+        RemoteFailureLocalPolicy::RefuseRemoteRequired => {
+            exit_with_local_fallback_recording(command, reporter, reason, true, error, refusal)
+        }
         RemoteFailureLocalPolicy::RefuseFallbackDisabled => {
-            exit_with_disabled_local_fallback_refusal(command, reporter, reason, error)
+            exit_with_disabled_local_fallback_refusal(command, reporter, reason, error, refusal)
         }
         RemoteFailureLocalPolicy::RunLocal => {
             reporter.summary(&format!("[RCH] local ({reason})"));
-            exit_with_local_fallback_recording(command, reporter, reason, false, error, None)
+            exit_with_local_fallback_recording(command, reporter, reason, false, error, refusal)
         }
     }
 }
@@ -1787,6 +1777,7 @@ fn exit_with_disabled_local_fallback_refusal(
     reporter: &HookReporter,
     reason: &str,
     error: Option<&str>,
+    refusal: ExecRefusal<'_>,
 ) -> ! {
     warn!(
         "Local fallback disabled (compilation.allow_local_fallback=false); refusing to run '{}' on the orchestrator after remote failure: {reason}",
@@ -1800,8 +1791,9 @@ fn exit_with_disabled_local_fallback_refusal(
     ));
     // Fail-closed refusal: the line explaining the non-zero exit must reach the
     // agent even at stock visibility (rch#31).
+    let code = refusal.code_label();
     reporter.summary_critical(&format!(
-        "[RCH] refusing local fallback (compilation.allow_local_fallback=false; {reason})"
+        "[RCH] refusing local fallback{code} (compilation.allow_local_fallback=false; {reason})"
     ));
     emit_exec_envelope(&ExecResultEnvelope {
         api_version: "1.0",
@@ -1813,8 +1805,9 @@ fn exit_with_disabled_local_fallback_refusal(
         remote_exit_code: None,
         measurements: ExecMeasurements::default(),
         result_dirs: None,
-        error_code: None,
+        error_code: refusal.error_code().as_deref(),
         admission: None,
+        refusal: Some(refusal),
     });
     std::process::exit(EXIT_BUILD_ERROR);
 }
@@ -3729,6 +3722,7 @@ fn exit_invalid_job_results(command: &str, duration_ms: u64, error: &anyhow::Err
         result_dirs: None,
         error_code: Some("RCH-E001"),
         admission: None,
+        refusal: None,
     });
     std::process::exit(2);
 }
@@ -5348,9 +5342,11 @@ pub async fn run_exec(
     );
     if shell_wrapped_cargo_command(&command_parts) {
         let reporter = HookReporter::new(OutputVisibility::Summary);
-        reporter.summary_critical(
-            "[RCH-E301] refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly",
-        );
+        let refusal = ExecRefusal::new(RefusalSource::Classification);
+        reporter.summary_critical(&format!(
+            "[{}] refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly",
+            ErrorCode::BuildUnknownCommand.code_string()
+        ));
         emit_exec_envelope(&ExecResultEnvelope {
             api_version: "1.0",
             command: &command,
@@ -5361,8 +5357,9 @@ pub async fn run_exec(
             remote_exit_code: None,
             measurements: ExecMeasurements::default().finish(exec_start.elapsed()),
             result_dirs: None,
-            error_code: Some("RCH-E301"),
+            error_code: refusal.error_code().as_deref(),
             admission: None,
+            refusal: Some(refusal),
         });
         std::process::exit(EXIT_BUILD_ERROR);
     }
@@ -5485,6 +5482,7 @@ pub async fn run_exec(
             &reporter,
             "non-compilation command",
             require_remote,
+            RefusalSource::Classification,
         );
     }
 
@@ -5493,7 +5491,13 @@ pub async fn run_exec(
         Err(e) => {
             warn!("Failed to load config: {}, running locally", e);
             let reporter = HookReporter::new(OutputVisibility::Summary);
-            exit_with_local_fallback(&command, &reporter, "config unavailable", require_remote);
+            exit_with_local_fallback(
+                &command,
+                &reporter,
+                "config unavailable",
+                require_remote,
+                RefusalSource::Configuration,
+            );
         }
     };
     // Before anything reads the topology: a project outside the canonical
@@ -5542,7 +5546,13 @@ pub async fn run_exec(
         if !refuse_local {
             reporter.summary(&format!("[RCH] local ({reason})"));
         }
-        exit_with_local_fallback(&command, &reporter, &reason, refuse_local);
+        exit_with_local_fallback(
+            &command,
+            &reporter,
+            &reason,
+            refuse_local,
+            RefusalSource::Policy,
+        );
     }
 
     // bd-wywsj: a dispatcher box defaults offloadable builds to
@@ -5584,7 +5594,7 @@ pub async fn run_exec(
             &reason,
             refuse_local,
             None,
-            Some(false),
+            ExecRefusal::new(RefusalSource::ProjectTopology),
         );
     }
 
@@ -5627,7 +5637,7 @@ pub async fn run_exec(
                 project: &project,
                 kind: classification.kind,
             }),
-            None,
+            ExecRefusal::new(RefusalSource::Policy),
         );
     }
 
@@ -5910,6 +5920,7 @@ pub async fn run_exec(
                 None
             };
 
+            let refusal = ExecRefusal::new(RefusalSource::Daemon).with_history(&wrapper_id, &[]);
             match decide_recovery_action(retry.is_some(), strict_remote) {
                 // Daemon came back after autostart + retry — proceed remotely.
                 // ProceedRemote implies `retry` is Some; fail open defensively
@@ -5922,7 +5933,7 @@ pub async fn run_exec(
                         require_remote,
                         config.compilation.allow_local_fallback,
                         None,
-                        None,
+                        refusal,
                     );
                 }),
                 // Fail-open convenience lane: run local unless the operator set
@@ -5936,7 +5947,7 @@ pub async fn run_exec(
                         require_remote,
                         config.compilation.allow_local_fallback,
                         storage_warning.as_deref(),
-                        None,
+                        refusal,
                     );
                 }
                 // Proof lane: fail closed. The gate refuses under proof mode,
@@ -5951,7 +5962,7 @@ pub async fn run_exec(
                         require_remote,
                         config.compilation.allow_local_fallback,
                         storage_warning.as_deref(),
-                        None,
+                        refusal,
                     );
                 }
             }
@@ -5981,6 +5992,7 @@ pub async fn run_exec(
         source_content_receipt,
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
+    let mut attempts = Vec::new();
     let mut cold_disk_retried = false;
     // The worker set requested for the CURRENT `response`. Attempt 1 uses the
     // operator's env pin (`RCH_WORKER(S)`); each retry pins the chosen bigger
@@ -6045,6 +6057,8 @@ pub async fn run_exec(
             if let Some(summary) = source_topology_selection_refusal(&response) {
                 durable_lease.confirm_failed_before_admission()?;
                 reporter.summary_critical(&summary);
+                let refusal =
+                    ExecRefusal::selection(&response, None).with_history(&wrapper_id, &attempts);
                 emit_exec_envelope(&ExecResultEnvelope {
                     api_version: "1.0",
                     command: &remote_command,
@@ -6055,8 +6069,9 @@ pub async fn run_exec(
                     remote_exit_code: None,
                     measurements: ExecMeasurements::default(),
                     result_dirs: None,
-                    error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
+                    error_code: refusal.error_code().as_deref(),
                     admission: None,
+                    refusal: Some(refusal),
                 });
                 std::process::exit(EXIT_BUILD_ERROR);
             }
@@ -6090,9 +6105,8 @@ pub async fn run_exec(
                     now_unix_ms(),
                 ));
             }
-            let refusal_retryable = requested_refusal
-                .as_ref()
-                .and_then(|refusal| refusal.retryable);
+            let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
+                .with_history(&wrapper_id, &attempts);
             let mut reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
@@ -6110,7 +6124,7 @@ pub async fn run_exec(
                 strict_remote_for_exhausted_admission(require_remote, job),
                 allow_local_fallback,
                 None,
-                refusal_retryable,
+                refusal,
             );
         };
 
@@ -6154,6 +6168,12 @@ pub async fn run_exec(
             release_worker(&config.general.socket_path, &worker.id, estimated_cores,
                 Some(remote_build_id), Some(EXIT_BUILD_ERROR), None, None, None, Some(&wrapper_id)).await
                 .context("reservation release failed after durable admission failure; command was not executed")?;
+            attempts.push(RefusalAttempt::new(
+                remote_build_id,
+                &worker.id,
+                RefusalSource::Reservation,
+                true,
+            ));
             exit_with_gated_local_fallback(
                 &command,
                 &reporter,
@@ -6161,7 +6181,7 @@ pub async fn run_exec(
                 require_remote || job,
                 allow_local_fallback,
                 None,
-                None,
+                ExecRefusal::new(RefusalSource::Reservation).with_history(&wrapper_id, &attempts),
             );
         }
         if !selected_worker_is_requested(&worker.id, &current_query_preferred) {
@@ -6209,6 +6229,12 @@ pub async fn run_exec(
                     error
                 );
             }
+            attempts.push(RefusalAttempt::new(
+                remote_build_id,
+                &worker.id,
+                RefusalSource::Reservation,
+                release_error.is_none(),
+            ));
             let reason = if let Some(error) = release_error {
                 format!(
                     "{reason}; reservation release was not acknowledged ({error}); restart rchd and verify capacity before retrying"
@@ -6223,7 +6249,7 @@ pub async fn run_exec(
                 require_remote,
                 allow_local_fallback,
                 None,
-                None,
+                ExecRefusal::new(RefusalSource::Reservation).with_history(&wrapper_id, &attempts),
             );
         }
 
@@ -6468,6 +6494,7 @@ pub async fn run_exec(
                     measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
+                    refusal: None,
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,
@@ -6476,6 +6503,21 @@ pub async fn run_exec(
                 });
                 std::process::exit(130);
             }
+        }
+
+        // Capture every admission before a cold retry can reuse the same
+        // worker. A successful release alone says nothing about payload start.
+        let attempt_source = match result.as_ref() {
+            Err(error) => RefusalSource::pipeline(error, &worker.id, resource_refusal),
+            Ok(_) => RefusalSource::Pipeline,
+        };
+        if remote_result::machine_output() {
+            attempts.push(RefusalAttempt::new(
+                remote_build_id,
+                &worker.id,
+                attempt_source,
+                release_acknowledged,
+            ));
         }
 
         // Pool state is verified by the supervisor before starting the command.
@@ -6578,6 +6620,7 @@ pub async fn run_exec(
                             measurements: measurements.finish(exec_start.elapsed()),
                             result_dirs: None,
                             error_code: None,
+                            refusal: None,
                             admission: durable_lease.machine_admission_reference(
                                 &wrapper_id,
                                 remote_build_id,
@@ -6702,6 +6745,7 @@ pub async fn run_exec(
                         measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: Some(&result.result_dirs),
                         error_code: None,
+                        refusal: None,
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
                             remote_build_id,
@@ -6734,6 +6778,7 @@ pub async fn run_exec(
                             measurements: measurements.finish(exec_start.elapsed()),
                             result_dirs: exec_dir_stats.as_deref(),
                             error_code: Some(&failure.code.code_string()),
+                            refusal: None,
                             admission: durable_lease.machine_admission_reference(
                                 &wrapper_id,
                                 remote_build_id,
@@ -6769,6 +6814,7 @@ pub async fn run_exec(
                         measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: exec_dir_stats.as_deref(),
                         error_code: None,
+                        refusal: None,
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
                             remote_build_id,
@@ -6930,6 +6976,7 @@ pub async fn run_exec(
                         measurements: measurements.finish(exec_start.elapsed()),
                         result_dirs: exec_dir_stats.as_deref(),
                         error_code: None,
+                        refusal: None,
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
                             remote_build_id,
@@ -6968,6 +7015,7 @@ pub async fn run_exec(
                             measurements: measurements.finish(exec_start.elapsed()),
                             result_dirs: exec_dir_stats.as_deref(),
                             error_code: None,
+                            refusal: None,
                             admission: durable_lease.machine_admission_reference(
                                 &wrapper_id,
                                 remote_build_id,
@@ -7008,7 +7056,7 @@ pub async fn run_exec(
                         require_remote,
                         allow_local_fallback,
                         None,
-                        None,
+                        ExecRefusal::dependency(preflight_err).with_history(&wrapper_id, &attempts),
                     );
                 }
 
@@ -7025,7 +7073,8 @@ pub async fn run_exec(
                         require_remote,
                         allow_local_fallback,
                         None,
-                        None,
+                        ExecRefusal::new(RefusalSource::TransferSkipped)
+                            .with_history(&wrapper_id, &attempts),
                     );
                 }
 
@@ -7095,6 +7144,7 @@ pub async fn run_exec(
                         remote_exit_code: (disk_failure || cancelled_failure)
                             .then_some(release_exit_code),
                         error_code: disk_failure.then_some("RCH-E330"),
+                        refusal: None,
                         admission: durable_lease.machine_admission_reference(
                             &wrapper_id,
                             remote_build_id,
@@ -7162,7 +7212,7 @@ pub async fn run_exec(
                         on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
                             code: release_exit_code,
                             summary: remote_pipeline_failure_summary(&worker.id, &e),
-                            error_code: Some("RCH-E330"),
+                            error_code: ResourceRefusal::Disk.error_code(),
                         },
                         disk_refusal: Some(PrelaunchDiskRefusal {
                             free_bytes: failure.free_bytes,
@@ -7342,6 +7392,10 @@ pub async fn run_exec(
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
                     admission: None,
+                    refusal: Some(
+                        ExecRefusal::new(RefusalSource::Capacity)
+                            .with_history(&wrapper_id, &attempts),
+                    ),
                 });
                 std::process::exit(EXIT_REMOTE_REQUIRED_REFUSED);
             }
@@ -7354,6 +7408,8 @@ pub async fn run_exec(
             RemoteFaultExhaustAction::RefuseSourceTopology { summary } => {
                 reporter.summary_critical(&summary);
                 durable_lease.acknowledge_terminal()?;
+                let refusal = ExecRefusal::new(RefusalSource::SourceTopology)
+                    .with_history(&wrapper_id, &attempts);
                 emit_exec_envelope(&ExecResultEnvelope {
                     api_version: "1.0",
                     command: &remote_command,
@@ -7364,7 +7420,8 @@ pub async fn run_exec(
                     remote_exit_code: None,
                     measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
-                    error_code: Some("RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"),
+                    error_code: refusal.error_code().as_deref(),
+                    refusal: Some(refusal),
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,
@@ -7417,6 +7474,9 @@ pub async fn run_exec(
                     measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code,
+                    refusal: resource_refusal.map(|cause| {
+                        ExecRefusal::new(cause.into()).with_history(&wrapper_id, &attempts)
+                    }),
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,
@@ -7455,6 +7515,7 @@ pub async fn run_exec(
                     measurements: measurements.finish(exec_start.elapsed()),
                     result_dirs: exec_dir_stats.as_deref(),
                     error_code: None,
+                    refusal: None,
                     admission: durable_lease.machine_admission_reference(
                         &wrapper_id,
                         remote_build_id,
@@ -7493,7 +7554,7 @@ pub async fn run_exec(
                     strict_remote,
                     allow_local_fallback,
                     error.as_deref(),
-                    None,
+                    ExecRefusal::new(attempt_source).with_history(&wrapper_id, &attempts),
                 );
             }
         }
@@ -7698,13 +7759,15 @@ mod source_fidelity;
 // `transfer_orchestration` constructs and returns `RemoteExecutionResult`
 // directly from `super::remote_result`.
 mod remote_result;
+pub(crate) use remote_result::ExecResultEnvelope;
 use remote_result::{
-    ExecAdmissionReference, ExecMeasurements, ExecResultDirStat, ExecResultEnvelope,
-    SourceSyncReport, SourceSyncRoot, detect_cargo_workspace_inheritance_failure,
-    detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
-    is_runtime_fault_signal, is_signal_killed, is_toolchain_failure, remote_failure_is_disk_full,
-    remote_failure_is_worker_fault, remote_result_requires_runtime_recovery, set_machine_output,
-    signal_name, wrapped_runtime_fault_signal,
+    ExecAdmissionReference, ExecMeasurements, ExecRefusal, ExecResultDirStat, RefusalAttempt,
+    RefusalDisposition, RefusalSource, SourceSyncReport, SourceSyncRoot,
+    detect_cargo_workspace_inheritance_failure, detect_worker_system_dependency_failure,
+    emit_exec_envelope, emit_source_sync_envelope, is_runtime_fault_signal, is_signal_killed,
+    is_toolchain_failure, remote_failure_is_disk_full, remote_failure_is_worker_fault,
+    remote_result_requires_runtime_recovery, set_machine_output, signal_name,
+    wrapped_runtime_fault_signal,
 };
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster
@@ -9035,7 +9098,10 @@ mod requested_worker_retry_tests {
             assert!(!refusal.summary.contains("-j 0"));
 
             let reason = format!("job admission exhausted: {}", refusal.summary);
-            let (summary, exit_code) = remote_required_refusal_exit(&reason, refusal.retryable);
+            let (summary, exit_code) = remote_required_refusal_exit(
+                &reason,
+                ExecRefusal::selection(&response, Some(&refusal)),
+            );
             assert_eq!(exit_code, EXIT_BUILD_ERROR);
             assert!(!summary.contains("— retryable"));
             assert!(summary.contains("insufficient_capacity"));
@@ -9055,8 +9121,10 @@ mod requested_worker_retry_tests {
             assert!(refusal.summary.contains(code), "{}", refusal.summary);
             assert!(!refusal.summary.contains("no_free_slots"));
             assert!(!refusal.summary.contains("RCH_QUEUE_WHEN_BUSY"));
-            let (summary, exit_code) =
-                remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            let (summary, exit_code) = remote_required_refusal_exit(
+                &refusal.summary,
+                ExecRefusal::selection(&response, Some(&refusal)),
+            );
             assert_eq!(exit_code, EXIT_BUILD_ERROR);
             assert!(!summary.contains("— retryable"));
         }
@@ -9077,8 +9145,10 @@ mod requested_worker_retry_tests {
             assert_eq!(refusal.retryable, Some(true));
             assert!(refusal.summary.contains("'busy'"));
             assert!(refusal.summary.contains("no_free_slots"));
-            let (summary, exit_code) =
-                remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            let (summary, exit_code) = remote_required_refusal_exit(
+                &refusal.summary,
+                ExecRefusal::selection(&response, Some(&refusal)),
+            );
             assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
             assert!(summary.ends_with(
                 "— retryable only if the owner confirms every attempt was released without starting, \
@@ -9127,7 +9197,10 @@ mod requested_worker_retry_tests {
                 requested_worker_refusal(&[WorkerId::new("temporarily-small")], &response)
                     .expect("the requested worker was refused");
             assert_eq!(refusal.retryable, Some(true), "{configured:?}");
-            let (_, exit_code) = remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+            let (_, exit_code) = remote_required_refusal_exit(
+                &refusal.summary,
+                ExecRefusal::selection(&response, Some(&refusal)),
+            );
             assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
         }
     }
@@ -9143,7 +9216,10 @@ mod requested_worker_retry_tests {
         let requested = [WorkerId::new("unknown")];
         let refusal = requested_worker_refusal(&requested, &response).unwrap();
         assert_eq!(refusal.retryable, None);
-        let (_, exit_code) = remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+        let (_, exit_code) = remote_required_refusal_exit(
+            &refusal.summary,
+            ExecRefusal::selection(&response, Some(&refusal)),
+        );
         assert_eq!(exit_code, EXIT_REMOTE_REQUIRED_REFUSED);
 
         response.diagnostics = Some(SelectionDiagnostics {
@@ -9156,8 +9232,10 @@ mod requested_worker_retry_tests {
         });
         let refusal = requested_worker_refusal(&requested, &response).unwrap();
         assert_eq!(refusal.retryable, Some(false));
-        let (summary, exit_code) =
-            remote_required_refusal_exit(&refusal.summary, refusal.retryable);
+        let (summary, exit_code) = remote_required_refusal_exit(
+            &refusal.summary,
+            ExecRefusal::selection(&response, Some(&refusal)),
+        );
         assert_eq!(exit_code, EXIT_BUILD_ERROR);
         assert!(!summary.contains("— retryable"));
     }

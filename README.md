@@ -449,6 +449,37 @@ delivery on the original job. A `synced` receipt covers source transfer
 only. After a deadline, cancellation, or missing or conflicting evidence,
 inspect the same wrapper. A null start flag leaves execution uncertain.
 
+Run `rch --schema exec` for the receipt and invocation-error formats. For
+example, `rch --json --quiet exec --require-remote -- printf hello` exits 1
+without running `printf`. Its stdout contains a single receipt.
+
+```json
+{
+  "api_version": "1.0",
+  "command": "printf hello",
+  "outcome": "refused",
+  "location": "local",
+  "fallback_reason": "non-compilation command",
+  "error_code": "RCH-E301",
+  "refusal": {
+    "schema_version": 1,
+    "source": "classification",
+    "disposition": "permanent",
+    "incident_code": null,
+    "local_wrapper_id": null,
+    "command_started": false,
+    "evidence_conflict": false,
+    "attempts": []
+  }
+}
+```
+
+JSON and TOON use the same fields. Here `local` identifies where RCH
+refused fallback. No worker was reserved. The optional `refusal` object
+describes the cause as `permanent`, `transient` or `unknown`. Older
+receipts may omit the entire object. Treat missing evidence, an unfamiliar
+version or `evidence_conflict: true` as uncertainty.
+
 Retry a refusal only if the owner confirms the history is complete,
 every attempt was released without starting, the cause was transient,
 the original policy allows another attempt and budget remains. A disk

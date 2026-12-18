@@ -839,6 +839,15 @@ mod source_topology_cli {
             assert_eq!(result["outcome"], "refused", "{result}");
             assert_eq!(result["worker_id"], "bad");
             assert_eq!(result["error_code"], "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE");
+            let evidence = &result["refusal"];
+            assert_eq!(evidence["source"], "source_topology");
+            assert_eq!(evidence["disposition"], "permanent");
+            assert_eq!(evidence["command_started"], false);
+            assert_eq!(evidence["attempts"][0]["worker_id"], "bad");
+            assert_eq!(
+                evidence["attempts"][0]["remote_build_id"],
+                result["admission"]["remote_build_id"]
+            );
             assert!(
                 stderr.contains("bad") && stderr.contains(&fixture.topology.alias_root),
                 "{stderr}"
@@ -907,6 +916,10 @@ mod source_topology_cli {
             String::from_utf8_lossy(&second.stderr)
         );
         assert_eq!(envelope(&second)["outcome"], "refused");
+        let cached = envelope(&second);
+        assert_eq!(cached["refusal"]["source"], "source_topology");
+        assert_eq!(cached["refusal"]["attempts"].as_array().unwrap().len(), 0);
+        assert!(cached.get("admission").is_none());
         assert_eq!(
             envelope(&second)["error_code"],
             "RCH_SOURCE_TOPOLOGY_INCOMPATIBLE"
@@ -4166,6 +4179,7 @@ enum FallbackDaemonFixture {
     Stale,
     RestartDisappears,
     UnconfirmedSelection,
+    QueueTimeout,
     TransferSkipped {
         completion_exit: Option<i32>,
     },
@@ -4297,6 +4311,10 @@ impl FallbackDaemonServer {
                                 "reason": {"selection_error": "restart_admission_barrier_active"},
                             }),
                             FallbackDaemonFixture::UnconfirmedSelection => json!({}),
+                            FallbackDaemonFixture::QueueTimeout => json!({
+                                "worker": null,
+                                "reason": {"selection_error":"queue_timeout"},
+                            }),
                             FallbackDaemonFixture::TransferSkipped { .. } => json!({
                                 "worker": {
                                     "id": "preflight-worker",
@@ -4892,6 +4910,44 @@ fn exec_uncertain_selection_retains_lease_without_local_execution() {
         assert!(!lease.terminal_acknowledged, "{lease:?}");
         assert_eq!(lease.phase, "selection_unconfirmed");
         assert!(lease.identity.remote_build_id.is_none() && lease.exit_code.is_none());
+        let error: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(error["success"], false, "{error}");
+        assert!(error.get("refusal").is_none() && error.get("admission").is_none());
+        assert!(error.get("command_started").is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_queue_timeout_reports_no_reservation_and_no_payload() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::QueueTimeout,
+    );
+    assert_eq!(run.status.code(), Some(103), "{}", run.stderr);
+    assert!(!run.local_cargo_ran && !run.ssh_ran);
+    let result: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(result["outcome"], "refused");
+    let evidence = &result["refusal"];
+    assert_eq!(evidence["source"], "queue_timeout");
+    assert_eq!(evidence["disposition"], "transient");
+    assert_eq!(evidence["command_started"], false);
+    assert_eq!(
+        evidence["local_wrapper_id"],
+        run.job_leases[0].identity.local_wrapper_id
+    );
+    assert!(evidence["attempts"].as_array().unwrap().is_empty());
+    for field in [
+        "admission",
+        "worker_id",
+        "remote_exit_code",
+        "payload_exit_code",
+    ] {
+        assert!(result.get(field).is_none(), "{field}: {result}");
     }
 }
 
@@ -4949,6 +5005,23 @@ fn exec_transfer_skip_confirms_release_before_local_fallback() {
             for key in ["transfer", "timing", "remote_attempts", "pipeline_ms"] {
                 assert!(envelope.get(key).is_none(), "{key}: {envelope}");
             }
+            assert!(envelope.get("refusal").is_none());
+        } else {
+            let result = run.envelope();
+            let evidence = &result["refusal"];
+            assert_eq!(evidence["source"], "transfer_skipped", "{result}");
+            assert_eq!(
+                evidence["local_wrapper_id"],
+                lease.identity.local_wrapper_id
+            );
+            assert_eq!(evidence["command_started"], false);
+            let attempts = evidence["attempts"].as_array().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0]["worker_id"], "preflight-worker");
+            assert_eq!(attempts[0]["remote_build_id"], "42");
+            assert_eq!(attempts[0]["release_acknowledged"], true);
+            assert_eq!(attempts[0]["command_started"], false);
+            assert!(result.get("remote_exit_code").is_none());
         }
     }
 }
@@ -5253,6 +5326,18 @@ fn exec_require_remote_refusal_outranks_allow_local_fallback() {
         assert_eq!(run.status.code(), Some(103), "{context}");
         assert!(!run.local_cargo_ran, "cargo ran locally; {context}");
         assert_contains(&run.stderr, "remote required; refusing local fallback");
+        let receipt: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+        let cause = &receipt["refusal"];
+        assert_eq!(cause["incident_code"], "RCH-I010");
+        assert_eq!(cause["source"], "daemon");
+        assert_eq!(cause["disposition"], "transient");
+        assert_eq!(cause["command_started"], false);
+        assert_eq!(
+            cause["local_wrapper_id"],
+            run.job_leases[0].identity.local_wrapper_id
+        );
+        assert!(cause["attempts"].as_array().unwrap().is_empty());
+        assert!(receipt.get("admission").is_none());
         let refusal = run
             .incident("RCH-I012")
             .unwrap_or_else(|| panic!("no RCH-I012 refusal incident: {:?}", run.incidents));
@@ -5845,6 +5930,7 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
         assert!(!run.local_cargo_ran && !run.ssh_ran, "{context}");
         let envelope = run.envelope();
         assert_eq!(envelope["outcome"], "completed", "{context}");
+        assert!(envelope.get("refusal").is_none(), "{envelope}");
         assert_eq!(envelope["location"], "remote", "{context}");
         assert_eq!(envelope["remote_exit_code"], exit_code, "{context}");
         assert!(envelope.get("payload_exit_code").is_none(), "{context}");
@@ -6333,6 +6419,102 @@ fn cli_envelope_contract_self_test_run_and_preview() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_strict_receipt_is_self_contained_in_json_and_toon() {
+    use serde_json::{Value, json};
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("NO_COLOR", "1")
+            .env("RCH_STATE_HOME", home.path())
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .current_dir(home.path());
+        cmd
+    };
+    let schema = cli().args(["--schema", "exec"]).output().unwrap();
+    assert!(schema.status.success(), "{schema:?}");
+    let schema: Value = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let legacy = json!({
+        "api_version":"1.0", "command":"touch sentinel", "outcome":"refused",
+        "location":"local", "fallback_reason":"non-compilation command"
+    });
+    validator.validate(&legacy).unwrap();
+    let mut expected = legacy;
+    expected["error_code"] = json!("RCH-E301");
+    expected["refusal"] = json!({
+        "schema_version":1, "source":"classification", "disposition":"permanent",
+        "incident_code":null, "command_started":false, "evidence_conflict":false,
+        "local_wrapper_id":null, "attempts":[]
+    });
+    for format in ["--json", "--format=toon"] {
+        let decode = |bytes: &[u8]| -> Value {
+            if format == "--json" {
+                serde_json::from_slice(bytes).unwrap()
+            } else {
+                decode_toon(std::str::from_utf8(bytes).unwrap()).unwrap()
+            }
+        };
+        for inherited in [true, false] {
+            let mut cmd = cli();
+            cmd.args([format, "--quiet", "exec"]);
+            if inherited {
+                cmd.env("RCH_REQUIRE_REMOTE", "1");
+            } else {
+                cmd.arg("--require-remote");
+            }
+            let run = cmd.args(["--", "touch", "sentinel"]).output().unwrap();
+            assert_eq!(run.status.code(), Some(1), "{run:?}");
+            assert!(!home.path().join("sentinel").exists());
+            let receipt = decode(&run.stdout);
+            assert_eq!(receipt, expected);
+            validator.validate(&receipt).unwrap();
+        }
+        // Wait for a real local payload. Its status overlaps both kinds
+        // of refusal and must survive the same checked output writer.
+        for code in [103, 120] {
+            let run = cli()
+                .args([format, "--quiet", "exec", "--", "sh", "-c"])
+                .arg(format!("exit {code}"))
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(code), "{run:?}");
+            let receipt = decode(&run.stdout);
+            assert_eq!(receipt["outcome"], "completed");
+            assert_eq!(receipt["remote_exit_code"], code);
+            assert!(receipt.get("refusal").is_none() && receipt.get("error_code").is_none());
+            validator.validate(&receipt).unwrap();
+        }
+        let bad = cli()
+            .args([format, "--quiet", "exec", "--require-remote"])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+        let usage = decode(&bad.stdout);
+        assert_eq!(usage["success"], false);
+        assert_eq!(usage["error"]["code"], "RCH-E004");
+        assert!(usage.get("refusal").is_none());
+        validator.validate(&usage).unwrap();
+    }
+    for (field, invalid) in [
+        ("remote_exit_code", json!(103)),
+        ("payload_exit_code", json!(120)),
+        ("outcome", json!("completed")),
+        ("refusal", json!({"command_started": false})),
+    ] {
+        let mut ambiguous = expected.clone();
+        ambiguous[field] = invalid;
+        assert!(!validator.is_valid(&ambiguous), "{ambiguous}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
@@ -6381,6 +6563,8 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
         let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(receipt["outcome"], "refused");
         assert_eq!(receipt["fallback_reason"], "non-compilation command");
+        assert_eq!(receipt["error_code"], "RCH-E301");
+        assert_eq!(receipt["refusal"]["command_started"], false);
         assert!(receipt["remote_exit_code"].is_null());
         receipt
     };
@@ -6407,6 +6591,7 @@ fn cli_envelope_contract_refuses_full_stdout() {
         "self-test --load --dry-run",
         "dashboard --dump-state --mock-data",
         "--schema status",
+        "exec --require-remote -- printf refused",
     ] {
         for format in ["--json", "--format toon"] {
             let full = std::fs::OpenOptions::new()
@@ -6524,7 +6709,7 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             assert!(!commands.is_empty() && !validator.is_valid(&json!({"success":true})));
         }
     }
-    let required = "status check jobs queue admit gc cache fleet shim agents self-test doctor \
+    let required = "status check exec jobs queue admit gc cache fleet shim agents self-test doctor \
                     footprints speedscore update cancel completions init";
     for name in required.split_whitespace() {
         assert!(groups.contains(name), "missing schema for {name}");
