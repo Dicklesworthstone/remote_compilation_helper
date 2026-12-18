@@ -4,13 +4,208 @@
 //! The daemon can call [`verify_and_install_claude_code_hook`] at startup to
 //! ensure the RCH hook is installed in Claude Code's settings.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use uuid::Uuid;
+
+// Decoding into Value directly silently drops earlier copies of a duplicate
+// key, even in unrelated permission or environment subtrees.
+struct Setting(Value);
+
+impl<'de> Deserialize<'de> for Setting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Setting;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                out.write_str("JSON with unique object keys")
+            }
+
+            fn visit_unit<E>(self) -> Result<Setting, E> {
+                Ok(Setting(Value::Null))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Setting, E> {
+                Ok(Setting(value.into()))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Setting, E> {
+                Ok(Setting(value.into()))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Setting, E> {
+                Ok(Setting(value.into()))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Setting, E> {
+                if value.abs() >= (1_u64 << 53) as f64 {
+                    return Err(E::custom("number outside exact range"));
+                }
+                Ok(Setting(value.into()))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Setting, E> {
+                Ok(Setting(value.into()))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Setting, A::Error> {
+                let mut values = Vec::new();
+                while let Some(Setting(item)) = seq.next_element()? {
+                    values.push(item);
+                }
+                Ok(Setting(Value::Array(values)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Setting, A::Error> {
+                use serde::de::Error as _;
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(A::Error::custom("duplicate key"));
+                    }
+                    fields.insert(key, map.next_value::<Setting>()?.0);
+                }
+                Ok(Setting(Value::Object(fields)))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The exact settings used for an edit. A missing file and a present empty
+/// file are different, and neither parse errors nor settings values are logged.
+pub struct HookSettings<'a> {
+    path: &'a Path,
+    original: Option<(String, fs::Metadata)>,
+}
+
+impl<'a> HookSettings<'a> {
+    /// Take a read-only snapshot, refusing redirects and special files.
+    pub fn read(path: &'a Path) -> Result<Self> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self { path, original: None });
+            }
+            Err(error) => return Err(error).context("Cannot inspect agent settings"),
+        };
+        ensure!(metadata.is_file(), "Expected a regular agent settings file, not a link or directory");
+        let file = fs::File::open(path).context("Cannot open agent settings")?;
+        let mut text = String::new();
+        const LIMIT: u64 = 16 * 1024 * 1024;
+        (&file).take(LIMIT + 1).read_to_string(&mut text).context("Cannot read UTF-8 agent settings")?;
+        ensure!(text.len() as u64 <= LIMIT, "Agent settings exceed 16 MiB");
+        let observed = file.metadata()?;
+        ensure!(same_file(&metadata, &observed), "Agent settings changed during read. Retry after other edits finish");
+        Ok(Self { path, original: Some((text, observed)) })
+    }
+
+    /// Original text, including comments and whitespace, for TOML edits.
+    pub fn contents(&self) -> Option<&str> {
+        self.original.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// Only absence permits creating a new object.
+    pub fn json_object(&self) -> Result<Value> {
+        let Some(text) = self.contents() else {
+            return Ok(serde_json::json!({}));
+        };
+        let Setting(value) = serde_json::from_str(text).map_err(|error| {
+            anyhow::anyhow!(
+                "Cannot edit agent settings. Check JSON syntax, duplicate keys and numeric range near line {}, column {}",
+                error.line(), error.column()
+            )
+        })?;
+        ensure!(value.is_object(), "Expected an object at the root of agent settings");
+        Ok(value)
+    }
+
+    fn check_predecessor(&self) -> Result<()> {
+        let current = Self::read(self.path)?;
+        let unchanged = match (&self.original, &current.original) {
+            (None, None) => true,
+            (Some((before, a)), Some((now, b))) => before == now && same_file(a, b),
+            _ => false,
+        };
+        ensure!(unchanged, "Agent settings changed. Inspect the new version before retrying");
+        Ok(())
+    }
+
+    /// Publish an already validated edit. Serialize cooperating installers on
+    /// the directory, since the destination inode changes on each replacement.
+    pub fn publish(&self, content: &[u8], dry_run: bool) -> Result<()> {
+        self.publish_with_peer(content, dry_run, None)
+    }
+
+    /// Some hosts merge two files in one directory. A change to either
+    /// invalidates an ownership decision, even when only one will be written.
+    pub fn publish_with_peer(
+        &self,
+        content: &[u8],
+        dry_run: bool,
+        peer: Option<&Self>,
+    ) -> Result<()> {
+        let validate = || {
+            if let Some(other) = peer {
+                ensure!(
+                    other.path.parent() == self.path.parent(),
+                    "Agent settings must share a directory"
+                );
+                other.check_predecessor()?;
+            }
+            self.check_predecessor()
+        };
+        if let Some((_, metadata)) = &self.original {
+            ensure!(!metadata.permissions().readonly(), "Agent settings are read-only");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(metadata.nlink() == 1, "Refusing to replace hard-linked agent settings");
+            }
+        }
+        if dry_run {
+            return validate();
+        }
+        let parent = self.path.parent().context("Settings path has no parent")?;
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        let gate = fs::File::open(parent)?;
+        #[cfg(not(unix))]
+        let gate = fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(parent.join(".rch-settings.lock"))?;
+        gate.try_lock().context("Agent settings are busy. Retry after other edits finish")?;
+        validate()?;
+        if let Some((text, _)) = &self.original {
+            create_backup(self.path, text.as_bytes())?;
+        }
+        atomic_write(self, content, validate)
+    }
+}
+
+fn same_file(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (a.dev(), a.ino(), a.mode(), a.ctime(), a.ctime_nsec())
+            != (b.dev(), b.ino(), b.mode(), b.ctime(), b.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    a.len() == b.len() && a.modified().ok() == b.modified().ok() && a.permissions() == b.permissions()
+}
 
 /// Result of hook verification/installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +245,9 @@ fn claude_code_settings_path_in(home: &Path) -> PathBuf {
     ];
     candidates
         .iter()
-        .find(|path| path.is_file())
+        .find(|path| {
+            !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
         .unwrap_or(&candidates[0])
         .to_path_buf()
 }
@@ -189,9 +386,82 @@ pub fn rch_pretooluse_hook_command(settings: &Value) -> Option<String> {
 #[must_use]
 pub fn installed_rch_hook_command() -> Option<String> {
     let settings_path = claude_code_settings_path()?;
-    let content = fs::read_to_string(&settings_path).ok()?;
-    let settings: Value = serde_json::from_str(&content).ok()?;
+    let settings = HookSettings::read(&settings_path).ok()?.claude_json().ok()?;
     rch_pretooluse_hook_command(&settings)
+}
+
+impl HookSettings<'_> {
+    /// Validate the part of the Claude settings tree that RCH may edit.
+    /// Other events and non-command handlers are opaque to the installer.
+    pub fn claude_json(&self) -> Result<Value> {
+        let settings = self.json_object()?;
+        let Some(hooks) = settings.get("hooks") else {
+            return Ok(settings);
+        };
+        ensure!(hooks.is_object(), "Expected an object at hooks");
+        let Some(entries) = hooks.get("PreToolUse") else {
+            return Ok(settings);
+        };
+        let mut owned = false;
+        for entry in entries.as_array().context("Expected an array at hooks.PreToolUse")? {
+            let matcher = entry.get("matcher");
+            ensure!(matcher.is_none_or(Value::is_string), "Invalid PreToolUse matcher");
+            let nested = entry.get("hooks");
+            let handlers = if let Some(inner) = nested {
+                ensure!(entry.get("command").is_none(), "Ambiguous flat and nested PreToolUse commands");
+                inner.as_array().context("Expected an array of PreToolUse handlers")?.as_slice()
+            } else {
+                std::slice::from_ref(entry)
+            };
+            for handler in handlers {
+                let command = if let Some(text) = handler.as_str().filter(|_| nested.is_none()) {
+                    text
+                } else {
+                    ensure!(handler.is_object(), "Invalid PreToolUse handler");
+                    if let Some(kind) = handler.get("type") {
+                        ensure!(kind.is_string(), "Invalid PreToolUse handler type");
+                        if kind != "command" && handler.get("command").is_none() {
+                            ensure!(nested.is_some(), "Expected a PreToolUse handler group");
+                            continue;
+                        }
+                        ensure!(kind == "command", "Ambiguous PreToolUse command type");
+                    }
+                    handler.get("command").and_then(Value::as_str)
+                        .context("Expected a PreToolUse command string")?
+                };
+                if is_rch_hook_command(command) {
+                    ensure!(!owned, "Multiple RCH PreToolUse commands. Select one registration before editing");
+                    ensure!(entry_is_bash_matcher(entry) || (nested.is_none() && matcher.is_none()),
+                        "RCH has a custom PreToolUse matcher. Review its scope before editing");
+                    owned = true;
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Plan and optionally publish one user-level Claude hook edit. A missing
+    /// desired command requests removal.
+    pub fn edit_claude(&self, desired: Option<&str>, dry_run: bool) -> Result<bool> {
+        let settings = self.claude_json()?;
+        self.apply_claude(settings, desired, dry_run)
+    }
+
+    fn apply_claude(&self, mut settings: Value, desired: Option<&str>, dry_run: bool) -> Result<bool> {
+        let changed = if let Some(command) = desired {
+            install_rch_hook_in_settings(&mut settings, serde_json::json!({"type":"command","command":command}))?
+        } else {
+            if let Some(command) = rch_pretooluse_hook_command(&settings) {
+                ensure!(plain_hook_program(&command).is_some(),
+                    "Customized RCH command. Review it before removing it manually");
+            }
+            uninstall_rch_hook_from_settings(&mut settings)
+        };
+        if changed {
+            self.publish(&serde_json::to_vec_pretty(&settings)?, dry_run)?;
+        }
+        Ok(changed)
+    }
 }
 
 fn hook_command_is_rch(hook: &Value) -> bool {
@@ -201,10 +471,19 @@ fn hook_command_is_rch(hook: &Value) -> bool {
 }
 
 fn plain_hook_program(command: &str) -> Option<String> {
+    if command.contains(['\n', '\r']) || command.contains(" #") || command.contains("\t#") {
+        return None;
+    }
     shell_words::split(command)
         .ok()
         .filter(|argv| argv.len() == 1)
         .and_then(|argv| argv.into_iter().next())
+}
+
+/// Only an unadorned executable can be replaced, removed or printed in status.
+#[must_use]
+pub fn is_plain_rch_hook_command(command: &str) -> bool {
+    is_plain_legacy_hook_command(command) || is_plain_lean_hook_command(command)
 }
 
 fn is_plain_lean_hook_command(command: &str) -> bool {
@@ -249,7 +528,7 @@ pub fn hook_command_needs_lean_upgrade(installed_command: &str, desired_command:
 }
 
 fn entry_is_bash_matcher(entry: &Value) -> bool {
-    entry.get("matcher").and_then(Value::as_str) == Some("Bash")
+    matches!(entry.get("matcher").and_then(Value::as_str), Some("Bash" | "^Bash$"))
 }
 
 fn entry_has_current_rch_hook(entry: &Value) -> bool {
@@ -391,17 +670,10 @@ pub fn install_rch_hook_in_settings(settings: &mut Value, rch_hook: Value) -> Re
 
     if let Some(entry) = entries
         .iter_mut()
-        .find(|entry| entry_is_bash_matcher(entry))
+        .find(|entry| entry_is_bash_matcher(entry) && entry.get("hooks").is_some())
     {
-        match entry.get_mut("hooks").and_then(Value::as_array_mut) {
-            Some(hooks) => hooks.push(rch_hook),
-            None => {
-                entry
-                    .as_object_mut()
-                    .context("Bash matcher entry must be an object")?
-                    .insert("hooks".to_string(), serde_json::json!([rch_hook]));
-            }
-        }
+        entry.get_mut("hooks").and_then(Value::as_array_mut)
+            .context("Expected an array of Bash handlers")?.push(rch_hook);
     } else {
         entries.push(serde_json::json!({"matcher": "Bash", "hooks": [rch_hook]}));
     }
@@ -421,19 +693,15 @@ pub fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
         let original_len = entries.len();
         entries.retain(|entry| !is_standalone_rch_hook_entry(entry));
         removed |= entries.len() != original_len;
-        for entry in entries.iter_mut() {
+        entries.retain_mut(|entry| {
+            let bash = entry_is_bash_matcher(entry);
             if let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) {
                 let original_len = hooks.len();
                 hooks.retain(|hook| !hook_command_is_rch(hook));
                 removed |= hooks.len() != original_len;
+                return !bash || original_len == 0 || !hooks.is_empty();
             }
-        }
-        entries.retain(|entry| {
-            !entry_is_bash_matcher(entry)
-                || entry
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|hooks| !hooks.is_empty())
+            true
         });
         entries.is_empty()
     } else {
@@ -452,7 +720,12 @@ pub fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
 /// `.UUID.tmp` orphan next to the real settings file that grows on every
 /// retry. We rely on `fs::rename` replacing the target atomically on
 /// success, so the temp file only exists transiently in the happy path.
-fn atomic_write(path: &PathBuf, content: &[u8]) -> Result<()> {
+fn atomic_write(
+    settings: &HookSettings<'_>,
+    content: &[u8],
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let path = settings.path;
     let parent = path.parent().context("Path has no parent directory")?;
     let temp_path = parent.join(format!(".{}.tmp", Uuid::new_v4()));
 
@@ -467,38 +740,62 @@ fn atomic_write(path: &PathBuf, content: &[u8]) -> Result<()> {
             }
         }
     }
+    let mut file = private_file(&temp_path)?;
     let mut guard = TempGuard(Some(temp_path.as_path()));
 
-    {
-        let mut file = fs::File::create(&temp_path)
-            .with_context(|| format!("Failed to create temp file {:?}", temp_path))?;
-        file.write_all(content)
-            .with_context(|| format!("Failed to write to temp file {:?}", temp_path))?;
-        file.sync_all().context("Failed to sync temp file")?;
+    file.write_all(content).context("Failed to stage agent settings")?;
+    if let Some((_, metadata)) = &settings.original {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let staged = file.metadata()?;
+            ensure!((metadata.uid(), metadata.gid()) == (staged.uid(), staged.gid()),
+                "Refusing to change agent settings ownership");
+        }
+        file.set_permissions(metadata.permissions())?;
     }
+    file.sync_all().context("Failed to sync staged agent settings")?;
+    drop(file);
 
-    fs::rename(&temp_path, path)
-        .with_context(|| format!("Failed to rename {:?} to {:?}", temp_path, path))?;
-    // Rename succeeded — temp_path no longer exists, so skip cleanup.
-    guard.0 = None;
+    validate()?;
+    if settings.original.is_some() {
+        fs::rename(&temp_path, path).context("Failed to replace agent settings")?;
+        guard.0 = None;
+    } else {
+        // A first install must not clobber a file created after the last read.
+        fs::hard_link(&temp_path, path).context("Could not publish new agent settings")?;
+    }
 
     Ok(())
 }
 
-/// Creates a backup of a file if it exists.
-fn create_backup(path: &PathBuf) -> Result<PathBuf> {
+fn private_file(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).context("Cannot create private agent settings file")
+}
+
+/// Never follow or overwrite an earlier backup, even within the same second.
+fn create_backup(path: &Path, original: &[u8]) -> Result<PathBuf> {
     let backup_name = format!(
-        "{}.bak.{}",
+        "{}.bak.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        chrono::Utc::now().format("%Y%m%d_%H%M%S")
+        chrono::Utc::now().format("%Y%m%d_%H%M%S"),
+        Uuid::new_v4()
     );
     let backup_path = path
         .parent()
         .map(|p| p.join(&backup_name))
         .unwrap_or_else(|| PathBuf::from(&backup_name));
 
-    fs::copy(path, &backup_path)
-        .with_context(|| format!("Failed to create backup at {:?}", backup_path))?;
+    let mut file = private_file(&backup_path)?;
+    file.write_all(original).context("Failed to back up agent settings")?;
+    file.sync_all().context("Failed to sync agent settings backup")?;
 
     debug!("Created backup: {:?}", backup_path);
     Ok(backup_path)
@@ -597,7 +894,7 @@ fn settings_has_upgradable_legacy_hook(settings: &Value) -> bool {
 }
 
 fn verify_and_install_claude_code_hook_at_path(
-    settings_path: &PathBuf,
+    settings_path: &Path,
     hook_command: &str,
 ) -> Result<HookResult> {
     if !settings_path.parent().is_some_and(Path::is_dir) {
@@ -605,22 +902,8 @@ fn verify_and_install_claude_code_hook_at_path(
         return Ok(HookResult::NotApplicable);
     }
 
-    // Read existing settings or create new
-    let mut settings: Value = if settings_path.exists() {
-        let content = fs::read_to_string(settings_path)?;
-        match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(
-                    "Existing settings.json is malformed: {}, creating fresh settings",
-                    e
-                );
-                serde_json::json!({})
-            }
-        }
-    } else {
-        serde_json::json!({})
-    };
+    let file = HookSettings::read(settings_path)?;
+    let settings = file.claude_json()?;
 
     let had_hook = rch_pretooluse_hook_command(&settings).is_some();
     if had_hook
@@ -631,33 +914,9 @@ fn verify_and_install_claude_code_hook_at_path(
         return Ok(HookResult::AlreadyInstalled);
     }
 
-    // Preserve the daemon's existing recovery behavior for a malformed hook array.
-    if !had_hook
-        && let Some(pre_tool_use) = settings
-            .get_mut("hooks")
-            .and_then(|hooks| hooks.get_mut("PreToolUse"))
-        && !pre_tool_use.is_array()
-    {
-        *pre_tool_use = serde_json::json!([]);
-    }
-    if !install_rch_hook_in_settings(
-        &mut settings,
-        serde_json::json!({"type": "command", "command": hook_command}),
-    )? {
+    if !file.apply_claude(settings, Some(hook_command), false)? {
         return Ok(HookResult::AlreadyInstalled);
     }
-
-    // Create backup if file exists
-    if settings_path.exists()
-        && let Err(e) = create_backup(settings_path)
-    {
-        warn!("Could not create backup: {}", e);
-        // Continue anyway - the backup is nice to have but not critical
-    }
-
-    // Write settings atomically
-    let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(settings_path, content.as_bytes())?;
 
     info!("Installed RCH hook in Claude Code settings");
     Ok(HookResult::Installed)
@@ -1032,11 +1291,10 @@ mod tests {
     }
 
     #[test]
-    fn daemon_leaves_custom_pinned_and_non_bash_hooks_byte_for_byte_unchanged() {
+    fn daemon_leaves_custom_and_pinned_hooks_byte_for_byte_unchanged() {
         for entry in [
             json!({"matcher": "Bash", "hooks": [{"command": "rch --quiet"}]}),
             json!({"matcher": "Bash", "hooks": [{"command": "/pinned/rch-hook"}]}),
-            json!({"matcher": "Edit", "hooks": [{"command": "rch"}]}),
             json!({"command": "rch --quiet", "timeout": 7}),
             json!("rch --quiet"),
         ] {
@@ -1054,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_hook_upgrade_retains_missing_directory_policy_and_repairs_malformed_array() {
+    fn daemon_hook_retains_missing_directory_and_refuses_ambiguous_settings() {
         let directory = TempDir::new().unwrap();
         let absent = directory.path().join("absent/settings.json");
         assert_eq!(
@@ -1063,17 +1321,31 @@ mod tests {
         );
         assert!(!absent.parent().unwrap().exists());
         let path = directory.path().join("settings.json");
-        fs::write(&path, r#"{"theme":"dark","hooks":{"PreToolUse":false}}"#).unwrap();
-        assert_eq!(
-            verify_and_install_claude_code_hook_at_path(&path, "/new/rch-hook").unwrap(),
-            HookResult::Installed
-        );
-        let settings: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert_eq!(settings["theme"], "dark");
-        assert_eq!(
-            rch_pretooluse_hook_command(&settings).as_deref(),
-            Some("/new/rch-hook")
-        );
+        for text in [
+            "",
+            "[]",
+            r#"{"theme":"dark","hooks":{"PreToolUse":false}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":null}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Edit","hooks":[{"command":"rch"}]}]}}"#,
+            r#"{"hooks":{"PreToolUse":["rch","rch-hook"]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":1}]}]}}"#,
+            r#"{"permissions":[{"deny":"PRIVATE","d\u0065ny":"other"}]}"#,
+            r#"{"broken":"PRIVATE"#,
+        ] {
+            fs::write(&path, text).unwrap();
+            let original = fs::metadata(&path).unwrap();
+            let file = HookSettings::read(&path).unwrap();
+            for dry in [true, false] {
+                for desired in [None, Some("/new/rch-hook")] {
+                    let err = file.edit_claude(desired, dry).unwrap_err();
+                    assert!(!format!("{err:#}").contains("PRIVATE"));
+                }
+            }
+            assert!(verify_and_install_claude_code_hook_at_path(&path, "/new/rch-hook").is_err());
+            assert_eq!(fs::read(&path).unwrap(), text.as_bytes());
+            assert!(same_file(&original, &fs::metadata(&path).unwrap()));
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]
@@ -1349,7 +1621,7 @@ mod tests {
         }
 
         #[test]
-        fn test_verify_and_install_coerces_pre_tool_use_to_array() {
+        fn test_verify_and_install_rejects_non_array_without_overwriting_policy() {
             let _guard = env_guard();
 
             let tmp = TempDir::new().unwrap();
@@ -1371,23 +1643,9 @@ mod tests {
             )
             .unwrap();
 
-            let result = verify_and_install_claude_code_hook().unwrap();
-            assert_eq!(result, HookResult::Installed);
-
-            let settings_str = fs::read_to_string(&settings_path).unwrap();
-            let settings: Value = serde_json::from_str(&settings_str).unwrap();
-            assert!(
-                settings
-                    .get("hooks")
-                    .and_then(|h| h.get("PreToolUse"))
-                    .and_then(|v| v.as_array())
-                    .is_some(),
-                "PreToolUse should be coerced to an array"
-            );
-            assert!(
-                settings_has_rch_hook(&settings),
-                "Installed settings should contain rch hook"
-            );
+            let original = fs::read(&settings_path).unwrap();
+            assert!(verify_and_install_claude_code_hook_at_path(&settings_path, "rch").is_err());
+            assert_eq!(fs::read(&settings_path).unwrap(), original);
         }
     }
 
@@ -1400,7 +1658,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let file_path = temp_dir.path().join("test.json");
 
-        atomic_write(&file_path, b"test content").unwrap();
+        HookSettings::read(&file_path).unwrap().publish(b"test content", false).unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "test content");
@@ -1412,7 +1670,7 @@ mod tests {
         let file_path = temp_dir.path().join("existing.json");
 
         fs::write(&file_path, "old content").unwrap();
-        atomic_write(&file_path, b"new content").unwrap();
+        HookSettings::read(&file_path).unwrap().publish(b"new content", false).unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "new content");
@@ -1425,7 +1683,7 @@ mod tests {
         fs::create_dir_all(&nested_dir).unwrap();
         let file_path = nested_dir.join("test.json");
 
-        atomic_write(&file_path, b"nested content").unwrap();
+        HookSettings::read(&file_path).unwrap().publish(b"nested content", false).unwrap();
 
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "nested content");
@@ -1442,7 +1700,7 @@ mod tests {
 
         fs::write(&file_path, "original content").unwrap();
 
-        let backup_path = create_backup(&file_path).unwrap();
+        let backup_path = create_backup(&file_path, &fs::read(&file_path).unwrap()).unwrap();
 
         assert!(backup_path.exists());
         let backup_content = fs::read_to_string(&backup_path).unwrap();
@@ -1455,7 +1713,7 @@ mod tests {
         let file_path = temp_dir.path().join("original.json");
 
         fs::write(&file_path, "original content").unwrap();
-        let _ = create_backup(&file_path).unwrap();
+        let _ = create_backup(&file_path, &fs::read(&file_path).unwrap()).unwrap();
 
         // Original should still exist
         assert!(file_path.exists());
@@ -1469,7 +1727,7 @@ mod tests {
         let file_path = temp_dir.path().join("settings.json");
 
         fs::write(&file_path, "content").unwrap();
-        let backup_path = create_backup(&file_path).unwrap();
+        let backup_path = create_backup(&file_path, &fs::read(&file_path).unwrap()).unwrap();
 
         let backup_name = backup_path.file_name().unwrap().to_str().unwrap();
         assert!(backup_name.starts_with("settings.json.bak."));
@@ -1729,7 +1987,7 @@ mod tests {
         if !settings_has_rch_hook(&settings) {
             let modified = add_rch_hook_to_settings(settings).unwrap();
             let content = serde_json::to_string_pretty(&modified).unwrap();
-            atomic_write(&env.settings_path(), content.as_bytes()).unwrap();
+            HookSettings::read(&env.settings_path()).unwrap().publish(content.as_bytes(), false).unwrap();
         }
 
         // Verify
@@ -1797,7 +2055,7 @@ mod tests {
         let settings: Value = serde_json::from_str(&content).unwrap();
         let modified = add_rch_hook_to_settings(settings).unwrap();
         let content = serde_json::to_string_pretty(&modified).unwrap();
-        atomic_write(&env.settings_path(), content.as_bytes()).unwrap();
+        HookSettings::read(&env.settings_path()).unwrap().publish(content.as_bytes(), false).unwrap();
 
         // Verify all other settings preserved
         let final_settings = env.read_settings();

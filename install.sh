@@ -2416,109 +2416,15 @@ configure_claude_hook() {
 
     local settings_path
     settings_path=$(get_claude_code_settings_path)
-    local settings_dir
-    settings_dir=$(dirname "$settings_path")
-
-    mkdir -p "$settings_dir"
-
-    local hook_path="$INSTALL_DIR/$HOOK_BIN"
-    if [[ -x "$INSTALL_DIR/$HOOK_FRONTEND_BIN" ]]; then
-        hook_path="$INSTALL_DIR/$HOOK_FRONTEND_BIN"
-        # The native merger shares this settings-path selection and understands
-        # both entry points, quoting, and other tools' hook settings.
-        "$INSTALL_DIR/$HOOK_BIN" --json --no-self-healing hook install || return 1
-        success "Claude Code hook configured at $settings_path"
-        return 0
+    local cli="$INSTALL_DIR/$HOOK_BIN"
+    # Use one settings editor whether or not jq or the lean frontend is present.
+    # Older binaries reject --dry-run before entering their unsafe write path.
+    if [[ ! -x "$cli" ]] || ! "$cli" --json --no-self-healing hook install --dry-run; then
+        warn "Claude hook setup skipped. Check settings and use an rch version supporting 'hook install --dry-run'."
+        return 1
     fi
-
-    if command_exists jq; then
-        configure_hook_with_jq "$settings_path" "$hook_path"
-    else
-        configure_hook_manual "$settings_path" "$hook_path"
-    fi
-}
-
-configure_hook_with_jq() {
-    local settings_path="$1"
-    local hook_path="$2"
-
-    local hook_config
-    hook_config=$(cat << EOF
-{
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "$hook_path"
-          }
-        ]
-      }
-    ]
-  }
-}
-EOF
-)
-
-    if [[ -f "$settings_path" ]]; then
-        local existing
-        existing=$(cat "$settings_path")
-
-        # Validate existing JSON; if empty or invalid, treat as new file
-        if [[ -z "$existing" ]] || ! echo "$existing" | jq -e '.' &>/dev/null; then
-            warn "Existing settings file is empty or invalid, creating fresh config"
-            echo "$hook_config" | jq '.' > "$settings_path"
-            success "Claude Code hook configured at $settings_path"
-            return
-        fi
-
-        if echo "$existing" | jq -e '.hooks.PreToolUse' &>/dev/null; then
-            # Check if rch hook already exists (look for rch in any command field)
-            if echo "$existing" | jq -e '.hooks.PreToolUse[] | select(.hooks[]? | .command? | contains("rch"))' &>/dev/null; then
-                info "RCH hook already configured"
-                return
-            fi
-
-            local new_hook='{"matcher": "Bash", "hooks": [{"type": "command", "command": "'"$hook_path"'"}]}'
-            echo "$existing" | jq ".hooks.PreToolUse += [$new_hook]" > "$settings_path"
-        else
-            # Use * for deep merge to preserve other hooks (e.g., PostToolUse)
-            echo "$existing" | jq ". * $hook_config" > "$settings_path"
-        fi
-    else
-        echo "$hook_config" | jq '.' > "$settings_path"
-    fi
-
+    "$cli" --json --no-self-healing hook install || return 1
     success "Claude Code hook configured at $settings_path"
-}
-
-configure_hook_manual() {
-    local settings_path="$1"
-    local hook_path="$2"
-
-    warn "jq not found - manual hook configuration required"
-
-    echo ""
-    echo -e "${BOLD}Add this to your Claude Code settings ($settings_path):${NC}"
-    echo ""
-    echo '{'
-    echo '  "hooks": {'
-    echo '    "PreToolUse": ['
-    echo '      {'
-    echo '        "matcher": "Bash",'
-    echo '        "hooks": ['
-    echo '          {'
-    echo '            "type": "command",'
-    echo "            \"command\": \"$hook_path\""
-    echo '          }'
-    echo '        ]'
-    echo '      }'
-    echo '    ]'
-    echo '  }'
-    echo '}'
-    echo ""
 }
 
 # ============================================================================

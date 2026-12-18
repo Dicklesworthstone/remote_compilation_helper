@@ -1934,7 +1934,11 @@ impl ConfigAction {
 #[derive(Subcommand)]
 enum HookAction {
     /// Install the Claude Code hook
-    Install,
+    Install {
+        /// Validate settings and preview the edit without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Uninstall the hook
     Uninstall {
         /// Skip confirmation prompt
@@ -1951,7 +1955,7 @@ impl HookAction {
     /// Return the subcommand name as a string for error messages.
     fn as_str(&self) -> &'static str {
         match self {
-            HookAction::Install => "install",
+            HookAction::Install { .. } => "install",
             HookAction::Uninstall { .. } => "uninstall",
             HookAction::Test => "test",
             HookAction::Status => "status",
@@ -3614,7 +3618,7 @@ fn schema_json_for_command(command: &Option<Commands>) -> Result<String> {
                 serde_json::to_string_pretty(&schema)?
             }
             Some(Commands::Hook { action }) => match action {
-                HookAction::Install | HookAction::Uninstall { .. } | HookAction::Status => {
+                HookAction::Install { .. } | HookAction::Uninstall { .. } | HookAction::Status => {
                     let schema = SchemaSettings::draft07()
                         .into_generator()
                         .into_root_schema_for::<HookActionResponse>();
@@ -7720,8 +7724,8 @@ fn ctx_worker_ids(workers: &[rch_common::WorkerConfig]) -> String {
 
 async fn handle_hook(action: HookAction, ctx: &OutputContext) -> Result<()> {
     match action {
-        HookAction::Install => {
-            commands::hook_install(ctx)?;
+        HookAction::Install { dry_run } => {
+            commands::hook_install(ctx, dry_run)?;
         }
         HookAction::Uninstall { yes } => {
             commands::hook_uninstall(yes, ctx)?;
@@ -12034,7 +12038,7 @@ mod tests {
         let cli = Cli::try_parse_from(["rch", "hook", "install"]).unwrap();
         match cli.command {
             Some(Commands::Hook {
-                action: HookAction::Install,
+                action: HookAction::Install { dry_run: false },
             }) => {}
             _ => fail_expected("Expected hook install command"),
         }

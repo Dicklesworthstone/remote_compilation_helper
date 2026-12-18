@@ -142,7 +142,7 @@ pub async fn init_wizard(yes: bool, skip_test: bool, ctx: &OutputContext) -> Res
 
     // Step 8: Install hook
     println!("{}", style.highlight("Step 8/8: Install Claude Code hook"));
-    hook::hook_install(ctx)?;
+    hook::hook_install(ctx, false)?;
     println!();
 
     // Optional: Test compilation
@@ -233,7 +233,7 @@ async fn unattended_setup(skip_test: bool) -> Result<InitResult> {
     super::send_daemon_command("GET /health\n")
         .await
         .map_err(|error| ApiError::new(ErrorCode::InternalDaemonSocket, error.to_string()))?;
-    record(hook::hook_install(ctx))?;
+    record(hook::hook_install(ctx, false))?;
     if !skip_test {
         record(hook::hook_test(ctx).await)?;
     }

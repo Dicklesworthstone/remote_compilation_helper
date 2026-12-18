@@ -111,6 +111,7 @@ openssh = "0.11.6"
 
 # Configuration
 toml = "1.1.6"
+toml_edit = "=0.25.15"
 directories = "6.0"
 dirs = "7.0.0"
 

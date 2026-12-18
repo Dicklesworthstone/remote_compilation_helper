@@ -4122,19 +4122,7 @@ pub fn run_quick_check() -> QuickCheckResult {
     };
 
     // Check hook
-    let hook_installed = {
-        let settings_path = rch_common::hooks::claude_code_settings_path()
-            .unwrap_or_else(|| PathBuf::from("/tmp/.claude/settings.json"));
-        if settings_path.exists() {
-            read_config_capped(&settings_path)
-                .ok()
-                .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
-                .map(|settings| rch_common::hooks::rch_pretooluse_hook_command(&settings).is_some())
-                .unwrap_or(false)
-        } else {
-            false
-        }
-    };
+    let hook_installed = rch_common::hooks::installed_rch_hook_command().is_some();
 
     // Collect warnings
     let mut warnings = Vec::new();
@@ -6230,8 +6218,8 @@ fn check_claude_code_hook() -> CheckResult {
         };
     }
 
-    match read_config_capped(&settings_path) {
-        Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+    match rch_common::hooks::HookSettings::read(&settings_path) {
+        Ok(file) => match file.claude_json() {
             Ok(settings) => {
                 let has_hook = rch_common::hooks::rch_pretooluse_hook_command(&settings).is_some();
 

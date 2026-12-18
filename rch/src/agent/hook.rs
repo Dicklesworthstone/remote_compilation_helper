@@ -5,9 +5,10 @@
 use super::types::AgentKind;
 use crate::error::HookError;
 use crate::state::primitives::{IdempotentResult, atomic_write, create_backup};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rch_common::hooks::{
-    hook_command_needs_lean_upgrade, is_rch_hook_command, preferred_hook_command,
+    HookSettings, hook_command_needs_lean_upgrade, is_plain_rch_hook_command, is_rch_hook_command,
+    preferred_hook_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +20,10 @@ use std::path::PathBuf;
 pub enum HookStatus {
     /// Hook is installed and configured correctly.
     Installed,
+    /// A user registration exists. Host discovery and trust are unverified.
+    Configured,
+    /// Hook execution is explicitly disabled by user settings.
+    Disabled,
     /// Hook is installed but outdated or misconfigured.
     NeedsUpdate,
     /// Hook is not installed.
@@ -31,6 +36,8 @@ impl std::fmt::Display for HookStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HookStatus::Installed => write!(f, "Installed"),
+            HookStatus::Configured => write!(f, "Configured (trust unverified)"),
+            HookStatus::Disabled => write!(f, "Disabled"),
             HookStatus::NeedsUpdate => write!(f, "Needs update"),
             HookStatus::NotInstalled => write!(f, "Not installed"),
             HookStatus::NotSupported => write!(f, "Not supported"),
@@ -133,6 +140,20 @@ pub fn uninstall_hook(kind: AgentKind, dry_run: bool) -> Result<IdempotentResult
 
 // === Claude Code Hook ===
 
+fn edit_result(changed: bool, dry_run: bool, install: bool) -> IdempotentResult {
+    if !changed {
+        IdempotentResult::Unchanged
+    } else if dry_run {
+        IdempotentResult::WouldChange(if install {
+            "Would install or update the RCH hook".to_owned()
+        } else {
+            "Would remove the RCH hook".to_owned()
+        })
+    } else {
+        IdempotentResult::Changed
+    }
+}
+
 fn claude_code_settings_path() -> Option<PathBuf> {
     rch_common::hooks::claude_code_settings_path()
 }
@@ -146,8 +167,7 @@ fn check_claude_code_hook() -> Result<HookStatus> {
 }
 
 fn installed_claude_code_hook_command_at_path(settings_path: &std::path::Path) -> Option<String> {
-    let content = std::fs::read_to_string(settings_path).ok()?;
-    let settings: Value = serde_json::from_str(&content).ok()?;
+    let settings = HookSettings::read(settings_path).ok()?.claude_json().ok()?;
     rch_common::hooks::rch_pretooluse_hook_command(&settings)
 }
 
@@ -161,14 +181,7 @@ fn check_claude_code_hook_at_path_with_preferred(
     settings_path: &std::path::Path,
     desired_command: &str,
 ) -> Result<HookStatus> {
-    if !settings_path.exists() {
-        return Ok(HookStatus::NotInstalled);
-    }
-
-    let content =
-        std::fs::read_to_string(settings_path).context("Failed to read Claude Code settings")?;
-
-    let settings: Value = match serde_json::from_str(&content) {
+    let settings = match HookSettings::read(settings_path)?.claude_json() {
         Ok(settings) => settings,
         Err(_) => {
             // Malformed JSON should not crash status checks. Treat as misconfigured.
@@ -197,9 +210,8 @@ fn check_claude_code_hook_at_path_with_preferred(
             }
             // Also check obsolete format for backwards compatibility detection:
             // { "command": "rch", "description": "..." }
-            if let Some(cmd) = hook.get("command").and_then(|c| c.as_str())
-                && is_rch_hook_command(cmd)
-                && hook.get("matcher").is_none()
+            if hook.as_str().or_else(|| hook.get("command").and_then(Value::as_str))
+                .is_some_and(is_rch_hook_command)
             {
                 // Obsolete format detected - needs update
                 return Ok(HookStatus::NeedsUpdate);
@@ -233,70 +245,16 @@ fn install_claude_code_hook_at_path(
         ));
     }
 
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would add RCH hook to {}",
-            settings_path.display()
-        )));
-    }
-
-    // Read existing settings or create new
-    let mut settings: Value = if settings_path.exists() {
-        let content = std::fs::read_to_string(settings_path)?;
-        serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({}))
-    } else {
-        serde_json::json!({})
-    };
-
-    if !crate::commands::hook::install_rch_hook_in_settings(
-        &mut settings,
-        serde_json::json!({"type": "command", "command": preferred_hook_command()}),
-    )? {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    // Create backup
-    if settings_path.exists() {
-        create_backup(settings_path)?;
-    }
-
-    // Write settings atomically
-    let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(settings_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    let file = HookSettings::read(settings_path)?;
+    Ok(edit_result(file.edit_claude(Some(&preferred_hook_command()), dry_run)?, dry_run, true))
 }
 
 fn uninstall_claude_code_hook(dry_run: bool) -> Result<IdempotentResult> {
     let settings_path = claude_code_settings_path()
         .ok_or_else(|| anyhow::anyhow!("Could not determine home directory"))?;
 
-    if !settings_path.exists() {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    if dry_run {
-        return Ok(IdempotentResult::WouldChange(format!(
-            "Would remove RCH hook from {}",
-            settings_path.display()
-        )));
-    }
-
-    let content = std::fs::read_to_string(&settings_path)?;
-    let mut settings: Value = serde_json::from_str(&content)?;
-
-    if !crate::commands::hook::uninstall_rch_hook_from_settings(&mut settings) {
-        return Ok(IdempotentResult::Unchanged);
-    }
-
-    // Create backup
-    create_backup(&settings_path)?;
-
-    // Write settings atomically
-    let content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(&settings_path, content.as_bytes())?;
-
-    Ok(IdempotentResult::Changed)
+    let file = HookSettings::read(&settings_path)?;
+    Ok(edit_result(file.edit_claude(None, dry_run)?, dry_run, false))
 }
 
 // === Gemini CLI Hook ===
@@ -1780,26 +1738,19 @@ mod tests {
 
     /// When settings.json has malformed JSON, silently replace with valid JSON.
     #[test]
-    fn test_install_hook_at_path_malformed_json_recovers() {
-        eprintln!("TEST START: test_install_hook_at_path_malformed_json_recovers");
+    fn malformed_settings_refuse_install_and_preserve_original_bytes() {
         let test_env = TestEnv::new();
 
         // Setup: settings.json with invalid JSON
         test_env.create_claude_dir();
         std::fs::write(test_env.settings_path(), "{ invalid json }").unwrap();
 
-        // Action: install hook
-        let result = install_claude_code_hook_at_path(&test_env.settings_path(), false);
-        eprintln!("  Result: {:?}", result);
-
-        // The current implementation silently replaces invalid JSON with {}
-        // This is reasonable behavior - verify it doesn't crash and file ends up valid
-        assert!(result.is_ok(), "Should not error on malformed JSON");
-        let content = std::fs::read_to_string(test_env.settings_path()).unwrap();
-        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&content);
-        assert!(parsed.is_ok(), "File should be valid JSON after install");
-
-        eprintln!("TEST PASS: test_install_hook_at_path_malformed_json_recovers");
+        // A syntactically valid replacement used to pass even if the user's
+        // entire policy vanished. Both preview and apply must refuse it.
+        for dry in [true, false] {
+            assert!(install_claude_code_hook_at_path(&test_env.settings_path(), dry).is_err());
+            assert_eq!(std::fs::read(test_env.settings_path()).unwrap(), b"{ invalid json }");
+        }
     }
 
     /// Dry run should return WouldChange without modifying anything.

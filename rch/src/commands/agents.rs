@@ -35,7 +35,7 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
     for kind in &agents_to_show {
         let detected_info = detected.iter().find(|a| a.kind == *kind);
         let is_detected = detected_info.is_some();
-        let hook_status = check_hook_status(*kind).unwrap_or(HookStatus::NotSupported);
+        let hook_status = check_hook_status(*kind).unwrap_or(HookStatus::NeedsUpdate);
 
         let info = serde_json::json!({
             "name": kind.name(),
@@ -76,12 +76,13 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
     for kind in &agents_to_show {
         let detected_info = detected.iter().find(|a| a.kind == *kind);
         let is_detected = detected_info.is_some();
-        let hook_status = check_hook_status(*kind).unwrap_or(HookStatus::NotSupported);
+        let hook_status = check_hook_status(*kind).unwrap_or(HookStatus::NeedsUpdate);
 
         let status_indicator = if is_detected {
             match hook_status {
                 HookStatus::Installed => StatusIndicator::Success,
-                HookStatus::NeedsUpdate => StatusIndicator::Warning,
+                HookStatus::NeedsUpdate | HookStatus::Disabled => StatusIndicator::Warning,
+                HookStatus::Configured => StatusIndicator::Pending,
                 HookStatus::NotInstalled => StatusIndicator::Info,
                 HookStatus::NotSupported => StatusIndicator::Pending,
             }
@@ -120,7 +121,10 @@ pub fn agents_list(all: bool, ctx: &OutputContext) -> Result<()> {
             style.muted("Hook:"),
             match hook_status {
                 HookStatus::Installed => style.success(&hook_status.to_string()),
-                HookStatus::NeedsUpdate => style.warning(&hook_status.to_string()),
+                HookStatus::NeedsUpdate | HookStatus::Disabled => {
+                    style.warning(&hook_status.to_string())
+                }
+                HookStatus::Configured => style.value(&hook_status.to_string()),
                 HookStatus::NotInstalled => style.value(&hook_status.to_string()),
                 HookStatus::NotSupported => style.muted(&hook_status.to_string()),
             }
@@ -148,7 +152,7 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
         })?;
 
         let detected = detect_single_agent(kind)?;
-        let hook_status = check_hook_status(kind).unwrap_or(HookStatus::NotSupported);
+        let hook_status = check_hook_status(kind).unwrap_or(HookStatus::NeedsUpdate);
 
         let info = serde_json::json!({
             "name": kind.name(),
@@ -204,7 +208,10 @@ pub fn agents_status(agent: Option<String>, ctx: &OutputContext) -> Result<()> {
             style.key("Hook Status:"),
             match hook_status {
                 HookStatus::Installed => style.success(&hook_status.to_string()),
-                HookStatus::NeedsUpdate => style.warning(&hook_status.to_string()),
+                HookStatus::NeedsUpdate | HookStatus::Disabled => {
+                    style.warning(&hook_status.to_string())
+                }
+                HookStatus::Configured => style.value(&hook_status.to_string()),
                 HookStatus::NotInstalled => style.value(&hook_status.to_string()),
                 HookStatus::NotSupported => style.muted(&hook_status.to_string()),
             }

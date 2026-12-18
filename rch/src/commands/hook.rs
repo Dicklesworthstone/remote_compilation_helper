@@ -4,11 +4,9 @@
 //! the RCH hook for AI coding agents like Claude Code.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
-use rch_common::hooks::claude_code_settings_path;
-pub(crate) use rch_common::hooks::{
-    install_rch_hook_in_settings, uninstall_rch_hook_from_settings,
-};
+use rch_common::hooks::{HookSettings, claude_code_settings_path};
+#[cfg(test)]
+use rch_common::hooks::{install_rch_hook_in_settings, uninstall_rch_hook_from_settings};
 use rch_common::{ApiError, ApiResponse, ErrorCode};
 #[cfg(test)]
 use serde_json::Value;
@@ -19,7 +17,6 @@ use tokio::process::Command;
 #[cfg(test)]
 use crate::agent::is_rch_hook_command;
 use crate::agent::{preferred_hook_command, preferred_hook_executable};
-use crate::state::primitives::atomic_write;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 
@@ -51,97 +48,37 @@ fn is_standalone_rch_hook_entry(entry: &Value) -> bool {
 ///
 /// This function is idempotent and safe - it merges the rch hook with existing
 /// hooks rather than replacing them. It also creates a backup before modifying.
-pub fn hook_install(ctx: &OutputContext) -> Result<()> {
+pub fn hook_install(ctx: &OutputContext, dry_run: bool) -> Result<()> {
     let style = ctx.theme();
 
     let settings_path = claude_code_settings_path().context("Could not find home directory")?;
-    let claude_config_dir = settings_path
-        .parent()
-        .context("Settings path has no parent")?;
-
-    if !ctx.is_json() {
-        println!("Installing RCH hook for Claude Code...\n");
-    }
-
     let hook_command = preferred_hook_command();
-
-    // Create or update settings.json
-    let settings_existed = settings_path.exists();
-    let mut settings: serde_json::Value = if settings_existed {
-        let content = std::fs::read_to_string(&settings_path)?;
-        serde_json::from_str(&content).unwrap_or(serde_json::json!({}))
-    } else {
-        std::fs::create_dir_all(claude_config_dir)?;
-        serde_json::json!({})
+    let changed = HookSettings::read(&settings_path)?.edit_claude(Some(&hook_command), dry_run)?;
+    let message = match (changed, dry_run) {
+        (false, _) => "Hook already installed",
+        (true, true) => "Would install hook",
+        (true, false) => "Hook installed successfully",
     };
 
-    let rch_hook = serde_json::json!({"type": "command", "command": hook_command});
-
-    if !install_rch_hook_in_settings(&mut settings, rch_hook)? {
-        // Already installed - return early without modifying the file
-        if ctx.is_json() {
-            let _ = ctx.json(&ApiResponse::ok(
-                "hook install",
-                HookActionResponse {
-                    action: "install".to_string(),
-                    success: true,
-                    settings_path: settings_path.display().to_string(),
-                    message: Some("Hook already installed".to_string()),
-                },
-            ));
-        } else {
-            println!(
-                "{} RCH hook already installed in {}",
-                StatusIndicator::Success.display(style),
-                style.highlight(&settings_path.display().to_string())
-            );
-        }
-        return Ok(());
-    }
-
-    // Create backup before modifying (if file exists)
-    if settings_existed {
-        let backup_path = claude_config_dir.join(format!(
-            "settings.json.bak.{}",
-            Utc::now().format("%Y%m%d%H%M%S")
-        ));
-        if let Err(e) = std::fs::copy(&settings_path, &backup_path) {
-            if !ctx.is_json() {
-                println!(
-                    "  {} Could not create backup: {}",
-                    StatusIndicator::Warning.display(style),
-                    e
-                );
-            }
-        } else if !ctx.is_json() {
-            println!(
-                "  {} Backup created: {}",
-                StatusIndicator::Info.display(style),
-                backup_path.display()
-            );
-        }
-    }
-
-    // Write back to file
-    let new_content = serde_json::to_string_pretty(&settings)?;
-    atomic_write(&settings_path, new_content.as_bytes())?;
-
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
+        ctx.json(&ApiResponse::ok(
             "hook install",
             HookActionResponse {
                 action: "install".to_string(),
                 success: true,
                 settings_path: settings_path.display().to_string(),
-                message: Some("Hook installed successfully".to_string()),
+                message: Some(message.to_string()),
             },
-        ));
+        ))?;
     } else {
         println!(
-            "{} Hook installed in {}",
+            "{} {message} in {}",
             StatusIndicator::Success.display(style),
             style.highlight(&settings_path.display().to_string())
         );
+        if dry_run || !changed {
+            return Ok(());
+        }
         println!(
             "  {} Claude Code will now use RCH for Bash commands.",
             StatusIndicator::Info.display(style)
@@ -167,11 +104,9 @@ pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
     let style = ctx.theme();
 
     let settings_path = claude_code_settings_path().context("Could not find home directory")?;
-    let claude_config_dir = settings_path
-        .parent()
-        .context("Settings path has no parent")?;
+    let file = HookSettings::read(&settings_path)?;
 
-    if !settings_path.exists() {
+    if file.contents().is_none() {
         if ctx.is_json() {
             let _ = ctx.json(&ApiResponse::<()>::err(
                 "hook uninstall",
@@ -210,31 +145,7 @@ pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
         }
     }
 
-    let content = std::fs::read_to_string(&settings_path)?;
-    let mut settings: serde_json::Value = serde_json::from_str(&content)?;
-
-    // SAFE REMOVAL: Only remove rch hook, preserve other hooks (like dcg)
-    let removed = uninstall_rch_hook_from_settings(&mut settings);
-
-    if removed {
-        // Create backup before modifying.
-        let backup_path = claude_config_dir.join(format!(
-            "settings.json.bak.{}",
-            Utc::now().format("%Y%m%d%H%M%S")
-        ));
-        if let Err(e) = std::fs::copy(&settings_path, &backup_path)
-            && !ctx.is_json()
-        {
-            println!(
-                "  {} Could not create backup: {}",
-                StatusIndicator::Warning.display(style),
-                e
-            );
-        }
-
-        let new_content = serde_json::to_string_pretty(&settings)?;
-        atomic_write(&settings_path, new_content.as_bytes())?;
-
+    if file.edit_claude(None, false)? {
         if ctx.is_json() {
             let _ = ctx.json(&ApiResponse::ok(
                 "hook uninstall",
@@ -298,8 +209,9 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
 
     let mut statuses = Vec::new();
     for kind in &supported_agents {
-        let status = check_hook_status(*kind).unwrap_or(HookStatus::NotSupported);
-        let command = installed_hook_command(*kind);
+        let status = check_hook_status(*kind).unwrap_or(HookStatus::NeedsUpdate);
+        let command = installed_hook_command(*kind)
+            .filter(|cmd| rch_common::hooks::is_plain_rch_hook_command(cmd));
         let executable = command.as_deref().map(hook_command_executable_kind);
         let upgrade_available = command
             .as_deref()
@@ -307,13 +219,15 @@ pub fn hook_status(ctx: &OutputContext) -> Result<()> {
         if !ctx.is_json() {
             let indicator = match status {
                 HookStatus::Installed => StatusIndicator::Success,
-                HookStatus::NeedsUpdate => StatusIndicator::Warning,
+                HookStatus::NeedsUpdate | HookStatus::Disabled => StatusIndicator::Warning,
+                HookStatus::Configured => StatusIndicator::Pending,
                 HookStatus::NotInstalled => StatusIndicator::Info,
                 HookStatus::NotSupported => StatusIndicator::Pending,
             };
             let detail = match (executable, command.as_deref(), upgrade_available) {
                 (Some(exec_kind), Some(cmd), true) => format!(
-                    " (legacy {exec_kind}: {cmd}; run 'rch hook install' to upgrade to {preferred_kind})"
+                    " (legacy {exec_kind}: {cmd}, run 'rch agents install-hook {}' to upgrade to {preferred_kind})",
+                    kind.id()
                 ),
                 (Some(exec_kind), Some(cmd), false) => format!(" ({exec_kind}: {cmd})"),
                 _ => String::new(),
