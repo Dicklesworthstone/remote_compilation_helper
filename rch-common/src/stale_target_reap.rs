@@ -990,7 +990,9 @@ fn ttl_collect_gate(idle_minutes: u64, trigger: &str) -> String {
 /// in the sweep's one discovery list (`$__all`) whose basename matches one of
 /// the globs. The globs are the same `find -name` patterns the passes used to
 /// walk the tree with, matched by `case`, so selection cannot drift from
-/// discovery.
+/// discovery. With an empty destination, return success on the first path
+/// in scope, before filtering by class. This includes the shared temp base
+/// for every root, just like both eviction passes.
 const SELECT_CANDIDATES: &str = "__gc_select() { \
     __sel_out=$1; shift; \
     while IFS= read -r __sel_d; do \
@@ -1000,11 +1002,14 @@ const SELECT_CANDIDATES: &str = "__gc_select() { \
              case \"$__sel_d\" in \"$__tmpscan\"|\"$__tmpscan\"/*) ;; *) continue;; esac;; \
         esac; \
       fi; \
+      if [ -z \"$__sel_out\" ]; then return 0; fi; \
       __sel_b=${__sel_d##*/}; \
       for __sel_p in \"$@\"; do \
-        case \"$__sel_b\" in $__sel_p) printf '%s\\n' \"$__sel_d\" >> \"$__sel_out\"; break;; esac; \
+        case \"$__sel_b\" in $__sel_p) \
+          printf '%s\\n' \"$__sel_d\" >> \"$__sel_out\" || __gc_discovery_failed; break;; esac; \
       done; \
-    done < \"$__all\"; \
+    done < \"$__all\" || __gc_discovery_failed; \
+    [ -n \"$__sel_out\" ]; \
   }; ";
 
 /// `-name` alternatives for one `find`, in the order given.
@@ -1071,10 +1076,11 @@ __gc_walk() {
   fi
 }; "#;
 
-// Request an extended probe only for multi-root GNU-style discovery. The
-// original v1 reply selects the existing per-root algorithm during rolling
-// upgrades. Unknown replies, failed probes and incomplete native walks never
-// select another implementation or reach a collection pass.
+// Negotiate GNU-style discovery even for one root. A single mirror can
+// contain hundreds of thousands of directories (bd-yirm8). The original
+// v1 reply selects the existing per-root algorithm during rolling upgrades.
+// Unknown replies, failed probes and incomplete native walks never select
+// another implementation or reach a collection pass.
 const DISCOVERY_NEGOTIATE: &str = r#"__gc_native=0
 if [ "$__gc_prune_denied" = 1 ] && [ "$__gc_snapshot_ready" = 1 ]; then
   __gc_probe=$(RCH_GC_DISCOVERY_PROBE=1 "$__gc_snapshot_worker" cache-inventory probe 8>&- && printf '.') || {
@@ -1118,15 +1124,6 @@ fn candidate_discovery_preamble(
     // the bounded list can exceed the OS limit on a single environment entry.
     let tmp_base_prelude = crate::gc_roots::remote_cargo_home_base_prelude();
     let tmp_base_var = crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
-    let root_count = match &roots {
-        DiscoveryRoots::Inline(bases) => bases.len(),
-        DiscoveryRoots::Stdin { count } => *count,
-    };
-    let negotiate = if root_count > 1 {
-        DISCOVERY_NEGOTIATE
-    } else {
-        "__gc_native=0; "
-    };
     let patterns = names
         .iter()
         .map(|name| shell_escape::escape((*name).into()).into_owned())
@@ -1191,7 +1188,7 @@ fn candidate_discovery_preamble(
          {DISCOVERY_PATH_RECORDS}\
          {DISCOVERY_WALK}\
          {root_input}\
-         {negotiate}\
+         {DISCOVERY_NEGOTIATE}\
          __gc_count=0; \
          __gc_select_root=\"\"; \
          unset __gc_seen; __gc_seen=$__lf; \
@@ -1551,12 +1548,16 @@ fn worker_sweep_script(
     // budget and evict caches which were previously under their limit.
     // Read exact records without a pipeline subshell so spaces and shell glob
     // characters remain literal and the removal counters survive each root.
+    // Most registered mirrors have no candidates (bd-yirm8). Check scope
+    // before allocating scratch or running df, du and sort for each root.
+    // Never use the absence of a *particular class* to skip another pass.
     let scoped_passes = if cap_pass.is_empty() && pressure_pass.is_empty() {
         String::new()
     } else {
         format!(
             "while IFS= read -r __rt; do \
-               __gc_select_root=$__rt; {cap_pass}{pressure_pass}\
+               __gc_select_root=$__rt; __gc_select '' || continue; \
+               {cap_pass}{pressure_pass}\
              done < \"$__gc_roots\"; __gc_select_root=\"\"; "
         )
     };
@@ -3563,9 +3564,12 @@ exit "$TEST_CYGPATH_STATUS"
         }
         let alias = root.join("first alias");
         symlink(&bases[0], &alias).unwrap();
+        // A byte prefix of "second " is not a parent directory.
+        let empty = root.join("second");
+        fs::create_dir_all(&empty).unwrap();
         let scan_bases: Vec<&str> = bases
             .iter()
-            .chain([&alias])
+            .chain([&alias, &empty])
             .map(|path| path.to_str().unwrap())
             .collect();
         let preamble = candidate_discovery_preamble(
@@ -3620,6 +3624,7 @@ exit "$TEST_CYGPATH_STATUS"
         let script = format!(
             "{preamble}\
              while IFS= read -r __rt; do {root_loop}\
+               printf 'VISIT %s\\n' \"$__rt\"; \
                if [ 1 -gt 0 ]{cap_start}\
                  sort -n \"$__lst\" > \"$__tmpf3\" || exit 1; \
                  while IFS= read -r __row; do {cap_reader}\
@@ -3634,16 +3639,21 @@ exit "$TEST_CYGPATH_STATUS"
         );
         assert!(!script.contains("rm -rf"));
         assert!(!script.contains("__gc_source_begin"));
-        let output = std::process::Command::new("sh")
-            .args(["-c", &script])
-            .current_dir(root)
-            .env("TMPDIR", &temp)
-            .env("RCH_GC_SCRATCH", scratch)
-            .env("RCH_WKR_BIN", "/absent/rch-wkr")
-            .output()
-            .unwrap();
+        let run = |program: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", program])
+                .current_dir(root)
+                .env("TMPDIR", &temp)
+                .env("RCH_GC_SCRATCH", &scratch)
+                .env("RCH_WKR_BIN", "/absent/rch-wkr")
+                .output()
+                .unwrap()
+        };
+        let output = run(&script);
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(parse_scan_root_reports(&stdout).len(), scan_bases.len());
+        assert_eq!(stdout.matches("VISIT ").count(), bases.len(), "{stdout}");
         let actual: Vec<_> = stdout
             .lines()
             .filter(|line| line.starts_with("SELECTION "))
@@ -3661,6 +3671,38 @@ exit "$TEST_CYGPATH_STATUS"
             }
         }
         assert_eq!(actual, expected, "{stdout}");
+        // Even a root with no targets of its own shares the worker temp
+        // inventory. Both passes must still see that candidate for every root.
+        let shared = temp.join(".rch-target-worker-pool-shared");
+        fs::create_dir_all(&shared).unwrap();
+        let shared = fs::canonicalize(shared).unwrap();
+        let output = run(&script);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.matches("VISIT ").count(),
+            bases.len() + 1,
+            "{stdout}"
+        );
+        for base in bases.iter().chain([&empty]) {
+            let base = fs::canonicalize(base).unwrap();
+            for pass in ["cap", "pressure"] {
+                let row = format!("SELECTION {pass} {}\t{}", base.display(), shared.display());
+                assert_eq!(
+                    stdout.lines().filter(|line| *line == row).count(),
+                    1,
+                    "{stdout}"
+                );
+            }
+        }
+        // An unavailable discovery file is not evidence of an empty scope.
+        // The failure helper in this isolated selection check exits before
+        // any ownership operation or collection can run.
+        let broken = format!(
+            "__gc_discovery_failed() {{ exit 74; }}; __all=missing; \
+             {SELECT_CANDIDATES} __gc_select '' || exit 3"
+        );
+        assert_eq!(run(&broken).status.code(), Some(74));
         assert!(!root.join("injected").exists());
         for path in candidates.iter().chain([&outside]) {
             assert_eq!(fs::read(path.join("artifact")).unwrap(), b"preserved");

@@ -87,19 +87,16 @@ pub struct ReapCycleStats {
 /// project sits at `<base>/<repo>/.rch-target-*` (depth 2), a canonical multi-repo
 /// layout at `<base>/<id>/<hash>/.rch-target-*`, and a **workspace member** even
 /// deeper (`<base>/<repo>/crates/<member>/.rch-target-*`). A fixed depth-2 glob
-/// (`for proj in "$base"/*; …`) misses the nested per-job dirs. So we walk with a
-/// single `find "$__rt" -maxdepth 8 -type d ( -name ".rch-target-*-job-*" -o -name
-/// ".rch-target-*-pid-*" ) -prune` that matches the per-job dir at *any* depth and
-/// `-prune`s so it never descends into the (large) artifact tree. This mirrors the
-/// orchestrator hook's own depth-robust full-tree sweep (now retired in favor of
-/// this daemon sweep). The bound is 8 to give deep nested layouts ample headroom
-/// while still bounding the source-tree walk.
+/// (`for proj in "$base"/*; …`) misses the nested per-job dirs. The worker's
+/// native `cache-inventory discover` and the older `find` walk both search
+/// through depth eight and prune at matching directories so they skip the
+/// large artifact trees. The same negotiation serves one or many roots.
 ///
 /// # Metrics survive the loop
 ///
 /// A `find … | while read … done` pipe would run the loop body in a **subshell**
 /// in POSIX `sh`, discarding the `removed`/`freed_kb` increments. To keep the
-/// counters in the parent shell we redirect `find` output to a temp file and feed
+/// counters in the parent shell we redirect discovery output to a temp file and feed
 /// the `while read` loop *from the file* (`done < "$tmpf"`) — a redirect-from-file
 /// (unlike the right side of a pipe) does not spawn a subshell, so the shared
 /// [`stale_target_reap::reap_loop_body`] increments persist and the emitted
@@ -754,6 +751,8 @@ mod tests {
     #[test]
     fn sweep_command_confines_to_base_and_per_job_globs() {
         let cmd = build_sweep_command("/data/projects", 720, None, None, 0);
+        assert!(cmd.contains("RCH_GC_DISCOVERY_PROBE=1"));
+        assert!(cmd.contains("cache-inventory discover \"$__gc_count\""));
         // Depth-robust find at ANY depth under the canonicalized base — NOT a
         // fixed depth-2 `for proj in "$base"/*` glob (which would miss nested
         // workspace-member per-job dirs).

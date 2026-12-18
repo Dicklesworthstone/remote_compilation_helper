@@ -16,7 +16,7 @@ pub(crate) fn inventory_main(arguments: &[std::ffi::OsString]) -> i32 {
     }
 }
 
-/// Linux multi-root discovery only. The caller still owns the ordered root
+/// Linux discovery for one or more roots. The caller still owns the ordered root
 /// reports, temp-root scans, liveness gates, metadata and collection decisions.
 /// A registered child gets its own full eight levels, even below an otherwise
 /// pruned target. Cutting the parent walk at exactly that path means we list
@@ -86,6 +86,27 @@ mod discovery {
         Ok((fd, (info.st_dev, info.st_ino)))
     }
 
+    // Match the shell walk's denied-child pruning and -ignore_readdir_race.
+    // Only a name already returned by readdir can vanish harmlessly. The
+    // configured roots are opened and revalidated separately, without this
+    // exception. A replacement link or non-directory still aborts the walk.
+    fn open_child(parent: &Dir, name: &std::ffi::CStr) -> rustix::io::Result<Option<Dir>> {
+        let fd = parent.fd()?;
+        match fs::accessat(
+            fd,
+            name,
+            Access::READ_OK | Access::EXEC_OK,
+            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(Errno::ACCESS | Errno::PERM | Errno::NOENT) => return Ok(None),
+            result => result?,
+        }
+        match fs::openat(fd, name, DIRECTORY, Mode::empty()) {
+            Err(Errno::NOENT) => Ok(None),
+            result => Dir::new(result?).map(Some),
+        }
+    }
+
     struct Walk<'a> {
         roots: HashMap<&'a OsStr, (u64, u64)>,
         patterns: Vec<(&'a [u8], &'a [u8])>,
@@ -128,9 +149,12 @@ mod discovery {
                     continue;
                 }
                 let kind = match entry.file_type() {
-                    FileType::Unknown => FileType::from_raw_mode(
-                        fs::statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
-                    ),
+                    FileType::Unknown => {
+                        match fs::statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW) {
+                            Err(Errno::NOENT) => continue,
+                            result => FileType::from_raw_mode(result?.st_mode),
+                        }
+                    }
                     known => known,
                 };
                 if kind != FileType::Directory {
@@ -141,19 +165,9 @@ mod discovery {
                 {
                     continue;
                 }
-                // Match GNU find's denied-child pruning. Every other error,
-                // including a vanished entry or a link replacement, aborts.
-                match fs::accessat(
-                    dir.fd()?,
-                    name,
-                    Access::READ_OK | Access::EXEC_OK,
-                    AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-                ) {
-                    Err(Errno::ACCESS | Errno::PERM) => continue,
-                    result => result?,
+                if let Some(child) = open_child(&dir, name)? {
+                    self.visit(&path, child, depth - 1)?;
                 }
-                let child = fs::openat(dir.fd()?, name, DIRECTORY, Mode::empty())?;
-                self.visit(&path, Dir::new(child)?, depth - 1)?;
             }
             Ok(())
         }
@@ -225,6 +239,28 @@ mod discovery {
         use std::fs;
         use std::os::unix::fs::symlink;
         use std::process::Command;
+
+        #[test]
+        fn vanished_children_do_not_hide_other_entries_or_weaken_root_checks() {
+            let base = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let child = base.join("child");
+            let moved = base.join("moved");
+            fs::create_dir_all(child.join(".rch-target")).unwrap();
+            let mut parent = Dir::new(open_root(&base).unwrap().0).unwrap();
+            let entry = parent
+                .find_map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name() == c"child").then_some(entry)
+                })
+                .unwrap();
+            fs::rename(&child, &moved).unwrap();
+            assert!(open_child(&parent, entry.file_name()).unwrap().is_none());
+            assert!(open_root(&child).is_err());
+            assert!(open_child(&parent, c"moved").unwrap().is_some());
+            symlink(&moved, &child).unwrap();
+            assert!(open_child(&parent, entry.file_name()).is_err());
+            assert!(open_root(&child).is_err());
+        }
 
         #[test]
         fn retained_job_results_prune_even_explicit_discovery_roots() {

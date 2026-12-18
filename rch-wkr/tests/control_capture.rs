@@ -77,6 +77,32 @@ fn overlapping_discovery_preserves_full_preview_and_refuses_partial_results() {
             .output()
             .unwrap()
     };
+    // One configured root must also negotiate native discovery (bd-yirm8).
+    // From the alias the job is at depth eight. The cache below the pool
+    // has no separate registration here and must stay pruned.
+    let single = enumerate_targets_command_for_roots(&roots[..1]).unwrap();
+    let legacy_script = single.replace("RCH_GC_DISCOVERY_PROBE=1", "RCH_GC_DISCOVERY_PROBE=0");
+    assert_ne!(single, legacy_script);
+    let before = run(&legacy_script);
+    let after = run(&single);
+    assert!(before.status.success(), "{before:?}");
+    assert!(after.status.success(), "{after:?}");
+    assert_eq!(before.stdout, after.stdout);
+    let stdout = String::from_utf8(after.stdout).unwrap();
+    assert_eq!(parse_scan_root_reports(&stdout).len(), 1);
+    let entries = parse_target_entries(&stdout);
+    assert_eq!(entries.len(), 3, "{stdout}");
+    for path in [&deep, &pool, &legacy] {
+        assert!(
+            entries.iter().any(|e| Path::new(&e.path) == path),
+            "{stdout}"
+        );
+    }
+    let failed = run(&single.replace("discover \"$__gc_count\"", "discover 2"));
+    assert!(!failed.status.success(), "{failed:?}");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("incomplete discovery roots"));
+    assert!(parse_target_entries(&String::from_utf8_lossy(&failed.stdout)).is_empty());
+
     let mut baseline = None;
     for (mode, script) in [
         ("find", &original),
