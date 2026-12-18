@@ -698,7 +698,8 @@ from the intended project. RCH never approves the hook on your behalf.
 Run `rch agents status codex --verify` in that project to ask Codex CLI
 0.179.0 which user hooks it sees. This starts one local
 [app-server](https://learn.chatgpt.com/docs/app-server) session with a
-two-second budget and a 256 KiB reply limit. It does not run the hook.
+two-second budget and a 256 KiB reply limit. RCH does not run or approve
+the hook. Codex may initialize its own local state and logs at startup.
 With `--json` or `--format=toon`, `data.verification.matched_count` is zero
 when the client found no matching command and null when discovery is unknown,
 including on timeout or an unsupported version. Each match reports its

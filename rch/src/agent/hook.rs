@@ -455,9 +455,8 @@ pub(super) fn codex_snapshot(home: &std::path::Path) -> Result<CodexSnapshot> {
     let config = CodexSettings::read_all(&path, &json_path)?;
     Ok(CodexSnapshot {
         registrations: config.registrations,
-        files: [config.toml, config.json].map(|file| {
-            file.contents().map(|text| blake3::hash(text.as_bytes()))
-        }),
+        files: [config.toml, config.json]
+            .map(|file| file.contents().map(|text| blake3::hash(text.as_bytes()))),
     })
 }
 
@@ -468,7 +467,9 @@ fn codex_hook_disabled(state: &Value, key: &str) -> Result<bool> {
     ensure!(entry.is_object(), "Invalid Codex hook review");
     match entry.get("enabled") {
         None => Ok(false),
-        Some(enabled) => Ok(!enabled.as_bool().context("Invalid Codex hook enabled flag")?),
+        Some(enabled) => Ok(!enabled
+            .as_bool()
+            .context("Invalid Codex hook enabled flag")?),
     }
 }
 

@@ -152,6 +152,11 @@ async fn run_probe(
     cwd: &Path,
     deadline: Instant,
 ) -> ProbeResult<HookDiscovery> {
+    // JSON paths must be representable exactly. Avoid a lossy match or a
+    // serialization panic for a non-UTF-8 Unix working directory.
+    if home.to_str().is_none() || cwd.to_str().is_none() {
+        return Err("Codex discovery requires UTF-8 paths");
+    }
     // Reserve cleanup time even if a partial JSON line never terminates.
     let query_deadline = deadline - Duration::from_millis(150);
     let load = || {
@@ -183,7 +188,10 @@ async fn run_probe(
         }
         Ok(report)
     };
-    let report = match timeout_at(query_deadline, query).await.unwrap_or(Err(TIMEOUT)) {
+    let report = match timeout_at(query_deadline, query)
+        .await
+        .unwrap_or(Err(TIMEOUT))
+    {
         Ok(report) => report,
         Err(reason) => {
             // A client may close stdout after a complete answer but never exit.
@@ -336,13 +344,20 @@ fn evaluate(
     let [row] = result.data.as_deref().ok_or(INVALID)? else {
         return Err(INVALID);
     };
-    if result.user_agent.is_some() || result.codex_home.is_some() || row.cwd != cwd || !row.errors.is_empty() {
+    if result.user_agent.is_some()
+        || result.codex_home.is_some()
+        || row.cwd != cwd
+        || !row.errors.is_empty()
+    {
         return Err(INVALID);
     }
-    let registrations: HashMap<_, _> = expected.iter().filter_map(|reg| {
-        let (file, i, j) = reg.source()?;
-        Some((format!("{file}:pre_tool_use:{i}:{j}"), reg))
-    }).collect();
+    let registrations: HashMap<_, _> = expected
+        .iter()
+        .filter_map(|reg| {
+            let (file, i, j) = reg.source()?;
+            Some((format!("{file}:pre_tool_use:{i}:{j}"), reg))
+        })
+        .collect();
     let mut keys = HashSet::new();
     let mut matches = Vec::new();
     for hook in &row.hooks {
@@ -359,8 +374,12 @@ fn evaluate(
         if hook.is_managed || hook.source != "user" || hook.r#async {
             return Err("Unexpected RCH registration source or execution mode");
         }
-        let key = Path::new(&hook.key).strip_prefix(home).map_err(|_| INVALID)?;
-        let reg = registrations.get(key.to_str().ok_or(INVALID)?).ok_or(INVALID)?;
+        let key = Path::new(&hook.key)
+            .strip_prefix(home)
+            .map_err(|_| INVALID)?;
+        let reg = registrations
+            .get(key.to_str().ok_or(INVALID)?)
+            .ok_or(INVALID)?;
         let (file, i, j) = reg.source().ok_or(INVALID)?;
         let path = home.join(file);
         if hook.source_path != path
@@ -426,8 +445,18 @@ mod tests {
         json!({"data":[{"cwd":cwd,"hooks":hooks,"errors":[],"warnings":[]}]})
     }
 
-    fn check_listing(result: Value, home: &Path, cwd: &Path, expected: &[CodexRegistration]) -> ProbeResult<HookDiscovery> {
-        evaluate(serde_json::from_value(result).map_err(|_| INVALID)?, home, cwd, expected)
+    fn check_listing(
+        result: Value,
+        home: &Path,
+        cwd: &Path,
+        expected: &[CodexRegistration],
+    ) -> ProbeResult<HookDiscovery> {
+        evaluate(
+            serde_json::from_value(result).map_err(|_| INVALID)?,
+            home,
+            cwd,
+            expected,
+        )
     }
 
     #[test]
@@ -500,13 +529,22 @@ mod tests {
         let config = home.join("config.toml");
         let json = home.join("hooks.json");
         registrations(home, 1);
-        fs::write(&json, json!({"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[
-            {"type":"command","command":"other"},
-            {"type":"command","command":"rch-hook"}
-        ]}]}}).to_string()).unwrap();
+        fs::write(
+            &json,
+            json!({"hooks":{"PreToolUse":[{"matcher":"^Bash$","hooks":[
+                {"type":"command","command":"other"},
+                {"type":"command","command":"rch-hook"}
+            ]}]}})
+            .to_string(),
+        )
+        .unwrap();
         let key = format!("{}:pre_tool_use:0:1", json.display());
         let content = fs::read_to_string(&config).unwrap();
-        fs::write(&config, format!("{content}[hooks.state.'{key}']\nenabled = false\n")).unwrap();
+        fs::write(
+            &config,
+            format!("{content}[hooks.state.'{key}']\nenabled = false\n"),
+        )
+        .unwrap();
         let expected = codex_snapshot(home).unwrap().registrations;
         let mut external = handler(home, 0);
         external["key"] = json!(key);
@@ -515,7 +553,8 @@ mod tests {
         let mut response = listing(home, vec![external, handler(home, 0)]);
         response["data"][0]["warnings"] = json!([format!(
             "loading hooks from both {} and {}; prefer a single representation for this layer",
-            json.display(), config.display()
+            json.display(),
+            config.display()
         )]);
         assert!(check(response.clone()).is_err());
         response["data"][0]["hooks"][0]["enabled"] = json!(false);
@@ -550,10 +589,29 @@ mod tests {
 
     #[cfg(unix)]
     fn dialog(home: &Path) -> String {
-        let init = json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
+        let init =
+            json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
         let list = json!({"id":2,"result":listing(home, vec![])});
-        format!("read -r request\nprintf '%s\\n' {}\nread -r ready\nread -r list\nprintf '%s\\n' {}",
-            shell_words::quote(&init.to_string()), shell_words::quote(&list.to_string()))
+        format!(
+            "read -r request\nprintf '%s\\n' {}\nread -r ready\nread -r list\nprintf '%s\\n' {}",
+            shell_words::quote(&init.to_string()),
+            shell_words::quote(&list.to_string())
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unrepresentable_project_path_skips_the_client() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"project-\xff"));
+        fs::create_dir(&cwd).unwrap();
+        let executable = fixture_program(home.path(), "printf 'started' > marker");
+        let report = run_probe(&executable, home.path(), &cwd, Instant::now() + BUDGET).await;
+        assert!(report.is_err());
+        assert!(!cwd.join("marker").exists());
     }
 
     #[cfg(unix)]
@@ -581,23 +639,34 @@ mod tests {
     async fn malformed_out_of_order_and_truncated_streams_never_report_success() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let init = json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
+        let init =
+            json!({"id":1,"result":{"codexHome":home,"userAgent":"rch_discovery/0.179.0 (test)"}});
         let list = json!({"id":2,"result":listing(home, vec![])});
-        let reply = |value: &Value| format!("printf '%s\\n' {}", shell_words::quote(&value.to_string()));
+        let reply =
+            |value: &Value| format!("printf '%s\\n' {}", shell_words::quote(&value.to_string()));
         let first = reply(&init);
         let last = reply(&list);
         let mut wrong_home = init.clone();
         wrong_home["result"]["codexHome"] = json!(home.join("other"));
         let mut unsupported = init.clone();
         unsupported["result"]["userAgent"] = json!("rch_discovery/0.180.0 (test)");
+        let duplicate = list
+            .to_string()
+            .replacen("\"data\":", "\"data\":[],\"data\":", 1);
+        let duplicate = shell_words::quote(&duplicate);
         for script in [
             format!("read -r request\n{last}\n{first}"),
             format!("read -r request\n{first}\n{first}"),
             format!("read -r request\n{first}\nread -r ready\nread -r list\n{last}\n{last}"),
             format!("read -r request\n{}", reply(&wrong_home)),
             format!("read -r request\n{}", reply(&unsupported)),
-            format!("read -r request\n{first}\nread -r ready\nread -r list\nprintf '%s\\n' '{{\"id\":2,\"result\":{{\"data\":[],\"data\":[{{\"cwd\":\".\",\"hooks\":[],\"warnings\":[],\"errors\":[]}}]}}}}'"),
-            format!("read -r request\nprintf '%s' {}", shell_words::quote(&init.to_string())),
+            format!(
+                "read -r request\n{first}\nread -r ready\nread -r list\nprintf '%s\\n' {duplicate}"
+            ),
+            format!(
+                "read -r request\nprintf '%s' {}",
+                shell_words::quote(&init.to_string())
+            ),
             "read -r request\nprintf '%s\\n' '{malformed'".to_owned(),
         ] {
             let executable = fixture_program(home, &script);
@@ -618,7 +687,9 @@ mod tests {
             let script = format!("printf '%s' \"$$\" > probe.pid\n{prefix}\nexec sleep 20");
             let executable = fixture_program(home, &script);
             let deadline = Instant::now() + Duration::from_secs(1);
-            let error = run_probe(&executable, home, home, deadline).await.unwrap_err();
+            let error = run_probe(&executable, home, home, deadline)
+                .await
+                .unwrap_err();
             assert_eq!(error, TIMEOUT);
             assert!(Instant::now() < deadline + Duration::from_millis(500));
             let pid = fs::read_to_string(home.join("probe.pid")).unwrap();

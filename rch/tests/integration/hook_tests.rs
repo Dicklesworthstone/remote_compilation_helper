@@ -573,7 +573,13 @@ printf '%s\n' {}
     assert_eq!(reported["discovery"], facts["discovery"]);
     assert_eq!(reported["execution"], facts["execution"]);
     let human = run(&["agents", "status", "codex", "--verify"]);
-    for token in ["config.toml", "Bash", "disabled", "untrusted", "Execution unknown"] {
+    for token in [
+        "config.toml",
+        "Bash",
+        "disabled",
+        "untrusted",
+        "Execution unknown",
+    ] {
         assert!(human.contains(token), "{human}");
     }
     assert_eq!(
@@ -581,7 +587,10 @@ printf '%s\n' {}
         "app-server --listen stdio://\n".repeat(3)
     );
     let requests = std::fs::read_to_string(root.join("requests")).unwrap();
-    let messages: Vec<Value> = requests.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let messages: Vec<Value> = requests
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
     assert_eq!(messages.len(), 9);
     for session in messages.chunks_exact(3) {
         assert_eq!(session[0]["method"], "initialize");
@@ -665,10 +674,11 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     let root = fixture.root.path().canonicalize().unwrap();
     let config = root.join("custom-user/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let inspect = || {
+    let inspect = |home: &std::path::Path| {
         let output = fixture
             .command()
             .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("CODEX_HOME", home)
             .args(["--json", "agents", "status", "codex", "--verify"])
             .output()
             .unwrap();
@@ -686,7 +696,8 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
         .await
         .unwrap();
     assert!(before.is_empty());
-    assert_eq!(inspect()["discovery"], "absent");
+    let user = config.parent().unwrap();
+    assert_eq!(inspect(user)["discovery"], "absent");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), old);
     let install = fixture.output(&["agents", "install-hook", "codex"]);
     assert!(install.status.success());
@@ -704,12 +715,55 @@ async fn codex_hook_client_discovers_the_installed_command_without_approval() {
     assert_eq!(hook["command"], command);
     assert_eq!(hook["enabled"], true);
     assert_eq!(hook["trustStatus"], "untrusted");
-    let facts = inspect();
+    let facts = inspect(user);
     assert_eq!(facts["matched_count"], 1);
     assert_eq!(facts["matches"][0]["authorization"], hook["trustStatus"]);
     assert_eq!(facts["matches"][0]["enabled"], hook["enabled"]);
     assert_eq!(facts["execution"], "unknown");
+
+    // Same HOME, command and project. Only CODEX_HOME varies. Keep the
+    // working installation in place to catch accidental fallback to it.
+    let nested = format!(
+        "[[hooks.PreToolUse]]\nmatcher = '^Bash$'\n\
+         [[hooks.PreToolUse.hooks]]\ntype = 'command'\ncommand = {}\n",
+        toml::Value::String(command)
+    );
+    for (name, contents, count) in [
+        ("old", old, 0),
+        ("single", nested.clone(), 1),
+        ("double", nested.repeat(2), 2),
+        ("empty", String::new(), 0),
+        (
+            "disabled",
+            format!("[features]\nhooks = false\n{nested}"),
+            0,
+        ),
+    ] {
+        let home = root.join(name);
+        std::fs::create_dir(&home).unwrap();
+        let file = home.join("config.toml");
+        if !contents.is_empty() {
+            std::fs::write(&file, &contents).unwrap();
+        }
+        let facts = inspect(&home);
+        assert_eq!(facts["matched_count"], count, "{name}");
+        let matches = facts["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), count);
+        for observed in matches {
+            assert_eq!(observed["source"], "config.toml");
+            assert_eq!(observed["scope"], "Bash");
+            assert_eq!(observed["authorization"], "untrusted");
+        }
+        if contents.is_empty() {
+            assert!(!file.exists());
+        } else {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), contents);
+        }
+        assert!(!home.join("hooks.json").exists());
+    }
     assert_eq!(std::fs::read(&config).unwrap(), installed);
+    assert!(!root.join("home/.codex/config.toml").exists());
+    assert!(!root.join(".codex/config.toml").exists());
 }
 
 #[cfg(unix)]
