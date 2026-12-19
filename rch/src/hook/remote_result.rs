@@ -96,7 +96,7 @@ pub(super) struct SourceSyncReport {
 
 /// Collection outcome of one declared job result directory (bd-uoh4x).
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-pub(super) struct ExecResultDirStat {
+pub(crate) struct ExecResultDirStat {
     pub path: String,
     /// Exact worker source and caller destination for this collection.
     pub remote_source: String,
