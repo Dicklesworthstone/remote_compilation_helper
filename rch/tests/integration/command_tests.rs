@@ -4472,6 +4472,18 @@ impl FallbackDaemonServer {
                         && route.starts_with("POST /record-build?")
                     {
                         json!({"status": "ok"})
+                    } else if let FallbackDaemonFixture::MockCompletedJob { exit_code, .. } =
+                        fixture
+                        && route == "POST /test-run"
+                    {
+                        // A completed remote test command forwards its outcome
+                        // as best-effort telemetry, like rchd's test-run route.
+                        let mut record = String::new();
+                        reader.read_line(&mut record).unwrap();
+                        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+                        assert_eq!(record["worker_id"], "mock-job-worker", "{record}");
+                        assert_eq!(record["exit_code"], exit_code, "{record}");
+                        json!({"status": "ok"})
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
                         && route == "POST /build-heartbeat"
                     {
@@ -5345,7 +5357,18 @@ fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
         assert!(
             !run.daemon_requests
                 .iter()
-                .any(|r| r.starts_with("POST /workers/"))
+                .any(|r| r.starts_with("POST /workers/")),
+            "{args:?}: {:?}",
+            run.daemon_requests
+        );
+        assert_eq!(
+            run.daemon_requests
+                .iter()
+                .filter(|r| *r == "POST /test-run")
+                .count(),
+            usize::from(args[2] == "test"),
+            "{args:?}: {:?}",
+            run.daemon_requests
         );
     }
 }
@@ -5381,7 +5404,9 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
         assert!(
             !run.daemon_requests
                 .iter()
-                .any(|r| r.starts_with("POST /release-worker?") || r.starts_with("POST /workers/"))
+                .any(|r| r.starts_with("POST /release-worker?") || r.starts_with("POST /workers/")),
+            "{exit_code}: {:?}",
+            run.daemon_requests
         );
     }
 }
