@@ -1568,6 +1568,12 @@ final pipeline of 2,000 ms, the remaining 8,000 ms include the earlier
 attempt and work outside both pipelines. Calling all of that time queueing
 would send you looking in the wrong place.
 
+For ordinary remote commands, daemon history receives the same `classify`
+and `select` measurements. Both precede the pipeline, so neither counts
+toward the history record's `timing.total`. History leaves `cleanup` null
+because the client is still releasing the worker when it sends the record.
+Use the final `rch --json exec` receipt for that measurement.
+
 To investigate repeated `Selected worker` messages in an exec log, group
 them by `local_wrapper_id` and compare `pipeline_attempt` and `build_id`.
 A change in the target pool before launch can require a second reservation

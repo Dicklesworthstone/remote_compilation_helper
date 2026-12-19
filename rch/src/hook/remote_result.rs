@@ -473,15 +473,17 @@ impl ExecMeasurements {
         transfer: Option<rch_common::ReleaseTransferCounts>,
         remote_attempts: usize,
         classification: Option<Duration>,
+        selection_us: Option<u64>,
         admission: Duration,
         pipeline: Duration,
-        cleanup: Duration,
     ) -> Self {
         Self {
             duration_ms: None,
             timing: timing.map(|mut phases| {
                 phases.classify = classification;
-                phases.cleanup = Some(cleanup);
+                phases.select = selection_us.map(Duration::from_micros);
+                phases.total = Some(pipeline);
+                phases.cleanup = None;
                 phases
             }),
             transfer,
@@ -489,16 +491,19 @@ impl ExecMeasurements {
             admission_ms: Some(u64::try_from(admission.as_millis()).unwrap_or(u64::MAX)),
             pipeline_ms: Some(u64::try_from(pipeline.as_millis()).unwrap_or(u64::MAX)),
             classification_us: classification.map(reported_classification_us),
-            selection_us: None,
+            selection_us,
         }
     }
 
-    /// Keep the daemon's observation separate from the wrapper's admission
-    /// interval. A missing pipeline report cannot supply other phase timings.
-    pub(super) fn with_selection(mut self, selection_us: Option<u64>) -> Self {
-        self.selection_us = selection_us;
+    /// History records the pipeline total and the preceding classification
+    /// and selector measurements. Release itself is still in progress.
+    pub(super) fn release_timing(&self) -> Option<&CommandTimingBreakdown> {
+        self.timing.as_ref()
+    }
+
+    pub(super) fn with_cleanup(mut self, elapsed: Duration) -> Self {
         if let Some(timing) = &mut self.timing {
-            timing.select = selection_us.map(Duration::from_micros);
+            timing.cleanup = Some(elapsed);
         }
         self
     }
@@ -1154,10 +1159,11 @@ mod source_sync_output_tests {
             None,
             2,
             None,
+            None,
             Duration::from_millis(8),
             Duration::from_millis(31),
-            Duration::ZERO,
         )
+        .with_cleanup(Duration::ZERO)
         .finish(Duration::from_millis(93));
         assert_eq!(
             serde_json::to_value(measurements).unwrap(),
@@ -1186,12 +1192,17 @@ mod source_sync_output_tests {
                 None,
                 2,
                 None,
+                micros,
                 Duration::from_secs(8),
                 Duration::from_millis(12),
-                Duration::ZERO,
-            )
-            .with_selection(micros)
-            .finish(Duration::from_secs(10));
+            );
+            let release = measurements.release_timing().unwrap();
+            assert_eq!(release.select, micros.map(Duration::from_micros));
+            assert_eq!(release.total, Some(Duration::from_millis(12)));
+            assert_eq!(release.cleanup, None);
+            let measurements = measurements
+                .with_cleanup(Duration::ZERO)
+                .finish(Duration::from_secs(10));
             let output = serde_json::to_value(measurements).unwrap();
             assert_eq!(output.get("selection_us").is_some(), micros.is_some());
             assert_eq!(output["selection_us"].as_u64(), micros);
@@ -1213,10 +1224,11 @@ mod source_sync_output_tests {
             Some(rch_common::ReleaseTransferCounts::default()),
             3,
             Some(Duration::from_nanos(1_001)),
+            None,
             Duration::from_millis(7),
             Duration::from_millis(23),
-            Duration::from_millis(5),
         )
+        .with_cleanup(Duration::from_millis(5))
         .finish(Duration::from_millis(118));
         let output = serde_json::to_value(measurements).unwrap();
         assert_eq!(output["classification_us"], 2);
@@ -1269,10 +1281,11 @@ mod source_sync_output_tests {
                 }),
                 1,
                 None,
+                None,
                 Duration::from_millis(12),
                 Duration::from_millis(74),
-                Duration::from_millis(3),
             )
+            .with_cleanup(Duration::from_millis(3))
             .finish(Duration::from_millis(125)),
             result_dirs: None,
             error_code: None,

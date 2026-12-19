@@ -6361,15 +6361,20 @@ pub async fn run_exec(
         // journal write fails. Surface that failure before considering retry.
         let refusal_record = resource_refusal
             .map(|refusal| durable_lease.record_attempt_exit(release_exit_code, Some(refusal)));
-        let release_timing = result
-            .as_ref()
-            .ok()
-            .filter(|ok| ok.source_sync.is_none())
-            .map(|ok| {
-                let mut timing = ok.timing.clone();
-                timing.total = Some(remote_elapsed);
-                timing
-            });
+        // Count actual pipeline entries. A cold re-admission can reuse the
+        // same worker without consuming another worker-fault retry.
+        let measurements = ExecMeasurements::remote(
+            result.as_ref().ok().map(|r| r.timing.clone()),
+            exec_transfer,
+            tried_workers.len(),
+            classification_elapsed,
+            worker.selection_us,
+            admission_elapsed,
+            remote_elapsed,
+        );
+        let release_timing = measurements
+            .release_timing()
+            .filter(|_| result.as_ref().is_ok_and(|ok| ok.source_sync.is_none()));
         // A worker-caused failure must not warm that worker's cache for the
         // project (review of GH #81), or the next build is routed back to it.
         let runtime_signal = result.as_ref().ok().and_then(|completed| {
@@ -6433,7 +6438,7 @@ pub async fn run_exec(
                 Some(release_exit_code),
                 None,
                 exec_transfer,
-                release_timing.as_ref(),
+                release_timing,
                 Some(&wrapper_id),
                 release_faults,
             )
@@ -6485,18 +6490,7 @@ pub async fn run_exec(
             return Err(release_error);
         }
 
-        // Count actual pipeline entries. A cold re-admission can reuse the
-        // same worker without consuming another worker-fault retry.
-        let measurements = ExecMeasurements::remote(
-            result.as_ref().ok().map(|r| r.timing.clone()),
-            exec_transfer,
-            tried_workers.len(),
-            classification_elapsed,
-            admission_elapsed,
-            remote_elapsed,
-            cleanup_start.elapsed(),
-        )
-        .with_selection(worker.selection_us);
+        let measurements = measurements.with_cleanup(cleanup_start.elapsed());
 
         if !retain_recovery_ownership
             && let Err(error) = result.as_ref()

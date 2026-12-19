@@ -4656,14 +4656,13 @@ impl FallbackGateRun {
         assert_eq!(output["remote_attempts"], 1);
         assert_eq!(output["pipeline_ms"], release["total"]);
         let timing = &output["timing"];
-        for phase in ["sync_up", "exec", "sync_down"] {
+        for phase in ["classify", "select", "sync_up", "exec", "sync_down"] {
             assert_eq!(timing[phase], release[phase], "{phase}: {output}");
         }
         assert_eq!(output["selection_us"], 2_543);
         assert_eq!(timing["select"], 2);
-        // The release describes only the remote pipeline. Selection already
-        // happened before the pipeline began.
-        assert!(release["select"].is_null());
+        // A release can carry earlier measurements but cannot time itself.
+        assert!(release["cleanup"].is_null());
         assert_eq!(timing["total"], output["duration_ms"]);
         let accounted = output["admission_ms"].as_u64().unwrap()
             + output["pipeline_ms"].as_u64().unwrap()
