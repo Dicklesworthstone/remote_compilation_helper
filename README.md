@@ -1330,6 +1330,8 @@ The daemon and inspection commands use SQLite through `rusqlite` for CAS
 metadata. To compare FrankenSQLite against that engine, see the
 [offline qualification command](docs/rabs-cas-maintenance.md#qualify-a-candidate-metadata-engine-offline).
 It uses separate test databases and leaves the live store unchanged.
+Standalone consumers can [build the CAS library with only FrankenSQLite](docs/rabs-cas-maintenance.md#use-frankensqlite-in-a-standalone-consumer)
+and query the open store with `SqlMetadataStore::backend()`.
 
 The following session inspects an existing store. The `jq` examples select
 fields from JSON so you can see the totals without a long list of paths.

@@ -7,15 +7,16 @@
 #   2. Focused unit tests and reproducible consumer fixture through the
 #      exported rabs-protocol::action_contract boundary (with independent
 #      expected results and failing controls).
-#   3. Real-peer ATP compatibility vector test in rabs-asupersync.
+#   3. Isolated FrankenSQLite dependency closure and both real CAS engines.
+#   4. Real-peer ATP compatibility vector test in rabs-asupersync.
 #
 # Pure POSIX sh + Cargo (RULE 0.75).
 # Honors RCH_EXEC_PREFIX (for example "rch exec --") when offloading Cargo.
 
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 cd "$REPO_ROOT"
 
 REVISION=$(git rev-parse --short=12 HEAD 2>/dev/null || printf 'unknown')
@@ -34,7 +35,7 @@ run_cargo() {
 printf '=== UCR-39 Contract E2E Verification ===\n'
 printf 'revision=%s\n' "$REVISION"
 printf 'target=%s\n' "$HOST_TARGET"
-printf 'features=default\n'
+printf 'features=default + rabs-cas/fsqlite for storage comparison\n'
 
 # 1. Dependency closure check: rabs-protocol must have zero runtime dependencies.
 TREE_OUT=$(cargo tree -p rabs-protocol --edges normal --depth 2)
@@ -46,7 +47,11 @@ fi
 printf 'dependency_closure=clean (1 node: %s)\n' "$TREE_OUT"
 
 # 2. Focused unit, boundary, direction, budget, golden, and consumer fixture tests.
-CONSUMER_OUT=$(run_cargo test -p rabs-protocol --lib --test boundary --test dependency_direction --test dependency_budget --test wire_goldens --test ucr39_action_contract -- --nocapture 2>&1)
+CONSUMER_OUT=$(run_cargo test -p rabs-protocol --lib --test boundary --test dependency_direction --test dependency_budget --test wire_goldens --test ucr39_action_contract -- --nocapture 2>&1) || {
+    result=$?
+    printf '%s\n' "$CONSUMER_OUT" >&2
+    exit "$result"
+}
 printf '%s\n' "$CONSUMER_OUT"
 
 QUAL_LINE=$(printf '%s\n' "$CONSUMER_OUT" | tr -d '\r' | grep '^UCR39_QUALIFICATION ' | tail -n 1 || true)
@@ -60,8 +65,20 @@ if [ "$QUAL_LINE" != "$EXPECTED_QUAL" ]; then
     exit 1
 fi
 
-# 3. Real-peer storage (rabs-cas SQLite) and ATP codec (rabs-asupersync) compatibility tests.
-run_cargo test -p rabs-cas --test ucr39_storage_provider -p rabs-asupersync --test ucr39_atp_peer_vectors
+# 3. Inspect the deployment graph separately. The comparison build below
+# deliberately links the reference engine. Its graph cannot prove isolation.
+CAS_TREE=$(cargo tree --locked -p rabs-cas --no-default-features --features fsqlite \
+    --edges normal,build --prefix none)
+if ! printf '%s\n' "$CAS_TREE" | grep -Eq '^fsqlite v' ||
+    printf '%s\n' "$CAS_TREE" | grep -Eq '^(rusqlite|libsqlite3-sys|tokio) v'; then
+    printf 'FAIL: expected FrankenSQLite without C SQLite or Tokio in normal and build dependencies\n%s\n' "$CAS_TREE" >&2
+    exit 1
+fi
+printf 'cas_dependency_closure=fsqlite-only (normal,build)\n'
+run_cargo test --locked -p rabs-cas --features fsqlite --test ucr39_storage_provider
+
+# 4. Real-peer ATP codec compatibility tests.
+run_cargo test -p rabs-asupersync --test ucr39_atp_peer_vectors
 
 printf '=== UCR-39 Qualification Summary ===\n'
 printf '%s\n' "$QUAL_LINE"

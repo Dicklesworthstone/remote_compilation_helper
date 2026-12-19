@@ -33,6 +33,56 @@ compares the two engines' recovered rows at each boundary.
 Power-loss testing and a sustained workload soak remain separate.
 Qualification leaves the production engine unchanged.
 
+## Use FrankenSQLite in a standalone consumer
+
+For an application that cannot link C SQLite, select the engine on its
+dependency in `Cargo.toml`. Adjust the checkout path for your application.
+
+```toml
+[dependencies]
+rabs-cas = { path = "../remote_compilation_helper/rabs-cas", default-features = false, features = ["fsqlite"] }
+```
+
+Open the database on a local filesystem. The store reports the engine
+behind the live connection, including when a dual-engine application
+uses the qualification gate and falls back to the reference engine.
+
+```rust
+use rabs_cas::metadata_store::{FsqliteEngine, SqlBackend, SqlMetadataStore, StoreError};
+use std::path::Path;
+
+fn main() -> Result<(), StoreError> {
+    let engine = FsqliteEngine::open(Path::new("objects.db"))?;
+    let store = SqlMetadataStore::open(engine)?;
+    assert_eq!(store.backend(), SqlBackend::FrankenSqlite);
+    Ok(())
+}
+```
+
+Cargo combines features requested by dependencies. Check the final
+application with `cargo tree -e normal,build` for unexpected `rusqlite`,
+`libsqlite3-sys` or `tokio` edges. The default `reference-sqlite` feature
+provides the daemon's engine, read-only inspection and offline physical
+reclamation. The built-in comparison gate requires both engines. Choosing
+a standalone backend does not qualify it for daemon authority.
+
+From the RCH checkout, check the isolated library and run the same storage
+scenario against both engines. The comparison and in-crate unit tests use
+the C SQLite reference. A downstream application does not inherit these
+development dependencies.
+
+```sh
+cargo tree --locked -p rabs-cas --no-default-features --features fsqlite -e normal,build
+rch exec --require-remote -- cargo check --locked -p rabs-cas --no-default-features --features fsqlite --lib
+rch exec --require-remote -- cargo test --locked -p rabs-cas --features fsqlite --test ucr39_storage_provider
+```
+
+The storage test injects failures immediately before and after the
+metadata commit. It reopens the database, verifies bytes and deduplication,
+checks that a delivery pin survives emergency GC, and evicts the released
+location after its grace period. The delivery handoff uses in-memory
+session state. The test does not simulate power loss.
+
 ## Inspecting a store and running offline maintenance
 
 `rch rabs gc plan`, `gc history`, `doctor`, `inventory`, `locate`, `action show`,
