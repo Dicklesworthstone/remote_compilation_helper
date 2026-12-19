@@ -193,6 +193,8 @@ pub enum JobKind {
     Test,
     /// `cargo check`-like.
     Check,
+    /// Stateless toolchain probe. No build or artifact transfer takes place.
+    RustcVersion,
 }
 
 impl JobKind {
@@ -203,6 +205,7 @@ impl JobKind {
             Self::Build => "cargo build",
             Self::Test => "cargo test",
             Self::Check => "cargo check",
+            Self::RustcVersion => "rustc --version",
         }
     }
 }
@@ -1042,6 +1045,8 @@ fn cancel_guidance(local_id: &str) -> String {
 pub enum LiveDisposition {
     /// The job was admitted to a worker and ran remotely to completion.
     Remote,
+    /// The scheduler issued a grant but execution or release was not confirmed.
+    AdmittedUnconfirmed,
     /// No remote capacity; a fail-open job ran locally instead.
     LocalFallback,
     /// The job waited past the queue wait-timeout and then ran locally.
@@ -1056,7 +1061,7 @@ impl LiveDisposition {
     /// Whether this disposition admitted the job to a worker.
     #[must_use]
     pub const fn is_remote(self) -> bool {
-        matches!(self, Self::Remote)
+        matches!(self, Self::Remote | Self::AdmittedUnconfirmed)
     }
 
     /// Whether this disposition counts as a local fallback in the summary.
@@ -1071,6 +1076,42 @@ pub const DEFAULT_LIVE_FAIRNESS_TOLERANCE: f64 = 1.5;
 
 /// Default maximum local-fallback ratio for live storm-control qualification.
 pub const DEFAULT_LIVE_MAX_FALLBACK_RATIO: f64 = 0.25;
+
+/// Evidence for the stateless scheduler probe. A successful command and a
+/// confirmed release are independent observations. Neither verifies a build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadProbeV1 {
+    /// The version token from the worker's `rustc --version` output.
+    pub rustc_version: Option<String>,
+    pub simulated: bool,
+    pub release_confirmed: bool,
+}
+
+impl LoadProbeV1 {
+    /// Accept a single rustc version line, including nightly and vendor builds.
+    /// Retain only the bounded version token, never arbitrary remote output.
+    #[must_use]
+    pub fn parse_version(stdout: &str) -> Option<&str> {
+        let line = stdout.trim();
+        if line.contains(['\n', '\r']) {
+            return None;
+        }
+        let mut words = line.split_ascii_whitespace();
+        if words.next()? != "rustc" {
+            return None;
+        }
+        let version = words.next()?;
+        Self::valid_version(version).then_some(version)
+    }
+
+    fn valid_version(version: &str) -> bool {
+        let mut parts = version.split(['-', '+']).next().unwrap_or_default().split('.');
+        version.len() <= 128
+            && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            && (0..3).all(|_| parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+            && parts.next().is_none()
+    }
+}
 
 /// Scheduler-attested admission and execution receipt for one live
 /// `rch self-test --load` canary job (`bd-tx1bf`).
@@ -1100,8 +1141,12 @@ pub struct LoadCanaryReceipt {
     pub queue_wait_ms: u64,
     /// Measured remote execution duration in milliseconds (`0` if not admitted).
     pub runtime_ms: u64,
-    /// Whether remote canary execution succeeded (`exit == 0`).
+    /// A successful scheduler probe, never a returned-artifact verdict.
     pub canary_verified: bool,
+    /// Older daemons only checked the command exit and could acknowledge a
+    /// probe after a release error. Preserve those rows without qualifying them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_v1: Option<LoadProbeV1>,
     /// Normalized scheduler/execution reason token.
     pub reason: String,
     /// Optional human-readable diagnostic detail.
@@ -1126,8 +1171,21 @@ impl LoadCanaryReceipt {
         if self.reason.trim().is_empty() {
             return Err("receipt missing scheduler reason".to_string());
         }
+        if !self.queued && self.queue_wait_ms != 0 {
+            return Err("receipt reports queue wait without queueing".to_string());
+        }
+        if let Some(probe) = &self.probe_v1 {
+            if !self.disposition.is_remote()
+                || probe.rustc_version.as_deref().is_some_and(|v| !LoadProbeV1::valid_version(v))
+                || (probe.simulated && probe.rustc_version.is_some())
+                || self.canary_verified != (probe.release_confirmed
+                    && (probe.simulated || probe.rustc_version.is_some()))
+            {
+                return Err("inconsistent toolchain probe or release evidence".to_string());
+            }
+        }
         match self.disposition {
-            LiveDisposition::Remote => {
+            LiveDisposition::Remote | LiveDisposition::AdmittedUnconfirmed => {
                 if self
                     .selected_worker
                     .as_deref()
@@ -1141,8 +1199,10 @@ impl LoadCanaryReceipt {
                 if self.admitted_slots == 0 {
                     return Err("remote receipt missing admitted_slots > 0".to_string());
                 }
-                if !self.canary_verified {
-                    return Err("remote receipt reported unverified canary".to_string());
+                if self.canary_verified != (self.disposition == LiveDisposition::Remote)
+                    || (!self.canary_verified && self.probe_v1.is_none())
+                {
+                    return Err("remote receipt contradicts probe disposition".to_string());
                 }
             }
             LiveDisposition::LocalFallback
@@ -1155,9 +1215,9 @@ impl LoadCanaryReceipt {
                         self.disposition
                     ));
                 }
-                if self.admitted_slots > 0 || self.canary_verified {
+                if self.admitted_slots > 0 || self.canary_verified || self.runtime_ms != 0 {
                     return Err(format!(
-                        "non-remote receipt ({:?}) must not report admitted_slots > 0 or canary_verified",
+                        "non-remote receipt ({:?}) must not report slots, runtime or verification",
                         self.disposition
                     ));
                 }
@@ -1174,8 +1234,8 @@ impl LoadCanaryReceipt {
             local_job_id: self.submission_id.clone(),
             remote_job_id: self.remote_job_id,
             selected_worker: self.selected_worker.clone(),
-            slots: self.admitted_slots.max(1),
-            kind: JobKind::Check,
+            slots: self.admitted_slots,
+            kind: JobKind::RustcVersion,
             disposition: self.disposition,
             queued: self.queued,
             queue_wait_ms: self.queue_wait_ms,
@@ -1320,6 +1380,24 @@ pub fn build_live_storm_run(
             ));
         }
         match o.disposition {
+            LiveDisposition::AdmittedUnconfirmed => {
+                // Keep the grant visible without inventing a terminal event.
+                events.push(make_load_event(
+                    &cfg.run_id,
+                    &cfg.bead_id,
+                    o.kind,
+                    &o.local_job_id,
+                    "admitted_unconfirmed",
+                    "unknown",
+                    decision::REMOTE,
+                    o.selected_worker.clone(),
+                    o.selected_worker.clone(),
+                    o.queue_depth,
+                    o.runtime_ms,
+                    Some("probe execution or release unconfirmed".to_string()),
+                    o.remote_job_id,
+                ));
+            }
             LiveDisposition::Remote => {
                 events.push(make_load_event(
                     &cfg.run_id,
@@ -1451,6 +1529,9 @@ fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> Storm
         queue_waits.push(o.queue_wait_ms);
         let end_to_end = o.queue_wait_ms.saturating_add(o.runtime_ms);
         match o.disposition {
+            LiveDisposition::AdmittedUnconfirmed => {
+                // Counted in total_jobs. Completion and utilization are unknown.
+            }
             LiveDisposition::Remote => {
                 remote_successes += 1;
                 end_to_ends.push(end_to_end);
@@ -2350,6 +2431,28 @@ mod tests {
     }
 
     #[test]
+    fn load_probe_version_requires_one_recognizable_rustc_line() {
+        for (line, version) in [
+            ("rustc 1.91.1 (abc 2025-11-07)\n", "1.91.1"),
+            ("rustc 1.97.0-nightly (abc 2026-03-26)\r\n", "1.97.0-nightly"),
+        ] {
+            assert_eq!(LoadProbeV1::parse_version(line), Some(version));
+        }
+        for line in [
+            "",
+            "cargo 1.90.0",
+            "rustc",
+            "rustc unknown",
+            "rustc 1..0",
+            "rustc 1.90.0.1",
+            "rustc 1.90.0\nother output",
+            "rustc 1.90.0\u{1b}[m",
+        ] {
+            assert_eq!(LoadProbeV1::parse_version(line), None, "{line:?}");
+        }
+    }
+
+    #[test]
     fn load_canary_receipt_validates_and_feeds_storm_invariants() {
         let receipt = LoadCanaryReceipt {
             submission_id: "rchw-load-1".to_string(),
@@ -2362,11 +2465,31 @@ mod tests {
             queue_wait_ms: 45,
             runtime_ms: 120,
             canary_verified: true,
+            probe_v1: Some(LoadProbeV1 {
+                rustc_version: Some("1.90.0".to_string()),
+                simulated: false,
+                release_confirmed: true,
+            }),
             reason: "admitted_and_verified".to_string(),
             detail: None,
         };
         assert!(receipt.validate_for("rchw-load-1").is_ok());
         assert!(receipt.validate_for("rchw-load-other").is_err());
+        let mut unconfirmed = receipt.clone();
+        unconfirmed.probe_v1.as_mut().unwrap().release_confirmed = false;
+        assert!(unconfirmed.validate_for("rchw-load-1").is_err());
+        unconfirmed.disposition = LiveDisposition::AdmittedUnconfirmed;
+        unconfirmed.canary_verified = false;
+        assert!(unconfirmed.validate_for("rchw-load-1").is_ok());
+        let failed = build_live_storm_run(&cfg(), &[], &[unconfirmed.to_live_job_outcome()]);
+        assert_eq!(failed.summary.total_jobs, 1);
+        assert_eq!(failed.summary.remote_successes, 0);
+        assert_eq!(failed.summary.proof_refusals, 0);
+        assert!(!check_attach_cancel_guidance(&failed.events).passed);
+        assert!(failed.events.iter().all(|e| e.event != event::PASSED));
+        assert!(failed.events.iter().all(|e| {
+            e.command_fingerprint.as_deref() == Some("rustc --version")
+        }));
 
         let mut missing_id = receipt.clone();
         missing_id.remote_job_id = None;
@@ -2387,10 +2510,18 @@ mod tests {
             queue_wait_ms: 0,
             runtime_ms: 0,
             canary_verified: false,
+            probe_v1: None,
             reason: "all_workers_unreachable".to_string(),
             detail: Some("no healthy worker".to_string()),
         };
         assert!(refused.validate_for("rchw-load-2").is_ok());
+        assert_eq!(refused.to_live_job_outcome().slots, 0);
+        let mut contradictory = refused.clone();
+        contradictory.runtime_ms = 1;
+        assert!(contradictory.validate_for("rchw-load-2").is_err());
+        contradictory.runtime_ms = 0;
+        contradictory.queue_wait_ms = 1;
+        assert!(contradictory.validate_for("rchw-load-2").is_err());
         let mut bogus_refused = refused.clone();
         bogus_refused.selected_worker = Some("w1".to_string());
         assert!(bogus_refused.validate_for("rchw-load-2").is_err());
