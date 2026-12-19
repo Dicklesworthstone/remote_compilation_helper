@@ -1,5 +1,4 @@
-//! Executable UCR-39 storage-provider compatibility test backed by the real
-//! durable `rabs-cas` SQLite `SqlMetadataStore<RusqliteEngine>`.
+//! Run the UCR-39 storage-provider contract on each enabled metadata engine.
 //!
 //! Verifies that `rabs_protocol::action_contract::StorageProvider` integrates
 //! cleanly with the production RABS transactional metadata store:
@@ -8,14 +7,24 @@
 //! - dual attempt recording/charging across primary + speculative replicas,
 //! - durability of the single committed publication across SQLite reopen,
 //! - delayed-ACK delivery recovery across successor edge incarnation handoff.
+//! Delivery and charge caches are process-local. Only the CAS objects,
+//! publication and pin are checked across a database reopen.
+
+#![cfg(any(feature = "reference-sqlite", feature = "fsqlite"))]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::Path;
 
+use rabs_cas::blob_store::{
+    BlobStoreLayout, DecodedObject, DurabilityPolicy, FaultPoint, PutError, PutLimits, PutOutcome,
+    put_if_absent, put_if_absent_with_fault, read_verified_object,
+};
+use rabs_cas::digest_set::{DigestRequest, digest_set};
+use rabs_cas::gc::{GcMode, GcWorld, mark_plan, plan_gc, unlink_due};
 use rabs_cas::metadata_store::{
     ActionEntryRow, AuthorityRow, CommitOutcome, PublicationRow, RabsMetadataStore, ResultKindTag,
-    RusqliteEngine, SqlMetadataStore,
+    SqlBackend, SqlEngine, SqlMetadataStore, StoreError,
 };
 use rabs_cas::publication::authority_digest;
 use rabs_protocol::action_contract::{
@@ -43,22 +52,16 @@ use rabs_protocol::version_negotiation::{VersionHello, VersionRange};
 use rabs_protocol::wire_time::PeerId;
 use rabs_protocol::worker_fence::WorkerSessionOffer;
 
-/// `StorageProvider` adapter backed by `rabs-cas`'s durable on-disk SQLite
-/// `SqlMetadataStore<RusqliteEngine>`.
-struct CasSqliteStorageProvider {
-    db_path: PathBuf,
-    store: RefCell<SqlMetadataStore<RusqliteEngine>>,
+struct CasSqliteStorageProvider<E: SqlEngine> {
+    store: RefCell<SqlMetadataStore<E>>,
     publications_cache: BTreeMap<[u8; 32], WinningPublication>,
     delivery_records: BTreeMap<(u128, u128), DeliveryRecoveryRecord>,
     charges: BTreeMap<[u8; 32], Vec<AttemptChargeRecord>>,
     next_pin_id: u128,
 }
 
-impl CasSqliteStorageProvider {
-    fn open(db_path: PathBuf, authority: &CoordinatorAuthority) -> Self {
-        let mut store =
-            SqlMetadataStore::open(RusqliteEngine::open(&db_path).expect("open sqlite engine"))
-                .expect("open metadata store");
+impl<E: SqlEngine> CasSqliteStorageProvider<E> {
+    fn new(mut store: SqlMetadataStore<E>, authority: &CoordinatorAuthority) -> Self {
         let auth_digest = authority_digest(authority);
         store
             .acquire_authority(&AuthorityRow {
@@ -70,20 +73,12 @@ impl CasSqliteStorageProvider {
             })
             .expect("acquire authority");
         Self {
-            db_path,
             store: RefCell::new(store),
             publications_cache: BTreeMap::new(),
             delivery_records: BTreeMap::new(),
             charges: BTreeMap::new(),
             next_pin_id: 1,
         }
-    }
-
-    fn register_durable_object(&mut self, object: &ObjectId, path: &str) {
-        self.store
-            .borrow_mut()
-            .record_object_location(&object.0, 1024, path, Some(1), "raw-v1", true)
-            .expect("record durable object location");
     }
 
     fn seed_action_and_generation(
@@ -106,7 +101,7 @@ impl CasSqliteStorageProvider {
     }
 }
 
-impl StorageProvider for CasSqliteStorageProvider {
+impl<E: SqlEngine> StorageProvider for CasSqliteStorageProvider<E> {
     fn has_object_closure(&self, objects: &[ObjectId]) -> Result<bool, ProviderError> {
         let mut store = self.store.borrow_mut();
         for obj in objects {
@@ -275,10 +270,134 @@ fn candidate(peer: &str, boot: u64, inc: u128) -> WorkerRouteCandidate {
     }
 }
 
+fn object_id(bytes: &[u8]) -> ObjectId {
+    ObjectId(
+        digest_set(bytes, DigestRequest::default(), None)
+            .unwrap()
+            .atp_content_id,
+    )
+}
+
+fn verified(store: &mut dyn RabsMetadataStore, object: &ObjectId) -> Option<Vec<u8>> {
+    read_verified_object(store, &object.0, 1024, |_, _| {
+        DecodedObject::UnsupportedEncoding
+    })
+    .unwrap()
+}
+
+// Exercise the two sides of the metadata commit on distinct object paths.
+// The same assertions on bytes, rows and GC receipts apply to both engines.
+fn exercise_object_recovery<E: SqlEngine>(
+    layout: &BlobStoreLayout,
+    reopen: &impl Fn() -> SqlMetadataStore<E>,
+) {
+    let world = GcWorld {
+        reclaim_budget: 4,
+        reconciliation_complete: true,
+        ..GcWorld::default()
+    };
+    for (seq, fault, bytes) in [
+        (10, FaultPoint::DirectorySynced, b"before commit".as_slice()),
+        (20, FaultPoint::MetadataRecorded, b"after commit".as_slice()),
+    ] {
+        let object = object_id(bytes);
+        let mut store = reopen();
+        let put = |store: &mut SqlMetadataStore<E>, mut data: &[u8], cut| {
+            put_if_absent_with_fault(
+                layout,
+                store,
+                &object.0,
+                &mut data,
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+                cut,
+            )
+        };
+        assert!(matches!(
+            put(&mut store, b"wrong bytes", None),
+            Err(PutError::DeclaredDigestMismatch { .. })
+        ));
+        assert!(!store.object_located(&object.0).unwrap());
+        assert_eq!(
+            put(&mut store, bytes, Some(fault)),
+            Err(PutError::CrashInjected(fault))
+        );
+        drop(store);
+
+        let mut store = reopen();
+        let committed = fault == FaultPoint::MetadataRecorded;
+        assert_eq!(store.object_durably_located(&object.0).unwrap(), committed);
+        assert_eq!(
+            verified(&mut store, &object).as_deref(),
+            committed.then_some(bytes)
+        );
+        assert!(store.list_publications().unwrap().is_empty());
+        // A replay verifies the persisted bytes before repairing a missing
+        // location. Neither cut may produce a second object or location.
+        let duplicate = put(&mut store, bytes, None).unwrap();
+        assert!(matches!(duplicate, PutOutcome::IdempotentDuplicate { .. }));
+        assert_eq!(store.object_locations(&object.0).unwrap().len(), 1);
+        let pin = u128::from(seq);
+        store
+            .create_pin(
+                pin,
+                &object.0,
+                "edge",
+                "delivery",
+                None,
+                None,
+                true,
+                "awaiting ack",
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = reopen();
+        assert_eq!(verified(&mut store, &object).as_deref(), Some(bytes));
+        let retained = plan_gc(&mut store, &world, GcMode::Emergency, seq).unwrap();
+        assert!(retained.reclaim.is_empty());
+        assert_eq!(retained.protected.len(), 1);
+        store.release_pin(pin, "edge").unwrap();
+        let plan = plan_gc(&mut store, &world, GcMode::Normal, seq + 1).unwrap();
+        assert_eq!(mark_plan(&mut store, &plan, 1).unwrap(), 1);
+        drop(store);
+
+        let mut store = reopen();
+        let receipt = unlink_due(&mut store, &world, GcMode::Normal, seq + 2).unwrap();
+        assert_eq!(receipt.unlinked, plan.reclaim);
+        drop(store);
+        assert!(!reopen().object_located(&object.0).unwrap());
+    }
+}
+
+#[cfg(feature = "reference-sqlite")]
 #[test]
 fn ucr39_durable_cas_sqlite_storage_provider_fences_publication_and_survives_reopen() {
+    exercise_storage(
+        rabs_cas::metadata_store::RusqliteEngine::open,
+        SqlBackend::Rusqlite,
+    );
+}
+
+#[cfg(feature = "fsqlite")]
+#[test]
+fn ucr39_frankensqlite_storage_provider_fences_publication_and_survives_reopen() {
+    exercise_storage(
+        rabs_cas::metadata_store::FsqliteEngine::open,
+        SqlBackend::FrankenSqlite,
+    );
+}
+
+fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expected: SqlBackend) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("ucr39-metadata.db");
+    let reopen = || {
+        let store = SqlMetadataStore::open(open(&db_path).unwrap()).unwrap();
+        assert_eq!(store.backend(), expected);
+        store
+    };
+    let layout = BlobStoreLayout::open(&dir.path().join("cas")).unwrap();
+    exercise_object_recovery(&layout, &reopen);
 
     let authority = CoordinatorAuthority {
         cluster_id: ClusterId("ucr39-cas-cluster".to_owned()),
@@ -304,7 +423,7 @@ fn ucr39_durable_cas_sqlite_storage_provider_fences_publication_and_survives_reo
             current: 2,
         },
     };
-    let storage = CasSqliteStorageProvider::open(db_path.clone(), &authority);
+    let storage = CasSqliteStorageProvider::new(reopen(), &authority);
     let mut adapter =
         ActionAdmissionAdapter::new(authority.clone(), storage, store, FramedAtpPeer::new(hello));
 
@@ -413,9 +532,9 @@ fn ucr39_durable_cas_sqlite_storage_provider_fences_publication_and_survives_reo
         )
         .unwrap();
 
-    let manifest = ObjectId(digest("rabs.object.sha256.v1", 0x41));
-    let ev1 = ObjectId(digest("rabs.object.sha256.v1", 0x42));
-    let ev2 = ObjectId(digest("rabs.object.sha256.v1", 0x43));
+    let manifest = object_id(b"manifest");
+    let ev1 = object_id(b"primary");
+    let ev2 = object_id(b"speculative");
 
     // Failing control: before durable CAS object locations exist, offer is refused.
     let sem = digest("rabs.semantic-result-projection.sha256.v1", 0x51);
@@ -431,16 +550,23 @@ fn ucr39_durable_cas_sqlite_storage_provider_fences_publication_and_survives_reo
         Err(rabs_protocol::action_contract::ContractError::IncompleteObjectClosure)
     );
 
-    // Record durable locations in SQLite, then commit primary and fence speculative.
-    adapter
-        .storage_mut()
-        .register_durable_object(&manifest, "objects/41");
-    adapter
-        .storage_mut()
-        .register_durable_object(&ev1, "objects/42");
-    adapter
-        .storage_mut()
-        .register_durable_object(&ev2, "objects/43");
+    // Publish actual bytes before granting closure to either offer.
+    for (object, mut bytes) in [
+        (&manifest, b"manifest".as_slice()),
+        (&ev1, b"primary".as_slice()),
+        (&ev2, b"speculative".as_slice()),
+    ] {
+        let stored = put_if_absent(
+            &layout,
+            adapter.storage_mut().store.get_mut(),
+            &object.0,
+            &mut bytes,
+            PutLimits::default(),
+            DurabilityPolicy::FULL,
+        )
+        .unwrap();
+        assert!(matches!(stored, PutOutcome::Stored { .. }));
+    }
 
     let winner = match adapter
         .adjudicate_offer(
@@ -534,10 +660,13 @@ fn ucr39_durable_cas_sqlite_storage_provider_fences_publication_and_survives_reo
 
     // Drop the adapter and reopen the on-disk SQLite metadata store to prove
     // the single winning publication survived process restart.
-    let path = adapter.storage().db_path.clone();
     drop(adapter);
-    let mut reopened = SqlMetadataStore::open(RusqliteEngine::open(&path).expect("reopen sqlite"))
-        .expect("reopen");
+    let mut reopened = reopen();
     assert!(reopened.has_publication(&action_key).expect("has pub"));
     assert_eq!(reopened.list_publications().expect("list pubs").len(), 1);
+    assert_eq!(
+        verified(&mut reopened, &winner.manifest_id).as_deref(),
+        Some(b"manifest".as_slice())
+    );
+    assert!(!reopened.pin_row(1).unwrap().unwrap().released);
 }
