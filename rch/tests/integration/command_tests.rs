@@ -240,6 +240,9 @@ fn execution_diagnose_and_admit_use_the_same_command_toolchain_and_job_estimate(
                     }
                     Err(error) => panic!("accept fixture connection: {error}"),
                 };
+                // BSD accept() hands back the listener's O_NONBLOCK; Linux does
+                // not. The reads below rely on blocking with a timeout.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -624,6 +627,7 @@ mod source_topology_cli {
                         }
                         Err(error) => panic!("accept fixture connection: {error}"),
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(3)))
                         .unwrap();
@@ -4394,6 +4398,7 @@ impl FallbackDaemonServer {
                         }
                         Err(error) => panic!("accept fallback fixture connection: {error}"),
                     };
+                    stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
@@ -6758,6 +6763,7 @@ fn cli_envelope_contract_self_test_run_and_preview() {
                 Err(e) => panic!("self-test socket: {e}"),
             }
         };
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -7526,6 +7532,7 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                     }
                     Err(err) => panic!("accept failed: {err}"),
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
