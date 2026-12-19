@@ -65,6 +65,10 @@ impl RecoveryRecipe {
         if let Some(preparation) = &self.fresh_job_results {
             authority["fresh_job_results"] = serde_json::to_value(preparation)?;
         }
+        // Whether a platform rejection ends delivery successfully (bd-l6y0x).
+        if self.program_run {
+            authority["program_run"] = Value::Bool(true);
+        }
         Ok(blake3::hash(&serde_json::to_vec(&authority)?)
             .to_hex()
             .to_string())
@@ -502,6 +506,23 @@ mod fresh_job_results_tests {
             .to_hex()
             .to_string();
         assert_eq!(recipe.publication_binding(0, true).unwrap(), legacy_binding);
+    }
+
+    /// bd-l6y0x: journals written before `program_run` keep the rejection and
+    /// their binding; a `cargo run` recipe carries the fact durably and seals it.
+    #[test]
+    fn program_run_defaults_off_for_old_journals_and_is_sealed_when_set() {
+        let mut recipe = legacy_recipe();
+        assert!(!recipe.program_run);
+        let ordinary = recipe.publication_binding(0, true).unwrap();
+        assert!(recipe.storage_value().unwrap().get("program_run").is_none());
+
+        recipe.program_run = true;
+        let stored = recipe.storage_value().unwrap();
+        assert_eq!(stored["program_run"], Value::Bool(true));
+        let decoded: RecoveryRecipe = serde_json::from_value(stored).unwrap();
+        assert!(decoded.program_run);
+        assert_ne!(recipe.publication_binding(0, true).unwrap(), ordinary);
     }
 
     #[test]

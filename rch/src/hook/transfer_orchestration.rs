@@ -4695,6 +4695,10 @@ async fn execute_remote_compilation_inner(
     let platform_preflight =
         kind_has_enumerable_output_contract(artifact_kind) && !foreign_artifact_gate_disabled();
     let mut platform_rejected = false;
+    // `cargo run` already returned its result: the program ran on the worker.
+    // A foreign-platform executable it leaves behind is not a delivery failure
+    // (bd-l6y0x); the collection decision below keeps the program's status.
+    let program_run = rch_common::patterns::is_cargo_run_invocation(policy_command);
     // Step 3: Retrieve artifacts
     if (result.success() || go_coverage_present) && !artifacts_failed {
         if let Some(loop_ref) = heartbeat_loop.as_ref() {
@@ -4764,7 +4768,9 @@ async fn execute_remote_compilation_inner(
                         .await?
                     {
                         platform_rejected = true;
-                        reporter.summary_critical(&format!("[RCH] {rejection}"));
+                        if !program_run {
+                            reporter.summary_critical(&format!("[RCH] {rejection}"));
+                        }
                         anyhow::bail!(rejection);
                     }
                     if let Some(progress) = &mut download_progress {
@@ -4949,7 +4955,9 @@ async fn execute_remote_compilation_inner(
                             .await?
                         {
                             platform_rejected = true;
-                            reporter.summary_critical(&format!("[RCH] {rejection}"));
+                            if !program_run {
+                                reporter.summary_critical(&format!("[RCH] {rejection}"));
+                            }
                             anyhow::bail!(rejection);
                         }
                         if let Some(progress) = &mut target_progress {
@@ -5242,6 +5250,19 @@ async fn execute_remote_compilation_inner(
             worker_config.id, result.exit_code,
         ));
         Some(ErrorCode::BuildArtifactMissing)
+    } else if result.success() && platform_rejected && program_run {
+        // bd-l6y0x: the program already ran on the worker and its exit status
+        // is the result. Its executable targets the worker's platform, so it
+        // stays there; local outputs are untouched, exactly as for E327.
+        reporter.summary_critical(&format!(
+            "[RCH] cargo run finished on {}; its executable was built for the worker's \
+             platform, not {}, so it stays on the worker and the local target directory \
+             was not updated ({}).",
+            worker_config.id,
+            expected_triple,
+            ErrorCode::BuildArtifactForeignTarget.code_string(),
+        ));
+        None
     } else if result.success() && platform_rejected {
         // The preflight already reported E327 and left local outputs untouched.
         // Do not replace it with a connectivity diagnosis.
@@ -5515,7 +5536,8 @@ async fn execute_remote_compilation_inner(
             &sync_result,
             result.duration_ms,
             artifacts_result.as_ref(),
-            artifacts_failed || collection_error.is_some(),
+            // A `cargo run` executable left on the worker was skipped, not lost.
+            (artifacts_failed && !(platform_rejected && program_run)) || collection_error.is_some(),
             cache_hit(&sync_result),
             succeeded,
         );

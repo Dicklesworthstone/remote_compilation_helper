@@ -101,6 +101,11 @@ pub(crate) struct RecoveryRecipe {
     pinned_triple: Option<String>,
     allow_foreign: bool,
     package_archive: bool,
+    /// The command is a `cargo run` (bd-l6y0x): its program already returned
+    /// its exit status on the worker, so a foreign-platform executable left
+    /// there is not a delivery failure. Older journals keep the rejection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    program_run: bool,
     /// Persisted before execution: a successful captured build cannot publish
     /// until its complete, same-attempt Cargo receipt supplies the output set.
     #[serde(default)]
@@ -795,6 +800,7 @@ impl RecoveryRecipe {
                 && self.pinned_triple.is_none()
                 && !self.allow_foreign
                 && !self.package_archive
+                && !self.program_run
                 && self.pair.is_none()
                 && self.retire_root.is_none()
                 && self.retained_root.is_none()
@@ -2196,6 +2202,7 @@ impl RecoverySession {
             pinned_triple: None,
             allow_foreign: false,
             package_archive: false,
+            program_run: false,
             cargo_output_capture: None,
             build_system_output_capture: None,
             go_coverage_capture: None,
@@ -2545,6 +2552,7 @@ impl RecoverySession {
             pinned_triple,
             allow_foreign: foreign_artifact_gate_disabled(),
             package_archive: sync_back_verified_zero_package_archives(Some(0), command),
+            program_run: rch_common::patterns::is_cargo_run_invocation(command),
             cargo_output_capture,
             build_system_output_capture: (!WorkerPlatform::from_worker(worker).is_windows())
                 .then(|| BuildSystemOutputDiscovery::for_command(kind, command))
@@ -6788,6 +6796,20 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 )
                 .await;
                 match preflight {
+                    Ok(Some(_)) if session.recipe.program_run => {
+                        // bd-l6y0x, as on the live path: the program's exit
+                        // status stands; its executable stays on the worker.
+                        let _ = writeln!(
+                            std::io::stderr().lock(),
+                            "[RCH] cargo run finished on {}; its executable was built for the \
+                             worker's platform, not {}, so it stays on the worker and the local \
+                             target directory was not updated ({}).",
+                            worker.id,
+                            session.recipe.expected_triple,
+                            ErrorCode::BuildArtifactForeignTarget.code_string(),
+                        );
+                        break;
+                    }
                     Ok(Some(rejection)) => {
                         let _ = writeln!(std::io::stderr().lock(), "[RCH] {rejection}");
                         exit = EXIT_ARTIFACT_TRANSFER_FAILED;
@@ -7039,6 +7061,51 @@ mod tests {
         )
         .unwrap();
         (directory, session, request)
+    }
+
+    /// bd-l6y0x: recovery must give a `cargo run` the same answer as the live
+    /// path, so the recipe records it before execution; builds never qualify.
+    #[test]
+    fn prepared_recipe_records_cargo_run_for_platform_rejection_recovery() {
+        for (command, expected) in [
+            ("cargo run -q -p app -- --version", true),
+            ("cargo r --release", true),
+            ("cargo build -p app", false),
+            ("cargo build --bin run", false),
+        ] {
+            let (directory, writer, worker) = preparation_fixture();
+            let remote_source = "/data/projects/source-recovery";
+            let pipeline = TransferPipeline::new(
+                directory.path().to_owned(),
+                "program-run-recovery".into(),
+                "program-run-recovery".into(),
+                TransferConfig::default(),
+            )
+            .with_remote_path_override(remote_source);
+            let session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec![remote_source.into()],
+                None,
+                None,
+                None,
+                TransferConfig::default(),
+                directory.path().to_owned(),
+                None,
+                Some(CompilationKind::CargoBuild),
+                command,
+                &[],
+                "abc123".into(),
+            )
+            .unwrap();
+            let restored: RecoveryRecipe = serde_json::from_value(
+                writer.snapshot().recovery.expect("persisted output policy"),
+            )
+            .unwrap();
+            assert_eq!(session.recipe.program_run, expected, "{command}");
+            assert_eq!(restored.program_run, expected, "{command}");
+        }
     }
 
     fn fresh_results_receipt(

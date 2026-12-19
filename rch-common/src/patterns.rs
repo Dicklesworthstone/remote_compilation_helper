@@ -3323,6 +3323,21 @@ fn classify_go(cmd: &str) -> Classification {
     }
 }
 
+/// Classification reason for `cargo run`, shared with [`is_cargo_run_invocation`].
+const CARGO_RUN_REASON: &str = "cargo run (includes build)";
+
+/// Whether `command` is an offloaded `cargo run`: Cargo builds the program and
+/// then executes it on the worker. The program's exit status and output are the
+/// command's result; the executable is a by-product of the worker's platform.
+///
+/// Decided by the classifier itself, so env prefixes, wrappers, `+toolchain`,
+/// global flags and the `r` alias are recognized exactly as for offloading.
+pub fn is_cargo_run_invocation(command: &str) -> bool {
+    let classification = classify_command(command);
+    classification.kind == Some(CompilationKind::CargoBuild)
+        && classification.reason == CARGO_RUN_REASON
+}
+
 /// Whether Cargo will build and verify a package archive without publishing it.
 ///
 /// Kept separate from the protocol kind so the client can use the existing
@@ -3836,11 +3851,7 @@ fn classify_cargo_args<'a>(
         "doc" => Classification::compilation(CompilationKind::CargoDoc, 0.85, "cargo doc"),
         "run" | "r" => {
             // cargo run compiles first, so it's a compilation command
-            Classification::compilation(
-                CompilationKind::CargoBuild,
-                0.85,
-                "cargo run (includes build)",
-            )
+            Classification::compilation(CompilationKind::CargoBuild, 0.85, CARGO_RUN_REASON)
         }
         "bench" => Classification::compilation(CompilationKind::CargoBench, 0.90, "cargo bench"),
         // `cargo zigbuild ...` — cross-compile via zig. Same offload shape as
@@ -7988,6 +7999,43 @@ mod regression_classification {
             let detailed = classify_command_detailed(command).classification;
             assert!(!detailed.is_compilation, "{command}: {detailed:?}");
             assert!(!is_cargo_package_verification(command), "{command}");
+        }
+    }
+
+    /// bd-l6y0x: a successful `cargo run` keeps the program's exit status when
+    /// its foreign-platform executable stays on the worker. Only real offloaded
+    /// `cargo run` invocations may qualify; builds and look-alikes must not.
+    #[test]
+    fn cargo_run_invocation_is_recognized_through_the_classifier() {
+        for command in [
+            "cargo run",
+            "cargo r -p xtask -- check-contracts",
+            "cargo +nightly run --release",
+            "cargo --offline run -j 2",
+            "cargo run -- --help",
+            "CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo run --offline --config 'profile.dev.debug=0' -j 2 -q -p xtask -- check-contracts --json",
+            "cargo run -j 1 --manifest-path crates/lab/fos-fuzz/Cargo.toml --locked --offline -- nuc10 timer-ports-diff 128",
+        ] {
+            let classification = classify_command(command);
+            assert_eq!(
+                classification.kind,
+                Some(CompilationKind::CargoBuild),
+                "{command}: {classification:?}"
+            );
+            assert!(is_cargo_run_invocation(command), "{command}");
+        }
+        for command in [
+            "cargo build",
+            "cargo b --bin run",
+            "cargo build -p run",
+            "cargo test run",
+            "cargo check",
+            "cargo bench",
+            "cargo run --help",
+            "cargo package",
+            "echo cargo run",
+        ] {
+            assert!(!is_cargo_run_invocation(command), "{command}");
         }
     }
 
