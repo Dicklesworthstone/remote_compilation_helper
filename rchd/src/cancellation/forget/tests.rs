@@ -243,6 +243,7 @@ async fn forget_shares_cancellation_admission() {
         hook_pid: build.hook_pid,
         hook_process_identity: build.hook_process_identity.clone(),
         remote_pgid_file: build.remote_pgid_file.clone(),
+        wrapper_already_exited: false,
         abandoned_unlaunched: false,
     };
     orch.active.lock().unwrap().insert(phantom, claim);

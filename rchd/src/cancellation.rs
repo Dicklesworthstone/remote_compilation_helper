@@ -140,6 +140,10 @@ pub struct CancellationRecord {
     /// Boot+start evidence binding the recorded PID to its owning wrapper.
     #[serde(skip)]
     pub hook_process_identity: Option<String>,
+    /// Observed before the first signal. A process killed by this cancellation
+    /// is not an abandoned wrapper, even though both are gone at cleanup.
+    #[serde(skip)]
+    wrapper_already_exited: bool,
     pub remote_pgid_file: Option<String>,
     /// The reservation was abandoned by exact pre-source evidence or the silence
     /// policy (see [`provably_unlaunched_before_source`] and
@@ -740,6 +744,7 @@ impl CancellationOrchestrator {
                 slots_released: 0,
                 hook_pid: build.hook_pid,
                 hook_process_identity: build.hook_process_identity.clone(),
+                wrapper_already_exited: false,
                 abandoned_unlaunched,
                 remote_pgid_file: build.remote_pgid_file,
             };
@@ -778,9 +783,9 @@ impl CancellationOrchestrator {
             // Proven exit of the original wrapper permits remote recovery.
             // A reused PID is never adopted or signalled; uncertainty still
             // retains ownership rather than treating a failed probe as exit.
-            if wrapper_process_state(current.hook_pid, current.hook_process_identity.as_deref())
-                == WrapperProcessState::Unverified
-            {
+            let wrapper =
+                wrapper_process_state(current.hook_pid, current.hook_process_identity.as_deref());
+            if wrapper == WrapperProcessState::Unverified {
                 return CancelBuildResponse {
                     status: "failed".into(),
                     build_id,
@@ -800,6 +805,7 @@ impl CancellationOrchestrator {
                         client_lease_owns_source(&context.client_lease_dir, wrapper)
                     });
             record.hook_pid = current.hook_pid;
+            record.wrapper_already_exited = wrapper == WrapperProcessState::Exited;
             record.worker_endpoint = current.worker_endpoint;
             record.remote_pgid_file = current.remote_pgid_file;
             record.hook_process_identity = current.hook_process_identity.clone();
@@ -1441,6 +1447,24 @@ impl CancellationOrchestrator {
         let worker_health = self.capture_worker_health_snapshot(ctx, worker_id).await;
 
         if let Some(state) = claimed_active {
+            // #134: the wrapper can die after persisting a confirmed failure
+            // but before releasing the slot (e.g. the source barrier changed).
+            // Only change what history reports. Cancellation, cache feedback
+            // and source retirement retain their own independent evidence.
+            let exit_code = if record.reason == CancelReason::StuckDetector
+                && record.wrapper_already_exited
+                && !record.abandoned_unlaunched
+            {
+                crate::lease_recovery::abandoned_remote_failure(
+                    &state,
+                    &ctx.client_lease_dir,
+                    std::path::Path::new(&ctx.socket_path),
+                )
+                .await
+                .unwrap_or(130)
+            } else {
+                130
+            };
             let cancellation = BuildCancellationMetadata {
                 operation_id: operation_id.clone(),
                 origin: cancel_origin.clone(),
@@ -1462,7 +1486,7 @@ impl CancellationOrchestrator {
                 &state.worker_id,
                 state.local_wrapper_id.as_deref(),
                 crate::history::BuildCompletion {
-                    exit_code: 130,
+                    exit_code,
                     duration_ms: None,
                     bytes_transferred: None,
                     disk_peak_output_bytes: None,
@@ -2293,6 +2317,7 @@ wait
             hook_pid: 12345,
             hook_process_identity: None,
             remote_pgid_file: None,
+            wrapper_already_exited: false,
             abandoned_unlaunched: false,
         }
     }
@@ -2953,6 +2978,177 @@ wait
             &identity.local_wrapper_id
         ));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), oversized_len);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn abandoned_wrapper_failure_survives_cleanup_and_daemon_restart() {
+        use rch_common::job_identity::{
+            DURABLE_JOB_LEASE_SCHEMA_VERSION, DurableJobLease, JobIdentity,
+        };
+        use rch_common::process_identity::ProcessIdentity;
+        use std::process::Stdio;
+
+        for (case, expected) in [
+            ("source barrier", 101),
+            ("other failure", 17),
+            ("user", 130),
+            ("timeout", 130),
+            ("live before cancellation", 130),
+            ("undelivered success", 130),
+            ("different attempt", 130),
+            ("different endpoint", 130),
+            ("different build", 130),
+            ("different daemon", 130),
+            ("daemon record absent", 130),
+            ("legacy lease", 130),
+            ("different process", 130),
+            ("prelaunch", 130),
+            ("malformed exit", 130),
+            ("conflicting delivery", 130),
+        ] {
+            let directory = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let path = directory.path().join("history.jsonl");
+            let history = Arc::new(BuildHistory::new(10).with_persistence(path.clone()));
+            let pool = WorkerPool::new();
+            let config = rch_common::WorkerConfig {
+                id: WorkerId::new("source-barrier"),
+                host: "worker.example".into(),
+                total_slots: 4,
+                ..Default::default()
+            };
+            pool.add_worker(config.clone()).await;
+            let worker = pool.get(&config.id).await.unwrap();
+            assert!(worker.reserve_slots(3).await);
+            let ctx = make_test_context(pool, Arc::clone(&history));
+            let mut child = std::process::Command::new("/bin/cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let identity = JobIdentity::new_local();
+            let wrapper = identity.local_wrapper_id.clone();
+            let active = history
+                .try_start_active_build_with_waiter(
+                    "lost-release".into(),
+                    config.id.to_string(),
+                    "cargo test".into(),
+                    child.id(),
+                    Some(wrapper.clone()),
+                    2,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission::default(),
+                    Some(worker.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            let build = history
+                .record_build_heartbeat(rch_common::BuildHeartbeatRequest {
+                    build_id: active.id,
+                    worker_id: config.id.clone(),
+                    hook_pid: Some(child.id()),
+                    local_wrapper_id: Some(wrapper.clone()),
+                    remote_pgid_file: None,
+                    phase: rch_common::BuildHeartbeatPhase::Execute,
+                    detail: Some("remote_exec_start".into()),
+                    progress_counter: None,
+                    progress_percent: None,
+                })
+                .unwrap();
+            let wrapper_state =
+                || wrapper_process_state(build.hook_pid, build.hook_process_identity.as_deref());
+            let live = wrapper_state();
+            assert_eq!(live, WrapperProcessState::Running);
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+            assert_eq!(wrapper_state(), WrapperProcessState::Exited);
+            let mut lease = DurableJobLease::new(
+                identity,
+                child.id(),
+                None,
+                None,
+                1,
+                true,
+                false,
+                "blake3:barrier".into(),
+            );
+            lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            lease.daemon_socket_path = Some(ctx.socket_path.clone().into());
+            lease.process_birth = build
+                .hook_process_identity
+                .as_deref()
+                .and_then(ProcessIdentity::from_record);
+            assert!(lease.process_birth.is_some());
+            lease.admit(build.id, build.worker_id.clone(), 2);
+            lease.heartbeat("finalize", 3);
+            let attempt = "0123456789abcdef0123456789abcdef";
+            let mut recipe = serde_json::json!({
+                "version": 2, "wrapper_id": wrapper, "worker": config, "build_id": build.id,
+                "identity": attempt, "transfer": {"remote_base": "/work/"},
+                "completion": format!("/work/recovery-{}-{attempt}.done", build.id),
+                "prepared": true, "execution_started": true, "preparation_cancelled": false,
+                "source_roots": ["/work/repo"], "retired": false, "exit_code": 101,
+                "returned": null
+            });
+            let mut record = test_record(CancellationState::Completed, 0, true);
+            record.build_id = build.id;
+            record.worker_id = build.worker_id.clone();
+            record.worker_endpoint = build.worker_endpoint.clone();
+            record.hook_pid = build.hook_pid;
+            record.hook_process_identity = build.hook_process_identity.clone();
+            record.wrapper_already_exited = wrapper_state() == WrapperProcessState::Exited;
+            record.reason = CancelReason::StuckDetector;
+            record.remote_kill_confirmed = true;
+            record.slots_released = 0;
+            match case {
+                "user" => record.reason = CancelReason::User,
+                "timeout" => record.reason = CancelReason::Timeout,
+                "live before cancellation" => {
+                    record.wrapper_already_exited = live == WrapperProcessState::Exited;
+                }
+                "other failure" => recipe["exit_code"] = 17.into(),
+                "undelivered success" => recipe["exit_code"] = 0.into(),
+                "different attempt" => recipe["identity"] = "a".repeat(32).into(),
+                "different endpoint" => recipe["worker"]["host"] = "elsewhere.example".into(),
+                "different build" => recipe["build_id"] = (build.id + 1).into(),
+                "different daemon" => lease.daemon_socket_path = Some(path.clone()),
+                "daemon record absent" => recipe["daemon_record_absent"] = true.into(),
+                "legacy lease" => lease.schema_version = 1,
+                "different process" => lease.wrapper_pid = std::process::id(),
+                "prelaunch" => recipe["execution_started"] = false.into(),
+                "malformed exit" => recipe["exit_code"] = 256.into(),
+                "conflicting delivery" => recipe["returned"] = 102.into(),
+                "source barrier" => {}
+                _ => unreachable!(),
+            }
+            lease.recovery = Some(recipe);
+            let journal = ctx.client_lease_dir.join(format!("{wrapper}.json"));
+            let original = serde_json::to_vec(&lease).unwrap();
+            std::fs::write(&journal, &original).unwrap();
+
+            let owner = CancellationOrchestrator::new(test_config(), test_events());
+            owner.run_cleanup(&ctx, &mut record).await;
+            assert_eq!(record.slots_released, 2, "{case}");
+            assert_eq!(worker.used_slots(), 1, "{case}");
+            assert_eq!(std::fs::read(&journal).unwrap(), original, "{case}");
+            assert!(client_lease_owns_source(&ctx.client_lease_dir, &wrapper));
+            let restored = BuildHistory::load_from_file(&path, 10).unwrap();
+            for h in [history.as_ref(), &restored] {
+                let fences = h.source_fence_owners("lost-release", |id| {
+                    client_lease_owns_source(&ctx.client_lease_dir, id)
+                });
+                assert_eq!(fences.get(&build.worker_id), Some(&wrapper), "{case}");
+                let (receipt, preparation_only) = h.terminal_operation(build.id, &wrapper).unwrap();
+                assert!(!preparation_only, "{case}");
+                assert_eq!(receipt.exit_code, expected, "{case}");
+                assert!(receipt.cancellation.unwrap().history_cancelled, "{case}");
+                assert!(h.active_build(build.id).is_none());
+            }
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4790,6 +4986,7 @@ wait
             hook_pid: 0,
             hook_process_identity: None,
             remote_pgid_file: None,
+            wrapper_already_exited: false,
             abandoned_unlaunched: false,
         };
 
@@ -4827,6 +5024,7 @@ wait
             hook_pid: 0,
             hook_process_identity: None,
             remote_pgid_file: None,
+            wrapper_already_exited: false,
             abandoned_unlaunched: false,
         };
 
