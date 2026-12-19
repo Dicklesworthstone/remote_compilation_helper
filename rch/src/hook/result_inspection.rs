@@ -815,7 +815,19 @@ mod tests {
         );
         symlink("reports", output.join("link")).unwrap();
         symlink("test", output.join("reports/link")).unwrap();
+        #[cfg(not(target_vendor = "apple"))]
         rustix::fs::mkfifoat(CWD, output.join("reports/fifo"), Mode::RUSR | Mode::WUSR).unwrap();
+        // rustix has no mkfifoat on Apple targets and this crate forbids
+        // unsafe code, so make the FIFO with the system tool there.
+        #[cfg(target_vendor = "apple")]
+        assert!(
+            std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(output.join("reports/fifo"))
+                .status()
+                .unwrap()
+                .success()
+        );
         for unsafe_path in ["link/test", "reports/link", "reports/fifo"] {
             assert!(current_hash(&target, Path::new(unsafe_path), || {}).is_err());
         }
