@@ -795,6 +795,16 @@ pub mod journal {
         /// `None` means another handle owns this journal. Callers must not wait
         /// inside admission scans or continue a destructive operation unlocked.
         pub fn try_acquire(lease_path: &Path) -> Result<Option<Self>> {
+            Self::open_gate(lease_path, true)
+        }
+
+        /// Inspect an existing journal under the same exclusive lock as its
+        /// writer. Missing history must never leave a new gate behind.
+        pub fn try_acquire_existing(lease_path: &Path) -> Result<Option<Self>> {
+            Self::open_gate(lease_path, false)
+        }
+
+        fn open_gate(lease_path: &Path, create: bool) -> Result<Option<Self>> {
             let path = lease_path.with_extension("recovery.lock");
             let parent = path.parent().context("recovery lock has no parent")?;
             let name = CString::new(
@@ -812,15 +822,27 @@ pub mod journal {
             };
             match std::fs::symlink_metadata(&path) {
                 Ok(metadata) => ensure!(safe(&metadata), "unsafe recovery lock file"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) if create && error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+            let (flags, mode) = if create {
+                (
+                    OFlags::RDWR
+                        | OFlags::CREATE
+                        | OFlags::CLOEXEC
+                        | OFlags::NOFOLLOW
+                        | OFlags::NONBLOCK
+                        | OFlags::NOCTTY,
+                    Mode::RUSR | Mode::WUSR,
+                )
+            } else {
+                (READ_FLAGS, Mode::empty())
+            };
             let gate = File::from(rustix::fs::openat(
                 directory.as_fd(),
                 name.as_c_str(),
-                OFlags::RDWR | OFlags::CREATE | flags,
-                Mode::RUSR | Mode::WUSR,
+                flags,
+                mode,
             )?);
             ensure!(safe(&gate.metadata()?), "unsafe recovery lock file");
             let named_gate = File::from(rustix::fs::openat(
@@ -913,6 +935,36 @@ pub mod journal {
             let snapshot = read_regular_at(self.directory.as_fd(), &self.journal_name)?;
             self.verify()?;
             Ok(snapshot)
+        }
+
+        /// Limit the allocation before decoding an explicitly requested
+        /// inspection. Verify ownership before consuming any journal data.
+        pub fn read_private_snapshot(&self, limit: u64) -> Result<(File, Vec<u8>)> {
+            self.verify()?;
+            let mut file = File::from(
+                rustix::fs::openat(
+                    self.directory.as_fd(),
+                    self.journal_name.as_c_str(),
+                    READ_FLAGS,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.uid() == rustix::process::geteuid().as_raw()
+                    && metadata.nlink() == 1
+                    && metadata.mode() & 0o077 == 0,
+                "unsafe job journal for inspection"
+            );
+            let bytes = read_bounded_journal_bytes(
+                &mut file,
+                metadata.len(),
+                limit.min(MAX_JOB_LEASE_JOURNAL_BYTES),
+            )?;
+            self.verify()?;
+            Ok((file, bytes))
         }
 
         /// Durably preserve the exact current journal before its recovery

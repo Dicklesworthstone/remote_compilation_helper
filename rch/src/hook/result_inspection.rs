@@ -1,0 +1,839 @@
+//! One explicit, read-only lookup against an acknowledged job. No discovery,
+//! recovery, or trust in files left behind by a different invocation.
+use super::*;
+use crate::hook::{
+    JobJournalBusy, absolute_lease_path, durable_lease_path, normalize_repository_relative_path,
+};
+use anyhow::{Context, Result, ensure};
+use publication_copy::{read_flags, same_entry};
+use rch_common::job_identity::{
+    DURABLE_JOB_LEASE_SCHEMA_VERSION, JobLifecycleState, canonical_wrapper,
+    journal::{JournalDocumentError, lease_bytes_fully_modeled},
+};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, open, openat, statat};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Historical {
+    Published,
+    Absent,
+    Pending,
+    Unavailable,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Current {
+    Unchecked,
+    Unchanged,
+    Changed,
+    Missing,
+    Unverifiable,
+}
+
+#[derive(Serialize)]
+struct Attempt {
+    remote_build_id: String,
+    worker_id: String,
+    command_fingerprint: String,
+    result_dir: PathBuf,
+    payload_exit_code: i32,
+    wrapper_exit_code: i32,
+    delivery: &'static str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ResultInspection {
+    version: u8,
+    wrapper_id: Option<String>,
+    relative_path: Option<PathBuf>,
+    #[serde(flatten)]
+    attempt: Option<Attempt>,
+    historical: Historical,
+    blake3: Option<String>,
+    current: Current,
+    current_blake3: Option<String>,
+    pub(crate) reason: &'static str,
+    pub(crate) guidance: &'static str,
+}
+
+impl ResultInspection {
+    pub(crate) fn verified(&self) -> bool {
+        self.historical == Historical::Published && self.current == Current::Unchanged
+    }
+
+    fn refuse(&mut self, state: Historical, reason: &'static str, guidance: &'static str) {
+        self.historical = state;
+        self.reason = reason;
+        self.guidance = guidance;
+    }
+}
+
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        || error.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
+}
+
+pub(crate) fn inspect_result(wrapper: &str, relative: &Path) -> ResultInspection {
+    inspect_at(&durable_lease_path(wrapper), wrapper, relative)
+}
+
+pub(super) fn inspect_at(lease_path: &Path, wrapper: &str, relative: &Path) -> ResultInspection {
+    let path_ok = relative.as_os_str().len() <= 4096
+        && (2..=64).contains(&relative.components().count())
+        && normalize_repository_relative_path("--verify-result", relative)
+            .is_ok_and(|normalized| normalized.as_os_str() == relative.as_os_str())
+        && !crate::transfer::is_internal_transfer_data(relative);
+    let mut report = ResultInspection {
+        version: 1,
+        wrapper_id: canonical_wrapper(wrapper).then(|| wrapper.to_owned()),
+        relative_path: path_ok.then(|| relative.to_owned()),
+        attempt: None,
+        historical: Historical::Invalid,
+        blake3: None,
+        current: Current::Unchecked,
+        current_blake3: None,
+        reason: "invalid_request",
+        guidance: "Use the original wrapper ID and a normalized file path including its declared result directory.",
+    };
+    if report.wrapper_id.is_none() || !path_ok {
+        return report;
+    }
+    match lookup(lease_path, wrapper, relative, &mut report) {
+        Ok(Some(target)) => observe_current(&mut report, target, relative),
+        Ok(None) => {}
+        Err(error) if error.is::<JobJournalBusy>() => report.refuse(
+            Historical::Unavailable,
+            "history_busy",
+            "Retry this check when the original wrapper releases its journal.",
+        ),
+        Err(error) if missing(&error) => report.refuse(
+            Historical::Unavailable,
+            "history_missing",
+            "Check the original dispatcher and saved receipt. Missing history leaves publication unknown.",
+        ),
+        Err(error) if over_limit(&error) => report.refuse(
+            Historical::Unavailable,
+            "history_limit",
+            "History exceeds the inspection budget. Consult the saved receipt.",
+        ),
+        Err(_) => report.refuse(
+            Historical::Invalid,
+            "invalid_history",
+            "Preserve the journal and check the original dispatcher's version, ownership and delivery evidence.",
+        ),
+    }
+    report
+}
+
+fn over_limit(error: &anyhow::Error) -> bool {
+    error.is::<publication_journal::InspectionLimit>()
+        || matches!(
+            error.downcast_ref::<JournalDocumentError>(),
+            Some(JournalDocumentError::Oversized { .. } | JournalDocumentError::Grew { .. })
+        )
+}
+
+struct Target {
+    root: PathBuf,
+    mapped: Option<JobResultDestination>,
+}
+
+/// The lock protects only the retained evidence. Release it before reading
+/// the caller's file, whose current state is a separate observation.
+fn lookup(
+    lease_path: &Path,
+    wrapper: &str,
+    relative: &Path,
+    report: &mut ResultInspection,
+) -> Result<Option<Target>> {
+    let owner = recovery_owner::acquire_inspection(&absolute_lease_path(lease_path.to_owned())?)?;
+    let (file, bytes) = owner.inspection_snapshot()?;
+    let original = fstat(&file)?;
+    let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
+    ensure!(
+        lease_bytes_fully_modeled(&bytes, &lease),
+        "unmodeled lease evidence"
+    );
+    if lease.schema_version != DURABLE_JOB_LEASE_SCHEMA_VERSION || lease.recovery.is_none() {
+        report.refuse(
+            Historical::Unavailable,
+            "unbound_history",
+            "Use the original receipt. This lease lacks bound job evidence.",
+        );
+        return Ok(None);
+    }
+    if !lease.terminal_acknowledged {
+        report.refuse(
+            Historical::Pending,
+            "unacknowledged",
+            "Observe the same wrapper with jobs show or attach before verifying delivery.",
+        );
+        return Ok(None);
+    }
+    ensure!(
+        lease.state == JobLifecycleState::Finished && lease.phase == "finished",
+        "contradictory terminal lease"
+    );
+    if let Some(release) = &lease.custody_release {
+        release.validate_for(&lease)?;
+    }
+    let value = lease
+        .recovery
+        .as_ref()
+        .context("missing recovery evidence")?;
+    let recipe = publication_state::decode_for_inspection(value.clone(), &owner)?;
+    ensure!(
+        recipe.storage_value()? == *value,
+        "uncommitted or unknown recovery evidence"
+    );
+    let payload = recipe.exit_code.context("missing payload status")?;
+    let returned = recipe.returned.context("missing delivery status")?;
+    let complete = recipe.phases.iter().all(|phase| phase.complete);
+    let worker = recipe.worker.id.as_str();
+    publication_journal::validate_hash(
+        lease
+            .command_fingerprint
+            .strip_prefix("blake3:")
+            .context("unknown fingerprint")?,
+    )?;
+    let expected_exit = if complete {
+        payload
+    } else {
+        EXIT_ARTIFACT_TRANSFER_FAILED
+    };
+    ensure!(
+        recipe.wrapper_id == wrapper
+            && (1..(1_u64 << 63)).contains(&recipe.build_id)
+            && Some(recipe.build_id) == lease.identity.remote_build_id
+            && !worker.trim().is_empty()
+            && !worker.chars().any(char::is_control)
+            && Some(worker) == lease.worker_id.as_deref()
+            && !recipe.identity.is_empty()
+            && recipe.version == 2
+            && recipe.kind == Some(CompilationKind::Job)
+            && recipe.source_sync.is_none()
+            && recipe.source_cancellation_settled.is_none()
+            && recipe.prepared
+            && recipe.execution_started
+            && !recipe.preparation_cancelled
+            && recipe.retired
+            && recipe.source_resources_retired()
+            && !recipe.staging_release_pending()
+            && (!recipe.staging_released || recipe.staging_ownership.is_some())
+            && (0..=255).contains(&payload)
+            && lease.exit_code == Some(returned)
+            && returned == expected_exit
+            && (recipe.initial_job_delivery.is_none() || retained_job_result(&lease).is_some()),
+        "inconsistent admitted job identity or delivery"
+    );
+    result_recovery::validate_missing_results(&recipe)?;
+    recovery_completion::validate_successful_delivery(&recipe)?;
+    if recipe.result_destination.is_none() {
+        ensure!(recipe.project_root.is_absolute(), "unbound checkout");
+        recipe.validate_job_result_phases(&recipe.project_root)?;
+    }
+    let directory = owner.publication_directory()?;
+    let mut released = Vec::new();
+    for phase in &recipe.phases {
+        let scope = phase.result_dir.as_deref().context("undeclared scope")?;
+        ensure!(
+            normalize_repository_relative_path("--result-dir", scope)?.as_os_str()
+                == scope.as_os_str(),
+            "noncanonical result scope"
+        );
+        if let Some(journal) = &phase.publication_journal {
+            journal.verify_replayed(directory)?;
+            if lease.custody_release.is_some() {
+                released.push(journal.released_payload(directory)?);
+            }
+        }
+    }
+    ensure!(
+        lease
+            .custody_release
+            .as_ref()
+            .is_none_or(|r| r.payloads == released),
+        "custody contradicts publication"
+    );
+    let (named, latest) = owner.inspection_snapshot()?;
+    ensure!(
+        bytes == latest && same_entry(&original, &fstat(&named)?),
+        "lease changed"
+    );
+    owner.verify()?;
+    let Some(phase) = recipe.phases.iter().find(|p| {
+        p.result_dir
+            .as_ref()
+            .is_some_and(|d| relative.starts_with(d) && relative != d)
+    }) else {
+        report.refuse(
+            Historical::Unavailable,
+            "undeclared_path",
+            "Choose a file under a result directory declared by this job.",
+        );
+        return Ok(None);
+    };
+    let scope = phase
+        .result_dir
+        .as_deref()
+        .context("missing result scope")?;
+    validate_result_member(scope, relative)?;
+    report.attempt = Some(Attempt {
+        remote_build_id: recipe.build_id.to_string(),
+        worker_id: worker.to_owned(),
+        command_fingerprint: lease.command_fingerprint,
+        result_dir: scope.to_owned(),
+        payload_exit_code: payload,
+        wrapper_exit_code: returned,
+        delivery: if complete {
+            "delivered"
+        } else {
+            "collection_error"
+        },
+    });
+    Ok(membership(phase, relative, report).then(|| Target {
+        root: phase.local.clone(),
+        mapped: recipe.result_destination,
+    }))
+}
+
+/// Only a sealed, complete set can prove either membership or absence.
+fn membership(phase: &RecoveryPhase, relative: &Path, report: &mut ResultInspection) -> bool {
+    if phase.missing_result.is_some() {
+        report.refuse(
+            Historical::Unavailable,
+            "delivery_failed",
+            "The requested directory was unavailable. Check the original delivery receipt.",
+        );
+    } else if let Some(journal) = &phase.publication_journal {
+        if !phase.complete || phase.pending.is_some() || !journal.is_sealed() {
+            report.refuse(
+                Historical::Pending,
+                "incomplete_phase",
+                "Inspect the original job's delivery status. Its file set is incomplete.",
+            );
+        } else if let Some(hash) = phase.published.get(relative) {
+            report.historical = Historical::Published;
+            report.blake3 = Some(hash.clone());
+            return true;
+        } else {
+            report.refuse(
+                Historical::Absent,
+                "not_published",
+                "This phase did not publish the requested file. Ignore any local leftover.",
+            );
+        }
+    } else {
+        report.refuse(
+            Historical::Unavailable,
+            "no_journal",
+            "Use the saved receipt. Inline progress cannot prove file publication.",
+        );
+    }
+    false
+}
+
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("result exceeds inspection budget")]
+struct FileLimit;
+
+fn observe_current(report: &mut ResultInspection, target: Target, relative: &Path) {
+    let (state, reason, guidance) = match current_hash(&target, relative, || {}) {
+        Ok(Some(hash)) => {
+            let matches = Some(&hash) == report.blake3.as_ref();
+            report.current_blake3 = Some(hash);
+            if matches {
+                (
+                    Current::Unchanged,
+                    "match",
+                    "The published bytes match at observation. Check the payload and overall delivery separately.",
+                )
+            } else {
+                (
+                    Current::Changed,
+                    "digest_mismatch",
+                    "The current bytes differ. Preserve them separately from the original report.",
+                )
+            }
+        }
+        Ok(None) => (
+            Current::Missing,
+            "file_missing",
+            "The published path is missing. Check the saved destination and any archived copy.",
+        ),
+        Err(error) if error.is::<FileLimit>() => (
+            Current::Unverifiable,
+            "file_limit",
+            "The file exceeds 64 MiB. Compare a stable copy against the published BLAKE3 digest.",
+        ),
+        Err(_) => (
+            Current::Unverifiable,
+            "unsafe_or_unstable",
+            "Check the saved root, permissions and file type. Retry verification with a stable regular file.",
+        ),
+    };
+    report.current = state;
+    report.reason = reason;
+    report.guidance = guidance;
+}
+
+/// Hold every parent until the final name check. Checkout roots can be
+/// aliases. A mapped root must still be the directory pinned at admission.
+fn current_hash(
+    target: &Target,
+    relative: &Path,
+    after_read: impl FnOnce(),
+) -> Result<Option<String>> {
+    if let Some(mapped) = &target.mapped {
+        mapped.verify()?;
+    }
+    let root_name = statat(CWD, &target.root, AtFlags::SYMLINK_NOFOLLOW)?;
+    let physical = target.root.canonicalize()?;
+    let root = File::from(open(
+        &physical,
+        read_flags() | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?);
+    let root_stat = fstat(&root)?;
+    if let Some(mapped) = &target.mapped {
+        let held = root.metadata()?;
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            physical == mapped.root()
+                && held.dev() == mapped.device
+                && held.ino() == mapped.inode
+                && held.uid() == mapped.owner
+                && held.mode() & 0o022 == 0,
+            "mapped root changed"
+        );
+    }
+    validate_output_ancestors(&physical, relative)?;
+    let mut held = vec![(root, root_stat)];
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        let name = part.as_os_str();
+        let parent = &held.last().context("missing result root")?.0;
+        let initial = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let mut flags = read_flags();
+        let kind = FileType::from_raw_mode(initial.st_mode);
+        if parts.peek().is_some() {
+            ensure!(kind == FileType::Directory, "unsafe result ancestor");
+            flags |= OFlags::DIRECTORY;
+        } else {
+            ensure!(
+                kind == FileType::RegularFile && initial.st_nlink == 1,
+                "unsafe result file"
+            );
+            ensure!(u64::try_from(initial.st_size)? <= MAX_FILE_BYTES, FileLimit);
+        }
+        let file = File::from(openat(parent, name, flags, Mode::empty())?);
+        ensure!(
+            same_entry(&initial, &fstat(&file)?),
+            "result changed at open"
+        );
+        held.push((file, initial));
+    }
+    let (file, before) = held.last().context("missing result file")?;
+    let (root, original) = held.first().context("missing result root")?;
+    let check_root = || -> Result<()> {
+        let name = statat(CWD, &target.root, AtFlags::SYMLINK_NOFOLLOW)?;
+        let named = statat(CWD, &physical, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            same_entry(&root_name, &name)
+                && target.root.canonicalize()? == physical
+                && same_entry(original, &fstat(root)?)
+                && same_entry(original, &named),
+            "result root changed"
+        );
+        Ok(())
+    };
+    check_root()?;
+    let size = u64::try_from(before.st_size)?;
+    let mut hash = blake3::Hasher::new();
+    let read = std::io::copy(&mut file.take(size + 1), &mut hash)?;
+    ensure!(read == size, "result size changed");
+    after_read();
+    let chain = held.iter().zip(held.iter().skip(1));
+    for (((parent, _), (file, expected)), name) in chain.rev().zip(relative.components().rev()) {
+        let named = statat(parent, name.as_os_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(
+            same_entry(expected, &fstat(file)?) && same_entry(expected, &named),
+            "result path changed"
+        );
+    }
+    check_root()?;
+    if let Some(mapped) = &target.mapped {
+        mapped.verify()?;
+    }
+    Ok(Some(hash.finalize().to_hex().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    fn owned_job() -> RecoverySession {
+        // The fixture retains all three roots. Bind an actual writer and
+        // gate before publishing so the test exercises the compact format.
+        let (source, _stage, _output, mut job) = super::super::tests::mapped_result_fixture();
+        let writer = DurableLeaseWriter::create_in(
+            &source.path().join("jobs"),
+            "fixture --job",
+            true,
+            false,
+        )
+        .unwrap();
+        writer
+            .bind_daemon_socket(&source.path().join("sock"))
+            .unwrap();
+        writer.admit(41, &job.recipe.worker.id).unwrap();
+        job.recipe.wrapper_id = writer.wrapper_id();
+        job.writer = writer;
+        job.persist().unwrap();
+        job.starting_execution().unwrap();
+        job.completed(17).unwrap();
+        job
+    }
+
+    fn finish(job: &mut RecoverySession, failed: bool) {
+        job.record_job_delivery(17, failed, true).unwrap();
+        job.sources_released().unwrap();
+        job.retired().unwrap();
+        job.writer
+            .record_exit(if failed { 102 } else { 17 })
+            .unwrap();
+        job.writer.acknowledge_terminal().unwrap();
+    }
+
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Value> {
+        std::iter::once(dir.to_owned())
+            .chain(fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()))
+            .map(|path| {
+                let m = path.symlink_metadata().unwrap();
+                let bytes = m.is_file().then(|| fs::read(&path).unwrap());
+                (
+                    path,
+                    json!([m.dev(), m.ino(), m.mode(), m.mtime(), m.mtime_nsec(), bytes]),
+                )
+            })
+            .collect()
+    }
+
+    fn query(lease: &Path, relative: &str) -> Value {
+        let dir = lease.parent().unwrap();
+        let before = snapshot(dir);
+        let wrapper = lease.file_stem().unwrap().to_str().unwrap();
+        let result = inspect_at(lease, wrapper, Path::new(relative));
+        assert_eq!(snapshot(dir), before);
+        serde_json::to_value(result).unwrap()
+    }
+
+    #[tokio::test]
+    async fn result_inspection_reads_real_publication_and_keeps_each_attempt_separate() {
+        let mut job = owned_job();
+        let lease = job.writer.path.clone();
+        let reports = job.stage(0).join("reports");
+        fs::create_dir_all(reports.join("sub")).unwrap();
+        for path in ["test", "sub/test"] {
+            fs::write(reports.join(path), b"same").unwrap();
+        }
+        job.publish("result:reports").await.unwrap();
+        finish(&mut job, false);
+        assert_eq!(query(&lease, "reports/test")["reason"], "history_busy");
+        let output = job.recipe.phases[0].local.join("reports");
+        drop(job);
+        let expected = blake3::hash(b"same").to_hex().to_string();
+        for path in ["reports/test", "reports/sub/test"] {
+            let result = query(&lease, path);
+            assert_eq!(result["reason"], "match", "{result}");
+            assert_eq!(result["relative_path"], path);
+            assert_eq!(result["remote_build_id"], "41");
+            assert_eq!(result["payload_exit_code"], 17);
+            assert_eq!(result["delivery"], "delivered");
+            assert_eq!(result["blake3"], expected);
+            assert_eq!(result["current_blake3"], expected);
+        }
+        symlink("test", output.join("old")).unwrap();
+        let absent = query(&lease, "reports/old");
+        assert_eq!(absent["historical"], "absent");
+        assert_eq!(absent["current"], "unchecked");
+        assert_eq!(query(&lease, "reports2/test")["reason"], "undeclared_path");
+        fs::rename(output.join("test"), output.join("saved")).unwrap();
+        assert_eq!(query(&lease, "reports/test")["current"], "missing");
+        fs::write(output.join("test"), b"different").unwrap();
+        assert_eq!(query(&lease, "reports/test")["current"], "changed");
+        let mut empty = owned_job();
+        let second = empty.writer.path.clone();
+        fs::create_dir_all(empty.stage(0).join("reports")).unwrap();
+        empty.publish("result:reports").await.unwrap();
+        finish(&mut empty, false);
+        drop(empty);
+        assert_eq!(query(&second, "reports/test")["historical"], "absent");
+        assert_eq!(query(&lease, "reports/test")["historical"], "published");
+    }
+
+    #[test]
+    fn result_inspection_distinguishes_a_sealed_seed_from_a_later_failed_directory() {
+        let mut job = owned_job();
+        let mut other = job.recipe.phases[0].clone();
+        other.name = "result:other".into();
+        other.result_dir = Some("other".into());
+        other.missing_result = Some(
+            serde_json::from_value(json!({
+                "directory":"other","remote_root":other.remote,"command_exit":17
+            }))
+            .unwrap(),
+        );
+        job.recipe.phases.push(other);
+        let relative = "reports/test";
+        job.recipe.phases[0]
+            .published
+            .insert(relative.into(), blake3::hash(b"seed").to_hex().to_string());
+        job.ensure_publication_journal(0).unwrap();
+        job.seal_publication(0).unwrap();
+        job.recipe.phases[0].complete = true;
+        finish(&mut job, true);
+        let lease = job.writer.path.clone();
+        drop(job);
+        let result = query(&lease, relative);
+        assert_eq!(result["historical"], "published", "{result}");
+        assert_eq!(result["delivery"], "collection_error");
+        assert_eq!(result["payload_exit_code"], 17);
+        assert_eq!(result["wrapper_exit_code"], 102);
+        assert_eq!(result["current"], "missing");
+        assert_eq!(query(&lease, "other/test")["reason"], "delivery_failed");
+    }
+
+    #[test]
+    fn result_inspection_pending_rename_and_inline_progress_cannot_prove_membership() {
+        for compact in [true, false] {
+            let mut job = owned_job();
+            let lease = job.writer.path.clone();
+            let path = "reports/test";
+            let hash = blake3::hash(b"same").to_hex().to_string();
+            if compact {
+                job.ensure_publication_journal(0).unwrap();
+                job.append_publication_intent(0, Some((path.into(), hash)))
+                    .unwrap();
+            } else {
+                job.recipe.phases[0].published.insert(path.into(), hash);
+                job.recipe.phases[0].complete = true;
+            }
+            finish(&mut job, compact);
+            drop(job);
+            for name in [path, "reports/other"] {
+                let result = query(&lease, name);
+                let expected = if compact { "pending" } else { "unavailable" };
+                assert_eq!(result["historical"], expected, "{result}");
+                assert_eq!(result["current"], "unchecked");
+                assert_eq!(result["blake3"], Value::Null);
+            }
+        }
+    }
+
+    #[test]
+    fn result_inspection_refuses_oversized_lease_or_phase_set_before_replay() {
+        let job = owned_job();
+        let path = job.writer.path.clone();
+        let mut lease = job.writer.snapshot();
+        let wrapper = lease.identity.local_wrapper_id.clone();
+        drop(job);
+        let recipe = lease.recovery.as_mut().unwrap();
+        let phase = recipe["phases"][0].clone();
+        recipe["phases"] = json!(vec![phase; 65]);
+        lease.exit_code = Some(17);
+        lease.acknowledge_terminal(9);
+        let owner = recovery_owner::acquire_gate(&path).unwrap();
+        owner.publish(&serde_json::to_vec(&lease).unwrap()).unwrap();
+        drop(owner);
+        let check = || inspect_at(&path, &wrapper, Path::new("reports/test"));
+        assert_eq!(check().reason, "history_limit");
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(2 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(check().reason, "history_limit");
+    }
+
+    #[test]
+    fn result_inspection_enforces_the_shared_journal_budget_and_detects_corruption() {
+        let mut job = owned_job();
+        let lease = job.writer.path.clone();
+        job.ensure_publication_journal(0).unwrap();
+        job.seal_publication(0).unwrap();
+        job.recipe.phases[0].complete = true;
+        finish(&mut job, false);
+        let owner = job.writer.recovery_ownership.as_ref().unwrap();
+        let directory = owner.publication_directory().unwrap();
+        let mut journal = job.recipe.phases[0].publication_journal.clone().unwrap();
+        let payload = journal.released_payload(directory).unwrap();
+        let binding = journal.binding().to_owned();
+        let mut remaining = payload.bytes;
+        journal
+            .replay_for_inspection(directory, &binding, &mut remaining)
+            .unwrap();
+        assert_eq!(remaining, 0);
+        let result = journal.replay_for_inspection(directory, &binding, &mut remaining);
+        assert!(
+            result
+                .unwrap_err()
+                .is::<publication_journal::InspectionLimit>()
+        );
+        drop(job);
+        let sidecar = lease.parent().unwrap().join(payload.name);
+        use std::os::unix::fs::FileExt;
+        let file = OpenOptions::new().write(true).open(sidecar).unwrap();
+        file.write_all_at(b"!", 4).unwrap();
+        assert_eq!(query(&lease, "reports/test")["historical"], "invalid");
+    }
+
+    #[test]
+    fn result_inspection_never_promotes_uncertain_evidence_or_repairs_history() {
+        let mut job = owned_job();
+        let lease = job.writer.path.clone();
+        let dir = lease.parent().unwrap();
+        job.ensure_publication_journal(0).unwrap();
+        job.seal_publication(0).unwrap();
+        job.recipe.phases[0].complete = true;
+        finish(&mut job, false);
+        let original = job.writer.snapshot();
+        drop(job);
+        let relative = "reports/test";
+        let sidecar = dir.join(
+            original.recovery.as_ref().unwrap()["phases"][0]["publication_journal"]["name"]
+                .as_str()
+                .unwrap(),
+        );
+        let save = |value: &DurableJobLease| {
+            let owner = recovery_owner::acquire_gate(&lease).unwrap();
+            owner.publish(&serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        for case in [
+            "binding",
+            "inline",
+            "version",
+            "build",
+            "unacknowledged",
+            "legacy",
+            "unsealed",
+        ] {
+            let mut changed = original.clone();
+            let recipe = changed.recovery.as_mut().unwrap();
+            match case {
+                "binding" => recipe["phases"][0]["remote"] = json!("/other"),
+                "inline" => recipe["phases"][0]["published"] = json!({}),
+                "version" => recipe["version"] = json!(999),
+                "build" => changed.identity.remote_build_id = Some(42),
+                "unacknowledged" => changed.terminal_acknowledged = false,
+                "legacy" => changed.schema_version = 1,
+                "unsealed" => recipe["phases"][0]["publication_journal"]["terminal"] = Value::Null,
+                _ => unreachable!(),
+            }
+            save(&changed);
+            let result = query(&lease, relative);
+            assert!(
+                matches!(
+                    result["historical"].as_str(),
+                    Some("pending" | "invalid" | "unavailable")
+                ),
+                "{case}: {result}"
+            );
+            assert_eq!(result["current"], "unchecked");
+        }
+        save(&original);
+        assert_eq!(query(&lease, relative)["historical"], "absent");
+        let alternate = dir.join("held-sidecar");
+        fs::rename(&sidecar, &alternate).unwrap();
+        assert_eq!(query(&lease, relative)["reason"], "history_missing");
+        fs::rename(alternate, &sidecar).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(sidecar)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        assert_eq!(query(&lease, relative)["historical"], "invalid");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(query(&lease, relative)["historical"], "invalid");
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&lease, dir.join("held-lease")).unwrap();
+        assert_eq!(query(&lease, relative)["reason"], "history_missing");
+        fs::rename(lease.with_extension("recovery.lock"), dir.join("held-gate")).unwrap();
+        assert_eq!(query(&lease, relative)["reason"], "history_missing");
+    }
+
+    #[test]
+    fn result_inspection_rejects_redirects_special_files_limits_and_concurrent_changes() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        let output = root.join("output");
+        fs::create_dir_all(output.join("reports")).unwrap();
+        symlink(&output, root.join("alias")).unwrap();
+        let target = Target {
+            root: root.join("alias"),
+            mapped: None,
+        };
+        let relative = Path::new("reports/test");
+        let path = output.join(relative);
+        fs::write(&path, b"abc").unwrap();
+        assert!(current_hash(&target, relative, || {}).unwrap().is_some());
+        assert!(
+            current_hash(&target, relative, || {
+                fs::rename(&path, output.join("old")).unwrap();
+                fs::write(&path, b"abc").unwrap();
+            })
+            .is_err()
+        );
+        assert!(
+            current_hash(&target, relative, || {
+                OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"d")
+                    .unwrap();
+            })
+            .is_err()
+        );
+        symlink("reports", output.join("link")).unwrap();
+        symlink("test", output.join("reports/link")).unwrap();
+        rustix::fs::mkfifoat(CWD, output.join("reports/fifo"), Mode::RUSR | Mode::WUSR).unwrap();
+        for unsafe_path in ["link/test", "reports/link", "reports/fifo"] {
+            assert!(current_hash(&target, Path::new(unsafe_path), || {}).is_err());
+        }
+        File::create_new(output.join("reports/big"))
+            .unwrap()
+            .set_len(MAX_FILE_BYTES + 1)
+            .unwrap();
+        let error = current_hash(&target, Path::new("reports/big"), || {}).unwrap_err();
+        assert!(error.is::<FileLimit>());
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+        let mapped = JobResultDestination::resolve(&output).unwrap();
+        let bound = Target {
+            root: mapped.root().to_owned(),
+            mapped: Some(mapped),
+        };
+        fs::rename(&output, root.join("retained")).unwrap();
+        fs::create_dir_all(output.join("reports")).unwrap();
+        fs::write(&path, b"abc").unwrap();
+        assert!(current_hash(&bound, relative, || panic!("read replaced root")).is_err());
+    }
+}

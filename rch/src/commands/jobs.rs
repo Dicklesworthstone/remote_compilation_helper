@@ -20,6 +20,11 @@ pub enum JobsAction {
         /// Exact rchw- ID with the lowercase, hyphenated UUID from the
         /// original dispatcher. Missing history leaves execution and delivery unknown.
         wrapper_id: String,
+        /// Check one published file, including its declared result directory
+        /// (e.g. reports/test.json). Exit 0 only for matching current bytes.
+        /// This reads local evidence only and never replays the job.
+        #[arg(long, value_name = "PATH")]
+        verify_result: Option<std::path::PathBuf>,
     },
     /// Follow the original wrapper/result, without starting another build
     ///
@@ -793,10 +798,14 @@ impl From<std::io::Error> for JobOutputFailure {
 
 fn emit(ctx: &OutputContext, command: &str, payload: &Value) -> Result<()> {
     let envelope = rch_common::ApiResponse::ok(command, payload);
+    emit_envelope(ctx, &envelope)
+}
+
+fn emit_envelope(ctx: &OutputContext, envelope: &impl serde::Serialize) -> Result<()> {
     let result = if ctx.is_json() {
-        ctx.json(&envelope)
+        ctx.json(envelope)
     } else {
-        ctx.json_force(&envelope)
+        ctx.json_force(envelope)
     };
     result.map_err(JobOutputFailure)?;
     Ok(())
@@ -1289,7 +1298,30 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let listing = read_pending_jobs(&default_job_lease_directory())?;
             return emit_job_listing(ctx, "jobs pending", &listing);
         }
-        JobsAction::Show { wrapper_id } => {
+        JobsAction::Show {
+            wrapper_id,
+            verify_result,
+        } => {
+            if let Some(path) = verify_result {
+                let report = crate::hook::inspect_result(&wrapper_id, &path);
+                let mut envelope = rch_common::ApiResponse::ok("jobs show", &report);
+                if !report.verified() {
+                    envelope.success = false;
+                    envelope.error = Some(
+                        rch_common::ApiError::from_code(
+                            rch_common::ErrorCode::BuildJobResultUnverified,
+                        )
+                        .with_context("reason", report.reason)
+                        .with_details(report.guidance),
+                    );
+                }
+                emit_envelope(ctx, &envelope)?;
+                if !envelope.success {
+                    // The single diagnostic envelope already includes both observations.
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             let (_, lease) = DurableLeaseWriter::load_snapshot(&wrapper_id)?;
             // Report the recorded identity even for an unfinished attempt.
             // Only attach/recover can supply a reconciled terminal report.

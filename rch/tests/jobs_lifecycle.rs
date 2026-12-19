@@ -1236,6 +1236,230 @@ fn jobs_show_validator(fixture: &Fixture) -> jsonschema::Validator {
     jsonschema::validator_for(&schema).unwrap()
 }
 
+/// Independent v1 wire fixture for the actual CLI reader. Use the original
+/// field order for the binding and pin both checkpoints over the exact bytes.
+fn published_report_fixture() -> Fixture {
+    use std::os::unix::fs::MetadataExt;
+    let mut fixture = Fixture::new(true);
+    let checkout = fixture.root.path().join("checkout");
+    let relative = "reports/test.json";
+    let contents = b"private report contents";
+    fs::create_dir_all(checkout.join("reports")).unwrap();
+    fs::write(checkout.join(relative), contents).unwrap();
+    let dir = fixture.lease_path.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let _gate = JobJournalGate::try_acquire(&fixture.lease_path)
+        .unwrap()
+        .unwrap();
+    let worker = WorkerConfig {
+        id: WorkerId::new("worker-a"),
+        host: "unavailable.invalid".into(),
+        user: "fixture".into(),
+        identity_file: "/unused/worker-key".into(),
+        ..WorkerConfig::default()
+    };
+    let wrapper = &fixture.lease.identity.local_wrapper_id;
+    let build = 30_154_070_756_951_249_u64;
+    let identity = "0123456789abcdef0123456789abcdef";
+    let triple = "x86_64-unknown-linux-gnu";
+    let authority = json!({
+        "version":1,"wrapper_id":wrapper,"build_id":build,"worker":worker,"identity":identity,
+        "phase_index":0,"name":"result:reports","local":checkout,"remote":"/private/worker",
+        "result_dir":"reports","custom_target":false,"output_gate":false,"patterns":[],
+        "cargo_outputs":null,"native_outputs":null,"kind":CompilationKind::Job,
+        "expected_triple":triple,"pinned_triple":null,"allow_foreign":false,
+        "package_archive":false,"result_destination":null,"caller_json_policy":null
+    });
+    let binding = blake3::hash(&serde_json::to_vec(&authority).unwrap())
+        .to_hex()
+        .to_string();
+    let name = ".rch-publication-0123456789abcdef0123456789abcdef.journal";
+    let log = dir.join(name);
+    let mut bytes = Vec::new();
+    let mut head = [0_u8; 32];
+    let mut checkpoint = |sequence: u64, event: Value| {
+        let frame = serde_json::to_vec(&json!({"sequence":sequence,"event":event})).unwrap();
+        let length = u32::try_from(frame.len()).unwrap().to_be_bytes();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"rch-publication-journal-v1\0");
+        hash.update(&head).update(&length).update(&frame);
+        head = *hash.finalize().as_bytes();
+        bytes.extend_from_slice(&length);
+        bytes.extend_from_slice(&frame);
+        bytes.extend_from_slice(&head);
+        json!({"offset":bytes.len(),"sequence":sequence+1,"head":head,"count":1})
+    };
+    checkpoint(0, json!({"kind":"header","version":1,"binding":binding}));
+    checkpoint(
+        1,
+        json!({
+            "kind":"seed_published","relative":relative,
+            "hash":blake3::hash(contents).to_hex().to_string()
+        }),
+    );
+    let initial = checkpoint(2, json!({"kind":"start"}));
+    let terminal = checkpoint(3, json!({"kind":"seal"}));
+    fs::write(&log, bytes).unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    let parent = dir.metadata().unwrap();
+    let file = log.metadata().unwrap();
+    fixture.lease.recovery = Some(json!({
+        "version":2,"wrapper_id":wrapper,"build_id":build,"worker":worker,"identity":identity,
+        "completion":"/private/fixture.done","source_roots":[],"pair":null,"retire_root":null,
+        "transfer":TransferConfig::default(),"project_root":checkout,"kind":CompilationKind::Job,
+        "expected_triple":triple,"pinned_triple":null,"allow_foreign":false,"package_archive":false,
+        "cargo_output_capture":null,"phases":[{
+            "name":"result:reports","local":checkout,"remote":"/private/worker","patterns":[],
+            "result_dir":"reports","custom_target":false,"output_gate":false,"cargo_outputs":null,
+            "native_outputs":null,"complete":true,"missing_result":null,
+            "publication_journal":{
+                "version":1,"name":name,"directory_device":parent.dev(),"directory_inode":parent.ino(),
+                "device":file.dev(),"inode":file.ino(),"owner":file.uid(),"binding":binding,
+                "initial":initial,"terminal":terminal
+            }
+        }],
+        "exit_code":17,"returned":17,"prepared":true,"execution_started":true,
+        "preparation_cancelled":false,"sources_released":true,"tree_retired":true,
+        "pair_released":true,"retired":true
+    }));
+    fixture.lease.identity.remote_build_id = Some(build);
+    fixture.lease.schema_version = DURABLE_JOB_LEASE_SCHEMA_VERSION;
+    fixture.lease.daemon_socket_path = Some(fixture.socket.clone());
+    fixture.lease.command_fingerprint = format!("blake3:{}", blake3::hash(b"payload"));
+    fixture.lease.exit_code = Some(17);
+    fixture.lease.acknowledge_terminal(2);
+    write_lease(&fixture.lease_path, &fixture.lease);
+    fixture
+}
+
+#[test]
+fn verify_result_only_succeeds_for_the_exact_published_file_across_formats() {
+    use std::os::unix::fs::symlink;
+    let fixture = published_report_fixture();
+    let wrapper = &fixture.lease.identity.local_wrapper_id;
+    let validator = jobs_show_validator(&fixture);
+    let help = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .env_clear()
+        .env("HOME", fixture.root.path())
+        .args(["--help-json", "jobs/show"])
+        .output()
+        .unwrap();
+    assert!(
+        output_json(&help)["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg["long"] == "verify-result" && arg["required"] == false)
+    );
+    let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
+    let reports = fixture.root.path().join("checkout/reports");
+    let file = reports.join("test.json");
+    let relative = "reports/test.json";
+    let check = |path: &str, reason: &str| {
+        let mut first = None;
+        for format in ["", "--json", "--format=toon"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+                .env_clear()
+                .env("HOME", fixture.root.path().join("home"))
+                .env("XDG_CONFIG_HOME", fixture.root.path().join("config"))
+                .env("RCH_STATE_HOME", fixture.root.path().join("state"))
+                .env("RCH_SOCKET_PATH", &fixture.socket)
+                .env("RCH_NO_UPDATE_CHECK", "1")
+                .current_dir(fixture.root.path())
+                .args((!format.is_empty()).then_some(format))
+                .args(["jobs", "show", wrapper, "--verify-result", path])
+                .output()
+                .unwrap();
+            let success = reason == "match";
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(!success)),
+                "{output:?}"
+            );
+            let text = std::str::from_utf8(&output.stdout).unwrap();
+            assert!(!text.contains("private") && !text.contains("journal-v1"));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("current_blake3"));
+            let mut envelope: Value = if format == "--format=toon" {
+                serde_json::from_str(&toon_rust::toon_to_json(text).unwrap()).unwrap()
+            } else {
+                serde_json::from_str(text).unwrap()
+            };
+            rch_common::testing::normalize_toon_integral_floats(&mut envelope);
+            assert_eq!(envelope["success"], success);
+            assert_eq!(envelope["data"]["reason"], reason, "{envelope}");
+            if success {
+                assert_eq!(envelope["data"]["remote_build_id"], "30154070756951249");
+                assert_eq!(envelope["data"]["payload_exit_code"], 17);
+                assert_eq!(envelope["data"]["current"], "unchanged");
+            } else {
+                assert_eq!(envelope["error"]["code"], "RCH-E335");
+                assert_eq!(envelope["error"]["context"]["reason"], reason);
+            }
+            validator.validate(&envelope).unwrap();
+            if success {
+                let mut invalid = envelope.clone();
+                invalid["data"]["current"] = json!("changed");
+                assert!(!validator.is_valid(&invalid));
+            }
+            assert_eq!(
+                first.get_or_insert_with(|| envelope["data"].clone()),
+                &envelope["data"]
+            );
+        }
+    };
+    check(relative, "match");
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let failed = fixture
+        .command("show", None)
+        .args(["--verify-result", relative])
+        .stdout(full)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    for path in [
+        "/reports/test.json",
+        "reports/../test.json",
+        "reports//test.json",
+    ] {
+        check(path, "invalid_request");
+    }
+    check("reports2/test.json", "undeclared_path");
+    fs::write(reports.join("old"), b"private report contents").unwrap();
+    check("reports/old", "not_published");
+    fs::rename(&file, reports.join("original")).unwrap();
+    check(relative, "file_missing");
+    fs::write(&file, b"stale").unwrap();
+    check(relative, "digest_mismatch");
+    fs::rename(&file, reports.join("stale")).unwrap();
+    symlink("original", &file).unwrap();
+    check(relative, "unsafe_or_unstable");
+    fs::rename(&file, reports.join("link")).unwrap();
+    rustix::fs::mkfifoat(rustix::fs::CWD, &file, rustix::fs::Mode::RUSR).unwrap();
+    check(relative, "unsafe_or_unstable");
+    let gate = JobJournalGate::try_acquire(&fixture.lease_path)
+        .unwrap()
+        .unwrap();
+    check(relative, "history_busy");
+    let ordinary = fixture.command("show", None).output().unwrap();
+    assert_eq!(output_json(&ordinary)["exit_code"], 17);
+    drop(gate);
+    let mut legacy = fixture.lease.clone();
+    legacy.schema_version = 1;
+    legacy.daemon_socket_path = None;
+    write_lease(&fixture.lease_path, &legacy);
+    check(relative, "unbound_history");
+    let mut corrupt = fixture.lease.clone();
+    corrupt.recovery.as_mut().unwrap()["phases"][0]["remote"] = json!("/mismatch");
+    write_lease(&fixture.lease_path, &corrupt);
+    check(relative, "invalid_history");
+    let ordinary = fixture.command("show", None).output().unwrap();
+    assert_eq!(output_json(&ordinary)["exit_code"], 17);
+    assert!(daemon().is_empty());
+}
+
 #[test]
 fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
     let fixture = Fixture::new(true);

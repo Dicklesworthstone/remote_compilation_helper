@@ -26,7 +26,7 @@ fn directory_flags() -> OFlags {
 
 /// Ignore access time: enumerating a directory may itself update it. Identity,
 /// type, permissions, ownership, size and change/modify times must stay put.
-fn same_entry(left: &Stat, right: &Stat) -> bool {
+pub(in super::super) fn same_entry(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev
         && left.st_ino == right.st_ino
         && left.st_mode == right.st_mode

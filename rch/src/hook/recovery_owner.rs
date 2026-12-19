@@ -257,6 +257,26 @@ pub(in crate::hook) fn acquire_gate(lease_path: &Path) -> anyhow::Result<Recover
     })
 }
 
+/// Inspection never creates the gate or repairs directory permissions.
+pub(super) fn acquire_inspection(lease_path: &Path) -> anyhow::Result<RecoveryOwnership> {
+    let gate = JobJournalGate::try_acquire_existing(lease_path)?.ok_or(JobJournalBusy)?;
+    let directory = gate.directory().metadata()?;
+    anyhow::ensure!(
+        directory.uid() == rustix::process::geteuid().as_raw() && directory.mode() & 0o022 == 0,
+        "job directory is unsafe for inspection"
+    );
+    Ok(RecoveryOwnership {
+        gate,
+        custody: AtomicU8::new(CUSTODY_PROTECTED),
+    })
+}
+
+impl RecoveryOwnership {
+    pub(super) fn inspection_snapshot(&self) -> anyhow::Result<(File, Vec<u8>)> {
+        self.gate.read_private_snapshot(2 * 1024 * 1024)
+    }
+}
+
 pub(super) fn validate_publication_rebind(
     lease: &DurableJobLease,
     previous: &RecoveryRecipe,

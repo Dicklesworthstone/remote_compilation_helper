@@ -225,7 +225,14 @@ pub(super) fn decode_recipe_value(
     value: Value,
     ownership: Option<&recovery_owner::RecoveryOwnership>,
 ) -> anyhow::Result<RecoveryRecipe> {
-    decode(value, ownership, false)
+    decode(value, ownership, DecodeMode::Recovery)
+}
+
+pub(super) fn decode_for_inspection(
+    value: Value,
+    owner: &recovery_owner::RecoveryOwnership,
+) -> anyhow::Result<RecoveryRecipe> {
+    decode(value, Some(owner), DecodeMode::Inspect)
 }
 
 /// Only FreshStage's explicitly validated override uses the old binding while
@@ -234,13 +241,20 @@ pub(super) fn decode_recipe_value_for_override(
     value: Value,
     ownership: Option<&recovery_owner::RecoveryOwnership>,
 ) -> anyhow::Result<RecoveryRecipe> {
-    decode(value, ownership, true)
+    decode(value, ownership, DecodeMode::Override)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeMode {
+    Recovery,
+    Inspect,
+    Override,
 }
 
 fn decode(
     mut value: Value,
     ownership: Option<&recovery_owner::RecoveryOwnership>,
-    proposed_override: bool,
+    mode: DecodeMode,
 ) -> anyhow::Result<RecoveryRecipe> {
     if let Some(phases) = value.get_mut("phases").and_then(Value::as_array_mut) {
         for phase in phases {
@@ -264,6 +278,13 @@ fn decode(
         }
     }
     let mut recipe: RecoveryRecipe = serde_json::from_value(value)?;
+    let mut remaining = 16 * 1024 * 1024;
+    if mode == DecodeMode::Inspect {
+        anyhow::ensure!(
+            recipe.phases.len() <= 64,
+            publication_journal::InspectionLimit
+        );
+    }
     recipe.validate_fresh_job_results_contract()?;
     for index in 0..recipe.phases.len() {
         let Some(mut journal) = recipe.phases[index].publication_journal.clone() else {
@@ -271,12 +292,20 @@ fn decode(
         };
         let owner =
             ownership.context("publication journal replay requires held recovery ownership")?;
-        let binding = if proposed_override {
+        let binding = if mode == DecodeMode::Override {
             journal.binding().to_owned()
         } else {
             recipe.publication_binding(index, true)?
         };
-        let replay = journal.replay(owner.publication_directory()?, &binding)?;
+        let replay = if mode == DecodeMode::Inspect {
+            journal.replay_for_inspection(
+                owner.publication_directory()?,
+                &binding,
+                &mut remaining,
+            )?
+        } else {
+            journal.replay(owner.publication_directory()?, &binding)?
+        };
         owner.verify()?;
         recipe.phases[index].publication_journal = Some(journal);
         apply_replay(&mut recipe.phases[index], replay)?;

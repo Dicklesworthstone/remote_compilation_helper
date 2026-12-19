@@ -7648,6 +7648,8 @@ mod go_workspace;
 mod node_workspace;
 mod transfer_orchestration;
 use transfer_orchestration::execute_remote_compilation;
+#[cfg(unix)]
+pub(crate) use transfer_orchestration::recovery::inspect_result;
 pub(crate) use transfer_orchestration::recovery::{
     daemon_absence_is_conclusive, recover_job, recover_job_cargo_json, recover_job_locally,
     retained_job_result, unix_ms_now,

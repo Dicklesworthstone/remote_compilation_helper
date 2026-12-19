@@ -3525,6 +3525,43 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             ]}}
         });
     }
+    if path == "jobs show" {
+        let inspection = json!({
+            "type":"object",
+            "required":["version","wrapper_id","relative_path","historical","current","reason",
+                "guidance","blake3","current_blake3"],
+            "properties":{
+                "version":{"const":1},
+                "wrapper_id":{"type":["string","null"]},
+                "relative_path":{"type":["string","null"]},
+                "remote_build_id":{"type":"string","pattern":"^[1-9][0-9]*$"},
+                "worker_id":{"type":"string"},
+                "command_fingerprint":{"type":"string","pattern":"^blake3:[0-9a-f]{64}$"},
+                "result_dir":{"type":"string"},
+                "payload_exit_code":{"type":"integer","minimum":0,"maximum":255},
+                "wrapper_exit_code":{"type":"integer"},
+                "delivery":{"enum":["delivered","collection_error"]},
+                "historical":{"enum":["published","absent","pending","unavailable","invalid"]},
+                "current":{"enum":["unchecked","unchanged","changed","missing","unverifiable"]},
+                "blake3":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
+                "current_blake3":{"type":["string","null"],"pattern":"^[0-9a-f]{64}$"},
+                "reason":{"type":"string"},"guidance":{"type":"string"}
+            }
+        });
+        schema["then"]["properties"]["data"]["if"] = json!({"required":["historical"]});
+        schema["then"]["properties"]["data"]["then"] = json!({"allOf":[inspection,{
+            "required":["remote_build_id","worker_id","command_fingerprint","result_dir",
+                "payload_exit_code","wrapper_exit_code","delivery"],
+            "properties":{"historical":{"const":"published"},"current":{"const":"unchanged"},
+                "blake3":{"type":"string"},"current_blake3":{"type":"string"},"reason":{"const":"match"}}
+        }]});
+        schema["else"]["if"] = json!({"properties":{"error":{"properties":{
+            "code":{"const":ErrorCode::BuildJobResultUnverified.code_string()}
+        },"required":["code"]}}});
+        schema["else"]["then"] = json!({"required":["data"],"properties":{
+            "data":{"allOf":[inspection,{"properties":{"current":{"not":{"const":"unchanged"}}}}]}
+        }});
+    }
     if path == "jobs" || path.starts_with("jobs ") {
         // Keep the generic error contract for usage, contention, deadlines
         // and older clients. Only the new lookup codes require a reason.

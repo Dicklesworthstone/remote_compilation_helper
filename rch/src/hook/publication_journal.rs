@@ -18,6 +18,9 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_RECORD_BYTES: usize = 64 * 1024;
+#[derive(Debug, thiserror::Error)]
+#[error("result inspection exceeds its publication history limit")]
+pub(super) struct InspectionLimit;
 const DIGEST_BYTES: u64 = 32;
 const NAME_PREFIX: &str = ".rch-publication-";
 const NAME_SUFFIX: &str = ".journal";
@@ -118,7 +121,7 @@ enum Event {
     Seal,
 }
 
-fn validate_hash(hash: &str) -> Result<()> {
+pub(super) fn validate_hash(hash: &str) -> Result<()> {
     ensure!(
         hash.len() == 64
             && hash
@@ -373,6 +376,32 @@ impl JournalRef {
     /// Reconstruct logical state only from a complete authenticated prefix.
     /// A torn final append is retained and requires fork before further writes.
     pub(super) fn replay(&mut self, directory: &File, binding: &str) -> Result<Replay> {
+        self.replay_inner(directory, binding, None)
+    }
+
+    /// Charge the exact opened files to one inspection, including siblings.
+    /// The frame loop below never reads beyond this initial observation.
+    pub(super) fn replay_for_inspection(
+        &mut self,
+        directory: &File,
+        binding: &str,
+        remaining: &mut u64,
+    ) -> Result<Replay> {
+        let pinned = self.is_sealed();
+        let replay = self.replay_inner(directory, binding, Some(remaining))?;
+        ensure!(
+            !replay.torn_tail && replay.sealed == pinned,
+            "inspection requires a clean journal and an already pinned seal"
+        );
+        Ok(replay)
+    }
+
+    fn replay_inner(
+        &mut self,
+        directory: &File,
+        binding: &str,
+        remaining: Option<&mut u64>,
+    ) -> Result<Replay> {
         self.cursor = None;
         validate_hash(binding)?;
         ensure!(
@@ -381,6 +410,9 @@ impl JournalRef {
         );
         let file = self.open(directory, false)?;
         let observed = self.verify_file(&file)?;
+        if let Some(bytes) = remaining {
+            *bytes = bytes.checked_sub(observed.length).ok_or(InspectionLimit)?;
+        }
         let mut checkpoint = Checkpoint {
             offset: 0,
             sequence: 0,
@@ -581,6 +613,12 @@ impl JournalRef {
 
     pub(super) fn is_sealed(&self) -> bool {
         self.terminal.is_some()
+    }
+
+    pub(super) fn verify_replayed(&self, directory: &File) -> Result<()> {
+        let cursor = self.cursor.as_ref().context("missing publication replay")?;
+        let file = self.open(directory, false)?;
+        self.verify_named(directory, &file, &cursor.observed)
     }
 
     /// Export the exact private log only after a complete validated replay.

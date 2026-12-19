@@ -44,6 +44,7 @@ const VERIFIED_SOURCE_CACHE_BYTES: u64 = 1024 * 1024;
 mod kernel_copy;
 #[path = "staged_inventory.rs"]
 mod staged_inventory;
+pub(super) use staged_inventory::same_entry;
 
 #[cfg(test)]
 #[path = "publication_copy_io_tests.rs"]
@@ -60,7 +61,7 @@ pub(super) fn staged_regular_files(root: &Path) -> Result<Vec<std::path::PathBuf
     staged_inventory::regular_files(root)
 }
 
-fn read_flags() -> OFlags {
+pub(super) fn read_flags() -> OFlags {
     OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY
 }
 

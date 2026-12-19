@@ -42,6 +42,11 @@ mod recovery_custody;
 pub(in crate::hook) use recovery_custody::completed_custody_release;
 #[path = "recovery_owner.rs"]
 pub(in crate::hook) mod recovery_owner;
+#[cfg(unix)]
+#[path = "result_inspection.rs"]
+mod result_inspection;
+#[cfg(unix)]
+pub(crate) use result_inspection::inspect_result;
 #[path = "result_recovery.rs"]
 mod result_recovery;
 
@@ -933,6 +938,10 @@ impl RecoveryRecipe {
                 && !WorkerPlatform::from_worker(&self.worker).is_windows(),
             "mapped result destination requires a prepared Unix job with declared results"
         );
+        self.validate_job_result_phases(destination.root())
+    }
+
+    fn validate_job_result_phases(&self, root: &Path) -> anyhow::Result<()> {
         let mut directories: Vec<&Path> = Vec::new();
         for phase in &self.phases {
             let directory = phase
@@ -945,7 +954,7 @@ impl RecoveryRecipe {
                 normalized == directory
                     && !crate::transfer::is_internal_transfer_data(directory)
                     && phase.name == format!("result:{}", directory.display())
-                    && phase.local == destination.root
+                    && phase.local == root
                     && Path::new(&phase.remote).is_absolute()
                     && !phase.remote.chars().any(char::is_control)
                     && !Path::new(&phase.remote)
@@ -12937,7 +12946,7 @@ func TestValue(t *testing.T) {{
         }
     }
 
-    fn mapped_result_fixture() -> (
+    pub(super) fn mapped_result_fixture() -> (
         tempfile::TempDir,
         tempfile::TempDir,
         tempfile::TempDir,

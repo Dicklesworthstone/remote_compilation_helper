@@ -2297,6 +2297,58 @@ there. It establishes nothing about execution or output delivery. Keep the
 saved receipt and check the outputs. Do not retry, forget, release or change
 daemons on the strength of a lookup miss.
 
+#### Checking a single delivered job result
+
+When several jobs merge reports into one tree, a file can survive from an
+earlier job. On the original dispatcher, give `jobs show` the saved wrapper
+ID and one normalized job-relative file path, including the `--result-dir`
+prefix. Use the same path even if the job used `--result-dest`.
+
+```bash
+rch jobs show "$wrapper" --verify-result reports/test.json
+rch --json jobs show "$wrapper" --verify-result reports/test.json
+rch --format toon jobs show "$wrapper" --verify-result reports/test.json
+rch --help-json jobs/show
+rch --schema jobs show
+```
+
+Exit 0 means the retained publication journal records that exact path and
+the current file matched its BLAKE3 digest during the check. Compare the
+decimal string `remote_build_id`, `worker_id` and `command_fingerprint` with
+the receipt for the intended attempt. A program that exited 17 can still
+publish a report. Even when `delivery` is `collection_error` because another
+directory failed, an independently sealed directory can verify.
+
+The default display is formatted JSON. JSON and TOON use the same envelope.
+An unsuccessful observation exits 1 with `success: false`, `RCH-E335` and
+`error.context.reason`. Read `data` even on failure. Version 1 includes
+`wrapper_id`, `relative_path`, `reason`, `guidance` and two independent answers.
+
+| Field | Meaning |
+|---|---|
+| `historical` | `published` records this file. `absent` proves the sealed phase omitted it. `pending`, `unavailable` and `invalid` leave membership unknown. |
+| `current` | `unchanged`, `changed`, `missing` or `unverifiable` for a published file. `unchecked` means the file was never read. |
+| `blake3`, `current_blake3` | Lowercase hex for the published and observed bytes respectively. Each is null without that evidence. |
+| `result_dir`, `payload_exit_code`, `wrapper_exit_code`, `delivery` | Available with a validated attempt and scope. Check these separately before consuming the report. |
+
+This is a point-in-time comparison. Incremental jobs can return preexisting
+bytes. A match cannot establish authorship, guarantee future contents, or
+authenticate evidence against someone able to rewrite local state.
+
+The check requires a bound version 2 lease and job recipe, terminal
+acknowledgment and a pinned version 1 publication journal. Older inline
+records, busy locks and pruned evidence cannot establish absence. Retry a
+busy check later. Preserve the receipt if history is unavailable. Verification
+never starts a job, contacts a worker, repairs history or changes retention.
+Omit the flag for the ordinary single-journal lookup.
+
+Use ASCII paths without traversal, redundant separators or dot components
+(at most 4,096 bytes and 64 components). The check accepts a symlinked
+checkout root and revalidates the original physical directory for mapped
+results. It refuses descendant links and special files. Inspection limits
+are 2 MiB per lease, 64 phases, 16 MiB of journals in total and 64 MiB
+for the requested file. An over-limit check is inconclusive.
+
 #### Finding jobs after losing a receipt
 
 If a worker lost contact during completion or release, run `rch diagnose`
