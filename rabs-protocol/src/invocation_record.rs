@@ -225,8 +225,10 @@ pub struct InvocationRecord {
     pub duration_ms: u64,
 }
 
-/// Current schema version.
-pub const INVOCATION_RECORD_VERSION: u32 = 1;
+/// V2 also requires the observer's scope, delivery disposition, deadline
+/// flag and effective wrapper status in the serialized corpus. V1 could
+/// encode a guessed signal or collection failure as the tool's outcome.
+pub const INVOCATION_RECORD_VERSION: u32 = 2;
 
 /// Allow one complete recorder generation per row, excluding LF or CRLF.
 pub const MAX_CORPUS_LINE_BYTES: usize = 64 * 1024 * 1024;

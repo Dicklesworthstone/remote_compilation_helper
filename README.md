@@ -1684,12 +1684,31 @@ the desired run by its `timing.session` digest when comparing trials.
 Neither command runs the recorded tools. `inspect` counts every nonempty
 line in `replay_eligibility`. A replayable line has a reconstructable command,
 an absolute working directory, a supported schema and tool, a valid outcome
-and a duration. The reader accepts old records with one intact shell string
+and a duration. The reader accepts version 1 records with one intact shell string
 and a matching digest. It rejects unmarked lists of words, display escapes
 and abbreviated paths such as `~/project`. Check that the checkout and
 toolchain still exist before executing a trusted trace.
 
+Version 2 records separate the supervised child's wait status from the
+wrapper's decision. A child can be a shell that exits 137 after a nested
+tool dies. Only an observed signal on the child itself counts as
+`signaled`. A worker without wait evidence contributes a `shell_status`
+under `wait_scope: "unobserved"`. The reader also treats version 1 signal
+records, exits above 128 and exit 102 as ambiguous. Check
+`outcomes.shell_statuses` in the inspection report for these counts.
+
+If a compiler exits zero and required artifacts fail to arrive, the record
+keeps the zero alongside `delivery: "collection_error"` and
+`wrapper_exit_code: 102`. A tool that exits 102 with successful collection
+has `delivery: "completed"`. The wrapper records each attempt before it
+finishes reporting to the caller. A record cannot prove the caller received
+the result or that a retry succeeded.
+
+Ambiguous waits, failed collection and enforced deadlines contribute timing
+evidence but cannot turn a loop green or enter a replay comparison.
 By default, `stratify` samples historical work, including redacted commands.
+It counts selected rows with uncertain outcomes in `selected_incomparable`
+and excludes them from baseline latency.
 Add `--replayable-only` to filter before applying each cap. A redacted first
 record can then contribute timing evidence without taking the only sample
 slot from a later usable command. `skipped_malformed` counts lines missing
@@ -2940,7 +2959,16 @@ When the Unix launcher enforces a compilation deadline, RCH preserves exit 137
 and reports that the configured deadline expired. It does not retry on a larger
 worker or fall back locally. Machine-mode `rch exec` reports
 `outcome: "deadline_exceeded"`. This classification requires evidence from the
-launcher; exit 137 or elapsed time alone does not establish a timeout.
+launcher. Exit 137 or elapsed time alone does not establish a timeout.
+
+The same numeric exit can come from an ordinary return or a signal.
+RCH preserves the number and requires separate evidence for signal recovery
+on compiler commands. A supervisor can report the signal it observed, and
+Cargo can report an illegal instruction in a compiler or build script.
+Commands that can run user code, such as `cargo run` and `cargo test`
+without `--no-run`, keep their result even if the program prints a matching
+diagnostic. An SSH status of 255 or a missing status leaves completion
+unconfirmed and the original job available for recovery.
 
 For projects with large build outputs, set `compilation.disk_headroom_gib` in
 `.rch/config.toml`. A value of `80` requires 80 GiB of additional space on the

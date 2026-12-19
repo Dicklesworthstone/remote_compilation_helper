@@ -14,8 +14,8 @@
 //!   parses pkg-config / system-library errors into a
 //!   [`WorkerSystemDependencyFailure`] carrying an operator-facing summary,
 //!   remediation, and log detail.
-//! - **Signal classification** — [`is_signal_killed`] / [`signal_name`] decode the
-//!   `128 + N` signal-exit convention.
+//! - **Signal classification** uses the supervisor's wait evidence separately
+//!   from Cargo's reports about its own children.
 //!
 //! It reaches its inputs from the parent via `use super::*` (the `EXIT_*`
 //! exit-code consts and `CommandTimingBreakdown`). Items consumed by the parent
@@ -30,6 +30,8 @@ use super::*;
 /// Result of remote compilation execution.
 #[derive(Debug)]
 pub(super) struct RemoteExecutionResult {
+    /// Termination of the supervised command, which may be an outer shell.
+    pub(super) supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
     /// This attempt's launcher reported deadline enforcement and exited 137.
     pub(super) deadline_triggered: bool,
     /// Effective status sent on release and returned to the caller.
@@ -616,7 +618,7 @@ fn emit_serialized_envelope(env: &impl serde::Serialize, payload_exit: Option<i3
 /// Returns true if the error indicates a toolchain issue that should
 /// trigger a local fallback rather than denying execution.
 pub(super) fn is_toolchain_failure(stderr: &str, exit_code: i32) -> bool {
-    if exit_code == 0 || exit_code == EXIT_TEST_FAILURES || is_signal_killed(exit_code).is_some() {
+    if exit_code == 0 || exit_code == EXIT_TEST_FAILURES || exit_code >= EXIT_SIGNAL_BASE {
         return false;
     }
 
@@ -697,7 +699,7 @@ pub(super) fn detect_worker_system_dependency_failure(
     stderr: &str,
     exit_code: i32,
 ) -> Option<WorkerSystemDependencyFailure> {
-    if exit_code == 0 {
+    if exit_code == 0 || exit_code >= EXIT_SIGNAL_BASE {
         return None;
     }
 
@@ -752,22 +754,94 @@ fn extract_tick_quoted_value(line: &str, prefix: &str) -> Option<String> {
     }
 }
 
-/// Check if the process was killed by a signal.
-///
-/// Exit codes > 128 indicate the process was terminated by a signal.
-/// The signal number is exit_code - 128.
-///
-/// Common signals:
-/// - 137 (SIGKILL = 9): Cause unknown without independent worker evidence
-/// - 143 (SIGTERM = 15): Graceful termination request
-/// - 139 (SIGSEGV = 11): Segmentation fault
-#[allow(dead_code)]
-pub(super) fn is_signal_killed(exit_code: i32) -> Option<i32> {
-    if exit_code > EXIT_SIGNAL_BASE {
-        Some(exit_code - EXIT_SIGNAL_BASE)
-    } else {
-        None
+/// Evidence eligible for the existing bounded compiler retry. Cargo's report
+/// about its child must never stand in for the supervisor's own wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RuntimeSignal {
+    Supervised(i32),
+    CargoChild,
+}
+
+impl RuntimeSignal {
+    pub(super) fn number(self) -> i32 {
+        match self {
+            Self::Supervised(signal) => signal,
+            Self::CargoChild => 4,
+        }
     }
+}
+
+/// CargoRun shares CargoBuild's classifier. Resolve the real subcommand
+/// after wrappers and toolchain selection, never a word in a program's argv.
+/// Unknown commands and runners have no signal-based replay permission.
+fn cargo_compiles_only(kind: CompilationKind, command: &str) -> bool {
+    match kind {
+        CompilationKind::CargoCheck
+        | CompilationKind::CargoClippy
+        | CompilationKind::CargoDoc
+        | CompilationKind::CargoZigbuild => true,
+        CompilationKind::CargoTest | CompilationKind::CargoBench => {
+            command_parsing::cargo_build_only_test(Some(kind), command)
+        }
+        CompilationKind::CargoBuild => {
+            let Ok(tokens) = shell_words::split(command) else {
+                return false;
+            };
+            let Some((index, _)) = command_parsing::cargo_scheduling_prefix(&tokens) else {
+                return false;
+            };
+            let mut args = tokens[index + 1..].iter().map(String::as_str).peekable();
+            if args.peek().is_some_and(|s| s.starts_with('+')) {
+                args.next();
+            }
+            matches!(args.next(), Some("build" | "b" | "rustc"))
+        }
+        _ => false,
+    }
+}
+
+/// A runner can print a compiler diagnostic after performing side effects.
+/// Apply this to completed commands only. Typed pre-launch refusals have
+/// their own admission and recovery checks.
+pub(super) fn compiler_retry_allowed(kind: Option<CompilationKind>, command: &str) -> bool {
+    kind.is_some_and(|kind| {
+        matches!(
+            kind,
+            CompilationKind::Rustc
+                | CompilationKind::Gcc
+                | CompilationKind::Gpp
+                | CompilationKind::Clang
+                | CompilationKind::Clangpp
+        ) || cargo_compiles_only(kind, command)
+    })
+}
+
+pub(super) fn retryable_runtime_signal(
+    result: &RemoteExecutionResult,
+    kind: Option<CompilationKind>,
+    command: &str,
+) -> Option<RuntimeSignal> {
+    use rch_common::process_identity::SupervisorWait;
+    if result.deadline_triggered
+        || result.collection_failure.is_some()
+        || result.source_sync.is_some()
+    {
+        return None;
+    }
+    let kind = kind?;
+    if let Some(wait) = result.supervisor_wait {
+        if wait.shell_status() != Some(result.exit_code) {
+            return None;
+        }
+        if let SupervisorWait::Signaled(signal) = wait {
+            return compiler_retry_allowed(Some(kind), command)
+                .then_some(RuntimeSignal::Supervised(i32::from(signal)));
+        }
+    }
+    // Older supervisors can still carry Cargo's specific build-script
+    // diagnostic. A bare shell status, including 132, never takes this arm.
+    wrapped_runtime_fault_signal(result.exit_code, &result.stderr)?;
+    cargo_compiles_only(kind, command).then_some(RuntimeSignal::CargoChild)
 }
 
 /// Format a signal number as a human-readable name.
@@ -805,11 +879,10 @@ pub(super) const fn is_runtime_fault_signal(signal: i32) -> bool {
 /// `process didn't exit successfully: `…` (signal: 4, SIGILL: illegal
 /// instruction)` and exits 101, hiding the signal behind a build failure.
 ///
-/// Sniff cargo's diagnostic line instead. Both markers must appear on the
-/// SAME line so incidental strings in test output cannot spoof a quarantine,
-/// and only Cargo's failure exit 101 classifies.
+/// Match a complete Cargo build-script or compiler diagnostic. The caller
+/// also checks the command class before granting any retry or bypass.
 ///
-/// Only SIGILL enters this recovery class, exactly as for the exit-code arm
+/// Only SIGILL enters this recovery class, exactly as for the supervised wait
 /// ([`is_runtime_fault_signal`]). SIGBUS means a bad memory access: almost
 /// always a truncated mmap, a full tmpfs or an I/O error, sometimes a bug in
 /// the project under test. Counting it here quarantined ts1 (which has AVX2)
@@ -822,18 +895,20 @@ pub(super) fn wrapped_runtime_fault_signal(exit_code: i32, output: &str) -> Opti
     output
         .lines()
         .any(|line| {
-            line.contains("didn't exit successfully") && line.contains("(signal: 4, SIGILL")
+            let Some(child) = line
+                .trim()
+                .strip_prefix("process didn't exit successfully: `")
+                .and_then(|line| line.strip_suffix("` (signal: 4, SIGILL: illegal instruction)"))
+            else {
+                return false;
+            };
+            let binary = child.split_ascii_whitespace().next().unwrap_or_default();
+            matches!(
+                binary.rsplit('/').next(),
+                Some("build-script-build" | "build_script_build" | "rustc")
+            )
         })
         .then_some(4)
-}
-
-/// Decide health reporting before release, while admission ownership is live.
-/// A deadline-enforced result cannot turn an earlier diagnostic into a new
-/// runtime incident. Successful fixtures and ordinary failed tests never do so.
-pub(super) fn remote_result_requires_runtime_recovery(result: &RemoteExecutionResult) -> bool {
-    !result.deadline_triggered
-        && (is_signal_killed(result.exit_code).is_some_and(is_runtime_fault_signal)
-            || wrapped_runtime_fault_signal(result.exit_code, &result.stderr).is_some())
 }
 
 /// Whether a completed non-zero remote result blames the WORKER rather than
@@ -857,8 +932,6 @@ pub(super) fn remote_failure_is_worker_fault(stderr: &str, exit_code: i32) -> bo
     }
     is_toolchain_failure(stderr, exit_code)
         || detect_worker_system_dependency_failure(stderr, exit_code).is_some()
-        || is_signal_killed(exit_code).is_some_and(is_runtime_fault_signal)
-        || wrapped_runtime_fault_signal(exit_code, stderr).is_some()
         || remote_failure_is_disk_full(stderr, exit_code)
 }
 
@@ -1233,7 +1306,14 @@ mod wrapped_signal_tests {
             "process didn't exit successfully: `t` (signal: 7, SIGBUS: access to undefined memory)\n{CARGO_SIGILL_LINE}"
         );
         assert_eq!(wrapped_runtime_fault_signal(101, &output), Some(4));
-        assert!(super::remote_failure_is_worker_fault(&output, 101));
+        assert!(!super::remote_failure_is_worker_fault(&output, 101));
+        for text in [
+            format!("assertion failed: {CARGO_SIGILL_LINE}"),
+            CARGO_SIGILL_LINE.replace("build_script_build", "test-binary"),
+            format!("{CARGO_SIGILL_LINE} (example)"),
+        ] {
+            assert_eq!(wrapped_runtime_fault_signal(101, &text), None);
+        }
     }
 
     #[test]

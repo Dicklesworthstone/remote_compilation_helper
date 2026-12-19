@@ -92,6 +92,9 @@ impl ReplayCommand {
 /// Why a corpus record cannot replay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplaySkip {
+    /// The status is ambiguous, interrupted, or delivery failed. Preserve
+    /// the row for timing and coverage without scoring tool parity.
+    IncomparableOutcome,
     /// The original argv or working directory cannot be reconstructed
     /// from this display record and its correlation digest.
     RedactedArgv,
@@ -158,7 +161,10 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
         },
         // The original B002 hook captured exactly one shell command.
         // An unmarked vector has no such interpretation, even with a digest.
-        None if value.get("timing").is_none() && parts.len() == 1 => {
+        None if value["schema_version"] == 1
+            && value.get("timing").is_none()
+            && parts.len() == 1 =>
+        {
             ReplayInput::LegacyShell(first.to_owned())
         }
         _ => return Err(ReplaySkip::RedactedArgv),
@@ -175,9 +181,12 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
     Ok(ReplayCommand {
         input,
         cwd,
-        recorded_outcome: recorded_outcome(value).ok_or_else(|| ReplaySkip::MalformedRecord {
-            detail: "outcome fields missing or invalid".into(),
-        })?,
+        recorded_outcome: recorded_outcome(value)
+            .ok_or_else(|| ReplaySkip::MalformedRecord {
+                detail: "outcome fields missing or invalid".into(),
+            })?
+            .comparable()
+            .ok_or(ReplaySkip::IncomparableOutcome)?,
         recorded_duration_ms: value["duration_ms"].as_u64().ok_or_else(|| {
             ReplaySkip::MalformedRecord {
                 detail: "duration_ms missing or invalid".into(),
@@ -188,20 +197,95 @@ fn parse_corpus_record(value: &serde_json::Value) -> Result<ReplayCommand, Repla
 
 fn known_invocation(value: &serde_json::Value) -> bool {
     value["schema"] == "rabs.invocation-record"
-        && value["schema_version"] == INVOCATION_RECORD_VERSION
+        && (value["schema_version"] == 1 || value["schema_version"] == INVOCATION_RECORD_VERSION)
         && value["tool"]
             .as_str()
             .and_then(ToolKind::from_str_name)
             .is_some()
 }
 
-fn recorded_outcome(value: &serde_json::Value) -> Option<NormalizedOutcome> {
-    let number = i32::try_from(value["outcome_value"].as_i64()?).ok()?;
-    match value["outcome_kind"].as_str()? {
-        "exited" if number >= 0 => Some(NormalizedOutcome::Exited(number)),
-        "signaled" if number > 0 => Some(NormalizedOutcome::Signaled(number)),
-        _ => None,
+/// The supervisor observes only the outer process. A numeric-only legacy
+/// signal is still useful as a shell status, including the old 255 -> 127
+/// mapping, but cannot establish a signal or a tool-level comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedOutcome {
+    wait: Option<NormalizedOutcome>,
+    status: i32,
+    collection_failed: bool,
+    deadline: bool,
+}
+
+impl RecordedOutcome {
+    fn comparable(self) -> Option<NormalizedOutcome> {
+        self.wait
+            .filter(|_| !self.collection_failed && !self.deadline)
     }
+
+    fn green(self) -> bool {
+        self.comparable() == Some(NormalizedOutcome::Exited(0))
+    }
+}
+
+fn recorded_outcome(value: &serde_json::Value) -> Option<RecordedOutcome> {
+    if !known_invocation(value) {
+        return None;
+    }
+    let number = i32::try_from(value["outcome_value"].as_i64()?).ok()?;
+    let kind = value["outcome_kind"].as_str()?;
+    if value["schema_version"] == 1 {
+        if [
+            "wait_scope",
+            "delivery",
+            "wrapper_exit_code",
+            "deadline_enforced",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some())
+        {
+            return None;
+        }
+        let status = match kind {
+            "exited" if (0..=255).contains(&number) => number,
+            "signaled" if (1..=127).contains(&number) => 128 + number,
+            _ => return None,
+        };
+        // The v1 recorder replaced a failed collection with exit 102.
+        return Some(RecordedOutcome {
+            wait: (status <= 128 && status != 102).then_some(NormalizedOutcome::Exited(status)),
+            status,
+            collection_failed: false,
+            deadline: false,
+        });
+    }
+    if value["schema_version"] != INVOCATION_RECORD_VERSION {
+        return None;
+    }
+    let (status, wait) = match (value["wait_scope"].as_str()?, kind) {
+        ("supervised_child", "exited") if (0..=255).contains(&number) => {
+            (number, Some(NormalizedOutcome::Exited(number)))
+        }
+        ("supervised_child", "signaled") if (1..=64).contains(&number) => {
+            (128 + number, Some(NormalizedOutcome::Signaled(number)))
+        }
+        ("unobserved", "shell_status") if (0..=255).contains(&number) => (number, None),
+        _ => return None,
+    };
+    let wrapper = value["wrapper_exit_code"].as_i64()?;
+    let collection_failed = match value["delivery"].as_str()? {
+        "completed" if wrapper == i64::from(status) => false,
+        "collection_error" if wrapper == 102 => true,
+        _ => return None,
+    };
+    let deadline = value["deadline_enforced"].as_bool()?;
+    if deadline && status != 137 {
+        return None;
+    }
+    Some(RecordedOutcome {
+        wait,
+        status,
+        collection_failed,
+        deadline,
+    })
 }
 
 /// Availability: did this path SERVE the invocation from its cache, or
@@ -384,6 +468,8 @@ pub struct SessionReport {
     pub rows: Vec<DivergenceRecord>,
     /// Records skipped as redacted.
     pub skipped_redacted: usize,
+    /// Rows retained in the cohort without a comparable observed outcome.
+    pub skipped_incomparable: usize,
     /// Records skipped as malformed.
     pub skipped_malformed: usize,
 }
@@ -407,6 +493,10 @@ pub fn replay_session(
     for line in corpus_lines {
         let invocation = match parse_corpus_line(line) {
             Ok(invocation) => invocation,
+            Err(ReplaySkip::IncomparableOutcome) => {
+                report.skipped_incomparable += 1;
+                continue;
+            }
             Err(ReplaySkip::RedactedArgv) => {
                 report.skipped_redacted += 1;
                 continue;
@@ -482,7 +572,7 @@ mod tests {
         assert_eq!(empty.digest, correlation_hash(&[]));
     }
 
-    /// Encode a record exactly as B002's spool does (field-for-field).
+    /// Encode a v2 record with literal argv and a completed, supervised wait.
     fn spool_line(record: &InvocationRecord) -> String {
         let (outcome_kind, outcome_value) = match record.outcome {
             NormalizedOutcome::Exited(code) => ("exited", code),
@@ -491,6 +581,7 @@ mod tests {
         serde_json::json!({
             "schema": "rabs.invocation-record",
             "schema_version": record.schema_version,
+            "argv_encoding": "literal-argv.v1",
             "tool": record.tool.as_str(),
             "argv_correlation": record.argv_correlation,
             "argv_redacted": record.argv_redacted,
@@ -499,11 +590,29 @@ mod tests {
             "cwd_redacted": record.cwd_redacted,
             "outcome_kind": outcome_kind,
             "outcome_value": outcome_value,
+            "wait_scope": "supervised_child",
+            "wrapper_exit_code": if outcome_kind == "signaled" { 128 + outcome_value } else { outcome_value },
+            "delivery": "completed",
+            "deadline_enforced": false,
             "duration_ms": record.duration_ms,
         })
         .to_string()
     }
 
+    fn observed_line(command: &str, outcome: NormalizedOutcome) -> String {
+        let argv = ["/bin/sh", "-c", command].map(RawBytes::from);
+        spool_line(&InvocationRecord::capture(
+            ToolKind::CargoWholeCommand,
+            &argv,
+            &[],
+            &RawBytes::from("/tmp"),
+            "",
+            outcome,
+            10,
+        ))
+    }
+
+    /// Historical B002 rows used one shell string without argv_encoding.
     pub(super) fn record_line(command: &str, outcome: NormalizedOutcome) -> String {
         let argv = [RawBytes::from(command)];
         let env: [(RawBytes, RawBytes); 0] = [];
@@ -516,7 +625,22 @@ mod tests {
             outcome,
             10,
         );
-        spool_line(&record)
+        let (kind, code) = match outcome {
+            NormalizedOutcome::Exited(code) => ("exited", code),
+            NormalizedOutcome::Signaled(signal) => ("signaled", signal),
+        };
+        serde_json::json!({
+            "schema": "rabs.invocation-record",
+            "schema_version": 1,
+            "tool": record.tool.as_str(),
+            "argv_correlation": record.argv_correlation,
+            "argv_redacted": record.argv_redacted,
+            "cwd_redacted": record.cwd_redacted,
+            "outcome_kind": kind,
+            "outcome_value": code,
+            "duration_ms": record.duration_ms,
+        })
+        .to_string()
     }
 
     /// A candidate that serves everything from "cache" with recorded
@@ -567,9 +691,7 @@ mod tests {
                 NormalizedOutcome::Exited(0),
                 1,
             );
-            let mut value: serde_json::Value = serde_json::from_str(&spool_line(&record)).unwrap();
-            value["argv_encoding"] = "literal-argv.v1".into();
-            value
+            serde_json::from_str::<serde_json::Value>(&spool_line(&record)).unwrap()
         };
         let mut valid = line("two 'words' $HOME");
         let invocation = parse_corpus_line(&valid.to_string()).unwrap();
@@ -598,6 +720,15 @@ mod tests {
         unmarked["argv_redacted"] = serde_json::json!(["printf", "two words"]);
         unmarked["argv_correlation"] = correlation_hash(b"printf\0two words\0").into();
         let mut rejected = vec![unmarked.to_string()];
+        // A v2 command missing its encoding must never gain shell semantics,
+        // even if the remaining word happens to carry an intact digest.
+        let mut missing_encoding = valid.clone();
+        missing_encoding["schema_version"] = 2.into();
+        missing_encoding["wait_scope"] = "supervised_child".into();
+        missing_encoding["delivery"] = "completed".into();
+        missing_encoding["wrapper_exit_code"] = 0.into();
+        missing_encoding["deadline_enforced"] = false.into();
+        rejected.push(missing_encoding.to_string());
         for (field, value) in [
             ("argv_correlation", serde_json::Value::Null),
             ("argv_correlation", 9.into()),
@@ -629,12 +760,79 @@ mod tests {
     }
 
     #[test]
+    fn wait_scope_and_delivery_survive_replay_admission() {
+        use serde_json::Value;
+        for outcome in [
+            NormalizedOutcome::Exited(102),
+            NormalizedOutcome::Exited(137),
+            NormalizedOutcome::Exited(255),
+            NormalizedOutcome::Signaled(9),
+        ] {
+            let line = observed_line("true", outcome);
+            assert_eq!(parse_corpus_line(&line).unwrap().recorded_outcome, outcome);
+        }
+        for (legacy, status) in [
+            (NormalizedOutcome::Exited(102), 102),
+            (NormalizedOutcome::Exited(137), 137),
+            (NormalizedOutcome::Signaled(9), 137),
+            (NormalizedOutcome::Signaled(127), 255),
+        ] {
+            let line = record_line("true", legacy);
+            assert_eq!(
+                parse_corpus_line(&line),
+                Err(ReplaySkip::IncomparableOutcome)
+            );
+            let row: Value = serde_json::from_str(&line).unwrap();
+            let outcome = recorded_outcome(&row).unwrap();
+            assert_eq!(outcome.status, status);
+            assert_eq!(outcome.comparable(), None);
+        }
+
+        let valid = observed_line("true", NormalizedOutcome::Exited(0));
+        let mut failed: Value = serde_json::from_str(&valid).unwrap();
+        failed["delivery"] = "collection_error".into();
+        failed["wrapper_exit_code"] = 102.into();
+        let mut deadline: Value =
+            serde_json::from_str(&observed_line("true", NormalizedOutcome::Signaled(9))).unwrap();
+        deadline["deadline_enforced"] = true.into();
+        let mut unknown: Value = serde_json::from_str(&valid).unwrap();
+        unknown["wait_scope"] = "unobserved".into();
+        unknown["outcome_kind"] = "shell_status".into();
+        for row in [&failed, &deadline, &unknown] {
+            assert!(!recorded_outcome(row).unwrap().green());
+            assert_eq!(
+                parse_corpus_line(&row.to_string()),
+                Err(ReplaySkip::IncomparableOutcome)
+            );
+        }
+        let report = replay_session(
+            &[
+                &valid,
+                &failed.to_string(),
+                &deadline.to_string(),
+                &unknown.to_string(),
+            ],
+            &mut StockPath,
+            &mut FaithfulCandidate { stock: StockPath },
+        );
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.skipped_incomparable, 3);
+        assert_eq!(report.skipped_malformed + report.skipped_redacted, 0);
+    }
+
+    #[test]
     fn b007_malformed_records_cannot_supply_a_default_duration_or_a_wrapped_success() {
-        let line = record_line("true", NormalizedOutcome::Exited(0));
+        let line = observed_line("true", NormalizedOutcome::Exited(0));
         let valid: serde_json::Value = serde_json::from_str(&line).unwrap();
         for (field, value) in [
             ("schema", "unexpected".into()),
-            ("schema_version", 2.into()),
+            ("schema_version", 1.into()),
+            ("schema_version", 3.into()),
+            ("wait_scope", "unobserved".into()),
+            ("wrapper_exit_code", 137.into()),
+            ("delivery", "collection_error".into()),
+            ("deadline_enforced", true.into()),
+            ("deadline_enforced", serde_json::Value::Null),
             ("tool", "unknown".into()),
             ("outcome_kind", "signaled".into()),
             ("outcome_value", (-1).into()),
@@ -696,7 +894,7 @@ mod tests {
         // command must BE the signaling tool for the true terminal
         // condition to surface: one shell layer, `kill -9 $$` kills
         // that very shell, and waitpid reports Signaled(9).
-        let lines = [record_line("kill -9 $$", NormalizedOutcome::Signaled(9))];
+        let lines = [observed_line("kill -9 $$", NormalizedOutcome::Signaled(9))];
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let mut baseline = StockPath;
         let invocation = parse_corpus_line(refs[0]).unwrap();
@@ -708,18 +906,22 @@ mod tests {
             "a SIGKILLed replay is observed as signaled, never 137"
         );
 
-        // A recording that NESTS a shell inside StockPath's own `sh -c`
+        // A recording that NESTS a shell inside the supervised `sh -c`
         // surfaces POSIX's 128+N convention instead: dash never re-raises,
         // so the outer shell exits normally with code 137 and that IS the
         // faithful observation of what ran (bd-xbux4 root cause — not a
         // worker regression; verified identical on local + all workers).
-        let nested = [record_line(
-            "sh -c 'kill -9 $$'",
-            NormalizedOutcome::Signaled(9),
+        let nested = [observed_line(
+            "sh -c 'kill -9 $$'; exit $?",
+            NormalizedOutcome::Exited(137),
         )];
         let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
         let mut baseline = StockPath;
         let nested_invocation = parse_corpus_line(nested_refs[0]).unwrap();
+        assert_eq!(
+            nested_invocation.recorded_outcome,
+            NormalizedOutcome::Exited(137)
+        );
         let nested_observation = baseline.execute(&nested_invocation);
         assert_eq!(
             nested_observation.outcome,

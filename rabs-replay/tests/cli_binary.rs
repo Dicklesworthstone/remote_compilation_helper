@@ -75,6 +75,82 @@ fn check_retry_stages(path: &std::path::Path, failure: &str, mut retry: serde_js
     }
 }
 
+fn check_mixed_outcomes(base: &std::path::Path, valid: &serde_json::Value) {
+    use serde_json::{Value, json};
+    let path = base.join("mixed-waits.ndjsonl");
+    let mut legacy = valid.clone();
+    legacy["outcome_kind"] = "signaled".into();
+    legacy["outcome_value"] = 9.into();
+    let observed = |kind: &str, value: i32, status: i32| {
+        let mut row = valid.clone();
+        row["schema_version"] = 2.into();
+        row["wait_scope"] = "supervised_child".into();
+        row["outcome_kind"] = kind.into();
+        row["outcome_value"] = value.into();
+        row["wrapper_exit_code"] = status.into();
+        row["delivery"] = "completed".into();
+        row["deadline_enforced"] = false.into();
+        row
+    };
+    let mut failed = observed("exited", 0, 102);
+    failed["delivery"] = "collection_error".into();
+    let mut uncertain = observed("shell_status", 0, 0);
+    uncertain["wait_scope"] = "unobserved".into();
+    let mut deadline = observed("signaled", 9, 137);
+    deadline["deadline_enforced"] = true.into();
+    let mut rows = [
+        legacy,
+        failed,
+        uncertain,
+        deadline,
+        observed("exited", 102, 102),
+        observed("exited", 137, 137),
+        observed("signaled", 9, 137),
+    ];
+    for (index, row) in rows.iter_mut().enumerate() {
+        row["timing"]["agent"] = (index + 1).into();
+    }
+    let lines: Vec<_> = rows.iter().map(Value::to_string).collect();
+    fs::write(&path, lines.join("\n")).unwrap();
+    let report: Value = serde_json::from_str(&inspect(&path, true)).unwrap();
+    let outcomes = &report["outcomes"];
+    assert_eq!(outcomes["shell_statuses"], json!({"137": 1, "0": 1}));
+    assert_eq!(outcomes["signals"], json!({"9": 2}));
+    assert_eq!(outcomes["exit_codes"], json!({"0": 1, "102": 1, "137": 1}));
+    assert_eq!(outcomes["deadlines"], 1);
+    assert_eq!(outcomes["collection_errors"], 1);
+    assert_eq!(report["replay_eligibility"]["replayable"], 3);
+    assert_eq!(report["replay_eligibility"]["unreconstructable"], 4);
+    assert_eq!(report["intent_to_green"]["completed_loops"], 0);
+    assert_eq!(report["intent_to_green"]["unresolved_loops"], 7);
+    assert_eq!(report["concurrency"]["peak_overlap"], 7);
+    for extra in [vec![], vec!["--replayable-only"]] {
+        let output = Command::new(replay_bin())
+            .arg("stratify")
+            .arg(&path)
+            .args(["--per-stratum", "7", "--json"])
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let selection: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if extra.is_empty() {
+            assert_eq!(selection["selected_indexes"], json!([0, 1, 2, 3, 4, 5, 6]));
+            assert_eq!(selection["selected_incomparable"], 4);
+            assert_eq!(selection["excluded_unreplayable"], 0);
+        } else {
+            assert_eq!(selection["selected_indexes"], json!([4, 5, 6]));
+            assert_eq!(selection["selected_incomparable"], 0);
+            assert_eq!(selection["excluded_unreplayable"], 4);
+        }
+        assert_eq!(
+            selection["benchmark_report"]["baseline_latency"]["samples"],
+            3
+        );
+        assert_eq!(selection["benchmark_report"]["divergence"]["skipped"], 4);
+    }
+}
+
 fn check_replay_selection(base: &std::path::Path, original: &str) {
     use serde_json::{Value, json};
     let path = base.join("eligibility.ndjsonl");
@@ -84,6 +160,7 @@ fn check_replay_selection(base: &std::path::Path, original: &str) {
     valid["argv_redacted"] = json!(["printf", "%s", marker]);
     // Independent FNV-1a over the three words including each terminating NUL.
     valid["argv_correlation"] = 10_442_605_906_462_618_464_u64.into();
+    check_mixed_outcomes(base, &valid);
     check_damaged_corpus(base, &valid);
     let mut lines = vec![valid.clone(); 6];
     for (index, row) in lines.iter_mut().enumerate() {

@@ -6359,7 +6359,12 @@ pub async fn run_exec(
             });
         // A worker-caused failure must not warm that worker's cache for the
         // project (review of GH #81), or the next build is routed back to it.
-        let release_faults = remote_release_faults(&result, &worker.id);
+        let runtime_signal = result.as_ref().ok().and_then(|completed| {
+            retryable_runtime_signal(completed, classification.kind, &command)
+        });
+        let runtime_fault = runtime_signal.is_some_and(|s| is_runtime_fault_signal(s.number()));
+        let mut release_faults = remote_release_faults(&result, &worker.id);
+        release_faults.worker_fault |= runtime_fault;
         // Report while this build still authenticates the worker association.
         // A proven, gated setup refusal can then release normally; its worker
         // remains ineligible until an actual lifecycle probe succeeds.
@@ -6389,9 +6394,7 @@ pub async fn run_exec(
         // about the worker: like the signal retry arms (2fcf6f46), it must not
         // put the worker under a recovery obligation.
         if !job
-            && result
-                .as_ref()
-                .is_ok_and(remote_result_requires_runtime_recovery)
+            && runtime_fault
             && let Err(error) = daemon_ipc::report_runtime_execution_failure(
                 &config.general.socket_path,
                 &worker.id,
@@ -6653,14 +6656,14 @@ pub async fn run_exec(
                     let cwd_for_corpus =
                         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let kind_for_corpus = classification.kind;
-                    let exit_code = result.exit_code;
+                    let completion = rabs_recorder::Completion::from_result(&result);
                     let duration_ms = result.duration_ms;
                     let recording = tokio::task::spawn_blocking(move || {
                         record_invocation(
                             rabs_recorder::Arguments::Words(&argv_for_corpus),
                             &cwd_for_corpus,
                             kind_for_corpus,
-                            exit_code,
+                            completion,
                             duration_ms,
                             (corpus_start, corpus_end),
                         );
@@ -6833,7 +6836,10 @@ pub async fn run_exec(
                         )?,
                     });
                     std::process::exit(result.exit_code);
-                } else if !job && is_toolchain_failure(&result.stderr, result.exit_code) {
+                } else if !job
+                    && is_toolchain_failure(&result.stderr, result.exit_code)
+                    && compiler_retry_allowed(classification.kind, &command)
+                {
                     // Worker missing the toolchain — another worker may have it.
                     warn!(
                         "Remote toolchain failure on {}; will retry on another worker if available",
@@ -6850,6 +6856,7 @@ pub async fn run_exec(
                 } else if !job
                     && let Some(env_failure) =
                         detect_worker_system_dependency_failure(&result.stderr, result.exit_code)
+                    && compiler_retry_allowed(classification.kind, &command)
                 {
                     // Worker missing a system dependency — another worker may have it.
                     let error = ErrorCode::BuildEnvError;
@@ -6881,7 +6888,7 @@ pub async fn run_exec(
                         },
                     )
                 } else if !job
-                    && let Some(signal) = is_signal_killed(result.exit_code)
+                    && let Some(RuntimeSignal::Supervised(signal)) = runtime_signal
                     && is_runtime_fault_signal(signal)
                 {
                     // The pre-release report requests temporary bypass with
@@ -6906,23 +6913,20 @@ pub async fn run_exec(
                             ),
                         },
                     )
-                } else if !job
-                    && let Some(signal) =
-                        wrapped_runtime_fault_signal(result.exit_code, &result.stderr)
-                {
+                } else if !job && runtime_signal == Some(RuntimeSignal::CargoChild) {
                     // Cargo wraps a child's SIGILL as exit 101. Its typed
                     // health report was sent while this build still owned the
                     // endpoint; preserve the existing bounded retry behavior.
                     warn!(
                         "Remote build child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested; retrying elsewhere",
-                        signal_name(signal),
+                        signal_name(4),
                         worker.id,
                         result.exit_code
                     );
                     RetryableRemoteFault::new(
                         format!(
                             "{} observed in Cargo child (exit {}); runtime cause unverified",
-                            signal_name(signal),
+                            signal_name(4),
                             result.exit_code
                         ),
                         worker.id.clone(),
@@ -6932,11 +6936,11 @@ pub async fn run_exec(
                             summary: format!(
                                 "[RCH] remote {} build child killed ({}; cause unverified)",
                                 worker.id,
-                                signal_name(signal)
+                                signal_name(4)
                             ),
                         },
                     )
-                } else if !job && let Some(signal) = is_signal_killed(result.exit_code) {
+                } else if !job && let Some(RuntimeSignal::Supervised(signal)) = runtime_signal {
                     // The exit code cannot distinguish OOM from an external
                     // kill or SSH/session cleanup. Preserve the retry policy.
                     warn!(
@@ -7772,12 +7776,11 @@ mod remote_result;
 pub(crate) use remote_result::ExecResultEnvelope;
 use remote_result::{
     ExecAdmissionReference, ExecMeasurements, ExecRefusal, ExecResultDirStat, RefusalAttempt,
-    RefusalDisposition, RefusalSource, SourceSyncReport, SourceSyncRoot,
-    detect_cargo_workspace_inheritance_failure, detect_worker_system_dependency_failure,
-    emit_exec_envelope, emit_source_sync_envelope, is_runtime_fault_signal, is_signal_killed,
-    is_toolchain_failure, remote_failure_is_disk_full, remote_failure_is_worker_fault,
-    remote_result_requires_runtime_recovery, set_machine_output, signal_name,
-    wrapped_runtime_fault_signal,
+    RefusalDisposition, RefusalSource, RuntimeSignal, SourceSyncReport, SourceSyncRoot,
+    compiler_retry_allowed, detect_cargo_workspace_inheritance_failure,
+    detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
+    is_runtime_fault_signal, is_toolchain_failure, remote_failure_is_disk_full,
+    remote_failure_is_worker_fault, retryable_runtime_signal, set_machine_output, signal_name,
 };
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster
@@ -8134,7 +8137,13 @@ async fn handle_selection_response(
         timing.total = Some(remote_elapsed);
         timing
     });
-    let release_faults = remote_release_faults(&result, &worker.id);
+    let runtime_signal = result
+        .as_ref()
+        .ok()
+        .and_then(|completed| retryable_runtime_signal(completed, classification_kind, command));
+    let runtime_fault = runtime_signal.is_some_and(|s| is_runtime_fault_signal(s.number()));
+    let mut release_faults = remote_release_faults(&result, &worker.id);
+    release_faults.worker_fault |= runtime_fault;
     // Keep the active owner available to authenticate this health report even
     // when a verified pre-execution refusal permits the following release.
     if result
@@ -8156,10 +8165,7 @@ async fn handle_selection_response(
     {
         warn!(worker = %worker.id, %error, "Could not persist process-observation bypass");
     }
-    if result
-        .as_ref()
-        .is_ok_and(remote_result_requires_runtime_recovery)
-    {
+    if runtime_fault {
         if let Some(build_id) = response.build_id {
             if let Err(error) = daemon_ipc::report_runtime_execution_failure(
                 &config.general.socket_path,
@@ -8205,14 +8211,14 @@ async fn handle_selection_response(
             {
                 let command_for_corpus = command.to_string();
                 let cwd_for_corpus = invocation_cwd.clone();
-                let exit_code = result.exit_code;
+                let completion = rabs_recorder::Completion::from_result(&result);
                 let duration_ms = result.duration_ms;
                 tokio::task::spawn_blocking(move || {
                     record_invocation(
                         rabs_recorder::Arguments::Opaque(&command_for_corpus),
                         &cwd_for_corpus,
                         classification_kind,
-                        exit_code,
+                        completion,
                         duration_ms,
                         (corpus_start, corpus_end),
                     );
@@ -8273,7 +8279,9 @@ async fn handle_selection_response(
                     "Remote compilation exceeded its configured deadline (exit {}). Do not rerun locally. Inspect the original job and verify its outputs.",
                     result.exit_code
                 ))
-            } else if is_toolchain_failure(&result.stderr, result.exit_code) {
+            } else if is_toolchain_failure(&result.stderr, result.exit_code)
+                && compiler_retry_allowed(classification_kind, command)
+            {
                 // Toolchain failure - fall back to local execution
                 warn!(
                     "Remote toolchain failure detected (exit {}), falling back to local",
@@ -8288,7 +8296,7 @@ async fn handle_selection_response(
                 // Exit code semantics:
                 // - 101: Test failures (cargo test ran but tests failed)
                 // - 1: Build/compilation error
-                // - 128+N: Process killed by signal N
+                // - 128+N: May be a normal exit. Only a wait can prove a signal.
                 let exit_code = result.exit_code;
 
                 // Check for topology-specific Cargo workspace inheritance before
@@ -8314,7 +8322,7 @@ async fn handle_selection_response(
                         error.code_string(),
                         workspace_failure.remediation()
                     ));
-                } else if let Some(signal) = is_signal_killed(exit_code) {
+                } else if let Some(RuntimeSignal::Supervised(signal)) = runtime_signal {
                     if is_runtime_fault_signal(signal) {
                         // Health was reported before release. This hook has
                         // no retry loop; preserve the original exit code.
@@ -8335,20 +8343,19 @@ async fn handle_selection_response(
                         worker.id,
                         signal_name(signal)
                     ));
-                } else if let Some(signal) = wrapped_runtime_fault_signal(exit_code, &result.stderr)
-                {
+                } else if runtime_signal == Some(RuntimeSignal::CargoChild) {
                     // Distinguish Cargo's child signal from an ordinary test
                     // failure without guessing the hardware cause.
                     warn!(
                         "Remote command's child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested",
-                        signal_name(signal),
+                        signal_name(4),
                         worker.id,
                         exit_code
                     );
                     reporter.summary(&format!(
                         "[RCH] remote {} build child killed ({}; cause unverified)",
                         worker.id,
-                        signal_name(signal)
+                        signal_name(4)
                     ));
                 } else if exit_code == EXIT_TEST_FAILURES {
                     // Cargo test exit 101: tests ran but some failed

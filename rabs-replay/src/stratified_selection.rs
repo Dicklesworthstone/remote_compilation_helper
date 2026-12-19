@@ -399,7 +399,9 @@ pub fn canonical_b003_multi_repo_corpus() -> Vec<String> {
             .expect("canonical B003 invocation must classify");
             out.push(
                 serde_json::json!({
+                    "schema": "rabs.invocation-record",
                     "schema_version": record.schema_version,
+                    "argv_encoding": "literal-argv.v1",
                     "tool": record.tool.as_str(),
                     "argv_correlation": record.argv_correlation,
                     "argv_redacted": record.argv_redacted,
@@ -408,6 +410,10 @@ pub fn canonical_b003_multi_repo_corpus() -> Vec<String> {
                     "cwd_redacted": record.cwd_redacted,
                     "outcome_kind": "exited",
                     "outcome_value": 0,
+                    "wait_scope": "supervised_child",
+                    "wrapper_exit_code": 0,
+                    "delivery": "completed",
+                    "deadline_enforced": false,
                     "duration_ms": record.duration_ms,
                 })
                 .to_string(),

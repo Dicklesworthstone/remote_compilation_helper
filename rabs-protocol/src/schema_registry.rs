@@ -142,10 +142,10 @@ pub const REGISTRY: &[SchemaEntry] = &[
     SchemaEntry {
         domain: SchemaDomain::Protocol,
         name: "rabs.invocation-record",
-        version: 1,
-        notes: "Record/replay corpus entry: tool kind, raw-byte correlation \
-                digests + redacted presentation argv/env/cwd, signal-vs-exit \
-                outcome, timing (bead B001; privacy rules B004/A007).",
+        version: 2,
+        notes: "Redacted invocation and timing with wait scope, process or \
+                shell status, deadline, delivery and wrapper decision. V1 \
+                high exits and delivery are ambiguous (B001, B004/A007).",
     },
     // ---- Database domain ------------------------------------------------
     SchemaEntry {
@@ -232,7 +232,7 @@ pub fn lookup(domain: SchemaDomain, name: &str) -> Option<&'static SchemaEntry> 
 }
 
 /// Golden FNV-1a fingerprint of [`REGISTRY`] (bead A005 / R013).
-pub const CURRENT_REGISTRY_FINGERPRINT: u64 = 0x1a61_e5bd_8ad2_cfb5;
+pub const CURRENT_REGISTRY_FINGERPRINT: u64 = 0x94a5_06af_e8d8_a74c;
 
 /// Compute the FNV-1a change-detector fingerprint over [`REGISTRY`]'s identity-bearing fields.
 #[must_use]

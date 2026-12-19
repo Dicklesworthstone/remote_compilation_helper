@@ -440,7 +440,7 @@ the two input modes cannot be mixed.
 
 # RABS Section 173 Required Documentation Set (bead R013)
 
-- **Governed Schema Fingerprint:** `0x1a61e5bd8ad2cfb5`
+- **Governed Schema Fingerprint:** `0x94a506afe8d8a74c`
 - **Evidence Vocabulary:** `OBSERVED` | `VERIFIED` | `PARTIAL` | `REPORTED` | `TARGET` | `HYPOTHESIS` | `OPEN` | `BLOCKED` | `DEFERRED` | `REJECTED`
 
 ## doc-01-architecture-overview
@@ -529,7 +529,7 @@ the two input modes cannot be mixed.
 ## doc-10-wrapper-cargo-compatibility-matrix
 
 - **Standing:** `PARTIAL`
-- **Schemas:** `rabs.local-wrapper@1`, `rabs.invocation-record@1`
+- **Schemas:** `rabs.local-wrapper@1`, `rabs.invocation-record@2`
 - **Companion Document:** `docs/rabs-canonical-cargo.md`
 - **Profile Boundary:** Native Rust `rabs-wrap` (`RUSTC_WRAPPER`) / `rabs-cargo` / `cargo-rabs` interception (legacy scripted `scripts/cargo-rabs` is retired), Cargo JSON diagnostic + early `.rmeta` pipelining notification, jobserver token hygiene, and `cargo check`/`build`/`test`/`clippy`/`nextest run` support (`nextest run` requires an ordinary `bin/cargo-nextest` alongside `bin/cargo` in the captured toolchain, uses a separate private compilation family, enforces single-target/partition bounds, and excludes doctests).
 - **Non-Claim Boundary:** `PARTIAL` proc-macro host dylib cross-compilation caching; interactive/watch invocations execute locally by design; doctests are outside `nextest run`.
@@ -558,7 +558,8 @@ the two input modes cannot be mixed.
 ## doc-13-benchmark-methodology
 
 - **Standing:** `OBSERVED`
-- **Schemas:** `rabs.invocation-record@1`, `rabs.reason-codes@1`
+- **Schemas:** `rabs.invocation-record@2`, `rabs.reason-codes@1`
+- Check the supervised wait and artifact delivery separately. Keep ambiguous legacy outcomes, unobserved waits, failed collection and deadlines in coverage counts and exclude them from comparisons.
 - **Companion Document:** `benchmarks/GATE_LEDGER.md`
 - **Profile Boundary:** Nearest-rank p50/p95/p99 integer latency percentiles, warm/cold/noop/leaf-edit/branch-switch scenarios, real monotonic action-lane scheduler waits and terminal-only served-fraction `[H/N, (H+U)/N]` bounds (`>900` permille long-run target), and live incumbent vs candidate cohort-paired comparison in the same invocation.
 - **Non-Claim Boundary:** `TARGET` `>90%` fleet `rustc` served fraction is `ReportedNotGated` until the Phase 5 / M16 frontier review; self-speedups (A/A) are maintenance, never release wins.

@@ -1048,6 +1048,7 @@ fn analyze_corpus_tests(path: &Path) -> anyhow::Result<CorpusTestAnalysis> {
         };
         if value["schema"] != "rabs.invocation-record"
             || (value.get("schema_version").is_some() || value.get("argv_encoding").is_some())
+                && value["schema_version"] != 1
                 && value["schema_version"] != INVOCATION_RECORD_VERSION
             || cwd.is_empty()
             || cwd.chars().any(char::is_control)

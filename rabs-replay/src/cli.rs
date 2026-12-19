@@ -128,7 +128,7 @@ pub struct RepoInspectRow {
 pub struct ReplayEligibility {
     /// Command and working directory can be reconstructed.
     pub replayable: usize,
-    /// Redacted, ambiguous or inconsistent command or path.
+    /// Command, path or outcome cannot be reconstructed for comparison.
     pub unreconstructable: usize,
     /// Missing or invalid record fields.
     pub malformed: usize,
@@ -161,6 +161,12 @@ pub struct CorpusInspectReport {
     pub exited_nonzero: u64,
     /// Records terminated by a signal.
     pub signaled: u64,
+    /// Numeric statuses without an unambiguous wait observation.
+    pub shell_statuses: BTreeMap<i32, u64>,
+    /// Delivery overrides, independent of the supervised child's status.
+    pub collection_errors: u64,
+    /// Confirmed deadline enforcement, never inferred from exit 137.
+    pub deadlines: u64,
     /// Exact exit-code distribution.
     pub exit_codes: BTreeMap<i32, u64>,
     /// Exact signal distribution.
@@ -212,6 +218,9 @@ pub struct CorpusStratifyReport {
     pub replayable_only: bool,
     /// Otherwise stratifiable records rejected by the replay reader.
     pub excluded_unreplayable: usize,
+    /// Historical selections lacking a comparable wait or successful delivery.
+    /// Retained in the inventory, excluded from latency measurements.
+    pub selected_incomparable: usize,
     /// B010 stratified sample.
     pub sample: StratifiedSample,
     /// B003 multi-repo / 10-context coverage audit.
@@ -700,6 +709,9 @@ fn inspect_with_bounds(
     let mut exited_zero = 0_u64;
     let mut exited_nonzero = 0_u64;
     let mut signaled = 0_u64;
+    let mut shell_statuses = BTreeMap::new();
+    let mut collection_errors = 0;
+    let mut deadlines = 0;
     let mut exit_codes: BTreeMap<i32, u64> = BTreeMap::new();
     let mut signals: BTreeMap<i32, u64> = BTreeMap::new();
     let mut ci_records = 0_u64;
@@ -718,7 +730,9 @@ fn inspect_with_bounds(
         };
         match crate::parse_corpus_record(&value) {
             Ok(_) => replay_eligibility.replayable += 1,
-            Err(ReplaySkip::RedactedArgv) => replay_eligibility.unreconstructable += 1,
+            Err(ReplaySkip::RedactedArgv | ReplaySkip::IncomparableOutcome) => {
+                replay_eligibility.unreconstructable += 1;
+            }
             Err(ReplaySkip::MalformedRecord { .. }) => replay_eligibility.malformed += 1,
         }
         let (Some(tool), Some(cwd), Some(outcome), Some(argv), Some(duration_ms)) = (
@@ -731,23 +745,24 @@ fn inspect_with_bounds(
             malformed_lines += 1;
             continue;
         };
-        let is_zero = match outcome {
-            NormalizedOutcome::Exited(code_i32) => {
+        let is_zero = outcome.green();
+        collection_errors += u64::from(outcome.collection_failed);
+        deadlines += u64::from(outcome.deadline);
+        match outcome.wait {
+            Some(NormalizedOutcome::Exited(code_i32)) => {
                 *exit_codes.entry(code_i32).or_insert(0) += 1;
                 if code_i32 == 0 {
                     exited_zero += 1;
-                    true
                 } else {
                     exited_nonzero += 1;
-                    false
                 }
             }
-            NormalizedOutcome::Signaled(signal) => {
+            Some(NormalizedOutcome::Signaled(signal)) => {
                 signaled += 1;
                 *signals.entry(signal).or_insert(0) += 1;
-                false
             }
-        };
+            None => *shell_statuses.entry(outcome.status).or_insert(0) += 1,
+        }
         parsed_records += 1;
         *tool_counts.entry(tool.to_owned()).or_insert(0) += 1;
         if argv
@@ -826,6 +841,9 @@ fn inspect_with_bounds(
         exited_zero,
         exited_nonzero,
         signaled,
+        shell_statuses,
+        collection_errors,
+        deadlines,
         exit_codes,
         signals,
         ci_records,
@@ -901,6 +919,9 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "exited_zero": report.exited_zero,
             "exited_nonzero": report.exited_nonzero,
             "signaled": report.signaled,
+            "shell_statuses": report.shell_statuses,
+            "collection_errors": report.collection_errors,
+            "deadlines": report.deadlines,
             "exit_codes": exit_codes,
             "signals": signals,
         },
@@ -959,6 +980,12 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
         format!(
             "  outcomes: {} exited(0), {} exited(!=0), {} signaled",
             report.exited_zero, report.exited_nonzero, report.signaled
+        ),
+        format!(
+            "  {} ambiguous statuses, {} collection errors, {} deadlines",
+            report.shell_statuses.values().sum::<u64>(),
+            report.collection_errors,
+            report.deadlines
         ),
     ];
     report.read_errors.describe(&mut lines);
@@ -1067,15 +1094,20 @@ fn stratify_with_bounds(
     let mut selected_durations = Vec::with_capacity(sample.selected_indexes.len());
     for &idx in &sample.selected_indexes {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&lines[idx])
+            && crate::recorded_outcome(&value)
+                .and_then(|o| o.comparable())
+                .is_some()
             && let Some(dur) = value.get("duration_ms").and_then(serde_json::Value::as_u64)
         {
             selected_durations.push(dur);
         }
     }
+    let selected_incomparable = sample.selected_indexes.len() - selected_durations.len();
     let selected_recorded_latency = percentiles(&selected_durations);
     let mut benchmark_report = BenchmarkReport::from_session(&SessionReport::default());
     benchmark_report.baseline_latency = selected_recorded_latency;
-    benchmark_report.divergence.skipped = sample.skipped_malformed + excluded_unreplayable;
+    benchmark_report.divergence.skipped =
+        sample.skipped_malformed + excluded_unreplayable + selected_incomparable;
 
     Ok(CorpusStratifyReport {
         path: path.display().to_string(),
@@ -1086,6 +1118,7 @@ fn stratify_with_bounds(
         min_overlap,
         replayable_only,
         excluded_unreplayable,
+        selected_incomparable,
         sample,
         b003_audit,
         selected_recorded_latency,
@@ -1113,6 +1146,7 @@ pub fn stratify_to_json(report: &CorpusStratifyReport) -> serde_json::Value {
         "min_overlap": report.min_overlap,
         "replayable_only": report.replayable_only,
         "excluded_unreplayable": report.excluded_unreplayable,
+        "selected_incomparable": report.selected_incomparable,
         "selected_indexes": report.sample.selected_indexes,
         "strata_count": report.sample.coverage.len(),
         "selected_count": report.sample.selected_indexes.len(),
@@ -1144,6 +1178,11 @@ pub fn format_stratify(report: &CorpusStratifyReport) -> String {
         lines.push(format!(
             "  replayable only: {} otherwise stratifiable records excluded",
             report.excluded_unreplayable
+        ));
+    } else if report.selected_incomparable != 0 {
+        lines.push(format!(
+            "  {} historical selections excluded from latency for missing or incomparable outcomes",
+            report.selected_incomparable
         ));
     }
     if let Some(p) = &report.selected_recorded_latency {
@@ -3247,7 +3286,8 @@ mod tests {
         assert_eq!(inspected.raw_secret_marker_hits, 0);
         assert_eq!(inspected.exited_zero, 1);
         assert_eq!(inspected.exited_nonzero, 1);
-        assert_eq!(inspected.signaled, 1);
+        assert_eq!(inspected.signaled, 0);
+        assert_eq!(inspected.shell_statuses.get(&137), Some(&1));
         assert_eq!(inspected.ci_records, 1);
         assert_eq!(inspected.non_ci_records, 2);
         // Records overlap: [1000,6000), [3000,5000), [4000,19000) -> peak 3!
@@ -3266,7 +3306,11 @@ mod tests {
         let stratified = stratify_corpus(&corpus, 2).unwrap();
         assert_eq!(stratified.total_lines, 4);
         assert_eq!(stratified.sample.skipped_malformed, 1);
-        assert_eq!(stratified.sample.selected_indexes.len(), 3);
+        assert_eq!(stratified.sample.selected_indexes, [0, 1, 2]);
+        assert_eq!(stratified.excluded_unreplayable, 0);
+        assert_eq!(stratified.selected_incomparable, 1);
+        assert_eq!(stratified.selected_recorded_latency.unwrap().samples, 2);
+        assert_eq!(stratified.benchmark_report.divergence.skipped, 2);
         let strat_json = stratify_to_json(&stratified);
         assert_eq!(json["concurrency"], strat_json["concurrency"]);
         assert_eq!(strat_json["schema"], STRATIFY_SCHEMA);

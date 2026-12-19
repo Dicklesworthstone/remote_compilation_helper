@@ -1275,7 +1275,7 @@ use crate::schema_registry::REGISTRY as SCHEMA_REGISTRY;
 pub const COMPILED_RABS_HANDBOOK: &str = include_str!("../rabs-incident-runbooks.md");
 
 /// Schema fingerprint recorded in [`COMPILED_RABS_HANDBOOK`] (bead R013).
-pub const DOCUMENTED_SCHEMA_FINGERPRINT: u64 = 0x1a61_e5bd_8ad2_cfb5;
+pub const DOCUMENTED_SCHEMA_FINGERPRINT: u64 = 0x94a5_06af_e8d8_a74c;
 
 /// Evidence vocabulary required across RABS documentation (bead R013; plan §173).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

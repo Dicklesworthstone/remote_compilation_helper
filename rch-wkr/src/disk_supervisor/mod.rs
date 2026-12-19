@@ -1310,10 +1310,13 @@ mod unix {
             let (samples, at) = sample(accounting)?.wait(heartbeat, signals)?;
             accounting.observe_free(samples, at)?;
             let code = exit_code(status);
-            let receipts = vec![(
-                format!("{}_DISK_USAGE:", invocation.prefix()),
-                Some(accounting.usage(true, Some(code))),
-            )];
+            let mut usage = accounting.usage(true, Some(code));
+            if let Some(wait) = rch_common::process_identity::SupervisorWait::observe(status)
+                && wait.shell_status() == Some(code)
+            {
+                usage["wait_v1"] = json!(wait);
+            }
+            let receipts = vec![(format!("{}_DISK_USAGE:", invocation.prefix()), Some(usage))];
             if receipt_owned {
                 persist_receipt(
                     invocation.receipt.as_ref().expect("owned receipt"),

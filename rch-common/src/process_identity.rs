@@ -5,6 +5,37 @@
 
 use serde::{Deserialize, Serialize};
 
+/// What the supervisor waited for, carried in the optional `wait_v1` field
+/// of a completed usage receipt. The child can be a shell. Its status says
+/// nothing about the wait status of a tool or test it launched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorWait {
+    Exited(u8),
+    Signaled(u8),
+}
+
+impl SupervisorWait {
+    #[cfg(unix)]
+    pub fn observe(status: std::process::ExitStatus) -> Option<Self> {
+        use std::os::unix::process::ExitStatusExt as _;
+        match status.code() {
+            Some(code) => Some(Self::Exited(u8::try_from(code).ok()?)),
+            None => Some(Self::Signaled(u8::try_from(status.signal()?).ok()?)),
+        }
+    }
+
+    /// Validate the projection in this direction only. A matching shell
+    /// number by itself cannot recover the original wait status.
+    pub fn shell_status(self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(i32::from(code)),
+            Self::Signaled(signal @ 1..=64) => Some(128 + i32::from(signal)),
+            Self::Signaled(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "platform", rename_all = "snake_case")]
 pub enum ProcessStart {

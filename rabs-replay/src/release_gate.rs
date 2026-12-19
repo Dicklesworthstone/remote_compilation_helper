@@ -228,6 +228,7 @@ pub fn evaluate_release_gate(
     let skipped = report
         .session
         .skipped_redacted
+        .saturating_add(report.session.skipped_incomparable)
         .saturating_add(report.session.skipped_malformed);
     let parsed = replayed.saturating_add(skipped);
     // Basis points against everything the corpus offered, so a corpus
@@ -333,6 +334,7 @@ mod tests {
             session: SessionReport {
                 rows,
                 skipped_redacted: redacted,
+                skipped_incomparable: 0,
                 skipped_malformed: malformed,
             },
             quarantine_required,
@@ -509,6 +511,23 @@ mod tests {
                 commands: vec!["example".into()]
             })
         );
+    }
+
+    #[test]
+    fn incomparable_outcomes_count_against_release_coverage() {
+        let mut run = report(vec![row("example", false, false); 2], 0, 0);
+        run.session.skipped_incomparable = 1;
+        let mut policy = ReleasePolicy {
+            minimum_replayed: 2,
+            maximum_skipped_basis_points: 3333,
+            ..policy()
+        };
+        assert!(matches!(
+            evaluate_release_gate(&run, &policy),
+            Err(ReleaseRefusal::CoverageTooThin { .. })
+        ));
+        policy.maximum_skipped_basis_points = 3334;
+        assert_eq!(evaluate_release_gate(&run, &policy).unwrap().replayed(), 2);
     }
 
     #[test]

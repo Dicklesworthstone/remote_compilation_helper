@@ -141,7 +141,7 @@ pub fn parse_session_record(line: &str) -> Result<SessionRecord, ReplaySkip> {
         argv_correlation: field_u64("argv_correlation")?,
         recorded_at_unix_ms: field_u64("recorded_at_unix_ms")?,
         duration_ms: field_u64("duration_ms")?,
-        exited_zero: value["outcome_kind"] == "exited" && value["outcome_value"] == 0,
+        exited_zero: crate::recorded_outcome(&value).is_some_and(|outcome| outcome.green()),
         ci_env: value["ci_env"].as_bool().unwrap_or(false),
     })
 }

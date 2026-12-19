@@ -1543,22 +1543,35 @@ pub(crate) struct RemoteBuildCpuBudgetExceeded {
 }
 
 #[derive(serde::Deserialize)]
-struct RemoteBuildDiskUsage {
+pub(crate) struct RemoteBuildDiskUsage {
     max_growth_bytes: u64,
     min_free_bytes: u64,
-    peak_output_bytes: u64,
+    pub(crate) peak_output_bytes: u64,
     peak_growth_bytes: u64,
     // Command completion remains valid after a descendant permission error,
     // but a partial scan cannot establish a smaller learned disk allowance.
     // Older receipts do not attest complete output coverage.
     #[serde(default)]
-    output_complete: bool,
+    pub(crate) output_complete: bool,
     complete: bool,
-    exit_code: Option<i32>,
+    pub(crate) exit_code: Option<i32>,
+    // Unknown or malformed optional wait evidence must never invalidate a
+    // complete disk receipt or convert a completed command into a retry.
     #[serde(default)]
-    incremental: Option<rch_common::BuildDiskObservation>,
+    wait_v1: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(crate) incremental: Option<rch_common::BuildDiskObservation>,
     #[serde(default)]
     admitted_pool: Option<rch_common::BuildDiskPool>,
+}
+
+impl RemoteBuildDiskUsage {
+    pub(crate) fn supervisor_wait(&self) -> Option<rch_common::process_identity::SupervisorWait> {
+        use rch_common::process_identity::SupervisorWait;
+        use serde::Deserialize as _;
+        let wait = SupervisorWait::deserialize(self.wait_v1.as_ref()?).ok()?;
+        (wait.shell_status()? == self.exit_code?).then_some(wait)
+    }
 }
 
 pub(crate) fn find_remote_upload_disk_full(error: &anyhow::Error) -> Option<&RemoteUploadDiskFull> {
@@ -7287,7 +7300,7 @@ exit \"$__rch_disk_status\"; }}"
         None
     }
 
-    fn parse_complete_disk_usage(&self, line: &str) -> Option<RemoteBuildDiskUsage> {
+    pub(crate) fn parse_complete_disk_usage(&self, line: &str) -> Option<RemoteBuildDiskUsage> {
         let budget = self.disk_budget?;
         if line.len() > 8192 {
             return None;
@@ -7329,11 +7342,7 @@ exit \"$__rch_disk_status\"; }}"
             .map(|usage| usage.peak_output_bytes)
     }
 
-    pub(crate) fn parse_disk_output_complete(&self, line: &str) -> Option<bool> {
-        self.parse_complete_disk_usage(line)
-            .map(|usage| usage.output_complete)
-    }
-
+    #[cfg(test)]
     pub(crate) fn parse_disk_observation_marker(
         &self,
         line: &str,

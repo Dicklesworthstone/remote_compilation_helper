@@ -404,7 +404,9 @@ impl BenchmarkReport {
                 outcome: session.rows.iter().filter(|r| r.outcome_diverged).count(),
                 stdout: session.rows.iter().filter(|r| r.stdout_diverged).count(),
                 stderr: session.rows.iter().filter(|r| r.stderr_diverged).count(),
-                skipped: session.skipped_redacted + session.skipped_malformed,
+                skipped: session.skipped_redacted
+                    + session.skipped_malformed
+                    + session.skipped_incomparable,
             },
             first_diagnostic_latency: telemetry.first_diagnostic_latency,
             first_metadata_ready_latency: telemetry.first_metadata_ready_latency,
@@ -1782,6 +1784,7 @@ mod tests {
                 row(Availability::Unavailable, 4000, 0, true),
             ],
             skipped_redacted: 2,
+            skipped_incomparable: 0,
             skipped_malformed: 1,
         };
         let report = BenchmarkReport::from_session(&session);
@@ -1811,6 +1814,7 @@ mod tests {
         let session = SessionReport {
             rows: vec![row(Availability::CacheHit, 100, 10, false)],
             skipped_redacted: 0,
+            skipped_incomparable: 0,
             skipped_malformed: 0,
         };
         let line = BenchmarkReport::from_session(&session).to_ndjson();

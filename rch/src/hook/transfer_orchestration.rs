@@ -402,6 +402,7 @@ fn capture_cpu_budget_diagnostic(
 /// learning. Both streamed diagnostics and the durable receipt use this path.
 #[derive(Default)]
 struct DiskUsageCapture {
+    supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
     peak_output_bytes: Option<u64>,
     observation: Option<rch_common::BuildDiskObservation>,
     exit_code: Option<i32>,
@@ -411,12 +412,21 @@ struct DiskUsageCapture {
 
 impl DiskUsageCapture {
     fn capture(&mut self, pipeline: &TransferPipeline, line: &str) -> bool {
-        let Some(peak) = pipeline.parse_disk_usage_marker(line) else {
+        let Some(usage) = pipeline.parse_complete_disk_usage(line) else {
             return false;
         };
-        let status = pipeline.parse_disk_usage_exit_code(line);
-        let observation = pipeline.parse_disk_observation_marker(line);
-        let output_complete = pipeline.parse_disk_output_complete(line);
+        let wait = usage.supervisor_wait();
+        // The supervisor can print the same receipt live and after drain.
+        // Never upgrade missing evidence or pick a side on disagreement.
+        if self.is_missing() {
+            self.supervisor_wait = wait;
+        } else if self.supervisor_wait != wait {
+            self.supervisor_wait = None;
+        }
+        let peak = usage.peak_output_bytes;
+        let status = usage.exit_code;
+        let observation = usage.incremental;
+        let output_complete = Some(usage.output_complete);
         if (self.exit_code.is_some() && self.exit_code != status)
             || (self.peak_output_bytes.is_some()
                 && (self.peak_output_bytes != Some(peak)
@@ -3497,6 +3507,7 @@ async fn execute_remote_compilation_inner(
                 .await;
         }
         return Ok(RemoteExecutionResult {
+            supervisor_wait: None,
             deadline_triggered: false,
             exit_code: 0,
             collection_failure: None,
@@ -5533,7 +5544,8 @@ async fn execute_remote_compilation_inner(
     disk_roots.dedup();
     let (disk_peak_output_bytes, disk_observation) = disk_usage.borrow().learning_measurements();
     Ok(RemoteExecutionResult {
-        deadline_triggered: exit_code == 137 && deadline_triggered.get(),
+        supervisor_wait: disk_usage.borrow().supervisor_wait,
+        deadline_triggered: result.exit_code == 137 && deadline_triggered.get(),
         exit_code,
         collection_failure: collection_error.map(|code| CollectionFailure {
             code,
@@ -5947,6 +5959,39 @@ mod tests {
         let setup_marker = pipeline.remote_process_setup_marker();
         let deadline = setup_marker.strip_suffix("_IDENTITY_UNAVAILABLE").unwrap();
         format!("{deadline}_DISK_USAGE:{usage}\n")
+    }
+
+    #[test]
+    fn wait_receipts_need_matching_exit_and_consistent_evidence_across_replay() {
+        use super::*;
+        use rch_common::process_identity::SupervisorWait;
+        use serde_json::json;
+        let (pipeline, mut usage) = disk_usage_capture_fixture();
+        usage["exit_code"] = json!(137);
+        for (raw, expected) in [
+            (json!({"exited":137}), Some(SupervisorWait::Exited(137))),
+            (json!({"signaled":9}), Some(SupervisorWait::Signaled(9))),
+            (json!({"signaled":4}), None),
+            (json!({"exited":138}), None),
+            (json!({"exited":137,"signaled":9}), None),
+            (json!({"unknown":137}), None),
+            (json!(null), None),
+        ] {
+            let mut captured = DiskUsageCapture::default();
+            usage["wait_v1"] = raw;
+            let line = disk_usage_capture_line(&pipeline, &usage);
+            assert!(captured.capture(&pipeline, &line));
+            assert!(captured.capture(&pipeline, &line));
+            assert!(captured.matches_exit(137));
+            assert_eq!(captured.supervisor_wait, expected);
+            usage["wait_v1"] = json!({"exited":137});
+            assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+            assert!(captured.capture(&pipeline, &line));
+            assert_eq!(
+                captured.supervisor_wait,
+                expected.filter(|w| matches!(w, SupervisorWait::Exited(_)))
+            );
+        }
     }
 
     #[test]

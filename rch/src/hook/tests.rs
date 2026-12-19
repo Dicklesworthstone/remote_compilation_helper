@@ -8475,21 +8475,35 @@ async fn test_fallback_daemon_connection_reset() {
 // Exit code handling tests (bead remote_compilation_helper-zerp)
 // =========================================================================
 
+#[cfg(unix)]
 #[test]
-fn test_is_signal_killed() {
-    let _guard = test_guard!();
-    // Normal exit codes should not be signal-killed
-    assert!(is_signal_killed(0).is_none());
-    assert!(is_signal_killed(1).is_none());
-    assert!(is_signal_killed(101).is_none());
-    assert!(is_signal_killed(128).is_none()); // 128 is exactly at boundary
-
-    // Signal kills (128 + signal)
-    assert_eq!(is_signal_killed(129), Some(1)); // SIGHUP
-    assert_eq!(is_signal_killed(130), Some(2)); // SIGINT
-    assert_eq!(is_signal_killed(137), Some(9)); // SIGKILL
-    assert_eq!(is_signal_killed(139), Some(11)); // SIGSEGV
-    assert_eq!(is_signal_killed(143), Some(15)); // SIGTERM
+fn supervised_wait_distinguishes_high_exits_from_signals() {
+    use rch_common::process_identity::SupervisorWait;
+    for code in [
+        0_u8, 1, 101, 128, 129, 130, 132, 137, 139, 141, 143, 254, 255,
+    ] {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit \"$1\"", "fixture", &code.to_string()])
+            .status()
+            .unwrap();
+        let wait = SupervisorWait::observe(status).unwrap();
+        assert_eq!(wait, SupervisorWait::Exited(code));
+        assert_eq!(wait.shell_status(), Some(i32::from(code)));
+    }
+    for signal in [1_u8, 2, 4, 9, 11, 13, 15] {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -c 0; kill -\"$1\" $$",
+                "fixture",
+                &signal.to_string(),
+            ])
+            .status()
+            .unwrap();
+        let wait = SupervisorWait::observe(status).unwrap();
+        assert_eq!(wait, SupervisorWait::Signaled(signal));
+        assert_eq!(wait.shell_status(), Some(128 + i32::from(signal)));
+    }
 }
 
 #[test]
@@ -8513,7 +8527,6 @@ fn test_sigill_requires_runtime_recovery_without_a_cpu_diagnosis() {
     // SIGILL requests a fresh runtime probe, never a guessed CPU floor.
     // Other signals retain their independent existing handling.
     use super::remote_result::is_runtime_fault_signal;
-    assert_eq!(is_signal_killed(132), Some(4));
     assert!(is_runtime_fault_signal(4));
     assert!(
         !is_runtime_fault_signal(9),
@@ -8528,18 +8541,43 @@ fn test_sigill_requires_runtime_recovery_without_a_cpu_diagnosis() {
 
 #[test]
 fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill() {
+    use rch_common::process_identity::SupervisorWait::{Exited, Signaled};
     let wrapped = "process didn't exit successfully: `build-script-build` (signal: 4, SIGILL: illegal instruction)";
-    for (exit_code, stderr, deadline_triggered, expected) in [
-        (132, "", false, true),
-        (101, wrapped, false, true),
-        (0, wrapped, false, false),
-        (101, "test failed", false, false),
-        (135, "", false, false),
-        (1, wrapped, false, false),
-        (137, wrapped, true, false),
-        (132, "", true, false),
+    for (exit_code, supervisor_wait, stderr, deadline_triggered, expected) in [
+        (132, None, "", false, None),
+        (132, Some(Exited(132)), "", false, None),
+        (
+            132,
+            Some(Signaled(4)),
+            "",
+            false,
+            Some(RuntimeSignal::Supervised(4)),
+        ),
+        (101, None, wrapped, false, Some(RuntimeSignal::CargoChild)),
+        (101, Some(Exited(1)), wrapped, false, None),
+        (
+            101,
+            Some(Exited(101)),
+            wrapped,
+            false,
+            Some(RuntimeSignal::CargoChild),
+        ),
+        (0, None, wrapped, false, None),
+        (101, None, "test failed", false, None),
+        (135, None, "", false, None),
+        (
+            137,
+            Some(Signaled(9)),
+            "",
+            false,
+            Some(RuntimeSignal::Supervised(9)),
+        ),
+        (1, None, wrapped, false, None),
+        (137, Some(Signaled(9)), wrapped, true, None),
+        (132, Some(Signaled(4)), "", true, None),
     ] {
         let result = remote_result::RemoteExecutionResult {
+            supervisor_wait,
             deadline_triggered,
             exit_code,
             collection_failure: None,
@@ -8554,11 +8592,32 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             cargo_stdout: None,
             source_sync: None,
         };
-        assert_eq!(
-            remote_result_requires_runtime_recovery(&result),
-            expected,
-            "{result:?}"
-        );
+        for (kind, command) in [
+            (CompilationKind::CargoBuild, "cargo build"),
+            (CompilationKind::CargoCheck, "cargo check"),
+            (CompilationKind::CargoTest, "cargo test --no-run"),
+        ] {
+            assert!(compiler_retry_allowed(Some(kind), command));
+            assert_eq!(
+                retryable_runtime_signal(&result, Some(kind), command),
+                expected,
+                "{result:?}"
+            );
+        }
+        for (kind, command) in [
+            (CompilationKind::CargoBuild, "cargo run -- build"),
+            (CompilationKind::CargoBuild, "env A=1 cargo +nightly r"),
+            (CompilationKind::CargoTest, "cargo test -- --no-run"),
+            (CompilationKind::CargoNextest, "cargo nextest run"),
+            (CompilationKind::Job, "cargo build"),
+        ] {
+            assert!(!compiler_retry_allowed(Some(kind), command));
+            assert_eq!(
+                retryable_runtime_signal(&result, Some(kind), command),
+                None,
+                "{command}: {result:?}"
+            );
+        }
     }
 }
 
@@ -9806,6 +9865,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
     // Existing remote-command evidence still follows its actual exit status.
     for exit_code in [0, 101] {
         let result = Ok(remote_result::RemoteExecutionResult {
+            supervisor_wait: None,
             deadline_triggered: false,
             exit_code,
             collection_failure: None,
@@ -9853,6 +9913,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
         status: "ok".into(),
     };
     let completed = Ok(remote_result::RemoteExecutionResult {
+        supervisor_wait: None,
         deadline_triggered: false,
         exit_code: 0,
         collection_failure: None,
@@ -9948,6 +10009,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
     ));
     assert!(!remote_release_faults(&quoted, &worker).live_checkout_refused);
     let build = Ok(remote_result::RemoteExecutionResult {
+        supervisor_wait: None,
         deadline_triggered: false,
         exit_code: 101,
         collection_failure: None,
@@ -11140,12 +11202,6 @@ fn test_remote_failure_is_worker_fault_separates_worker_breakage_from_project_er
              The file `openssl.pc` needs to be installed and the PKG_CONFIG_PATH environment variable must contain its parent directory.",
             101,
         ),
-        ("", 132),
-        (
-            "error: failed to run custom build command for `ring v0.17.8`\n\
-             process didn't exit successfully: `/t/build-script-build` (signal: 4, SIGILL: illegal instruction)",
-            101,
-        ),
         (
             "error: failed to write /data/projects/p/target/debug/deps/libx.rlib: No space left on device (os error 28)",
             101,
@@ -11164,6 +11220,13 @@ fn test_remote_failure_is_worker_fault_separates_worker_breakage_from_project_er
             101,
         ),
         ("test result: FAILED. 3 passed; 1 failed", 101),
+        // The text-only classifier cannot decide runtime health. Compiler
+        // scope and the supervised wait are checked at the release site.
+        ("", 132),
+        (
+            "process didn't exit successfully: `/t/build-script-build` (signal: 4, SIGILL: illegal instruction)",
+            101,
+        ),
         ("", 130),
         ("", 137),
     ];

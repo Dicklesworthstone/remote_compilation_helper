@@ -156,7 +156,7 @@ pub fn parse_timeline_event(line: &str) -> Result<TimelineEvent, ReplaySkip> {
         recorded_at_unix_ms,
         timing: InvocationTiming::parse(&value),
         duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
-        green: value["outcome_kind"] == "exited" && value["outcome_value"] == 0,
+        green: crate::recorded_outcome(&value).is_some_and(|outcome| outcome.green()),
         stages,
         stages_truncated,
     })

@@ -25,9 +25,14 @@ pulls toward keeping nothing. This policy fixes the line.
   explicit, and expires with the incident that justified it.
 - Worktree/home paths MUST be stored in redacted (`~`-relative or virtual)
   form. Hostnames and usernames MUST NOT appear.
-- Outcome records keep signal-vs-exit distinction; timings and resource
-  observations are unrestricted (they identify machines only via opaque
-  peer IDs).
+- Version 2 records identify the process the supervisor waited for by
+  scope only. Record an exit or signal only for that child. Preserve a
+  numeric status alone as `shell_status`. Record artifact delivery, deadline
+  enforcement and the wrapper decision separately. A spool entry cannot
+  prove receipt by the caller.
+- Retain ambiguous version 1 outcomes, unobserved waits, failed collection
+  and deadlines for timing and coverage. Exclude them from replay comparisons.
+  Timings and resource observations identify machines only via opaque peer IDs.
 
 ## 2. Retention
 

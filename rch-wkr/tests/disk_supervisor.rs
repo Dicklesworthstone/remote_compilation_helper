@@ -346,6 +346,30 @@ fn capabilities_report_live_disk_reservations_once_without_pruning_the_ledger() 
 }
 
 #[test]
+fn supervised_wait_preserves_direct_exits_signals_and_nested_shell_status() {
+    let fixture = Fixture::new();
+    for (command, code, wait) in [
+        ("exit 132", 132, json!({"exited":132})),
+        ("exit 137", 137, json!({"exited":137})),
+        ("exit 255", 255, json!({"exited":255})),
+        ("kill -9 $$", 137, json!({"signaled":9})),
+        (
+            "/bin/sh -c 'kill -9 $$'; exit $?",
+            137,
+            json!({"exited":137}),
+        ),
+    ] {
+        let (path, child) = fixture.shell(8 * MIB, 0, command);
+        let output = child.finish();
+        assert_eq!(output.status.code(), Some(code), "{command}: {output:?}");
+        let observed = receipt(&path, USAGE);
+        assert_eq!(observed["complete"], true);
+        assert_eq!(observed["exit_code"], code);
+        assert_eq!(observed["wait_v1"], wait);
+    }
+}
+
+#[test]
 fn native_probe_and_invalid_input_never_launch_a_payload() {
     let output = Command::new(WORKER)
         .args(["disk-supervise", "probe"])

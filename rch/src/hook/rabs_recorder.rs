@@ -60,14 +60,40 @@ pub(super) const fn tool_kind_for(kind: CompilationKind) -> Option<ToolKind> {
     }
 }
 
-/// Decode the hook's exit-code convention back into the B001 outcome:
-/// `128 + N` means the remote tool died by signal N (the transfer layer
-/// forwards wait statuses in that convention), everything else is a
-/// plain exit. Signal-vs-exit is thereby PRESERVED in the record (R94).
-pub(super) fn normalized_outcome(exit_code: i32) -> NormalizedOutcome {
-    is_signal_killed(exit_code).map_or(NormalizedOutcome::Exited(exit_code), |signal| {
-        NormalizedOutcome::Signaled(signal)
-    })
+/// Snapshot before the asynchronous append. This records the dispatcher's
+/// decision, never an acknowledgement or evidence that stdout arrived.
+#[derive(Clone, Copy)]
+pub(super) struct Completion {
+    wait: Option<rch_common::process_identity::SupervisorWait>,
+    status: i32,
+    wrapper_exit: i32,
+    collection_failed: bool,
+    deadline: bool,
+}
+
+impl Completion {
+    pub(super) fn from_result(result: &remote_result::RemoteExecutionResult) -> Self {
+        let status = result.payload_exit_code();
+        Self {
+            wait: result
+                .supervisor_wait
+                .filter(|w| w.shell_status() == Some(status)),
+            status,
+            wrapper_exit: result.exit_code,
+            collection_failed: result.collection_failure.is_some(),
+            deadline: result.deadline_triggered,
+        }
+    }
+
+    fn outcome(self) -> NormalizedOutcome {
+        use rch_common::process_identity::SupervisorWait;
+        match self.wait {
+            Some(SupervisorWait::Signaled(n)) => NormalizedOutcome::Signaled(i32::from(n)),
+            // In the absence of a wait this is only the transport's status.
+            // The wire kind below explicitly preserves that distinction.
+            _ => NormalizedOutcome::Exited(self.status),
+        }
+    }
 }
 
 /// The bounded, build-relevant environment subset: `CARGO*`/`RUST*`
@@ -188,8 +214,9 @@ impl SpoolMeta {
 /// (rabs-protocol stays serde-free); field names mirror the B001 struct
 /// so the replay tooling reads them stably. `meta` carries the
 /// spool-level fields (B006 stratification evidence).
-pub(super) fn record_to_ndjson(record: &InvocationRecord, meta: &SpoolMeta) -> String {
+fn record_to_ndjson(record: &InvocationRecord, meta: &SpoolMeta, completion: Completion) -> String {
     let (outcome_kind, outcome_value) = match record.outcome {
+        NormalizedOutcome::Exited(code) if completion.wait.is_none() => ("shell_status", code),
         NormalizedOutcome::Exited(code) => ("exited", code),
         NormalizedOutcome::Signaled(signal) => ("signaled", signal),
     };
@@ -205,6 +232,10 @@ pub(super) fn record_to_ndjson(record: &InvocationRecord, meta: &SpoolMeta) -> S
         "cwd_redacted": record.cwd_redacted,
         "outcome_kind": outcome_kind,
         "outcome_value": outcome_value,
+        "wait_scope": if completion.wait.is_some() { "supervised_child" } else { "unobserved" },
+        "wrapper_exit_code": completion.wrapper_exit,
+        "delivery": if completion.collection_failed { "collection_error" } else { "completed" },
+        "deadline_enforced": completion.deadline,
         "duration_ms": record.duration_ms,
         "recorded_at_unix_ms": meta.recorded_at_unix_ms,
         "timing": meta.timing,
@@ -324,7 +355,7 @@ pub(super) fn record_invocation(
     args: Arguments<'_>,
     cwd: &Path,
     kind: Option<CompilationKind>,
-    exit_code: i32,
+    completion: Completion,
     duration_ms: u64,
     boundaries: (Boundary, Boundary),
 ) {
@@ -347,7 +378,7 @@ pub(super) fn record_invocation(
         &relevant_env(),
         &cwd_raw,
         &home,
-        normalized_outcome(exit_code),
+        completion.outcome(),
         duration_ms,
     );
     debug_assert_eq!(record.schema_version, INVOCATION_RECORD_VERSION);
@@ -356,7 +387,7 @@ pub(super) fn record_invocation(
         debug!("rabs-recorder: no cache dir, dropping record");
         return;
     };
-    let line = record_to_ndjson(&record, &SpoolMeta::now(boundaries));
+    let line = record_to_ndjson(&record, &SpoolMeta::now(boundaries), completion);
     if let Err(e) = append_line(&path, &line, MAX_SPOOL_BYTES) {
         debug!("rabs-recorder: append failed (fail-open): {e}");
     }
@@ -391,13 +422,70 @@ mod tests {
         assert_eq!(tool_kind_for(CompilationKind::Make), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn b002_signal_vs_exit_is_preserved_through_the_hook_convention() {
-        assert_eq!(normalized_outcome(0), NormalizedOutcome::Exited(0));
-        assert_eq!(normalized_outcome(101), NormalizedOutcome::Exited(101));
-        // 128+N decodes back to the SIGNAL, never flattened (R94).
-        assert_eq!(normalized_outcome(137), NormalizedOutcome::Signaled(9));
-        assert_eq!(normalized_outcome(139), NormalizedOutcome::Signaled(11));
+    fn b002_wait_observation_survives_the_spool_without_guessing_from_numbers() {
+        use rch_common::process_identity::SupervisorWait;
+        for (case, code, kind, value) in [
+            ("137", 137, "exited", 137),
+            ("139", 139, "exited", 139),
+            ("255", 255, "exited", 255),
+            ("kill", 137, "signaled", 9),
+            ("segv", 139, "signaled", 11),
+            ("nested", 137, "exited", 137),
+        ] {
+            // Pass the case as data. The nested parent explicitly returns
+            // the shell status even though its own child died by signal.
+            let status = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"ulimit -c 0
+                       case "$1" in
+                         kill) kill -9 $$ ;;
+                         segv) kill -11 $$ ;;
+                         nested) /bin/sh -c 'kill -9 $$'; exit $? ;;
+                         *) exit "$1" ;;
+                       esac"#,
+                    "fixture",
+                    case,
+                ])
+                .status()
+                .unwrap();
+            let wait = SupervisorWait::observe(status).unwrap();
+            assert_eq!(wait.shell_status(), Some(code));
+            for observed in [None, Some(wait)] {
+                let completion = Completion {
+                    wait: observed,
+                    status: code,
+                    wrapper_exit: code,
+                    collection_failed: false,
+                    deadline: false,
+                };
+                let record = InvocationRecord::capture(
+                    ToolKind::CargoWholeCommand,
+                    &[RawBytes::from("cargo")],
+                    &[],
+                    &RawBytes::from("/work"),
+                    "",
+                    completion.outcome(),
+                    25,
+                );
+                let raw = record_to_ndjson(
+                    &record,
+                    &SpoolMeta::now((Boundary::now(), Boundary::now())),
+                    completion,
+                );
+                let row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(row["wrapper_exit_code"], code);
+                let (kind, value) = if observed.is_some() {
+                    (kind, value)
+                } else {
+                    ("shell_status", code)
+                };
+                assert_eq!(row["outcome_kind"], kind);
+                assert_eq!(row["outcome_value"], value);
+            }
+        }
     }
 
     #[test]
@@ -422,6 +510,13 @@ mod tests {
                 recorded_at_unix_ms: 1_700_000_000_000,
                 timing: None,
                 ci_env: true,
+            },
+            Completion {
+                wait: Some(rch_common::process_identity::SupervisorWait::Exited(0)),
+                status: 0,
+                wrapper_exit: 0,
+                collection_failed: false,
+                deadline: false,
             },
         );
         // Validates as one JSON object with the schema fields.

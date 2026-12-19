@@ -2032,6 +2032,8 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
             "argv_correlation": rec.argv_correlation, "argv_redacted": rec.argv_redacted,
             "cwd_redacted": rec.cwd_redacted, "duration_ms": rec.duration_ms,
             "outcome_kind": "exited", "outcome_value": 0,
+            "wait_scope": "supervised_child", "delivery": "completed",
+            "wrapper_exit_code": 0, "deadline_enforced": false,
         })
     };
     let cargo = ToolKind::CargoWholeCommand;
@@ -4372,6 +4374,14 @@ impl FallbackDaemonServer {
                             "phase": heartbeat["phase"],
                         })
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
+                        && route
+                            .starts_with("POST /workers/mock-job-worker/runtime-execution-failure?")
+                    {
+                        json!({
+                            "status": "ok", "build_id": 42,
+                            "ownership_retained": true, "slots_released": 0,
+                        })
+                    } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
                         && (route == "GET /status" || route.starts_with("POST /workers/"))
                     {
                         // Let old retry/quarantine code finish so the regression
@@ -5055,6 +5065,209 @@ fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
             assert!(!lease.terminal_acknowledged, "{lease:?}");
             assert!(lease.exit_code.is_none(), "{lease:?}");
         }
+    }
+}
+
+/// A completed command from an older worker has a status but no wait
+/// receipt. Even a toolchain-looking message cannot upgrade a high exit.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_preserves_numeric_status_without_a_second_admission() {
+    for exit_code in [102, 128, 129, 132, 137, 141, 143, 254] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            true,
+            true,
+            &["--", "cargo", "check"],
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code,
+                stderr: if exit_code == 102 {
+                    "ordinary application exit"
+                } else {
+                    "error: toolchain example is not installed"
+                },
+                fail_collection: false,
+                full_stderr: false,
+            },
+        );
+        assert_eq!(run.status.code(), Some(exit_code), "{}", run.stderr);
+        assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
+        let output = run.envelope();
+        assert_eq!(output["outcome"], "completed", "{output}");
+        assert_eq!(output["remote_exit_code"], exit_code);
+        run.assert_remote_measurements(true);
+        for route in ["GET /select-worker?", "POST /release-worker?"] {
+            assert_eq!(
+                run.daemon_requests
+                    .iter()
+                    .filter(|r| r.starts_with(route))
+                    .count(),
+                1,
+                "{:?}",
+                run.daemon_requests
+            );
+        }
+        assert!(
+            !run.daemon_requests
+                .iter()
+                .any(|r| r.starts_with("POST /workers/") || r.contains("worker_fault=1")),
+            "{:?}",
+            run.daemon_requests
+        );
+        assert_eq!(run.job_leases.len(), 1);
+        let lease = &run.job_leases[0];
+        assert!(lease.terminal_acknowledged, "{lease:?}");
+        assert_eq!(lease.identity.remote_build_id, Some(42));
+        assert_eq!(lease.exit_code, Some(exit_code));
+        assert_eq!(
+            output["admission"]["local_wrapper_id"],
+            lease.identity.local_wrapper_id
+        );
+        let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
+        assert_eq!(record["schema_version"], 2);
+        assert_eq!(record["outcome_kind"], "shell_status");
+        assert_eq!(record["wait_scope"], "unobserved");
+        assert_eq!(record["outcome_value"], exit_code);
+        assert_eq!(record["wrapper_exit_code"], exit_code);
+        assert_eq!(record["delivery"], "completed");
+        assert_eq!(record["deadline_enforced"], false);
+    }
+}
+
+/// The same diagnostic on a compile-only command still requests a runtime
+/// probe while the daemon can authenticate this admission. Cargo's report
+/// about its child must not become the observed wait of Cargo itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_cargo_child_fault_is_reported_under_the_live_owner_before_release() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        false,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::MockCompletedJob {
+            exit_code: 101,
+            stderr: "  process didn't exit successfully: `/target/build-script-build` (signal: 4, SIGILL: illegal instruction)",
+            fail_collection: false,
+            full_stderr: false,
+        },
+    );
+    assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
+    assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
+    assert_eq!(run.job_leases.len(), 1);
+    let lease = &run.job_leases[0];
+    assert!(lease.terminal_acknowledged);
+    let report = format!(
+        "POST /workers/mock-job-worker/runtime-execution-failure?build_id=42&local_wrapper_id={}",
+        urlencoding::encode(&lease.identity.local_wrapper_id)
+    );
+    let requests = &run.daemon_requests;
+    let reports: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.starts_with("POST /workers/"))
+        .collect();
+    assert_eq!(reports.len(), 1, "{requests:?}");
+    assert_eq!(reports[0].1, &report);
+    let release = requests
+        .iter()
+        .position(|r| r.starts_with("POST /release-worker?"))
+        .unwrap();
+    assert!(reports[0].0 < release, "{requests:?}");
+    assert!(requests[release].contains("worker_fault=1"));
+    let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
+    assert_eq!(record["outcome_kind"], "shell_status");
+    assert_eq!(record["outcome_value"], 101);
+}
+
+/// A runner can print a genuine Cargo diagnostic after starting a test or
+/// mutating state. Neither an alternative worker nor local fallback is safe.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
+    let wrapped = "process didn't exit successfully: `/target/build-script-build` (signal: 4, SIGILL: illegal instruction)";
+    for (args, exit_code, stderr) in [
+        (vec!["--", "cargo", "run", "--", "build"], 101, wrapped),
+        (vec!["--", "cargo", "test", "--lib"], 101, wrapped),
+        (
+            vec!["--", "cargo", "run"],
+            1,
+            "error: toolchain example is not installed",
+        ),
+        (
+            vec!["--", "cargo", "test"],
+            101,
+            "The system library `z` required by crate `sample` was not found.",
+        ),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            true,
+            true,
+            false,
+            &args,
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code,
+                stderr,
+                fail_collection: false,
+                full_stderr: false,
+            },
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(exit_code),
+            "{args:?}: {}",
+            run.stderr
+        );
+        assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
+        assert_eq!(run.envelope()["outcome"], "completed");
+        assert_eq!(run.envelope()["remote_exit_code"], exit_code);
+        assert_eq!(run.job_leases.len(), 1);
+        assert!(run.job_leases[0].terminal_acknowledged);
+        assert_eq!(run.envelope()["remote_attempts"], 1);
+        assert!(
+            !run.daemon_requests
+                .iter()
+                .any(|r| r.starts_with("POST /workers/"))
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
+    for exit_code in [255, -1] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            true,
+            true,
+            false,
+            &["--", "cargo", "check"],
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code,
+                stderr: "connection lost",
+                fail_collection: false,
+                full_stderr: false,
+            },
+        );
+        assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
+        assert!(run.only_locked_metadata && !run.ssh_ran, "{}", run.stderr);
+        assert!(run.corpus.is_empty());
+        let output = run.envelope();
+        assert_eq!(output["outcome"], "transport_error", "{output}");
+        assert!(output.get("remote_exit_code").is_none());
+        assert_eq!(output["admission"]["terminal_acknowledged"], false);
+        assert_eq!(run.job_leases.len(), 1);
+        assert!(!run.job_leases[0].terminal_acknowledged);
+        assert!(run.job_leases[0].exit_code.is_none());
+        assert_eq!(run.job_leases[0].identity.remote_build_id, Some(42));
+        assert!(
+            !run.daemon_requests
+                .iter()
+                .any(|r| r.starts_with("POST /release-worker?") || r.starts_with("POST /workers/"))
+        );
     }
 }
 
@@ -5832,6 +6045,16 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
         assert_eq!(output["error_code"], "RCH-E309");
         assert_eq!(output["remote_exit_code"], 102);
         assert_eq!(output["payload_exit_code"], exit_code);
+        #[cfg(target_os = "linux")]
+        if classified {
+            let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
+            assert_eq!(record["outcome_kind"], "shell_status");
+            assert_eq!(record["outcome_value"], exit_code);
+            assert_eq!(record["wrapper_exit_code"], 102);
+            assert_eq!(record["delivery"], "collection_error");
+        } else {
+            assert!(run.corpus.is_empty(), "explicit jobs are outside the spool");
+        }
         let admission = &output["admission"];
         let wrapper = admission["local_wrapper_id"].as_str().unwrap();
         let build = admission["remote_build_id"].as_str().unwrap();
