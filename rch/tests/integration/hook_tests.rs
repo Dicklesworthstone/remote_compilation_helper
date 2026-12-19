@@ -698,7 +698,7 @@ printf '%s\n' {}
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(messages.len(), 9);
-    for session in messages.chunks_exact(3) {
+    for session in messages.as_chunks::<3>().0 {
         assert_eq!(session[0]["method"], "initialize");
         assert_eq!(session[1]["method"], "initialized");
         assert_eq!(session[2]["method"], "hooks/list");

@@ -1677,7 +1677,7 @@ fn job_lookup_rejects_noncanonical_names_and_distinguishes_unsafe_or_invalid_rec
     check(&id, "RCH-E333", "unsafe_journal");
     let (id, path) = alternate();
     fs::write(&path, b"private-record").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     // A privileged reader can bypass mode bits. Check the actual denial
     // separately from the unconditional errno mapping test.
     if let Err(error) = fs::File::open(&path) {
