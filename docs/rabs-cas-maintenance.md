@@ -43,7 +43,7 @@ dependency in `Cargo.toml`. Adjust the checkout path for your application.
 rabs-cas = { path = "../remote_compilation_helper/rabs-cas", default-features = false, features = ["fsqlite"] }
 ```
 
-Open the database on a local filesystem. The store reports the engine
+Open the database at a UTF-8 path on a local filesystem. The store reports the engine
 behind the live connection, including when a dual-engine application
 uses the qualification gate and falls back to the reference engine.
 

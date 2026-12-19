@@ -8888,9 +8888,13 @@ pub struct FsqliteEngine {
 
 #[cfg(feature = "fsqlite")]
 impl FsqliteEngine {
-    /// Open (or create) a database file.
+    /// Open (or create) a database file. The engine requires UTF-8. Lossy
+    /// conversion could silently open a different store at the replacement path.
     pub fn open(path: &std::path::Path) -> Result<Self, StoreError> {
-        fsqlite::AsyncConnection::open_sync(path.display().to_string())
+        let path = path.to_str().ok_or_else(|| {
+            StoreError::Backend("FrankenSQLite requires a UTF-8 database path".into())
+        })?;
+        fsqlite::AsyncConnection::open_sync(path)
             .map(|conn| Self { conn })
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
@@ -8973,6 +8977,21 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(all(unix, feature = "fsqlite"))]
+    #[test]
+    fn frankensqlite_never_redirects_a_non_utf8_database_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(OsStr::from_bytes(b"index-\xff.db"));
+        assert!(matches!(
+            FsqliteEngine::open(&path),
+            Err(StoreError::Backend(message)) if message.contains("UTF-8")
+        ));
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
 
     fn fresh_path(tag: &str) -> std::path::PathBuf {
         let n = DB_COUNTER.fetch_add(1, Ordering::SeqCst);
