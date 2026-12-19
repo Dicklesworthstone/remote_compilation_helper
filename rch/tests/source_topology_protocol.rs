@@ -579,7 +579,21 @@ fn missing_namespace_cannot_bypass_a_physical_owner() {
     let roots = vec![physical.join("repo")];
     assert_accepted(&f.run_op("acquire", "a1", &roots, &[], None), b"");
     let before = f.inventory();
-    assert_eq!(f.topology("cc", None, None).status.code(), Some(75));
+    let refused = f.topology("cc", None, None);
+    assert_eq!(refused.status.code(), Some(75));
+    // The refusal names the owner, so a claim nobody releases can be found.
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let owner = stderr
+        .lines()
+        .find(|line| line.starts_with("RCH_SOURCE_OVERLAP_OWNER "))
+        .unwrap_or_else(|| panic!("no owner named: {stderr}"));
+    assert!(owner.contains(" identity=a1 "), "{owner}");
+    assert!(owner.contains(" held_since=2"), "{owner}");
+    assert!(
+        owner.ends_with(&format!(" root={}", roots[0].display())),
+        "{owner}"
+    );
+    assert!(stderr.contains("unfinished overlapping physical source owner"));
     assert!(!f.alias.exists());
     assert_eq!(before, f.inventory());
     assert_accepted(&f.run_op("release", "a1", &roots, &[], None), b"");

@@ -418,10 +418,12 @@ $held"
 check_held_claim_batch() {
     if closures_overlap "$requested" inventory lexical; then
         describe_cancelling_overlap lexical
+        report_overlap_owner lexical
         busy 'unfinished overlapping source owner'
     fi
     if closures_overlap "$requested_physical" inventory physical; then
         describe_cancelling_overlap physical
+        report_overlap_owner physical
         busy 'unfinished overlapping physical source owner'
     fi
     held_claim_names=
@@ -460,6 +462,43 @@ describe_cancelling_overlap() (
         return 0
     done
 )
+
+# Name one owner behind an overlap verdict. Without it a refusal that repeats
+# for days cannot be traced: initializing a missing topology alias needs the
+# whole tree, so a single old repository claim below it fences every project of
+# that dispatcher. Best effort and additive. It never changes the verdict, and
+# it examines only a few records because the registry lock is held here.
+find_overlap_owner() (
+    IFS='
+'
+    set -f
+    examined=0
+    for held_name in $held_claim_names; do
+        [ "$examined" -lt 16 ] || return 0
+        examined=$((examined + 1))
+        case "$held_name" in
+            /*) held_path=$held_name ;;
+            *) held_path="$registry/$held_name" ;;
+        esac
+        if [ "$1" = lexical ]; then
+            closures_overlap "$requested" file "$held_path" || continue
+        else
+            held_physical=$(physical_roots < "$held_path") || continue
+            closures_overlap "$requested_physical" roots "$held_physical" || continue
+        fi
+        held_identity=${held_path##*/}
+        held_since=$(date -u -r "$held_path" +%Y-%m-%dT%H:%M:%SZ) || held_since=unknown
+        IFS= read -r held_root < "$held_path" || held_root=unknown
+        printf 'RCH_SOURCE_OVERLAP_OWNER identity=%s held_since=%s root=%s\n' \
+            "${held_identity%%.*}" "$held_since" "$held_root"
+        return 0
+    done
+)
+
+report_overlap_owner() {
+    overlap_owner=$(find_overlap_owner "$1" 2>/dev/null) || overlap_owner=
+    [ -z "$overlap_owner" ] || printf '%s\n' "$overlap_owner" >&2
+}
 
 emit_held_claim_roots() (
     IFS='
