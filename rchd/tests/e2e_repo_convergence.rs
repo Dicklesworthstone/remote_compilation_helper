@@ -199,6 +199,9 @@ fn create_convergence_harness(test_name: &str) -> HarnessResult<IsolatedEnv> {
         .env("XDG_CACHE_HOME", &xdg_cache.to_string_lossy())
         .env("XDG_STATE_HOME", &xdg_state.to_string_lossy())
         .env("RCH_STATE_HOME", &xdg_state.to_string_lossy())
+        // config_dir() prefers RCH_CONFIG_DIR over XDG_CONFIG_HOME. An
+        // inherited value would hide this fixture's [path_topology].
+        .env("RCH_CONFIG_DIR", &xdg_rch.to_string_lossy())
         .env("RCH_SOCKET_PATH", &socket_path.to_string_lossy())
         .env("RCH_DAEMON_SOCKET", &socket_path.to_string_lossy())
         .env("RCH_MOCK_SSH", "1")
@@ -256,6 +259,7 @@ fn run_rch_cli(env: &IsolatedEnv, args: &[&str]) -> std::process::Output {
         .env("XDG_CACHE_HOME", &env.xdg_cache)
         .env("XDG_STATE_HOME", &env.xdg_state)
         .env("RCH_STATE_HOME", &env.xdg_state)
+        .env("RCH_CONFIG_DIR", env.xdg_root.join("rch"))
         .env("RCH_SOCKET_PATH", &env.socket_path)
         .env("RCH_DAEMON_SOCKET", &env.socket_path)
         .env("RCH_MOCK_SSH", "1")
