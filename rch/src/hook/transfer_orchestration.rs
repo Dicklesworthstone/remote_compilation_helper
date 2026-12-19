@@ -3694,16 +3694,6 @@ async fn execute_remote_compilation_inner(
             session.require_native_outputs(contract)?;
         }
     }
-    if reporter.cargo_json_stdout {
-        recovery_session
-            .as_mut()
-            .context("caller Cargo JSON has no admitted recovery session")?
-            .request_caller_json(
-                &pipeline,
-                Path::new(&primary_remote_source_root),
-                &normalized_project_root,
-            )?;
-    }
     let mut pipeline = match recovery_session.as_ref() {
         Some(session) => session.completion_pipeline(pipeline),
         None => pipeline,
@@ -4113,6 +4103,18 @@ async fn execute_remote_compilation_inner(
         .as_ref()
         .and_then(|environment| environment.coverage_capture());
 
+    // Dependency preparation can reduce the disk budget. Bind the filter
+    // to the same final reservation the live stderr callback will validate.
+    if defer_cargo_stdout {
+        recovery_session
+            .as_mut()
+            .context("caller Cargo JSON has no admitted recovery session")?
+            .request_caller_json(
+                &pipeline,
+                Path::new(&primary_remote_source_root),
+                &normalized_project_root,
+            )?;
+    }
     pipeline.ensure_prepared_execution_time()?;
     if let Some(session) = recovery_session.as_mut() {
         session.verify_publication_suitability().await?;

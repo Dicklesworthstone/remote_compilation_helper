@@ -15591,6 +15591,37 @@ func TestValue(t *testing.T) {{
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn legacy_cargo_diagnostics_without_a_nonce_replay_the_verified_log_verbatim() {
+        let _guard = test_guard!();
+        let (_directory, mut session) = caller_delivery_fixture(true, false);
+        session.recipe.cargo_diagnostic_filter = None;
+        session.persist().unwrap();
+        let raw = session
+            .recipe
+            .cargo_stderr
+            .as_ref()
+            .unwrap()
+            .read()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&raw).contains("_DISK_USAGE:"));
+        session.publish("project").await.unwrap();
+        session.returned(0).unwrap();
+        let expected = session.caller_cargo_json().await.unwrap();
+        session.persist_tree_retirement(Some(true)).unwrap();
+        session.pair_released().unwrap();
+        session.sources_released().unwrap();
+        session.retired().unwrap();
+        session.writer.record_exit(0).unwrap();
+        session.writer.acknowledge_terminal().unwrap();
+        let recovered = reload_publication(&session);
+        let (exit, stdout, stderr) = recover_job_cargo_json(&recovered.writer).await.unwrap();
+        assert_eq!(exit, 0);
+        assert_eq!(stdout, Some(expected));
+        assert_eq!(stderr, raw);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn terminal_cargo_json_recovery_uses_delivery_outside_original_stage() {
         let _guard = test_guard!();
         let (_directory, mut session) = caller_delivery_fixture(true, false);
