@@ -1768,7 +1768,16 @@ fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease
     let daemon = observing_peer(&fixture.socket, json!({"status": "not_found"}));
     fixture.lease.recovery = Some(json!({"private": "retained-stage-path"}));
     write_lease(&fixture.lease_path, &fixture.lease);
-    let mut expected = vec![output_json(&fixture.spawn("show", None).finish())];
+    // `jobs show` adds the delivery decision; pending rows carry only the
+    // recorded observation and point back to show for it (47b90e96).
+    let observation = |mut row: Value| {
+        let job_result = row.as_object_mut().unwrap().remove("job_result");
+        assert!(job_result.is_some(), "jobs show lacks job_result: {row}");
+        row
+    };
+    let mut expected = vec![observation(output_json(
+        &fixture.spawn("show", None).finish(),
+    ))];
     let mut originals = vec![(
         fixture.lease_path.clone(),
         fs::read(&fixture.lease_path).unwrap(),
@@ -1798,7 +1807,7 @@ fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease
             let shown = fixture.jobs_command().args(["show", id]).output().unwrap();
             let row = output_json(&shown);
             assert_eq!(row["remote_build_id"], u64::MAX.to_string());
-            expected.push(row);
+            expected.push(observation(row));
         }
     }
 
@@ -1814,6 +1823,10 @@ fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease
     assert!(!output_text(&output).contains("retained-stage-path"));
     let rows = report["jobs"].as_array().unwrap();
     assert_eq!(rows.len(), expected.len());
+    assert!(
+        rows.iter().all(|row| row.get("job_result").is_none()),
+        "{report}"
+    );
     for row in expected {
         assert!(rows.contains(&row), "missing {row} in {report}");
     }
