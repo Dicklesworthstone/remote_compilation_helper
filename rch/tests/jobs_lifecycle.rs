@@ -2,6 +2,8 @@
 //! lease files. No SSH, compiler execution, shared daemon, or process-global
 //! environment changes are involved.
 #![cfg(target_os = "linux")]
+// The flat recovery-lease json! literals nest deeper than the default 128.
+#![recursion_limit = "256"]
 
 use rch_common::job_identity::journal::JobJournalGate;
 use rch_common::job_identity::{
