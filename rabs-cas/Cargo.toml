@@ -14,10 +14,10 @@ description = "Durable RABS content-addressed storage, action-cache indexing, ob
 doctest = false
 
 [features]
-default = []
-# The reference engine remains the production default. Opt in to the
-# FrankenSQLite candidate and its differential/H024 qualification suite with
-# `cargo test -p rabs-cas --all-features`.
+default = ["reference-sqlite"]
+# The daemon keeps the reference engine. A standalone Rust-only consumer
+# disables defaults and selects fsqlite. Enable both for differential H024.
+reference-sqlite = ["dep:rusqlite"]
 fsqlite = ["dep:fsqlite"]
 # Public offer / ready-store builders for downstream LIVE commit tests
 # (bd-g900u). Off by default; never in a normal build. rabsd enables it as
@@ -36,7 +36,7 @@ rabs-protocol = { path = "../rabs-protocol", version = "2.1.0" }
 # H009 metadata-store backends: rusqlite (bundled C SQLite) is the
 # reference/differential TRUTH engine; fsqlite (FrankenSQLite, pure Rust)
 # is the dogfood candidate gated by the identical suite (H024).
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", optional = true, features = ["bundled"] }
 fsqlite = { version = "=0.4.4", optional = true, default-features = false, features = ["async-api"] }
 # Reviewed pure digest crate (F034 pattern): independent recompute of
 # result-projection digests during publication admission (H011).
@@ -60,6 +60,9 @@ rustix = { version = "1.1.5", features = ["fs"] }
 unsafe_code = "forbid"
 
 [dev-dependencies]
+# The in-crate unit suite always exercises the real reference oracle, even
+# when checking the candidate. Downstream builds never inherit dev edges.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 tempfile = "3.25.0"
 # Adversarial timestamp fixtures only. Production materialization stamps its
 # held private file handles through std::fs::File::set_modified (K004).
@@ -68,3 +71,33 @@ filetime = { workspace = true }
 # crate's integration suite; dev-deps are exempt from the A002
 # dependency-direction gate.
 rabs-replay = { path = "../rabs-replay" }
+
+# These external test targets explicitly construct the public reference
+# engine. The default and dual-engine suites run all of them.
+[[test]]
+name = "divergence_trust_regression"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "l009_native_link_shadow_sampling"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "m016_producer_failure_after_notification"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "s005_agent_publication_refusal"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "t010_soak_resource_curves"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "t039_generation_aba_scenarios"
+required-features = ["reference-sqlite"]
+
+[[test]]
+name = "t049_pin_lease_scenarios"
+required-features = ["reference-sqlite"]

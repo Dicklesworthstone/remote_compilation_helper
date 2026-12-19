@@ -52,17 +52,21 @@ use rabs_protocol::wire_time::PeerId;
 use rabs_protocol::worker_fence::WorkerSessionOffer;
 
 use crate::crash_matrix::{CrashMatrixReport, run_crash_matrix};
-#[cfg(feature = "fsqlite")]
+#[cfg(all(feature = "fsqlite", any(feature = "reference-sqlite", test)))]
 use crate::metadata_store::FsqliteEngine;
-#[cfg(any(test, feature = "fsqlite"))]
+#[cfg(any(test, all(feature = "reference-sqlite", feature = "fsqlite")))]
 use crate::metadata_store::RusqliteEngine;
 use crate::metadata_store::{
     ActionEntryRow, AuthorityRow, GcReceiptRow, PublicationRow, RabsMetadataStore, ResultKindTag,
-    SCHEMA_VERSION, SqlEngine, SqlMetadataStore, SqlValue, StoreError, TrustEvaluationRow,
-    digest_key,
+    SCHEMA_VERSION, SqlBackend, SqlEngine, SqlMetadataStore, SqlValue, StoreError,
+    TrustEvaluationRow, digest_key,
 };
 
 impl SqlEngine for Box<dyn SqlEngine> {
+    fn backend(&self) -> SqlBackend {
+        self.as_ref().backend()
+    }
+
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, StoreError> {
         self.as_mut().execute(sql, params)
     }
@@ -1223,19 +1227,19 @@ pub fn evaluate_gate(
     }
 }
 
-#[cfg(any(test, feature = "fsqlite"))]
+#[cfg(any(test, all(feature = "reference-sqlite", feature = "fsqlite")))]
 fn reference_opener() -> impl Fn(&Path) -> Result<Box<dyn SqlEngine>, StoreError> {
     |path: &Path| RusqliteEngine::open(path).map(|engine| Box::new(engine) as Box<dyn SqlEngine>)
 }
 
-#[cfg(feature = "fsqlite")]
+#[cfg(all(feature = "fsqlite", any(feature = "reference-sqlite", test)))]
 fn frankensqlite_opener() -> impl Fn(&Path) -> Result<Box<dyn SqlEngine>, StoreError> {
     |path: &Path| FsqliteEngine::open(path).map(|engine| Box::new(engine) as Box<dyn SqlEngine>)
 }
 
 /// Run the gate for the real FrankenSQLite engine against the real
 /// reference engine.
-#[cfg(feature = "fsqlite")]
+#[cfg(all(feature = "fsqlite", any(feature = "reference-sqlite", test)))]
 pub fn frankensqlite_gate(root: &Path) -> GateVerdict {
     evaluate_gate(root, &reference_opener(), &frankensqlite_opener())
 }
@@ -1245,7 +1249,7 @@ pub fn frankensqlite_gate(root: &Path) -> GateVerdict {
 /// lane executed under `gate_root` in this process. Any lane failure —
 /// including any differential mismatch — keeps the reference engine
 /// authoritative; the refusal is carried in the returned selection.
-#[cfg(feature = "fsqlite")]
+#[cfg(all(feature = "fsqlite", any(feature = "reference-sqlite", test)))]
 pub fn open_authoritative_store(
     gate_root: &Path,
     db_path: &Path,
@@ -1537,6 +1541,13 @@ mod tests {
             selection.authority == SelectedAuthority::FrankenSqlite,
             selection.verdict.promoted(),
             "selection must branch exactly on the gate verdict"
+        );
+        assert_eq!(
+            store.backend(),
+            match selection.authority {
+                SelectedAuthority::Reference => SqlBackend::Rusqlite,
+                SelectedAuthority::FrankenSqlite => SqlBackend::FrankenSqlite,
+            }
         );
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     }

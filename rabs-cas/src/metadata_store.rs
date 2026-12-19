@@ -33,8 +33,10 @@
 //!   error, not a silent re-typing (risk R121).
 
 use std::collections::HashMap;
+#[cfg(any(feature = "reference-sqlite", test))]
 use std::path::Path;
 
+#[cfg(any(feature = "reference-sqlite", test))]
 use crate::startup_reconciliation::MountLock;
 
 use rabs_protocol::descriptor::ActionDescriptor;
@@ -2431,8 +2433,22 @@ pub enum SqlValue {
     Blob(Vec<u8>),
 }
 
+/// Engine backing a live store. This identifies the connection, independent
+/// of which other engines were linked or qualified for authoritative use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlBackend {
+    Rusqlite,
+    FrankenSqlite,
+    /// An external engine or adapter that does not identify a built-in engine.
+    Custom,
+}
+
 /// Minimal SQL engine surface the store needs. `?1..?N` placeholders.
 pub trait SqlEngine {
+    fn backend(&self) -> SqlBackend {
+        SqlBackend::Custom
+    }
+
     /// Execute a statement; returns affected-row count.
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, StoreError>;
     /// Run a query; returns all rows.
@@ -2446,9 +2462,11 @@ pub struct SqlMetadataStore<E: SqlEngine> {
     /// `&'static str` domains fail-closed (R121).
     domains: HashMap<String, &'static str>,
     // Drop the database before releasing any offline inspection guard.
+    #[cfg(any(feature = "reference-sqlite", test))]
     access: StoreAccess,
 }
 
+#[cfg(any(feature = "reference-sqlite", test))]
 enum StoreAccess {
     Normal,
     Inspection {
@@ -2501,10 +2519,17 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         let mut store = Self {
             engine,
             domains: HashMap::new(),
+            #[cfg(any(feature = "reference-sqlite", test))]
             access: StoreAccess::Normal,
         };
         store.apply_migrations()?;
         Ok(store)
+    }
+
+    /// Report the engine actually in use, including after a gate fallback.
+    #[must_use]
+    pub fn backend(&self) -> SqlBackend {
+        self.engine.backend()
     }
 
     /// Highest durable operation update sequence, clamped to the initial
@@ -2648,7 +2673,10 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
     ) -> Result<T, StoreError> {
         // Maintenance already owns one IMMEDIATE transaction. Preserve the
         // individual method's rollback boundary without committing the pass.
+        #[cfg(any(feature = "reference-sqlite", test))]
         let nested = matches!(self.access, StoreAccess::Maintenance);
+        #[cfg(not(any(feature = "reference-sqlite", test)))]
+        let nested = false;
         let (begin, commit) = if nested {
             ("SAVEPOINT cas_method", "RELEASE cas_method")
         } else {
@@ -5271,6 +5299,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 storage_dependencies,
             })
         };
+        #[cfg(any(feature = "reference-sqlite", test))]
         if matches!(self.access, StoreAccess::Inspection { .. }) {
             return read(&mut self.engine);
         }
@@ -8337,6 +8366,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
 // ---------------------------------------------------------------------
 
 /// The reference SQLite engine (bundled C SQLite via rusqlite).
+#[cfg(any(feature = "reference-sqlite", test))]
 pub struct RusqliteEngine {
     conn: rusqlite::Connection,
 }
@@ -8346,7 +8376,7 @@ pub struct RusqliteEngine {
 /// The SQLite connection retains its exclusive locking mode across commits;
 /// this guard additionally binds the mount, index inode, schema and authority
 /// namespace. It must outlive the connection and every filesystem operation.
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "reference-sqlite", test)))]
 pub struct OfflineReclaimFence {
     root: std::path::PathBuf,
     index: std::fs::File,
@@ -8357,7 +8387,7 @@ pub struct OfflineReclaimFence {
     mount: MountLock,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "reference-sqlite", test)))]
 impl OfflineReclaimFence {
     /// Canonical root whose lock and index are held by this owner.
     #[must_use]
@@ -8443,6 +8473,7 @@ impl OfflineReclaimFence {
     }
 }
 
+#[cfg(any(feature = "reference-sqlite", test))]
 impl SqlMetadataStore<RusqliteEngine> {
     fn existing(engine: RusqliteEngine, access: StoreAccess) -> Result<Self, StoreError> {
         let mut store = Self {
@@ -8757,6 +8788,7 @@ impl SqlMetadataStore<RusqliteEngine> {
     }
 }
 
+#[cfg(any(feature = "reference-sqlite", test))]
 impl RusqliteEngine {
     /// Open (or create) a database file with a write-ahead log and
     /// `synchronous=FULL`. Durability is unchanged from the rollback journal
@@ -8784,6 +8816,7 @@ impl RusqliteEngine {
     }
 }
 
+#[cfg(any(feature = "reference-sqlite", test))]
 fn to_rusqlite(v: &SqlValue) -> rusqlite::types::Value {
     match v {
         SqlValue::Null => rusqlite::types::Value::Null,
@@ -8793,7 +8826,12 @@ fn to_rusqlite(v: &SqlValue) -> rusqlite::types::Value {
     }
 }
 
+#[cfg(any(feature = "reference-sqlite", test))]
 impl SqlEngine for RusqliteEngine {
+    fn backend(&self) -> SqlBackend {
+        SqlBackend::Rusqlite
+    }
+
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, StoreError> {
         let bound = rusqlite::params_from_iter(params.iter().map(to_rusqlite));
         self.conn
@@ -8896,6 +8934,10 @@ fn from_fsqlite(v: &fsqlite::SqliteValue) -> Result<SqlValue, StoreError> {
 
 #[cfg(feature = "fsqlite")]
 impl SqlEngine for FsqliteEngine {
+    fn backend(&self) -> SqlBackend {
+        SqlBackend::FrankenSqlite
+    }
+
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> Result<usize, StoreError> {
         if params.is_empty() {
             return self

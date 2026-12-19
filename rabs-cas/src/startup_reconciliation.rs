@@ -60,7 +60,7 @@ impl MountLock {
     }
 
     /// A shared inspection must never initialize the directory or lock file.
-    #[cfg(unix)]
+    #[cfg(all(unix, any(feature = "reference-sqlite", test)))]
     pub(crate) fn inspect(root: &Path) -> Result<Self, String> {
         Self::lock(root, false)
     }

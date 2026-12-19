@@ -37,6 +37,9 @@
 //!   FrankenSQLite backend encapsulates its runtime and worker lifecycle.
 //! - Filesystem effects are this crate's business; network effects are not.
 
+// Inspection and offline physical reclamation rely on rusqlite's read-only
+// connections, transaction behavior and exclusive locking semantics.
+#[cfg(any(feature = "reference-sqlite", test))]
 pub mod action_inspection;
 pub mod ancestor_selection;
 pub mod ancestry_index;
@@ -61,7 +64,7 @@ pub mod metadata_store;
 pub mod native_children;
 pub mod object_verification;
 pub mod pack;
-#[cfg(unix)]
+#[cfg(all(unix, any(feature = "reference-sqlite", test)))]
 pub mod physical_gc;
 pub mod pin_leases;
 pub mod provisional_pins;
