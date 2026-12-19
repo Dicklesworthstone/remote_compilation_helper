@@ -1291,6 +1291,12 @@ fn shell_command(command: &str, script: String, args: &[String]) -> Option<Strin
 /// substitution, which would discard significant trailing record terminators.
 /// Both local ownership and the worker's execution supervisor include all
 /// members of this pipeline in their existing cancellation/deadline scope.
+///
+/// Query-only settings go through `env` inside the captured command, never as
+/// `NAME=value rch_go_capture …`. A bash running as `sh` (macOS /bin/sh, Arch)
+/// keeps assignments that precede a function call after it returns, so
+/// `GOCACHE=off` from a package query reached the later `go build`, which
+/// then failed with "build cache is disabled by GOCACHE=off". dash does not.
 fn capture_function() -> String {
     let marker = format!("RCH_GO_QUERY_END_{}", uuid::Uuid::new_v4());
     let suffix = shell_escape::escape(format!("\n{marker}:0").into());
@@ -1350,7 +1356,7 @@ fn module_cache_check(source_ancestors: usize) -> String {
          }}; \
          rch_go_capture sh -c 'CDPATH= cd -P \"$1\" && pwd -P' rch-go-source {source} || exit 113; \
          rch_go_read_path || exit 113; rch_go_source=$rch_go_path; \
-         GOTOOLCHAIN=local rch_go_capture \"$rch_go\" env GOMODCACHE || exit 113; \
+         rch_go_capture env GOTOOLCHAIN=local \"$rch_go\" env GOMODCACHE || exit 113; \
          rch_go_read_path || exit 113; rch_go_cache=$rch_go_path; \
          rch_go_check_cache_overlap || exit 113; \
          rch_go_cache_prefix=$rch_go_cache; rch_go_cache_missing=; rch_go_cache_steps=0; \
@@ -1422,7 +1428,7 @@ fn package_query_with_format(
         // absolute module filename is placement, not part of the witness.
         let work = if workspace { "" } else { "GOWORK=off " };
         format!(
-            "{work}rch_go_capture \"$rch_go\" env GOMOD || exit 113; \
+            "rch_go_capture env {work}\"$rch_go\" env GOMOD || exit 113; \
              case \"$rch_go_capture_output\" in {empty}) \
                rch_go_module_mode={disabled}; rch_go_module_setting=off;; \
                *) rch_go_read_path || exit 113; \
@@ -1443,7 +1449,7 @@ fn package_query_with_format(
     };
     let work = if workspace { "" } else { "GOWORK=off " };
     format!(
-        "{module_mode}{module_environment}GOCACHE=off {work}rch_go_capture \"$rch_go\" {query} || exit 113; \
+        "{module_mode}rch_go_capture env {module_environment}GOCACHE=off {work}\"$rch_go\" {query} || exit 113; \
          rch_go_package=\"{record}\"; "
     )
 }
@@ -2958,6 +2964,48 @@ mod tests {
                 .unwrap();
             assert_eq!(output.status.success(), admitted, "{record}: {output:?}");
         }
+    }
+
+    #[test]
+    fn query_settings_are_passed_through_env_not_before_the_capture_function() {
+        // macOS /bin/sh (bash 3.2 in POSIX mode) keeps `NAME=value function`
+        // assignments after the function returns, so GOCACHE=off from a
+        // package query used to reach the guarded `go build`. dash and bash 5
+        // do not, so check the generated scripts rather than a host shell.
+        let mut scripts = vec![
+            module_cache_check(0),
+            module_cache_check(2),
+            package_query_preflight(1),
+        ];
+        for command in [
+            "go build ./cmd/server",
+            "go build -o bin/server ./cmd/server",
+            "go test -c ./server",
+            "go test -c -o fixture.test .",
+            "go test -coverprofile coverage.out ./...",
+        ] {
+            let invocation = invocation(command).expect(command);
+            scripts.push(package_query(&invocation, false));
+            scripts.push(package_query(&invocation, true));
+        }
+        let mut calls = 0;
+        for script in &scripts {
+            for (at, _) in script.match_indices("rch_go_capture ") {
+                let before = script[..at].trim_end();
+                let previous = before.rsplit(char::is_whitespace).next().unwrap_or("");
+                // `x=y; rch_go_capture …` is a separate statement; only an
+                // unterminated assignment word is a prefix of the call.
+                assert!(
+                    !previous.contains('=') || previous.ends_with(';'),
+                    "assignment {previous:?} precedes a capture call in: {script}"
+                );
+                calls += 1;
+            }
+        }
+        assert!(
+            calls >= 10,
+            "expected capture calls in the generated scripts"
+        );
     }
 
     #[test]
