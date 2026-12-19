@@ -14505,13 +14505,16 @@ esac
 
         // Fill a real transport before starting the wrapper; its peer remains
         // open but never drains. A direct stderr diagnostic must block here.
+        // Chunked: 16 Ki one-byte writes never fill a host's raised
+        // net.core.wmem_default (16 MiB on trj).
         let (mut writer, _unread_stderr) = UnixStream::pair().unwrap();
         writer.set_nonblocking(true).unwrap();
+        let chunk = vec![b'x'; 64 * 1024];
         let mut full = false;
         for _ in 0..16_384 {
-            match writer.write(b"x") {
-                Ok(1) => {}
-                Ok(_) => panic!("stderr transport closed during prefill"),
+            match writer.write(&chunk) {
+                Ok(0) => panic!("stderr transport closed during prefill"),
+                Ok(_) => {}
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     full = true;

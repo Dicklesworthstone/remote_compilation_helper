@@ -13644,6 +13644,12 @@ mod tests {
         let Ok(mut argv) = shell_words::split(line) else {
             return false;
         };
+        // async_main answers `rch --schema <path>` before Clap parses, so a
+        // command with required operands still documents its schema.
+        let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+        if bare_schema_path(&args).is_some() {
+            return true;
+        }
         if argv.get(1).is_some_and(|s| s == "--help-json") {
             let root = Cli::command();
             return argv[2..]
@@ -13773,6 +13779,9 @@ mod tests {
         ));
         assert!(!documented_cli_parses("rch workers list|unregistered"));
         assert!(documented_cli_parses("rch workers deploy-binary my-server"));
+        assert!(documented_cli_parses("rch --schema jobs show"));
+        assert!(!documented_cli_parses("rch --schema jobs unknown"));
+        assert!(!documented_cli_parses("rch jobs show"));
         for step in remediation_workflows() {
             if step.id == "force_resync" {
                 for example in step.commands {

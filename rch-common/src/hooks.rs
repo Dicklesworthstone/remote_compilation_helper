@@ -1056,12 +1056,17 @@ mod tests {
             fs::write(candidate, "{}").unwrap();
             assert_eq!(claude_code_settings_path_in(home.path()), *candidate);
         }
+        // Any entry at a higher-precedence path is selected, and editing a
+        // directory there refuses instead of installing into a file further
+        // down the list (c147214d).
         let other = TempDir::new().unwrap();
-        fs::create_dir_all(other.path().join(".claude/settings.json")).unwrap();
+        let directory = other.path().join(".claude/settings.json");
+        fs::create_dir_all(&directory).unwrap();
         let xdg = other.path().join(".config/claude/settings.json");
         fs::create_dir_all(xdg.parent().unwrap()).unwrap();
         fs::write(&xdg, "{}").unwrap();
-        assert_eq!(claude_code_settings_path_in(other.path()), xdg);
+        assert_eq!(claude_code_settings_path_in(other.path()), directory);
+        assert!(HookSettings::read(&directory).is_err());
     }
 
     #[test]

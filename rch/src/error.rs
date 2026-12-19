@@ -1531,7 +1531,9 @@ mod tests {
 
     #[test]
     fn test_daemon_socket_not_found() {
-        let socket_path = rch_common::default_socket_path();
+        // A short literal: the report wraps at 80 columns, so a long
+        // XDG_RUNTIME_DIR would split the path across lines.
+        let socket_path = "/run/user/1000/rch.sock".to_owned();
         let err = DaemonError::SocketNotFound {
             socket_path: socket_path.clone(),
         };
@@ -1553,7 +1555,7 @@ mod tests {
 
     #[test]
     fn test_daemon_connection_failed() {
-        let socket_path = rch_common::default_socket_path();
+        let socket_path = "/run/user/1000/rch.sock".to_owned();
         let err = DaemonError::ConnectionFailed {
             socket_path: socket_path.clone(),
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "socket not found"),
