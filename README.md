@@ -1920,9 +1920,12 @@ detached recovery. `--json` machine envelopes conflict with `--cargo-json`.
 The complete compiler stderr is collected from the same supervisor log with
 the original completion status and retained before retirement. Its path,
 length, BLAKE3 and compiler status appear in the selected record's receipt.
-Recovery verifies those bytes and writes them to stderr without line or UTF-8
-conversion. Failed compiler stdout and stderr use the exact nonzero completion;
-no successful Cargo record is advertised when artifact delivery failed. Older
+Recovery verifies the full log before hiding the same internal deadline,
+setup and disk usage records as the live client. It matches the original
+attempt's marker and disk budget and preserves all other bytes. Older journals
+without that marker replay the verified log verbatim. Failed compiler stdout
+and stderr use the exact nonzero completion.
+No successful Cargo record is advertised when artifact delivery failed. Older
 completed journals lacking retained diagnostics refuse this explicit output
 mode rather than fabricate diagnostic parity.
 

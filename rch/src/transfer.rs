@@ -3756,6 +3756,56 @@ struct CargoDiskCache {
     verified: bool,
 }
 
+const DEADLINE_PREFIX: &str = "RCH_EXTERNAL_DEADLINE:";
+
+/// Stored with the original caller-JSON contract. A pipeline created during
+/// recovery has a different nonce and may have a different disk reservation.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum CargoDiagnosticFilter {
+    V1 {
+        nonce: uuid::Uuid,
+        budget: Option<rch_common::BuildDiskBudget>,
+    },
+}
+
+impl CargoDiagnosticFilter {
+    /// Compact only the verified in-memory copy. Never decode or re-encode
+    /// arbitrary compiler output, or mutate the log bound by its receipt.
+    pub(crate) fn apply(&self, bytes: &mut Vec<u8>) {
+        let Self::V1 { nonce, budget } = self;
+        let marker = format!("{DEADLINE_PREFIX}{nonce}");
+        let setup = format!("{marker}_IDENTITY_UNAVAILABLE");
+        let mut read = 0;
+        let mut write = 0;
+        while read < bytes.len() {
+            let end = bytes[read..]
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |offset| read + offset + 1);
+            let line = &bytes[read..end];
+            let internal = line.starts_with(marker.as_bytes())
+                && std::str::from_utf8(line).is_ok_and(|text| {
+                    let body = text.trim_end_matches(['\r', '\n']);
+                    body == marker
+                        || body == setup
+                        || budget.is_some_and(|budget| {
+                            TransferPipeline::parse_complete_disk_usage_for(budget, &marker, text)
+                                .is_some()
+                        })
+                });
+            if !internal {
+                if read != write {
+                    bytes.copy_within(read..end, write);
+                }
+                write += end - read;
+            }
+            read = end;
+        }
+        bytes.truncate(write);
+    }
+}
+
 /// Transfer pipeline for remote compilation.
 #[derive(Clone)]
 pub struct TransferPipeline {
@@ -3987,7 +4037,7 @@ impl TransferPipeline {
         };
 
         Self {
-            deadline_marker: format!("RCH_EXTERNAL_DEADLINE:{}", uuid::Uuid::new_v4()),
+            deadline_marker: format!("{DEADLINE_PREFIX}{}", uuid::Uuid::new_v4()),
             prepared_execution_deadline: None,
             source_activity_owns_execution: false,
             prepared_dependencies: None,
@@ -6899,7 +6949,7 @@ mkdir -p {source}
         self.disk_budget.map(|_| {
             let nonce = self
                 .deadline_marker
-                .strip_prefix("RCH_EXTERNAL_DEADLINE:")
+                .strip_prefix(DEADLINE_PREFIX)
                 .unwrap_or(&self.deadline_marker);
             format!(
                 "{}/disk-{nonce}.receipt",
@@ -7300,14 +7350,33 @@ exit \"$__rch_disk_status\"; }}"
         None
     }
 
+    pub(crate) fn cargo_diagnostic_filter(&self) -> Result<CargoDiagnosticFilter> {
+        let nonce = self
+            .deadline_marker
+            .strip_prefix(DEADLINE_PREFIX)
+            .context("missing execution marker prefix")?
+            .parse()?;
+        Ok(CargoDiagnosticFilter::V1 {
+            nonce,
+            budget: self.disk_budget,
+        })
+    }
+
     pub(crate) fn parse_complete_disk_usage(&self, line: &str) -> Option<RemoteBuildDiskUsage> {
-        let budget = self.disk_budget?;
+        Self::parse_complete_disk_usage_for(self.disk_budget?, &self.deadline_marker, line)
+    }
+
+    fn parse_complete_disk_usage_for(
+        budget: rch_common::BuildDiskBudget,
+        marker: &str,
+        line: &str,
+    ) -> Option<RemoteBuildDiskUsage> {
         if line.len() > 8192 {
             return None;
         }
         let body = line.strip_suffix('\n')?.trim_end_matches('\r');
-        let prefix = format!("{}_DISK_USAGE:", self.deadline_marker);
-        let usage: RemoteBuildDiskUsage = serde_json::from_str(body.strip_prefix(&prefix)?).ok()?;
+        let json = body.strip_prefix(marker)?.strip_prefix("_DISK_USAGE:")?;
+        let usage: RemoteBuildDiskUsage = serde_json::from_str(json).ok()?;
         (usage.max_growth_bytes == budget.max_growth_bytes
             && usage.min_free_bytes == budget.min_free_bytes
             && usage.complete
@@ -16492,6 +16561,62 @@ Number of files transferred: 42
         assert!(failure.detail.contains("max_build_growth_gib=8"));
         assert!(failure.detail.contains(&(30 * gib).to_string()));
         assert!(!failure.is_prelaunch_admission_refusal());
+    }
+
+    #[test]
+    fn recovered_cargo_diagnostics_only_hide_the_original_live_control_records() {
+        let root = Path::new("/tmp/cargo-diagnostics");
+        let pipeline = disk_budget_test_pipeline(root, Some(1), 20);
+        let other = disk_budget_test_pipeline(root, Some(1), 20);
+        let marker = &pipeline.deadline_marker;
+        let usage = serde_json::json!({
+            "max_growth_bytes": 8 << 20, "min_free_bytes": 1 << 20,
+            "peak_output_bytes": 1024, "peak_growth_bytes": 10,
+            "complete": true, "exit_code": 101
+        });
+        let receipt = format!("{marker}_DISK_USAGE:{usage}\r\n");
+        assert!(pipeline.parse_complete_disk_usage(&receipt).is_some());
+        let mut wrong = usage.clone();
+        wrong["min_free_bytes"] = 0.into();
+        let mut incomplete = usage.clone();
+        incomplete["complete"] = false.into();
+        let keep = [
+            format!("{}_DISK_USAGE:{usage}\n", other.deadline_marker),
+            format!("{marker}_DISK_USAGE:{wrong}\n"),
+            format!("{marker}_DISK_USAGE:{incomplete}\n"),
+            format!("{marker}_DISK_USAGE:invalid\n"),
+            format!("{marker}_DISK_USAGE:{}{usage}\n", " ".repeat(8192)),
+            format!("user text {receipt}"),
+            format!("{marker}_IDENTITY_UNAVAILABLE extra\n"),
+            format!("{}\n", pipeline.disk_failure_line("prestart", false)),
+            format!("{marker}_DISK_USAGE:{usage}"),
+        ]
+        .concat();
+        let raw = [
+            b"first\xff\r\n\n".as_slice(),
+            receipt.as_bytes(),
+            format!("{marker}\n{}\r\n", pipeline.remote_process_setup_marker()).as_bytes(),
+            b"second\0\n",
+            receipt.as_bytes(),
+            keep.as_bytes(),
+        ]
+        .concat();
+        let stored = serde_json::to_vec(&pipeline.cargo_diagnostic_filter().unwrap()).unwrap();
+        let filter: CargoDiagnosticFilter = serde_json::from_slice(&stored).unwrap();
+        let mut bytes = raw;
+        filter.apply(&mut bytes);
+        assert_eq!(
+            bytes,
+            [b"first\xff\r\n\nsecond\0\n".as_slice(), keep.as_bytes()].concat()
+        );
+        for unrelated in [other, pipeline.with_disk_budget(None)] {
+            let mut bytes = receipt.as_bytes().to_vec();
+            unrelated
+                .cargo_diagnostic_filter()
+                .unwrap()
+                .apply(&mut bytes);
+            assert_eq!(bytes, receipt.as_bytes());
+        }
     }
 
     #[test]

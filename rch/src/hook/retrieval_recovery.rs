@@ -129,6 +129,10 @@ pub(crate) struct RecoveryRecipe {
     /// Complete diagnostics retained before retirement can remove the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cargo_stderr: Option<RetainedCargoStderr>,
+    /// Older attempts did not retain the supervisor's nonce. Never guess it
+    /// from a compiler-controlled line of stderr.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cargo_diagnostic_filter: Option<Box<crate::transfer::CargoDiagnosticFilter>>,
     /// Persist the caller's output contract before execution so detached
     /// recovery cannot downgrade it to ordinary glob-only Cargo delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -806,6 +810,7 @@ impl RecoveryRecipe {
                 && self.prepared_dependencies.is_none()
                 && self.cargo_stdout.is_none()
                 && self.cargo_stderr.is_none()
+                && self.cargo_diagnostic_filter.is_none()
                 && self.caller_json_policy.is_none()
                 && self.caller_json_local_source_root.is_none()
                 && self.caller_delivery.is_none()
@@ -2198,6 +2203,7 @@ impl RecoverySession {
             prepared_dependencies: None,
             cargo_stdout: None,
             cargo_stderr: None,
+            cargo_diagnostic_filter: None,
             caller_json_policy: None,
             caller_json_local_source_root: None,
             caller_delivery: None,
@@ -2553,6 +2559,7 @@ impl RecoverySession {
             prepared_dependencies: None,
             cargo_stdout: None,
             cargo_stderr: None,
+            cargo_diagnostic_filter: None,
             caller_json_policy: None,
             caller_json_local_source_root: None,
             caller_delivery: None,
@@ -2843,6 +2850,7 @@ impl RecoverySession {
 
     pub(crate) fn request_caller_json(
         &mut self,
+        pipeline: &TransferPipeline,
         remote_project_root: &Path,
         local_source_root: &Path,
     ) -> anyhow::Result<()> {
@@ -2874,6 +2882,7 @@ impl RecoverySession {
         );
         let mut next_recipe = self.recipe.clone();
         next_recipe.caller_json_policy = Some(remote_project_root.to_owned());
+        next_recipe.cargo_diagnostic_filter = Some(Box::new(pipeline.cargo_diagnostic_filter()?));
         next_recipe.caller_json_local_source_root = Some(local_source_root.to_owned());
         self.persist_next_recipe(next_recipe)
     }
@@ -5795,6 +5804,7 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
     } else {
         anyhow::ensure!(
             recipe.cargo_stderr.is_none()
+                && recipe.cargo_diagnostic_filter.is_none()
                 && recipe.caller_delivery.is_none()
                 && recipe.caller_json_local_source_root.is_none(),
             "retained caller Cargo output has no original opt-in policy"
@@ -6197,7 +6207,10 @@ pub(crate) async fn recover_job_cargo_json(
         session.recipe.exit_code == Some(diagnostics.exit_code),
         "recovered Cargo stderr contradicts its compiler completion"
     );
-    let stderr = diagnostics.read()?;
+    let mut stderr = diagnostics.read()?;
+    if let Some(filter) = &session.recipe.cargo_diagnostic_filter {
+        filter.apply(&mut stderr);
+    }
     writer
         .recovery_ownership
         .as_ref()
@@ -15100,8 +15113,20 @@ func TestValue(t *testing.T) {{
         });
         session.recipe.prepared = true;
         if caller_json {
+            let pipeline = TransferPipeline::new(
+                session.recipe.project_root.clone(),
+                "caller".into(),
+                "12345678".into(),
+                session.recipe.transfer.clone(),
+            )
+            .with_disk_budget(Some(rch_common::BuildDiskBudget {
+                max_growth_bytes: 4096,
+                min_free_bytes: 1024,
+                uncapped_growth_bytes: None,
+                warm_policy: None,
+            }));
             session
-                .request_caller_json(&remote, &session.recipe.project_root.clone())
+                .request_caller_json(&pipeline, &remote, &session.recipe.project_root.clone())
                 .unwrap();
         }
         session.starting_execution().unwrap();
@@ -15149,7 +15174,16 @@ func TestValue(t *testing.T) {{
         // Production retains Cargo stderr only for the caller-JSON opt-in
         // (collect_cargo_stderr), and load_recipe refuses it without one.
         if caller_json {
-            let stderr = b"complete compiler diagnostics\n";
+            let crate::transfer::CargoDiagnosticFilter::V1 { nonce, .. } =
+                session.recipe.cargo_diagnostic_filter.as_deref().unwrap();
+            let usage = serde_json::json!({
+                "max_growth_bytes": 4096, "min_free_bytes": 1024,
+                "peak_output_bytes": 1024, "peak_growth_bytes": 10,
+                "complete": true, "exit_code": 0
+            });
+            let receipt = format!("RCH_EXTERNAL_DEADLINE:{nonce}_DISK_USAGE:{usage}\n");
+            let raw = format!("complete compiler diagnostics\n{receipt}{receipt}");
+            let stderr = raw.as_bytes();
             let stderr_path =
                 retain_cargo_bytes(&session.recipe.wrapper_id, "cargo-stderr", stderr).unwrap();
             session.recipe.cargo_stderr = Some(RetainedCargoStderr {
@@ -15572,6 +15606,13 @@ func TestValue(t *testing.T) {{
             .unwrap();
         let stderr = b"complete compiler diagnostics\n";
         let stderr_path = session.recipe.cargo_stderr.as_ref().unwrap().path.clone();
+        let supervisor_log = std::fs::read(&stderr_path).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&supervisor_log)
+                .matches("_DISK_USAGE:")
+                .count(),
+            2
+        );
         session.publish("project").await.unwrap();
         session.returned(0).unwrap();
         let expected_stdout = session.caller_cargo_json().await.unwrap();
@@ -15620,7 +15661,7 @@ func TestValue(t *testing.T) {{
         assert!(!stage.exists());
         assert!(original_stage.join(STAGING_OWNERSHIP_MARKER).is_file());
         assert_eq!(std::fs::read(producer).unwrap(), stdout);
-        assert_eq!(std::fs::read(stderr_path).unwrap(), stderr);
+        assert_eq!(std::fs::read(stderr_path).unwrap(), supervisor_log);
         assert_eq!(std::fs::read(&delivery.path).unwrap(), expected_stdout);
         for name in ["app", "helper"] {
             let relative = Path::new("target/lean").join(name);

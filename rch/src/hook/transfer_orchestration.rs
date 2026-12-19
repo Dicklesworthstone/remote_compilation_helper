@@ -3699,6 +3699,7 @@ async fn execute_remote_compilation_inner(
             .as_mut()
             .context("caller Cargo JSON has no admitted recovery session")?
             .request_caller_json(
+                &pipeline,
                 Path::new(&primary_remote_source_root),
                 &normalized_project_root,
             )?;
