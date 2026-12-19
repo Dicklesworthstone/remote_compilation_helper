@@ -112,7 +112,11 @@ pub(super) fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()
             && recipe.exit_code == Some(0),
         "successful recovery contradicts its admitted execution outcome"
     );
-    let required_artifacts = kind_produces_transferable_artifacts(recipe.kind);
+    // A `cargo run` returns its program's exit status; its executable is not
+    // a required delivery (bd-l6y0x). Every other failed retrieval of it still
+    // returns 102, so only a platform rejection reaches here incomplete.
+    let required_artifacts =
+        kind_produces_transferable_artifacts(recipe.kind) && !recipe.program_run;
     for phase in &recipe.phases {
         anyhow::ensure!(
             phase.pending.is_none(),
@@ -823,6 +827,30 @@ mod tests {
             "published-content-fingerprint".into(),
         );
         validate_successful_delivery(&recipe).unwrap();
+    }
+
+    /// bd-l6y0x: a successful `cargo run` whose executable stayed on the
+    /// worker completes without its target phase. A build still cannot, and a
+    /// declared result directory still binds the run.
+    #[test]
+    fn cargo_run_success_does_not_require_its_executable_delivery() {
+        let (_directory, writer) = fixture(0);
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.kind = Some(rch_common::CompilationKind::CargoBuild);
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(0);
+        recipe.returned = Some(0);
+        let mut target = output_phase(&recipe, false, false);
+        target.output_gate = true;
+        target.custom_target = true;
+        recipe.phases = vec![target];
+        assert!(validate_successful_delivery(&recipe).is_err());
+        recipe.program_run = true;
+        validate_successful_delivery(&recipe).unwrap();
+        let result = output_phase(&recipe, true, false);
+        recipe.phases.push(result);
+        assert!(validate_successful_delivery(&recipe).is_err());
     }
 
     #[tokio::test]
