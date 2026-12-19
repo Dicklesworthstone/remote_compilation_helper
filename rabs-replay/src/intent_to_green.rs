@@ -1123,6 +1123,9 @@ mod tests {
 
     fn cmd_line(repo: &str, at_ms: u64, duration_ms: u64, exit: i64, argv: &[&str]) -> String {
         serde_json::json!({
+            "schema": "rabs.invocation-record",
+            "schema_version": 1,
+            "tool": "CargoWholeCommand",
             "cwd_redacted": repo,
             "recorded_at_unix_ms": at_ms,
             "duration_ms": duration_ms,

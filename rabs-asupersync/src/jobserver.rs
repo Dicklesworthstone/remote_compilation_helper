@@ -426,18 +426,23 @@ mod tests {
 
     #[test]
     fn replacement_closes_client_and_installs_worker() {
+        // Hold the client's pipe open, as an inherited jobserver is. With made
+        // up numbers the kernel could hand the same ones to the worker pipe.
+        let (client_read, client_write) = std::io::pipe().expect("client pipe");
+        let client = (client_read.as_raw_fd(), client_write.as_raw_fd());
         let js = WorkerJobserver::new(1).expect("pipe");
         let plan = replacement_plan(
             Some(InheritedJobserver {
-                read_fd: 5,
-                write_fd: 6,
+                read_fd: client.0,
+                write_fd: client.1,
             }),
             &js,
         );
-        assert_eq!(plan.close_fds, vec![5, 6]);
+        assert_eq!(plan.close_fds, vec![client.0, client.1]);
         assert_eq!(plan.env.0, CARGO_MAKEFLAGS_ENV);
         let parsed = parse_makeflags(&plan.env.1).expect("worker env parses");
-        assert_ne!((parsed.read_fd, parsed.write_fd), (5, 6));
+        assert_eq!((parsed.read_fd, parsed.write_fd), js.auth_fds());
+        assert_ne!((parsed.read_fd, parsed.write_fd), client);
         // No inherited handle → nothing to close, install only.
         let bare = replacement_plan(None, &js);
         assert!(bare.close_fds.is_empty());
