@@ -90,6 +90,10 @@ pub async fn sync_force(
     ctx: &OutputContext,
 ) -> Result<()> {
     let is_apply = force && !dry_run;
+    anyhow::ensure!(
+        !is_apply || crate::CLIENT_HAS_UNIX_TRANSPORT,
+        "force-resync requires a Unix client and a POSIX worker. No cache was invalidated"
+    );
 
     // 1. Resolve the target project root (canonicalize so ids match the
     //    closure planner's canonical topology resolution).

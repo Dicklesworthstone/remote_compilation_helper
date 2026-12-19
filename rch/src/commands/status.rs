@@ -2819,6 +2819,20 @@ pub async fn admit(
         crate::hook::project_topology_local_reason(&topology_policy, &project_root),
     );
 
+    // A utility-only client cannot offer an offload even if a daemon has
+    // capacity. Explicit jobs require the transport even under local policy.
+    let effective = if !crate::CLIENT_HAS_UNIX_TRANSPORT
+        && (job
+            || caller_strict
+            || effective == rch_common::admit_preflight::AdmitRecommendation::Offload)
+    {
+        pf.detail = "Remote admission requires a Unix client. \
+                     See rch capabilities --json for client support"
+            .to_owned();
+        rch_common::admit_preflight::AdmitRecommendation::Defer
+    } else {
+        effective
+    };
     let mut live_selection = None;
     let mut observation_error = None;
     let mut recommendation = Some(effective);

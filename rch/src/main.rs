@@ -1301,7 +1301,9 @@ dashboard/README.md). URL resolution: --url, then RCH_DASHBOARD_URL, then
     rch --capabilities            # Legacy raw JSON capability flag
 
 The capabilities report includes command names, aliases, output formats,
-environment variables, exit codes, and recommended agent entry points."#)]
+environment variables, exit codes, and recommended agent entry points.
+Check the client-* features for local parsing and remote transfer support.
+Use rch admit for a particular command and worker pool."#)]
     Capabilities,
 
     /// In-tool documentation for AI coding agents
@@ -4032,6 +4034,51 @@ struct FeatureCapability {
     enabled: bool,
 }
 
+// Keep this aligned with the hook_windows and transfer_stub module selection.
+// Worker platform and live readiness are separate admission decisions.
+const CLIENT_HAS_UNIX_TRANSPORT: bool = cfg!(unix);
+
+fn client_features(unix_transport: bool) -> [FeatureCapability; 7] {
+    [
+        (
+            "client-project-id",
+            "Derive a project ID from a local path",
+            true,
+        ),
+        ("client-rchignore", "Parse local .rchignore patterns", true),
+        (
+            "client-source-transfer",
+            "Upload sources through the Unix client",
+            unix_transport,
+        ),
+        (
+            "client-force-invalidation",
+            "Invalidate a managed cache on a POSIX worker",
+            unix_transport,
+        ),
+        (
+            "client-remote-execution",
+            "Dispatch remote builds and jobs",
+            unix_transport,
+        ),
+        (
+            "client-result-delivery",
+            "Retrieve and publish remote outputs",
+            unix_transport,
+        ),
+        (
+            "client-artifact-manifest",
+            "Verify a job-bound artifact manifest after transfer",
+            false,
+        ),
+    ]
+    .map(|(name, description, enabled)| FeatureCapability {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        enabled,
+    })
+}
+
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
 struct ExitCodeCapability {
     code: i32,
@@ -4253,7 +4300,10 @@ fn build_capabilities_output() -> CapabilitiesOutput {
                 description: "Interactive terminal dashboard".to_string(),
                 enabled: true,
             },
-        ],
+        ]
+        .into_iter()
+        .chain(client_features(CLIENT_HAS_UNIX_TRANSPORT))
+        .collect(),
         hook_formats: vec![
             "claude-code-pre-tool-use".to_string(),
             "gemini-cli".to_string(),
@@ -4282,6 +4332,19 @@ fn handle_capabilities_command(ctx: &OutputContext) -> Result<()> {
         ctx.header("RCH Capabilities");
         ctx.key_value("Contract", &output.contract_version);
         ctx.key_value("Version", &output.version);
+        ctx.key_value("Client OS", std::env::consts::OS);
+        for feature in &output.features {
+            if feature.name.starts_with("client-") {
+                ctx.key_value(
+                    &feature.description,
+                    if feature.enabled {
+                        "supported"
+                    } else {
+                        "unsupported"
+                    },
+                );
+            }
+        }
         ctx.key_value("Commands", &output.commands.len().to_string());
         ctx.key_value("Output formats", &output.output_formats.join(", "));
         ctx.key_value(
@@ -14841,6 +14904,25 @@ mod tests {
             resolve_output_format(Some("invalid"), false),
             OutputFormat::Json
         );
+    }
+
+    #[test]
+    fn client_capabilities_separate_local_utilities_from_remote_operations() {
+        for unix_transport in [false, true] {
+            let features = client_features(unix_transport);
+            let supported = |name| features.iter().find(|f| f.name == name).unwrap().enabled;
+            assert!(supported("client-project-id"));
+            assert!(supported("client-rchignore"));
+            assert!(!supported("client-artifact-manifest"));
+            for name in [
+                "client-source-transfer",
+                "client-force-invalidation",
+                "client-remote-execution",
+                "client-result-delivery",
+            ] {
+                assert_eq!(supported(name), unix_transport, "{name}");
+            }
+        }
     }
 
     #[test]

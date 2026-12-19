@@ -3967,9 +3967,66 @@ fn test_capabilities_outputs_valid_json() {
     assert!(parsed.get("version").is_some(), "Missing 'version' field");
     assert!(parsed.get("runtimes").is_some(), "Missing 'runtimes' field");
     assert!(parsed.get("commands").is_some(), "Missing 'commands' field");
-    assert!(parsed.get("features").is_some(), "Missing 'features' field");
+    assert_client_features(&parsed);
 
     crate::test_log!("TEST PASS: test_capabilities_outputs_valid_json");
+}
+
+fn assert_client_features(data: &serde_json::Value) {
+    let features = data["features"].as_array().expect("feature list");
+    for (name, enabled) in [
+        ("client-project-id", true),
+        ("client-rchignore", true),
+        ("client-source-transfer", cfg!(unix)),
+        ("client-force-invalidation", cfg!(unix)),
+        ("client-remote-execution", cfg!(unix)),
+        ("client-result-delivery", cfg!(unix)),
+        ("client-artifact-manifest", false),
+    ] {
+        let matches = features
+            .iter()
+            .filter(|entry| entry["name"] == name)
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1, "{name}");
+        assert_eq!(matches[0]["enabled"], enabled, "{name}");
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn utility_client_refuses_remote_jobs_and_force_sync_without_a_worker() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env("RCH_CONFIG_DIR", home.path())
+            .current_dir(home.path())
+            .args(["--no-self-healing", "--json"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["admit", "--job", "--", "echo", "test"]);
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["data"]["recommendation"], "defer");
+    assert_eq!(report["data"]["observation"], "not_needed");
+    assert!(report["data"].get("selection").is_none());
+    for args in [
+        &["exec", "--job", "--", "echo", "test"][..],
+        &["sync", "--force", "--all"],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let error = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(error.contains("Unix"), "{error}");
+    }
 }
 
 #[test]
@@ -4072,6 +4129,7 @@ fn test_capabilities_command_outputs_api_envelope() {
             .and_then(|v| v.as_str()),
         Some("rch.capabilities.v1")
     );
+    assert_client_features(&parsed["data"]);
     assert!(
         parsed
             .pointer("/data/env_vars")

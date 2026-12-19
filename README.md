@@ -2809,6 +2809,15 @@ Unattended `init` requires `--yes` and operates only on configured workers.
 On the first run it writes the templates and stops before contacting the
 example worker. Replace that entry in `workers.toml` before rerunning setup.
 
+Before offering a remote job, read `data.features` in `rch capabilities --json`.
+Each entry has a `name` and an `enabled` flag. Both client profiles support
+`client-project-id` and `client-rchignore`. Only Unix clients currently enable
+`client-source-transfer`, `client-force-invalidation`, `client-remote-execution`
+and `client-result-delivery`. Forced invalidation also requires a POSIX worker.
+`client-artifact-manifest` is disabled on both profiles. These flags describe
+the installed binary. Use `rch admit` to check availability for a particular
+command. Discovery works without a worker or daemon.
+
 The `response_schema_commands` field in `rch capabilities --json` identifies
 groups that publish the full response schema. Older schemas such as
 `rch --schema workers list` describe the payload under `data`.
