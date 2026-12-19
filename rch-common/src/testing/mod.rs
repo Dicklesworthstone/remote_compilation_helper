@@ -69,6 +69,26 @@ pub use log::{
     init_global_test_logging,
 };
 
+/// Compare decoded TOON with JSON and its typed schemas. The TOON decoder
+/// uses f64 for numbers. Restore only nonnegative safe integers, leaving
+/// fractional measurements and decimal-string job IDs untouched.
+pub fn normalize_toon_integral_floats(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::Number(num) if num.is_f64() => {
+            if let Some(f) = num.as_f64()
+                && (0.0..9_007_199_254_740_992.0).contains(&f)
+                && f.fract() == 0.0
+            {
+                *value = Value::from(f as u64);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_toon_integral_floats),
+        Value::Object(map) => map.values_mut().for_each(normalize_toon_integral_floats),
+        _ => {}
+    }
+}
+
 /// A private directory for Unix-socket fixtures, short enough for `sun_path`.
 ///
 /// `sockaddr_un::sun_path` holds 108 bytes on Linux (104 on macOS), including

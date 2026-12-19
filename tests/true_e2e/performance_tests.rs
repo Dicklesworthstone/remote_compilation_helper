@@ -575,9 +575,31 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         &crate::fixtures_dir().join("hello_world"),
         project.path(),
     )?;
-    for exit in [0, 17, 120] {
+    let decode = |format: &str, bytes: &[u8]| -> anyhow::Result<Value> {
+        let text = std::str::from_utf8(bytes)?;
+        if format == "--json" {
+            Ok(serde_json::from_str(text)?)
+        } else {
+            let mut receipt = serde_json::from_str(&toon_rust::toon_to_json(text)?)?;
+            rch_common::testing::normalize_toon_integral_floats(&mut receipt);
+            Ok(receipt)
+        }
+    };
+    for (exit, missing, format) in [
+        (0, false, "--json"),
+        (17, false, "--json"),
+        (120, false, "--json"),
+        (102, false, "--json"),
+        (102, false, "--format=toon"),
+        (0, true, "--json"),
+        (17, true, "--json"),
+        (102, true, "--json"),
+        (102, true, "--format=toon"),
+    ] {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let directory = format!("report-{nonce}");
+        let absent = format!("missing-{nonce}");
+        let wrapper_exit = if missing { 102 } else { exit };
         let report = project.path().join(&directory).join("argv");
         ensure!(!report.try_exists()?, "stale output for {nonce}");
         let code = exit.to_string();
@@ -594,8 +616,15 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
             .current_dir(project.path())
-            .args(["--json", "exec", "--worker", &worker, "--require-remote"])
-            .args(["--job", "--result-dir", &directory, "--"])
+            .args([format, "exec", "--worker", &worker, "--require-remote"])
+            .args(["--job", "--result-dir", &directory]);
+        // The payload always writes its nonce-bound argv. A second declared
+        // directory is deliberately absent even when the payload exits 102.
+        if missing {
+            command.args(["--result-dir", &absent]);
+        }
+        command
+            .arg("--")
             .args(["cargo", "run", "--quiet", "--offline", "-j", "1", "--"])
             .args(args);
         let started = Instant::now();
@@ -603,29 +632,40 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         let stdout = std::str::from_utf8(&output.stdout)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         ensure!(
-            output.status.code() == Some(exit),
+            output.status.code() == Some(wrapper_exit),
             "{nonce}: {:?} {stdout} {stderr}",
             output.status
         );
-        // In --json mode the remote process streams to stderr. Any extra
+        // In machine mode the remote process streams to stderr. Any extra
         // output on stdout would break a consumer reading a single receipt.
         let marker = format!("rch-probe {nonce}");
         ensure!(
             stderr.lines().filter(|line| *line == marker).count() == 1,
             "expected one start for {nonce}: {stdout} {stderr}"
         );
-        let receipt: Value = serde_json::from_str(stdout)
+        let receipt = decode(format, &output.stdout)
             .with_context(|| format!("invalid receipt for {nonce}: {stdout}"))?;
         let admission = &receipt["admission"];
+        let outcome = if missing {
+            ensure!(
+                receipt["payload_exit_code"] == exit
+                    && receipt["result_dirs"][1]["path"] == absent
+                    && receipt["result_dirs"][1]["status"] == "collection_failed",
+                "missing collection evidence for {nonce}: {receipt}"
+            );
+            "collection_error"
+        } else {
+            "completed"
+        };
         ensure!(
             receipt["location"] == "remote"
-                && receipt["outcome"] == "completed"
-                && receipt["remote_exit_code"] == exit
+                && receipt["outcome"] == outcome
+                && receipt["remote_exit_code"] == wrapper_exit
                 && receipt["worker_id"] == worker
                 && receipt["remote_attempts"] == 1
                 && admission["worker_id"] == worker
                 && admission["strict_remote"] == true
-                && admission["terminal_acknowledged"] == true,
+                && admission["terminal_acknowledged"] == !missing,
             "unconfirmed delivery for {nonce}: {receipt}"
         );
         let delivered = std::fs::read(&report)?;
@@ -647,7 +687,8 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         );
         let wrapper = admission["local_wrapper_id"]
             .as_str()
-            .context("missing wrapper")?;
+            .context("missing wrapper")?
+            .to_owned();
         let build = admission["remote_build_id"]
             .as_str()
             .context("missing build")?
@@ -657,28 +698,80 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             .context("missing duration")?;
         ensure!(receipt["timing"]["total"] == total && u128::from(total) <= elapsed.as_millis());
         eprintln!(
-            "nonce={nonce} worker={worker} wrapper={wrapper} build={build} exit={exit} delivered_us={} receipt={receipt}",
+            "nonce={nonce} worker={worker} wrapper={wrapper} build={build} starts=1 exit={exit} wrapper_exit={wrapper_exit} delivered_us={} receipt={receipt}",
             elapsed.as_micros()
         );
-
-        let attach = Command::new(env!("CARGO_BIN_EXE_rch"))
-            .current_dir(project.path())
-            .args(["--json", "jobs", "attach", wrapper, "--timeout-secs", "5"])
-            .output()?;
-        ensure!(
-            attach.status.success(),
-            "attach {wrapper}: {}",
-            String::from_utf8_lossy(&attach.stderr)
-        );
-        let attached: Value = serde_json::from_slice(&attach.stdout)?;
-        let job = attached.get("data").unwrap_or(&attached);
+        // The caller lost stdout. Inspect by wrapper alone. Only explicit
+        // recovery may reconcile the missing directory and settle ownership.
+        drop(output);
+        drop(receipt);
+        let inspect = |action: &str, delivery: &str, ack: bool| -> anyhow::Result<Value> {
+            let mut reader = Command::new(env!("CARGO_BIN_EXE_rch"));
+            reader
+                .current_dir(project.path())
+                .args([format, "jobs", action, &wrapper]);
+            if action == "attach" {
+                reader.args(["--timeout-secs", "5"]);
+            }
+            let observed = reader.output()?;
+            let stderr = String::from_utf8_lossy(&observed.stderr);
+            ensure!(
+                observed.status.success() && !stderr.contains(&marker),
+                "{action} {wrapper}: {stderr}"
+            );
+            let envelope = decode(format, &observed.stdout)?;
+            let job = &envelope["data"];
+            let result = &job["job_result"];
+            let initial = if missing { "pending" } else { "delivered" };
+            ensure!(
+                job["terminal_acknowledged"] == ack
+                    && job["exit_code"] == wrapper_exit
+                    && result["version"] == 1
+                    && result["payload_exit_code"] == exit
+                    && result["initial_exit_code"] == wrapper_exit
+                    && result["initial_delivery"] == initial
+                    && result["delivery"] == delivery,
+                "{nonce} {action} lost delivery evidence: {job}"
+            );
+            let owner = if action == "show" {
+                job
+            } else {
+                &job["admission"]
+            };
+            ensure!(
+                owner["local_wrapper_id"] == wrapper
+                    && owner["remote_build_id"] == build.to_string()
+                    && owner["worker_id"] == worker,
+                "{nonce} {action} changed admission: {job}"
+            );
+            eprintln!("{nonce} {action} delivery={delivery} ack={ack}");
+            Ok(job.clone())
+        };
+        let terminal = if missing {
+            inspect("show", "pending", false)?;
+            let recovered = inspect("recover", "collection_error", true)?;
+            ensure!(recovered["status"] == "recovered");
+            "collection_error"
+        } else {
+            "delivered"
+        };
+        let shown = inspect("show", terminal, true)?;
+        let job = inspect("attach", terminal, true)?;
+        let expected_build = if format == "--format=toon" && build >= (1_u64 << 53) {
+            Value::String(build.to_string())
+        } else {
+            Value::from(build)
+        };
         ensure!(
             build > 0
                 && job["identity"]["local_wrapper_id"] == wrapper
-                && job["identity"]["remote_build_id"] == build
+                && job["identity"]["remote_build_id"] == expected_build
                 && job["terminal_acknowledged"] == true
                 && job["status"] == "completed"
-                && job["exit_code"] == exit,
+                && job["exit_code"] == wrapper_exit
+                && job["job_result"] == shown["job_result"]
+                && std::fs::read(&report)? == delivered
+                && !project.path().join(&absent).try_exists()?,
             "wrong terminal job for {nonce}: {job}"
         );
     }

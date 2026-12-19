@@ -1,6 +1,7 @@
 use std::process::Command;
 
 use super::common::{assert_contains, init_test_logging};
+use rch_common::testing::normalize_toon_integral_floats;
 
 #[cfg(unix)]
 #[test]
@@ -6156,25 +6157,6 @@ fn collect_contract_paths(help: &serde_json::Value, prefix: &str, paths: &mut Ve
         } else {
             paths.push(path);
         }
-    }
-}
-
-// tru decodes every number as f64. Restore only exactly representable
-// nonnegative integers for comparisons with JSON and the typed schemas.
-fn normalize_toon_integral_floats(value: &mut serde_json::Value) {
-    use serde_json::Value;
-    match value {
-        Value::Number(num) if num.is_f64() => {
-            if let Some(f) = num.as_f64()
-                && (0.0..9_007_199_254_740_992.0).contains(&f)
-                && f.fract() == 0.0
-            {
-                *value = Value::from(f as u64);
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(normalize_toon_integral_floats),
-        Value::Object(map) => map.values_mut().for_each(normalize_toon_integral_floats),
-        _ => {}
     }
 }
 

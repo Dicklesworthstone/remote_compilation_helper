@@ -1211,7 +1211,8 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                     output_json(&output)
                 } else {
                     let json = toon_rust::toon_to_json(raw).unwrap();
-                    let envelope: Value = serde_json::from_str(&json).unwrap();
+                    let mut envelope: Value = serde_json::from_str(&json).unwrap();
+                    rch_common::testing::normalize_toon_integral_floats(&mut envelope);
                     envelope["data"].clone()
                 };
                 assert_eq!(data["exit_code"], exit);
