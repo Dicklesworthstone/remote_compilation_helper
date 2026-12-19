@@ -591,6 +591,7 @@ fn prune_previews_without_mutation_and_applies_only_when_requested() {
     assert_eq!(preview["report"]["leases_scanned"], 1);
     assert_eq!(preview["report"]["candidates"], json!([wrapper]));
     assert_eq!(preview["report"]["reclaimed"], json!([]));
+    assert_eq!(preview["report"]["retained_by_reason"], json!({}));
     assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
     assert!(!lock.exists(), "preview created a persistent lock");
     assert_eq!(
@@ -620,7 +621,12 @@ fn prune_previews_without_mutation_and_applies_only_when_requested() {
 
 #[test]
 fn prune_retains_active_unacknowledged_unreleased_and_recent_jobs() {
-    for case in ["active", "unacknowledged", "unreleased", "recent"] {
+    for (case, reason) in [
+        ("active", "nonterminal"),
+        ("unacknowledged", "unacknowledged"),
+        ("unreleased", "retirement_unconfirmed"),
+        ("recent", "within_retention"),
+    ] {
         let mut fixture = Fixture::new(true);
         if case != "active" {
             fixture.lease.exit_code = Some(0);
@@ -640,8 +646,80 @@ fn prune_retains_active_unacknowledged_unreleased_and_recent_jobs() {
         let result = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
         assert_eq!(result["complete"], true, "{case}");
         assert_eq!(result["report"]["reclaimed"], json!([]), "{case}");
+        assert_eq!(result["report"]["retained_by_reason"], json!({(reason): 1}));
         assert_eq!(fs::read(&fixture.lease_path).unwrap(), before, "{case}");
         assert!(!fixture.cancel_receipt().exists(), "{case}");
+    }
+}
+
+#[test]
+fn prune_explains_unreleased_history_without_inventing_a_refusal_or_a_release() {
+    let fixture = Fixture::new(true);
+    let directory = fixture.lease_path.parent().unwrap();
+    let mut inputs = Vec::new();
+    let complete = json!({"source_roots": [], "retired": true, "phases": []});
+    for (phase, exit, recipe) in [
+        ("disk_admission_refused", 120, complete.clone()),
+        ("disk_admission_refused", 120, complete.clone()),
+        ("cpu_admission_refused", 120, complete.clone()),
+        ("finished", 120, complete.clone()),
+        ("disk_admission_refused", 101, complete.clone()),
+        ("finished", 0, complete),
+        ("finished", 0, json!({"caller_json_policy": "/never-read"})),
+        (
+            "finished",
+            0,
+            json!({"retired": true, "source_roots": ["/held"]}),
+        ),
+        (
+            "finished",
+            0,
+            json!({"retired": true, "source_roots": [], "phases": [{"complete": false}]}),
+        ),
+        (
+            "finished",
+            0,
+            json!({
+                "retired": true, "source_roots": [],
+                "phases": [{"complete": true}], "staging_ownership": {}
+            }),
+        ),
+    ] {
+        let mut lease = fixture.lease.clone();
+        lease.identity.local_wrapper_id = JobIdentity::new_local().local_wrapper_id;
+        lease.acknowledge_terminal(1);
+        lease.phase = phase.into();
+        lease.exit_code = Some(exit);
+        lease.recovery = Some(recipe);
+        let path = directory.join(format!("{}.json", lease.identity.local_wrapper_id));
+        write_lease(&path, &lease);
+        inputs.push((path, serde_json::to_vec(&lease).unwrap()));
+    }
+    // The fixture's original live journal is a separate, nonterminal entry.
+    for args in [&[][..], &["--apply"][..]] {
+        let output = output_json(&fixture.prune(args));
+        let report = &output["report"];
+        assert_eq!(report["candidates"], json!([]));
+        assert_eq!(report["reclaimed"], json!([]));
+        assert_eq!(report["retained"], inputs.len() + 1);
+        assert_eq!(
+            report["retained_by_reason"],
+            json!({
+                "nonterminal": 1,
+                "disk_admission_refused": 2,
+                "cpu_admission_refused": 1,
+                "nonzero_exit": 2,
+                "missing_custody_release": 1,
+                "caller_json_replay": 1,
+                "retirement_unconfirmed": 1,
+                "publication_incomplete": 1,
+                "staging_unreleased": 1
+            })
+        );
+        for (path, bytes) in &inputs {
+            assert_eq!(fs::read(path).unwrap().as_slice(), bytes.as_slice());
+            assert!(!path.with_extension("recovery.lock").exists());
+        }
     }
 }
 
@@ -658,6 +736,7 @@ fn prune_defers_to_a_held_journal_owner() {
 
     let result = output_json(&fixture.prune(&["--older-than", "1h", "--apply"]));
     assert_eq!(result["report"]["busy"], 1);
+    assert_eq!(result["report"]["retained_by_reason"], json!({"busy": 1}));
     assert_eq!(result["report"]["reclaimed"], json!([]));
     assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
 
@@ -705,6 +784,10 @@ fn prune_reports_errors_once_and_preserves_unknown_or_unsafe_evidence() {
     let result = envelope.get("data").unwrap_or(&envelope);
     assert_eq!(result["complete"], false);
     assert!(result["report"]["errors"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        result["report"]["retained_by_reason"]["error"],
+        result["report"]["errors"].as_array().unwrap().len()
+    );
     assert_eq!(
         result["report"]["reclaimed"],
         json!([fixture.lease.identity.local_wrapper_id])

@@ -112,6 +112,7 @@ pub mod journal {
     use anyhow::{Context, Result, ensure};
     use rustix::fs::{Mode, OFlags};
     use serde::Serialize;
+    use std::collections::BTreeMap;
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::fs::{File, Metadata};
     use std::io::{Read, Write};
@@ -350,23 +351,110 @@ pub mod journal {
         now_unix_ms: u64,
         retention_ms: u64,
     ) -> bool {
+        retention_reason(path, lease, now_unix_ms, retention_ms).is_none()
+    }
+
+    /// One primary observation per journal kept by a prune pass. These codes
+    /// describe the current evidence, without guessing what a past owner saw.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum LeaseRetentionReason {
+        UnsupportedSchema,
+        IdentityMismatch,
+        Nonterminal,
+        Unacknowledged,
+        InvalidCustodyRelease,
+        MissingCustodyRelease,
+        DiskAdmissionRefused,
+        CpuAdmissionRefused,
+        NonzeroExit,
+        CallerJsonReplay,
+        RetirementUnconfirmed,
+        PublicationIncomplete,
+        StagingUnreleased,
+        WithinRetention,
+        FutureHeartbeat,
+        UnmodeledFields,
+        Busy,
+        Changed,
+        Error,
+    }
+
+    fn retention_reason(
+        path: &Path,
+        lease: &DurableJobLease,
+        now_unix_ms: u64,
+        retention_ms: u64,
+    ) -> Option<LeaseRetentionReason> {
+        use LeaseRetentionReason as Reason;
         let wrapper = &lease.identity.local_wrapper_id;
-        lease.has_supported_schema()
-            && canonical_wrapper(wrapper)
-            && path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-            && path.file_stem().and_then(|stem| stem.to_str()) == Some(wrapper.as_str())
-            && lease.state.is_terminal()
-            && lease.terminal_acknowledged
-            && match (&lease.recovery, &lease.custody_release) {
-                (None, None) => true,
-                (Some(_), Some(release)) => release.validate_for(lease).is_ok(),
-                _ => false,
+        if !lease.has_supported_schema() {
+            return Some(Reason::UnsupportedSchema);
+        }
+        if !canonical_wrapper(wrapper)
+            || path.extension().is_none_or(|extension| extension != "json")
+            || path.file_stem().and_then(|stem| stem.to_str()) != Some(wrapper.as_str())
+        {
+            return Some(Reason::IdentityMismatch);
+        }
+        if !lease.state.is_terminal() {
+            return Some(Reason::Nonterminal);
+        }
+        if !lease.terminal_acknowledged {
+            return Some(Reason::Unacknowledged);
+        }
+        match (&lease.recovery, &lease.custody_release) {
+            (None, None) => {}
+            (Some(_), Some(release)) if release.validate_for(lease).is_ok() => {}
+            (Some(_), None) => return Some(Reason::MissingCustodyRelease),
+            _ => return Some(Reason::InvalidCustodyRelease),
+        }
+        match now_unix_ms.checked_sub(lease.heartbeat_unix_ms) {
+            None => Some(Reason::FutureHeartbeat),
+            Some(age) if age < retention_ms => Some(Reason::WithinRetention),
+            Some(_) => None,
+        }
+    }
+
+    /// Only the reporting path inspects an unreleased recipe. No recipe
+    /// content, including an apparent pre-launch refusal, can authorize removal.
+    fn describe_missing_release(lease: &DurableJobLease) -> LeaseRetentionReason {
+        use LeaseRetentionReason as Reason;
+        if lease.exit_code == Some(120) {
+            match lease.phase.as_str() {
+                "disk_admission_refused" => return Reason::DiskAdmissionRefused,
+                "cpu_admission_refused" => return Reason::CpuAdmissionRefused,
+                _ => {}
             }
-            && now_unix_ms
-                .checked_sub(lease.heartbeat_unix_ms)
-                .is_some_and(|age| age >= retention_ms)
+        }
+        if lease.exit_code.is_some_and(|exit| exit != 0) {
+            return Reason::NonzeroExit;
+        }
+        let Some(recipe) = &lease.recovery else {
+            return Reason::MissingCustodyRelease;
+        };
+        if !recipe["caller_json_policy"].is_null() || !recipe["caller_delivery"].is_null() {
+            return Reason::CallerJsonReplay;
+        }
+        if recipe["retired"] != true || !super::source_recovery_resources_retired(recipe) {
+            return Reason::RetirementUnconfirmed;
+        }
+        if let Some(phases) = recipe["phases"].as_array() {
+            if phases.iter().any(|phase| {
+                phase["complete"] != true
+                    || !phase["pending"].is_null()
+                    || !phase["missing_result"].is_null()
+            }) {
+                return Reason::PublicationIncomplete;
+            }
+            if recipe["source_sync"].is_null()
+                && (!phases.is_empty() || !recipe["staging_ownership"].is_null())
+                && (recipe["staging_ownership"].is_null() || recipe["staging_released"] != true)
+            {
+                return Reason::StagingUnreleased;
+            }
+        }
+        Reason::MissingCustodyRelease
     }
 
     /// Serde's forward-compatible reader ignores unknown fields. That is useful
@@ -391,9 +479,23 @@ pub mod journal {
         pub reclaimed: Vec<String>,
         /// Ineligible, busy, changed, or unreadable journals left in place.
         pub retained: usize,
+        /// Sparse, bounded counts. Their sum is always `retained`.
+        pub retained_by_reason: BTreeMap<LeaseRetentionReason, usize>,
         pub busy: usize,
         pub changed: usize,
         pub errors: Vec<JobLeasePruneError>,
+    }
+
+    impl JobLeasePruneReport {
+        fn retain(&mut self, reason: LeaseRetentionReason) {
+            self.retained += 1;
+            *self.retained_by_reason.entry(reason).or_default() += 1;
+            match reason {
+                LeaseRetentionReason::Busy => self.busy += 1,
+                LeaseRetentionReason::Changed => self.changed += 1,
+                _ => {}
+            }
+        }
     }
 
     #[derive(Debug, Serialize)]
@@ -465,17 +567,23 @@ pub mod journal {
                     Ok(bytes) => bytes,
                     Err(error) if journal_not_found(&error) => {
                         directory.verify()?;
-                        report.changed += 1;
-                        report.retained += 1;
+                        report.retain(LeaseRetentionReason::Changed);
                         return Ok(());
                     }
                     Err(error) => return Err(error),
                 };
                 let lease: DurableJobLease = serde_json::from_slice(&bytes)?;
-                if !lease_reap_candidate(&path, &lease, now_unix_ms, retention_ms)
-                    || !lease_bytes_fully_modeled(&bytes, &lease)
-                {
-                    report.retained += 1;
+                if let Some(reason) = retention_reason(&path, &lease, now_unix_ms, retention_ms) {
+                    report.retain(match reason {
+                        LeaseRetentionReason::MissingCustodyRelease => {
+                            describe_missing_release(&lease)
+                        }
+                        other => other,
+                    });
+                    return Ok(());
+                }
+                if !lease_bytes_fully_modeled(&bytes, &lease) {
+                    report.retain(LeaseRetentionReason::UnmodeledFields);
                     return Ok(());
                 }
                 report
@@ -487,8 +595,7 @@ pub mod journal {
                 before_apply(&path)?;
                 directory.verify()?;
                 let Some(gate) = JobJournalGate::try_acquire(&path)? else {
-                    report.busy += 1;
-                    report.retained += 1;
+                    report.retain(LeaseRetentionReason::Busy);
                     return Ok(());
                 };
                 directory.verify_gate(&gate)?;
@@ -496,8 +603,7 @@ pub mod journal {
                     Ok(snapshot) => snapshot,
                     Err(error) if journal_not_found(&error) => {
                         gate.verify()?;
-                        report.changed += 1;
-                        report.retained += 1;
+                        report.retain(LeaseRetentionReason::Changed);
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -507,8 +613,7 @@ pub mod journal {
                     || !lease_reap_candidate(&path, &current, now_unix_ms, retention_ms)
                     || !lease_bytes_fully_modeled(&current_bytes, &current)
                 {
-                    report.changed += 1;
-                    report.retained += 1;
+                    report.retain(LeaseRetentionReason::Changed);
                     return Ok(());
                 }
                 if current.custody_release.is_some() {
@@ -525,7 +630,7 @@ pub mod journal {
                 Ok(())
             })();
             if let Err(error) = outcome {
-                report.retained += 1;
+                report.retain(LeaseRetentionReason::Error);
                 report.errors.push(JobLeasePruneError {
                     path: path.to_string_lossy().into_owned(),
                     path_bytes: path
@@ -1747,6 +1852,49 @@ pub mod journal {
         }
 
         #[test]
+        fn prune_reasons_follow_the_existing_eligibility_boundary() {
+            use LeaseRetentionReason as Reason;
+            let root = tempfile::Builder::new()
+                .disable_cleanup(true)
+                .tempdir()
+                .unwrap();
+            let (mut lease, path) = prunable_history(root.path());
+            lease.heartbeat_unix_ms = 100;
+            assert_eq!(retention_reason(&path, &lease, 110, 10), None);
+            assert!(lease_reap_candidate(&path, &lease, 110, 10));
+            assert_eq!(
+                retention_reason(&path, &lease, 109, 10),
+                Some(Reason::WithinRetention)
+            );
+            assert_eq!(
+                retention_reason(&path, &lease, 99, 0),
+                Some(Reason::FutureHeartbeat)
+            );
+            assert_eq!(
+                retention_reason(&path.with_extension("other"), &lease, 110, 10),
+                Some(Reason::IdentityMismatch)
+            );
+            lease.schema_version = u32::MAX;
+            assert_eq!(
+                retention_reason(&path, &lease, 110, 10),
+                Some(Reason::UnsupportedSchema)
+            );
+            lease.schema_version = 1;
+            lease.exit_code = Some(0);
+            lease.recovery = Some(serde_json::json!({"retired": true}));
+            lease.custody_release = Some(super::super::JobLeaseCustodyRelease {
+                version: 1,
+                recovery_blake3: "0".repeat(64),
+                payloads: Vec::new(),
+            });
+            assert_eq!(
+                retention_reason(&path, &lease, 110, 10),
+                Some(Reason::InvalidCustodyRelease)
+            );
+            assert!(!lease_reap_candidate(&path, &lease, u64::MAX, 0));
+        }
+
+        #[test]
         fn prune_preview_never_creates_gates_or_discards_unknown_custody() {
             let root = tempfile::Builder::new()
                 .disable_cleanup(true)
@@ -1768,6 +1916,10 @@ pub mod journal {
             );
             assert!(report.reclaimed.is_empty());
             assert_eq!(report.retained, 1);
+            assert_eq!(
+                report.retained_by_reason,
+                BTreeMap::from([(LeaseRetentionReason::UnmodeledFields, 1)])
+            );
             assert!(report.errors.is_empty());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
             assert_eq!(
@@ -1820,6 +1972,10 @@ pub mod journal {
                 assert!(report.reclaimed.is_empty(), "{change}");
                 assert_eq!(report.changed, 1, "{change}");
                 assert_eq!(report.retained, 1, "{change}");
+                assert_eq!(
+                    report.retained_by_reason,
+                    BTreeMap::from([(LeaseRetentionReason::Changed, 1)])
+                );
                 assert!(report.errors.is_empty(), "{change}: {:?}", report.errors);
                 assert!(if change == "missing" {
                     saved.is_file()

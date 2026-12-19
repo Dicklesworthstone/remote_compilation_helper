@@ -2505,6 +2505,15 @@ files, including those of the journals it removes; the daemon later removes
 old ones whose journal is gone (see below). Unreleased predecessor snapshots,
 source trees, staging and caller outputs are not pruned.
 
+`rch --json jobs prune` reports one reason per retained journal under
+`data.report.retained_by_reason`. Counts sum to `retained` in preview and
+apply mode. A disk or CPU admission refusal requires both the recorded
+refusal phase and exit 120. Other failed recipes count as `nonzero_exit`.
+For successes without a release, the report distinguishes caller JSON replay,
+unconfirmed retirement, incomplete publication and unreleased staging.
+`missing_custody_release` means the journal shows no more specific reason.
+The preview cannot reconstruct an earlier owner's decision from missing evidence.
+
 The daemon also reclaims eligible history older than one hour every minute.
 Each pass attempts at most 64 jobs, with separate 64 MiB allowances for journal
 documents and released payloads. It resumes after the previous pass's last
