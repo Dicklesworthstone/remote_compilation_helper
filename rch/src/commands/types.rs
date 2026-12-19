@@ -30,6 +30,8 @@ pub struct WorkerDiskInfo {
     pub disk_measurement_source: Option<&'static str>,
     pub disk_pressure_state: Option<String>,
     pub disk_pressure_reason: Option<String>,
+    #[serde(skip_serializing_if = "rch_common::types::PressureMounts::is_empty")]
+    pub pressure_mounts_v1: rch_common::types::PressureMounts,
     /// Pressure policy is evaluated by the daemon, never reconstructed by the CLI.
     pub disk_pressure_source: Option<&'static str>,
 }

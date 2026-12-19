@@ -71,6 +71,9 @@ pub struct PressureAssessment {
     pub reason_code: String,
     /// Name of policy rule that triggered the decision.
     pub policy_rule: String,
+    /// Matched to the same observation as the readings and decision below.
+    #[serde(skip_serializing_if = "rch_common::types::PressureMounts::is_empty")]
+    pub pressure_mounts_v1: rch_common::types::PressureMounts,
     /// Free disk space in GB from worker capabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_free_gb: Option<f64>,
@@ -130,12 +133,38 @@ impl Default for PressureAssessment {
             telemetry_age_secs: None,
             telemetry_fresh: false,
             telemetry_received_at_unix_ms: None,
+            pressure_mounts_v1: Default::default(),
             evaluated_at_unix_ms: current_unix_ms(),
         }
     }
 }
 
 impl PressureAssessment {
+    /// For human diagnostics only. The protocol reason code remains stable.
+    pub(crate) fn reason_with_mount(&self) -> std::borrow::Cow<'_, str> {
+        match &self.pressure_mounts_v1.trigger {
+            Some(mount) => format!("{} on {mount}", self.reason_code).into(),
+            None => self.reason_code.as_str().into(),
+        }
+    }
+
+    /// Fallback diagnostics when the admission gate has no cached verdict.
+    pub(crate) fn critical_reason(&self) -> String {
+        format!("critical pressure: {}", self.reason_with_mount())
+    }
+
+    /// Label the same sample as `capacity_disk`, independently of pressure.
+    pub(crate) fn capacity_location(&self) -> String {
+        let mount = if self.build_disk_free_gb.is_some() {
+            &self.pressure_mounts_v1.build
+        } else {
+            &self.pressure_mounts_v1.tightest
+        };
+        mount
+            .as_ref()
+            .map_or_else(String::new, |m| format!(" on {m}"))
+    }
+
     /// `(free_gb, total_gb, free_ratio)` of the disk that bounds how many
     /// builds fit: the build disk when reported, else the tightest mount.
     ///
@@ -1174,10 +1203,20 @@ fn evaluate_pressure_with_metrics(
             config,
         )
     };
+    // Keep the source alongside each candidate so ties obey the same rule as
+    // the verdict itself. An absolute /tmp floor can outrank the lowest ratio.
+    let mounts = &capabilities.disk_mounts_v1;
+    let tightest = capabilities.tightest_disk_mount();
+    let projects = mounts.projects.as_deref().filter(|m| m.is_valid());
+    let staging_mount = mounts.staging.as_deref().filter(|m| m.is_valid());
+    let verdict = (verdict, if tmp_is_tightest { projects } else { tightest });
     let verdict = match tmp_sample {
         Some((tmp_free_gb, tmp_free_ratio)) => worse_verdict(
             verdict,
-            classify_tmp_mount(tmp_free_gb, tmp_free_ratio, telemetry_fresh, config),
+            (
+                classify_tmp_mount(tmp_free_gb, tmp_free_ratio, telemetry_fresh, config),
+                mounts.tmp.as_deref().filter(|m| m.is_valid()),
+            ),
         ),
         _ => verdict,
     };
@@ -1211,7 +1250,7 @@ fn evaluate_pressure_with_metrics(
             ),
         };
         staging_verdict.3 = format!("staging_root={:?}; {}", staging.root, staging_verdict.3);
-        worse_verdict(verdict, staging_verdict)
+        worse_verdict(verdict, (staging_verdict, staging_mount))
     } else {
         verdict
     };
@@ -1219,18 +1258,39 @@ fn evaluate_pressure_with_metrics(
     // PSI describes the whole host. A roomy disk (or a failed capacity
     // probe) cannot disprove a fresh stall. Preserve a more specific
     // critical disk or memory reason when both rules reject the worker.
-    let (state, confidence, reason_code, mut policy_rule) = match io_psi_full_avg60 {
+    let (verdict, source) = match io_psi_full_avg60 {
         Some(pct) if telemetry_fresh && pct >= CRITICAL_IO_PSI_FULL_AVG60 => worse_verdict(
             verdict,
             (
-                PressureState::Critical,
-                PressureConfidence::High,
-                "io_stall_critical".to_string(),
-                format!("io_psi_full_avg60={pct:.2} >= {CRITICAL_IO_PSI_FULL_AVG60}"),
+                (
+                    PressureState::Critical,
+                    PressureConfidence::High,
+                    "io_stall_critical".to_string(),
+                    format!("io_psi_full_avg60={pct:.2} >= {CRITICAL_IO_PSI_FULL_AVG60}"),
+                ),
+                None,
             ),
         ),
         _ => verdict,
     };
+
+    let (state, confidence, reason_code, mut policy_rule) = verdict;
+    // Host-wide memory and IO signals do not implicate any particular disk.
+    let trigger = match reason_code.as_str() {
+        "disk_free_below_critical_gb"
+        | "disk_ratio_below_critical"
+        | "disk_io_saturated_with_low_headroom"
+        | "disk_free_below_warning_gb"
+        | "disk_ratio_below_warning"
+        | "disk_critical_without_fresh_telemetry"
+        | "disk_warning_without_telemetry"
+        | "tmp_free_below_floor"
+        | "tmp_ratio_below_warning" => source,
+        _ => None,
+    };
+    if let Some(mount) = trigger {
+        policy_rule.push_str(&format!(", mount={mount}"));
+    }
 
     // Explain why a low percentage did not zero this worker. The existing
     // status and capabilities surfaces already carry this rule, so operators
@@ -1250,12 +1310,18 @@ fn evaluate_pressure_with_metrics(
             .measured_build_disk_gb()
             .map_or((None, None), |(free, total)| (Some(free), Some(total)));
     }
+    let build_mount = build_disk_free_gb.and_then(|_| capabilities.build_disk_mount());
 
     PressureAssessment {
         state,
         confidence,
         reason_code,
         policy_rule,
+        pressure_mounts_v1: rch_common::types::PressureMounts {
+            tightest: tightest.cloned().map(Box::new),
+            build: build_mount.cloned().map(Box::new),
+            trigger: trigger.cloned().map(Box::new),
+        },
         disk_free_gb,
         disk_total_gb,
         disk_free_ratio,
@@ -1330,14 +1396,16 @@ fn classify_tmp_mount(
 }
 
 /// The more severe of two verdicts; on a tie the first (build disk) is kept.
-fn worse_verdict(first: Verdict, second: Verdict) -> Verdict {
+fn worse_verdict<T>(first: (Verdict, T), second: (Verdict, T)) -> (Verdict, T) {
     let rank = |state: &PressureState| match state {
         PressureState::Healthy => 0,
         PressureState::TelemetryGap => 1,
         PressureState::Warning => 2,
         PressureState::Critical => 3,
     };
-    if rank(&second.0) > rank(&first.0) {
+    let ((first_state, ..), _) = &first;
+    let ((second_state, ..), _) = &second;
+    if rank(second_state) > rank(first_state) {
         second
     } else {
         first
@@ -2051,6 +2119,64 @@ mod tests {
         assert_eq!(pressure.state, PressureState::Critical);
         assert_eq!(pressure.reason_code, "tmp_free_below_floor");
         assert_eq!(pressure.capacity_free_gb(), Some(1700.0));
+    }
+
+    #[test]
+    fn disk_mount_verdict_follows_the_winning_rule_independently_of_capacity() {
+        let config = DiskPressurePolicyConfig::default();
+        let mut caps = caps_with_build_disk((136.0, 387.0), Some((136.0, 387.0)));
+        caps.tmp_disk_free_gb = Some(1.0);
+        caps.tmp_disk_total_gb = Some(2.0);
+        caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/scratch/rch".into(),
+            free_gb: Some(50.0),
+            total_gb: Some(100.0),
+        });
+        let legacy = evaluate_pressure_policy(&caps, None, &config);
+        assert!(legacy.pressure_mounts_v1.is_empty());
+        caps.disk_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "projects": {"mount_point":"/data","fs_type":"ext4"},
+            "tmp": {"mount_point":"/tmp","fs_type":"tmpfs"},
+            "staging": {"mount_point":"/scratch","fs_type":"xfs"}
+        }))
+        .unwrap();
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(pressure.state, legacy.state);
+        assert_eq!(pressure.reason_code, legacy.reason_code);
+        assert_eq!(pressure.capacity_free_gb(), Some(50.0));
+        assert!(pressure.critical_reason().contains("tmpfs"));
+        let mounts = &pressure.pressure_mounts_v1;
+        assert_eq!(mounts.tightest, caps.disk_mounts_v1.projects);
+        assert_eq!(mounts.build, caps.disk_mounts_v1.staging);
+        assert_eq!(mounts.trigger, caps.disk_mounts_v1.tmp);
+
+        caps.staging_disk.as_mut().unwrap().free_gb = Some(0.5);
+        // Both critical. The original tmp verdict still wins ties.
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(pressure.pressure_mounts_v1.trigger, caps.disk_mounts_v1.tmp);
+        caps.tmp_disk_free_gb = Some(2.0);
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(
+            pressure.pressure_mounts_v1.trigger,
+            caps.disk_mounts_v1.staging
+        );
+        assert!(pressure.policy_rule.contains("xfs"));
+
+        caps.staging_disk = None;
+        let telemetry = test_received_telemetry(10.0, 100.0, 1);
+        let pressure = evaluate_pressure_policy(&caps, Some(&telemetry), &config);
+        assert!(pressure.pressure_mounts_v1.trigger.is_none());
+        caps.disk_free_gb = Some(1.0);
+        caps.build_disk_free_gb = Some(1.0);
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert_eq!(
+            pressure.pressure_mounts_v1.trigger,
+            caps.disk_mounts_v1.projects
+        );
+        caps.disk_mounts_v1.projects.as_mut().unwrap().mount_point = "/bad\nname".into();
+        let pressure = evaluate_pressure_policy(&caps, None, &config);
+        assert!(pressure.pressure_mounts_v1.is_empty());
+        assert_eq!(pressure.state, PressureState::Critical);
     }
 
     #[test]

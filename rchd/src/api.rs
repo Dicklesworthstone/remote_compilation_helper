@@ -377,6 +377,11 @@ pub struct WorkerStatusInfo {
     pub pressure_reason_code: String,
     /// Policy rule provenance for pressure classification.
     pub pressure_policy_rule: String,
+    #[serde(
+        default,
+        skip_serializing_if = "rch_common::types::PressureMounts::is_empty"
+    )]
+    pub pressure_mounts_v1: rch_common::types::PressureMounts,
     /// Measured free disk (GB), if available.
     pub pressure_disk_free_gb: Option<f64>,
     /// Measured total disk (GB), if available.
@@ -7445,6 +7450,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             pressure_confidence: pressure.confidence.to_string(),
             pressure_reason_code: pressure.reason_code.clone(),
             pressure_policy_rule: pressure.policy_rule.clone(),
+            pressure_mounts_v1: pressure.pressure_mounts_v1.clone(),
             pressure_disk_free_gb: pressure.disk_free_gb,
             pressure_disk_total_gb: pressure.disk_total_gb,
             pressure_disk_free_ratio: pressure.disk_free_ratio,
@@ -7484,7 +7490,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             status,
             circuit_state,
             pressure.state,
-            &pressure.reason_code,
+            &pressure.reason_with_mount(),
             worker.disabled_reason().await.as_deref(),
         ) {
             issues.push(issue);
@@ -16590,6 +16596,7 @@ mod tests {
             pressure_confidence: "high".to_string(),
             pressure_reason_code: "pressure_healthy".to_string(),
             pressure_policy_rule: "all_pressure_rules_within_threshold".to_string(),
+            pressure_mounts_v1: Default::default(),
             pressure_disk_free_gb: Some(42.0),
             pressure_disk_total_gb: Some(128.0),
             pressure_disk_free_ratio: Some(0.328),
@@ -22535,6 +22542,7 @@ mod tests {
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -22558,6 +22566,8 @@ mod tests {
         assert_eq!(worker.pressure_memory_pressure, Some(44.0));
         assert_eq!(worker.pressure_telemetry_age_secs, Some(8));
         assert!(worker.pressure_telemetry_fresh);
+        let wire = serde_json::to_value(worker).unwrap();
+        assert!(wire.get("pressure_mounts_v1").is_none());
     }
 
     #[tokio::test]
@@ -22587,6 +22597,11 @@ mod tests {
                 telemetry_age_secs: Some(7),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: serde_json::from_value(serde_json::json!({
+                    "tightest":{"mount_point":"/data","fs_type":"ext4"},
+                    "trigger":{"mount_point":"/data","fs_type":"ext4"}
+                }))
+                .unwrap(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -22600,6 +22615,18 @@ mod tests {
                 .any(|issue| issue.summary.contains("critical pressure state")),
             "status issues should include critical pressure signal"
         );
+        assert!(status.issues.iter().any(|issue| {
+            issue
+                .summary
+                .contains("disk_free_below_critical_gb on \"/data\" (ext4)")
+        }));
+        let wire = serde_json::to_value(&status.workers[0]).unwrap();
+        assert_eq!(wire["pressure_reason_code"], "disk_free_below_critical_gb");
+        assert_eq!(
+            wire["pressure_mounts_v1"]["trigger"]["mount_point"],
+            "/data"
+        );
+        assert_eq!(wire["pressure_mounts_v1"]["tightest"]["fs_type"], "ext4");
     }
 
     #[tokio::test]

@@ -700,6 +700,7 @@ fn disk_info_from_daemon(worker: Option<&WorkerStatusFromApi>) -> WorkerDiskInfo
             .then_some("daemon"),
         disk_pressure_state: worker.pressure_state.clone(),
         disk_pressure_reason: worker.pressure_reason_code.clone(),
+        pressure_mounts_v1: worker.pressure_mounts_v1.clone(),
         disk_pressure_source: worker.pressure_state.as_ref().map(|_| "daemon"),
     }
 }
@@ -720,8 +721,20 @@ fn disk_info_from_probe(
             .filter(|total| total.is_finite() && *total > 0.0)?;
         (free <= total).then_some(free / total)
     });
-    disk.build_disk_free_gb =
-        capabilities.and_then(|caps| valid_disk_free(caps.build_disk_free_gb));
+    disk.build_disk_free_gb = capabilities
+        .filter(|caps| caps.build_disk_free_gb.is_some())
+        .and_then(|caps| valid_disk_free(caps.build_disk_gb().0));
+    // Pressure and its cause are cached, but never attach a cached mount
+    // identity to a fresh or unavailable reading.
+    disk.pressure_mounts_v1.tightest = capabilities
+        .and_then(WorkerCapabilities::tightest_disk_mount)
+        .cloned()
+        .map(Box::new);
+    disk.pressure_mounts_v1.build = capabilities
+        .filter(|_| disk.build_disk_free_gb.is_some())
+        .and_then(WorkerCapabilities::build_disk_mount)
+        .cloned()
+        .map(Box::new);
     disk.disk_measurement_source = disk.disk_free_gb.map(|_| "probe");
     disk
 }
@@ -736,16 +749,26 @@ fn format_worker_disk(disk: &WorkerDiskInfo) -> String {
         |ratio| format!("{:.1}% free", ratio * 100.0),
     );
     let measurement_source = disk.disk_measurement_source.unwrap_or("unknown source");
+    let mounts = &disk.pressure_mounts_v1;
+    let location = |mount: Option<&rch_common::types::DiskMount>| {
+        mount.map_or_else(String::new, |mount| format!(" on {mount}"))
+    };
+    let measured = location(mounts.tightest.as_deref());
     // Slots are sized from the build disk (GH #78). Show it when it is not
     // the mount already printed, e.g. a small tmpfs /tmp is the tightest.
     let build = disk
         .build_disk_free_gb
         .filter(|build| {
-            disk.disk_free_gb
-                .is_none_or(|free| (build - free).abs() >= 0.05)
+            (mounts.build.is_some() && mounts.build != mounts.tightest)
+                || disk
+                    .disk_free_gb
+                    .is_none_or(|free| (build - free).abs() >= 0.05)
         })
         .map_or_else(String::new, |build| {
-            format!("; build disk: {build:.1} GiB free")
+            format!(
+                "; build disk: {build:.1} GiB free{}",
+                location(mounts.build.as_deref())
+            )
         });
     let pressure = match disk.disk_pressure_state.as_deref() {
         Some("warning") => "WARNING",
@@ -756,8 +779,9 @@ fn format_worker_disk(disk: &WorkerDiskInfo) -> String {
     let pressure_source = disk
         .disk_pressure_source
         .map_or_else(String::new, |source| format!(" (cached {source})"));
+    let trigger = location(mounts.trigger.as_deref());
     format!(
-        "Disk: {free} ({ratio}, {measurement_source}){build}; pressure: {pressure}{pressure_source}"
+        "Disk: {free}{measured} ({ratio}, {measurement_source}){build}; pressure: {pressure}{trigger}{pressure_source}"
     )
 }
 
@@ -3589,6 +3613,60 @@ mod probe_summary_tests {
     }
 
     #[test]
+    fn disk_mount_probe_does_not_relabel_fresh_data_with_a_cached_mount() {
+        let mut status = make_daemon_status();
+        let worker = &mut status.workers[0];
+        worker.pressure_state = Some("critical".into());
+        worker.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "tightest":{"mount_point":"/old"},
+            "build":{"mount_point":"/old"},
+            "trigger":{"mount_point":"/tmp","fs_type":"tmpfs"}
+        }))
+        .unwrap();
+        let caps = serde_json::from_value(serde_json::json!({
+            "disk_free_gb":4.0, "disk_total_gb":32.0,
+            "tmp_disk_free_gb":4.0, "tmp_disk_total_gb":32.0,
+            "build_disk_free_gb":4.0, "build_disk_total_gb":16.0,
+            "disk_mounts_v1":{"tmp":{"mount_point":"/tmp","fs_type":"tmpfs"},
+                              "projects":{"mount_point":"/data","fs_type":"xfs"}}
+        }))
+        .unwrap();
+        let fresh = disk_info_from_probe(Some(&caps), Some(worker));
+        let text = format_worker_disk(&fresh);
+        assert!(text.contains("4.0 GiB free on \"/tmp\" (tmpfs)"), "{text}");
+        assert!(text.contains("build disk: 4.0 GiB free on \"/data\" (xfs)"));
+        assert!(text.contains("CRITICAL on \"/tmp\" (tmpfs) (cached daemon)"));
+        assert!(!text.contains("/old"));
+        let mut staged = caps;
+        staged.staging_disk = Some(rch_common::types::StagingDiskProbe {
+            root: "/scratch/rch".into(),
+            free_gb: Some(3.0),
+            total_gb: Some(16.0),
+        });
+        staged.disk_mounts_v1.staging = Some(Box::new(rch_common::types::DiskMount {
+            mount_point: "/scratch".into(),
+            fs_type: None,
+        }));
+        let fresh = disk_info_from_probe(Some(&staged), Some(worker));
+        assert_eq!(fresh.build_disk_free_gb, Some(3.0));
+        assert_eq!(
+            fresh.pressure_mounts_v1.build,
+            staged.disk_mounts_v1.staging
+        );
+        staged.staging_disk.as_mut().unwrap().free_gb = None;
+        let missing = disk_info_from_probe(Some(&staged), Some(worker));
+        assert!(missing.build_disk_free_gb.is_none());
+        assert!(missing.pressure_mounts_v1.build.is_none());
+        let failed = disk_info_from_probe(None, Some(worker));
+        assert!(failed.pressure_mounts_v1.tightest.is_none());
+        assert!(failed.pressure_mounts_v1.build.is_none());
+        assert_eq!(
+            failed.pressure_mounts_v1.trigger,
+            worker.pressure_mounts_v1.trigger
+        );
+    }
+
+    #[test]
     fn disk_visibility_shows_the_build_disk_when_tmpfs_is_the_tightest_mount() {
         // GH #78: the slot count comes from the build disk, so show it when
         // the tightest mount printed first is a different filesystem.
@@ -3700,6 +3778,10 @@ mod probe_summary_tests {
 
         let mut status = make_daemon_status();
         status.workers[0].pressure_state = Some("warning".to_string());
+        status.workers[0].pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "trigger":{"mount_point":"/tmp","fs_type":"tmpfs"}
+        }))
+        .unwrap();
         for free in [Some(25.0), Some(0.0), None] {
             let known = free.is_some();
             status.workers[0].pressure_disk_free_gb = free;
@@ -3757,6 +3839,9 @@ mod probe_summary_tests {
                         );
                         assert_eq!(worker["disk_pressure_state"], "warning");
                         assert_eq!(worker["disk_pressure_source"], "daemon");
+                        let cause = &worker["pressure_mounts_v1"]["trigger"];
+                        assert_eq!(cause["mount_point"], "/tmp");
+                        assert_eq!(cause["fs_type"], "tmpfs");
                         assert_eq!(
                             worker["disk_measurement_source"],
                             if collection == "workers" {
@@ -3766,6 +3851,7 @@ mod probe_summary_tests {
                             }
                         );
                     } else {
+                        assert!(worker.get("pressure_mounts_v1").is_none());
                         for key in [
                             "disk_free_gb",
                             "disk_free_ratio",

@@ -3304,6 +3304,16 @@ shows fresh disk measurements alongside latency and labels any cached daemon
 pressure separately. JSON and TOON include numeric free GiB and free ratios;
 unavailable measurements remain `null` (displayed as `unknown` in text).
 
+When a probe reports mount names, `rch status --workers` and `rch workers list`
+label the free-space reading and the cause of disk pressure separately. For
+example, a small `/tmp` can fall below its safety floor while `/data` has the
+lowest free percentage. In that case `rch doctor` suggests inspecting `/tmp`.
+The optional `pressure_mounts_v1` object records `tightest` for the percentage,
+`build` for capacity and `trigger` for the pressure decision. Worker capabilities
+report `disk_mounts_v1` for the project, temporary and staging samples.
+Each known mount has a `mount_point` and, where available, `fs_type`. Older
+workers omit these details. The labels do not affect admission or slot limits.
+
 ### Worker Config Example
 
 ```toml

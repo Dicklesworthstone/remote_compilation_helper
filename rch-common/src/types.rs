@@ -1953,6 +1953,21 @@ impl WorkerCapabilities {
         })
     }
 
+    /// Name the filesystem behind `build_disk_gb`, including staging when it
+    /// has less free space. Equal free bytes keep the project measurement.
+    pub fn build_disk_mount(&self) -> Option<&DiskMount> {
+        let free = self.build_disk_gb().0?;
+        if self.build_disk_free_gb.is_none() {
+            return self.tightest_disk_mount();
+        }
+        let mount = if Some(free) == self.build_disk_free_gb {
+            self.disk_mounts_v1.projects.as_deref()
+        } else {
+            self.disk_mounts_v1.staging.as_deref()
+        };
+        mount.filter(|m| m.is_valid())
+    }
+
     /// Match the worker's lowest-ratio choice. Equal readings keep the
     /// project sample, which precedes the temporary filesystem in the probe.
     pub fn tightest_disk_mount(&self) -> Option<&DiskMount> {
@@ -9204,6 +9219,42 @@ retry_max = 2
             total_gb: Some(100.0),
         });
         assert_eq!(caps.measured_build_disk_gb(), None);
+    }
+
+    #[test]
+    fn disk_mount_wire_preserves_legacy_and_tied_readings() {
+        let mut caps: WorkerCapabilities = serde_json::from_str(
+            r#"{"disk_free_gb":4,"disk_total_gb":16,"build_disk_free_gb":4,"build_disk_total_gb":16,"tmp_disk_free_gb":4,"tmp_disk_total_gb":16}"#,
+        )
+        .unwrap();
+        assert!(caps.tightest_disk_mount().is_none());
+        let legacy = serde_json::to_value(&caps).unwrap();
+        assert!(legacy.get("disk_mounts_v1").is_none());
+        caps.disk_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "projects":{"mount_point":"/projects"},
+            "tmp":{"mount_point":"/tmp","fs_type":"tmpfs"}
+        }))
+        .unwrap();
+        let value = serde_json::to_value(&caps).unwrap();
+        assert_eq!(
+            value["disk_mounts_v1"]["projects"]["mount_point"],
+            "/projects"
+        );
+        let mut parsed: WorkerCapabilities = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.disk_mounts_v1, caps.disk_mounts_v1);
+        assert_eq!(
+            parsed.tightest_disk_mount(),
+            caps.disk_mounts_v1.projects.as_deref()
+        );
+        parsed.disk_mounts_v1.projects = None;
+        assert!(parsed.tightest_disk_mount().is_none());
+        parsed.build_disk_free_gb = Some(8.0);
+        assert_eq!(
+            parsed.tightest_disk_mount(),
+            caps.disk_mounts_v1.tmp.as_deref()
+        );
+        parsed.disk_free_gb = Some(3.0);
+        assert!(parsed.tightest_disk_mount().is_none());
     }
 
     #[test]

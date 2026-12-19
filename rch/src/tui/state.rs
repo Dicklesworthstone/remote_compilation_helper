@@ -80,6 +80,11 @@ pub struct WorkerDetailInfo {
     pub pressure_state: Option<String>,
     pub pressure_confidence: Option<String>,
     pub pressure_reason_code: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "rch_common::types::PressureMounts::is_empty"
+    )]
+    pub pressure_mounts_v1: rch_common::types::PressureMounts,
     pub pressure_disk_free_gb: Option<f64>,
     pub pressure_disk_total_gb: Option<f64>,
     pub pressure_disk_free_ratio: Option<f64>,

@@ -823,6 +823,9 @@ fn render_pressure_details_to<W: Write>(
             .map(|r| format!(" ({:.0}%)", r * 100.0))
             .unwrap_or_default();
         write!(out, " — {:.1}/{:.1} GB free{}", free, total, ratio)?;
+        if let Some(mount) = &worker.pressure_mounts_v1.tightest {
+            write!(out, " on {mount}")?;
+        }
     }
     writeln!(out)?;
 
@@ -830,12 +833,16 @@ fn render_pressure_details_to<W: Write>(
     if let Some(ref reason_code) = worker.pressure_reason_code
         && !reason_code.is_empty()
     {
-        writeln!(
+        write!(
             out,
             "      {} {}",
             style.muted("reason:"),
             style.muted(reason_code)
         )?;
+        if let Some(mount) = &worker.pressure_mounts_v1.trigger {
+            write!(out, " on {mount}")?;
+        }
+        writeln!(out)?;
     }
 
     Ok(())
@@ -1448,6 +1455,7 @@ mod tests {
                     pressure_confidence: None,
                     pressure_reason_code: None,
                     pressure_policy_rule: None,
+                    pressure_mounts_v1: Default::default(),
                     pressure_disk_free_gb: None,
                     pressure_disk_total_gb: None,
                     pressure_disk_free_ratio: None,
@@ -1480,6 +1488,7 @@ mod tests {
                     pressure_confidence: None,
                     pressure_reason_code: None,
                     pressure_policy_rule: None,
+                    pressure_mounts_v1: Default::default(),
                     pressure_disk_free_gb: None,
                     pressure_disk_total_gb: None,
                     pressure_disk_free_ratio: None,
@@ -1731,6 +1740,32 @@ mod tests {
             assert!(output.contains("3 total, 67% command success rate"));
             assert!(!output.contains("lifetime"));
         }
+    }
+
+    #[test]
+    fn disk_mount_status_labels_capacity_and_pressure_separately() {
+        let mut status = sample_status();
+        let worker = &mut status.workers[0];
+        worker.pressure_state = Some("critical".into());
+        worker.pressure_reason_code = Some("tmp_free_below_floor".into());
+        worker.pressure_disk_free_gb = Some(136.0);
+        worker.pressure_disk_total_gb = Some(387.0);
+        worker.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "tightest":{"mount_point":"/data","fs_type":"ext4"},
+            "trigger":{"mount_point":"/tmp","fs_type":"tmpfs"}
+        }))
+        .unwrap();
+        let mut buf = Vec::new();
+        render_pressure_details_to(&mut buf, worker, &Theme::new(false, true, false)).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains("136.0/387.0 GB free on \"/data\" (ext4)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tmp_free_below_floor on \"/tmp\" (tmpfs)"),
+            "{text}"
+        );
     }
 
     #[test]

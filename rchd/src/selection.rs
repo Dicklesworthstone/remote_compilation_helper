@@ -2301,7 +2301,7 @@ impl WorkerSelector {
                 push_reason_code(&mut reason_codes, "pressure.critical");
                 (
                     WorkerSelectionDiagnosticDecision::Deny,
-                    format!("critical pressure: {}", pressure.reason_code),
+                    pressure.critical_reason(),
                 )
             } else if total_slots < request.estimated_cores {
                 push_reason_code(&mut reason_codes, "slots.request_exceeds_capacity");
@@ -2393,7 +2393,11 @@ impl WorkerSelector {
                 {
                     let free_gb = capabilities.build_disk_gb().0.unwrap_or(0.0);
                     push_reason_code(&mut reason_codes, "preflight.low_disk");
-                    soft_reason = Some(format!("low disk {:.1} GB < {:.1} GB", free_gb, min_disk));
+                    let mut reason = format!("low disk {free_gb:.1} GB < {min_disk:.1} GB");
+                    if let Some(mount) = capabilities.build_disk_mount() {
+                        reason.push_str(&format!(" on {mount}"));
+                    }
+                    soft_reason = Some(reason);
                 }
 
                 // Mirror get_eligible_workers: when an admission gate is wired
@@ -2457,7 +2461,7 @@ impl WorkerSelector {
                             if pressure.state == PressureState::Critical {
                                 Some((
                                     WorkerSelectionDiagnosticDecision::Deny,
-                                    format!("critical pressure: {}", pressure.reason_code),
+                                    pressure.critical_reason(),
                                     "pressure.critical",
                                 ))
                             } else {
@@ -2468,7 +2472,7 @@ impl WorkerSelector {
                 } else if pressure.state == PressureState::Critical {
                     Some((
                         WorkerSelectionDiagnosticDecision::Deny,
-                        format!("critical pressure: {}", pressure.reason_code),
+                        pressure.critical_reason(),
                         "pressure.critical",
                     ))
                 } else {
@@ -5928,6 +5932,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(0),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 0,
             })
             .await;
@@ -9747,6 +9752,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -11354,6 +11360,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(5),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -11502,6 +11509,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -13399,6 +13407,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(8),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;
@@ -13570,6 +13579,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 telemetry_age_secs: Some(600),
                 telemetry_fresh: false,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1_700_000_000_000,
             })
             .await;

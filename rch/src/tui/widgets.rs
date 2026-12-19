@@ -1099,26 +1099,37 @@ fn render_detail_modal(
                         lines.push(Line::from(format!("Health history: {spark}")));
                     }
                     if let Some(ref pstate) = detail.pressure_state {
-                        let disk =
-                            match (detail.pressure_disk_free_gb, detail.pressure_disk_total_gb) {
-                                (Some(free), Some(total)) => {
-                                    format!(" ({free:.1}/{total:.1} GB free)")
-                                }
-                                (Some(free), None) => format!(" ({free:.1} GB free)"),
-                                _ => String::new(),
-                            };
-                        let build_disk = match (
-                            detail.pressure_build_disk_free_gb,
-                            detail.pressure_build_disk_total_gb,
-                        ) {
-                            (Some(free), Some(total)) => {
-                                format!(" | build-disk: {free:.1}/{total:.1} GB")
-                            }
-                            _ => String::new(),
+                        let mounts = &detail.pressure_mounts_v1;
+                        let location = |mount: Option<&rch_common::types::DiskMount>| {
+                            mount.map_or_else(String::new, |mount| format!(" on {mount}"))
                         };
                         lines.push(Line::from(format!(
-                            "Disk pressure: {pstate}{disk}{build_disk}"
+                            "Disk pressure: {pstate}{}",
+                            location(mounts.trigger.as_deref())
                         )));
+                        for (label, free, total, mount) in [
+                            (
+                                "Lowest free ratio",
+                                detail.pressure_disk_free_gb,
+                                detail.pressure_disk_total_gb,
+                                mounts.tightest.as_deref(),
+                            ),
+                            (
+                                "Build disk",
+                                detail.pressure_build_disk_free_gb,
+                                detail.pressure_build_disk_total_gb,
+                                mounts.build.as_deref(),
+                            ),
+                        ] {
+                            if let Some(free) = free {
+                                let total =
+                                    total.map_or_else(String::new, |gb| format!("/{gb:.1}"));
+                                lines.push(Line::from(format!(
+                                    "{label}: {free:.1}{total} GB free{}",
+                                    location(mount)
+                                )));
+                            }
+                        }
                     }
                     if let Some(mem) = detail.pressure_memory_pressure {
                         lines.push(Line::from(format!("Memory pressure: {mem:.1}%")));
@@ -3210,6 +3221,24 @@ mod tests {
             "{worker_view}"
         );
         assert!(worker_view.contains("Speed score: 88.5"), "{worker_view}");
+
+        let detail = state.worker_details.get_mut("hz4").unwrap();
+        detail.pressure_state = Some("critical".into());
+        detail.pressure_build_disk_free_gb = Some(25.0);
+        detail.pressure_build_disk_total_gb = Some(50.0);
+        detail.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "trigger":{"mount_point":"/tmp","fs_type":"tmpfs"},
+            "tightest":{"mount_point":"/data"},
+            "build":{"mount_point":"/scratch"}
+        }))
+        .unwrap();
+        let view = render_to_string(90, 30, |f| render(f, &state));
+        assert!(
+            view.contains("Disk pressure: critical on \"/tmp\" (tmpfs)"),
+            "{view}"
+        );
+        assert!(view.contains("90.0/200.0 GB free on \"/data\""), "{view}");
+        assert!(view.contains("25.0/50.0 GB free on \"/scratch\""), "{view}");
 
         state.build_history.push_back(HistoricalBuild {
             id: "b-77".to_string(),

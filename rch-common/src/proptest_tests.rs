@@ -696,6 +696,7 @@ mod tests {
                             staging_disk: None,
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
+                            disk_mounts_v1: Default::default(),
                             projects_root_ok,
                             projects_root_topology: None,
                             projects_root_issue,

@@ -1843,6 +1843,7 @@ impl WorkerState {
         if !endpoint_changed && storage_changed {
             let mut capabilities = self.capabilities.write().await;
             capabilities.staging_disk = Self::unmeasured_capabilities(&new_config).staging_disk;
+            capabilities.disk_mounts_v1.staging = None;
             let mut pressure = self.pressure_assessment.write().await;
             *pressure = refresh_pressure_policy(
                 &capabilities,
@@ -2651,6 +2652,7 @@ impl WorkerState {
                         .map(|probe| probe.root.as_str())
                         != Some(root) =>
                 {
+                    capabilities.disk_mounts_v1.staging = None;
                     capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
                         root: root.to_owned(),
                         ..Default::default()
@@ -2659,7 +2661,10 @@ impl WorkerState {
                         "staging disk probe did not acknowledge configured root {root}"
                     ));
                 }
-                None => capabilities.staging_disk = None,
+                None => {
+                    capabilities.staging_disk = None;
+                    capabilities.disk_mounts_v1.staging = None;
+                }
                 _ => {}
             }
             let pressure_config = DiskPressurePolicyConfig::configured();
@@ -11941,6 +11946,7 @@ mod tests {
                 memory_pressure: Some(10.0),
                 telemetry_age_secs: Some(10),
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 telemetry_fresh: true,
                 evaluated_at_unix_ms: current_unix_ms(),
             })
@@ -11984,6 +11990,7 @@ mod tests {
                 memory_pressure: Some(10.0),
                 telemetry_age_secs: Some(10),
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 telemetry_fresh: true,
                 evaluated_at_unix_ms: current_unix_ms(),
             })

@@ -1386,6 +1386,7 @@ mod tests {
                 telemetry_age_secs: Some(5),
                 telemetry_fresh: true,
                 telemetry_received_at_unix_ms: None,
+                pressure_mounts_v1: Default::default(),
                 evaluated_at_unix_ms: 1000,
             })
             .await;

@@ -3155,10 +3155,10 @@ fn reliability_disk_pressure_diagnostics(
         .workers
         .iter()
         .map(|worker| {
-            let state = worker
-                .pressure_state
-                .as_deref()
-                .unwrap_or("telemetry_gap");
+            let state = worker.pressure_state.as_deref().unwrap_or("telemetry_gap");
+            let mounts = &worker.pressure_mounts_v1;
+            let trigger = mounts.trigger.as_deref().filter(|mount| mount.is_valid());
+            let tightest = mounts.tightest.as_deref().filter(|mount| mount.is_valid());
             let (severity, code, message) = match state {
                 "critical" => (
                     ReliabilitySeverity::Critical,
@@ -3166,7 +3166,7 @@ fn reliability_disk_pressure_diagnostics(
                     format!(
                         "Worker {} has critical disk pressure ({})",
                         worker.id,
-                        format_disk_free(worker.pressure_disk_free_gb)
+                        worker.pressure_disk_summary()
                     ),
                 ),
                 "warning" => (
@@ -3175,7 +3175,7 @@ fn reliability_disk_pressure_diagnostics(
                     format!(
                         "Worker {} has elevated disk pressure ({})",
                         worker.id,
-                        format_disk_free(worker.pressure_disk_free_gb)
+                        worker.pressure_disk_summary()
                     ),
                 ),
                 "healthy" => (
@@ -3184,7 +3184,7 @@ fn reliability_disk_pressure_diagnostics(
                     format!(
                         "Worker {} disk pressure is healthy ({})",
                         worker.id,
-                        format_disk_free(worker.pressure_disk_free_gb)
+                        worker.pressure_disk_summary()
                     ),
                 ),
                 _ => (
@@ -3219,6 +3219,12 @@ fn reliability_disk_pressure_diagnostics(
             push_opt_display(&mut details, worker.pressure_telemetry_age_secs);
             details.push_str(", telemetry_fresh=");
             push_opt_display(&mut details, worker.pressure_telemetry_fresh);
+            if let Some(mount) = tightest {
+                let _ = write!(details, ", measured_mount={mount}");
+            }
+            if let Some(mount) = trigger {
+                let _ = write!(details, ", pressure_mount={mount}");
+            }
 
             let mut diagnostic = ReliabilityDiagnostic::new(
                 ReliabilityCategory::DiskPressure,
@@ -3231,33 +3237,15 @@ fn reliability_disk_pressure_diagnostics(
             .with_details(details);
 
             if severity != ReliabilitySeverity::Pass {
-                // Shell-escape worker.user and worker.host: the remediation
-                // string is shown verbatim to agents (and frequently
-                // copy-pasted into a shell). A workers.toml entry like
-                // `host = "evil; rm -rf ~"` MUST NOT produce a runnable
-                // destructive command. Each component is escaped
-                // independently so the resulting `ssh user@host '...'`
-                // shape stays valid even when user / host contain shell
-                // metachars.
-                let user_q = shell_escape::escape(worker.user.clone().into());
-                let host_q = shell_escape::escape(worker.host.clone().into());
-                diagnostic = diagnostic.with_remediation(
-                    format!(
-                        "ssh {user_q}@{host_q} 'df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* 2>/dev/null'",
-                    ),
-                    "rch status --workers --json",
+                let command = worker.disk_inspection_command(
+                    "df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* 2>/dev/null",
                 );
+                diagnostic = diagnostic.with_remediation(command, "rch status --workers --json");
             }
 
             diagnostic
         })
         .collect()
-}
-
-fn format_disk_free(value: Option<f64>) -> String {
-    value
-        .map(|gb| format!("{gb:.1} GB free"))
-        .unwrap_or_else(|| "free space unknown".to_string())
 }
 
 /// t11: Append an `Option<f64>` to `buf` with the given precision, or
@@ -7716,6 +7704,36 @@ mod tests {
                 .iter()
                 .any(|d| d.severity == ReliabilitySeverity::Critical
                     && d.code == ReliabilityReasonCode::WorkerDiskPressureCritical)
+        );
+    }
+
+    #[test]
+    fn disk_mount_doctor_targets_the_cause_and_quotes_both_shells() {
+        let path = "/scratch/a 'quoted' $path";
+        let status = daemon_status(
+            1,
+            1,
+            json!([{
+                "id":"a", "host":"worker.example", "user":"ubuntu", "status":"ready",
+                "circuit_state":"closed", "used_slots":0, "total_slots":8, "speed_score":99.0,
+                "last_error":null, "pressure_state":"critical", "pressure_disk_free_gb":136.0,
+                "pressure_mounts_v1":{
+                    "trigger":{"mount_point":path, "fs_type":"tmpfs"},
+                    "tightest":{"mount_point":"/data","fs_type":"ext4"}
+                }
+            }]),
+        );
+        let diags = reliability_disk_pressure_diagnostics(Some(&status));
+        let diag = &diags[0];
+        assert!(diag.message.contains("tmpfs"));
+        assert!(diag.message.contains("\"/data\" (ext4) with 136.0 GB free"));
+        let local = shell_words::split(diag.remediation_command.as_deref().unwrap()).unwrap();
+        assert_eq!(local.len(), 3);
+        assert_eq!(local[1], "ubuntu@worker.example");
+        let remote = shell_words::split(&local[2]).unwrap();
+        assert_eq!(
+            remote,
+            ["df", "-h", path, "&&", "du", "-x", "-h", "-d", "1", path]
         );
     }
 

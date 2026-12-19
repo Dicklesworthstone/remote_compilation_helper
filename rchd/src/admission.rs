@@ -558,7 +558,10 @@ impl AdmissionGate {
         {
             let verdict = AdmissionVerdict::Reject {
                 reason_code: "admission_disk_floor".to_string(),
-                reason: format!("free disk {free_gb:.1}GB <= configured floor {floor_gb:.1}GB"),
+                reason: format!(
+                    "free disk {free_gb:.1}GB <= configured floor {floor_gb:.1}GB{}",
+                    pressure.capacity_location()
+                ),
             };
             self.record_rejection(worker_id).await;
             self.cache_verdict(worker_id, &verdict).await;
@@ -583,10 +586,11 @@ impl AdmissionGate {
             let verdict = AdmissionVerdict::Reject {
                 reason_code: "admission_insufficient_headroom".to_string(),
                 reason: format!(
-                    "headroom score {:.2} < min {:.2} (free={:.1}GB)",
+                    "headroom score {:.2} < min {:.2} (free={:.1}GB{})",
                     h_score,
                     self.config.min_headroom_score,
-                    disk_free_gb.unwrap_or(0.0)
+                    disk_free_gb.unwrap_or(0.0),
+                    pressure.capacity_location()
                 ),
             };
             self.record_rejection(worker_id).await;
@@ -1407,6 +1411,7 @@ mod tests {
             telemetry_age_secs: Some(5),
             telemetry_fresh: true,
             telemetry_received_at_unix_ms: None,
+            pressure_mounts_v1: Default::default(),
             evaluated_at_unix_ms: 1000,
         }
     }
@@ -1489,6 +1494,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disk_mount_admission_reject_names_tmpfs_without_changing_the_reason_code() {
+        let _guard = test_guard!();
+        let gate = make_gate(Arc::new(BuildHistory::new(10)));
+        let caps = serde_json::from_value(serde_json::json!({
+            "disk_free_gb": 1.0, "disk_total_gb": 16.0,
+            "tmp_disk_free_gb": 1.0, "tmp_disk_total_gb": 16.0,
+            "build_disk_free_gb": 500.0, "build_disk_total_gb": 1000.0,
+            "disk_mounts_v1": {"tmp": {"mount_point": "/tmp", "fs_type": "tmpfs"}}
+        }))
+        .unwrap();
+        let assessment =
+            crate::disk_pressure::evaluate_pressure_policy(&caps, None, &Default::default());
+        let worker = make_worker("w1", assessment).await;
+        let verdict = gate.evaluate(&worker, "w1", "proj-a").await;
+        let AdmissionVerdict::Reject {
+            reason_code,
+            reason,
+        } = verdict
+        else {
+            panic!("full tmpfs must still reject admission");
+        };
+        assert_eq!(reason_code, "admission_critical_pressure");
+        assert!(reason.contains("\"/tmp\" (tmpfs)"), "{reason}");
+    }
+
+    #[tokio::test]
     async fn disk_floor_and_headroom_read_the_build_disk_not_a_small_tmpfs() {
         let _guard = test_guard!();
         // GH #78: /tmp tmpfs 13.9/15.5 GB is the tightest mount; the build
@@ -1514,12 +1545,23 @@ mod tests {
         let gate = make_gate_with_config(Arc::new(BuildHistory::new(10)), config);
         assessment.disk_free_gb = Some(15.0);
         assessment.build_disk_free_gb = Some(12.0);
+        assessment.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "tightest":{"mount_point":"/tmp","fs_type":"tmpfs"},
+            "build":{"mount_point":"/data","fs_type":"ext4"}
+        }))
+        .unwrap();
         let worker = make_worker("w2", assessment).await;
         let verdict = gate.evaluate(&worker, "w2", "proj-a").await;
-        let AdmissionVerdict::Reject { reason_code, .. } = &verdict else {
+        let AdmissionVerdict::Reject {
+            reason_code,
+            reason,
+        } = &verdict
+        else {
             unreachable!("build disk below the floor must reject: {verdict:?}");
         };
         assert_eq!(reason_code, "admission_disk_floor");
+        assert!(reason.contains("\"/data\" (ext4)"), "{reason}");
+        assert!(!reason.contains("/tmp"), "{reason}");
     }
 
     #[tokio::test]

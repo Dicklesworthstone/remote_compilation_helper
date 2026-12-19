@@ -114,6 +114,11 @@ pub struct WorkerStatusFromApi {
     /// Policy rule provenance for pressure classification.
     #[serde(default)]
     pub pressure_policy_rule: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "rch_common::types::PressureMounts::is_empty"
+    )]
+    pub pressure_mounts_v1: rch_common::types::PressureMounts,
     /// Measured free disk (GB), if available.
     #[serde(default)]
     pub pressure_disk_free_gb: Option<f64>,
@@ -149,6 +154,43 @@ pub struct WorkerStatusFromApi {
     /// Persistent administrative intent, independent of observed connectivity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
+}
+
+impl WorkerStatusFromApi {
+    /// The free-space number belongs to the lowest ratio, even when another
+    /// filesystem caused the refusal.
+    pub(crate) fn pressure_disk_summary(&self) -> String {
+        let free = self
+            .pressure_disk_free_gb
+            .map(|gb| format!("{gb:.1} GB free"))
+            .unwrap_or_else(|| "free space unknown".to_string());
+        let mounts = &self.pressure_mounts_v1;
+        let trigger = mounts.trigger.as_deref().filter(|mount| mount.is_valid());
+        let tightest = mounts.tightest.as_deref().filter(|mount| mount.is_valid());
+        match (trigger, tightest) {
+            (Some(cause), Some(measured)) if cause != measured => {
+                format!("on {cause}, lowest free ratio on {measured} with {free}")
+            }
+            (Some(cause), None) => format!("on {cause}"),
+            (_, Some(measured)) => format!("{free} on {measured}"),
+            _ => free,
+        }
+    }
+
+    pub(crate) fn disk_inspection_command(&self, fallback: &'static str) -> String {
+        // The user may paste this into a local shell. Quote the mount once
+        // for the remote shell, then the command and endpoint for the caller.
+        let user = shell_escape::escape(self.user.as_str().into());
+        let host = shell_escape::escape(self.host.as_str().into());
+        let remote = match self.pressure_mounts_v1.trigger.as_deref() {
+            Some(mount) if mount.is_valid() => {
+                let path = shell_escape::unix::escape(mount.mount_point.as_str().into());
+                shell_escape::escape(format!("df -h {path} && du -x -h -d 1 {path}").into())
+            }
+            _ => shell_escape::escape(fallback.into()),
+        };
+        format!("ssh {user}@{host} {remote}")
+    }
 }
 
 /// Worker capabilities information from API.
@@ -744,36 +786,29 @@ fn generate_worker_remediations_at(
         if let Some(ref pressure) = w.pressure_state {
             match pressure.as_str() {
                 "critical" => {
-                    let disk_info = w
-                        .pressure_disk_free_gb
-                        .map(|gb| format!(" ({:.1} GB free)", gb))
-                        .unwrap_or_default();
                     hints.push(RemediationHint {
                         reason_code: "pressure_critical".into(),
                         severity: "critical".into(),
                         message: format!(
-                            "Worker {} under critical storage pressure{}",
-                            w.id, disk_info
+                            "Worker {} under critical storage pressure ({})",
+                            w.id, w.pressure_disk_summary()
                         ),
-                        suggested_action: format!(
-                            "ssh {}@{} 'df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* /data/projects/*/.rch-target-* /data/projects/*/target* 2>/dev/null'",
-                            w.user, w.host
+                        suggested_action: w.disk_inspection_command(
+                            "df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* /data/projects/*/.rch-target-* /data/projects/*/target* 2>/dev/null",
                         ),
                         worker_id: Some(w.id.clone()),
                     });
                 }
                 "warning" => {
-                    let disk_info = w
-                        .pressure_disk_free_gb
-                        .map(|gb| format!(" ({:.1} GB free)", gb))
-                        .unwrap_or_default();
                     hints.push(RemediationHint {
                         reason_code: "pressure_warning".into(),
                         severity: "warning".into(),
-                        message: format!("Worker {} storage pressure elevated{}", w.id, disk_info),
-                        suggested_action: format!(
-                            "ssh {}@{} 'df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* /data/projects/*/.rch-target-* 2>/dev/null'",
-                            w.user, w.host
+                        message: format!(
+                            "Worker {} storage pressure elevated ({})",
+                            w.id, w.pressure_disk_summary()
+                        ),
+                        suggested_action: w.disk_inspection_command(
+                            "df -h / /tmp && du -sh /tmp/rch-* /tmp/rch_target_* /data/projects/*/.rch-target-* 2>/dev/null",
                         ),
                         worker_id: Some(w.id.clone()),
                     });
@@ -2073,6 +2108,7 @@ mod tests {
             pressure_confidence: None,
             pressure_reason_code: None,
             pressure_policy_rule: None,
+            pressure_mounts_v1: Default::default(),
             pressure_disk_free_gb: None,
             pressure_disk_total_gb: None,
             pressure_disk_free_ratio: None,
@@ -2195,6 +2231,30 @@ mod tests {
             .collect();
         assert_eq!(half_open.len(), 1);
         assert_eq!(half_open[0].severity, "warning");
+    }
+
+    #[test]
+    fn disk_mount_remediation_targets_the_trigger_only_when_valid() {
+        let mut worker = make_worker("w3", "healthy", "closed");
+        worker.pressure_state = Some("warning".into());
+        worker.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "trigger":{"mount_point":"/scratch","fs_type":"xfs"}
+        }))
+        .unwrap();
+        let action = |worker| {
+            generate_worker_remediations(&[worker])
+                .into_iter()
+                .find(|hint| hint.reason_code == "pressure_warning")
+                .unwrap()
+        };
+        let hint = action(worker.clone());
+        assert!(hint.message.contains("\"/scratch\" (xfs)"));
+        assert!(hint.suggested_action.contains("df -h /scratch"));
+        let mount = worker.pressure_mounts_v1.trigger.as_mut().unwrap();
+        mount.mount_point = "/bad\nname".into();
+        let hint = action(worker);
+        assert!(!hint.message.contains("/bad"));
+        assert!(hint.suggested_action.contains("df -h / /tmp"));
     }
 
     #[test]
