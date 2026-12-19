@@ -18344,6 +18344,10 @@ mod tests {
         assert_eq!(ctx.pool.get(&id).await.unwrap().used_slots(), 1);
         assert_eq!(handle_worker_enable(&ctx, &id).await.status, "ok");
         assert!(!AdminDisableStore::load(&path).pinned_only("timing"));
+        // The pinned reservation superseded the last capacity sample, so new
+        // placement waits for a fresh probe (disk_headroom_stale), as on a
+        // live worker. Model that probe; enable is what this step checks.
+        set_test_build_disk(&ctx.pool, "timing", 100.0).await;
         let mut next = request.clone();
         next.project = "another".into();
         assert!(
