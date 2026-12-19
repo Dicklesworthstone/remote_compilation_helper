@@ -20,7 +20,7 @@ use super::types::{
 };
 
 const SUPPORTED_CONFIG_KEYS: &str = concat!(
-    "timeouts.scale, ",
+    "timeouts.scale, transfer.verify_artifacts, ",
     "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
     "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
@@ -1058,6 +1058,18 @@ pub(super) fn collect_value_sources(
     );
     push_value_source(
         &mut values,
+        config::VERIFY_ARTIFACTS_KEY,
+        config.transfer.verify_artifacts.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
+        "transfer.verify_max_size_bytes",
+        config.transfer.verify_max_size_bytes.to_string(),
+        sources,
+    );
+    push_value_source(
+        &mut values,
         "transfer.exclude_patterns",
         format!("{:?}", config.transfer.exclude_patterns),
         sources,
@@ -1620,6 +1632,10 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
             }
             config.transfer.compression_level = level;
         }
+        config::VERIFY_ARTIFACTS_KEY => {
+            config.transfer.verify_artifacts = parse_bool(value, key)?;
+            config::validate_artifact_verification(&config.transfer)?;
+        }
         "selection.weights.disk" => {
             let weight = parse_f64(value, key)?;
             if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
@@ -1956,6 +1972,10 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
         "transfer.compression_level" => {
             config.transfer.compression_level = defaults.transfer.compression_level;
             config.transfer.compression_level.to_string()
+        }
+        config::VERIFY_ARTIFACTS_KEY => {
+            config.transfer.verify_artifacts = defaults.transfer.verify_artifacts;
+            config.transfer.verify_artifacts.to_string()
         }
         "transfer.exclude_patterns" => {
             config.transfer.exclude_patterns = defaults.transfer.exclude_patterns;

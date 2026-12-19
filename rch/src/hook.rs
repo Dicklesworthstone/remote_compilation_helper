@@ -5498,6 +5498,14 @@ pub async fn run_exec(
 
     let mut config = match load_config() {
         Ok(cfg) => cfg,
+        // A request for verification must never silently turn into a local build.
+        Err(e) if crate::config::is_artifact_verification_error(&e) => exit_with_local_fallback(
+            &command,
+            &HookReporter::new(OutputVisibility::Summary),
+            &e.to_string(),
+            true,
+            RefusalSource::Configuration,
+        ),
         Err(e) => {
             warn!("Failed to load config: {}, running locally", e);
             let reporter = HookReporter::new(OutputVisibility::Summary);

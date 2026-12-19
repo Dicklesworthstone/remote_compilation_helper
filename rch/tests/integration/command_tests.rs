@@ -5,6 +5,59 @@ use rch_common::testing::normalize_toon_integral_floats;
 
 #[cfg(unix)]
 #[test]
+fn unsupported_artifact_verification_is_rejected_before_execution_and_can_be_disabled() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let config = home.path().join("config.toml");
+    let key = "transfer.verify_artifacts";
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CONFIG_DIR", home.path())
+            .env("RCH_SOCKET_PATH", home.path().join("absent.sock"))
+            .current_dir(home.path())
+            .args(["--no-self-healing", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+        output
+    };
+    let json = |output: std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"))
+    };
+    let original = "[transfer]\nverify_artifacts = true\nverify_max_size_bytes = 12\n";
+    std::fs::write(&config, original).unwrap();
+    let validation = json(run(&["config", "validate"], false));
+    assert_eq!(validation["data"]["valid"], false);
+    assert!(validation["data"]["errors"].to_string().contains(key));
+    run(&["config", "show"], false);
+    let refused = json(run(&["exec", "--job", "--", "touch", "ran"], false));
+    assert_eq!(refused["outcome"], "refused");
+    assert!(refused["fallback_reason"].to_string().contains(key));
+    assert!(!home.path().join("ran").exists());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+
+    run(&["config", "set", key, "false"], true);
+    let disabled = std::fs::read(&config).unwrap();
+    run(&["config", "set", key, "true"], false);
+    assert_eq!(std::fs::read(&config).unwrap(), disabled);
+    let effective = json(run(&["config", "show"], true));
+    assert_eq!(effective["data"]["transfer"]["verify_artifacts"], false);
+    assert_eq!(effective["data"]["transfer"]["verify_max_size_bytes"], 12);
+    assert_eq!(
+        json(run(&["config", "get", key], true))["data"]["value"],
+        "false"
+    );
+    run(&["config", "reset", key], true);
+}
+
+#[cfg(unix)]
+#[test]
 fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
     use std::os::unix::net::UnixListener;
 

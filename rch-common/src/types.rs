@@ -4058,18 +4058,12 @@ pub struct TransferConfig {
     /// Retry policy for transient network errors during transfer.
     #[serde(default)]
     pub retry: RetryConfig,
-    /// Verify artifact integrity using blake3 hashes after transfer (bd-377q).
-    ///
-    /// Not wired: no transfer path calls `artifact_verify`, so enabling this
-    /// has no effect. rsync already checks each transferred file against a
-    /// whole-file checksum, and recovery publication verifies delivered
-    /// outputs, which is why the extra pass was never connected.
+    /// Reserved for an additional job-bound artifact manifest check (bd-377q).
+    /// The client rejects `true`. Transport and publication checks run independently.
     #[serde(default)]
     pub verify_artifacts: bool,
-    /// Maximum file size (bytes) for artifact verification (bd-377q).
-    ///
-    /// Files larger than this limit are skipped during verification to avoid
-    /// excessive I/O. Defaults to 100MB.
+    /// Reserved size ceiling for the unsupported manifest check. This does
+    /// not limit transport checks or recovery publication validation.
     #[serde(default = "default_verify_max_size")]
     pub verify_max_size_bytes: u64,
 

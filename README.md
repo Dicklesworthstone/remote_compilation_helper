@@ -2954,6 +2954,9 @@ remote_base = "/data/tmp/rch"
 # high-latency workers: without it every SSH step pays a fresh handshake.
 # ssh_control_persist_secs = 60
 adaptive_compression = true
+# The extra BLAKE3 pass requires a manifest from the producing job.
+# RCH rejects true until workers supply one. The reserved verify_max_size_bytes
+# setting has no effect on rsync checks or recovery publication checks.
 verify_artifacts = false
 max_transfer_mb = 2048
 # Optional worker-private directories, relative to the Cargo target root.

@@ -4367,6 +4367,12 @@ impl RecoverySession {
         if self.recipe.phases[index].complete {
             return Ok(());
         }
+        // A legacy recipe may have opted in before the client rejected this
+        // setting. Changing today's config cannot verify that attempt.
+        crate::config::validate_artifact_verification(&self.recipe.transfer).context(
+            "cannot publish this attempt with transfer.verify_artifacts enabled. \
+             Start a new job with the setting disabled",
+        )?;
         self.verify_result_destination()?;
         // Keep the asynchronous, cancellable lock wait. The worker owns the
         // acquired descriptor until it stops, including on future cancellation.
@@ -6322,6 +6328,9 @@ async fn settle_already_released_source_grant(
 /// `EXIT_ARTIFACT_TRANSFER_FAILED`, release the worker source claim, and retain the staged
 /// outputs locally (`bd-7e3bt`).
 fn publication_failure_is_terminal_in_recovery(error: &anyhow::Error) -> bool {
+    if crate::config::is_artifact_verification_error(error) {
+        return true;
+    }
     if error.is::<publication_runtime::PublicationCancelled>() {
         return false;
     }
@@ -19239,6 +19248,27 @@ esac
                 pending_cancellation.then_some(true)
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn legacy_artifact_verification_request_preserves_destination_and_stage() {
+        let (_directory, _stage_owner, mut session) = publication_fixture();
+        let local = session.recipe.project_root.join("build");
+        let stage = session.stage(0).join("build");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(local.join("app"), b"previous").unwrap();
+        std::fs::write(stage.join("app"), b"unverified").unwrap();
+        session.recipe.transfer.verify_artifacts = true;
+        session.persist().unwrap();
+        let mut session = reload_publication(&session);
+        let error = session.publish("project").await.unwrap_err();
+        assert!(crate::config::is_artifact_verification_error(&error));
+        assert!(publication_failure_is_terminal_in_recovery(&error));
+        assert!(!session.recipe.phases[0].complete);
+        assert_eq!(std::fs::read(local.join("app")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(stage.join("app")).unwrap(), b"unverified");
     }
 
     #[cfg(unix)]

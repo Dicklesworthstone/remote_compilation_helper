@@ -585,12 +585,41 @@ fn load_config_uncached_from_paths(
         config = load_config_overlay(config, config_path)?;
     }
 
+    validate_effective_config(&config)?;
+    Ok(config)
+}
+
+/// Check the final overlay, including cache hits written by older clients.
+fn validate_effective_config(config: &RchConfig) -> Result<()> {
     rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
+    validate_artifact_verification(&config.transfer)?;
     config
         .transfer
         .validate_cargo_retrieval_exclude_dirs()
-        .map_err(anyhow::Error::msg)?;
-    Ok(config)
+        .map_err(anyhow::Error::msg)
+}
+
+pub(crate) const VERIFY_ARTIFACTS_KEY: &str = "transfer.verify_artifacts";
+
+#[cfg(all(any(unix, test), not(rch_hook_frontend)))]
+pub(crate) fn is_artifact_verification_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<ConfigError>(),
+        Some(ConfigError::InvalidValue { field, .. }) if field == VERIFY_ARTIFACTS_KEY
+    )
+}
+
+pub(crate) fn validate_artifact_verification(transfer: &TransferConfig) -> Result<(), ConfigError> {
+    if transfer.verify_artifacts {
+        return Err(ConfigError::InvalidValue {
+            field: VERIFY_ARTIFACTS_KEY.to_owned(),
+            reason: "true requires an unsupported job-bound manifest. \
+                     Set transfer.verify_artifacts = false or remove the setting"
+                .to_owned(),
+            suggestion: "Use the built-in transport and publication checks".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn file_may_mention_jobs(mut file: std::fs::File) -> bool {
@@ -749,11 +778,7 @@ pub fn load_config() -> Result<RchConfig> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
     {
-        rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
-        config
-            .transfer
-            .validate_cargo_retrieval_exclude_dirs()
-            .map_err(anyhow::Error::msg)?;
+        validate_effective_config(&config)?;
         rch_common::timing::install(config.timeouts.scale);
         return Ok(config);
     }
@@ -782,11 +807,7 @@ pub fn load_config() -> Result<RchConfig> {
 
     let mut config = apply_env_overrides(config);
     apply_timing_env_overrides(&mut config, None, None)?;
-    rch_common::job_rules::validate(&config.jobs).map_err(anyhow::Error::msg)?;
-    config
-        .transfer
-        .validate_cargo_retrieval_exclude_dirs()
-        .map_err(anyhow::Error::msg)?;
+    validate_effective_config(&config)?;
 
     // br-4zf3p: CLI overrides for self-healing have highest priority
     // (CLI > env > config > defaults). Recorded by main.rs at startup.
@@ -1568,6 +1589,9 @@ pub fn validate_rch_config_file(path: &Path) -> FileValidation {
     for (idx, pattern) in config.transfer.exclude_patterns.iter().enumerate() {
         validation.validate_rsync_pattern(&format!("transfer.exclude_patterns[{}]", idx), pattern);
     }
+    if let Err(error) = validate_artifact_verification(&config.transfer) {
+        validation.error(error.to_string());
+    }
     if let Err(error) = config.transfer.validate_cargo_retrieval_exclude_dirs() {
         validation.error(error);
     }
@@ -1882,6 +1906,8 @@ fn default_sources_map() -> ConfigSourceMap {
         "selection.disk_critical_ratio_cap_gb",
         "selection.weights.disk",
         "transfer.compression_level",
+        VERIFY_ARTIFACTS_KEY,
+        "transfer.verify_max_size_bytes",
         "transfer.exclude_patterns",
         "transfer.cargo_retrieval_exclude_dirs",
         "transfer.exclude_defaults_acknowledged",
@@ -3790,7 +3816,8 @@ pub fn validate_config(path: &Path) -> Result<()> {
         .with_context(|| format!("Failed to read config from {:?}", path))?;
 
     // Try parsing as RchConfig first
-    if toml::from_str::<RchConfig>(&contents).is_ok() {
+    if let Ok(config) = toml::from_str::<RchConfig>(&contents) {
+        validate_artifact_verification(&config.transfer)?;
         return Ok(());
     }
 
@@ -4686,6 +4713,31 @@ identity_file = "/tmp/id_ed25519"
         assert_eq!(rewritten.config.transfer.compression_level, 7);
         assert_eq!(
             rewritten.sources["transfer.cargo_retrieval_exclude_dirs"],
+            ConfigValueSource::ProjectConfig(project)
+        );
+    }
+
+    #[test]
+    fn artifact_verification_checks_the_effective_request_after_layering() {
+        let _guard = test_guard!();
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let user = dir.path().join("user.toml");
+        let project = dir.path().join("project.toml");
+        std::fs::write(&user, "[transfer]\nverify_artifacts = true\n").unwrap();
+        let error = load_config_uncached_from_paths(Some(&user), None).unwrap_err();
+        assert!(is_artifact_verification_error(&error));
+        assert!(is_artifact_verification_error(
+            &validate_config(&user).unwrap_err()
+        ));
+        std::fs::write(&project, "[transfer]\nverify_artifacts = false\n").unwrap();
+        let loaded =
+            load_config_with_sources_from_paths(Some(&user), Some(&project), None).unwrap();
+        assert!(!loaded.config.transfer.verify_artifacts);
+        assert_eq!(
+            loaded.sources[VERIFY_ARTIFACTS_KEY],
             ConfigValueSource::ProjectConfig(project)
         );
     }
