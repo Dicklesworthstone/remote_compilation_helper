@@ -8599,12 +8599,20 @@ confidence_threshold = 0.80
         let paths = super::resolved_source_paths();
         assert!(!paths.is_empty(), "must include at least the project path");
         let last = paths.last().unwrap();
-        let expected_project_path = std::env::current_dir()
-            .expect("current dir")
-            .join(".rch/config.toml");
+        // Since 13f22289 the project file is the nearest existing
+        // .rch/config.toml from cwd up to the git root (a force_local scratch
+        // clone keeps one at its root), else the cwd-qualified default.
+        let cwd = std::env::current_dir().expect("current dir");
+        let git_root = cwd.ancestors().find(|dir| dir.join(".git").exists());
+        let expected_project_path = cwd
+            .ancestors()
+            .take_while(|dir| git_root.is_some_and(|root| dir.starts_with(root)))
+            .map(|dir| dir.join(".rch/config.toml"))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| cwd.join(".rch/config.toml"));
         assert_eq!(
             last, &expected_project_path,
-            "project path should be cwd-qualified for cache isolation"
+            "project path should be the nearest project config, cwd-qualified for cache isolation"
         );
         assert!(
             last.ends_with(".rch/config.toml"),
