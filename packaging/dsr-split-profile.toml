@@ -96,7 +96,9 @@ for binary in rchd rch-wkr; do
   fi
   cp -p "$source" "$stage/$binary"
 done
-tar -czf "${DIST_DIR}/rch-${TAG}-${TARGET}.tar.gz" -C "$stage" rch rch-hook rchd rch-wkr
+# macOS tar stores extended attributes (cargo output carries com.apple.provenance,
+# and cp -p keeps it) as extra AppleDouble ._* members; GNU tar ignores this.
+COPYFILE_DISABLE=1 tar -czf "${DIST_DIR}/rch-${TAG}-${TARGET}.tar.gz" -C "$stage" rch rch-hook rchd rch-wkr
 """
 sha256_command = """
 set -eu

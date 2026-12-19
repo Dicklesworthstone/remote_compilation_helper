@@ -689,7 +689,11 @@ if [ "$pub" != "{pinned_key}" ]; then
     exit 1
 fi
 printf '%s|%s\n' "$(basename "$msg")" "$pub" >> "$RCH_TEST_ROOT/minisign-calls.txt"
-actual=$(sha256sum "$msg" | awk '{{print $1}}')
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$msg" | awk '{{print $1}}')
+else
+    actual=$(shasum -a 256 "$msg" | awk '{{print $1}}')
+fi
 expected=$(cat "$sig")
 if [ "$expected" != "VALID:$actual" ]; then
     echo "signature verification failed for $(basename "$msg")" >&2
