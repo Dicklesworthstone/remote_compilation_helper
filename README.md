@@ -1544,7 +1544,7 @@ rch --json exec --require-remote -- cargo check --locked |
   jq -e 'select(.outcome and .location) |
     {outcome, location, worker_id, remote_exit_code, payload_exit_code, error_code,
      acknowledged: .admission.terminal_acknowledged,
-     duration_ms, remote_attempts, classification_us,
+     duration_ms, remote_attempts, classification_us, selection_us,
      admission_ms, pipeline_ms, timing, transfer}'
 ```
 
@@ -1555,7 +1555,8 @@ in. The wrapper uses a monotonic clock. The following intervals overlap.
 |---|---|
 | `duration_ms` and `timing.total` | One sample from entry into `run_exec` to preparation of the terminal receipt. Includes earlier attempts. The caller still has to receive and parse the output. |
 | `classification_us` | Time to classify a recognized compilation, rounded up to at least one microsecond, as reported to the daemon. The millisecond value in `timing.classify` can be zero. An explicit `--job` skips classification. |
-| `admission_ms` | Time spent obtaining the final selection, including any wait for a daemon restart or a place in the queue during that admission. `timing.select` stays null when the daemon supplies no separate selector duration. |
+| `admission_ms` | Time spent obtaining the final selection, including any wait for a daemon restart or a place in the queue during that admission. |
+| `selection_us` | Time inside the daemon selector call that won the final reservation. Excludes earlier rounds, queue waits and recording ownership. `timing.select` is the same measurement in whole milliseconds. Older daemons omit `selection_us` and leave `timing.select` null. |
 | `pipeline_ms` | The final call to the remote pipeline, including preparation, execution and retrieval where applicable. This is the total in the timing record sent on ordinary worker release. |
 | `timing.sync_up`, `timing.exec`, `timing.sync_down` | The source transfer, worker command and artifact retrieval within that pipeline, in milliseconds. Declared job directories have separate collection records in `result_dirs`. |
 | `timing.cleanup` | Bookkeeping immediately after the pipeline returns, including release handling and recording the observed exit. Check `admission.terminal_acknowledged` separately for confirmation. |
@@ -1566,6 +1567,11 @@ the command starts. With two attempts, a wrapper total of 10,000 ms and a
 final pipeline of 2,000 ms, the remaining 8,000 ms include the earlier
 attempt and work outside both pipelines. Calling all of that time queueing
 would send you looking in the wrong place.
+
+To investigate repeated `Selected worker` messages in an exec log, group
+them by `local_wrapper_id` and compare `pipeline_attempt` and `build_id`.
+A change in the target pool before launch can require a second reservation
+on the same worker. The log records the requested cold budget in `cold_gib`.
 
 The final attempt's `transfer` reports `upload_bytes` and `upload_files`
 for source and `download_bytes` and `download_files` for artifacts **plus**

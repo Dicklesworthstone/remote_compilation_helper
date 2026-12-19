@@ -6272,6 +6272,11 @@ pub async fn run_exec(
         }
 
         info!(
+            local_wrapper_id = %wrapper_id,
+            build_id = remote_build_id,
+            pipeline_attempt = tried_workers.len() + 1,
+            admission_ms = admission_elapsed.as_millis() as u64,
+            selection_us = ?worker.selection_us,
             "Selected worker: {} at {}@{} ({} slots remaining after reservation, speed {:.1}){}",
             worker.id,
             worker.user,
@@ -6490,7 +6495,8 @@ pub async fn run_exec(
             admission_elapsed,
             remote_elapsed,
             cleanup_start.elapsed(),
-        );
+        )
+        .with_selection(worker.selection_us);
 
         if !retain_recovery_ownership
             && let Err(error) = result.as_ref()
@@ -6553,6 +6559,13 @@ pub async fn run_exec(
         {
             cold_disk_retried = true;
             durable_lease.ensure_released_for_retry()?;
+            info!(
+                local_wrapper_id = %wrapper_id,
+                build_id = remote_build_id,
+                worker = %worker.id,
+                cold_gib,
+                "Target pool changed before launch, requesting a new disk reservation"
+            );
             admission_start = Instant::now();
             reporter.verbose(&format!(
                 "[RCH] target pool changed on {}; requesting a cold disk reservation",

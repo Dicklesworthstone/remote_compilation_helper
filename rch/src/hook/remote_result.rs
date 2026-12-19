@@ -455,6 +455,9 @@ pub(super) struct ExecMeasurements {
     pipeline_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     classification_us: Option<u64>,
+    /// Only the final admitted worker can supply this observation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selection_us: Option<u64>,
 }
 
 impl ExecMeasurements {
@@ -479,8 +482,6 @@ impl ExecMeasurements {
             timing: timing.map(|mut phases| {
                 phases.classify = classification;
                 phases.cleanup = Some(cleanup);
-                // Admission includes queuing and sometimes daemon recovery.
-                // It cannot supply the selector-only measurement.
                 phases
             }),
             transfer,
@@ -488,7 +489,18 @@ impl ExecMeasurements {
             admission_ms: Some(u64::try_from(admission.as_millis()).unwrap_or(u64::MAX)),
             pipeline_ms: Some(u64::try_from(pipeline.as_millis()).unwrap_or(u64::MAX)),
             classification_us: classification.map(reported_classification_us),
+            selection_us: None,
         }
+    }
+
+    /// Keep the daemon's observation separate from the wrapper's admission
+    /// interval. A missing pipeline report cannot supply other phase timings.
+    pub(super) fn with_selection(mut self, selection_us: Option<u64>) -> Self {
+        self.selection_us = selection_us;
+        if let Some(timing) = &mut self.timing {
+            timing.select = selection_us.map(Duration::from_micros);
+        }
+        self
     }
 
     /// Sample once at the terminal branch, after bookkeeping and any retries.
@@ -1164,6 +1176,30 @@ mod source_sync_output_tests {
             serde_json::to_value(ExecMeasurements::duration_only(Some(0))).unwrap(),
             serde_json::json!({"duration_ms": 0})
         );
+    }
+
+    #[test]
+    fn winning_selector_round_is_independent_of_queue_and_pipeline_time() {
+        for (micros, millis) in [(None, None), (Some(0), Some(0)), (Some(2_543), Some(2))] {
+            let measurements = ExecMeasurements::remote(
+                Some(CommandTimingBreakdown::default()),
+                None,
+                2,
+                None,
+                Duration::from_secs(8),
+                Duration::from_millis(12),
+                Duration::ZERO,
+            )
+            .with_selection(micros)
+            .finish(Duration::from_secs(10));
+            let output = serde_json::to_value(measurements).unwrap();
+            assert_eq!(output.get("selection_us").is_some(), micros.is_some());
+            assert_eq!(output["selection_us"].as_u64(), micros);
+            assert_eq!(output["timing"]["select"].as_u64(), millis);
+            assert_eq!(output["admission_ms"], 8_000);
+            assert_eq!(output["pipeline_ms"], 12);
+            assert_eq!(output["remote_attempts"], 2);
+        }
     }
 
     #[test]

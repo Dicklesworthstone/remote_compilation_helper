@@ -1266,6 +1266,7 @@ mod tests {
             identity_file: "~/.ssh/id_rsa".to_string(),
             slots_available: 4,
             reserved_slots: None,
+            selection_us: None,
             speed_score: 1.5,
             declared_os: None,
             remote_base: None,

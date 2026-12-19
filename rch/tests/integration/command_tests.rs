@@ -4453,6 +4453,7 @@ impl FallbackDaemonServer {
                                     "identity_file": "/unused/identity",
                                     "slots_available": 4,
                                     "reserved_slots": 1,
+                                    "selection_us": 2543,
                                     "speed_score": 90.0,
                                 },
                                 "reason": "success",
@@ -4658,7 +4659,11 @@ impl FallbackGateRun {
         for phase in ["sync_up", "exec", "sync_down"] {
             assert_eq!(timing[phase], release[phase], "{phase}: {output}");
         }
-        assert!(timing["select"].is_null());
+        assert_eq!(output["selection_us"], 2_543);
+        assert_eq!(timing["select"], 2);
+        // The release describes only the remote pipeline. Selection already
+        // happened before the pipeline began.
+        assert!(release["select"].is_null());
         assert_eq!(timing["total"], output["duration_ms"]);
         let accounted = output["admission_ms"].as_u64().unwrap()
             + output["pipeline_ms"].as_u64().unwrap()

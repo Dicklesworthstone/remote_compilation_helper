@@ -314,6 +314,7 @@ async fn observe(
                     remote_base: config.remote_base.clone(),
                     slots_available,
                     reserved_slots: None,
+                    selection_us: None,
                     speed_score,
                     declared_os: rch_common::declared_os(&config.tags),
                     project_lane,

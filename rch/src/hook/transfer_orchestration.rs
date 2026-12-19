@@ -5718,6 +5718,7 @@ mod tests {
             remote_base: remote_base.map(str::to_owned),
             slots_available: 8,
             reserved_slots: Some(2),
+            selection_us: None,
             speed_score: 90.0,
             declared_os: Some("macos".into()),
             project_lane: 0,

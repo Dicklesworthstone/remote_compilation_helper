@@ -1063,6 +1063,11 @@ pub struct SelectedWorker {
     /// Previews and older daemon replies have no committed reservation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_slots: Option<u32>,
+    /// Daemon wall time in the selector round that won this reservation, in
+    /// microseconds. Excludes queuing, earlier rounds and durable admission.
+    /// Previews and daemons predating this measurement omit the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_us: Option<u64>,
     /// Worker's speed score (0-100).
     pub speed_score: f64,
     /// Operator-declared host OS (e.g. `windows`), if any. Propagated so the
@@ -6406,6 +6411,7 @@ retry_max = 2
                 identity_file: "~/.ssh/id_rsa".to_string(),
                 slots_available: 8,
                 reserved_slots: Some(2),
+                selection_us: None,
                 speed_score: 75.0,
                 declared_os: None,
                 remote_base: None,
@@ -6535,6 +6541,7 @@ retry_max = 2
                 identity_file: "/path/to/key".to_string(),
                 slots_available: 16,
                 reserved_slots: Some(3),
+                selection_us: Some(2_543),
                 speed_score: 90.5,
                 declared_os: None,
                 remote_base: None,
@@ -6555,6 +6562,7 @@ retry_max = 2
         assert_eq!(worker.host, "192.168.1.100");
         assert_eq!(worker.slots_available, 16);
         assert_eq!(worker.reserved_slots, Some(3));
+        assert_eq!(worker.selection_us, Some(2_543));
         assert_eq!(
             worker.disk_budget,
             BuildDiskBudget::cold_for_command("cargo test --workspace")
@@ -6574,12 +6582,10 @@ retry_max = 2
         }))
         .unwrap();
         assert_eq!(worker.reserved_slots, None);
-        assert!(
-            serde_json::to_value(worker)
-                .unwrap()
-                .get("reserved_slots")
-                .is_none()
-        );
+        assert_eq!(worker.selection_us, None);
+        let serialized = serde_json::to_value(worker).unwrap();
+        assert!(serialized.get("selection_us").is_none());
+        assert!(serialized.get("reserved_slots").is_none());
     }
 
     #[test]

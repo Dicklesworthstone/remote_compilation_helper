@@ -3396,6 +3396,7 @@ async fn handle_select_worker_dry_run_with_options(
                 remote_base: config.remote_base.clone(),
                 slots_available,
                 reserved_slots: None,
+                selection_us: None,
                 speed_score,
                 declared_os: rch_common::declared_os(&config.tags),
                 project_lane: 0,
@@ -3808,7 +3809,9 @@ async fn handle_select_worker_request_inner(
             let mut steered_off_hold = false;
 
             loop {
-                // Use the configured worker selector.
+                // Start anew for every retry and waiter promotion. Only the
+                // round that actually wins the reservation travels with it.
+                let selection_start = Instant::now();
                 let (result, candidates) = ctx
                     .worker_selector
                     .select_with_queue_candidates_and_convergence(
@@ -3819,6 +3822,8 @@ async fn handle_select_worker_request_inner(
                         convergence_scope,
                     )
                     .await;
+                let selection_us =
+                    u64::try_from(selection_start.elapsed().as_micros()).unwrap_or(u64::MAX);
                 *queue_candidates = candidates;
                 let selection_reason = result.reason;
                 let mut selection_diagnostics = result.diagnostics;
@@ -4084,6 +4089,7 @@ async fn handle_select_worker_request_inner(
                             remote_base: selected_endpoint.config.remote_base.clone(),
                             slots_available,
                             reserved_slots: Some(state.slots),
+                            selection_us: Some(selection_us),
                             speed_score,
                             declared_os,
                             project_lane: state.project_lane,
@@ -12207,6 +12213,7 @@ mod tests {
                 .expect("a released slot must promote the waiter");
             assert_eq!(selected.id.as_str(), "small-b");
             assert_eq!(selected.reserved_slots, Some(1));
+            assert!(selected.selection_us.is_some());
             assert_eq!(small_a.used_slots(), 2);
             assert_eq!(small_b.used_slots(), 3);
             assert_eq!(ctx.history.queue_depth(), 0);
@@ -12338,7 +12345,9 @@ mod tests {
             &format!("project=preview&{job}&cores_default=1&dry_run=1"),
         )
         .await;
-        assert_eq!(preview.worker.expect("fitted preview").id.as_str(), "small");
+        let preview_worker = preview.worker.expect("fitted preview");
+        assert_eq!(preview_worker.id.as_str(), "small");
+        assert_eq!(preview_worker.selection_us, None);
         assert_eq!(small.available_slots().await, 3);
 
         let admitted =
@@ -12348,6 +12357,7 @@ mod tests {
             .expect("defaulted job fits the pinned worker");
         assert_eq!(worker.id.as_str(), "small");
         assert_eq!(worker.reserved_slots, Some(3));
+        assert!(worker.selection_us.is_some());
         assert!(admitted.build_id.is_some());
         assert_eq!(small.available_slots().await, 0);
 
@@ -12369,6 +12379,7 @@ mod tests {
         let worker = queued.worker.expect("queued fitted job gets its worker");
         assert_eq!(worker.id.as_str(), "small");
         assert_eq!(worker.reserved_slots, Some(3));
+        assert!(worker.selection_us.is_some());
     }
 
     #[tokio::test]
@@ -24430,6 +24441,7 @@ mod tests {
             remote_base: None,
             slots_available: 2,
             reserved_slots: Some(2),
+            selection_us: None,
             speed_score: 50.0,
             declared_os: Some("linux".to_string()),
             project_lane: 0,
