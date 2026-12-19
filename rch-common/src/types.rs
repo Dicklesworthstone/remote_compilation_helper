@@ -1556,6 +1556,85 @@ pub struct BuildDiskReservation {
     pub floor_bytes: u64,
 }
 
+/// Mount reported by the same filesystem probe as a capacity reading.
+/// Diagnostic only. Neither location nor filesystem type authorizes placement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct DiskMount {
+    pub mount_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
+}
+
+impl DiskMount {
+    /// Do not pass ambiguous or terminal-controlling worker labels to operators.
+    pub fn is_valid(&self) -> bool {
+        let path = &self.mount_point;
+        path.starts_with('/')
+            && path.len() <= 4096
+            && !path.chars().any(char::is_control)
+            && !path.split('/').any(|part| matches!(part, "." | ".."))
+            && self.fs_type.as_deref().is_none_or(|name| {
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name.bytes().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'+')
+                    })
+            })
+    }
+}
+
+impl std::fmt::Display for DiskMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.is_valid() {
+            return f.write_str("unknown mount");
+        }
+        write!(f, "{:?}", self.mount_point)?;
+        if let Some(kind) = &self.fs_type {
+            write!(f, " ({kind})")?;
+        }
+        Ok(())
+    }
+}
+
+/// Locations of the three independent worker samples. An older probe can
+/// supply numbers without a mount name, or a mount without a filesystem type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct WorkerDiskMounts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Box<DiskMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmp: Option<Box<DiskMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<Box<DiskMount>>,
+}
+
+impl WorkerDiskMounts {
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_none() && self.tmp.is_none() && self.staging.is_none()
+    }
+}
+
+/// The lowest free ratio, capacity limit and pressure verdict can each
+/// refer to a different filesystem. Never infer one from another in a UI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct PressureMounts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tightest: Option<Box<DiskMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Box<DiskMount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Box<DiskMount>>,
+}
+
+impl PressureMounts {
+    pub fn is_empty(&self) -> bool {
+        self.tightest.is_none() && self.build.is_none() && self.trigger.is_none()
+    }
+}
+
 /// Runtime capabilities detected on a worker.
 ///
 /// These are probed during health checks and cached for routing decisions.
@@ -1699,6 +1778,9 @@ pub struct WorkerCapabilities {
     /// Total size in GB of the mount reported in `tmp_disk_free_gb`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmp_disk_total_gb: Option<f64>,
+    /// Optional v1 mount identity for the project, temporary and staging probes.
+    #[serde(default, skip_serializing_if = "WorkerDiskMounts::is_empty")]
+    pub disk_mounts_v1: WorkerDiskMounts,
     /// Worker-local path-topology preflight status.
     ///
     /// `Some(false)` indicates a hard preflight failure that should exclude this
@@ -1869,6 +1951,20 @@ impl WorkerCapabilities {
         } else {
             projects
         })
+    }
+
+    /// Match the worker's lowest-ratio choice. Equal readings keep the
+    /// project sample, which precedes the temporary filesystem in the probe.
+    pub fn tightest_disk_mount(&self) -> Option<&DiskMount> {
+        let pair = self.disk_free_gb.zip(self.disk_total_gb)?;
+        let mount = if Some(pair) == self.build_disk_free_gb.zip(self.build_disk_total_gb) {
+            self.disk_mounts_v1.projects.as_deref()
+        } else if Some(pair) == self.tmp_disk_free_gb.zip(self.tmp_disk_total_gb) {
+            self.disk_mounts_v1.tmp.as_deref()
+        } else {
+            None
+        };
+        mount.filter(|m| m.is_valid())
     }
 
     /// Check if the build disk is below the free-space threshold.

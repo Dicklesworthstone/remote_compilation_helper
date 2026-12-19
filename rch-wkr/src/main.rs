@@ -39,6 +39,7 @@ mod worker_cache;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use rch_common::types::{DiskMount, WorkerDiskMounts};
 use rch_common::{DEFAULT_ALIAS_PROJECT_ROOT, DEFAULT_CANONICAL_PROJECT_ROOT, WorkerCapabilities};
 use rch_common::{LogConfig, init_logging};
 use tracing::{info, warn};
@@ -1699,7 +1700,8 @@ async fn probe_capabilities(
         capabilities.load_avg_15 = Some(load15);
     }
     let (canonical_root, alias_root) = resolved_topology_roots();
-    let disk = probe_disk_space(&canonical_root, &alias_root);
+    let (disk, mounts) = probe_disk_space(&canonical_root, &alias_root);
+    capabilities.disk_mounts_v1 = mounts;
     if let Some((free_gb, total_gb)) = disk.tightest {
         capabilities.disk_free_gb = Some(free_gb);
         capabilities.disk_total_gb = Some(total_gb);
@@ -1713,7 +1715,8 @@ async fn probe_capabilities(
         capabilities.tmp_disk_total_gb = Some(total_gb);
     }
     if let Some(root) = staging_root {
-        let staging = probe_staging_disk(root);
+        let (staging, mount) = probe_staging_disk(root);
+        capabilities.disk_mounts_v1.staging = mount;
         if staging.measured_gb().is_none() {
             capabilities.probe_warnings.push(format!(
                 "staging disk capacity unavailable for {root}; check the directory, mounts and permissions"
@@ -3866,10 +3869,28 @@ fn probe_load_average() -> Option<(f64, f64, f64)> {
 /// size "how many concurrent builds fit?". Otherwise a nearly empty 16 GB
 /// tmpfs whose free ratio sits just below a roomy data disk's derates a worker
 /// with terabytes free to zero slots.
-fn probe_disk_space(canonical: &std::path::Path, alias: &std::path::Path) -> DiskSamples {
+fn probe_disk_space(
+    canonical: &std::path::Path,
+    alias: &std::path::Path,
+) -> (DiskSamples, WorkerDiskMounts) {
     use std::path::Path;
-    let build_samples = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
-    summarize_disk_samples(&build_samples, probe_disk_space_for(Path::new("/tmp")))
+    let roots = [probe_disk_space_for(canonical), probe_disk_space_for(alias)];
+    let tmp = probe_disk_space_for(Path::new("/tmp"));
+    let build_samples = roots.each_ref().map(|root| root.as_ref().map(|r| r.space));
+    let disk = summarize_disk_samples(&build_samples, tmp.as_ref().map(|r| r.space));
+    // The reducer keeps the first project root on ties, including identical
+    // readings from distinct filesystems. Never borrow the other root's name.
+    let projects = roots
+        .into_iter()
+        .flatten()
+        .find(|r| Some(r.space) == disk.build)
+        .and_then(|r| r.mount);
+    let mounts = WorkerDiskMounts {
+        projects,
+        tmp: tmp.and_then(|r| r.mount),
+        staging: None,
+    };
+    (disk, mounts)
 }
 
 /// `(free_gb, total_gb)` disk samples reported by the capabilities probe.
@@ -3915,26 +3936,40 @@ fn fuller_disk_sample(current: (f64, f64), candidate: (f64, f64)) -> (f64, f64) 
     }
 }
 
-fn probe_disk_space_for(path: &std::path::Path) -> Option<(f64, f64)> {
+struct DiskReading {
+    space: (f64, f64),
+    mount: Option<Box<DiskMount>>,
+}
+
+fn probe_disk_space_for(path: &std::path::Path) -> Option<DiskReading> {
     use std::process::Command;
 
     if !path.exists() {
         return None;
     }
 
-    let path_str = path.to_string_lossy();
-    if let Ok(output) = Command::new("df").args(["-P", "-k", &path_str]).output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if let Some((total_kb, avail_kb)) = parse_df_posix_kb(&stdout) {
-            let total_gb = total_kb as f64 / (1024.0 * 1024.0);
-            let free_gb = avail_kb as f64 / (1024.0 * 1024.0);
-            return Some((free_gb, total_gb));
+    // GNU df can replace the device column with the filesystem type without
+    // adding a second probe. BusyBox and BSD retain the POSIX reading.
+    let read = |args: &[&str], typed| {
+        let output = Command::new("df")
+            .env("LC_ALL", "C")
+            .args(args)
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
         }
+        parse_df_kb(&String::from_utf8_lossy(&output.stdout), typed)
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(reading) = read(
+        &["-k", "--output=fstype,size,used,avail,pcent,target"],
+        true,
+    ) {
+        return Some(reading);
     }
-
-    None
+    read(&["-P", "-k"], false)
 }
 
 fn parse_staging_probe_root(root: &str) -> Result<String, String> {
@@ -3968,21 +4003,23 @@ fn staging_probe_directory(root: &std::path::Path) -> Option<std::path::PathBuf>
     existing
 }
 
-fn probe_staging_disk(root: &str) -> rch_common::types::StagingDiskProbe {
+fn probe_staging_disk(root: &str) -> (rch_common::types::StagingDiskProbe, Option<Box<DiskMount>>) {
     let mut probe = rch_common::types::StagingDiskProbe {
         root: root.to_owned(),
         ..Default::default()
     };
     if parse_staging_probe_root(root).as_deref() != Ok(root) {
-        return probe;
+        return (probe, None);
     }
     if let Some(directory) = staging_probe_directory(std::path::Path::new(root))
-        && let Some((free, total)) = probe_disk_space_for(&directory)
+        && let Some(reading) = probe_disk_space_for(&directory)
     {
+        let (free, total) = reading.space;
         probe.free_gb = Some(free);
         probe.total_gb = Some(total);
+        return (probe, reading.mount);
     }
-    probe
+    (probe, None)
 }
 
 fn parse_rustc_version_stdout(stdout: &str) -> Option<String> {
@@ -4052,19 +4089,42 @@ fn parse_uptime_loadavg(output: &str) -> Option<(f64, f64, f64)> {
     Some((load1, load5, load15))
 }
 
-fn parse_df_posix_kb(stdout: &str) -> Option<(u64, u64)> {
-    // Skip header line, parse first data line.
-    // POSIX format: Filesystem 1024-blocks Used Available Capacity Mounted on
-    for line in stdout.lines().skip(1) {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let [_, total_kb, _, avail_kb, ..] = parts.as_slice() else {
-            continue;
+fn parse_df_kb(stdout: &str, typed: bool) -> Option<DiskReading> {
+    // POSIX and --output have the same column order except for column one.
+    // Consume only the fixed columns. The final path can contain spaces.
+    let mut lines = stdout.lines();
+    let header = lines.next()?;
+    let row = lines.find(|line| !line.is_empty())?;
+    let mut rest = row.trim_start();
+    let mut field = || {
+        let (part, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        rest = tail.trim_start();
+        part
+    };
+    let source = field();
+    let total = field().parse::<u64>().ok()?;
+    field(); // used
+    let free = field().parse::<u64>().ok()?;
+    let percent = field();
+    let mount = (|| {
+        if !percent.ends_with('%') || lines.any(|line| !line.is_empty()) {
+            return None;
+        }
+        if rest.contains(char::REPLACEMENT_CHARACTER) {
+            return None;
+        }
+        let mount = DiskMount {
+            mount_point: rest.to_owned(),
+            fs_type: (typed && header.split_whitespace().next() == Some("Type"))
+                .then(|| source.to_owned()),
         };
-        let total_kb = total_kb.parse::<u64>().ok()?;
-        let avail_kb = avail_kb.parse::<u64>().ok()?;
-        return Some((total_kb, avail_kb));
-    }
-    None
+        mount.is_valid().then(|| Box::new(mount))
+    })();
+    const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
+    Some(DiskReading {
+        space: (free as f64 / KIB_PER_GIB, total as f64 / KIB_PER_GIB),
+        mount,
+    })
 }
 
 async fn run_benchmark(format: OutputFormat) -> Result<()> {
@@ -4366,7 +4426,7 @@ mod tests {
         let base = std::fs::canonicalize(fixture.path()).unwrap();
         let requested = base.join("new $HOME's staging").join("rch");
         assert_eq!(staging_probe_directory(&requested), Some(base.clone()));
-        let probe = probe_staging_disk(requested.to_str().unwrap());
+        let (probe, _) = probe_staging_disk(requested.to_str().unwrap());
         assert_eq!(probe.root, requested.to_str().unwrap());
         assert!(probe.measured_gb().is_some(), "{probe:?}");
         assert!(
@@ -4380,14 +4440,15 @@ mod tests {
         for (name, target) in [("dangling", base.join("absent")), ("file-link", file)] {
             let link = base.join(name);
             std::os::unix::fs::symlink(target, &link).unwrap();
-            let probe = probe_staging_disk(link.join("rch").to_str().unwrap());
+            let (probe, mount) = probe_staging_disk(link.join("rch").to_str().unwrap());
+            assert!(mount.is_none());
             assert!(probe.measured_gb().is_none(), "{probe:?}");
         }
         let live = base.join("live-link");
         std::os::unix::fs::symlink(&base, &live).unwrap();
         let requested = live.join("future").join("rch");
         assert_eq!(staging_probe_directory(&requested), Some(base));
-        let probe = probe_staging_disk(requested.to_str().unwrap());
+        let (probe, _) = probe_staging_disk(requested.to_str().unwrap());
         assert_eq!(probe.root, requested.to_str().unwrap());
         assert!(probe.measured_gb().is_some(), "{probe:?}");
     }
@@ -4684,10 +4745,50 @@ mod tests {
         let _guard = test_guard!();
         println!("TEST START: test_parse_df_posix_kb_parses_total_and_available");
         let sample = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 1048576 524288 524288 50% /tmp\n";
-        let (total_kb, avail_kb) = parse_df_posix_kb(sample).expect("should parse");
-        assert_eq!(total_kb, 1_048_576);
-        assert_eq!(avail_kb, 524_288);
+        let reading = parse_df_kb(sample, false).expect("should parse");
+        assert_eq!(reading.space, (0.5, 1.0));
+        let mount = reading.mount.unwrap();
+        assert_eq!(mount.mount_point, "/tmp");
+        assert_eq!(mount.fs_type, None);
         println!("TEST PASS: test_parse_df_posix_kb_parses_total_and_available");
+    }
+
+    #[test]
+    fn disk_mount_probe_preserves_paths_and_refuses_ambiguous_labels() {
+        let header = "Type 1K-blocks Used Avail Use% Mounted on";
+        let parse = |path| {
+            let row = format!("{header}\ntmpfs 2097152 1048576 1048576 50% {path}\n");
+            parse_df_kb(&row, true).unwrap()
+        };
+        let reading = parse("/tmp/work  space");
+        assert_eq!(reading.space, (1.0, 2.0));
+        let mount = reading.mount.unwrap();
+        assert_eq!(mount.mount_point, "/tmp/work  space");
+        assert_eq!(mount.fs_type.as_deref(), Some("tmpfs"));
+        for path in [
+            "",
+            "relative",
+            "/tmp\nother",
+            "/tmp\u{1b}[0m",
+            "/bad/../path",
+        ] {
+            let reading = parse(path);
+            assert_eq!(reading.space, (1.0, 2.0));
+            assert!(reading.mount.is_none(), "{path:?}");
+        }
+        assert!(parse_df_kb("header\ntmpfs bad 1 2 50% /tmp", true).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disk_mount_probe_reads_real_filesystems() {
+        let root = std::path::Path::new("/");
+        let (samples, mounts) = probe_disk_space(root, root);
+        assert!(samples.tmp.is_some() && samples.build.is_some());
+        assert_eq!(mounts.projects.unwrap().mount_point, "/");
+        let tmp = mounts.tmp.unwrap();
+        let resolved = std::path::Path::new("/tmp").canonicalize().unwrap();
+        assert!(resolved.starts_with(&tmp.mount_point));
     }
 
     fn make_temp_topology_paths(
