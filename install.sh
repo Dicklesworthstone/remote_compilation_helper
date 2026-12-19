@@ -2417,10 +2417,29 @@ configure_claude_hook() {
     local settings_path
     settings_path=$(get_claude_code_settings_path)
     local cli="$INSTALL_DIR/$HOOK_BIN"
+    if [[ ! -x "$cli" ]]; then
+        warn "Claude hook setup skipped: $cli is not executable."
+        return 1
+    fi
     # Use one settings editor whether or not jq or the lean frontend is present.
-    # Older binaries reject --dry-run before entering their unsafe write path.
-    if [[ ! -x "$cli" ]] || ! "$cli" --json --no-self-healing hook install --dry-run; then
-        warn "Claude hook setup skipped. Check settings and use an rch version supporting 'hook install --dry-run'."
+    # A binary older than 'hook install --dry-run' has only the old settings
+    # writer, which the installer never runs. This installer can be newer than
+    # the release it installs (it is served from main), so that is a skipped
+    # step with a warning, not a failed install. The help text is captured
+    # first: piping it into an early-exiting grep under pipefail can fail.
+    local hook_help
+    hook_help=$("$cli" --no-self-healing hook install --help 2>/dev/null || true)
+    if [[ -z "$hook_help" ]]; then
+        warn "Claude hook setup stopped: '$cli hook install --help' printed nothing."
+        return 1
+    fi
+    if [[ "$hook_help" != *--dry-run* ]]; then
+        warn "Claude hook setup skipped: this rch predates 'hook install --dry-run'. After upgrading to a release that has it, run 'rch hook install'."
+        return 0
+    fi
+    # Malformed or ambiguous settings fail the preview, which writes nothing.
+    if ! "$cli" --json --no-self-healing hook install --dry-run; then
+        warn "Claude hook setup stopped: the preview failed. Check $settings_path, then run 'rch hook install --dry-run'."
         return 1
     fi
     "$cli" --json --no-self-healing hook install || return 1

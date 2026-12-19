@@ -713,8 +713,10 @@ executable sibling `rch-hook` continues to use `rch`.
 Use `rch hook install --dry-run` to preview a Claude Code edit. The installer
 and daemon preserve other handlers and permissions. If a file is malformed,
 contains duplicate keys or has multiple RCH registrations, inspect it before
-retrying. The installer also stops if the installed CLI lacks the preview
-command. Use `RCH_NO_HOOK=1` to skip this installer step.
+retrying. If the installed CLI predates the preview command, the installer
+skips this step with a warning rather than run the older writer; run
+`rch hook install` after upgrading. Use `RCH_NO_HOOK=1` to skip this installer
+step.
 
 For Codex CLI, run `rch agents install-hook codex --dry-run`, then
 `rch agents install-hook codex`. RCH reads both `config.toml` and `hooks.json`
