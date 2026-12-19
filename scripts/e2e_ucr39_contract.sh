@@ -7,17 +7,17 @@
 #   2. Focused unit tests and reproducible consumer fixture through the
 #      exported rabs-protocol::action_contract boundary (with independent
 #      expected results and failing controls).
-#   3. Isolated FrankenSQLite dependency closure and both real CAS engines.
+#   3. Standalone CAS dependency and native link checks, then both real engines.
 #   4. Real-peer ATP compatibility vector test in rabs-asupersync.
 #
-# Pure POSIX sh + Cargo (RULE 0.75).
+# POSIX sh + Cargo. The consumer needs nm on the build host (RULE 0.75).
 # Honors RCH_EXEC_PREFIX (for example "rch exec --") when offloading Cargo.
 
 set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 
 REVISION=$(git rev-parse --short=12 HEAD 2>/dev/null || printf 'unknown')
 HOST_TARGET=$(rustc -vV | awk '/^host:/ { print $2 }')
@@ -67,14 +67,20 @@ fi
 
 # 3. Inspect the deployment graph separately. The comparison build below
 # deliberately links the reference engine. Its graph cannot prove isolation.
-CAS_TREE=$(cargo tree --locked -p rabs-cas --no-default-features --features fsqlite \
-    --edges normal,build --prefix none)
-if ! printf '%s\n' "$CAS_TREE" | grep -Eq '^fsqlite v' ||
-    printf '%s\n' "$CAS_TREE" | grep -Eq '^(rusqlite|libsqlite3-sys|tokio) v'; then
-    printf 'FAIL: expected FrankenSQLite without C SQLite or Tokio in normal and build dependencies\n%s\n' "$CAS_TREE" >&2
-    exit 1
-fi
-printf 'cas_dependency_closure=fsqlite-only (normal,build)\n'
+check_cas_tree() {
+    CAS_TREE=$(cargo tree --edges normal,build --prefix none "$@")
+    if ! printf '%s\n' "$CAS_TREE" | grep -Eq '^fsqlite v' ||
+        printf '%s\n' "$CAS_TREE" | grep -Eq '^(rusqlite|libsqlite3-sys|tokio) v'; then
+        printf 'FAIL: expected FrankenSQLite without C SQLite or Tokio in normal and build dependencies\n%s\n' "$CAS_TREE" >&2
+        exit 1
+    fi
+}
+CAS_APP=rabs-cas/tests/fixtures/ucr39_consumer/Cargo.toml
+check_cas_tree --locked -p rabs-cas --no-default-features --features fsqlite
+check_cas_tree --manifest-path "$CAS_APP"
+printf 'cas_dependency_closure=fsqlite-only (workspace and consumer, normal,build)\n'
+run_cargo run --manifest-path "$CAS_APP"
+run_cargo run --manifest-path "$CAS_APP" --features reference
 run_cargo test --locked -p rabs-cas --features fsqlite --test ucr39_storage_provider
 
 # 4. Real-peer ATP codec compatibility tests.

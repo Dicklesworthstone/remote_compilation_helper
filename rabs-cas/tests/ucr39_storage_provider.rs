@@ -7,8 +7,9 @@
 //! - dual attempt recording/charging across primary + speculative replicas,
 //! - durability of the single committed publication across SQLite reopen,
 //! - delayed-ACK delivery recovery across successor edge incarnation handoff.
-//! Delivery and charge caches are process-local. Only the CAS objects,
-//! publication and pin are checked across a database reopen.
+//!
+//! Delivery and charge caches are process-local. CAS objects, publication,
+//! evidence, pin and attempt ownership are checked across a database reopen.
 
 #![cfg(any(feature = "reference-sqlite", feature = "fsqlite"))]
 
@@ -24,7 +25,7 @@ use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::gc::{GcMode, GcWorld, mark_plan, plan_gc, unlink_due};
 use rabs_cas::metadata_store::{
     ActionEntryRow, AuthorityRow, CommitOutcome, PublicationRow, RabsMetadataStore, ResultKindTag,
-    SqlBackend, SqlEngine, SqlMetadataStore, StoreError,
+    SqlBackend, SqlEngine, SqlMetadataStore, StoreError, digest_key,
 };
 use rabs_cas::publication::authority_digest;
 use rabs_protocol::action_contract::{
@@ -389,6 +390,15 @@ fn ucr39_frankensqlite_storage_provider_fences_publication_and_survives_reopen()
 }
 
 fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expected: SqlBackend) {
+    exercise_delivery(open, expected, true);
+    exercise_delivery(open, expected, false);
+}
+
+fn exercise_delivery<E: SqlEngine>(
+    open: fn(&Path) -> Result<E, StoreError>,
+    expected: SqlBackend,
+    interrupt_before_ack: bool,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("ucr39-metadata.db");
     let reopen = || {
@@ -397,7 +407,9 @@ fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expe
         store
     };
     let layout = BlobStoreLayout::open(&dir.path().join("cas")).unwrap();
-    exercise_object_recovery(&layout, &reopen);
+    if !interrupt_before_ack {
+        exercise_object_recovery(&layout, &reopen);
+    }
 
     let authority = CoordinatorAuthority {
         cluster_id: ClusterId("ucr39-cas-cluster".to_owned()),
@@ -568,7 +580,7 @@ fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expe
         assert!(matches!(stored, PutOutcome::Stored { .. }));
     }
 
-    let winner = match adapter
+    let decision = adapter
         .adjudicate_offer(
             &g1,
             &g1.build_offer(manifest.clone(), ev1),
@@ -576,19 +588,27 @@ fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expe
             obs.clone(),
             2_500,
         )
+        .unwrap();
+    let winner = adapter
+        .storage()
+        .get_publication(&action_key)
         .unwrap()
-    {
-        PublicationDecision::Committed { publication, .. } => publication,
-        other => panic!("expected Committed, got {other:?}"),
-    };
+        .expect("primary offer must publish");
+    assert!(
+        matches!(&decision, PublicationDecision::Committed { publication, .. } if **publication == winner),
+        "commit decision {decision:?} must match the provider's winner {winner:?}"
+    );
+    assert_eq!(winner.winner_attempt, AttemptId(1));
+    assert_eq!(winner.manifest_id, manifest);
     assert!(matches!(
         adapter
             .adjudicate_offer(&g2, &g2.build_offer(manifest, ev2), sem, obs, 2_600)
             .unwrap(),
         PublicationDecision::AlreadyCommitted {
             winning_attempt: AttemptId(1),
+            manifest_id,
             ..
-        }
+        } if manifest_id == winner.manifest_id
     ));
 
     // Delayed ACK + successor incarnation reconnect through CAS-backed provider.
@@ -606,6 +626,58 @@ fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expe
             &mut world,
         )
         .unwrap();
+    let charges = adapter.storage().attempt_charges(&action_key).unwrap();
+    assert_eq!(charges.len(), 2);
+    for (charge, (attempt, worker)) in charges.iter().zip([(1, "wkr-cas-1"), (2, "wkr-cas-2")]) {
+        assert_eq!(charge.attempt, AttemptId(attempt));
+        assert_eq!(charge.worker_peer_id.0, worker);
+        assert_eq!(charge.charged_units, 75);
+    }
+
+    let verify_reopened = || {
+        let mut db = reopen();
+        let manifest_key = digest_key(&winner.manifest_id.0);
+        assert!(db.has_publication(&action_key).unwrap());
+        assert_eq!(
+            db.list_publications().unwrap(),
+            [(digest_key(&action_key), format!("{:032x}", 1))]
+        );
+        assert_eq!(
+            db.published_manifest_key(&action_key).unwrap(),
+            Some(manifest_key.clone())
+        );
+        let pin = db.pin_row(1).unwrap().unwrap();
+        assert_eq!(pin.root_key, manifest_key);
+        assert!(!pin.released);
+        assert_eq!(
+            db.list_evidence_keys_for_manifest(&manifest_key).unwrap(),
+            [digest_key(&winner.evidence_id.0)]
+        );
+        assert_eq!(
+            verified(&mut db, &winner.manifest_id).as_deref(),
+            Some(b"manifest".as_slice())
+        );
+        assert_eq!(
+            verified(&mut db, &winner.evidence_id).as_deref(),
+            Some(b"primary".as_slice())
+        );
+        for charge in &charges {
+            let id = charge.attempt.0;
+            assert!(db.attempt_exists(id, generation.0).unwrap());
+            assert_eq!(
+                db.attempt_worker_by_hex(&format!("{id:032x}")).unwrap(),
+                Some(charge.worker_peer_id.0.clone())
+            );
+        }
+    };
+    if interrupt_before_ack {
+        // Lose all session caches after exposure, before the edge can ACK.
+        // The metadata alone must still name and protect the single winner.
+        drop(adapter);
+        verify_reopened();
+        return;
+    }
+
     let secret = [0x77; 32];
     let auth_dig = authority_digest(&authority);
     let reconnect = adapter
@@ -650,23 +722,9 @@ fn exercise_storage<E: SqlEngine>(open: fn(&Path) -> Result<E, StoreError>, expe
     assert!(reconnect.delivery_complete);
     assert_eq!(world.exposed, vec![1, 2]);
     assert_eq!(
-        adapter
-            .storage()
-            .attempt_charges(&action_key)
-            .unwrap()
-            .len(),
-        2
+        adapter.storage().attempt_charges(&action_key).unwrap(),
+        charges
     );
-
-    // Drop the adapter and reopen the on-disk SQLite metadata store to prove
-    // the single winning publication survived process restart.
     drop(adapter);
-    let mut reopened = reopen();
-    assert!(reopened.has_publication(&action_key).expect("has pub"));
-    assert_eq!(reopened.list_publications().expect("list pubs").len(), 1);
-    assert_eq!(
-        verified(&mut reopened, &winner.manifest_id).as_deref(),
-        Some(b"manifest".as_slice())
-    );
-    assert!(!reopened.pin_row(1).unwrap().unwrap().released);
+    verify_reopened();
 }

@@ -1,0 +1,16 @@
+[package]
+name = "ucr39-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Independent resolution is the point of this fixture. Do not inherit the
+# suite's patches, dev-dependencies, lockfile or daemon feature selection.
+[workspace]
+
+[dependencies]
+rabs-cas = { path = "../../..", default-features = false, features = ["fsqlite"] }
+
+[features]
+# Positive control for inspecting linked SQLite symbols.
+reference = ["rabs-cas/reference-sqlite"]

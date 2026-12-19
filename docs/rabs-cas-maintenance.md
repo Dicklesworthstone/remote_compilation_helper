@@ -77,11 +77,29 @@ rch exec --require-remote -- cargo check --locked -p rabs-cas --no-default-featu
 rch exec --require-remote -- cargo test --locked -p rabs-cas --features fsqlite --test ucr39_storage_provider
 ```
 
+The [standalone consumer](../rabs-cas/tests/fixtures/ucr39_consumer/Cargo.toml)
+resolves published dependencies outside the suite's workspace and patches.
+Run these checks on each native target with `nm` installed. The binary
+opens an in-memory database, checks the live schema and inspects its own
+symbols. The first run must find no `sqlite3_*` symbols. The second opens
+both engines and must find C SQLite symbols. Each prints the architecture
+and operating system of the executing worker. Check those lines when
+recording native results.
+
+```sh
+app=rabs-cas/tests/fixtures/ucr39_consumer/Cargo.toml
+cargo tree --manifest-path "$app" -e normal,build
+rch exec --require-remote -- cargo run --manifest-path "$app"
+rch exec --require-remote -- cargo run --manifest-path "$app" --features reference
+```
+
 The storage test injects failures immediately before and after the
 metadata commit. It reopens the database, verifies bytes and deduplication,
 checks that a delivery pin survives emergency GC, and evicts the released
-location after its grace period. The delivery handoff uses in-memory
-session state. The test does not simulate power loss.
+location after its grace period. It also drops the adapter before delivery
+acknowledgement and checks the published manifest, evidence, pin and both
+attempt owners on reopen. The reconnect scenario uses in-memory delivery
+and charge records. These tests do not simulate power loss.
 
 ## Inspecting a store and running offline maintenance
 
