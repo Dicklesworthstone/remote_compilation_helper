@@ -660,6 +660,82 @@ async fn read_lease_before(
         .ok_or_else(|| "automatic lease recovery exceeded its total deadline".to_owned())?
 }
 
+/// A v2 execution recipe records the worker's exit before the post-build
+/// source barrier. Read it only as evidence for history after the stuck
+/// detector has independently confirmed cancellation of a dead owner.
+/// A zero exit cannot certify delivery. Missing or contradictory evidence
+/// leaves the ordinary cancellation result intact.
+pub(crate) async fn abandoned_remote_failure(
+    build: &crate::history::ActiveBuildState,
+    lease_dir: &Path,
+    socket: &Path,
+) -> Option<i32> {
+    use crate::workers::WorkerEndpointIdentity;
+    use rch_common::job_identity::{DURABLE_JOB_LEASE_SCHEMA_VERSION, JobLifecycleState};
+    use rch_common::process_identity::ProcessIdentity;
+    use serde::Deserialize;
+
+    if !build.remote_command_started() || build.hook_pid <= 1 {
+        return None;
+    }
+    let wrapper = build.local_wrapper_id.as_deref()?;
+    let owner = ProcessIdentity::from_record(build.hook_process_identity.as_deref()?)?;
+    let endpoint = build.worker_endpoint.as_ref()?;
+    // Use the existing bounded blocking reader. A slow journal must not
+    // indefinitely delay slot release for this optional observation.
+    let lease = read_lease_before(lease_dir, wrapper, Instant::now() + Duration::from_secs(1))
+        .await
+        .ok()?;
+    if lease.schema_version != DURABLE_JOB_LEASE_SCHEMA_VERSION
+        || lease.daemon_socket_path.as_deref() != Some(socket)
+        || lease.wrapper_pid != build.hook_pid
+        || lease.owner_identity().as_ref() != Some(&owner)
+        || lease.identity.remote_build_id != Some(build.id)
+        || lease.worker_id.as_deref() != Some(build.worker_id.as_str())
+        || lease.state != JobLifecycleState::Running
+        || lease.terminal_acknowledged
+        || lease.custody_release.is_some()
+        || !matches!(lease.phase.as_str(), "execute" | "sync_down" | "finalize")
+    {
+        return None;
+    }
+    let recipe = lease.recovery.as_ref()?;
+    let exit = i32::try_from(recipe["exit_code"].as_i64()?).ok()?;
+    if !(1..=255).contains(&exit)
+        || lease.exit_code.is_some_and(|code| code != exit)
+        || recipe["version"] != 2
+        || recipe["wrapper_id"].as_str()? != wrapper
+        || recipe["build_id"].as_u64()? != build.id
+        || recipe["worker"]["id"].as_str()? != build.worker_id
+        || !recipe["source_sync"].is_null()
+        || !recipe["source_cancellation_settled"].is_null()
+        || !recipe["daemon_exit_code"].is_null()
+        || recipe
+            .get("daemon_record_absent")
+            .is_some_and(|v| v != false)
+        || recipe["preparation_cancelled"] != false
+        || recipe["prepared"] != true
+        || recipe["execution_started"] != true
+        || (!recipe["returned"].is_null() && recipe["returned"] != exit)
+    {
+        return None;
+    }
+    let worker = WorkerConfig::deserialize(&recipe["worker"]).ok()?;
+    if !WorkerEndpointIdentity::from_config(&endpoint.config).matches_config(&worker) {
+        return None;
+    }
+    let attempt = recipe["identity"].as_str()?;
+    let base = recipe["transfer"]["remote_base"]
+        .as_str()?
+        .trim_end_matches('/');
+    (attempt.len() == 32
+        && attempt
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && recipe["completion"] == format!("{base}/recovery-{}-{attempt}.done", build.id))
+    .then_some(exit)
+}
+
 /// Readiness uses the inventory's observation, never filesystem I/O on the
 /// central recovery loop. These facts only select a task: real admission
 /// reloads and validates the journal before acquiring its network permit.
@@ -3563,8 +3639,7 @@ mod tests {
             // independent of a canned bool probe. PID 1 without a recorded
             // birth models an unverified owner and must remain protected too.
             let (pid, birth) = if index < 9 {
-                let mut child = std::process::Command::new("/bin/sh")
-                    .args(["-c", "read -r gate"])
+                let mut child = std::process::Command::new("/bin/cat")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -5651,8 +5726,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let now = 100 * 60 * 60 * 1000;
-        let mut child = tokio::process::Command::new("/bin/sh")
-            .args(["-c", "read -r gate"])
+        let mut child = tokio::process::Command::new("/bin/cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

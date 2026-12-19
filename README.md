@@ -2295,6 +2295,14 @@ process on this dispatcher. An absent wrapper can leave work running elsewhere.
 The recorded phase and heartbeat can also lag behind the worker. Use
 `jobs attach` to follow the job or `jobs recover` to reconcile it.
 
+If the wrapper exits during finalization, the daemon can release its slot
+before delivery finishes. When automatic cleanup finds a confirmed nonzero
+worker exit in the matching journal, history keeps that exit (for example,
+101 for a failed Cargo test) alongside the cancellation details. Without
+that evidence, cancellation records 130. A successful worker exit alone
+cannot establish that the outputs reached the caller. Check the original
+job before retrying.
+
 Use the exact `rchw-` prefix and lowercase, hyphenated UUID from the receipt.
 The CLI checks the 64 MiB limit before allocating the document and while reading it.
 The full `rch jobs --json` listing reports unreadable entries in `journal_errors`
