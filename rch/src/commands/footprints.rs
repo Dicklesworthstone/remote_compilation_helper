@@ -155,7 +155,10 @@ fn render_reset(reset: &FootprintReset, out: &mut impl Write) -> io::Result<()> 
     )?;
     if let Some(command) = &reset.command {
         writeln!(out, "Exact command: {}", command.escape_debug())?;
-        writeln!(out, "Shared family and legacy observations are retained.")?;
+        writeln!(
+            out,
+            "Other commands' family observations and legacy observations are retained."
+        )?;
     }
     writeln!(
         out,

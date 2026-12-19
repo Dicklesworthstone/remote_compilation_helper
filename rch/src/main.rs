@@ -515,8 +515,9 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     ///
     /// PROJECT is the exact project ID shown by `rch queue --json`. Forgetting
     /// estimates affects future admission only; active reservations and worker
-    /// disk limits remain in force. A command filter forgets only that exact
-    /// command and its warm proofs, preserving shared family observations.
+    /// disk limits remain in force. A command filter forgets that exact
+    /// command, its warm proofs and the samples it added to its shared family,
+    /// preserving every other command's family observations.
     #[command(after_help = r#"EXAMPLES:
     rch footprints show franken_engine-5d919732
     rch --json footprints show franken_engine-5d919732 --command 'cargo test -p engine'

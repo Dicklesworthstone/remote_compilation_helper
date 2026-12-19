@@ -1048,15 +1048,50 @@ impl FootprintBook {
             removed_samples: 0,
             persisted: false,
         };
+        // learn_footprint records each build's growth at the same second under
+        // its exact key and its current family key. A command's own family
+        // samples are therefore the current family samples equal to its exact
+        // ones, one for one, so a scoped forget can take back what that
+        // command added to the shared high-water and keep every other
+        // command's (bd-14klg). Older family versions were written next to
+        // older exact keys by older daemons; they keep their samples.
+        let mut own_samples: HashMap<(i64, u64), usize> = HashMap::new();
         self.entries.retain(|key, samples| {
             let selected = ParsedFootprintKey::parse(key, false)
                 .is_some_and(|parsed| parsed.matches_forget(project, command));
             if selected {
                 reset.removed_entries += 1;
                 reset.removed_samples += samples.len();
+                if command.is_some() {
+                    for sample in samples.iter() {
+                        *own_samples
+                            .entry((sample.observed_unix, sample.growth_gib.to_bits()))
+                            .or_default() += 1;
+                    }
+                }
             }
             !selected
         });
+        if let Some(command) = command.filter(|_| !own_samples.is_empty()) {
+            let family = family_footprint_key(project, command.trim());
+            if let Some(samples) = self.entries.get_mut(&family) {
+                samples.retain(|sample| {
+                    let slot = (sample.observed_unix, sample.growth_gib.to_bits());
+                    match own_samples.get_mut(&slot) {
+                        Some(remaining) if *remaining > 0 => {
+                            *remaining -= 1;
+                            reset.removed_samples += 1;
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+                if samples.is_empty() {
+                    self.entries.remove(&family);
+                    reset.removed_entries += 1;
+                }
+            }
+        }
         self.pools.retain(|key, pools| {
             let selected = ParsedFootprintKey::parse(key, true)
                 .is_some_and(|parsed| parsed.matches_forget(project, command));
@@ -2359,12 +2394,22 @@ mod tests {
             book.record_pool(key, &observation, now, true);
         }
         let selected = book.forget_selection("engine", Some(" cargo test --test first "));
-        assert_eq!(selected.removed_entries, 3);
+        // Exact current and v2 rows, the warm pool, and the current family's
+        // one sample: it has the exact row's second and growth, so it is that
+        // command's own (bd-14klg). Older family versions keep theirs.
+        assert_eq!(selected.removed_entries, 4);
         assert_eq!(selected.removed_pools, 1);
-        assert_eq!(selected.removed_samples, 3);
+        assert_eq!(selected.removed_samples, 4);
         assert!(!selected.persisted);
         assert_eq!(
             book.estimate_gib(&family_footprint_key("engine", command), now),
+            None
+        );
+        assert_eq!(
+            book.estimate_gib(
+                &serde_json::to_string(&(4_u8, "engine", "family", "CargoTest", false)).unwrap(),
+                now
+            ),
             Some(81.0)
         );
         assert_eq!(
@@ -2378,14 +2423,67 @@ mod tests {
 
         let project = book.forget_selection("engine::clean-overlay::fedcba9876543210", None);
         assert_eq!(project.project, "engine");
-        assert_eq!(project.removed_entries, 8);
-        assert_eq!(project.removed_samples, 8);
+        assert_eq!(project.removed_entries, 7);
+        assert_eq!(project.removed_samples, 7);
         assert_eq!(project.removed_pools, 0);
         for key in preserved {
             assert_eq!(book.estimate_gib(&key, now), Some(99.0), "{key}");
         }
         assert!(book.pools.contains_key("unrecognized warm key"));
         assert!(book.snapshot_records("engine", None, now).is_empty());
+    }
+
+    #[test]
+    fn scoped_forget_takes_back_only_the_commands_own_family_samples() {
+        // bd-14klg: one misscoped command set the narrow cargo-test family's
+        // high-water, and with it the budget of every narrow test in the project.
+        let now = 1_800_000_000;
+        let outlier =
+            "env RABS_COVERAGE_COMPILE_ALL=1 cargo test -p rabs-protocol --test coverage_ledger";
+        let other = "cargo test -p rch-common --lib";
+        let family = family_footprint_key("rch", outlier);
+        assert_eq!(family, family_footprint_key("rch", other));
+        let mut book = FootprintBook::default();
+        // As learn_footprint records a build: the same growth at the same
+        // second under its exact key and its family key. The last two builds
+        // tie at the 1 GiB floor in the same second.
+        for (command, growth, at) in [
+            (outlier, 30.45, now - 300),
+            (outlier, 29.0, now - 200),
+            (other, 2.3, now - 100),
+            (other, 1.0, now - 50),
+            (outlier, 1.0, now - 50),
+        ] {
+            book.record(&footprint_key("rch", command), growth, at, false);
+            book.record(&family_footprint_key("rch", command), growth, at, false);
+        }
+        book.record(
+            &family_footprint_key("rch-copy", outlier),
+            30.45,
+            now - 300,
+            false,
+        );
+        assert_eq!(book.estimate_gib(&family, now), Some(30.45));
+
+        let reset = book.forget_selection("rch", Some(outlier));
+        assert_eq!(reset.removed_entries, 1);
+        assert_eq!(reset.removed_samples, 6, "3 exact and the 3 family copies");
+        assert_eq!(book.estimate_gib(&family, now), Some(2.3));
+        assert_eq!(book.entries[&family].len(), 2, "the tie keeps the other's");
+        assert_eq!(
+            book.estimate_gib(&footprint_key("rch", other), now),
+            Some(2.3)
+        );
+        assert_eq!(
+            book.estimate_gib(&family_footprint_key("rch-copy", outlier), now),
+            Some(30.45),
+            "another project's family is untouched"
+        );
+
+        // Forgetting the other command too leaves the family empty.
+        let reset = book.forget_selection("rch", Some(other));
+        assert_eq!((reset.removed_entries, reset.removed_samples), (2, 4));
+        assert!(!book.entries.contains_key(&family));
     }
 
     fn pool_snapshot(identity: u8, state: u8, gib: u64) -> BuildDiskPool {
