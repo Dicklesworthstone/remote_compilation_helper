@@ -8152,18 +8152,16 @@ async fn handle_repo_convergence_dry_run(
 
 /// Execute a scheduler-admitted live load canary (`POST /self-test/load-canary`, `bd-tx1bf`).
 ///
-/// Runs through the real daemon scheduler, capacity queue, and durable
-/// `BuildHistory` ownership, verifies remote toolchain execution without
-/// falling back to a local build, always releases its admitted slots/build_id,
-/// and returns an authoritative [`rch_common::storm_control::LoadCanaryReceipt`].
+/// A mock has no remote version. Real probes need both a successful exit
+/// and recognizable toolchain output, without any local compilation.
 async fn execute_load_canary_on_worker(
     ctx: &DaemonContext,
     worker_id: &WorkerId,
     timeout: Duration,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if rch_common::mock::is_mock_enabled() {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        return Ok(());
+        return Ok(None);
     }
     let worker = ctx
         .pool
@@ -8172,7 +8170,7 @@ async fn execute_load_canary_on_worker(
         .ok_or_else(|| anyhow!("admitted worker '{}' disappeared from pool", worker_id))?;
     let worker_config = worker.config.read().await.clone();
     let deadline = tokio::time::Instant::now() + timeout;
-    let cmd = "rustc --version";
+    let cmd = rch_common::storm_control::LOAD_PROBE_COMMAND;
 
     let result = if let Some(pool) = ctx.worker_selector.ssh_pool.as_ref() {
         pool.run_with_timeout_until(&worker_config, cmd, timeout, deadline)
@@ -8197,20 +8195,55 @@ async fn execute_load_canary_on_worker(
         worker_id,
         result.stderr.trim()
     );
-    Ok(())
+    let version = rch_common::storm_control::LoadProbeV1::parse_version(&result.stdout)
+        .ok_or_else(|| anyhow!("invalid rustc version output from {worker_id}"))?;
+    Ok(Some(version.to_owned()))
+}
+
+/// Keep the grant on every post-admission error. Retrying an uncertain
+/// release by decrementing slots directly could free another job's slots.
+fn load_probe_evidence(
+    execution: Result<Option<String>>,
+    release: Result<()>,
+) -> (
+    rch_common::storm_control::LoadProbeV1,
+    &'static str,
+    Option<String>,
+) {
+    let mut probe = rch_common::storm_control::LoadProbeV1 {
+        simulated: matches!(execution, Ok(None)),
+        rustc_version: None,
+        release_confirmed: release.is_ok(),
+    };
+    let (reason, detail) = match (execution, release) {
+        (Ok(version), result) => {
+            probe.rustc_version = version;
+            match result {
+                Ok(()) if probe.simulated => ("simulated_probe", None),
+                Ok(()) => ("admitted_and_verified", None),
+                Err(error) => ("canary_release_unconfirmed", Some(format!("{error:#}"))),
+            }
+        }
+        (Err(error), Ok(())) => ("canary_remote_execution_failed", Some(format!("{error:#}"))),
+        (Err(error), Err(release)) => (
+            "canary_release_unconfirmed",
+            Some(format!("execution: {error:#}, release: {release:#}")),
+        ),
+    };
+    (probe, reason, detail)
 }
 
 async fn handle_self_test_load_canary(
     ctx: &DaemonContext,
     request: LoadCanaryRequest,
 ) -> Result<rch_common::storm_control::LoadCanaryReceipt> {
-    use rch_common::storm_control::{LiveDisposition, LoadCanaryReceipt};
+    use rch_common::storm_control::{LOAD_PROBE_COMMAND, LiveDisposition, LoadCanaryReceipt};
 
     let timeout_secs = request.timeout_secs.clamp(1, 600);
     let slots = request.slots.clamp(1, 8);
     let selection_request = SelectionRequest {
         project: format!("rch-load-canary-{}", request.submission_id),
-        command: Some("rustc --version".to_string()),
+        command: Some(LOAD_PROBE_COMMAND.to_string()),
         command_priority: CommandPriority::Normal,
         estimated_cores: slots,
         disk_headroom_gib: 0,
@@ -8263,15 +8296,16 @@ async fn handle_self_test_load_canary(
             queue_wait_ms: queue_obs.queue_wait_ms,
             runtime_ms: 0,
             canary_verified: false,
+            probe_v1: None,
             reason: reason_label.to_string(),
             detail: Some(selection.reason.to_string()),
         });
     };
 
-    let admitted_slots = selected.reserved_slots.unwrap_or(slots);
-
     let Some(build_id) = selection.build_id else {
-        ctx.pool.release_slots(&selected.id, admitted_slots).await;
+        if let Some(granted) = selected.reserved_slots {
+            ctx.pool.release_slots(&selected.id, granted).await;
+        }
         return Ok(LoadCanaryReceipt {
             submission_id: request.submission_id,
             disposition: LiveDisposition::ProofRefused,
@@ -8283,6 +8317,7 @@ async fn handle_self_test_load_canary(
             queue_wait_ms: queue_obs.queue_wait_ms,
             runtime_ms: 0,
             canary_verified: false,
+            probe_v1: None,
             reason: "missing_build_id".to_string(),
             detail: Some(
                 "Scheduler selected a worker without issuing a durable build_id".to_string(),
@@ -8290,6 +8325,12 @@ async fn handle_self_test_load_canary(
         });
     };
 
+    // The durable owner records the actual grant, including a degraded
+    // worker's reduced slot count. Never substitute the requested cores.
+    let admitted_slots = selected
+        .reserved_slots
+        .filter(|&granted| granted > 0)
+        .ok_or_else(|| anyhow!("load probe {build_id} has no recorded slot grant"))?;
     let exec_started = Instant::now();
     let exec_timeout = Duration::from_secs(timeout_secs);
     let exec_result = execute_load_canary_on_worker(ctx, &selected.id, exec_timeout).await;
@@ -8297,7 +8338,7 @@ async fn handle_self_test_load_canary(
     let exit_code = if exec_result.is_ok() { 0 } else { 1 };
 
     // Always release admitted slots and durable BuildHistory ownership.
-    if let Err(release_err) = handle_release_worker_from(
+    let release = handle_release_worker_from(
         ctx,
         ReleaseRequest {
             worker_id: selected.id.clone(),
@@ -8322,8 +8363,8 @@ async fn handle_self_test_load_canary(
         None,
         false,
     )
-    .await
-    {
+    .await;
+    if let Err(release_err) = &release {
         // Do NOT call `ctx.pool.release_slots` here: `handle_release_worker_from`
         // may return `Err` after slots were already released (e.g. quarantine
         // journal error), or while `BuildHistory` still owns `build_id`.
@@ -8336,36 +8377,27 @@ async fn handle_self_test_load_canary(
         );
     }
 
-    match exec_result {
-        Ok(()) => Ok(LoadCanaryReceipt {
-            submission_id: request.submission_id,
-            disposition: LiveDisposition::Remote,
-            selected_worker: Some(selected.id.to_string()),
-            remote_job_id: Some(build_id),
-            admitted_slots,
-            queued: queue_obs.queued,
-            queue_depth: queue_obs.queue_depth,
-            queue_wait_ms: queue_obs.queue_wait_ms,
-            runtime_ms,
-            canary_verified: true,
-            reason: "admitted_and_verified".to_string(),
-            detail: None,
-        }),
-        Err(error) => Ok(LoadCanaryReceipt {
-            submission_id: request.submission_id,
-            disposition: LiveDisposition::ProofRefused,
-            selected_worker: None,
-            remote_job_id: None,
-            admitted_slots: 0,
-            queued: queue_obs.queued,
-            queue_depth: queue_obs.queue_depth,
-            queue_wait_ms: queue_obs.queue_wait_ms,
-            runtime_ms,
-            canary_verified: false,
-            reason: "canary_remote_execution_failed".to_string(),
-            detail: Some(format!("{error:#}")),
-        }),
-    }
+    let canary_verified = exec_result.is_ok() && release.is_ok();
+    let (probe, reason, detail) = load_probe_evidence(exec_result, release);
+    Ok(LoadCanaryReceipt {
+        submission_id: request.submission_id,
+        disposition: if canary_verified {
+            LiveDisposition::Remote
+        } else {
+            LiveDisposition::AdmittedUnconfirmed
+        },
+        selected_worker: Some(selected.id.to_string()),
+        remote_job_id: Some(build_id),
+        admitted_slots,
+        queued: queue_obs.queued,
+        queue_depth: queue_obs.queue_depth,
+        queue_wait_ms: queue_obs.queue_wait_ms,
+        runtime_ms,
+        canary_verified,
+        probe_v1: Some(probe),
+        reason: reason.to_string(),
+        detail,
+    })
 }
 
 /// Handle POST /repo-convergence/repair — separately authorized targeted repair.
@@ -25335,6 +25367,31 @@ mod tests {
         assert!(parse_request("POST /self-test/load-canary?slots=1").is_err());
     }
 
+    #[test]
+    fn load_canary_preserves_probe_result_when_release_is_unconfirmed() {
+        let version = Some("1.94.0".to_string());
+        let (probe, reason, _) = load_probe_evidence(Ok(version.clone()), Ok(()));
+        assert!(probe.release_confirmed && !probe.simulated);
+        assert_eq!(probe.rustc_version, version);
+        assert_eq!(reason, "admitted_and_verified");
+        let (probe, reason, detail) =
+            load_probe_evidence(Ok(version.clone()), Err(anyhow!("release failed")));
+        assert!(!probe.release_confirmed);
+        assert_eq!(probe.rustc_version, version);
+        assert_eq!(reason, "canary_release_unconfirmed");
+        assert!(detail.unwrap().contains("release failed"));
+        let (probe, reason, _) = load_probe_evidence(Err(anyhow!("probe failed")), Ok(()));
+        assert!(probe.release_confirmed && !probe.simulated);
+        assert!(probe.rustc_version.is_none());
+        assert_eq!(reason, "canary_remote_execution_failed");
+        let (probe, reason, detail) =
+            load_probe_evidence(Err(anyhow!("probe failed")), Err(anyhow!("release failed")));
+        assert!(!probe.release_confirmed);
+        let detail = detail.unwrap();
+        assert!(detail.contains("probe failed") && detail.contains("release failed"));
+        assert_eq!(reason, "canary_release_unconfirmed");
+    }
+
     /// bd-tx1bf: real daemon scheduler issues unique BuildHistory receipts for
     /// concurrent load canaries, releases all slots, never selects an
     /// admin-disabled worker, and satisfies all 5 storm-control invariants.
@@ -25399,6 +25456,15 @@ mod tests {
                     "unexpected load canary receipt: {receipt:?}"
                 );
                 assert!(receipt.canary_verified);
+                let probe = receipt.probe_v1.as_ref().unwrap();
+                assert!(probe.simulated && probe.release_confirmed);
+                assert!(probe.rustc_version.is_none());
+                assert_eq!(receipt.admitted_slots, 1);
+                assert!(
+                    ctx.history
+                        .active_build(receipt.remote_job_id.unwrap())
+                        .is_none()
+                );
                 assert_ne!(receipt.selected_worker.as_deref(), Some("w-load-disabled"));
                 receipt
             }

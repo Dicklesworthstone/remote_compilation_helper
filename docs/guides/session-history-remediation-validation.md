@@ -292,11 +292,18 @@ violation:
    or capability-inadmissible worker is never selected and stays at 0
    utilization.
 
-These same checkers run against a **real daemon's** events from a bounded load
-pass (`rch self-test --smoke --load`, `ProfileMode::Load`): a swarm of concurrent
-tiny canary builds bounded by `--worker`/`--all`/`--timeout`, non-destructive in
-the same way the smoke profile is. The mock E2E is the always-green CI guard; the
-`--load` pass validates the live scheduler when an operator has a deployed fleet.
+`rch self-test --smoke --load` submits bounded concurrent `rustc --version`
+probes through the daemon scheduler. Use `--worker`, `--all` and `--timeout`
+to control the run. The version 3 report and trace set `qualification_scope` to
+`scheduler_rustc_version_probe`. A pass requires a real version response and a
+confirmed release for every planned probe, plus all five scheduler checks.
+Older daemons that omit `probe_v1` leave the run unqualified. Inspect individual
+outcomes for grants, queue waits and release failures. Queue contention is
+reported only if a probe actually queued.
+
+The probe builds no source and returns no artifact. It cannot establish release
+readiness, source identity or correct artifact delivery. The retained trace
+leaves `artifact_verified_for_admitted_job` null.
 
 ## Release Gate
 

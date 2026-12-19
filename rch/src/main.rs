@@ -1086,9 +1086,9 @@ CHECKS PERFORMED:
         /// check stability across passes (use with --smoke; a no-op on --dry-run)
         #[arg(long, requires = "smoke", conflicts_with = "load")]
         soak: bool,
-        /// Load mode: launch a bounded swarm of concurrent canary builds across
-        /// the fleet and gate it with the storm-control invariants (implies the
-        /// smoke profile; honors --worker/--all/--timeout; --dry-run plans only)
+        /// Load mode runs bounded, scheduler-admitted rustc --version probes.
+        /// Checks scheduling and release only. No compilation or artifact transfer.
+        /// Honors --worker, --all and --timeout. Use --dry-run to plan.
         #[arg(long)]
         load: bool,
         /// Plan only, without executing scenarios (requires --smoke or --load)
@@ -3435,9 +3435,11 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
             let load = json!({
                 "type":"object",
                 "required":["run_id","bead_id","schema_version","mode","dry_run","qualified",
-                    "passed","outcomes","summary","scheduler_evidence","log_path"],
+                    "passed","outcomes","summary","scheduler_evidence","log_path","qualification_scope"],
                 "properties":{
-                    "schema_version":{"const":2}, "mode":{"const":"load"},
+                    "schema_version":{"const":rch_common::storm_control::LOAD_REPORT_SCHEMA_VERSION},
+                    "mode":{"const":"load"},
+                    "qualification_scope":{"const":rch_common::storm_control::LOAD_SCOPE},
                     "dry_run":{"type":"boolean"}, "qualified":{"type":"boolean"},
                     "passed":{"type":"boolean"}, "outcomes":{"type":"array"}
                 }

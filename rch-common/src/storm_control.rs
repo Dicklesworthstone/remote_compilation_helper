@@ -34,7 +34,8 @@
 //! Live runs collect daemon-issued scheduler admission receipts
 //! ([`LoadCanaryReceipt`] from `rchd`'s `POST /self-test/load-canary`), map
 //! them through [`build_live_storm_run`], and report `qualified: true` only
-//! when every planned job has a valid, unique scheduler receipt.
+//! when every planned job has a unique grant, real probe output and a
+//! confirmed release. The scheduler check cannot verify build artifacts.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -183,7 +184,14 @@ impl JobPolicy {
     }
 }
 
-/// The kind of compilation command (only affects the `command_fingerprint`).
+/// The stateless command executed under a scheduler grant.
+pub const LOAD_PROBE_COMMAND: &str = "rustc --version";
+/// Version 3 separates live toolchain probes from unverified artifact claims.
+pub const LOAD_REPORT_SCHEMA_VERSION: u32 = 3;
+/// Scope of the live scheduler report and its retained trace.
+pub const LOAD_SCOPE: &str = "scheduler_rustc_version_probe";
+
+/// The kind of command (only affects the `command_fingerprint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobKind {
@@ -205,7 +213,7 @@ impl JobKind {
             Self::Build => "cargo build",
             Self::Test => "cargo test",
             Self::Check => "cargo check",
-            Self::RustcVersion => "rustc --version",
+            Self::RustcVersion => LOAD_PROBE_COMMAND,
         }
     }
 }
@@ -1105,11 +1113,29 @@ impl LoadProbeV1 {
     }
 
     fn valid_version(version: &str) -> bool {
-        let mut parts = version.split(['-', '+']).next().unwrap_or_default().split('.');
+        let mut parts = version
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default()
+            .split('.');
         version.len() <= 128
-            && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-            && (0..3).all(|_| parts.next().is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
+            && !version.ends_with(['-', '+', '.'])
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            && (0..3).all(|_| {
+                parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            })
             && parts.next().is_none()
+    }
+
+    fn consistent_with(&self, verified: bool) -> bool {
+        let version = self.rustc_version.as_deref();
+        version.is_none_or(Self::valid_version)
+            && !(self.simulated && version.is_some())
+            && verified == (self.release_confirmed && (self.simulated || version.is_some()))
     }
 }
 
@@ -1174,15 +1200,10 @@ impl LoadCanaryReceipt {
         if !self.queued && self.queue_wait_ms != 0 {
             return Err("receipt reports queue wait without queueing".to_string());
         }
-        if let Some(probe) = &self.probe_v1 {
-            if !self.disposition.is_remote()
-                || probe.rustc_version.as_deref().is_some_and(|v| !LoadProbeV1::valid_version(v))
-                || (probe.simulated && probe.rustc_version.is_some())
-                || self.canary_verified != (probe.release_confirmed
-                    && (probe.simulated || probe.rustc_version.is_some()))
-            {
-                return Err("inconsistent toolchain probe or release evidence".to_string());
-            }
+        if let Some(probe) = &self.probe_v1
+            && (!self.disposition.is_remote() || !probe.consistent_with(self.canary_verified))
+        {
+            return Err("inconsistent toolchain probe or release evidence".to_string());
         }
         match self.disposition {
             LiveDisposition::Remote | LiveDisposition::AdmittedUnconfirmed => {
@@ -1814,21 +1835,27 @@ pub fn check_no_ineligible_worker_selected(
     workers: &[StormWorker],
 ) -> InvariantReport {
     const NAME: &str = "no_ineligible_worker_selected";
-    let ineligible: BTreeMap<&str, WorkerEligibility> = workers
+    let eligibility: BTreeMap<&str, WorkerEligibility> = workers
         .iter()
-        .filter(|w| !w.eligibility.is_schedulable())
         .map(|w| (w.id.as_str(), w.eligibility))
         .collect();
     let mut violations = Vec::new();
     for ev in events {
+        if ev.event != event::STARTED && ev.event != event::PASSED {
+            continue;
+        }
         // A worker is "given work" if it is selected or the job started on it.
         for candidate in [ev.selected_worker.as_deref(), ev.worker_id.as_deref()]
             .into_iter()
             .flatten()
         {
-            if let Some(elig) = ineligible.get(candidate)
-                && (ev.event == event::STARTED || ev.event == event::PASSED)
-            {
+            let Some(elig) = eligibility.get(candidate) else {
+                violations.push(format!(
+                    "worker {candidate} is absent from the fleet snapshot"
+                ));
+                continue;
+            };
+            if !elig.is_schedulable() {
                 violations.push(format!(
                     "ineligible worker {candidate} ({}) received work on event '{}' (job {:?})",
                     elig.as_str(),
@@ -1839,9 +1866,10 @@ pub fn check_no_ineligible_worker_selected(
         }
     }
     if violations.is_empty() {
+        let ineligible = eligibility.values().filter(|w| !w.is_schedulable()).count();
         InvariantReport::pass(
             NAME,
-            format!("{} ineligible worker(s) received no work", ineligible.len()),
+            format!("{ineligible} ineligible worker(s) received no work"),
         )
     } else {
         InvariantReport::fail(NAME, "ineligible worker received work", violations)
@@ -2344,6 +2372,11 @@ mod tests {
         let report = check_no_ineligible_worker_selected(&run.events, &workers);
         assert!(!report.passed);
         assert!(report.violations.iter().any(|v| v.contains("disabled")));
+        let unknown = [LiveJobOutcome::remote("rchw-0002", "missing", 3, 1, 300)];
+        let run = build_live_storm_run(&cfg(), &workers, &unknown);
+        let report = check_no_ineligible_worker_selected(&run.events, &workers);
+        assert!(!report.passed);
+        assert!(report.violations.iter().any(|v| v.contains("missing")));
     }
 
     /// Two live outcomes that claim the same remote build id are caught.
@@ -2434,7 +2467,10 @@ mod tests {
     fn load_probe_version_requires_one_recognizable_rustc_line() {
         for (line, version) in [
             ("rustc 1.91.1 (abc 2025-11-07)\n", "1.91.1"),
-            ("rustc 1.97.0-nightly (abc 2026-03-26)\r\n", "1.97.0-nightly"),
+            (
+                "rustc 1.97.0-nightly (abc 2026-03-26)\r\n",
+                "1.97.0-nightly",
+            ),
         ] {
             assert_eq!(LoadProbeV1::parse_version(line), Some(version));
         }
@@ -2445,6 +2481,7 @@ mod tests {
             "rustc unknown",
             "rustc 1..0",
             "rustc 1.90.0.1",
+            "rustc 1.90.0-",
             "rustc 1.90.0\nother output",
             "rustc 1.90.0\u{1b}[m",
         ] {
@@ -2487,9 +2524,12 @@ mod tests {
         assert_eq!(failed.summary.proof_refusals, 0);
         assert!(!check_attach_cancel_guidance(&failed.events).passed);
         assert!(failed.events.iter().all(|e| e.event != event::PASSED));
-        assert!(failed.events.iter().all(|e| {
-            e.command_fingerprint.as_deref() == Some("rustc --version")
-        }));
+        for event in &failed.events {
+            assert_eq!(
+                event.command_fingerprint.as_deref(),
+                Some("rustc --version")
+            );
+        }
 
         let mut missing_id = receipt.clone();
         missing_id.remote_job_id = None;

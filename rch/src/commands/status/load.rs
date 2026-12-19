@@ -2,8 +2,9 @@
 //!
 //! `POST /self-test/load-canary` routes each planned load canary through `rchd`'s
 //! real scheduler, capacity queue, and durable `BuildHistory`, returning a
-//! signed-by-identity [`rch_common::storm_control::LoadCanaryReceipt`]. Only
-//! when **every** planned job returns a valid, unique scheduler receipt are the
+//! correlated [`rch_common::storm_control::LoadCanaryReceipt`]. The remote
+//! command is a toolchain probe. It builds and retrieves no artifacts. Only
+//! when every planned probe has a unique grant and confirmed release are the
 //! outcomes fed into [`rch_common::storm_control::build_live_storm_run`] and
 //! gated by [`rch_common::storm_control::check_all_invariants`].
 //!
@@ -21,8 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result};
 use rch_common::storm_control::{
     DEFAULT_LIVE_FAIRNESS_TOLERANCE, DEFAULT_LIVE_MAX_FALLBACK_RATIO, InvariantReport,
-    LiveDisposition, LoadCanaryReceipt, StormConfig, StormRun, StormWorker, WorkerEligibility,
-    all_passed, build_live_storm_run, check_all_invariants,
+    LOAD_REPORT_SCHEMA_VERSION, LOAD_SCOPE, LiveDisposition, LoadCanaryReceipt, StormConfig,
+    StormRun, StormWorker, WorkerEligibility, all_passed, build_live_storm_run,
+    check_all_invariants,
 };
 use rch_common::{ApiError, ApiResponse, ErrorCode};
 use serde::Serialize;
@@ -42,6 +44,7 @@ const DEFAULT_WAVES: usize = 3;
 const MAX_CONCURRENCY: usize = 64;
 const MAX_JOBS: usize = 1024;
 const MISSING_SCHEDULER_EVIDENCE: &str = "load_scheduler_evidence_unavailable";
+const INCOMPLETE_PROBES: &str = "load_probes_incomplete";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct LoadJobSpec {
@@ -128,9 +131,13 @@ impl LoadOutcome {
     }
 
     fn from_receipt(spec: &LoadJobSpec, receipt: LoadCanaryReceipt) -> Self {
+        let live = receipt.probe_v1.as_ref().is_some_and(|probe| {
+            !probe.simulated && probe.release_confirmed && probe.rustc_version.is_some()
+        });
         let state = match receipt.disposition {
-            LiveDisposition::Remote if receipt.canary_verified => LoadState::CanaryPassed,
-            LiveDisposition::Remote => LoadState::CanaryFailed,
+            LiveDisposition::Remote if live && receipt.canary_verified => LoadState::CanaryPassed,
+            LiveDisposition::Remote => LoadState::Unknown,
+            LiveDisposition::AdmittedUnconfirmed => LoadState::CanaryFailed,
             LiveDisposition::ProofRefused => LoadState::Refused,
             LiveDisposition::Cancelled => LoadState::Cancelled,
             LiveDisposition::LocalFallback | LiveDisposition::QueueTimeoutFallback => {
@@ -145,7 +152,9 @@ impl LoadOutcome {
             self_test_history_id: None,
             reported_worker: receipt.selected_worker.clone(),
             reported_canary_passed: Some(receipt.canary_verified),
-            reported_remote_time_ms: (receipt.disposition == LiveDisposition::Remote)
+            reported_remote_time_ms: receipt
+                .disposition
+                .is_remote()
                 .then_some(receipt.runtime_ms),
             reported_local_hash: None,
             reported_remote_hash: None,
@@ -155,7 +164,8 @@ impl LoadOutcome {
             admitted_slots: Some(receipt.admitted_slots),
             queue_depth: Some(receipt.queue_depth),
             queue_wait_ms: Some(receipt.queue_wait_ms),
-            artifact_verified_for_admitted_job: Some(receipt.canary_verified),
+            // A successful version probe produces no artifact to verify.
+            artifact_verified_for_admitted_job: None,
             local_fallback_executed: Some(receipt.disposition.is_local_fallback()),
             reason_code: receipt.reason.clone(),
             detail: receipt.detail.clone(),
@@ -333,8 +343,12 @@ fn decode_load_canary_receipt(spec: &LoadJobSpec, response: &str) -> Result<Load
     receipt
         .validate_for(&spec.submission_id)
         .map_err(|err| anyhow::anyhow!("Invalid load-canary receipt: {err}"))?;
+    anyhow::ensure!(
+        !receipt.disposition.is_remote() || receipt.admitted_slots == 1,
+        "Expected a one-slot load probe grant"
+    );
     if let Some(pinned) = spec.pinned_worker.as_deref()
-        && receipt.disposition == LiveDisposition::Remote
+        && receipt.disposition.is_remote()
     {
         anyhow::ensure!(
             receipt.selected_worker.as_deref() == Some(pinned),
@@ -609,7 +623,8 @@ impl LoadTrace {
             path: path.display().to_string(),
         };
         trace.record(&serde_json::json!({
-            "record": "plan", "schema_version": 2, "run_id": run_id,
+            "record": "plan", "schema_version": LOAD_REPORT_SCHEMA_VERSION, "run_id": run_id,
+            "qualification_scope": LOAD_SCOPE,
             "bead_id": LOAD_BEAD_ID, "planned_jobs": specs.len(), "qualified": false,
         }))?;
         for spec in specs {
@@ -643,6 +658,8 @@ impl LoadTrace {
         }
         self.record(&serde_json::json!({
             "record": "verdict",
+            "qualification_scope": LOAD_SCOPE,
+            "artifact_binding_to_admitted_job": "not_observed",
             "qualified": qualification.qualified,
             "passed": qualification.passed,
             "reason_code": qualification.reason_code,
@@ -708,12 +725,20 @@ fn evaluate_load_qualification(
 ) -> LoadQualification {
     let all_have_receipts = !specs.is_empty()
         && outcomes.len() == specs.len()
-        && outcomes.iter().all(|o| o.scheduler_receipt.is_some());
-    if !all_have_receipts {
+        && specs.iter().zip(outcomes).all(|(spec, outcome)| {
+            outcome.submission_id == spec.submission_id && outcome.scheduler_receipt.is_some()
+        });
+    // A trace containing only refusals can satisfy the numerical storm
+    // invariants vacuously. Every planned probe must actually have run.
+    if !all_have_receipts || outcomes.iter().any(|o| o.state != LoadState::CanaryPassed) {
         return LoadQualification {
             qualified: false,
             passed: false,
-            reason_code: MISSING_SCHEDULER_EVIDENCE,
+            reason_code: if all_have_receipts {
+                INCOMPLETE_PROBES
+            } else {
+                MISSING_SCHEDULER_EVIDENCE
+            },
             storm_run: None,
             invariants: Vec::new(),
         };
@@ -776,6 +801,7 @@ fn load_summary(outcomes: &[LoadOutcome], storm_run: Option<&StormRun>) -> serde
             "per_worker_slot_utilization": run.summary.per_worker_slot_utilization,
         });
     }
+    let accounted = !outcomes.is_empty() && outcomes.iter().all(|o| o.scheduler_receipt.is_some());
     serde_json::json!({
         "total_jobs": outcomes.len(),
         "client_requests_attempted": outcomes.iter().filter(|outcome| outcome.request_attempted).count(),
@@ -784,8 +810,11 @@ fn load_summary(outcomes: &[LoadOutcome], storm_run: Option<&StormRun>) -> serde
         "unknown": count(LoadState::Unknown),
         "observer_cancelled": count(LoadState::ObserverCancelled),
         "client_refused": count(LoadState::ClientRefused),
-        "remote_successes": null, "local_fallbacks": null, "proof_refusals": null,
-        "cancellations": null, "queue_timeouts": null, "p95_queue_wait_ms": null,
+        "remote_successes": accounted.then(|| count(LoadState::CanaryPassed)),
+        "local_fallbacks": accounted.then(|| outcomes.iter().filter(|o| o.local_fallback_executed == Some(true)).count()),
+        "proof_refusals": accounted.then(|| count(LoadState::Refused)),
+        "cancellations": accounted.then(|| count(LoadState::Cancelled)),
+        "queue_timeouts": null, "p95_queue_wait_ms": null,
         "per_worker_slot_utilization": null,
     })
 }
@@ -794,24 +823,31 @@ fn scheduler_evidence(qualification: Option<&LoadQualification>) -> serde_json::
     if let Some(q) = qualification
         && q.qualified
     {
+        let queued = q.storm_run.as_ref().is_some_and(|run| {
+            run.events
+                .iter()
+                .any(|event| event.event == rch_common::storm_control::event::QUEUED)
+        });
         return serde_json::json!({
             "qualified": true,
+            "qualification_scope": LOAD_SCOPE,
             "passed": q.passed,
             "reason_code": q.reason_code,
             "admitted_job_identities": "daemon_build_history_attested",
             "worker_selection": "daemon_scheduler_observed",
-            "queue_contention": "daemon_queue_observed",
+            "queue_contention": if queued { "daemon_queue_observed" } else { "not_observed" },
             "slot_admission_and_release": "daemon_attested",
             "fairness": "storm_invariants_evaluated",
-            "artifact_binding_to_admitted_job": "remote_canary_verified",
+            "artifact_binding_to_admitted_job": "not_observed",
             "strict_remote_execution": "attested_no_local_fallback",
             "retain_all_source_handling": "stateless_remote_probe",
-            "native_fleet_validation": "performed",
+            "native_fleet_validation": "not_performed",
         });
     }
     serde_json::json!({
         "qualified": false, "passed": false,
-        "reason_code": MISSING_SCHEDULER_EVIDENCE,
+        "qualification_scope": LOAD_SCOPE,
+        "reason_code": qualification.map_or(MISSING_SCHEDULER_EVIDENCE, |q| q.reason_code),
         "admitted_job_identities": "not_observed",
         "worker_selection": "client_requested_not_scheduler_observed",
         "queue_contention": "not_observed",
@@ -906,7 +942,7 @@ pub(super) async fn run_load_storm(
                     .await;
         }
     }
-    let qualification = if dry_run {
+    let mut qualification = if dry_run {
         LoadQualification {
             qualified: false,
             passed: false,
@@ -921,6 +957,9 @@ pub(super) async fn run_load_storm(
     if let Some(trace) = trace.as_mut()
         && let Err(error) = trace.finish(&outcomes, &qualification)
     {
+        qualification.qualified = false;
+        qualification.passed = false;
+        qualification.reason_code = "load_trace_incomplete";
         problem = Some((
             ErrorCode::InternalLoggingError,
             format!("Incomplete retained load trace: {error:#}"),
@@ -928,6 +967,12 @@ pub(super) async fn run_load_storm(
     }
     // All tasks are joined and evidence synchronized before reporting/exiting.
     drop(trace);
+    if qualification.reason_code == INCOMPLETE_PROBES && problem.is_none() {
+        problem = Some((
+            ErrorCode::WorkerSelfTestFailed,
+            "One or more scheduler probes lack confirmed live rustc output and release. Inspect the outcomes and check the daemon version.".to_string(),
+        ));
+    }
     let summary = load_summary(&outcomes, qualification.storm_run.as_ref());
     let held = qualification
         .invariants
@@ -943,13 +988,14 @@ pub(super) async fn run_load_storm(
         },
     );
     if ctx.is_json() {
-        let execution_kind = if qualification.qualified {
-            "live_load_qualification"
-        } else {
+        let execution_kind = if dry_run || !outcomes.iter().any(|o| o.request_attempted) {
             "load_preflight"
+        } else {
+            "live_scheduler_probe"
         };
         let payload = serde_json::json!({
-            "schema_version": 2,
+            "schema_version": LOAD_REPORT_SCHEMA_VERSION,
+            "qualification_scope": LOAD_SCOPE,
             "run_id": run_id, "bead_id": LOAD_BEAD_ID, "mode": "load",
             "execution_kind": execution_kind,
             "dry_run": dry_run, "daemon_reachable": daemon_reachable,
@@ -979,13 +1025,14 @@ pub(super) async fn run_load_storm(
         std::process::exit(1);
     }
     let header = if qualification.qualified && qualification.passed {
-        "Live load qualification — PASSED"
+        "Live scheduler probes — PASSED"
     } else if qualification.qualified {
-        "Live load qualification — FAILED"
+        "Live scheduler probes — FAILED"
     } else {
-        "Load preflight — NOT fleet qualification"
+        "Scheduler probes — unqualified"
     };
     println!("{}", ctx.style().format_header(header));
+    println!("  Probes run rustc --version. Compilation and artifact retrieval are untested.");
     println!(
         "  planned: {} · accounted: {} · qualified: {}",
         specs.len(),
@@ -1000,9 +1047,7 @@ pub(super) async fn run_load_storm(
             println!("    [{mark}] {}: {}", inv.name, inv.detail);
         }
     } else {
-        println!(
-            "  Admission identities, queue contention, slots, fairness and native artifacts: NOT OBSERVED"
-        );
+        println!("  Incomplete scheduler evidence. See individual outcomes in the trace.");
     }
     if let Some((_, problem_msg)) = &problem {
         println!("  {problem_msg}");
@@ -1042,6 +1087,14 @@ fn refuse_load_plan(specs: &[LoadJobSpec], detail: &str) -> Vec<LoadOutcome> {
 mod tests {
     use super::*;
     use crate::ui::{OutputConfig, OutputFormat};
+
+    fn live_probe() -> rch_common::storm_control::LoadProbeV1 {
+        rch_common::storm_control::LoadProbeV1 {
+            rustc_version: Some("1.94.0".to_string()),
+            simulated: false,
+            release_confirmed: true,
+        }
+    }
 
     #[test]
     fn failed_load_invariants_retain_outcomes_in_one_machine_report() {
@@ -1448,6 +1501,7 @@ mod tests {
                         queue_wait_ms: if seq >= 102 { 15 } else { 0 },
                         runtime_ms: 80,
                         canary_verified: true,
+                        probe_v1: Some(live_probe()),
                         reason: "admitted_and_verified".to_string(),
                         detail: None,
                     };
@@ -1468,10 +1522,92 @@ mod tests {
             qualification.invariants
         );
         assert_eq!(qualification.invariants.len(), 5);
-        assert_eq!(scheduler_evidence(Some(&qualification))["qualified"], true);
+        let evidence = scheduler_evidence(Some(&qualification));
+        assert_eq!(evidence["qualified"], true);
+        assert_eq!(evidence["queue_contention"], "daemon_queue_observed");
+        assert_eq!(evidence["artifact_binding_to_admitted_job"], "not_observed");
+        assert_eq!(evidence["native_fleet_validation"], "not_performed");
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| o.artifact_verified_for_admitted_job.is_none())
+        );
         let summary = load_summary(&outcomes, qualification.storm_run.as_ref());
         assert_eq!(summary["remote_successes"], 4);
         assert_eq!(summary["local_fallbacks"], 0);
+    }
+
+    #[test]
+    fn scheduler_probe_rejects_missing_live_evidence_and_preserves_admitted_failures() {
+        let workers = vec![status_worker("w1", "healthy", "closed")];
+        let specs = [spec("rchw-probe")];
+        let evaluate = |wire: &serde_json::Value| {
+            let outcome = decode_load_canary_receipt(&specs[0], &wire.to_string()).unwrap();
+            let q = evaluate_load_qualification(
+                "run",
+                &workers,
+                &specs,
+                std::slice::from_ref(&outcome),
+                30,
+            );
+            (outcome, q)
+        };
+        let legacy = serde_json::json!({
+            "submission_id":"rchw-probe", "disposition":"remote",
+            "selected_worker":"w1", "remote_job_id":30159076625219825u64,
+            "admitted_slots":1, "queued":false, "queue_depth":0, "queue_wait_ms":0,
+            "runtime_ms":5, "canary_verified":true, "reason":"admitted_and_verified"
+        });
+        let (outcome, q) = evaluate(&legacy);
+        assert_eq!(outcome.state, LoadState::Unknown);
+        assert!(outcome.artifact_verified_for_admitted_job.is_none());
+        assert!(!q.qualified && !q.passed);
+        let mut wire = legacy.clone();
+        wire["probe_v1"] = serde_json::to_value(live_probe()).unwrap();
+        let (_, q) = evaluate(&wire);
+        assert!(q.qualified && q.passed);
+        assert_eq!(
+            scheduler_evidence(Some(&q))["queue_contention"],
+            "not_observed"
+        );
+
+        wire["admitted_slots"] = 2.into();
+        assert!(decode_load_canary_receipt(&specs[0], &wire.to_string()).is_err());
+        wire["admitted_slots"] = 1.into();
+        wire["probe_v1"]["release_confirmed"] = false.into();
+        assert!(decode_load_canary_receipt(&specs[0], &wire.to_string()).is_err());
+        wire["disposition"] = "admitted_unconfirmed".into();
+        wire["canary_verified"] = false.into();
+        wire["reason"] = "canary_release_unconfirmed".into();
+        let (outcome, q) = evaluate(&wire);
+        assert_eq!(outcome.state, LoadState::CanaryFailed);
+        assert_eq!(outcome.remote_job_id, Some(30159076625219825));
+        assert_eq!(outcome.admitted_slots, Some(1));
+        assert_eq!(outcome.reported_remote_time_ms, Some(5));
+        assert_eq!(outcome.local_fallback_executed, Some(false));
+        assert_eq!(outcome.selected_worker.as_deref(), Some("w1"));
+        assert!(!q.qualified && !q.passed);
+        let summary = load_summary(&[outcome], q.storm_run.as_ref());
+        assert_eq!(summary["total_jobs"], 1);
+        assert_eq!(summary["remote_successes"], 0);
+        assert_eq!(summary["proof_refusals"], 0);
+
+        let mut simulated = legacy;
+        simulated["probe_v1"] = serde_json::json!({
+            "simulated":true,"rustc_version":null,"release_confirmed":true
+        });
+        let (outcome, q) = evaluate(&simulated);
+        assert_eq!(outcome.state, LoadState::Unknown);
+        assert!(!q.qualified && !q.passed);
+        let refused = serde_json::json!({
+            "submission_id":"rchw-probe", "disposition":"proof_refused",
+            "admitted_slots":0, "queued":false, "queue_depth":0, "queue_wait_ms":0,
+            "runtime_ms":0, "canary_verified":false, "reason":"no_workers"
+        });
+        let (outcome, q) = evaluate(&refused);
+        assert!(!q.qualified && !q.passed);
+        assert_eq!(q.reason_code, INCOMPLETE_PROBES);
+        assert_eq!(load_summary(&[outcome], None)["proof_refusals"], 1);
     }
 
     #[tokio::test]
@@ -1498,6 +1634,7 @@ mod tests {
                 queue_wait_ms: 0,
                 runtime_ms: 40,
                 canary_verified: true,
+                probe_v1: Some(live_probe()),
                 reason: "admitted_and_verified".to_string(),
                 detail: None,
             };
@@ -1530,6 +1667,7 @@ mod tests {
                 queue_wait_ms: 0,
                 runtime_ms: 40,
                 canary_verified: true,
+                probe_v1: Some(live_probe()),
                 reason: "admitted_and_verified".to_string(),
                 detail: None,
             };
@@ -1561,6 +1699,7 @@ mod tests {
             queue_wait_ms: 0,
             runtime_ms: 25,
             canary_verified: true,
+            probe_v1: Some(live_probe()),
             reason: "admitted_and_verified".to_string(),
             detail: None,
         };
@@ -1621,6 +1760,7 @@ mod tests {
             queue_wait_ms: 0,
             runtime_ms: 10,
             canary_verified: true,
+            probe_v1: Some(live_probe()),
             reason: "admitted_and_verified".to_string(),
             detail: None,
         };
