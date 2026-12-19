@@ -6574,12 +6574,20 @@ pub async fn run_exec(
             // Completion fences the old capacity sample even for a prelaunch
             // refusal. Use the existing daemon probe path; an unsuccessful
             // refresh cannot waive the selector's strict freshness check.
-            if let Err(error) = crate::commands::send_daemon_command_to_socket(
+            let refresh_start = Instant::now();
+            let refresh_result = crate::commands::refresh_cold_retry_capacity(
                 Path::new(&config.general.socket_path),
-                "GET /workers/capabilities?refresh=true\n",
+                &worker.id,
             )
-            .await
-            {
+            .await;
+            info!(
+                local_wrapper_id = %wrapper_id,
+                build_id = remote_build_id,
+                worker = %worker.id,
+                refresh_ms = refresh_start.elapsed().as_millis() as u64,
+                "Cold retry capacity request finished"
+            );
+            if let Err(error) = refresh_result {
                 warn!(%error, "Could not refresh capacity before cold disk admission");
             }
             let preferred = vec![worker.id.clone()];

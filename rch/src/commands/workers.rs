@@ -948,6 +948,19 @@ fn workers_capabilities_request(refresh: bool, worker_id: Option<&str>) -> Strin
     command
 }
 
+/// A prelaunch pool change permits one retry on the original worker. Keep the
+/// refresh on the same daemon and avoid probing unrelated workers. Only the
+/// subsequent selection can establish whether the new disk budget fits.
+#[cfg(unix)]
+pub(crate) async fn refresh_cold_retry_capacity(
+    socket: &Path,
+    worker: &rch_common::WorkerId,
+) -> Result<()> {
+    let request = workers_capabilities_request(true, Some(worker.as_str()));
+    super::send_daemon_command_to_socket(socket, &request).await?;
+    Ok(())
+}
+
 /// A direct CLI probe never publishes its own observations into daemon state.
 /// Only a fresh daemon-owned probe of its current worker may clear old verdicts.
 /// Report that independent outcome without conflating it with build admission.
@@ -2824,6 +2837,33 @@ mod probe_summary_tests {
             workers_capabilities_request(false, None),
             "GET /workers/capabilities?refresh=false\n",
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_retry_refresh_contacts_only_the_original_worker() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = rch_common::testing::short_socket_dir();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket)?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = String::new();
+            stream.read_to_string(&mut request).await?;
+            stream
+                .write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"workers\":[]}\n")
+                .await?;
+            Ok::<_, std::io::Error>(request)
+        });
+        let worker = rch_common::WorkerId::new("warm&worker=other");
+        refresh_cold_retry_capacity(&socket, &worker).await?;
+        assert_eq!(
+            server.await??,
+            "GET /workers/capabilities?refresh=true&worker=warm%26worker%3Dother\n"
+        );
+        Ok(())
     }
 
     #[test]

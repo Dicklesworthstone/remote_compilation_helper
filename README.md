@@ -1571,7 +1571,10 @@ would send you looking in the wrong place.
 To investigate repeated `Selected worker` messages in an exec log, group
 them by `local_wrapper_id` and compare `pipeline_attempt` and `build_id`.
 A change in the target pool before launch can require a second reservation
-on the same worker. The log records the requested cold budget in `cold_gib`.
+on the same worker. The client requests a capacity refresh for that worker
+alone. The log records the requested cold budget in `cold_gib` and the
+time spent on the refresh request in `refresh_ms`. The daemon still checks
+disk space before granting the new reservation.
 
 The final attempt's `transfer` reports `upload_bytes` and `upload_files`
 for source and `download_bytes` and `download_files` for artifacts **plus**

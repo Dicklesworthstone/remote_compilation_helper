@@ -58,6 +58,8 @@ pub use status::{
 pub use queue::{cancel_build, queue_status};
 
 // Re-export workers commands for backward compatibility
+#[cfg(unix)]
+pub(crate) use workers::refresh_cold_retry_capacity;
 pub use workers::{
     workers_benchmark_filtered, workers_capabilities, workers_compare, workers_disable,
     workers_drain, workers_enable, workers_list, workers_probe,
