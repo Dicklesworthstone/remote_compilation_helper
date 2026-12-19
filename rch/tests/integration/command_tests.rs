@@ -4498,8 +4498,13 @@ impl FallbackDaemonServer {
                             "phase": heartbeat["phase"],
                         })
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
-                        && route
-                            .starts_with("POST /workers/mock-job-worker/runtime-execution-failure?")
+                        && ["runtime-execution-failure", "process-observation-failure"]
+                            .iter()
+                            .any(|report| {
+                                route.starts_with(&format!(
+                                    "POST /workers/mock-job-worker/{report}?"
+                                ))
+                            })
                     {
                         json!({
                             "status": "ok", "build_id": 42,
@@ -5401,10 +5406,28 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
         assert!(!run.job_leases[0].terminal_acknowledged);
         assert!(run.job_leases[0].exit_code.is_none());
         assert_eq!(run.job_leases[0].identity.remote_build_id, Some(42));
+        // An unconfirmed exit is lost process observation. The owner reports
+        // it for temporary bypass and keeps the reservation (5a6d2eae), so no
+        // release, quarantine or other worker action may follow.
+        let report = format!(
+            "POST /workers/mock-job-worker/process-observation-failure?build_id=42&local_wrapper_id={}",
+            urlencoding::encode(&run.job_leases[0].identity.local_wrapper_id)
+        );
+        let worker_requests: Vec<_> = run
+            .daemon_requests
+            .iter()
+            .filter(|r| r.starts_with("POST /workers/"))
+            .collect();
+        assert_eq!(
+            worker_requests,
+            [&report],
+            "{exit_code}: {:?}",
+            run.daemon_requests
+        );
         assert!(
             !run.daemon_requests
                 .iter()
-                .any(|r| r.starts_with("POST /release-worker?") || r.starts_with("POST /workers/")),
+                .any(|r| r.starts_with("POST /release-worker?")),
             "{exit_code}: {:?}",
             run.daemon_requests
         );
