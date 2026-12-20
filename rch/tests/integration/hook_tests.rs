@@ -490,6 +490,187 @@ fn hook_shell_installer_uses_the_same_editor_even_without_jq() {
     }
 }
 
+// install.sh's Claude hook step against a stand-in `rch` (#180). The
+// installer is served from main and can be newer than the release it
+// installs: a release whose `hook install` has no `--dry-run` must skip the
+// step without failing the install, and its older settings writer must never
+// run. With the flag, the step previews first and writes only after a clean
+// preview. The stand-in records every call; nothing real is touched.
+// Help text shaped like the released 2.1.45 binary (no --dry-run).
+#[cfg(unix)]
+const HOOK_STEP_OLD_HELP: &str = "Install the Claude Code hook\n\n\
+    Usage: rch hook install [OPTIONS]\n\n\
+    Options:\n  \
+    -v, --verbose          Enable verbose output\n      \
+    --json             Output JSON\n      \
+    --no-self-healing  Disable self-healing for this invocation\n  \
+    -h, --help             Print help\n";
+#[cfg(unix)]
+const HOOK_STEP_SETTINGS: &[u8] = br#"{"permissions":{"deny":["example"]}}"#;
+#[cfg(unix)]
+const HOOK_STEP_HELP_CALL: &str = "--no-self-healing hook install --help";
+#[cfg(unix)]
+const HOOK_STEP_PREVIEW_CALL: &str = "--json --no-self-healing hook install --dry-run";
+#[cfg(unix)]
+const HOOK_STEP_WRITE_CALL: &str = "--json --no-self-healing hook install";
+
+// Help text shaped like main (with --dry-run).
+#[cfg(unix)]
+fn hook_step_new_help() -> String {
+    HOOK_STEP_OLD_HELP.replace(
+        "  -h, --help",
+        "      --dry-run          Validate and preview without writing files\n  -h, --help",
+    )
+}
+
+#[cfg(unix)]
+struct HookStepRun {
+    succeeded: bool,
+    output: String,
+    calls: Vec<String>,
+    settings_untouched: bool,
+}
+
+#[cfg(unix)]
+fn run_installer_hook_step(help: &str, preview: u8, write: u8, with_binary: bool) -> HookStepRun {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    let home = root.path().join("home");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let settings = home.join(".claude/settings.json");
+    std::fs::write(&settings, HOOK_STEP_SETTINGS).unwrap();
+    if with_binary {
+        let stub = bin.join("rch");
+        std::fs::write(
+            &stub,
+            "#!/bin/bash\n\
+             printf '%s\\n' \"$*\" >> \"$RCH_TEST_CALLS\"\n\
+             case \" $* \" in\n\
+             *\" --help \"*) cat \"$RCH_TEST_HELP\"; exit 0 ;;\n\
+             *\" --dry-run \"*) exit \"${RCH_TEST_PREVIEW_STATUS:-0}\" ;;\n\
+             *\" hook install \"*) exit \"${RCH_TEST_WRITE_STATUS:-0}\" ;;\n\
+             esac\n\
+             exit 64\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let calls = root.path().join("calls.txt");
+    let help_file = root.path().join("help.txt");
+    std::fs::write(&help_file, help).unwrap();
+    let installer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../install.sh");
+    let output = Command::new("bash")
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("RCH_INSTALLER_LIB", "1")
+        .env("RCH_INSTALL_DIR", &bin)
+        .env("RCH_TEST_CALLS", &calls)
+        .env("RCH_TEST_HELP", &help_file)
+        .env("RCH_TEST_PREVIEW_STATUS", preview.to_string())
+        .env("RCH_TEST_WRITE_STATUS", write.to_string())
+        .env("NO_COLOR", "1")
+        .args([
+            "-c",
+            r#"source "$1"; USE_GUM=false; configure_claude_hook"#,
+            "test",
+        ])
+        .arg(&installer)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    HookStepRun {
+        succeeded: output.status.success(),
+        output: format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        calls: std::fs::read_to_string(&calls)
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default(),
+        settings_untouched: std::fs::read(&settings).unwrap() == HOOK_STEP_SETTINGS,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_skips_a_release_without_the_preview_and_succeeds() {
+    let run = run_installer_hook_step(HOOK_STEP_OLD_HELP, 0, 0, true);
+    assert!(run.succeeded, "{}", run.output);
+    assert_eq!(run.calls, [HOOK_STEP_HELP_CALL]);
+    assert!(
+        run.output.contains("predates 'hook install --dry-run'"),
+        "{}",
+        run.output
+    );
+    assert!(
+        run.output.contains("run 'rch hook install'"),
+        "{}",
+        run.output
+    );
+    assert!(run.settings_untouched);
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_writes_only_after_a_clean_preview() {
+    let run = run_installer_hook_step(&hook_step_new_help(), 0, 0, true);
+    assert!(run.succeeded, "{}", run.output);
+    assert_eq!(
+        run.calls,
+        [
+            HOOK_STEP_HELP_CALL,
+            HOOK_STEP_PREVIEW_CALL,
+            HOOK_STEP_WRITE_CALL
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_failed_preview_stops_before_any_write() {
+    let run = run_installer_hook_step(&hook_step_new_help(), 1, 0, true);
+    assert!(!run.succeeded, "{}", run.output);
+    assert_eq!(run.calls, [HOOK_STEP_HELP_CALL, HOOK_STEP_PREVIEW_CALL]);
+    assert!(run.output.contains("the preview failed"), "{}", run.output);
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_failed_write_fails_the_step() {
+    let run = run_installer_hook_step(&hook_step_new_help(), 0, 1, true);
+    assert!(!run.succeeded, "{}", run.output);
+    assert_eq!(
+        run.calls,
+        [
+            HOOK_STEP_HELP_CALL,
+            HOOK_STEP_PREVIEW_CALL,
+            HOOK_STEP_WRITE_CALL
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_fails_when_the_binary_prints_no_help() {
+    let run = run_installer_hook_step("", 0, 0, true);
+    assert!(!run.succeeded, "{}", run.output);
+    assert_eq!(run.calls, [HOOK_STEP_HELP_CALL]);
+    assert!(run.settings_untouched);
+}
+
+#[cfg(unix)]
+#[test]
+fn installer_hook_step_fails_without_a_binary() {
+    let run = run_installer_hook_step(&hook_step_new_help(), 0, 0, false);
+    assert!(!run.succeeded, "{}", run.output);
+    assert!(run.calls.is_empty(), "{:?}", run.calls);
+}
+
 #[cfg(unix)]
 #[test]
 fn codex_hook_uses_the_selected_home_and_never_promises_host_trust() {
