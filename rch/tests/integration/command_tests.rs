@@ -2395,6 +2395,77 @@ if [ "$1" = fixture@old.invalid ]; then exit 74; fi
     }
 }
 
+/// A denied descriptor census is a successful preview with a retained pool.
+/// SSH diagnostics must never become evidence of availability.
+#[cfg(target_os = "linux")]
+#[test]
+fn gc_reports_unreadable_processes_in_json_and_verbose_previews() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let home = root.path();
+    let ssh = home.join("ssh");
+    std::fs::write(
+        &ssh,
+        r#"#!/bin/sh
+request="$* $(cat)"
+case "$request" in
+    *"source-claim-roots inventory"*) echo '{"schema_version":1,"roots":[]}'; exit 0 ;;
+    *RCH_GC_GATES*)
+        echo 'RCH_GC_ROOT resolved /data/projects'
+        echo 'RCH_GC_GATES handles=0 handles_source=none procs=1'
+        echo 'RCH_TARGET_ENTRY 1 2048 unknown free /data/projects/test/.rch-target-w-pool-2'
+        echo 'RCH_GC_CENSUS_BLOCKER {"pid":13,"comm":"(sd-pam)","error":"PermissionDenied"}' >&2
+        echo 'RCH_GC_CENSUS_BLOCKER {"pid":0,"comm":"bad","error":"error"}' >&2
+        echo 'RCH_GC_CENSUS_BLOCKER {"pid":' >&2 ;;
+    *) echo 'RCH_GC_CLAIMS incomplete-handles' ;;
+esac
+echo 'RCH_GC_CENSUS_BLOCKER {"pid":7,"comm":"sshd-session","error":"PermissionDenied"}' >&2
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        home.join("workers.toml"),
+        "[[workers]]\nid='w'\nhost='fixture.invalid'\nuser='fixture'\nidentity_file='missing'\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths([home, std::path::Path::new("/usr/bin")]).unwrap();
+    let run = |flag: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home)
+            .env("RCH_CONFIG_DIR", home)
+            .env("PATH", &path)
+            .current_dir(home)
+            .args(["--no-self-healing", "gc", "--dry-run"])
+            .args(["--workers", "w", flag])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json: serde_json::Value = serde_json::from_str(&run("--json")).unwrap();
+    let worker = &json["data"]["workers"][0];
+    assert_eq!(worker["gates"]["open_descriptors"], false);
+    assert_eq!(worker["would_remove"], 0);
+    assert_eq!(worker["dirs"][0]["verdict"], "keep");
+    assert_eq!(
+        worker["gates"]["open_descriptor_blockers"],
+        serde_json::json!([
+            {"pid":7,"comm":"sshd-session","error":"PermissionDenied"},
+            {"pid":13,"comm":"(sd-pam)","error":"PermissionDenied"}
+        ])
+    );
+    let text = run("--verbose");
+    assert!(text.contains("pid=7 comm=\"sshd-session\""), "{text}");
+    assert!(text.contains("pid=13 comm=\"(sd-pam)\""), "{text}");
+    assert!(text.contains("gc-proc-references-v1"), "{text}");
+}
+
 /// Controlled SSH replies exercise the real CLI and both inventory reports.
 /// A helper can write rows before failing. Only a completed root is usable.
 #[cfg(target_os = "linux")]

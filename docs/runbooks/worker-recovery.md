@@ -377,6 +377,18 @@ Target GC, local staging cleanup and upload scratch pruning also need reliable
 process visibility. On Linux they use the system reader below when present.
 Without it, the worker's native census must succeed. A denied read, a broken
 reader link or a failed snapshot leaves the handle check unavailable.
+Use `rch gc --dry-run --workers <worker-id> --verbose` to see the PIDs,
+process names and read errors reported by the Linux census. In JSON, look at
+`data.workers[].gates.open_descriptor_blockers`. Each entry has a `pid`, a
+best-effort `comm` (null when unavailable) and an `error`. The list combines
+observations from inventory, collection rechecks and abandoned claims.
+An empty list can mean an older reader, a missing snapshot or a failure
+before process inspection. Check `gates.open_descriptors` separately.
+
+An SSH session or `(sd-pam)` can be unreadable even under the worker's own
+account. A process name cannot rule out inherited open files. Leave these
+processes running and use the dedicated reader below on affected hosts.
+
 Run these checks as the worker login on a host **without** the system reader.
 The first must print `rch-wkr proc-references v1` and both must exit zero.
 

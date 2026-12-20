@@ -6486,6 +6486,7 @@ async fn handle_gc(
         let mut inventory_upgrade_required = false;
         let mut timed_out = false;
         let mut scanned_roots: Vec<serde_json::Value> = Vec::new();
+        let mut descriptor_blockers = Vec::new();
         let mut gates_available = reap::GateAvailability {
             handles: true,
             processes: true,
@@ -6517,6 +6518,9 @@ async fn handle_gc(
                 Ok(result) if result.success() => {
                     if result.stdout.lines().any(|line| line.starts_with("RCH_GC_GATES ")) {
                         let gates = reap::parse_gate_availability(&result.stdout);
+                        if !gates.handles && !windows {
+                            descriptor_blockers.extend(reap::GcCensusBlocker::from_stderr(&result.stderr));
+                        }
                         gates_available.handles &= gates.handles;
                         gates_available.processes &= gates.processes;
                         gate_runs += 1;
@@ -6697,6 +6701,7 @@ async fn handle_gc(
                 };
                 match run_gc_surface_command(worker, &command, deadline, &mut output_budget).await {
                     Ok(result) if result.success() => {
+                        descriptor_blockers.extend(reap::GcCensusBlocker::from_stderr(&result.stderr));
                         if let Some((removed, freed_kb)) =
                             reap::parse_worker_reap_metrics(&result.stdout)
                         {
@@ -6773,6 +6778,7 @@ async fn handle_gc(
         {
             Ok(result) if result.success() => {
                 let (status, claims) = reap::parse_gc_claim_reports(&result.stdout);
+                descriptor_blockers.extend(reap::GcCensusBlocker::from_stderr(&result.stderr));
                 serde_json::json!({
                     "status": status.unwrap_or_else(|| "no-report".to_string()),
                     "min_age_minutes": reap::ABANDONED_GC_CLAIM_MIN_MINUTES,
@@ -6930,6 +6936,10 @@ async fn handle_gc(
         } else {
             "complete"
         };
+        // The inventory, apply batches and abandoned claims can all encounter
+        // the same PID. These diagnostics never participate in a verdict.
+        descriptor_blockers.sort_unstable();
+        descriptor_blockers.dedup();
         serde_json::json!({
             "id": worker.id.as_str(),
             "inventory_only": windows,
@@ -6949,6 +6959,7 @@ async fn handle_gc(
             "unknown_batch_paths": unknown_batch_paths,
             "gates": {
                 "open_descriptors": gates_available.handles,
+                "open_descriptor_blockers": descriptor_blockers,
                 "processes": gates_available.processes,
             },
             "scanned_roots": scanned_roots,
@@ -7094,6 +7105,22 @@ async fn handle_gc(
                     "    {} directories with unavailable liveness checks are kept",
                     style.muted("!")
                 );
+            }
+            if ctx.is_verbose() && report["inventory_only"] != true {
+                let blockers = report["gates"]["open_descriptor_blockers"].as_array();
+                for blocker in blockers.into_iter().flatten() {
+                    println!(
+                        "    descriptor census blocked by pid={} comm={:?} ({})",
+                        blocker["pid"],
+                        blocker["comm"].as_str().unwrap_or("<unavailable>"),
+                        blocker["error"].as_str().unwrap_or("unknown"),
+                    );
+                }
+                if !handles_ok || blockers.is_some_and(|records| !records.is_empty()) {
+                    println!(
+                        "    On Linux, check the worker's procfs visibility and the optional gc-proc-references-v1 reader. See docs/runbooks/worker-recovery.md."
+                    );
+                }
             }
             for root in report["scanned_roots"].as_array().into_iter().flatten() {
                 if let Some(skipped) = root["skipped"].as_str() {

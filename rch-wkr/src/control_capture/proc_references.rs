@@ -1,6 +1,7 @@
 //! Produce pathname evidence for the checked GC snapshot writer on Linux.
 
 use rch_common::process_identity::{ProcessObservation, observe_process};
+use rch_common::stale_target_reap::GcCensusBlocker;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -24,16 +25,16 @@ pub(super) fn capture() -> io::Result<i32> {
         seen: HashSet::new(),
         read_link: |link| fs::read_link(link),
     };
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        if let Some(pid) = decimal_id(&entry.file_name()) {
-            scan_process(&entry.path(), pid, &mut paths, |pid| {
-                observe_process(pid) == ProcessObservation::Absent
-            })
-            // Name the process: a bare errno cannot be traced to a holder.
-            .map_err(|error| io::Error::new(error.kind(), format!("/proc/{pid}: {error}")))?;
-        }
-    }
+    let processes = fs::read_dir("/proc")?.filter_map(|entry| match entry {
+        Ok(entry) => decimal_id(&entry.file_name()).map(|pid| Ok((entry.path(), pid))),
+        Err(error) => Some(Err(error)),
+    });
+    scan_processes(
+        processes,
+        &mut paths,
+        |pid| observe_process(pid) == ProcessObservation::Absent,
+        &mut io::stderr().lock(),
+    )?;
     paths.output.flush()?;
     Ok(0)
 }
@@ -180,56 +181,101 @@ const SETTLE_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 // Immediate rereads of one listed descriptor whose number was reused.
 const DESCRIPTOR_REREADS: u32 = 8;
 
-fn scan_process<W: Write>(
+fn scan_process_once<W: Write>(
     process: &Path,
     pid: u32,
     paths: &mut References<W>,
-    absent: impl Fn(u32) -> bool,
 ) -> io::Result<()> {
-    let scan = |paths: &mut References<W>| -> io::Result<()> {
-        let mut saw_leader = false;
-        for task in fs::read_dir(process.join("task"))? {
-            let task = task?;
-            let tid =
-                decimal_id(&task.file_name()).ok_or_else(|| io::Error::other("invalid task ID"))?;
-            saw_leader |= tid == pid;
-            let path = task.path();
-            if let Err(error) = scan_task(&path, paths)
-                && (tid == pid || !vanished_task(&path, &error))
-            {
-                return Err(error);
-            }
-        }
-        if !saw_leader {
-            return Err(io::Error::from(io::ErrorKind::NotFound));
-        }
-        Ok(())
-    };
-    let mut delays = SETTLE_DELAYS_MS.into_iter();
-    loop {
-        match scan(paths) {
-            // The process identity witness also handles single-thread zombies.
-            // A zombie leader with surviving threads is never group absence.
-            // A denial is rescanned, but never becomes absence on the
-            // witness's word: a reaped process reads as missing next time.
-            Err(error) if released(&error) => {
-                if disappeared(&error) && absent(pid) {
-                    return Ok(());
-                }
-                let Some(delay) = delays.next() else {
-                    return Err(error);
-                };
-                std::thread::sleep(Duration::from_millis(delay));
-            }
-            result => return result,
+    let mut saw_leader = false;
+    for task in fs::read_dir(process.join("task"))? {
+        let task = task?;
+        let tid =
+            decimal_id(&task.file_name()).ok_or_else(|| io::Error::other("invalid task ID"))?;
+        saw_leader |= tid == pid;
+        let path = task.path();
+        if let Err(error) = scan_task(&path, paths)
+            && (tid == pid || !vanished_task(&path, &error))
+        {
+            return Err(error);
         }
     }
+    if !saw_leader {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(())
+}
+
+/// Retry unresolved PIDs together. Sleeping 255 ms per inaccessible process
+/// would exhaust the snapshot deadline on an ordinary multi-user host.
+fn scan_processes<W: Write>(
+    processes: impl IntoIterator<Item = io::Result<(PathBuf, u32)>>,
+    paths: &mut References<W>,
+    absent: impl Fn(u32) -> bool,
+    diagnostics: &mut impl Write,
+) -> io::Result<()> {
+    let mut first_failure = None;
+    let mut pending = Vec::new();
+    let mut visit = |(process, pid): (PathBuf, u32), retry: bool, pending: &mut Vec<_>| {
+        let Err(error) = scan_process_once(&process, pid, paths) else {
+            return;
+        };
+        // Only a missing entry plus confirmed group absence can clear a PID.
+        // A permission denial, including one for a session process, never can.
+        if disappeared(&error) && absent(pid) {
+            return;
+        }
+        if retry && released(&error) {
+            pending.push((process, pid));
+            return;
+        }
+        first_failure
+            .get_or_insert_with(|| io::Error::new(error.kind(), format!("/proc/{pid}: {error}")));
+        let comm = fs::read(process.join("comm")).ok().map(|bytes| {
+            String::from_utf8_lossy(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).into_owned()
+        });
+        let blocker = GcCensusBlocker {
+            pid,
+            comm,
+            error: format!("{:?}", error.kind()),
+        };
+        // A diagnostic write failure cannot change the census verdict.
+        if let Ok(json) = serde_json::to_string(&blocker) {
+            let _ = writeln!(diagnostics, "{}{json}", GcCensusBlocker::PREFIX);
+        }
+    };
+    for process in processes {
+        visit(process?, true, &mut pending);
+    }
+    for (round, delay) in SETTLE_DELAYS_MS.into_iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        for process in std::mem::take(&mut pending) {
+            visit(process, round + 1 < SETTLE_DELAYS_MS.len(), &mut pending);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn scan_process(
+        process: &Path,
+        pid: u32,
+        paths: &mut References<Vec<u8>>,
+        absent: impl Fn(u32) -> bool,
+    ) -> io::Result<()> {
+        scan_processes(
+            [Ok((process.to_owned(), pid))],
+            paths,
+            absent,
+            &mut io::sink(),
+        )
+    }
 
     fn references() -> References<Vec<u8>> {
         References {
@@ -259,6 +305,65 @@ mod tests {
         symlink("/working directory", path.join("cwd")).unwrap();
         symlink("/", path.join("root")).unwrap();
         path
+    }
+
+    #[test]
+    fn census_names_all_blockers_without_accepting_session_names_or_partial_output() {
+        let root = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let mut processes = Vec::new();
+        for (pid, comm) in [
+            (10, Some("sshd-session")),
+            (11, Some("(sd-pam)")),
+            (12, Some("sshd")),
+            (13, Some("a\n\x1b[2J")),
+            (14, None),
+            (15, Some("readable")),
+        ] {
+            let process = root.path().join(pid.to_string());
+            task(&process, pid);
+            if let Some(name) = comm {
+                fs::write(process.join("comm"), format!("{name}\n")).unwrap();
+            }
+            processes.push(Ok((process, pid)));
+        }
+        processes.push(Ok((root.path().join("gone"), 16)));
+        let mut paths = References {
+            read_link: |path| {
+                if path.ends_with("15/cwd") || !path.ends_with("cwd") {
+                    fs::read_link(path)
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            },
+            ..references()
+        };
+        let mut diagnostics = Vec::new();
+        let failure =
+            scan_processes(processes, &mut paths, |_| true, &mut diagnostics).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(failure.to_string().contains("/proc/10"));
+        assert_eq!(paths.output, b"/working directory\n/\n");
+        let stderr = String::from_utf8(diagnostics).unwrap();
+        assert_eq!(stderr.lines().count(), 5);
+        assert!(!stderr.contains('\x1b'));
+        let blocked = GcCensusBlocker::from_stderr(&stderr).collect::<Vec<_>>();
+        assert!(blocked.iter().all(|row| row.error == "PermissionDenied"));
+        assert_eq!(
+            blocked
+                .iter()
+                .map(|row| (row.pid, row.comm.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (10, Some("sshd-session")),
+                (11, Some("(sd-pam)")),
+                (12, Some("sshd")),
+                (13, Some("a\n\x1b[2J")),
+                (14, None),
+            ]
+        );
     }
 
     #[test]

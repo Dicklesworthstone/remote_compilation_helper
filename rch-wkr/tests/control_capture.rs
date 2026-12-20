@@ -1319,6 +1319,34 @@ fn gc_shell_requires_complete_native_snapshots_before_collection() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn gc_shell_keeps_census_refusals_off_the_pathname_and_gate_streams() {
+    let output = run_gc_gates(
+        r#"references() {
+            printf '/unrelated/file\n'
+            echo 'RCH_GC_CENSUS_BLOCKER {"pid":42,"comm":"sshd-session","error":"PermissionDenied"}' >&2
+            return 125
+        }"#,
+        "",
+        "",
+        WORKER,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("sshd-session"));
+    assert!(stdout.contains("handles=0 handles_source=none"));
+    assert!(stdout.ends_with("handles=unknown\nprocesses=free\ncollect=no\n"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut blockers = rch_common::stale_target_reap::GcCensusBlocker::from_stderr(&stderr);
+    let blocked = blockers
+        .next()
+        .expect("native snapshot forwarded the refusal");
+    assert_eq!(blocked.pid, 42);
+    assert_eq!(blocked.comm.as_deref(), Some("sshd-session"));
+    assert!(blockers.next().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn gc_shell_never_certifies_an_incomplete_linux_census_with_a_partial_listing() {
     for (references, setup) in [
         ("printf '/unrelated/file\\n'; return 125", ""),

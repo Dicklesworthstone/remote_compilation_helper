@@ -3061,6 +3061,33 @@ pub fn parse_scan_root_reports(stdout: &str) -> Vec<ScanRootReport> {
     reports
 }
 
+/// Diagnostic only. Neither a PID nor a process name can establish that a
+/// target is unused. Keep this on stderr, separate from the pathname census.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct GcCensusBlocker {
+    pub pid: u32,
+    /// Best effort at refusal time. The process may already have exited.
+    pub comm: Option<String>,
+    pub error: String,
+}
+
+impl GcCensusBlocker {
+    pub const PREFIX: &'static str = "RCH_GC_CENSUS_BLOCKER ";
+
+    /// Ignore unrelated SSH diagnostics and incomplete records from old readers.
+    pub fn from_stderr(stderr: &str) -> impl Iterator<Item = Self> + '_ {
+        stderr.lines().filter_map(|line| {
+            let record: Self = serde_json::from_str(line.strip_prefix(Self::PREFIX)?).ok()?;
+            (record.pid > 0
+                && record.comm.as_ref().is_none_or(|name| name.len() <= 256)
+                && !record.error.is_empty()
+                && record.error.len() <= 64
+                && record.error.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .then_some(record)
+        })
+    }
+}
+
 /// Whether both liveness-gate snapshots were available on this run, from the
 /// `RCH_GC_GATES handles=<0|1> handles_source=<...> procs=<0|1>` line.
 ///

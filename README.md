@@ -827,7 +827,9 @@ for RCH and RABS state. The latter includes the CAS and prepared operations.
 Use `rch gc` to preview managed build targets before applying a fleet cleanup.
 
 On Linux, check each worker's `gates.open_descriptors` in the JSON preview.
-If it is false, RCH could not verify which files are open. A successful
+If it is false, RCH could not verify which files are open. Use
+`rch gc --dry-run --verbose` or `gates.open_descriptor_blockers` in JSON
+to see which PIDs and process names the worker could report. A successful
 `lsof` listing can omit other users' builds. Check the worker's
 [process reader](docs/runbooks/worker-recovery.md#abandoned-gc-claims-on-non-root-linux-workers)
 before retrying. Scheduled and manual GC keep per-job, per-PID, legacy,

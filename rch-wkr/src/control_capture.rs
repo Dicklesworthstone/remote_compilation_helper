@@ -270,11 +270,20 @@ fn snapshot_writer(arguments: &[OsString]) -> std::io::Result<i32> {
         return Err(io::Error::other("unsafe GC snapshot file"));
     }
     output.set_len(0)?;
+    // Preserve the census reader's per-PID refusal diagnostics. Never mix
+    // them into the checked pathname stream or forward arbitrary producers'
+    // stderr (e.g. ps/lsof). The observer still bounds the whole group.
+    let census = (program == "/usr/local/libexec/rch/gc-proc-references-v1" && rest.is_empty())
+        || matches!(rest, [op, mode] if op == "control-capture" && mode == "proc-references");
     let mut child = Command::new(program)
         .args(rest)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if census {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         // Deliberately stay in the writer's group. Every error returns through
         // that group's leader so its observer can terminate all descendants.
         .spawn()?;
