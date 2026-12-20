@@ -1335,7 +1335,7 @@ impl WorkerState {
             .clone()
     }
 
-    fn connection_is_ready(&self) -> bool {
+    pub(crate) fn connection_is_ready(&self) -> bool {
         self.connection_ready.load(Ordering::Acquire)
             && self.ready_transport_revision.load(Ordering::Acquire) == self.transport().revision()
     }

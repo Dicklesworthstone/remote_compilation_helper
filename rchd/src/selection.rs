@@ -3481,10 +3481,22 @@ impl WorkerSelector {
             // the OS the command needs, or everything declares one and so
             // refuses an unqualified command.
             let detail = match required_os.as_deref() {
-                Some(os) => format!(
-                    "os_gate_excluded={filtered_by_os_gate} required_os={os} \
-                     (no worker declares `os = \"{os}\"` in workers.toml)"
-                ),
+                Some(os) => {
+                    let unavailable =
+                        unavailable_workers_declaring_os(pool, os, &preferred_set).await;
+                    if unavailable.is_empty() {
+                        format!(
+                            "os_gate_excluded={filtered_by_os_gate} required_os={os} \
+                             (no worker declares `os = \"{os}\"` in workers.toml)"
+                        )
+                    } else {
+                        format!(
+                            "os_gate_excluded={filtered_by_os_gate} required_os={os} \
+                             (every worker that declares `os = \"{os}\"` is unavailable: {})",
+                            unavailable.join(", ")
+                        )
+                    }
+                }
                 None => format!(
                     "os_gate_excluded={filtered_by_os_gate} required_os=none \
                      (every candidate declares an `os`, which restricts it to \
@@ -4352,6 +4364,52 @@ fn os_gate_admits(declared_os: Option<&str>, required_os: Option<&str>) -> bool 
         (Some(declared), Some(required)) => declared.eq_ignore_ascii_case(required),
         _ => false,
     }
+}
+
+/// Workers declaring `os` that selection never weighed, each with why.
+///
+/// The OS-gate refusal fires only when every worker it examined was OS-gated,
+/// so a worker declaring the required OS is missing because it was unhealthy,
+/// not connected, circuit-open, pinned-only or outside an explicit worker
+/// request. On 2026-12-20 a Mac in bypass recovery produced "no worker
+/// declares `os = "darwin"` in workers.toml" although workers.toml declared
+/// two; name those workers instead.
+async fn unavailable_workers_declaring_os(
+    pool: &WorkerPool,
+    os: &str,
+    requested: &HashSet<&str>,
+) -> Vec<String> {
+    let mut unavailable = Vec::new();
+    for worker in pool.all_workers().await {
+        let (id, declared_os) = {
+            let config = worker.config.read().await;
+            (
+                config.id.as_str().to_string(),
+                rch_common::declared_os(&config.tags),
+            )
+        };
+        if declared_os.is_none() || !os_gate_admits(declared_os.as_deref(), Some(os)) {
+            continue;
+        }
+        let mut why = vec![worker_status_label(worker.status().await).to_string()];
+        if !worker.connection_is_ready() {
+            why.push("not connected".to_string());
+        }
+        if let Some(circuit) = worker.circuit_state().await
+            && circuit != CircuitState::Closed
+        {
+            why.push(format!("circuit {}", circuit_state_label(circuit)));
+        }
+        if worker.pinned_only() {
+            why.push("pinned-only".to_string());
+        }
+        if !requested.is_empty() && !requested.contains(id.as_str()) {
+            why.push("not requested".to_string());
+        }
+        unavailable.push(format!("{id} ({})", why.join(", ")));
+    }
+    unavailable.sort();
+    unavailable
 }
 
 /// Select the best worker with explicit circuit breaker config.
@@ -7428,6 +7486,48 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 "{command}"
             );
         }
+    }
+
+    /// The darwin refusal said "no worker declares" while workers.toml declared
+    /// a Mac that was merely unreachable; it must name that worker instead.
+    #[tokio::test]
+    async fn test_os_gate_refusal_names_unavailable_declared_worker() {
+        let command = "xcodebuild -scheme App -jobs 1 build";
+        let (pool, selector, mut request) = os_gate_fixture(command).await;
+        request.job_mode = true;
+        let detail = |reason: SelectionReason| match reason {
+            SelectionReason::NoAdmissibleWorkers(detail) => detail,
+            other => panic!("expected an OS-gate refusal, got {other:?}"),
+        };
+
+        let result = selector.select(&pool, &request).await;
+        assert!(result.worker.is_none());
+        let undeclared = detail(result.reason);
+        assert!(
+            undeclared.contains("no worker declares `os = \"darwin\"`"),
+            "{undeclared}"
+        );
+
+        pool.add_worker_state(make_worker_with_os("mac-worker", 8, 50.0, Some("darwin")))
+            .await;
+        let selector = budgeted_fixture_selector(&pool, selector).await;
+        pool.set_status(&WorkerId::new("mac-worker"), WorkerStatus::Unreachable)
+            .await;
+
+        let result = selector.select(&pool, &request).await;
+        assert!(
+            result.worker.is_none(),
+            "an unreachable Mac is not selectable"
+        );
+        let unavailable = detail(result.reason);
+        assert!(
+            unavailable.contains(
+                "every worker that declares `os = \"darwin\"` is unavailable: \
+                 mac-worker (unreachable)"
+            ),
+            "{unavailable}"
+        );
+        assert!(!unavailable.contains("no worker declares"), "{unavailable}");
     }
 
     #[tokio::test]
