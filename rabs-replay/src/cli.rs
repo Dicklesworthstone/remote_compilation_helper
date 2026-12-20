@@ -3466,6 +3466,7 @@ mod tests {
         assert_eq!(json["self_comparison_not_win"], true);
         assert!(format_pair(&report).contains("divergences: 0"));
         let b008 = &json["b008_report"];
+        #[cfg(target_os = "linux")]
         for key in [
             "tool_seconds",
             "spawn_overhead",
@@ -3473,7 +3474,6 @@ mod tests {
             "cpu_memory",
             "storage_growth",
         ] {
-            #[cfg(target_os = "linux")]
             assert!(
                 b008[key].get("not_instrumented").is_none(),
                 "group `{key}` must be measured on Linux, got: {}",
