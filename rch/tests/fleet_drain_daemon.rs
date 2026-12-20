@@ -18,6 +18,20 @@ use std::sync::{Arc, Mutex};
 /// Answers drain requests (refusing `refused`) and reports `used_slots` for
 /// every worker on GET /status. Returns the request lines it received.
 fn serve_daemon(socket: &Path, used_slots: u32, refused: &'static str) -> Arc<Mutex<Vec<String>>> {
+    serve_replies(
+        socket,
+        status_body(used_slots),
+        refused,
+        r#"{"status":"ok"}"#,
+    )
+}
+
+fn serve_replies(
+    socket: &Path,
+    status: String,
+    refused: &'static str,
+    acknowledgement: &'static str,
+) -> Arc<Mutex<Vec<String>>> {
     let listener = UnixListener::bind(socket).expect("bind scripted daemon socket");
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
@@ -30,11 +44,11 @@ fn serve_daemon(socket: &Path, used_slots: u32, refused: &'static str) -> Arc<Mu
             let line = request.lines().next().unwrap_or_default().to_owned();
             seen.lock().unwrap().push(line.clone());
             let body = if line.starts_with("GET /status") {
-                status_body(used_slots)
+                status.clone()
             } else if line.contains(&format!("/workers/{refused}/drain")) {
                 r#"{"status":"error","message":"unknown worker"}"#.to_owned()
             } else if line.starts_with("POST /workers/") && line.ends_with("/drain") {
-                r#"{"status":"ok"}"#.to_owned()
+                acknowledgement.to_owned()
             } else {
                 r#"{"status":"error","message":"unexpected request"}"#.to_owned()
             };
@@ -217,6 +231,91 @@ fn drain_asks_the_daemon_and_confirms_the_worker_idle() {
         !requests.iter().any(|line| line.contains("/workers/w2/")),
         "an untargeted worker was touched: {requests:?}"
     );
+}
+
+#[test]
+fn fleet_drain_checks_the_whole_acknowledgement_before_polling() {
+    for (reply, accepted) in [
+        (
+            r#"{ "status": "ok", "worker_id": "w1", "action": "drain" }"#,
+            true,
+        ),
+        (r#"{"status":"ok","worker_id":"w2"}"#, false),
+        (r#"{"status":"ok","action":"enable"}"#, false),
+        (r#"{"status":"ok","new_status":"pinned_only"}"#, false),
+        (r#"{"status":"ok","new_status":"healthy"}"#, false),
+        (r#"{"status":"error","details":{"status":"ok"}}"#, false),
+        (r#"{"status":"ok""#, false),
+    ] {
+        let dir = rch_common::testing::short_socket_dir();
+        let socket = dir.path().join("rchd.sock");
+        let requests = serve_replies(&socket, status_body(0), "none", reply);
+        let (code, json) = fleet_drain(dir.path(), &socket, &["w1", "--yes", "--timeout", "0"]);
+        assert_eq!(json["success"], accepted, "{reply} -> {json}");
+        assert_eq!(code, Some(i32::from(!accepted)), "{reply} -> {json}");
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0], "POST /workers/w1/drain");
+        assert_eq!(requests.iter().any(|r| r == "GET /status"), accepted);
+        if !accepted {
+            assert_eq!(json["error"]["code"], "RCH-E206");
+        }
+    }
+}
+
+#[test]
+fn fleet_drain_needs_a_unique_worker_still_out_of_routing_to_confirm_idle() {
+    for state in ["missing", "duplicate", "healthy", "pinned_only"] {
+        let dir = rch_common::testing::short_socket_dir();
+        let socket = dir.path().join("rchd.sock");
+        let mut status: Value = serde_json::from_str(&status_body(0)).unwrap();
+        match state {
+            "missing" => status["workers"][0]["id"] = "elsewhere".into(),
+            "duplicate" => status["workers"][1]["id"] = "w1".into(),
+            _ => status["workers"][0]["status"] = state.into(),
+        }
+        let _requests = serve_replies(&socket, status.to_string(), "none", r#"{"status":"ok"}"#);
+        let (code, json) = fleet_drain(dir.path(), &socket, &["w1", "--yes", "--timeout", "0"]);
+        // The mutation was acknowledged. The later idle observation was lost.
+        assert_eq!(code, Some(0), "{state}: {json}");
+        assert_eq!(json["data"]["idle_confirmed"], false, "{state}: {json}");
+        assert!(json["data"]["still_busy"].is_null(), "{state}: {json}");
+    }
+}
+
+#[test]
+fn deploy_refuses_a_pinned_target_before_draining_its_neighbors() {
+    let temp = rch_common::testing::short_socket_dir();
+    let dir = temp.path();
+    let socket = dir.join("rchd.sock");
+    let mut status: Value = serde_json::from_str(&status_body(0)).unwrap();
+    status["workers"][0]["status"] = "healthy".into();
+    status["workers"][1]["status"] = "pinned_only".into();
+    let requests = serve_replies(&socket, status.to_string(), "none", r#"{"status":"ok"}"#);
+    std::fs::write(dir.join("workers.toml"), TWO_WORKERS).unwrap();
+    let bin = env!("CARGO_BIN_EXE_rch");
+    std::os::unix::fs::symlink(bin, dir.join("rch-wkr")).unwrap();
+    let output = Command::new(bin)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("PATH", dir)
+        .env("RCH_CONFIG_DIR", dir)
+        .env("XDG_RUNTIME_DIR", dir)
+        .env("RCH_SOCKET_PATH", &socket)
+        .args(["--json", "fleet", "deploy", "--drain-first", "--yes"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["success"], false, "{json}");
+    assert_eq!(json["error"]["code"], "RCH-E206", "{json}");
+    assert!(
+        json["error"]["details"]
+            .as_str()
+            .unwrap()
+            .contains("drain w2")
+    );
+    assert_eq!(*requests.lock().unwrap(), ["GET /status"]);
 }
 
 #[test]

@@ -824,6 +824,13 @@ to restore automatic placement. Clear all pinned-only drains before
 downgrading the daemon. While any are active the administrative state uses
 schema v2, which older daemons refuse to load.
 
+`rch fleet deploy --drain-first` stops before draining any targets if one
+reports `pinned_only`. To take that worker down for maintenance, use a full
+drain first. The deploy leaves already drained or disabled workers on hold.
+For scripted maintenance, check that `rch fleet drain --json` reports
+`data.idle_confirmed` as true. A drain acknowledgement alone can arrive
+while jobs are still running.
+
 For `rch rabs gc`, `--mode` applies to `plan` and `run`. Use `history --limit N`
 to read the latest N receipts across both modes (default 50, maximum 1,000).
 The [store inspection guide](#inspecting-a-rabs-store) shows how to select

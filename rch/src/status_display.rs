@@ -66,6 +66,15 @@ pub(crate) async fn query_daemon_full_status_at_socket(
 }
 
 fn parse_daemon_full_status(response: &str) -> Result<DaemonFullStatusResponse> {
+    // A maintenance decision must not rely on a status-shaped error body.
+    // Some local transports return just the JSON object.
+    if response.starts_with("HTTP/") {
+        let status = response.lines().next().unwrap_or_default();
+        anyhow::ensure!(
+            status.split_whitespace().nth(1) == Some("200"),
+            "Daemon status request failed: {status}"
+        );
+    }
     // Extract JSON body from HTTP response
     let json_body =
         extract_json_body(response).ok_or_else(|| anyhow::anyhow!("Invalid response format"))?;
@@ -95,15 +104,9 @@ pub async fn drain_worker(worker_id: &str) -> Result<()> {
     let command = format!("POST /workers/{}/drain\n", urlencoding::encode(worker_id));
     let response = crate::commands::send_daemon_command(&command).await?;
 
-    // Check if response indicates success
-    if response.contains("\"status\":\"ok\"") {
-        Ok(())
-    } else {
-        Err(DaemonError::ProtocolError {
-            message: format!("Drain failed: {}", response),
-        }
-        .into())
-    }
+    crate::commands::worker_action_receipt(&response, worker_id, "drain")
+        .map_err(|message| DaemonError::ProtocolError { message })?;
+    Ok(())
 }
 
 /// Send a worker drain command to the daemon (non-Unix fallback).
@@ -120,15 +123,9 @@ pub async fn enable_worker(worker_id: &str) -> Result<()> {
     let command = format!("POST /workers/{}/enable\n", urlencoding::encode(worker_id));
     let response = crate::commands::send_daemon_command(&command).await?;
 
-    // Check if response indicates success
-    if response.contains("\"status\":\"ok\"") {
-        Ok(())
-    } else {
-        Err(DaemonError::ProtocolError {
-            message: format!("Enable failed: {}", response),
-        }
-        .into())
-    }
+    crate::commands::worker_action_receipt(&response, worker_id, "enable")
+        .map_err(|message| DaemonError::ProtocolError { message })?;
+    Ok(())
 }
 
 /// Send a worker enable command to the daemon (non-Unix fallback).
@@ -1628,7 +1625,16 @@ mod tests {
 
         let mut expected = sample_status();
         expected.daemon.version = "configured-socket-test".to_string();
+        expected
+            .test_stats
+            .as_mut()
+            .unwrap()
+            .failures_by_reason
+            .insert("tests_failed".into(), 1);
         let response_body = serde_json::to_string(&expected).expect("serialize status");
+        let rejected = format!("HTTP/1.1 503 Unavailable\r\n\r\n{response_body}");
+        assert!(parse_daemon_full_status(&rejected).is_err());
+        assert!(parse_daemon_full_status(&response_body).is_ok());
 
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept client");
@@ -1654,6 +1660,10 @@ mod tests {
 
         server.await.expect("server task");
         assert_eq!(status.daemon.version, "configured-socket-test");
+        assert_eq!(
+            status.test_stats.unwrap().failures_by_reason["tests_failed"],
+            1
+        );
     }
 
     #[test]

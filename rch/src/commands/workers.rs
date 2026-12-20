@@ -2352,22 +2352,7 @@ pub async fn workers_drain(
     .await
     {
         Ok(response) => {
-            let receipt = worker_action_receipt(&response, worker_id, "drain").and_then(|value| {
-                if allow_pinned
-                    && (value["new_status"] != "pinned_only" || value["worker_id"] != worker_id)
-                {
-                    return Err(
-                        "Daemon did not confirm pinned-only drain. Check rchd version.".into(),
-                    );
-                }
-                if !allow_pinned && value["new_status"] == "pinned_only" {
-                    return Err(
-                        "Daemon confirmed pinned-only routing instead of a full drain.".into(),
-                    );
-                }
-                Ok(())
-            });
-            if let Err(failure) = receipt {
+            if let Err(failure) = worker_action_receipt(&response, worker_id, action) {
                 failed = true;
                 if ctx.is_json() {
                     ctx.json(&worker_action_error(worker_id, action, &failure))?;
@@ -2437,7 +2422,7 @@ pub async fn workers_drain(
 /// rchd also answers HTTP 200 for refusals. Require positive confirmation,
 /// including any identity fields supplied by the daemon. A lost reply leaves
 /// the actual state unknown, so never retry the mutation here.
-fn worker_action_receipt(
+pub(crate) fn worker_action_receipt(
     response: &str,
     worker_id: &str,
     action: &str,
@@ -2454,6 +2439,9 @@ fn worker_action_receipt(
     .trim();
     if body == "OK" {
         // Legacy acknowledgement carries no evidence of pinned routing or expiry.
+        if action == "drain-pinned" {
+            return Err("Daemon did not confirm pinned-only drain. Check rchd version.".into());
+        }
         return Ok(serde_json::Value::Null);
     }
     let value = serde_json::from_str::<serde_json::Value>(body).map_err(|_| {
@@ -2470,11 +2458,26 @@ fn worker_action_receipt(
             .unwrap_or(body)
             .to_owned());
     }
+    // Both drain routes identify the operation as "drain" on the wire.
+    let operation = action.strip_suffix("-pinned").unwrap_or(action);
     if value.get("worker_id").is_some_and(|id| id != worker_id)
-        || value.get("action").is_some_and(|op| op != action)
+        || value.get("action").is_some_and(|op| op != operation)
     {
         return Err(format!(
             "Daemon acknowledgement does not match {action} for worker {worker_id}"
+        ));
+    }
+    if action == "drain-pinned"
+        && (value["new_status"] != "pinned_only" || value["worker_id"] != worker_id)
+    {
+        return Err("Daemon did not confirm pinned-only drain. Check rchd version.".into());
+    }
+    if action == "drain"
+        && let Some(status) = value.get("new_status")
+        && !matches!(status.as_str(), Some("draining" | "drained" | "disabled"))
+    {
+        return Err(format!(
+            "Daemon did not confirm a full drain for worker {worker_id}"
         ));
     }
     Ok(value)

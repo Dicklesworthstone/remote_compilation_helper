@@ -196,6 +196,7 @@ pub async fn deploy(
         println!();
     }
 
+    let executor = FleetExecutor::new(parallel, audit_logger, &target_workers, local_binary)?;
     // --drain-first: stop routing to the targets and wait for their in-flight
     // builds before replacing rch-wkr underneath them. A deploy that cannot
     // confirm the targets are idle is refused rather than run over live builds.
@@ -203,14 +204,19 @@ pub async fn deploy(
         let ids: Vec<String> = target_workers.iter().map(|w| w.id.0.clone()).collect();
         // Only workers this deploy takes out of routing are handed back
         // afterwards; an operator's drain or disable must survive the deploy.
-        let status = crate::status_display::query_daemon_full_status()
+        let held_by_operator = match crate::status_display::query_daemon_full_status()
             .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "deploy refused (--drain-first): could not read worker states: {error:#}"
-                )
-            })?;
-        let held_by_operator = operator_held_workers(&status.workers, &ids);
+            .and_then(|status| operator_held_workers(&status.workers, &ids))
+        {
+            Ok(held) => held,
+            Err(error) => {
+                return reject_fleet(
+                    ctx,
+                    "fleet deploy",
+                    fleet_failure(format!("Deploy refused (--drain-first): {error:#}")),
+                );
+            }
+        };
         let mut drained = Vec::new();
         let mut refusal = None;
         for id in ids.iter().filter(|id| !held_by_operator.contains(id)) {
@@ -243,8 +249,10 @@ pub async fn deploy(
         }
         if let Some(reason) = refusal {
             re_enable_workers(&drained).await;
-            anyhow::bail!(
-                "deploy refused (--drain-first): {reason}; drained workers were re-enabled"
+            return reject_fleet(
+                ctx,
+                "fleet deploy",
+                fleet_failure(format!("Deploy refused (--drain-first): {reason}")),
             );
         }
         drained
@@ -253,7 +261,6 @@ pub async fn deploy(
     };
 
     // Execute deployment
-    let executor = FleetExecutor::new(parallel, audit_logger, &target_workers, local_binary)?;
     let result = executor.execute(plan, ctx).await;
     re_enable_workers(&drained_for_deploy).await;
     let result = result?;
@@ -1026,20 +1033,43 @@ pub async fn drain(
     }
 }
 
-/// Targets that are already out of routing (draining, drained, disabled)
-/// before the deploy touches them.
+fn observed_worker<'a>(
+    workers: &'a [crate::status_types::WorkerStatusFromApi],
+    id: &str,
+) -> Result<&'a crate::status_types::WorkerStatusFromApi> {
+    let mut matches = workers.iter().filter(|worker| worker.id == id);
+    let Some(worker) = matches.next() else {
+        anyhow::bail!("Worker {id} is missing from daemon status");
+    };
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "Duplicate worker {id} in daemon status"
+    );
+    Ok(worker)
+}
+
+fn out_of_routing(status: &str) -> bool {
+    matches!(status, "draining" | "drained" | "disabled")
+}
+
+/// Check every target before the first mutation. A pinned-only worker can
+/// still accept jobs and enabling it after a full drain would lose the hold.
 fn operator_held_workers(
     workers: &[crate::status_types::WorkerStatusFromApi],
     targets: &[String],
-) -> Vec<String> {
-    workers
-        .iter()
-        .filter(|worker| {
-            targets.contains(&worker.id)
-                && matches!(worker.status.as_str(), "draining" | "drained" | "disabled")
-        })
-        .map(|worker| worker.id.clone())
-        .collect()
+) -> Result<Vec<String>> {
+    let mut held = Vec::new();
+    for id in targets {
+        let worker = observed_worker(workers, id)?;
+        anyhow::ensure!(
+            worker.status != "pinned_only",
+            "Worker {id} accepts pinned jobs. Run `rch workers drain {id}` before deploying, then restore the pinned-only policy after maintenance."
+        );
+        if out_of_routing(&worker.status) {
+            held.push(id.clone());
+        }
+    }
+    Ok(held)
 }
 
 /// Return workers drained for a deploy to routing. Best-effort: a failure is
@@ -1061,19 +1091,29 @@ async fn wait_for_drained_idle(
     workers: &[String],
     timeout_secs: u64,
 ) -> Result<Vec<(String, u32)>> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    if workers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(timeout_secs);
     loop {
         let status = crate::status_display::query_daemon_full_status().await?;
-        let busy: Vec<(String, u32)> = status
-            .workers
-            .iter()
-            .filter(|worker| workers.contains(&worker.id) && worker.used_slots > 0)
-            .map(|worker| (worker.id.clone(), worker.used_slots))
-            .collect();
-        if busy.is_empty() || std::time::Instant::now() >= deadline {
+        let mut busy = Vec::new();
+        for id in workers {
+            let worker = observed_worker(&status.workers, id)?;
+            anyhow::ensure!(
+                out_of_routing(&worker.status),
+                "Daemon no longer confirms a full drain for worker {id}"
+            );
+            if worker.used_slots > 0 {
+                busy.push((id.clone(), worker.used_slots));
+            }
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if busy.is_empty() || remaining.is_zero() {
             return Ok(busy);
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(remaining.min(std::time::Duration::from_secs(2))).await;
     }
 }
 
@@ -1212,10 +1252,18 @@ mod tests {
         ];
         let targets: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
         assert_eq!(
-            operator_held_workers(&workers, &targets),
+            operator_held_workers(&workers, &targets).unwrap(),
             ["b", "c", "d"].map(String::from).to_vec(),
             "only out-of-routing targets are held; non-targets are ignored"
         );
+        assert!(operator_held_workers(&workers[..4], &targets).is_err());
+        let mut conflicting = workers.to_vec();
+        conflicting.push(worker("a", "drained"));
+        assert!(operator_held_workers(&conflicting, &targets).is_err());
+        let mut pinned = workers;
+        pinned[4] = worker("e", "pinned_only");
+        let error = operator_held_workers(&pinned, &targets).unwrap_err();
+        assert!(error.to_string().contains("rch workers drain e"));
     }
 
     fn machine_ctx(format: OutputFormat) -> (OutputContext, SharedOutputBuffer) {
