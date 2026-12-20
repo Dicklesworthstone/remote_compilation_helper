@@ -98,9 +98,22 @@ pub fn observe(role: BoxRole) -> Option<LocalBuildObservation> {
     Some(observation)
 }
 
+/// How long a status/doctor poll waits for another poll's latch update before
+/// it reports the warning without recording a transition.
+const ALARM_LOCK_WAIT: Duration = Duration::from_millis(250);
+
 fn observe_with_scan(
     role: BoxRole,
     state_path: Option<&Path>,
+    scan: impl FnOnce() -> io::Result<Vec<LocalBuild>>,
+) -> Option<LocalBuildObservation> {
+    observe_with_scan_within(role, state_path, ALARM_LOCK_WAIT, scan)
+}
+
+fn observe_with_scan_within(
+    role: BoxRole,
+    state_path: Option<&Path>,
+    lock_wait: Duration,
     scan: impl FnOnce() -> io::Result<Vec<LocalBuild>>,
 ) -> Option<LocalBuildObservation> {
     if role != BoxRole::Dispatcher {
@@ -111,7 +124,7 @@ fn observe_with_scan(
     // in the opposite order. A lock failure still allows a current warning.
     let state = state_path
         .ok_or_else(|| io::Error::other("cannot determine the cache directory"))
-        .and_then(lock_alarm_state);
+        .and_then(|path| lock_alarm_state(path, lock_wait));
     let mut observation = LocalBuildObservation {
         builds: Vec::new(),
         scan_error: None,
@@ -135,7 +148,7 @@ fn observe_with_scan(
     Some(observation)
 }
 
-fn lock_alarm_state(path: &Path) -> io::Result<File> {
+fn lock_alarm_state(path: &Path, wait: Duration) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -147,7 +160,7 @@ fn lock_alarm_state(path: &Path) -> io::Result<File> {
         options.mode(0o600);
     }
     let file = options.open(path)?;
-    let deadline = Instant::now() + Duration::from_millis(250);
+    let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
@@ -380,6 +393,12 @@ fn stat_fields(proc_dir: &Path) -> Option<(i32, char, i32)> {
 mod tests {
     use super::*;
 
+    /// The contention tests check serialization, not the production wait
+    /// (`local_build_alarm_busy_lock_is_bounded_and_does_not_hide_builds` checks
+    /// that). With ALARM_LOCK_WAIT they failed whenever the holder's one-byte
+    /// `sync_data` took over 250 ms, as on an IO-saturated worker (hz3, 2026-12-20).
+    const CONTENDED_LOCK_WAIT: Duration = Duration::from_secs(60);
+
     fn one_build() -> Vec<LocalBuild> {
         vec![LocalBuild {
             pid: 4242,
@@ -486,8 +505,13 @@ mod tests {
                 let state_path = state_path.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    observe_with_scan(BoxRole::Dispatcher, Some(&state_path), || Ok(one_build()))
-                        .unwrap()
+                    observe_with_scan_within(
+                        BoxRole::Dispatcher,
+                        Some(&state_path),
+                        CONTENDED_LOCK_WAIT,
+                        || Ok(one_build()),
+                    )
+                    .unwrap()
                 })
             })
             .collect();
@@ -498,7 +522,8 @@ mod tests {
         assert!(
             observations
                 .iter()
-                .all(|observation| observation.state_error.is_none())
+                .all(|observation| observation.state_error.is_none()),
+            "{observations:?}"
         );
         assert!(
             observations
@@ -524,11 +549,16 @@ mod tests {
         let (release_first, release) = mpsc::channel();
         let first_path = state_path.clone();
         let first = std::thread::spawn(move || {
-            observe_with_scan(BoxRole::Dispatcher, Some(&first_path), || {
-                first_entered.send(()).unwrap();
-                release.recv().unwrap();
-                Ok(one_build())
-            })
+            observe_with_scan_within(
+                BoxRole::Dispatcher,
+                Some(&first_path),
+                CONTENDED_LOCK_WAIT,
+                || {
+                    first_entered.send(()).unwrap();
+                    release.recv().unwrap();
+                    Ok(one_build())
+                },
+            )
             .unwrap()
         });
         first_scan.recv().unwrap();
@@ -536,10 +566,15 @@ mod tests {
         let (second_entered, second_scan) = mpsc::channel();
         let second = std::thread::spawn(move || {
             second_ready.send(()).unwrap();
-            observe_with_scan(BoxRole::Dispatcher, Some(&state_path), || {
-                second_entered.send(()).unwrap();
-                Ok(Vec::new())
-            })
+            observe_with_scan_within(
+                BoxRole::Dispatcher,
+                Some(&state_path),
+                CONTENDED_LOCK_WAIT,
+                || {
+                    second_entered.send(()).unwrap();
+                    Ok(Vec::new())
+                },
+            )
             .unwrap()
         });
         ready.recv().unwrap();
@@ -559,7 +594,7 @@ mod tests {
     fn local_build_alarm_busy_lock_is_bounded_and_does_not_hide_builds() {
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join("alarm");
-        let _held = lock_alarm_state(&state_path).unwrap();
+        let _held = lock_alarm_state(&state_path, ALARM_LOCK_WAIT).unwrap();
         let observation =
             observe_with_scan(BoxRole::Dispatcher, Some(&state_path), || Ok(one_build())).unwrap();
         assert!(
