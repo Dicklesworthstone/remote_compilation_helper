@@ -3614,6 +3614,102 @@ pub fn parse_rchignore_content(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// Clean-overlay archives live in the system temp dir as `NamedTempFile`s, so a
+/// client killed before they drop leaves multi-GiB files behind (bd-mzd8p). New
+/// names carry the owner's pid; a later client reclaims only archives whose owner
+/// is gone. Names from before the pid tag are reclaimed after a day.
+#[cfg(unix)]
+const CLEAN_OVERLAY_ARCHIVE_PREFIX: &str = "rch-clean-overlay-";
+#[cfg(unix)]
+const LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[cfg(unix)]
+fn clean_overlay_archive_prefix(variant: &str) -> String {
+    format!(
+        "{CLEAN_OVERLAY_ARCHIVE_PREFIX}{variant}{}-",
+        std::process::id()
+    )
+}
+
+/// `Some(Some(pid))` for a pid-tagged archive, `Some(None)` for an untagged one,
+/// `None` for any other name.
+#[cfg(unix)]
+fn clean_overlay_archive_owner(name: &str) -> Option<Option<u32>> {
+    let rest = name
+        .strip_prefix(CLEAN_OVERLAY_ARCHIVE_PREFIX)?
+        .strip_suffix(".tar")?;
+    let rest = rest.strip_prefix("submodules-").unwrap_or(rest);
+    Some(
+        rest.split_once('-')
+            .filter(|(pid, _)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(pid, _)| pid.parse().ok()),
+    )
+}
+
+/// Remove this user's clean-overlay archives whose owning process has exited,
+/// and untagged ones older than a day. Symlinks, directories and other users'
+/// files are left alone, and so is any archive whose pid is alive (including a
+/// reused one). Returns the files and bytes removed.
+#[cfg(unix)]
+fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime) -> (usize, u64) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let uid = rustix::process::getuid().as_raw();
+    let (mut files, mut bytes) = (0, 0);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(owner) = name.to_str().and_then(clean_overlay_archive_owner) else {
+            continue;
+        };
+        // DirEntry::metadata does not follow symlinks.
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.file_type().is_file() || metadata.uid() != uid {
+            continue;
+        }
+        let orphaned = match owner {
+            Some(pid) => {
+                pid != std::process::id()
+                    && i32::try_from(pid)
+                        .ok()
+                        .and_then(rustix::process::Pid::from_raw)
+                        .is_some_and(|pid| {
+                            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                        })
+            }
+            None => metadata.modified().ok().is_some_and(|modified| {
+                now.duration_since(modified)
+                    .is_ok_and(|age| age >= LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE)
+            }),
+        };
+        if orphaned && std::fs::remove_file(entry.path()).is_ok() {
+            files += 1;
+            bytes += metadata.len();
+        }
+    }
+    (files, bytes)
+}
+
+#[cfg(unix)]
+async fn reclaim_orphaned_clean_overlay_archives() {
+    let swept = tokio::task::spawn_blocking(|| {
+        sweep_orphaned_clean_overlay_archives(&std::env::temp_dir(), std::time::SystemTime::now())
+    })
+    .await;
+    if let Ok((files, bytes)) = swept
+        && files > 0
+    {
+        info!(
+            files,
+            bytes, "reclaimed clean-overlay archives left by exited rch clients"
+        );
+    }
+}
+
 /// Isolate Git reads used to construct a clean-overlay receipt from ambient
 /// repository-selection variables and configuration that can rewrite objects
 /// or archive contents.
@@ -8434,11 +8530,12 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             anyhow::bail!("clean-overlay base must be a full hexadecimal commit object ID");
         }
 
+        reclaim_orphaned_clean_overlay_archives().await;
         // Materialize the immutable archive once locally. Retrying the network
         // transfer then uses the exact same byte sequence and lets rsync resume
         // the stable remote partial file with --append-verify.
         let archive_file = tempfile::Builder::new()
-            .prefix("rch-clean-overlay-")
+            .prefix(&clean_overlay_archive_prefix(""))
             .suffix(".tar")
             .tempfile()
             .context("create clean-overlay archive file")?;
@@ -8511,7 +8608,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             use std::io::Write as _;
 
             let mut combined = tempfile::Builder::new()
-                .prefix("rch-clean-overlay-submodules-")
+                .prefix(&clean_overlay_archive_prefix("submodules-"))
                 .suffix(".tar")
                 .tempfile()
                 .context("create composed Git archive")?;
@@ -12578,6 +12675,84 @@ pub fn default_c_cpp_artifact_patterns() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_overlay_sweep_reclaims_only_archives_of_exited_owners_or_old_untagged_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead = exited.id();
+        exited.wait().unwrap();
+        let mut alive = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let live = alive.id();
+        let own = std::process::id();
+        let write = |name: &str| {
+            std::fs::write(dir.join(name), b"archive").unwrap();
+            dir.join(name)
+        };
+        let removed = [
+            write(&format!("rch-clean-overlay-{dead}-a1B2c3.tar")),
+            write(&format!("rch-clean-overlay-submodules-{dead}-d4E5f6.tar")),
+            write("rch-clean-overlay-OLDabc.tar"),
+        ];
+        let kept = [
+            write(&format!("rch-clean-overlay-{live}-g7H8i9.tar")),
+            write(&format!("rch-clean-overlay-{own}-j1K2l3.tar")),
+            write("rch-clean-overlay-NEWdef.tar"),
+            write(&format!("rch-clean-overlay-{dead}-m4N5o6.tar.partial")),
+            write(&format!("other-{dead}-p7Q8r9.tar")),
+        ];
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&removed[2])
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let directory_entry = dir.join(format!("rch-clean-overlay-{dead}-dir.tar"));
+        std::fs::create_dir(&directory_entry).unwrap();
+        let link = dir.join(format!("rch-clean-overlay-{dead}-link.tar"));
+        std::os::unix::fs::symlink(&kept[0], &link).unwrap();
+
+        let swept = sweep_orphaned_clean_overlay_archives(dir, std::time::SystemTime::now());
+        alive.kill().unwrap();
+        alive.wait().unwrap();
+
+        assert_eq!(swept, (3, 3 * 7));
+        for path in &removed {
+            assert!(!path.exists(), "{} should be reclaimed", path.display());
+        }
+        for path in kept.iter().chain([&directory_entry, &link]) {
+            assert!(
+                path.symlink_metadata().is_ok(),
+                "{} must be kept",
+                path.display()
+            );
+        }
+        assert_eq!(
+            clean_overlay_archive_owner("rch-clean-overlay-123456.tar"),
+            Some(None)
+        );
+        assert_eq!(
+            clean_overlay_archive_owner(&format!(
+                "{}abc.tar",
+                clean_overlay_archive_prefix("submodules-")
+            )),
+            Some(Some(own))
+        );
+        assert_eq!(
+            clean_overlay_archive_owner("rch-clean-overlay-base.tar"),
+            Some(None)
+        );
+        assert_eq!(
+            clean_overlay_archive_owner("rch-windows-source-1-x.tar"),
+            None
+        );
+    }
 
     #[cfg(unix)]
     #[test]
