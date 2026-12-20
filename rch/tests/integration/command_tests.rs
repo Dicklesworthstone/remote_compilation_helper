@@ -6508,7 +6508,7 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
         "workers list" | "workers discover" => (path, "", Success),
         "workers capabilities" => (path, "", Failure),
-        "workers benchmark" | "workers probe" | "workers stale-mirror-state" => {
+        "workers benchmark" | "workers probe" | "workers policy" | "workers stale-mirror-state" => {
             (path, "missing", Failure)
         }
         "workers compare" => (path, "missing another", Failure),
@@ -7314,7 +7314,11 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
             .split_whitespace()
             .chain(extra.split_whitespace())
             .collect::<Vec<_>>();
-        let schema = if groups.contains(args[0]) && matches!(contract, ApiResponseEnvelope { .. }) {
+        let schema = if path == "workers policy" {
+            // This leaf publishes its own envelope within a mixed-schema group.
+            let schema = discovery(&["--schema", "workers", "policy"]);
+            Some(jsonschema::validator_for(&schema).unwrap())
+        } else if groups.contains(args[0]) && matches!(contract, ApiResponseEnvelope { .. }) {
             let mut query = vec!["--schema"];
             query.extend_from_slice(&args);
             Some(jsonschema::validator_for(&discovery(&query)).unwrap())

@@ -3456,6 +3456,29 @@ The policy covers the tracked build payload only. Source sync, pre-launch
 package bootstrap and untracked execution are not confined, so it does not on
 its own make a shared developer machine safe to admit as a worker (#104).
 
+Before enabling a Linux worker, inspect it by its exact ID from a Unix dispatcher.
+This also works for an entry with `enabled = false` in `workers.toml`.
+
+```bash
+rch workers policy shared
+rch workers policy shared --json
+rch --schema workers policy
+```
+
+The command reads the launcher settings over SSH without changing worker state,
+syncing files or starting a build. A successful inspection can still report
+`data.execution_policy.status = "refused"`. Check `reason` in that case.
+`absent` means neither file exists. `configured` shows the selected file
+(`user` or `system`), nice level, slice and manager. Launch still has to verify
+priority and cgroup placement. Missing or malformed policy evidence fails the
+inspection.
+
+Compare `mirror_root` with `staging_base` and inspect `source_topology` for the
+worker's physical namespace check. Ordinary builds under the canonical root
+still share that mirror. A worker's `remote_base` applies to isolated and
+off-root layouts. A matching namespace alone cannot establish that the mirror
+is separate from a live checkout.
+
 ---
 
 ## Output Modes

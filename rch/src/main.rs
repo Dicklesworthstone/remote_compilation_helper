@@ -298,6 +298,7 @@ For more control, use the individual commands:
     rch workers list          # Show all configured workers
     rch workers probe --all   # Test connectivity to all workers
     rch workers probe css     # Probe specific worker
+    rch workers policy css    # Inspect tracked execution and source placement
     rch workers benchmark     # Run speed tests on all workers
     rch workers drain css     # Stop sending jobs to worker
     rch workers enable css    # Resume sending jobs to worker
@@ -1506,6 +1507,14 @@ enum WorkersAction {
         #[arg(long)]
         command: Option<String>,
     },
+    /// Inspect tracked build policy and source placement without launching a job
+    #[command(
+        after_help = "Reads the selected worker over SSH, even if enabled=false. Enforcement and checkout isolation remain unverified."
+    )]
+    Policy {
+        /// Exact Linux worker ID from workers.toml
+        worker: String,
+    },
     /// Probe worker connectivity and optionally review an administrative hold
     #[command(after_help = r#"EXAMPLES:
     rch workers probe css
@@ -1730,6 +1739,7 @@ impl WorkersAction {
             WorkersAction::List { .. } => "list",
             WorkersAction::StaleMirrorState { .. } => "stale-mirror-state",
             WorkersAction::Capabilities { .. } => "capabilities",
+            WorkersAction::Policy { .. } => "policy",
             WorkersAction::Probe { .. } => "probe",
             WorkersAction::Benchmark { .. } => "benchmark",
             WorkersAction::Compare { .. } => "compare",
@@ -3331,6 +3341,12 @@ const ENVELOPE_SCHEMAS: &[(&str, &[&str])] = &[
 ];
 
 fn envelope_commands(path: &str) -> Option<&'static [&'static str]> {
+    // Only this leaf exports an envelope. The workers group still includes
+    // payload-only schemas such as "workers list". Discovery works even
+    // where the dispatcher can only return a platform error.
+    if path == "workers policy" {
+        return Some(&["workers policy"]);
+    }
     ENVELOPE_SCHEMAS
         .iter()
         .find_map(|&(group, names)| (group == path || names.contains(&path)).then_some(names))
@@ -3414,6 +3430,8 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         "exec" => return Ok(exec_response_schema()),
         "init" => response_schema::<commands::InitResult>(),
         "check" => response_schema::<commands::CheckResponse>(),
+        #[cfg(unix)]
+        "workers policy" => response_schema::<commands::types::WorkerPolicyReport>(),
         "cache warm" => response_schema::<CacheWarmResponse>(),
         "completions install" => response_schema::<completions::InstallResult>(),
         "completions uninstall" => response_schema::<completions::UninstallResult>(),
@@ -5171,6 +5189,7 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
         WorkersAction::Capabilities { refresh, command } => {
             commands::workers_capabilities(command, refresh, ctx).await?;
         }
+        WorkersAction::Policy { worker } => commands::workers_policy(&worker, ctx).await?,
         WorkersAction::Probe {
             worker,
             all,
@@ -11428,6 +11447,21 @@ mod tests {
                 assert_eq!(command.as_deref(), Some("bun test"));
             }
             _ => fail_expected("Expected workers capabilities command"),
+        }
+    }
+
+    #[test]
+    fn cli_workers_policy_requires_one_named_worker() {
+        let _guard = test_guard!();
+        let cli = Cli::try_parse_from(["rch", "workers", "policy", "parked", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Workers { action: WorkersAction::Policy { worker } }) if worker == "parked"
+        ));
+        for args in [vec![], vec!["--all"], vec!["one", "two"]] {
+            assert!(
+                Cli::try_parse_from(["rch", "workers", "policy"].into_iter().chain(args)).is_err()
+            );
         }
     }
 

@@ -81,6 +81,38 @@ pub struct WorkersListResponse {
     pub count: usize,
 }
 
+/// Snapshot from the tracked launcher before it changes process attributes.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkerPolicy {
+    Absent,
+    Refused {
+        reason: String,
+    },
+    Configured {
+        source: &'static str,
+        nice: Option<i8>,
+        systemd_slice: Option<String>,
+        systemd_manager: Option<&'static str>,
+    },
+}
+
+/// Read-only placement and policy evidence. This report never grants admission.
+#[cfg(unix)]
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WorkerPolicyReport {
+    pub id: String,
+    pub execution_policy: WorkerPolicy,
+    pub applies_to: &'static str,
+    pub enforcement_verified: bool,
+    pub ordinary_placement: &'static str,
+    pub mirror_root: std::path::PathBuf,
+    pub staging_base: String,
+    pub source_topology: crate::source_topology_probe::SourceTopologyProbe,
+    pub checkout_isolation_verified: bool,
+}
+
 /// An explicit observation requested by the operator, never inferred from prose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]

@@ -2570,24 +2570,28 @@ fn reliability_topology_diagnostics(
 fn reliability_source_topology_diagnostics(
     workers: Option<&[rch_common::WorkerConfig]>,
     results: Option<&[SourceTopologyProbe]>,
-    requested: &Result<rch_common::SourceTopology, String>,
+    requested: &Result<source_topology_probe::RequestedTopology, String>,
     outcome: ProbeOutcome,
 ) -> Vec<ReliabilityDiagnostic> {
     let Some(workers) = workers else {
         // The existing workers-config diagnostic reports this failure.
         return Vec::new();
     };
-    let fallback = SourceTopologyProbe::unavailable(
-        requested.as_ref().ok(),
-        &format!("namespace probe did not report ({})", outcome.label()),
-    );
     workers
         .iter()
         .enumerate()
         .map(|(index, worker)| {
-            let probe = results
-                .and_then(|results| results.get(index))
-                .unwrap_or(&fallback);
+            let fallback;
+            let probe = if let Some(result) = results.and_then(|results| results.get(index)) {
+                result
+            } else {
+                let roots = source_topology_probe::for_worker(requested, worker);
+                fallback = SourceTopologyProbe::unavailable(
+                    roots.as_ref().ok(),
+                    &format!("namespace probe did not report ({})", outcome.label()),
+                );
+                &fallback
+            };
             let (severity, code) = match probe.outcome {
                 SourceTopologyOutcome::Compatible => (
                     ReliabilitySeverity::Pass,
@@ -6983,7 +6987,10 @@ mod tests {
         let diagnostics = reliability_source_topology_diagnostics(
             Some(&[ownership_worker("fixture")]),
             Some(&[probe]),
-            &Ok(requested),
+            &Ok(source_topology_probe::RequestedTopology {
+                roots: requested,
+                off_root: false,
+            }),
             ProbeOutcome::Ok,
         );
         assert_eq!(diagnostics.len(), 1);

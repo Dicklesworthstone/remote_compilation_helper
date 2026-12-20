@@ -62,7 +62,7 @@ pub use queue::{cancel_build, queue_status};
 pub(crate) use workers::{refresh_cold_retry_capacity, worker_action_receipt};
 pub use workers::{
     workers_benchmark_filtered, workers_capabilities, workers_compare, workers_disable,
-    workers_drain, workers_enable, workers_list, workers_probe,
+    workers_drain, workers_enable, workers_list, workers_policy, workers_probe,
 };
 
 // Re-export agents commands for backward compatibility

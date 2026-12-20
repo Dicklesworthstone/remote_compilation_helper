@@ -326,6 +326,40 @@ pub fn urlencoding_encode(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn worker_policy_selects_only_an_exact_unambiguous_target_even_if_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let _config = TestConfigDirGuard::new(dir.path().to_owned());
+        std::fs::write(
+            dir.path().join("workers.toml"),
+            "[[workers]]\nid='shared'\nhost='one'\n\
+             [[workers]]\nid='shared'\nhost='two'\nenabled=false\n\
+             [[workers]]\nid='parked'\nhost='three'\nuser='dev'\nenabled=false\n\
+             os='linux'\nremote_base='/worker/storage'\n\
+             [[workers]]\nid='broken'\nenabled=false\n",
+        )
+        .unwrap();
+        for id in ["missing", "shared", "park", "broken", ""] {
+            assert!(load_policy_worker(id).is_err(), "{id:?}");
+        }
+        let worker = load_policy_worker("parked").unwrap();
+        assert_eq!(worker.host, "three");
+        assert_eq!(worker.user, "dev");
+        assert_eq!(worker.remote_base.as_deref(), Some("/worker/storage"));
+        assert_eq!(
+            rch_common::declared_os(&worker.tags).as_deref(),
+            Some("linux")
+        );
+        for workers in [
+            load_workers_from_config().unwrap(),
+            load_setup_workers().unwrap(),
+        ] {
+            assert_eq!(workers.len(), 1);
+            assert_eq!(workers[0].host, "one");
+        }
+    }
+
     #[test]
     fn setup_targets_refuse_ambiguous_or_unavailable_workers() {
         let dir = tempfile::tempdir().unwrap();
@@ -782,7 +816,7 @@ pub(super) fn setup_targets(worker_id: Option<&str>, all: bool) -> Result<Vec<Wo
 /// indexes its connections by worker ID, so a duplicate would silently route
 /// both entries to the last host. Only enabled entries participate.
 pub(crate) fn load_setup_workers() -> Result<Vec<WorkerConfig>> {
-    let workers = read_workers(true)?;
+    let workers = read_workers(WorkerSelection::Setup)?;
     let mut ids = std::collections::HashSet::new();
     for worker in &workers {
         let id = worker.id.as_str();
@@ -802,10 +836,38 @@ pub(crate) fn load_setup_workers() -> Result<Vec<WorkerConfig>> {
 /// Returns an empty vector if no workers are configured. Does not print
 /// any messages - callers should handle the empty case appropriately.
 pub fn load_workers_from_config() -> Result<Vec<WorkerConfig>> {
-    read_workers(false)
+    read_workers(WorkerSelection::Enabled)
 }
 
-fn read_workers(for_setup: bool) -> Result<Vec<WorkerConfig>> {
+/// Only a single, explicitly named policy inspection may include an entry
+/// with enabled=false. Keep fleet reads and setup strictly enabled-only.
+#[cfg(unix)]
+pub(super) fn load_policy_worker(id: &str) -> Result<WorkerConfig> {
+    let mut selected = read_workers(WorkerSelection::Policy(id.to_owned()))?.into_iter();
+    let worker = selected.next().ok_or_else(|| {
+        rch_common::ApiError::new(
+            rch_common::ErrorCode::ConfigInvalidWorker,
+            format!("Worker {id:?} not found in workers.toml"),
+        )
+    })?;
+    if selected.next().is_some() {
+        return Err(rch_common::ApiError::new(
+            rch_common::ErrorCode::ConfigInvalidWorker,
+            format!("More than one worker has ID {id:?}, including disabled entries"),
+        )
+        .into());
+    }
+    Ok(worker)
+}
+
+enum WorkerSelection {
+    Enabled,
+    Setup,
+    #[cfg(unix)]
+    Policy(String),
+}
+
+fn read_workers(selection: WorkerSelection) -> Result<Vec<WorkerConfig>> {
     let config_path = config_dir()
         .map(|d| d.join("workers.toml"))
         .context("Could not determine config directory")?;
@@ -829,25 +891,34 @@ fn read_workers(for_setup: bool) -> Result<Vec<WorkerConfig>> {
 
     let mut workers = Vec::new();
     for entry in workers_array {
+        let enabled = entry.get("enabled").and_then(toml::Value::as_bool) != Some(false);
+        let purpose = match &selection {
+            #[cfg(unix)]
+            WorkerSelection::Policy(id) => {
+                if entry.get("id").and_then(toml::Value::as_str) != Some(id.as_str()) {
+                    continue;
+                }
+                Some("policy inspection")
+            }
+            _ if !enabled => continue,
+            WorkerSelection::Enabled => None,
+            WorkerSelection::Setup => Some("setup"),
+        };
         // A display fallback such as "localhost" must never select a machine
-        // for deployment. Validate the very same entries we will act on.
-        if for_setup && entry.get("enabled").and_then(toml::Value::as_bool) != Some(false) {
+        // for deployment or inspection. Validate the entries we will act on.
+        if let Some(purpose) = purpose {
             entry
                 .clone()
                 .try_into::<crate::config::WorkerEntry>()
                 .map_err(|error| {
                     rch_common::ApiError::new(
                         rch_common::ErrorCode::ConfigInvalidWorker,
-                        format!("Invalid setup target in {}: {error}", config_path.display()),
+                        format!(
+                            "Invalid {purpose} target in {}: {error}",
+                            config_path.display()
+                        ),
                     )
                 })?;
-        }
-        let enabled = entry
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        if !enabled {
-            continue;
         }
 
         let id = entry
@@ -862,13 +933,15 @@ fn read_workers(for_setup: bool) -> Result<Vec<WorkerConfig>> {
             .get("user")
             .and_then(|v| v.as_str())
             .unwrap_or("ubuntu");
-        if for_setup
+        if let Some(purpose) = purpose
             && ([id, host, user].iter().any(|field| field.trim().is_empty())
                 || is_example_worker(id, host))
         {
             return Err(rch_common::ApiError::new(
                 rch_common::ErrorCode::ConfigInvalidWorker,
-                format!("Replace the empty or example worker {id:?} in workers.toml before setup"),
+                format!(
+                    "Replace the empty or example worker {id:?} in workers.toml before {purpose}"
+                ),
             )
             .into());
         }

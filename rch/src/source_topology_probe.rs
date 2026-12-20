@@ -23,7 +23,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(8);
 // Leave room inside the reliability doctor's ten-second probe deadline.
 const FLEET_TIMEOUT: Duration = Duration::from_secs(9);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceTopologyOutcome {
     Compatible,
@@ -67,7 +67,7 @@ impl SourceTopologyOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct SourceTopologyProbe {
     /// Effective namespace for ordinary builds with this dispatcher config.
     /// Off-root scratch layouts use the worker staging base. Invocation-specific
@@ -124,19 +124,40 @@ fn bounded_detail(detail: &str) -> String {
     bounded
 }
 
-pub fn requested_topology(config: &RchConfig) -> Result<SourceTopology, String> {
-    SourceTopology::for_worker_namespace(
-        &config.path_topology.to_policy(),
-        false,
-        &config.transfer.remote_base,
-    )
-    .map_err(|error| format!("invalid dispatcher source topology: {error}"))
+/// Retain placement mode explicitly. Equal canonical and alias paths alone
+/// do not authorize replacing an ordinary mirror with a staging directory.
+#[derive(Clone, Debug)]
+pub struct RequestedTopology {
+    pub roots: SourceTopology,
+    pub off_root: bool,
 }
 
-pub fn load_requested_topology() -> Result<SourceTopology, String> {
+pub fn requested_topology(config: &RchConfig) -> Result<RequestedTopology, String> {
+    let policy = config.path_topology.to_policy();
+    let roots = SourceTopology::for_worker_namespace(&policy, false, &config.transfer.remote_base)
+        .map_err(|error| format!("invalid dispatcher source topology: {error}"))?;
+    Ok(RequestedTopology {
+        roots,
+        off_root: policy.is_off_root(),
+    })
+}
+
+pub fn load_requested_topology() -> Result<RequestedTopology, String> {
     let config = crate::config::load_config()
         .map_err(|error| format!("cannot load dispatcher topology configuration: {error}"))?;
     requested_topology(&config)
+}
+
+/// Match selected_transfer_config for ordinary builds, including the
+/// worker-local override when the dispatcher's workspace is off-root.
+pub fn for_worker(
+    requested: &Result<RequestedTopology, String>,
+    worker: &WorkerConfig,
+) -> Result<SourceTopology, String> {
+    let requested = requested.as_ref().map_err(Clone::clone)?;
+    requested
+        .roots
+        .for_worker_remote_base(requested.off_root, worker.remote_base.as_deref())
 }
 
 #[cfg(any(unix, test))]
@@ -270,12 +291,12 @@ pub async fn probe_connected(
 
 async fn probe_worker(
     worker: &WorkerConfig,
-    requested: &Result<SourceTopology, String>,
+    requested: Result<SourceTopology, String>,
 ) -> SourceTopologyProbe {
-    if let Some(skipped) = skipped_probe(worker, requested) {
+    if let Some(skipped) = skipped_probe(worker, &requested) {
         return skipped;
     }
-    let topology = match requested {
+    let topology = match &requested {
         Ok(topology) => topology,
         Err(error) => return SourceTopologyProbe::unavailable(None, error),
     };
@@ -294,7 +315,7 @@ async fn probe_worker(
                     &format!("namespace SSH connection failed: {error}"),
                 );
             }
-            let result = probe_connected(&client, worker, requested).await;
+            let result = probe_connected(&client, worker, &requested).await;
             let _ = client.disconnect().await;
             result
         };
@@ -316,20 +337,22 @@ async fn probe_worker(
 /// futures retires their owned SSH clients, rather than leaving detached tasks.
 pub fn probe_fleet<'a>(
     workers: &'a [WorkerConfig],
-    requested: &'a Result<SourceTopology, String>,
+    requested: &Result<RequestedTopology, String>,
 ) -> BoxFuture<'a, Vec<SourceTopologyProbe>> {
-    let fallback = SourceTopologyProbe::unavailable(
-        requested.as_ref().ok(),
-        "namespace check did not complete within the fleet deadline",
-    );
     // Erase the borrowed async-function iterator before it crosses the
     // doctor's spawned-task boundary (Rust issue #100013). Each future still
     // owns its SSH client and is polled only under the same concurrency cap.
-    let probes: Vec<BoxFuture<'_, SourceTopologyProbe>> = workers
-        .iter()
-        .map(|worker| probe_worker(worker, requested).boxed())
-        .collect();
-    collect_bounded(probes, vec![fallback; workers.len()], FLEET_TIMEOUT)
+    let mut probes = Vec::with_capacity(workers.len());
+    let mut fallbacks = Vec::with_capacity(workers.len());
+    for worker in workers {
+        let roots = for_worker(requested, worker);
+        fallbacks.push(SourceTopologyProbe::unavailable(
+            roots.as_ref().ok(),
+            "namespace check did not complete within the fleet deadline",
+        ));
+        probes.push(probe_worker(worker, roots).boxed());
+    }
+    collect_bounded(probes, fallbacks, FLEET_TIMEOUT)
 }
 
 fn collect_bounded<'a>(
@@ -421,7 +444,21 @@ mod tests {
         config.path_topology.canonical_root = Some("/Users/dispatcher/projects".to_string());
         config.path_topology.alias_root = Some("/dp".to_string());
         config.transfer.remote_base = "/data/tmp/rch".to_string();
-        assert_eq!(requested_topology(&config).unwrap(), topology());
+        let worker = WorkerConfig {
+            remote_base: Some("/worker/stage".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            for_worker(&requested_topology(&config), &worker).unwrap(),
+            topology()
+        );
+        config.path_topology.alias_root = config.path_topology.canonical_root.clone();
+        assert_eq!(
+            for_worker(&requested_topology(&config), &worker)
+                .unwrap()
+                .canonical_root,
+            topology().canonical_root,
+        );
 
         for (canonical, alias, explicit_override) in [
             ("/scratch/checkout", "/scratch/checkout/.rch-alias", false),
@@ -432,14 +469,18 @@ mod tests {
             config.path_topology.canonical_root = Some(canonical.to_string());
             config.path_topology.alias_root = Some(alias.to_string());
             config.path_topology.off_root = explicit_override;
+            let requested = requested_topology(&config);
             assert_eq!(
-                requested_topology(&config).unwrap(),
+                for_worker(&requested, &WorkerConfig::default()).unwrap(),
                 SourceTopology {
                     canonical_root: "/data/tmp/rch".to_string(),
                     alias_root: "/data/tmp/rch".to_string(),
                 },
                 "off-root {canonical} must not require a worker-global alias",
             );
+            let staged = for_worker(&requested, &worker).unwrap();
+            assert_eq!(staged.canonical_root, "/worker/stage");
+            assert_eq!(staged.alias_root, staged.canonical_root);
         }
         config.transfer.remote_base = "relative/staging".to_string();
         assert!(requested_topology(&config).is_err());

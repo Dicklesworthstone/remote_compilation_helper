@@ -41,6 +41,8 @@ use super::types::{
     WorkerProbeResult, WorkerProbeSummary, WorkersCapabilitiesReport, WorkersListResponse,
     WorkersProbeResponse,
 };
+#[cfg(unix)]
+use super::types::{WorkerPolicy, WorkerPolicyReport};
 
 use crate::hook::required_runtime_for_kind;
 use crate::toolchain::{detect_declared_components, detect_toolchain};
@@ -1363,6 +1365,209 @@ pub async fn workers_capabilities(
     Ok(())
 }
 
+// Use the dispatcher's actual tracked launcher, including its file selection,
+// ownership checks and defaults. Only snapshot the settings. Never call
+// rch_apply_configured_worker_policy or the supervisor during inspection.
+#[cfg(unix)]
+const POLICY_PREVIEW: &str = r#"
+[ "$(uname -s)" = Linux ] || { rch_policy_refuse platform; exit 125; }
+rch_scope_launch_select || exit 125
+if [ -z "$rch_policy_file" ]; then
+    printf 'RCH_WORKER_POLICY_V1 absent\n'
+else
+    source_kind=user
+    [ "$rch_policy_file" != "$rch_policy_system" ] || source_kind=system
+    printf 'RCH_WORKER_POLICY_V1 %s:%s:%s:%s\n' "$source_kind" "$rch_launch_nice" "$rch_launch_slice" "$rch_launch_manager"
+fi
+"#;
+
+#[cfg(unix)]
+impl WorkerPolicy {
+    /// Require one complete record with matching exit status. Missing, noisy
+    /// or truncated SSH evidence must never look like an absent policy.
+    fn parse(exit: i32, stdout: &str, stderr: &str) -> Option<Self> {
+        if exit == 125 && stdout.is_empty() {
+            let reason = stderr
+                .strip_prefix("RCH_WORKER_POLICY_REFUSED:")?
+                .strip_suffix('\n')?;
+            return (matches!(reason.len(), 1..=64)
+                && reason.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+            .then(|| Self::Refused {
+                reason: reason.into(),
+            });
+        }
+        if exit != 0 || !stderr.is_empty() || stdout.len() > 256 {
+            return None;
+        }
+        let body = stdout
+            .strip_prefix("RCH_WORKER_POLICY_V1 ")?
+            .strip_suffix('\n')?;
+        if body == "absent" {
+            return Some(Self::Absent);
+        }
+        let mut fields = body.split(':');
+        let source = match fields.next()? {
+            "system" => "system",
+            "user" => "user",
+            _ => return None,
+        };
+        let nice = match fields.next()? {
+            "" => None,
+            text => {
+                let n = text.parse::<i8>().ok()?;
+                if !(-20..=19).contains(&n) || n.to_string() != text {
+                    return None;
+                }
+                Some(n)
+            }
+        };
+        let slice = fields.next()?;
+        let manager = match (slice, fields.next()?) {
+            ("", "user") if nice.is_some() => None,
+            ("", _) => return None,
+            (_, "user") => Some("user"),
+            (_, "system") => Some("system"),
+            _ => return None,
+        };
+        if fields.next().is_some() {
+            return None;
+        }
+        if !slice.is_empty() {
+            let base = slice.strip_suffix(".slice")?;
+            if base.is_empty()
+                || slice.len() > 200
+                || base.starts_with('-')
+                || base.ends_with('-')
+                || base.contains("--")
+                || !base
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return None;
+            }
+        }
+        Some(Self::Configured {
+            source,
+            nice,
+            systemd_slice: manager.map(|_| slice.to_owned()),
+            systemd_manager: manager,
+        })
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Absent => "no policy file, priority inherited".into(),
+            Self::Refused { reason } => format!("REFUSED by launcher ({reason})"),
+            Self::Configured {
+                source,
+                nice,
+                systemd_slice,
+                systemd_manager,
+            } => format!(
+                "{source} file, nice={}, slice={}, manager={}",
+                nice.map_or_else(|| "inherit".into(), |value| value.to_string()),
+                systemd_slice.as_deref().unwrap_or("none"),
+                systemd_manager.unwrap_or("none"),
+            ),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub async fn workers_policy(_id: &str, _ctx: &OutputContext) -> Result<()> {
+    Err(PlatformError::UnixOnly {
+        feature: "worker policy inspection".to_string(),
+    })?
+}
+
+#[cfg(unix)]
+pub async fn workers_policy(id: &str, ctx: &OutputContext) -> Result<()> {
+    let worker = super::helpers::load_policy_worker(id)?;
+    if rch_common::declared_os(&worker.tags).is_some_and(|os| os != "linux")
+        || rch_common::mock::is_mock_enabled()
+        || rch_common::mock::is_mock_worker(&worker)
+    {
+        return Err(ApiError::new(
+            ErrorCode::ConfigInvalidWorker,
+            "Worker policy inspection requires a real Linux worker",
+        )
+        .into());
+    }
+    let config = crate::config::load_config()?;
+    let requested = source_topology_probe::requested_topology(&config);
+    let roots = source_topology_probe::for_worker(&requested, &worker);
+    let policy = config.path_topology.to_policy();
+    let staging = crate::staging_transfer_config_for_worker(&worker, &config.transfer)?;
+    let (placement, mirror_root) = if policy.is_off_root() {
+        (
+            "off_root",
+            policy
+                .offroot_worker_canonical_root(&staging.remote_base)
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        ("canonical_mirror", policy.canonical_root().to_owned())
+    };
+
+    let options = SshOptions {
+        command_timeout: std::time::Duration::from_secs(8),
+        ..Default::default()
+    };
+    let mut client = SshClient::new(worker.clone(), options.clone());
+    client.connect().await.map_err(|error| {
+        let failure = classify_ssh_error(&worker, &error, options.connect_timeout);
+        ApiError::new(ssh_error_code(&failure), format_ssh_report(failure))
+    })?;
+    let command = format!(
+        "{}\n{POLICY_PREVIEW}",
+        rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT
+    );
+    let (output, topology) = tokio::join!(
+        client.execute(&command),
+        source_topology_probe::probe_connected(&client, &worker, &roots),
+    );
+    let _ = client.disconnect().await;
+    let output = output.map_err(|error| {
+        let failure = classify_ssh_error(&worker, &error, options.command_timeout);
+        ApiError::new(ssh_error_code(&failure), format_ssh_report(failure))
+    })?;
+    let execution = WorkerPolicy::parse(output.exit_code, &output.stdout, &output.stderr)
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::WorkerHealthCheckFailed,
+                "Worker policy inspection returned incomplete or unexpected evidence",
+            )
+        })?;
+
+    let report = WorkerPolicyReport {
+        id: id.into(),
+        execution_policy: execution,
+        applies_to: "tracked_payload",
+        enforcement_verified: false,
+        ordinary_placement: placement,
+        mirror_root,
+        staging_base: staging.remote_base,
+        source_topology: topology,
+        checkout_isolation_verified: false,
+    };
+    if ctx.is_json() {
+        ctx.json(&ApiResponse::ok("workers policy", report))?;
+    } else {
+        println!(
+            "Worker {id:?} tracked build policy: {}",
+            report.execution_policy.describe()
+        );
+        println!(
+            "Ordinary source root ({placement}): {:?}",
+            report.mirror_root
+        );
+        println!("Isolated staging base: {:?}", report.staging_base);
+        println!("Source namespace: {}", report.source_topology.describe());
+        println!("Configuration only. Enforcement and checkout isolation remain unverified.");
+    }
+    Ok(())
+}
+
 /// Probe worker connectivity (not available on non-Unix platforms).
 #[cfg(not(unix))]
 pub async fn workers_probe(
@@ -1481,13 +1686,10 @@ pub async fn workers_probe(
                     Ok(true) => {
                         let latency =
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let roots = source_topology_probe::for_worker(&requested_topology, worker);
                         let (capability_result, source_topology) = tokio::join!(
                             probe_connected_worker_capabilities(&client),
-                            source_topology_probe::probe_connected(
-                                &client,
-                                worker,
-                                &requested_topology,
-                            ),
+                            source_topology_probe::probe_connected(&client, worker, &roots),
                         );
                         let capabilities = capability_result.as_ref().ok().cloned();
                         let daemon_refresh = if capability_result.is_ok() {
@@ -2815,6 +3017,125 @@ mod probe_summary_tests {
     use crate::ui::context::OutputConfig;
     use crate::ui::writer::SharedOutputBuffer;
     use rch_common::WorkerId;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_policy_preview_uses_the_launcher_without_enforcing_or_starting_a_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-execution.conf");
+        // Isolate only policy discovery from the host's /etc/rch. The real
+        // launcher selects and parses its snapshot. Trip on any enforcement.
+        let script = format!(
+            "{}\n{}\n{POLICY_PREVIEW}",
+            rch_common::REMOTE_PROCESS_IDENTITY_SCRIPT,
+            r#"
+rch_policy_select_file() {
+    rch_policy_system="$TEST_POLICY.system"
+    rch_policy_file=
+    rch_policy_owner=$(id -u) || return 125
+    if [ -f "$TEST_POLICY" ]; then rch_policy_file=$TEST_POLICY; fi
+}
+rch_policy_enforce() { exit 91; }
+rch_scope_launch_supervise() { exit 92; }
+"#
+        );
+        // The launch protocol exceeds SSH's inline argument budget. Exercise
+        // the same quoting and stdin transport used on real connections.
+        let transport = rch_common::ssh::remote_shell_command(&WorkerConfig::default(), &script);
+        assert_eq!(transport.command, "sh -s");
+        let input = dir.path().join("ssh-stdin");
+        std::fs::write(&input, transport.stdin_script.unwrap()).unwrap();
+        let inspect = || {
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-s")
+                .stdin(std::fs::File::open(&input).unwrap())
+                .env("TEST_POLICY", &path)
+                .output()
+                .unwrap();
+            let policy = WorkerPolicy::parse(
+                output.status.code().unwrap(),
+                std::str::from_utf8(&output.stdout).unwrap(),
+                std::str::from_utf8(&output.stderr).unwrap(),
+            )
+            .unwrap();
+            serde_json::to_value(policy).unwrap()
+        };
+        assert_eq!(inspect(), serde_json::json!({"status": "absent"}));
+        std::fs::write(&path, "version=1\nnice=0\nsystemd_slice=jobs.slice\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            inspect(),
+            serde_json::json!({
+                "status": "configured", "source": "user", "nice": 0,
+                "systemd_slice": "jobs.slice", "systemd_manager": "user",
+            })
+        );
+        std::fs::write(&path, "version=1\nnice=19").unwrap();
+        assert_eq!(
+            inspect(),
+            serde_json::json!({
+                "status": "configured", "source": "user", "nice": 19,
+                "systemd_slice": null, "systemd_manager": null,
+            })
+        );
+        std::fs::write(&path, "version=1\nnice=10\nnice=3\n").unwrap();
+        assert_eq!(
+            inspect(),
+            serde_json::json!({"status": "refused", "reason": "duplicate_key"})
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(inspect()["reason"], "writable_or_linked_file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_policy_requires_consistent_bounded_evidence() {
+        let parse =
+            |text: &str| WorkerPolicy::parse(0, &format!("RCH_WORKER_POLICY_V1 {text}\n"), "");
+        assert_eq!(
+            parse("system::jobs.slice:system"),
+            Some(WorkerPolicy::Configured {
+                source: "system",
+                nice: None,
+                systemd_slice: Some("jobs.slice".into()),
+                systemd_manager: Some("system"),
+            })
+        );
+        assert_eq!(
+            parse("system:-20::user").unwrap().describe(),
+            "system file, nice=-20, slice=none, manager=none"
+        );
+        for invalid in [
+            "absent\nextra",
+            "user:::user",
+            "user:20::user",
+            "user:-21::user",
+            "user:00::user",
+            "user:1::system",
+            "system::bad--unit.slice:user",
+            "system::a\x1b.slice:user",
+            "user:0::user:extra",
+            "user:1::other",
+        ] {
+            assert!(parse(invalid).is_none(), "{invalid:?}");
+        }
+        assert!(parse(&format!("user::{}.slice:user", "a".repeat(195))).is_none());
+        let absent = "RCH_WORKER_POLICY_V1 absent\n";
+        let refused = "RCH_WORKER_POLICY_REFUSED:multiple_policies\n";
+        for (exit, out, err) in [
+            (0, "", ""),
+            (0, absent.trim_end(), ""),
+            (0, absent, refused),
+            (125, absent, ""),
+            (0, "", refused),
+            (125, "", "RCH_WORKER_POLICY_REFUSED:x\nextra\n"),
+            (255, "", ""),
+            (125, "", ""),
+        ] {
+            assert!(WorkerPolicy::parse(exit, out, err).is_none());
+        }
+    }
 
     #[test]
     fn timed_disable_request_preserves_duration_and_escapes_administrative_text() {
