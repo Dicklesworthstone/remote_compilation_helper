@@ -1102,7 +1102,10 @@ kill() { printf '%s\n' "$*" >> "$RCH_CENSUS_ROOT/signals"; command kill "$@"; }
             );
             let beats = group.record.parent().unwrap().join("beats");
             let before = fs::metadata(&beats).unwrap().len();
-            let deadline = Instant::now() + Duration::from_secs(1);
+            // The job appends every 20 ms and the loop ends at its first beat.
+            // On an IO-saturated worker one append stalled past 1 s (2.1.46
+            // gate, hz4); a stopped job never beats, whatever the window.
+            let deadline = Instant::now() + Duration::from_secs(10);
             while fs::metadata(&beats).unwrap().len() == before && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
