@@ -217,19 +217,18 @@ impl TelemetryStorage {
         // SQLite AVG uses floating point and SUM can overflow an INTEGER even
         // when every individual duration and the final mean fit that type.
         let mut stats = TestRunStatsAccumulator::default();
-        let mut stmt = conn.prepare_cached("SELECT kind, exit_code, duration_ms FROM test_runs")?;
-        let rows = stmt.query_map([], |row| {
-            let kind: String = row.get(0)?;
+        let mut stmt =
+            conn.prepare_cached("SELECT kind, exit_code, duration_ms, reason FROM test_runs")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind = row.get_ref(0)?.as_str()?;
             let exit_code: i32 = row.get(1)?;
             let duration_ms: i64 = row.get(2)?;
-            Ok((kind, exit_code, duration_ms))
-        })?;
-
-        for row in rows {
-            let (kind, exit_code, duration_ms) = row?;
             let duration_ms = u64::try_from(duration_ms)
                 .context("Stored test run duration must not be negative")?;
-            stats.record_outcome(&kind, exit_code, duration_ms);
+            // NULL (v1), malformed and future labels all have unknown causes.
+            let reason = row.get_ref(3)?.as_str().ok();
+            stats.record_outcome(kind, exit_code, duration_ms, reason);
         }
 
         let mut stats = stats.finish();
@@ -629,6 +628,8 @@ mod tests {
 
             let reopened = TelemetryStorage::new(&path, 30, 24, 365, 0).unwrap();
             let stats = reopened.test_run_stats().unwrap();
+            assert_eq!(stats.failures_by_reason["unknown"], 1);
+            assert_eq!(stats.failures_by_reason["worker_refused"], 1);
             assert_eq!(
                 (stats.total_runs, stats.failed_runs, stats.avg_duration_ms),
                 (2, 2, 34)

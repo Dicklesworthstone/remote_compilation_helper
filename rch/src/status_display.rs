@@ -330,6 +330,25 @@ fn render_full_status_to<W: Write>(
             pass_rate,
             style.info(&avg_duration)
         )?;
+        // Only render known labels. Older daemons omit the breakdown.
+        let reasons = [
+            ("tests_failed", "test failures"),
+            ("build_failed", "build failures"),
+            ("worker_refused", "worker refusals"),
+            ("timed_out", "timeouts"),
+            ("killed", "killed"),
+            ("failed", "unclassified"),
+            ("unknown", "unknown"),
+        ]
+        .into_iter()
+        .filter_map(|(key, label)| {
+            let count = *test_stats.failures_by_reason.get(key)?;
+            (count > 0).then(|| format!("{label} {count}"))
+        })
+        .collect::<Vec<_>>();
+        if !reasons.is_empty() {
+            writeln!(out, "    {}", reasons.join(", "))?;
+        }
     }
 
     // Hook status (check locally)
@@ -1406,7 +1425,7 @@ mod tests {
     use super::*;
     use crate::status_types::{
         ActiveBuildFromApi, BuildRecordFromApi, BuildStatsFromApi, DaemonInfoFromApi, IssueFromApi,
-        TestRunStatsFromApi, WorkerStatusFromApi,
+        WorkerStatusFromApi,
     };
     use rch_common::test_guard;
     use tracing::info;
@@ -1572,13 +1591,14 @@ mod tests {
                 local_count: 1,
                 avg_duration_ms: 895,
             },
-            test_stats: Some(TestRunStatsFromApi {
+            test_stats: Some(rch_telemetry::TestRunStats {
                 scope: TestRunStatsScope::Unknown,
                 total_runs: 3,
                 passed_runs: 2,
                 failed_runs: 1,
                 avg_duration_ms: 1200,
                 runs_by_kind: std::collections::HashMap::from([("cargo_test".to_string(), 3)]),
+                failures_by_reason: Default::default(),
             }),
             saved_time: None,
             remediation: None,
@@ -1721,7 +1741,12 @@ mod tests {
             ),
         ] {
             let mut status = sample_status();
-            status.test_stats.as_mut().expect("test stats").scope = scope;
+            let stats = status.test_stats.as_mut().expect("test stats");
+            let has_reasons = scope != TestRunStatsScope::Unknown;
+            stats.scope = scope;
+            if has_reasons {
+                stats.failures_by_reason.insert("build_failed".into(), 1);
+            }
             let style = Theme::new(false, true, false);
             let mut buf = Vec::new();
             render_full_status_to(
@@ -1738,6 +1763,8 @@ mod tests {
             let output = String::from_utf8(buf).expect("utf8 output");
             assert!(output.contains(&format!("Test commands ({expected})")));
             assert!(output.contains("3 total, 67% command success rate"));
+            assert_eq!(output.contains("build failures 1"), has_reasons);
+            assert!(!output.contains("test failures"));
             assert!(!output.contains("lifetime"));
         }
     }

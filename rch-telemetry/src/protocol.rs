@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use rch_common::CompilationKind;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::collect::cpu::CpuTelemetry;
 use crate::collect::disk::DiskTelemetry;
@@ -160,6 +160,15 @@ pub enum TestRunReason {
 }
 
 impl TestRunReason {
+    const FAILURES: [Self; 6] = [
+        Self::TestsFailed,
+        Self::BuildFailed,
+        Self::WorkerRefused,
+        Self::TimedOut,
+        Self::Killed,
+        Self::Failed,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
@@ -265,6 +274,10 @@ pub struct TestRunStats {
     pub avg_duration_ms: u64,
     #[serde(default)]
     pub runs_by_kind: HashMap<String, u64>,
+    /// One bucket per nonzero exit. Missing on older daemons. Historical
+    /// rows without trustworthy phase evidence contribute to "unknown".
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failures_by_reason: BTreeMap<String, u64>,
 }
 
 /// Exact working state kept separately from the serialized statistics snapshot.
@@ -277,15 +290,37 @@ pub struct TestRunStatsAccumulator {
 impl TestRunStatsAccumulator {
     /// Add a completed command without rounding its contribution.
     pub fn record(&mut self, record: &TestRunRecord) {
-        self.record_outcome(&record.kind, record.exit_code, record.duration_ms);
+        self.record_outcome(
+            &record.kind,
+            record.exit_code,
+            record.duration_ms,
+            record.reason.map(TestRunReason::as_str),
+        );
     }
 
-    pub(crate) fn record_outcome(&mut self, kind: &str, exit_code: i32, duration_ms: u64) {
+    pub(crate) fn record_outcome(
+        &mut self,
+        kind: &str,
+        exit_code: i32,
+        duration_ms: u64,
+        reason: Option<&str>,
+    ) {
         self.stats.total_runs += 1;
         self.total_duration_ms += u128::from(duration_ms);
-        match exit_code {
-            0 => self.stats.passed_runs += 1,
-            _ => self.stats.failed_runs += 1,
+        if exit_code == 0 {
+            self.stats.passed_runs += 1;
+        } else {
+            self.stats.failed_runs += 1;
+            // Never promote arbitrary database text into a status label.
+            let label = reason
+                .filter(|s| TestRunReason::FAILURES.iter().any(|r| r.as_str() == *s))
+                .unwrap_or("unknown");
+            let counts = &mut self.stats.failures_by_reason;
+            if let Some(count) = counts.get_mut(label) {
+                *count += 1;
+            } else {
+                counts.insert(label.to_owned(), 1);
+            }
         }
         *self.stats.runs_by_kind.entry(kind.to_string()).or_insert(0) += 1;
     }
@@ -922,7 +957,7 @@ mod tests {
         ] {
             let mut accumulator = TestRunStatsAccumulator::default();
             for duration in &durations {
-                accumulator.record_outcome("cargo_test", 0, *duration);
+                accumulator.record_outcome("cargo_test", 0, *duration, None);
             }
             assert_eq!(
                 accumulator.finish().avg_duration_ms,
@@ -930,6 +965,28 @@ mod tests {
                 "{durations:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_run_stats_account_for_every_nonzero_exit_without_guessing() {
+        let mut stats = TestRunStatsAccumulator::default();
+        for reason in TestRunReason::FAILURES {
+            stats.record_outcome("go_test", 1, 1, Some(reason.as_str()));
+        }
+        for reason in [None, Some("passed"), Some("arbitrary diagnostic")] {
+            stats.record_outcome("cargo_test", 101, 2, reason);
+        }
+        stats.record_outcome("bun_test", 0, 3, Some("tests_failed"));
+        let snapshot = stats.finish();
+        assert_eq!((snapshot.passed_runs, snapshot.failed_runs), (1, 9));
+        assert_eq!(snapshot.failures_by_reason.values().sum::<u64>(), 9);
+        assert_eq!(snapshot.failures_by_reason["unknown"], 3);
+        assert_eq!(snapshot.failures_by_reason["tests_failed"], 1);
+        assert_eq!(snapshot.failures_by_reason["failed"], 1);
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("arbitrary diagnostic"));
+        let parsed: TestRunStats = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.failures_by_reason, snapshot.failures_by_reason);
     }
 
     #[test]

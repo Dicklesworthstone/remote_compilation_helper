@@ -1070,13 +1070,47 @@ struct TestRunEvidence {
     tests_failed: bool,
     build_failed: bool,
     refusal: Option<String>,
+    bun_summary: bool,
 }
 
 impl TestRunEvidence {
-    fn observe(&mut self, line: &str) {
+    fn observe(&mut self, kind: Option<CompilationKind>, line: &str) {
         let plain = ::console::strip_ansi_codes(line);
         let line = plain.trim();
-        if line.starts_with("test result: FAILED")
+        match kind {
+            Some(CompilationKind::CargoTest | CompilationKind::CargoNextest) => {
+                self.observe_cargo(line);
+            }
+            Some(CompilationKind::GoTest) => self.observe_go(line),
+            Some(CompilationKind::BunTest) => self.observe_bun(line),
+            _ => {}
+        }
+        self.observe_refusal(line);
+    }
+
+    fn observe_cargo(&mut self, line: &str) {
+        // Cargo's build events and libtest's harness events share stdout.
+        // Ignore rendered diagnostics and captured test output inside them.
+        if line.starts_with('{') {
+            if (line.contains("\"build-finished\"")
+                || line.contains("\"failed\"")
+                || line.contains("\"error\""))
+                && let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
+            {
+                self.build_failed |= (event["reason"] == "build-finished"
+                    && event["success"] == false)
+                    || (event["reason"] == "compiler-message"
+                        && event["message"]["level"] == "error");
+                self.tests_failed |= event["event"] == "failed"
+                    && ((event["type"] == "test"
+                        && event["name"].as_str().is_some_and(|s| !s.is_empty()))
+                        || (event["type"] == "suite"
+                            && event["failed"].as_u64().is_some_and(|n| n > 0)));
+            }
+            return;
+        }
+        if line == "test result: FAILED"
+            || line.starts_with("test result: FAILED.")
             || (line.starts_with("Summary [")
                 && line.split_once(" run:").is_some_and(|(_, counts)| {
                     counts.split(',').any(|entry| {
@@ -1099,7 +1133,62 @@ impl TestRunEvidence {
             })
         {
             self.build_failed = true;
-        } else if self.refusal.is_none() {
+        }
+    }
+
+    fn observe_go(&mut self, line: &str) {
+        // A package-level fail can also mean a setup error or a crashed
+        // binary. Require a named test or explicit build evidence.
+        if line.starts_with('{') {
+            if (line.contains("\"fail\"") || line.contains("\"build-fail\""))
+                && let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
+            {
+                let named = |key: &str| event[key].as_str().is_some_and(|s| !s.is_empty());
+                if event["Action"] == "build-fail" {
+                    self.build_failed |= named("ImportPath");
+                } else if event["Action"] == "fail" && named("Package") {
+                    if named("FailedBuild") {
+                        self.build_failed = true;
+                    } else if named("Test") {
+                        self.tests_failed = true;
+                    }
+                }
+            }
+        } else if let Some(package) = line
+            .strip_prefix("FAIL\t")
+            .and_then(|s| s.strip_suffix(" [build failed]"))
+        {
+            self.build_failed |= !package.is_empty() && !package.contains(char::is_whitespace);
+        } else if let Some((name, seconds)) = line
+            .strip_prefix("--- FAIL: ")
+            .and_then(|s| s.strip_suffix("s)"))
+            .and_then(|s| s.rsplit_once(" ("))
+        {
+            self.tests_failed |= !name.is_empty()
+                && seconds
+                    .parse::<f64>()
+                    .is_ok_and(|s| s.is_finite() && s >= 0.0);
+        }
+    }
+
+    fn observe_bun(&mut self, line: &str) {
+        // Bun prints pass, optional skip/todo counts, then fail. A standalone
+        // "1 fail" in test output is insufficient evidence.
+        let mut words = line.split_whitespace();
+        let count = words.next().and_then(|n| n.parse::<u64>().ok());
+        match (count, words.next(), words.next()) {
+            (Some(_), Some("pass"), None) => self.bun_summary = true,
+            (Some(_), Some("skip" | "todo"), None) => {}
+            (Some(n), Some("fail"), None) => {
+                self.tests_failed |= self.bun_summary && n > 0;
+                self.bun_summary = false;
+            }
+            _ => self.bun_summary = false,
+        }
+    }
+
+    fn observe_refusal(&mut self, line: &str) {
+        if self.refusal.is_none() {
             let diagnostic = line.strip_prefix("[RCH] ").unwrap_or(line);
             let token = diagnostic
                 .split([':', ' ', '\t'])
@@ -4160,7 +4249,7 @@ async fn execute_remote_compilation_inner(
                 return;
             }
             if let Some(evidence) = &test_stdout {
-                evidence.borrow_mut().observe(line);
+                evidence.borrow_mut().observe(kind, line);
             }
             if let Some(state) = heartbeat_state_stdout.as_ref() {
                 mark_heartbeat_progress(state);
@@ -4272,7 +4361,7 @@ async fn execute_remote_compilation_inner(
                 mark_heartbeat_progress(state);
             }
             if let Some(evidence) = &test_stderr {
-                evidence.borrow_mut().observe(line);
+                evidence.borrow_mut().observe(kind, line);
             }
             // Write stderr lines to stderr and capture for analysis
             ui_state_stderr.borrow_mut().capture_stderr(
@@ -5686,7 +5775,7 @@ mod tests {
         ] {
             let mut observed = TestRunEvidence::default();
             for line in lines.lines() {
-                observed.observe(line);
+                observed.observe(Some(CompilationKind::CargoTest), line);
             }
             let mut record = TestRunRecord::new(
                 "p".into(),
@@ -5700,6 +5789,120 @@ mod tests {
             let parsed = TestRunRecord::from_json(&record.to_json().unwrap()).unwrap();
             assert_eq!(parsed.reason, Some(expected), "{lines}");
             assert_eq!(parsed.rch_code.as_deref(), code, "{lines}");
+        }
+    }
+
+    #[test]
+    fn test_run_reason_matches_the_selected_harness_and_ignores_lookalikes() {
+        use super::*;
+        use CompilationKind::{BunTest, CargoNextest, CargoTest, GoTest};
+        use rch_telemetry::protocol::TestRunReason::*;
+
+        for (kind, lines, expected) in [
+            (
+                GoTest,
+                "--- FAIL: TestRead/subcase (0.01s)\nFAIL",
+                TestsFailed,
+            ),
+            (GoTest, "FAIL\texample.org/pkg [build failed]", BuildFailed),
+            (
+                GoTest,
+                r#"{"Action":"fail","Package":"example.org/pkg","Test":"TestRead"}"#,
+                TestsFailed,
+            ),
+            (
+                GoTest,
+                r#"{"Action":"fail","Package":"pkg","FailedBuild":"other"}"#,
+                BuildFailed,
+            ),
+            (
+                GoTest,
+                r#"{"Action":"build-fail","ImportPath":"pkg"}"#,
+                BuildFailed,
+            ),
+            (GoTest, r#"{"Action":"fail","Package":"pkg"}"#, Failed),
+            (
+                GoTest,
+                r#"{"Action":"output","Output":"--- FAIL: TestRead (0.01s)"}"#,
+                Failed,
+            ),
+            (
+                GoTest,
+                "--- FAIL: example\nFAIL\nerror[E0308]: example",
+                Failed,
+            ),
+            (
+                BunTest,
+                " 0 pass\n 2 skip\n 1 todo\n \x1b[31m1 fail\x1b[0m",
+                TestsFailed,
+            ),
+            (BunTest, "1 pass\n0 fail", Failed),
+            (BunTest, "1 pass\nsample output\n1 fail", Failed),
+            (BunTest, "1 fail\ntest result: FAILED. 1 failed", Failed),
+            (
+                CargoTest,
+                r#"{"reason":"build-finished","success":false}"#,
+                BuildFailed,
+            ),
+            (
+                CargoTest,
+                r#"{"reason":"compiler-message","message":{"level":"error"}}"#,
+                BuildFailed,
+            ),
+            (
+                CargoTest,
+                r#"{"reason":"compiler-message","message":{"level":"warning","message":"error"}}"#,
+                Failed,
+            ),
+            (
+                CargoNextest,
+                r#"{"type":"test","event":"failed","name":"read"}"#,
+                TestsFailed,
+            ),
+            (
+                CargoTest,
+                r#"{"type":"suite","event":"failed","failed":1}"#,
+                TestsFailed,
+            ),
+            (
+                CargoTest,
+                r#"{"type":"suite","event":"failed","failed":0}"#,
+                Failed,
+            ),
+            (
+                CargoTest,
+                r#"{"reason":"build-finished","success":"false"}"#,
+                Failed,
+            ),
+            (
+                CargoTest,
+                r#"{"reason":"build-finished","success":false"#,
+                Failed,
+            ),
+            (
+                CargoTest,
+                "0 pass\n1 fail\n--- FAIL: TestRead (0.01s)",
+                Failed,
+            ),
+            (CargoTest, "test result: FAILEDNESS", Failed),
+        ] {
+            let mut observed = TestRunEvidence::default();
+            for line in lines.lines() {
+                observed.observe(Some(kind), line);
+            }
+            for (exit, deadline, verdict) in [
+                (1, false, expected),
+                (0, false, Passed),
+                (143, false, Killed),
+                (137, true, TimedOut),
+            ] {
+                let mut record =
+                    TestRunRecord::new("p".into(), "w".into(), "test".into(), kind, exit, 5);
+                observed.apply(&mut record, deadline);
+                assert_eq!(record.reason, Some(verdict), "{kind:?} {lines}");
+                assert_eq!(record.exit_code, exit);
+                assert!(record.rch_code.is_none());
+            }
         }
     }
 

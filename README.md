@@ -803,6 +803,14 @@ rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
 
+`rch status --json` reports test command outcomes under `data.daemon.test_stats`.
+Check `scope` for the reporting window. When failures are present, new daemons
+group nonzero exits in `failures_by_reason` using evidence from the worker or
+test harness. The counts sum to `failed_runs`. A generic failure is `failed`,
+while a row with missing or inconsistent evidence is `unknown`. Older daemons
+omit the breakdown. Admission refusals before execution have no test row.
+Use `rch --json status --remediation` to investigate those incidents.
+
 For maintenance, `rch workers drain <id>` refuses every new job, including
 jobs that name the worker. To reserve a worker for a measurement, use
 `rch workers drain <id> --allow-pinned`. Wait for existing jobs to finish,

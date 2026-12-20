@@ -1522,6 +1522,7 @@ mod tests {
         let stored = store.test_run_stats().await;
         assert_eq!(stored.total_runs, 1);
         assert_eq!(stored.scope, TestRunStatsScope::StoredHistory);
+        assert_eq!(stored.failures_by_reason["failed"], 1);
 
         // Corrupt an actual row through a separate SQLite connection. The
         // production storage reader rejects its negative duration.
@@ -1533,6 +1534,7 @@ mod tests {
         let fallback = store.test_run_stats().await;
         assert_eq!(fallback.total_runs, 1);
         assert_eq!(fallback.failed_runs, 1);
+        assert_eq!(fallback.failures_by_reason, stored.failures_by_reason);
         assert_eq!(fallback.avg_duration_ms, 5);
         assert_eq!(
             fallback.scope,

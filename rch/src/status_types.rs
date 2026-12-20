@@ -7,7 +7,7 @@ use rch_common::{
     BuildCancellationMetadata, BypassRecord, CommandTimingBreakdown, SavedTimeStats,
     WorkerCapabilities,
 };
-use rch_telemetry::TestRunStatsScope;
+use rch_telemetry::TestRunStats;
 use serde::{Deserialize, Serialize};
 
 // An older daemon can omit the observation. An explicit null or malformed
@@ -46,7 +46,7 @@ pub struct DaemonFullStatusResponse {
     pub alerts: Vec<AlertInfoFromApi>,
     pub stats: BuildStatsFromApi,
     #[serde(default)]
-    pub test_stats: Option<TestRunStatsFromApi>,
+    pub test_stats: Option<TestRunStats>,
     /// Saved time statistics from remote builds.
     #[serde(default)]
     pub saved_time: Option<SavedTimeStats>,
@@ -356,19 +356,6 @@ pub struct BuildStatsFromApi {
     pub remote_count: usize,
     pub local_count: usize,
     pub avg_duration_ms: u64,
-}
-
-/// Terminal test-command outcomes from API; failures carry no phase inference.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TestRunStatsFromApi {
-    #[serde(default)]
-    pub scope: TestRunStatsScope,
-    pub total_runs: u64,
-    pub passed_runs: u64,
-    pub failed_runs: u64,
-    pub avg_duration_ms: u64,
-    #[serde(default)]
-    pub runs_by_kind: std::collections::HashMap<String, u64>,
 }
 
 // ============================================================================
@@ -1180,6 +1167,7 @@ pub fn extract_json_body(response: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+    use rch_telemetry::TestRunStatsScope;
 
     fn assert_golden_json(
         actual: serde_json::Value,
@@ -1781,7 +1769,14 @@ mod tests {
             }
         });
 
-        let stats: TestRunStatsFromApi = serde_json::from_value(json).unwrap();
+        let stats: TestRunStats = serde_json::from_value(json).unwrap();
+        assert!(stats.failures_by_reason.is_empty());
+        assert!(
+            serde_json::to_value(&stats)
+                .unwrap()
+                .get("failures_by_reason")
+                .is_none()
+        );
         assert_eq!(stats.total_runs, 50);
         assert_eq!(stats.passed_runs, 45);
         assert_eq!(stats.failed_runs, 5);
@@ -1801,7 +1796,7 @@ mod tests {
                 TestRunStatsScope::RecentMemory { max_records: 200 },
             ),
         ] {
-            let stats: TestRunStatsFromApi = serde_json::from_value(serde_json::json!({
+            let stats: TestRunStats = serde_json::from_value(serde_json::json!({
                 "scope": scope_json,
                 "total_runs": 0,
                 "passed_runs": 0,
