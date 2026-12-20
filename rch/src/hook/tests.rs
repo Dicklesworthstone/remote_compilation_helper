@@ -14972,6 +14972,7 @@ async fn native_budget_refusal_precedes_transfer_and_does_not_blame_the_worker()
             &[],
             rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
             None,
+            true,
         ))
         .await;
         let error = result
@@ -15086,6 +15087,7 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
     assert!(result.unwrap_err().to_string().contains("require the Unix"));
@@ -15253,6 +15255,7 @@ async fn test_execute_remote_compilation_syncs_custom_cargo_target_dir_artifacts
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
 
@@ -15381,6 +15384,7 @@ async fn test_terminal_source_sync_failure_never_launches_remote_cargo() {
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
 
@@ -15580,6 +15584,7 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         &layer0_env,
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
     if let Some(prev) = prev_cwd {
@@ -15615,6 +15620,111 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
             "expected {assignment} on the executed command, got {execute_command}"
         );
     }
+}
+
+/// bd-88zks: `[remediation.pooled_target] pooling_enabled = false` gives the
+/// forwarded target dir a unique-per-job name, like `RCH_DISABLE_TARGET_REUSE=1`.
+/// The knob used to be printed by `rch config` and read by nothing.
+#[tokio::test]
+#[serial(mock_global)]
+async fn test_pooling_disabled_in_config_uses_unique_per_job_target_dir() {
+    let _lock = test_lock().lock().await;
+    let _guard = test_guard!();
+    let mut commands = Vec::new();
+    for pooling_enabled in [true, false] {
+        let socket_path = format!(
+            "/tmp/rch_test_pooling_{pooling_enabled}_{}_{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be after epoch")
+                .as_nanos()
+        );
+        let _overrides = TestOverridesGuard::set(
+            &socket_path,
+            MockConfig::default(),
+            MockRsyncConfig::success(),
+        );
+        mock::clear_global_invocations();
+
+        let (mut temp_dir, policy) = topology_tempdir();
+        temp_dir.keep_after_test();
+        let project_dir = temp_dir.path().join("remote_compilation_helper");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+        write_minimal_cargo_manifest(&project_dir);
+        let prev_cwd = std::env::current_dir().ok();
+        std::env::set_current_dir(&project_dir).expect("cd into project dir");
+
+        let worker = SelectedWorker {
+            id: rch_common::WorkerId::new("mock-worker"),
+            host: "mock.host.local".to_string(),
+            user: "mockuser".to_string(),
+            identity_file: "~/.ssh/mock_key".to_string(),
+            remote_base: None,
+            slots_available: 8,
+            reserved_slots: Some(4),
+            selection_us: None,
+            speed_score: 90.0,
+            declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
+        };
+        let reporter = HookReporter::new(OutputVisibility::None);
+        let result = Box::pin(execute_remote_compilation(
+            &worker,
+            "cargo build",
+            TransferConfig::default(),
+            Vec::new(),
+            true,
+            Some(project_dir.join("target")),
+            &rch_common::CompilationConfig::default(),
+            None,
+            Some(CompilationKind::CargoBuild),
+            &reporter,
+            &socket_path,
+            ColorMode::Auto,
+            None,
+            None,
+            None,
+            &policy,
+            None,
+            false,
+            false,
+            &[],
+            None,
+            false,
+            &[],
+            rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
+            None,
+            pooling_enabled,
+        ))
+        .await;
+        if let Some(prev) = prev_cwd {
+            let _ = std::env::set_current_dir(prev);
+        }
+
+        result.expect("remote execution should succeed in mock mode");
+        let execute_command = mock::global_ssh_invocations_snapshot()
+            .iter()
+            .find(|entry| entry.phase == mock::Phase::Execute)
+            .and_then(|entry| entry.command.clone())
+            .expect("execute command should be recorded");
+        commands.push(execute_command);
+    }
+
+    // build_id is None, so the unique-per-job name carries this process id.
+    let per_job = format!("-pid-{}-", std::process::id());
+    let (pooled, unpooled) = (&commands[0], &commands[1]);
+    assert!(
+        pooled.contains(".rch-target-") && pooled.contains("-pool-") && !pooled.contains(&per_job),
+        "pooling_enabled = true must use the pooled target dir: {pooled}"
+    );
+    assert!(
+        unpooled.contains(".rch-target-")
+            && unpooled.contains(&per_job)
+            && !unpooled.contains("-pool-"),
+        "pooling_enabled = false must use a unique-per-job target dir: {unpooled}"
+    );
 }
 
 /// Issue #19 Fix 1: a SUCCESSFUL remote compile whose artifacts fail to sync
@@ -15700,6 +15810,7 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
 
@@ -15732,6 +15843,7 @@ async fn test_artifact_sync_failure_fails_an_artifact_producing_build() {
         &[],
         rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
         None,
+        true,
     ))
     .await;
 

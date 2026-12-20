@@ -397,7 +397,8 @@ impl Default for BuildRootConfig {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(default)]
 pub struct PooledTargetConfig {
-    /// Whether per-key pooled target dirs are used for remote builds.
+    /// Whether per-key pooled target dirs are used for remote builds. `false`
+    /// gives every job a unique target dir, like `RCH_DISABLE_TARGET_REUSE=1`.
     pub pooling_enabled: bool,
     /// Whether the stale-target reaper runs (ships off pending canary soak).
     pub reaper_enabled: bool,

@@ -1316,6 +1316,9 @@ pub(super) async fn execute_remote_compilation(
     // Configured `[remediation.pooled_target] store_base` (issue #64):
     // `None` keeps pooled stores inside the project mirror.
     pooled_target_store_base: Option<&str>,
+    // Configured `[remediation.pooled_target] pooling_enabled` (bd-88zks):
+    // `false` uses unique-per-job target dirs, like `RCH_DISABLE_TARGET_REUSE=1`.
+    pooling_enabled: bool,
 ) -> anyhow::Result<RemoteExecutionResult> {
     // Include transport acquisition, which happens before the inner future
     // starts polling and can require a fresh connection on distant workers.
@@ -1359,6 +1362,7 @@ pub(super) async fn execute_remote_compilation(
                 layer0_env,
                 pooled_target_prune_idle_hours,
                 pooled_target_store_base,
+                pooling_enabled,
             )))
             .await;
         if let Err(error) = &mut outcome
@@ -1535,6 +1539,7 @@ async fn execute_remote_compilation_inner(
     layer0_env: &[(String, String)],
     pooled_target_prune_idle_hours: u32,
     pooled_target_store_base: Option<&str>,
+    pooling_enabled: bool,
 ) -> anyhow::Result<RemoteExecutionResult> {
     let worker_config = selected_worker_to_config(worker);
     if sync_only {
@@ -1916,7 +1921,9 @@ async fn execute_remote_compilation_inner(
     // Stable compiler-visible paths and their caches form one leased pair.
     // Windows lacks the POSIX source lease; retain invocation isolation there
     // with a unique target instead of reusing path-bearing artifacts unsafely.
-    let reuse_disabled = target_reuse_disabled() || (clean_overlay.is_some() && worker_is_windows);
+    let reuse_disabled = target_reuse_disabled()
+        || !pooling_enabled
+        || (clean_overlay.is_some() && worker_is_windows);
     // The explicit source-content route can reuse compiler paths only when the
     // worker can retire a whole source tree without replacing or deleting it.
     // Probe before persisting an intent or mutating any worker path. Other Unix
@@ -2380,11 +2387,12 @@ async fn execute_remote_compilation_inner(
     // this is a STABLE pooled name keyed on (project, toolchain, triple, profile,
     // features) so independent jobs with identical dimensions REUSE the same warm
     // remote incremental cache instead of cold-recompiling into a unique-per-job
-    // dir. `RCH_DISABLE_TARGET_REUSE=1` restores the legacy unique-per-job name.
+    // dir. `RCH_DISABLE_TARGET_REUSE=1` or `pooling_enabled = false` restores
+    // the legacy unique-per-job name.
     let remote_cargo_target_dir_name_override = forwarded_cargo_target_dir.as_ref().map(|_| {
         if reuse_disabled {
             reporter.verbose(
-                "[RCH] remote target-dir reuse disabled (explicit opt-out or Windows clean-overlay); using unique-per-job dir",
+                "[RCH] remote target-dir reuse disabled (RCH_DISABLE_TARGET_REUSE, pooling_enabled = false, or Windows clean-overlay); using unique-per-job dir",
             );
             remote_cargo_target_dir_name(build_id, &worker_config.id)
         } else {

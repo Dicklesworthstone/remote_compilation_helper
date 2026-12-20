@@ -6324,6 +6324,7 @@ pub async fn run_exec(
             &layer0_env,
             config.remediation.pooled_target.reaper_pooled_idle_hours,
             config.remediation.pooled_target.store_base.as_deref(),
+            config.remediation.pooled_target.pooling_enabled,
         )
         .await;
         let remote_elapsed = remote_start.elapsed();
@@ -8141,6 +8142,7 @@ async fn handle_selection_response(
         &[],
         config.remediation.pooled_target.reaper_pooled_idle_hours,
         config.remediation.pooled_target.store_base.as_deref(),
+        config.remediation.pooled_target.pooling_enabled,
     )
     .await;
     let remote_elapsed = remote_start.elapsed();
