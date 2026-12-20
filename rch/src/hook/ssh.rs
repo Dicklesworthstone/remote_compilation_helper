@@ -2378,8 +2378,8 @@ pub(super) async fn run_offload_ssh_command(
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
     let (remote_arg, stdin_payload) = offload_remote_command_transport(worker, remote_cmd);
-    run_offload_ssh_command_with_optional_stdin(worker, remote_arg, stdin_payload, timeout_duration)
-        .await
+    let command = build_remote_shell_command(WorkerPlatform::from_worker(worker), remote_arg);
+    run_offload_ssh_transport(worker, &command, stdin_payload, timeout_duration).await
 }
 
 /// Windows OpenSSH passes its remote command through an additional shell
@@ -2407,18 +2407,39 @@ pub(super) async fn run_offload_ssh_command_with_stdin(
     stdin_payload: &[u8],
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
-    run_offload_ssh_command_with_optional_stdin(
-        worker,
-        remote_cmd,
-        Some(stdin_payload),
-        timeout_duration,
-    )
-    .await
+    let command = build_remote_shell_command(WorkerPlatform::from_worker(worker), remote_cmd);
+    run_offload_ssh_transport(worker, &command, Some(stdin_payload), timeout_duration).await
 }
 
-async fn run_offload_ssh_command_with_optional_stdin(
+// Only the topology and manifest probes use this reader. Their finite
+// activity frame needs the source-lock utilities, but no build toolchain.
+// Most Linux workers have no OS tag. Check on the existing SSH channel
+// before reading any stdin, so a missing tool or a different OS can still
+// use the login PATH without ever retrying a partially executed probe.
+pub(super) const PREFLIGHT_STDIN_READER: &str = r#"sh -c 'if [ "$(uname -s </dev/null 2>/dev/null)" = Linux ] &&
+    command -v nohup >/dev/null && command -v flock >/dev/null && command -v sha256sum >/dev/null
+then
+    exec sh -s
+fi
+exec sh -lc "exec sh -s"'"#;
+
+pub(super) async fn run_offload_preflight_script(
     worker: &WorkerConfig,
-    remote_cmd: &str,
+    script: &str,
+    timeout_duration: Duration,
+) -> anyhow::Result<Output> {
+    let reader = if WorkerPlatform::from_worker(worker).is_windows() {
+        "sh -s"
+    } else {
+        PREFLIGHT_STDIN_READER
+    };
+    run_offload_ssh_transport(worker, reader, Some(script.as_bytes()), timeout_duration).await
+}
+
+/// `remote_arg` must be a fixed reader or the output of `build_remote_shell_command`.
+async fn run_offload_ssh_transport(
+    worker: &WorkerConfig,
+    remote_arg: &str,
     stdin_payload: Option<&[u8]>,
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
@@ -2452,10 +2473,7 @@ async fn run_offload_ssh_command_with_optional_stdin(
         cmd.args(opts);
     }
     cmd.arg(&destination);
-    cmd.arg(build_remote_shell_command(
-        WorkerPlatform::from_worker(worker),
-        remote_cmd,
-    ));
+    cmd.arg(remote_arg);
     if stdin_payload.is_some() {
         cmd.stdin(Stdio::piped());
     } else {
@@ -3002,8 +3020,7 @@ pub(super) async fn ensure_worker_projects_topology(
     )?;
     // The closure-sized program stays off argv (#71); one channel owns both
     // finite activities and is reaped on cancellation or the combined bound.
-    let output =
-        run_offload_ssh_command_with_stdin(worker, "sh -s", script.as_bytes(), timeout).await?;
+    let output = run_offload_preflight_script(worker, &script, timeout).await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -3836,7 +3853,7 @@ for arg; do
     case "$arg" in ConnectTimeout=*) connect_timeout=$arg ;; esac
     remote=$arg
 done
-[ "$remote" = "sh -lc 'sh -s'" ] || exit 91
+[ "$remote" = "$RCH_TEST_PREFLIGHT_READER" ] || exit 91
 [ "$connect_timeout" = ConnectTimeout=20 ] || exit 99
 echo request >> "$RCH_OWNERSHIP_TEST_DIR/ssh_calls"
 cat > "$RCH_OWNERSHIP_TEST_DIR/payload"
@@ -3893,6 +3910,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
                 .args(["--exact", test_name, "--nocapture"])
                 .env(DIR_ENV, dir.path())
                 .env(ROOT_ENV, &root)
+                .env("RCH_TEST_PREFLIGHT_READER", PREFLIGHT_STDIN_READER)
                 .env("PATH", path)
                 .env("RCH_MOCK_SSH", "0")
                 .kill_on_drop(true)
@@ -7781,6 +7799,55 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             wrapped.contains("if ["),
             "wrapped command should preserve the full script"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn preflight_reader_chooses_once_before_consuming_stdin() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let install = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // Run the real dispatch conditional, intercepting only its final
+        // reader. Simulate a probe that consumed stdin and refused the job.
+        install(
+            "sh",
+            r#"if [ "$1" = -c ]; then exec /bin/sh "$@"; fi
+IFS= read -r line || exit 92
+printf '%s|%s\n' "$*" "$line"
+exit 43"#,
+        );
+        install(
+            "uname",
+            r#"read -r stolen && exit 93
+printf '%s\n' "$TEST_OS""#,
+        );
+        install("nohup", "exit 94");
+        install("flock", "exit 94");
+        install("probe", PREFLIGHT_STDIN_READER);
+        let payload = bin.join("payload");
+        std::fs::write(&payload, "first line\n").unwrap();
+        let check = |os: &str, reader: &str| {
+            let output = std::process::Command::new(bin.join("probe"))
+                .stdin(std::fs::File::open(&payload).unwrap())
+                .env("PATH", bin)
+                .env("TEST_OS", os)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(43), "{output:?}");
+            assert_eq!(output.stdout, format!("{reader}|first line\n").as_bytes());
+            assert!(output.stderr.is_empty(), "{output:?}");
+        };
+        check("Linux", "-lc exec sh -s");
+        install("sha256sum", "exit 94");
+        check("Linux", "-s");
+        check("Darwin", "-lc exec sh -s");
     }
 
     #[test]

@@ -35,7 +35,7 @@
 //! while the preflight types/consts that `hook` itself re-exports arrive via the
 //! test module's `use super::*`.
 
-use super::ssh::{run_offload_ssh_command_with_stdin, should_skip_remote_preflight};
+use super::ssh::{run_offload_preflight_script, should_skip_remote_preflight};
 use super::*;
 
 pub(super) fn merge_sync_result(base: &SyncResult, extra: &SyncResult) -> SyncResult {
@@ -1418,9 +1418,7 @@ pub(super) async fn verify_remote_dependency_manifests(
         // Stdin transport has no argv-size limit. Probe the entire closure in
         // one SSH session instead of paying a handshake and login-shell startup
         // for every 128 paths. Retain the former batches' total timeout budget.
-        match run_offload_ssh_command_with_stdin(worker, "sh -s", verify_cmd.as_bytes(), timeout)
-            .await
-        {
+        match run_offload_preflight_script(worker, &verify_cmd, timeout).await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2341,7 +2339,7 @@ for arg; do
     [ "${#arg}" -lt 131072 ] || exit 90
     remote=$arg
 done
-[ "$remote" = "sh -lc 'sh -s'" ] || exit 91
+[ "$remote" = "$RCH_TEST_PREFLIGHT_READER" ] || exit 91
 if [ -f "$RCH_DEPENDENCY_STDIN_TEST_DIR/exit-after-output" ]; then
     /bin/sh -c "$remote"
     exit "$(cat "$RCH_DEPENDENCY_STDIN_TEST_DIR/exit-after-output")"
@@ -2365,6 +2363,10 @@ exec /bin/sh -c "$remote"
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture"])
                 .env(DIR_ENV, dir.path())
+                .env(
+                    "RCH_TEST_PREFLIGHT_READER",
+                    crate::hook::ssh::PREFLIGHT_STDIN_READER,
+                )
                 .env("PATH", path)
                 .env("RCH_MOCK_SSH", "0")
                 .kill_on_drop(true)

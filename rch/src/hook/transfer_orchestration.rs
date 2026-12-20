@@ -1317,6 +1317,9 @@ pub(super) async fn execute_remote_compilation(
     // `None` keeps pooled stores inside the project mirror.
     pooled_target_store_base: Option<&str>,
 ) -> anyhow::Result<RemoteExecutionResult> {
+    // Include transport acquisition, which happens before the inner future
+    // starts polling and can require a fresh connection on distant workers.
+    let pipeline_start = Instant::now();
     let transfer_config = selected_transfer_config(
         worker,
         transfer_config,
@@ -1330,6 +1333,7 @@ pub(super) async fn execute_remote_compilation(
         // the heap so every caller's future stays small.
         let mut outcome =
             super::ssh::guard_offload_ssh_operation(Box::pin(execute_remote_compilation_inner(
+                pipeline_start,
                 worker,
                 command,
                 transfer_config,
@@ -1505,6 +1509,7 @@ fn require_guarded_warm_source_mode(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_remote_compilation_inner(
+    pipeline_start: Instant,
     worker: &SelectedWorker,
     command: &str,
     transfer_config: TransferConfig,
@@ -2765,7 +2770,11 @@ async fn execute_remote_compilation_inner(
     let mut prepared_source_roots: Vec<PreparedSourceContentRoot> = Vec::new();
 
     // Step 1: Sync project to remote
-    info!("Syncing project to worker {}...", worker_config.id);
+    let pre_sync = pipeline_start.elapsed();
+    info!(
+        pre_sync_ms = pre_sync.as_millis() as u64,
+        "Syncing project to worker {}...", worker_config.id
+    );
     let mut upload_progress = if progress_enabled {
         Some(TransferProgress::upload(
             output_ctx,
@@ -3380,6 +3389,9 @@ async fn execute_remote_compilation_inner(
         }
     }
 
+    // Measure the gap directly. Transfer statistics can aggregate concurrent
+    // roots and do not account for every step in the upload loop.
+    let uploads_finished = Instant::now();
     // Emit structured partial-sync diagnostics when any dependency roots had issues.
     let failed_count = root_outcomes
         .iter()
@@ -3514,6 +3526,7 @@ async fn execute_remote_compilation_inner(
             stderr: String::new(),
             duration_ms: 0,
             timing: CommandTimingBreakdown {
+                pre_sync: Some(pre_sync),
                 sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
                 ..Default::default()
             },
@@ -4124,6 +4137,7 @@ async fn execute_remote_compilation_inner(
         is_test_kind(kind).then(|| Rc::new(RefCell::new(TestRunEvidence::default())));
     let test_stdout = test_evidence.clone();
     let test_stderr = test_evidence.clone();
+    let pre_exec = uploads_finished.elapsed();
     // Heap-pinned: the streaming execution future is large (bd-uz82c).
     let result = Box::pin(pipeline.execute_remote_streaming(
         &worker_config,
@@ -5163,7 +5177,9 @@ async fn execute_remote_compilation_inner(
 
     // Construct per-phase timing breakdown
     let timing = CommandTimingBreakdown {
+        pre_sync: Some(pre_sync),
         sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
+        pre_exec: Some(pre_exec),
         exec: Some(Duration::from_millis(result.duration_ms)),
         sync_down: artifacts_result
             .as_ref()

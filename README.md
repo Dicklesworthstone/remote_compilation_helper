@@ -1562,6 +1562,8 @@ in. The wrapper uses a monotonic clock. The following intervals overlap.
 | `admission_ms` | Time spent obtaining the final selection, including any wait for a daemon restart or a place in the queue during that admission. |
 | `selection_us` | Time inside the daemon selector call that won the final reservation. Excludes earlier rounds, queue waits and recording ownership. `timing.select` is the same measurement in whole milliseconds. Older daemons omit `selection_us` and leave `timing.select` null. |
 | `pipeline_ms` | The final call to the remote pipeline, including preparation, execution and retrieval where applicable. This is the total in the timing record sent on ordinary worker release. |
+| `timing.pre_sync` | Milliseconds from pipeline entry to the start of source sync, including connection setup, dependency planning and worker preflight. |
+| `timing.pre_exec` | Milliseconds from the end of the source upload loop to command launch, including source verification and any dependency preparation. Omitted on `--sync-only`. |
 | `timing.sync_up`, `timing.exec`, `timing.sync_down` | The source transfer, worker command and artifact retrieval within that pipeline, in milliseconds. Declared job directories have separate collection records in `result_dirs`. |
 | `timing.cleanup` | Bookkeeping immediately after the pipeline returns, including release handling and recording the observed exit. Check `admission.terminal_acknowledged` separately for confirmation. |
 
@@ -1572,11 +1574,19 @@ final pipeline of 2,000 ms, the remaining 8,000 ms include the earlier
 attempt and work outside both pipelines. Calling all of that time queueing
 would send you looking in the wrong place.
 
-For ordinary remote commands, daemon history receives the same `classify`
-and `select` measurements. Both precede the pipeline, so neither counts
+For ordinary remote commands, daemon history receives the same `pre_sync`
+and `pre_exec` measurements as the receipt. Older records omit them.
+In `rch dashboard`, select a build in the history panel and press Enter
+to see these measurements alongside transfer and execution times.
+The `classify` and `select` measurements precede the pipeline, so neither counts
 toward the history record's `timing.total`. History leaves `cleanup` null
 because the client is still releasing the worker when it sends the record.
 Use the final `rch --json exec` receipt for that measurement.
+
+On Linux, the mirror topology and dependency manifest checks skip login
+initialization when the SSH environment already provides `nohup`, `flock`
+and `sha256sum`. The client checks this on the same connection before the
+script runs. The build still gets its usual login environment.
 
 To investigate repeated `Selected worker` messages in an exec log, group
 them by `local_wrapper_id` and compare `pipeline_attempt` and `build_id`.
@@ -2993,13 +3003,12 @@ remote_base = "/data/tmp/rch"
 # Explicit rsync binary. Unset lets RCH prefer a modern (3.x) rsync over the
 # stock macOS openrsync automatically; RCH_RSYNC_BIN overrides this.
 # rsync_bin = "/opt/homebrew/bin/rsync"
-# Opt in to one supervised SSH connection throughout a Unix dispatch, shared
-# by preflight, source locks, rsync, verification, execution, and retrieval.
-# The foreground master is reaped when the dispatch and its cleanup finish;
-# it does not leave a background ControlPersist process between invocations.
-# Unset or zero keeps the existing one-shot exec paths. Windows workers and
-# automatic recovery do not use this dispatch connection. Enable it for
-# high-latency workers: without it every SSH step pays a fresh handshake.
+# On high-latency Unix links, set a positive idle window to share one SSH
+# connection across preflight, sync, execution and retrieval. With matching
+# keepalive and idle settings, rchd can lend a pooled connection and retain
+# it for the next dispatch. If the pool is busy or unavailable, rch opens a
+# dedicated connection and closes it after cleanup. Unset or zero keeps
+# one-shot sessions, as do Windows workers and automatic recovery.
 # ssh_control_persist_secs = 60
 adaptive_compression = true
 # The extra BLAKE3 pass requires a manifest from the producing job.

@@ -1204,6 +1204,20 @@ fn render_detail_modal(
                             d.map(|v| format!("{}ms", v.as_millis()))
                                 .unwrap_or_else(|| "n/a".to_string())
                         };
+                        if timing.classify.is_some() || timing.select.is_some() {
+                            lines.push(Line::from(format!(
+                                "Before pipeline   Classify {}   Select {}",
+                                fmt_opt_ms(timing.classify),
+                                fmt_opt_ms(timing.select),
+                            )));
+                        }
+                        if timing.pre_sync.is_some() || timing.pre_exec.is_some() {
+                            lines.push(Line::from(format!(
+                                "Preparation       Before sync {}   Before exec {}",
+                                fmt_opt_ms(timing.pre_sync),
+                                fmt_opt_ms(timing.pre_exec),
+                            )));
+                        }
                         lines.push(Line::from(format!(
                             "Timing: sync_up={}  exec={}  sync_down={}  total={}",
                             fmt_opt_ms(timing.sync_up),
@@ -3268,5 +3282,26 @@ mod tests {
             "{build_view}"
         );
         assert!(build_view.contains("1.0 MiB"), "{build_view}");
+        assert!(!build_view.contains("Before pipeline"), "{build_view}");
+        assert!(!build_view.contains("Before sync"), "{build_view}");
+
+        let detail = state.build_details.get_mut("b-77").unwrap();
+        detail.timing = Some(
+            serde_json::from_value(serde_json::json!({
+                "classify": 0, "select": 12, "pre_sync": 530, "sync_up": 100,
+                "pre_exec": 40, "exec": 1800, "sync_down": 30, "cleanup": null, "total": 2500
+            }))
+            .unwrap(),
+        );
+        let measured = render_to_string(80, 24, |f| render(f, &state));
+        for field in [
+            "Classify 0ms",
+            "Select 12ms",
+            "Before sync 530ms",
+            "Before exec 40ms",
+            "total=2500ms",
+        ] {
+            assert!(measured.contains(field), "{field}: {measured}");
+        }
     }
 }

@@ -5137,7 +5137,8 @@ pub struct CompilationTimingBreakdown {
 
 /// Timing breakdown for a single command pipeline.
 ///
-/// Uses optional durations so missing phases serialize as `null`.
+/// Missing legacy phases serialize as `null`. New measurements are omitted
+/// when unavailable so old records round-trip without acquiring new fields.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CommandTimingBreakdown {
     /// Time spent classifying the command.
@@ -5146,9 +5147,23 @@ pub struct CommandTimingBreakdown {
     /// Time spent selecting a worker.
     #[serde(with = "option_duration_millis")]
     pub select: Option<Duration>,
+    /// Pipeline entry through SSH setup and preflight, before source sync.
+    #[serde(
+        default,
+        with = "option_duration_millis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pre_sync: Option<Duration>,
     /// Time spent syncing source files to the worker.
     #[serde(with = "option_duration_millis")]
     pub sync_up: Option<Duration>,
+    /// From the last source upload through verification and launch preparation.
+    #[serde(
+        default,
+        with = "option_duration_millis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pre_exec: Option<Duration>,
     /// Time spent executing the remote command.
     #[serde(with = "option_duration_millis")]
     pub exec: Option<Duration>,
@@ -7820,11 +7835,13 @@ retry_max = 2
         let timing = CommandTimingBreakdown {
             classify: Some(Duration::from_millis(2)),
             select: None,
+            pre_sync: Some(Duration::from_millis(31)),
             sync_up: Some(Duration::from_millis(120)),
+            pre_exec: Some(Duration::ZERO),
             exec: Some(Duration::from_millis(900)),
             sync_down: None,
             cleanup: Some(Duration::from_millis(5)),
-            total: Some(Duration::from_millis(1027)),
+            total: Some(Duration::from_millis(1058)),
         };
 
         let json = serde_json::to_string(&timing).unwrap();
@@ -7834,16 +7851,32 @@ retry_max = 2
         assert!(json.contains("\"exec\":900"));
         assert!(json.contains("\"sync_down\":null"));
         assert!(json.contains("\"cleanup\":5"));
-        assert!(json.contains("\"total\":1027"));
+        assert!(json.contains("\"total\":1058"));
+        assert!(json.contains("\"pre_sync\":31"));
+        assert!(json.contains("\"pre_exec\":0"));
 
         let parsed: CommandTimingBreakdown = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.classify, timing.classify);
         assert_eq!(parsed.select, timing.select);
+        assert_eq!(parsed.pre_sync, timing.pre_sync);
         assert_eq!(parsed.sync_up, timing.sync_up);
+        assert_eq!(parsed.pre_exec, timing.pre_exec);
         assert_eq!(parsed.exec, timing.exec);
         assert_eq!(parsed.sync_down, timing.sync_down);
         assert_eq!(parsed.cleanup, timing.cleanup);
         assert_eq!(parsed.total, timing.total);
+    }
+
+    #[test]
+    fn command_timing_preserves_missing_preparation_measurements() {
+        let legacy = serde_json::json!({
+            "classify": 2, "select": null, "sync_up": 120, "exec": 900,
+            "sync_down": null, "cleanup": 5, "total": 1027
+        });
+        let parsed: CommandTimingBreakdown = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.pre_sync, None);
+        assert_eq!(parsed.pre_exec, None);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
     }
 
     #[test]
