@@ -8,7 +8,8 @@ use crate::disk_pressure::{
 use crate::headroom::{
     FootprintBook, cold_build_footprint_gib, family_footprint_key, footprint_key,
     footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
-    unclassified_footprint_command, unscoped_family_footprint_key, warm_footprint_key,
+    package_family_footprint_key, unclassified_footprint_command, unscoped_family_footprint_key,
+    warm_footprint_key,
 };
 use crate::workers::{WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1498,10 +1499,21 @@ impl BuildHistory {
         // raised to its family's, until a larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
+        // A narrow Cargo command whose `-p` set has its own evidence is funded
+        // from that package family, not from every package the project tested
+        // (bd-e4yxe). The project-wide narrow family still funds a package set
+        // with no samples yet, and any command whose own or package high-water
+        // is a budget stop, so one stopped run escapes to the broad bound.
+        let package_family = package_family_footprint_key(project_id, command)
+            .filter(|key| {
+                !book.high_water_budget_stopped(&exact_key, now)
+                    && !book.high_water_budget_stopped(key, now)
+            })
+            .and_then(|key| book.estimate_gib(&key, now));
         let estimate = exact
             .filter(|_| book.has_complete_observation(&exact_key, now))
             .or_else(|| {
-                let mut family = book.estimate_gib(&family_key, now);
+                let mut family = package_family.or_else(|| book.estimate_gib(&family_key, now));
                 if rch_common::BuildDiskBudget::has_wide_scope(command) {
                     for key in std::iter::once(unscoped_family_footprint_key(project_id, command))
                         .chain(legacy_scoped_family_footprint_keys(project_id, command))
@@ -1764,6 +1776,17 @@ impl BuildHistory {
                 book.record(&exact_key, growth, now, complete)
             };
             changed |= book.record(&family_key, growth, now, false);
+            if let Some(package_key) =
+                package_family_footprint_key(&state.project_id, &state.command)
+            {
+                // A stop stays marked here: it sends the package set back to
+                // the project-wide family until a larger unstopped sample.
+                changed |= if budget_stopped {
+                    book.record_budget_stop(&package_key, growth, now)
+                } else {
+                    book.record(&package_key, growth, now, false)
+                };
+            }
             debug!(
                 build_id = state.id,
                 project = %state.project_id,
@@ -6360,6 +6383,86 @@ mod tests {
             .unwrap();
         assert_eq!(empty_budget.max_growth_bytes, 53 * GIB);
         assert!(empty_budget.warm_policy.is_none());
+    }
+
+    #[test]
+    fn a_package_family_funds_its_own_narrow_tests_and_a_budget_stop_widens_again() {
+        // bd-e4yxe: a one-crate unit-test filter was charged the heaviest
+        // `-p X` test the project ever ran (30.45 GiB high-water).
+        let project = "remote_compilation_helper-f59f0839";
+        let small = "cargo test -p rch-common --lib -- cargo_run_invocation";
+        let sibling = "cargo test -p rch-common --test footprints";
+        let heavy = "cargo test -p rchd --test e2e_pipeline";
+        let wide = "cargo test --workspace";
+        let now = Utc::now().timestamp();
+        let cold = cold_build_footprint_gib(small).unwrap();
+        assert_eq!(cold, 10.0);
+        let learned = |book: &FootprintBook, command: &str| {
+            BuildHistory::learned_footprint_from_book(book, project, command, now)
+        };
+        let mut book = FootprintBook::default();
+        book.record(
+            &family_footprint_key(project, heavy),
+            30.45,
+            now - 600,
+            false,
+        );
+        book.record(
+            &package_family_footprint_key(project, heavy).unwrap(),
+            30.45,
+            now - 600,
+            false,
+        );
+        // No rch-common evidence yet: the project-wide narrow family funds it.
+        assert_eq!(learned(&book, small), Some(30.45));
+
+        // A sibling test of the same package set funds it from then on,
+        // never below the cold prior.
+        book.record(
+            &package_family_footprint_key(project, sibling).unwrap(),
+            2.3,
+            now - 300,
+            false,
+        );
+        assert_eq!(learned(&book, small), Some(cold));
+        book.record(
+            &package_family_footprint_key(project, sibling).unwrap(),
+            12.5,
+            now - 200,
+            false,
+        );
+        assert_eq!(learned(&book, small), Some(12.5));
+        assert_eq!(learned(&book, heavy), Some(30.45));
+        assert_eq!(
+            learned(&book, wide),
+            None,
+            "wide work never reads a package family"
+        );
+
+        // The worker stops this command at its budget: back to the
+        // project-wide family, not its own stop or the package's 12.5.
+        let mut stopped = book.clone();
+        stopped.record_budget_stop(&footprint_key(project, small), 13.0, now - 100);
+        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, sibling), Some(12.5));
+
+        // A stop at the package's high-water widens every command of the set
+        // until a larger unstopped sample replaces it.
+        let mut stopped = book.clone();
+        stopped.record_budget_stop(
+            &package_family_footprint_key(project, sibling).unwrap(),
+            15.6,
+            now - 100,
+        );
+        assert_eq!(learned(&stopped, small), Some(30.45));
+        assert_eq!(learned(&stopped, sibling), Some(30.45));
+        stopped.record(
+            &package_family_footprint_key(project, sibling).unwrap(),
+            22.0,
+            now - 50,
+            false,
+        );
+        assert_eq!(learned(&stopped, small), Some(22.0));
     }
 
     #[test]

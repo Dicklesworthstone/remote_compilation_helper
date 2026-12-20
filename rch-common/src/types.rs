@@ -966,6 +966,25 @@ impl BuildDiskBudget {
         false
     }
 
+    /// The literal `-p` package set of a narrow Cargo command, sorted and
+    /// de-duplicated, which keys its package footprint family. `None` for
+    /// wide, package-less, `--exclude`, non-Cargo and unclassified commands.
+    pub fn package_scope(command: &str) -> Option<Vec<String>> {
+        let classification = crate::classify_command(command);
+        if !classification
+            .kind
+            .is_some_and(|kind| kind.command_base() == "cargo")
+        {
+            return None;
+        }
+        crate::patterns::cargo_package_set(
+            classification
+                .extracted_command
+                .as_deref()
+                .unwrap_or(command),
+        )
+    }
+
     /// Conservative cold output estimates until this project and command have
     /// successful, attributable worker measurements. Test workspaces have much
     /// larger linker and incremental outputs than metadata-only checks, while
@@ -6906,6 +6925,43 @@ retry_max = 2
                 BuildDiskBudget::cold_growth_gib(command),
                 expected_prior,
                 "cold prior for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_disk_budget_package_scope_is_the_literal_narrow_package_set() {
+        let set = |packages: &[&str]| Some(packages.iter().map(|p| (*p).to_owned()).collect());
+        for (command, expected) in [
+            ("cargo test -p rch-common --lib", set(&["rch-common"])),
+            (
+                "cargo test --lib --package rch-common",
+                set(&["rch-common"]),
+            ),
+            ("cargo test --package=rch-common", set(&["rch-common"])),
+            ("cargo test -prch-common -- filter", set(&["rch-common"])),
+            ("cargo test -p=rch-common", set(&["rch-common"])),
+            // Order and repetition do not split a family.
+            ("cargo test -p rchd -p rch -p rchd", set(&["rch", "rchd"])),
+            ("cargo test -p rch -p rchd", set(&["rch", "rchd"])),
+            ("cargo clippy -p rch --tests -- -D warnings", set(&["rch"])),
+            ("RUSTFLAGS=-Dwarnings cargo test -p rch", set(&["rch"])),
+            // Arguments after `--` belong to the test binary.
+            ("cargo test -p rch -- -p other", set(&["rch"])),
+            // Wide, package-less, excluded or uncertain scopes have no set.
+            ("cargo test -p rch --all-targets", None),
+            ("cargo test --workspace --exclude rch", None),
+            ("cargo test --lib", None),
+            ("cargo test -p $PKG", None),
+            ("cargo test -p 'rch*'", None),
+            ("cargo test -p rch > log", None),
+            ("make -p rch", None),
+            ("echo cargo test -p rch", None),
+        ] {
+            assert_eq!(
+                BuildDiskBudget::package_scope(command),
+                expected,
+                "package scope for {command:?}"
             );
         }
     }

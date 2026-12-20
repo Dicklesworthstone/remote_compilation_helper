@@ -541,6 +541,27 @@ pub fn family_footprint_key(project_id: &str, command: &str) -> String {
     .expect("string tuple serializes")
 }
 
+/// Version 6 keys a narrow Cargo command's family by its literal `-p`
+/// package set as well (bd-e4yxe). The version 5 narrow family pools every
+/// package's tests, so a one-crate filter was charged the heaviest package
+/// the project ever tested. `None` when the command has no package set.
+pub fn package_family_footprint_key(project_id: &str, command: &str) -> Option<String> {
+    let packages = rch_common::BuildDiskBudget::package_scope(command)?;
+    let kind = rch_common::classify_command(command)
+        .kind
+        .map_or_else(|| "other".to_string(), |kind| format!("{kind:?}"));
+    Some(
+        serde_json::to_string(&(
+            6_u8,
+            footprint_project(project_id),
+            "family",
+            kind,
+            packages,
+        ))
+        .expect("string tuple serializes"),
+    )
+}
+
 /// The classifier cannot see inside an unclassified command: a script that
 /// `rch exec --job` offloads, or an isolated-source `cargo fmt --check`. All
 /// of a project's unclassified commands share one "other" family per scope,
@@ -613,6 +634,8 @@ struct ParsedFootprintKey {
     scope: Option<FootprintScope>,
     command: Option<String>,
     endpoint_host: Option<String>,
+    /// A version 6 family's package set.
+    packages: Option<Vec<String>>,
 }
 
 fn command_footprint_kind(command: &str) -> String {
@@ -685,6 +708,7 @@ impl ParsedFootprintKey {
                 )),
                 command: Some(command.trim().to_owned()),
                 endpoint_host: Some(endpoint.host),
+                packages: None,
             }
         } else if let Ok((version, project, command)) =
             serde_json::from_str::<(u32, String, String)>(key)
@@ -703,6 +727,7 @@ impl ParsedFootprintKey {
                 )),
                 command: Some(command.trim().to_owned()),
                 endpoint_host: None,
+                packages: None,
             }
         } else if let Ok((version, project, namespace, kind)) =
             serde_json::from_str::<(u32, String, String, String)>(key)
@@ -718,6 +743,7 @@ impl ParsedFootprintKey {
                 scope: None,
                 command: None,
                 endpoint_host: None,
+                packages: None,
             }
         } else if let Ok((version, project, namespace, kind, scope)) =
             serde_json::from_str::<(u32, String, String, String, bool)>(key)
@@ -733,6 +759,35 @@ impl ParsedFootprintKey {
                 scope: Some(footprint_scope(scope)),
                 command: None,
                 endpoint_host: None,
+                packages: None,
+            }
+        } else if let Ok((version, project, namespace, kind, packages)) =
+            serde_json::from_str::<(u32, String, String, String, Vec<String>)>(key)
+        {
+            if version != 6
+                || namespace != "family"
+                || !known_footprint_kind(&kind)
+                || packages.is_empty()
+                || packages.iter().any(|package| package.trim().is_empty())
+            {
+                return None;
+            }
+            Self {
+                source: FootprintSource::Family,
+                version,
+                project,
+                kind,
+                scope: Some(FootprintScope::Narrow),
+                // Shown as the scoping arguments; never matched as a command.
+                command: Some(
+                    packages
+                        .iter()
+                        .map(|package| format!("-p {package}"))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                endpoint_host: None,
+                packages: Some(packages),
             }
         } else {
             if key.trim_start().starts_with('[') {
@@ -750,6 +805,7 @@ impl ParsedFootprintKey {
                 scope: None,
                 command: None,
                 endpoint_host: None,
+                packages: None,
             }
         };
         rch_common::footprints::validate_selection(&parsed.project, parsed.command.as_deref())
@@ -774,6 +830,10 @@ impl ParsedFootprintKey {
             FootprintSource::Family => {
                 if self.kind != command_footprint_kind(command) {
                     return false;
+                }
+                if let Some(packages) = &self.packages {
+                    return rch_common::BuildDiskBudget::package_scope(command).as_ref()
+                        == Some(packages);
                 }
                 let scope = footprint_scope(rch_common::BuildDiskBudget::has_wide_scope(command));
                 if matches!(self.version, 2 | 4) {
@@ -1072,23 +1132,29 @@ impl FootprintBook {
             }
             !selected
         });
+        // Version 6 package families are written beside version 5 families,
+        // so the same samples are taken back from each.
         if let Some(command) = command.filter(|_| !own_samples.is_empty()) {
-            let family = family_footprint_key(project, command.trim());
-            if let Some(samples) = self.entries.get_mut(&family) {
-                samples.retain(|sample| {
-                    let slot = (sample.observed_unix, sample.growth_gib.to_bits());
-                    match own_samples.get_mut(&slot) {
-                        Some(remaining) if *remaining > 0 => {
-                            *remaining -= 1;
-                            reset.removed_samples += 1;
-                            false
+            let families = std::iter::once(family_footprint_key(project, command.trim()))
+                .chain(package_family_footprint_key(project, command.trim()));
+            for family in families {
+                let mut own = own_samples.clone();
+                if let Some(samples) = self.entries.get_mut(&family) {
+                    samples.retain(|sample| {
+                        let slot = (sample.observed_unix, sample.growth_gib.to_bits());
+                        match own.get_mut(&slot) {
+                            Some(remaining) if *remaining > 0 => {
+                                *remaining -= 1;
+                                reset.removed_samples += 1;
+                                false
+                            }
+                            _ => true,
                         }
-                        _ => true,
+                    });
+                    if samples.is_empty() {
+                        self.entries.remove(&family);
+                        reset.removed_entries += 1;
                     }
-                });
-                if samples.is_empty() {
-                    self.entries.remove(&family);
-                    reset.removed_entries += 1;
                 }
             }
         }
@@ -2484,6 +2550,124 @@ mod tests {
         let reset = book.forget_selection("rch", Some(other));
         assert_eq!((reset.removed_entries, reset.removed_samples), (2, 4));
         assert!(!book.entries.contains_key(&family));
+    }
+
+    #[test]
+    fn package_families_split_narrow_evidence_and_are_inspected_and_forgotten() {
+        // bd-e4yxe: version 6 keys a narrow Cargo family by its `-p` set.
+        let now = 1_800_000_000;
+        let common = "cargo test -p rch-common --lib -- cargo_run_invocation";
+        let key = package_family_footprint_key("rch", common).unwrap();
+        assert_eq!(key, r#"[6,"rch","family","CargoTest",["rch-common"]]"#);
+        assert_eq!(
+            package_family_footprint_key("rch::clean-overlay::0123456789abcdef", common),
+            Some(key.clone()),
+            "clean-overlay runs share the project's package family"
+        );
+        for same in [
+            "cargo test --lib --package rch-common",
+            "cargo test -p rch-common -p rch-common --test integration",
+        ] {
+            assert_eq!(
+                package_family_footprint_key("rch", same).as_ref(),
+                Some(&key)
+            );
+        }
+        assert_ne!(
+            package_family_footprint_key("rch", "cargo check -p rch-common"),
+            Some(key.clone()),
+            "the kind stays part of the family"
+        );
+        assert_ne!(
+            package_family_footprint_key("rch", "cargo test -p rchd"),
+            Some(key.clone())
+        );
+        for none in [
+            "cargo test --workspace",
+            "cargo test -p rch-common --all-targets",
+            "cargo test --lib",
+            "bash scripts/gate.sh cargo test -p rch-common",
+        ] {
+            assert_eq!(package_family_footprint_key("rch", none), None, "{none}");
+        }
+
+        let parsed = ParsedFootprintKey::parse(&key, false).unwrap();
+        assert_eq!(parsed.source, FootprintSource::Family);
+        assert_eq!(parsed.version, 6);
+        assert_eq!(parsed.scope, Some(FootprintScope::Narrow));
+        assert_eq!(parsed.command.as_deref(), Some("-p rch-common"));
+        for malformed in [
+            r#"[6,"rch","family","CargoTest",[]]"#,
+            r#"[6,"rch","family","CargoTest",[" "]]"#,
+            r#"[7,"rch","family","CargoTest",["rch-common"]]"#,
+            r#"[6,"rch","warm","CargoTest",["rch-common"]]"#,
+            r#"[6,"rch","family","NotAKind",["rch-common"]]"#,
+        ] {
+            assert!(
+                ParsedFootprintKey::parse(malformed, false).is_none(),
+                "{malformed}"
+            );
+        }
+
+        // As learn_footprint records a build: exact, v5 family and v6 family.
+        let outlier = "cargo test -p rabs-protocol --test coverage_ledger";
+        let mut book = FootprintBook::default();
+        for (command, growth, at) in [
+            (outlier, 30.45, now - 300),
+            (common, 2.3, now - 100),
+            (outlier, 2.3, now - 100),
+        ] {
+            book.record(&footprint_key("rch", command), growth, at, false);
+            book.record(&family_footprint_key("rch", command), growth, at, false);
+            book.record(
+                &package_family_footprint_key("rch", command).unwrap(),
+                growth,
+                at,
+                false,
+            );
+        }
+        let outlier_family = package_family_footprint_key("rch", outlier).unwrap();
+        assert_eq!(book.estimate_gib(&outlier_family, now), Some(30.45));
+        assert_eq!(book.estimate_gib(&key, now), Some(2.3));
+
+        // A command's snapshot shows its own package family, not another's.
+        let records = book.snapshot_records("rch", Some(common), now);
+        let families: Vec<_> = records
+            .iter()
+            .filter(|record| record.source == FootprintSource::Family)
+            .map(|record| {
+                (
+                    record.version,
+                    record.command.as_deref(),
+                    record.high_water_gib,
+                )
+            })
+            .collect();
+        assert_eq!(
+            families,
+            [
+                (5, None, Some(30.45)),
+                (6, Some("-p rch-common"), Some(2.3))
+            ]
+        );
+
+        // A scoped forget takes the command's samples back from both families.
+        let reset = book.forget_selection("rch", Some(outlier));
+        assert_eq!(
+            (reset.removed_entries, reset.removed_samples),
+            (2, 6),
+            "its exact entry and its emptied package family; 2 samples from each key"
+        );
+        assert!(!book.entries.contains_key(&outlier_family));
+        assert_eq!(
+            book.estimate_gib(&family_footprint_key("rch", outlier), now),
+            Some(2.3)
+        );
+        assert_eq!(book.estimate_gib(&key, now), Some(2.3));
+        // A project forget removes version 6 rows like every recognized row.
+        let reset = book.forget_selection("rch", None);
+        assert_eq!(reset.removed_entries, 3);
+        assert!(book.entries.is_empty());
     }
 
     fn pool_snapshot(identity: u8, state: u8, gib: u64) -> BuildDiskPool {

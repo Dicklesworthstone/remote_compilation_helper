@@ -54,6 +54,17 @@ independently establish a smaller complete build. Cancelled builds do not teach
 a complete footprint. Legacy totals are never reinterpreted as incremental
 measurements, and a small warm rebuild cannot erase a larger cold requirement.
 
+Command-family evidence is grouped by project, command kind, and scope (narrow
+or broad). A narrow Cargo command that names its packages literally with `-p`
+or `--package` also has a family for exactly that package set, in any order.
+Once that package family has a sample, it replaces the project's narrow family
+for the command, so `cargo test -p small` is no longer charged the largest
+`-p` test the project ran. Until then, and whenever the command's own or the
+package family's largest sample is a build the worker stopped at its budget,
+the project's narrow family applies. The cold estimate remains a minimum.
+`rch footprints show --command` lists the package family as a version 6 family
+row whose command column shows its `-p` arguments.
+
 ### Retained Cargo pools and incremental admission
 
 [Issue #132](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/132)
