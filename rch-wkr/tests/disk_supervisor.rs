@@ -889,11 +889,21 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
 #[test]
 fn stale_warm_pool_proof_requires_cold_readmission_before_payload() {
     let fixture = Fixture::new();
-    let (path, child) = fixture.shell(8 * MIB, 0, "head -c 2097152 /dev/urandom > retained");
+    // The retained output exists before the run. The supervisor's first
+    // walk starts as the payload starts, and a walk whose directory changes
+    // under it voids the run's incremental proof, so a payload that created
+    // the file could lose the proof under load (2.1.46 gate, vmi1152480).
+    fs::write(
+        fixture.target.join("retained"),
+        vec![1_u8; 2 * MIB as usize],
+    )
+    .unwrap();
+    let (path, child) = fixture.shell(8 * MIB, 0, "exit 0");
     let output = child.finish();
     assert!(output.status.success(), "{output:?}");
-    let pool = receipt(&path, USAGE)["incremental"]["final_pool"].clone();
-    assert!(pool.is_object());
+    let usage = receipt(&path, USAGE);
+    let pool = usage["incremental"]["final_pool"].clone();
+    assert!(pool.is_object(), "{usage}");
     let policy = json!({"cold_growth_bytes": 8 * MIB, "pools": [pool, null, null, null, null, null, null, null]});
     let (path, mut plan, mut command) = fixture.invocation(MIB / 2, 0);
     plan["warm_policy"] = policy.clone();
