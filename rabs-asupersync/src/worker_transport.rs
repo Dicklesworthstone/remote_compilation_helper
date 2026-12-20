@@ -95,7 +95,7 @@ pub const WORKER_ALPN: &[u8] = b"rabs-worker-atp/2";
 /// messages cannot negotiate this protocol, or vice versa.
 pub const EDGE_COORDINATOR_ALPN: &[u8] = b"rabs-edge-coordinator-atp/2";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PeerProtocol {
     Worker,
     EdgeCoordinator,
@@ -1612,8 +1612,19 @@ mod tests {
     ) {
         use asupersync::io::{AsyncReadExt, AsyncWriteExt};
         use asupersync::runtime::RuntimeBuilder;
+        use rabs_protocol::sequence_domains::SequenceDomain;
         const REQUEST: &[u8] = b"{\"kind\":\"canonical-transport-test\"}\n";
         const RESPONSE: &[u8] = b"{\"kind\":\"canonical-transport-received\"}\n";
+        // For mismatches, surface any successful handshake immediately.
+        // A later framing error is not proof of protocol separation.
+        let handshake_only = server_protocol != client_protocol;
+        let object = || AtpObjectChunk {
+            transfer_id: 17,
+            chunk_index: 2,
+            offset: 1024,
+            chunk_digest: [0x5a; 32],
+            data: vec![0, 0xff, b'\n', 0x80, 0],
+        };
         let run = |future| {
             let runtime = RuntimeBuilder::current_thread().build().unwrap();
             crate::daemon_runtime::block_on_top_level(&runtime, async {
@@ -1654,9 +1665,38 @@ mod tests {
                                     accept_edge_peer(&acceptor, stream, allowed_edges).await?
                                 }
                                 PeerProtocol::ObjectTransfer => {
-                                    return Err("object-transfer uses AtpObjectMux".to_owned());
+                                    let mut peer = accept_object_mux(
+                                        &acceptor,
+                                        stream,
+                                        allowed_edges,
+                                        TrustScope::Edge,
+                                    )
+                                    .await?;
+                                    if !handshake_only {
+                                        let frame = peer
+                                            .mux
+                                            .recv_frame()
+                                            .await
+                                            .map_err(|e| e.to_string())?;
+                                        if frame != Some(AtpMuxFrame::ObjectChunk(object())) {
+                                            return Err(
+                                                "object chunk changed in transit".to_owned()
+                                            );
+                                        }
+                                        peer.mux
+                                            .enqueue_control_next(
+                                                SequenceDomain::ObjectTransfer,
+                                                RESPONSE,
+                                            )
+                                            .map_err(|e| e.to_string())?;
+                                        peer.mux.flush_all().await.map_err(|e| e.to_string())?;
+                                    }
+                                    return Ok(peer.identity);
                                 }
                             };
+                            if handshake_only {
+                                return Ok(peer.identity);
+                            }
                             let mut bytes = [0; REQUEST.len()];
                             peer.stream
                                 .read_exact(&mut bytes)
@@ -1691,9 +1731,38 @@ mod tests {
                             .await?
                     }
                     PeerProtocol::ObjectTransfer => {
-                        return Err("object-transfer uses AtpObjectMux".to_owned());
+                        let mut peer = connect_object_mux(
+                            &address,
+                            "localhost",
+                            client,
+                            coordinator_pin,
+                            TrustScope::Coordinator,
+                        )
+                        .await?;
+                        if !handshake_only {
+                            peer.mux
+                                .enqueue_object_chunk(&object())
+                                .map_err(|e| e.to_string())?;
+                            peer.mux.flush_all().await.map_err(|e| e.to_string())?;
+                            let reply = peer.mux.recv_frame().await.map_err(|e| e.to_string())?;
+                            if !matches!(
+                                reply,
+                                Some(AtpMuxFrame::Control(AtpControlMessage {
+                                    domain: SequenceDomain::ObjectTransfer,
+                                    seq: 1,
+                                    payload,
+                                    ..
+                                })) if payload == RESPONSE
+                            ) {
+                                return Err("unexpected object transfer reply".to_owned());
+                            }
+                        }
+                        return Ok(peer.identity);
                     }
                 };
+                if handshake_only {
+                    return Ok(peer.identity);
+                }
                 peer.stream
                     .write_all(REQUEST)
                     .await
@@ -1795,9 +1864,23 @@ mod tests {
         );
         assert_eq!(accepted.unwrap(), edge_id);
         assert_eq!(connected.unwrap(), coordinator_id);
+        let (accepted, connected) = tls_exchange(
+            &coordinator,
+            &edge,
+            &[edge_id.fingerprint],
+            coordinator_id.fingerprint,
+            PeerProtocol::ObjectTransfer,
+            PeerProtocol::ObjectTransfer,
+        );
+        assert_eq!(accepted.unwrap(), edge_id);
+        assert_eq!(connected.unwrap(), coordinator_id);
         for (server, client) in [
             (PeerProtocol::EdgeCoordinator, PeerProtocol::Worker),
             (PeerProtocol::Worker, PeerProtocol::EdgeCoordinator),
+            (PeerProtocol::ObjectTransfer, PeerProtocol::Worker),
+            (PeerProtocol::Worker, PeerProtocol::ObjectTransfer),
+            (PeerProtocol::ObjectTransfer, PeerProtocol::EdgeCoordinator),
+            (PeerProtocol::EdgeCoordinator, PeerProtocol::ObjectTransfer),
         ] {
             let (accepted, connected) = tls_exchange(
                 &coordinator,
@@ -1809,11 +1892,15 @@ mod tests {
             );
             assert!(
                 accepted.is_err(),
-                "cross-ALPN server admitted application bytes"
+                "server accepted {} client on {}",
+                client.name(),
+                server.name()
             );
             assert!(
                 connected.is_err(),
-                "cross-ALPN client admitted application bytes"
+                "client accepted {} server on {}",
+                server.name(),
+                client.name()
             );
         }
     }

@@ -161,7 +161,9 @@ pub struct RouteConstraints {
 /// Snapshot and capability evidence for one candidate worker during routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerRouteCandidate {
-    /// Coordinator-stamped worker pressure/eligibility snapshot.
+    /// Coordinator-stamped worker pressure/eligibility snapshot. The v1
+    /// platform label is the full SDK/ABI class or the target component
+    /// of a `target.sdk` class. Isolation labels use kebab-case.
     pub received_snapshot: ReceivedSnapshot,
     /// True when the snapshot contradicts fleet records.
     pub evidence_contradictory: bool,
@@ -194,6 +196,40 @@ pub struct NegotiatedContractSession {
     pub worker_boot_generation: WorkerBootGeneration,
     /// Admitted worker process incarnation.
     pub worker_incarnation: WorkerIncarnationId,
+}
+
+// Keep the evidence on the coordinator. Public session fields can be
+// copied or modified by a caller and cannot themselves authorize work.
+struct AdmittedRoute {
+    session: NegotiatedContractSession,
+    constraints: RouteConstraints,
+    admitted_at_ms: u64,
+    valid_until_ms: u64,
+}
+
+fn advertises_platform(facts: &PlatformFacts, platforms: &[String]) -> bool {
+    let Some(class) = facts.sdk_abi_class.as_deref() else {
+        return false;
+    };
+    // The full SDK/ABI class already had to match the request in may_share.
+    // Never use a partial target prefix or infer a target from a digest.
+    let target = class.split_once('.').and_then(|(target, sdk)| {
+        (!target.trim().is_empty() && !sdk.trim().is_empty()).then_some(target)
+    });
+    platforms
+        .iter()
+        .any(|name| name == class || Some(name.as_str()) == target)
+}
+
+const fn isolation_label(profile: IsolationProfile) -> &'static str {
+    match profile {
+        IsolationProfile::StrictHermeticLinux => "strict-hermetic-linux",
+        IsolationProfile::StrictHermeticVm => "strict-hermetic-vm",
+        IsolationProfile::HostSandboxAudit => "host-sandbox-audit",
+        IsolationProfile::DependencyImmutableFastPath => "dependency-immutable-fast-path",
+        IsolationProfile::VolatileLocal => "volatile-local",
+        IsolationProfile::WindowsInitial => "windows-initial",
+    }
 }
 
 /// Role of an isolated execution replica grant.
@@ -848,10 +884,10 @@ pub struct ActionAdmissionAdapter<S, I, T> {
     identity: I,
     transport: T,
     worker_fences: BTreeMap<String, WorkerIncarnationFenceRecord>,
+    admitted_routes: BTreeMap<String, AdmittedRoute>,
     active_generations: BTreeSet<u128>,
     tombstoned_generations: BTreeSet<u128>,
     generation_high_water: u128,
-    replica_counts: BTreeMap<[u8; 32], u16>,
     next_grant_id: u64,
     next_token_id: u64,
 }
@@ -878,10 +914,10 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             identity,
             transport,
             worker_fences: BTreeMap::new(),
+            admitted_routes: BTreeMap::new(),
             active_generations: BTreeSet::new(),
             tombstoned_generations: BTreeSet::new(),
             generation_high_water: 0,
-            replica_counts: BTreeMap::new(),
             next_grant_id: 1,
             next_token_id: 1,
         }
@@ -952,6 +988,7 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
     /// changing its boot high-water mark (models a clean disconnect before
     /// reconnect/resume).
     pub fn disconnect_worker(&mut self, worker_peer_id: &PeerId) {
+        self.admitted_routes.remove(&worker_peer_id.0);
         if let Some(fence) = self.worker_fences.get_mut(&worker_peer_id.0) {
             fence.active_incarnation = None;
         }
@@ -1015,18 +1052,30 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             return Err(ContractError::IncompatiblePlatform { reason });
         }
 
-        // 4. Route constraints (freshness, admin intent, headroom, capabilities, exclusions).
+        // 4. An authenticated refresh for this worker replaces the previous
+        // route even when new evidence (e.g. a drain) prevents admission.
+        // Existing grants still use the separate publication/lease fence.
+        let worker_id = &hello.worker_offer.worker_peer_id.0;
+        if self.admitted_routes.get(worker_id).is_some_and(|route| {
+            route.session.session_binding.binding.peer_id == session_binding.binding.peer_id
+                && route.session.worker_boot_generation <= hello.worker_offer.boot_generation
+        }) {
+            self.admitted_routes.remove(worker_id);
+        }
+        let snap = &candidate.received_snapshot.snapshot;
         let freshness = judge_freshness(
             &candidate.received_snapshot,
             now_coordinator_ms,
             current_connection_epoch,
         );
-        if freshness != Freshness::Fresh || candidate.evidence_contradictory {
+        if freshness != Freshness::Fresh
+            || candidate.evidence_contradictory
+            || snap.retrieval_reliability_permille > 1_000
+        {
             return Err(ContractError::RouteExcluded {
                 reason_code: "WORKER_EXCLUDED_UNTRUSTED_HEALTH_EVIDENCE",
             });
         }
-        let snap = &candidate.received_snapshot.snapshot;
         if snap.identity != hello.worker_offer.worker_peer_id
             || snap.boot_generation != hello.worker_offer.boot_generation
             || snap.incarnation != hello.worker_offer.incarnation
@@ -1055,10 +1104,19 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
                 reason_code: "WORKER_EXCLUDED_UNRELIABLE_RETRIEVAL",
             });
         }
-        if !constraints
-            .required_sandbox_capabilities
+        if !advertises_platform(&hello.platform, &snap.supported_platforms) {
+            return Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_INCOMPATIBLE_PLATFORM",
+            });
+        }
+        if !snap
+            .isolation_profiles
             .iter()
-            .all(|cap| candidate.sandbox_capabilities.contains(cap))
+            .any(|name| name == isolation_label(hello.platform.profile))
+            || !constraints
+                .required_sandbox_capabilities
+                .iter()
+                .all(|cap| !cap.trim().is_empty() && candidate.sandbox_capabilities.contains(cap))
         {
             return Err(ContractError::RouteExcluded {
                 reason_code: "WORKER_EXCLUDED_SANDBOX_CAPABILITY",
@@ -1119,6 +1177,8 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             }
         }
 
+        // A failed SessionOk must never leave a previous grant route active.
+        self.admitted_routes.remove(worker_id);
         // Record the negotiated handshake over the ATP control transport.
         let _ = self.transport.send_control_frame(
             CoordinatorFrame::SessionOk.wire_tag(),
@@ -1139,7 +1199,7 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             hello.worker_offer.worker_peer_id.0.as_bytes(),
         )?;
 
-        Ok(NegotiatedContractSession {
+        let session = NegotiatedContractSession {
             transport_version,
             application_version,
             contract_version,
@@ -1150,12 +1210,30 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             worker_peer_id: hello.worker_offer.worker_peer_id.clone(),
             worker_boot_generation: hello.worker_offer.boot_generation,
             worker_incarnation: hello.worker_offer.incarnation,
-        })
+        };
+        self.admitted_routes.insert(
+            worker_id.clone(),
+            AdmittedRoute {
+                session: session.clone(),
+                constraints: constraints.clone(),
+                admitted_at_ms: now_coordinator_ms,
+                valid_until_ms: candidate
+                    .received_snapshot
+                    .received_at_coordinator_ms
+                    .saturating_add(snap.valid_for_ms),
+            },
+        );
+        Ok(session)
     }
 
     /// Issue an isolated replica grant (primary or speculative) with its own
     /// execution lease, attempt-scoped capability token, and immutable charge
-    /// record.
+    /// record. Use the latest admitted session and its exact route constraints.
+    /// `armed_at_monotonic_ms` is on the coordinator's admission clock. A
+    /// policy change or expired snapshot requires fresh admission.
+    ///
+    /// Once the charge is recorded, a transport error leaves the attempt
+    /// outstanding. Reconcile it before authorizing a different attempt.
     ///
     /// # Errors
     /// Typed [`ContractError`] if session binding, worker incarnation fence,
@@ -1192,17 +1270,41 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             )
             .map_err(ContractError::WorkerLeaseBindingRefused)?;
 
+        let route = self
+            .admitted_routes
+            .get(&session.worker_peer_id.0)
+            .filter(|route| &route.session == session)
+            .ok_or(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_STALE_SESSION",
+            })?;
+        if &route.constraints != constraints {
+            return Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_ROUTE_CHANGED",
+            });
+        }
+        if !(route.admitted_at_ms..=route.valid_until_ms).contains(&armed_at_monotonic_ms) {
+            return Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_UNTRUSTED_HEALTH_EVIDENCE",
+            });
+        }
+
         if role == ReplicaRole::Speculative && !constraints.allow_speculative_replicas {
             return Err(ContractError::SpeculativeReplicaRefused(
                 "speculative replicas disabled by route constraints",
             ));
         }
-        let current_count = self
-            .replica_counts
-            .get(&action_key.bytes)
-            .copied()
-            .unwrap_or(0);
-        if current_count >= constraints.max_replicas {
+        // A transport may fail after enqueueing CanonicalExec. Count durable
+        // admissions, including uncertain sends, rather than successful writes.
+        let charges = self.storage.attempt_charges(&action_key)?;
+        if charges.iter().any(|charge| {
+            charge.generation == identity.generation
+                && (charge.attempt == identity.attempt || charge.lease == identity.lease)
+        }) {
+            return Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_ATTEMPT_OR_LEASE_REUSED",
+            });
+        }
+        if charges.len() >= usize::from(constraints.max_replicas) {
             return Err(ContractError::SpeculativeReplicaRefused(
                 "replica grant cap reached for action key",
             ));
@@ -1250,6 +1352,10 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             charged_units: charge_units,
         })?;
 
+        // These IDs now name an admitted attempt even if its delivery is
+        // uncertain. Never reissue them to another grant on the error path.
+        self.next_grant_id += 1;
+        self.next_token_id += 1;
         let _ = self.transport.send_control_frame(
             CoordinatorFrame::CanonicalExec.wire_tag(),
             &[
@@ -1261,11 +1367,6 @@ impl<S: StorageProvider, I: IdentityProvider, T: AtpTransportProvider>
             ],
             &action_key.bytes,
         )?;
-
-        self.replica_counts
-            .insert(action_key.bytes, current_count + 1);
-        self.next_grant_id += 1;
-        self.next_token_id += 1;
 
         Ok(ReplicaGrant {
             grant_id,
@@ -1661,9 +1762,10 @@ pub struct CompatibilityVectorReport {
     pub contract_name: &'static str,
     /// Exported contract schema version.
     pub contract_version: u32,
-    /// Individual vector outcomes.
+    /// Individual vector outcomes, including `unrun:` observations naming
+    /// any missing prerequisite.
     pub cases: Vec<CompatibilityVectorResult>,
-    /// Total cases executed.
+    /// Executed cases that matched their expected outcomes.
     pub passed_count: usize,
     /// Failed cases (reported separately from unrun).
     pub failed_count: usize,
@@ -1691,6 +1793,13 @@ pub fn redact_qualification_field(key: &str, value: &str, home: &str) -> String 
 /// the unacknowledged delivery record, R50 role fence, and secret redaction).
 #[must_use]
 pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
+    run_compatibility_vectors(10 << 30, 2)
+}
+
+fn run_compatibility_vectors(
+    min_free_disk_bytes: u64,
+    max_replicas: u16,
+) -> CompatibilityVectorReport {
     let mut cases = Vec::new();
     let mut aggregate = Fnv1a::new();
 
@@ -1712,12 +1821,12 @@ pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
         required_platform: linux_strict.clone(),
         serving_scope: ServingScope::CrossMachinePublication,
         required_sandbox_capabilities: vec!["userns".to_owned(), "mountns".to_owned()],
-        min_free_disk_bytes: 10 << 30,
+        min_free_disk_bytes,
         min_retrieval_reliability_permille: 950,
         excluded_workers: vec![],
         remote_required: true,
         allow_speculative_replicas: true,
-        max_replicas: 2,
+        max_replicas,
     };
 
     let mut store = IdentityStore::default();
@@ -1931,92 +2040,26 @@ pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
             reenrollment_proof: None,
         },
     };
-    let session_a = v1_session.expect("vector 1 admitted");
-    let session_b = adapter
-        .negotiate_and_admit_worker(
+    // Keep independent controls running on failure. Only skip a vector
+    // when the preceding step could not produce the input it needs.
+    let mut unrun_count = 0;
+    let (v4_obs, winning_pub) = if let Ok(session_a) = v1_session {
+        let admission = adapter.negotiate_and_admit_worker(
             &wkr_b_hello,
             &constraints,
             &make_candidate("wkr-b", 1, 3001),
             1_500,
             1,
-        )
-        .expect("wkr-b admitted");
-
-    let action_key = sample_digest("rabs.action-key.sha256.v1", 0x42);
-    let generation = ActionGenerationId(0x9001);
-    adapter
-        .open_generation(generation)
-        .expect("fresh generation");
-
-    let primary_grant = adapter
-        .issue_replica_grant(
-            &session_a,
-            &constraints,
-            ReplicaRole::Primary,
-            action_key.clone(),
-            DurableWireIdentity {
-                operation: BuildOperationId(500),
-                generation,
-                attempt: AttemptId(1),
-                lease: ExecutionLeaseId(10),
-            },
-            30_000,
-            2_000,
-            100,
-        )
-        .expect("primary grant");
-    let spec_grant = adapter
-        .issue_replica_grant(
-            &session_b,
-            &constraints,
-            ReplicaRole::Speculative,
-            action_key.clone(),
-            DurableWireIdentity {
-                operation: BuildOperationId(500),
-                generation,
-                attempt: AttemptId(2),
-                lease: ExecutionLeaseId(20),
-            },
-            30_000,
-            2_050,
-            100,
-        )
-        .expect("speculative grant");
-
-    let manifest_obj = ObjectId(sample_digest("rabs.object.sha256.v1", 0x71));
-    let evidence_a = ObjectId(sample_digest("rabs.object.sha256.v1", 0x72));
-    let evidence_b = ObjectId(sample_digest("rabs.object.sha256.v1", 0x73));
-    adapter.storage_mut().insert_object(&manifest_obj);
-    adapter.storage_mut().insert_object(&evidence_a);
-    adapter.storage_mut().insert_object(&evidence_b);
-
-    let sem = sample_digest("rabs.semantic-result-projection.sha256.v1", 0x81);
-    let obs = sample_digest("rabs.observable-result-projection.sha256.v1", 0x82);
-
-    let offer_a = primary_grant.build_offer(manifest_obj.clone(), evidence_a);
-    let offer_b = spec_grant.build_offer(manifest_obj, evidence_b);
-
-    let pub_a = adapter
-        .adjudicate_offer(&primary_grant, &offer_a, sem.clone(), obs.clone(), 2_500)
-        .expect("primary commits");
-    let pub_b = adapter
-        .adjudicate_offer(&spec_grant, &offer_b, sem, obs, 2_600)
-        .expect("speculative fenced");
-    let charges = adapter
-        .storage()
-        .attempt_charges(&action_key)
-        .expect("charges readable");
-    let winning_pub = match pub_a {
-        PublicationDecision::Committed { publication, .. } => publication,
-        other => panic!("expected primary commit, got {other:?}"),
+        );
+        admission
+            .and_then(|session_b| {
+                qualify_publication(&mut adapter, &constraints, &session_a, &session_b)
+            })
+            .unwrap_or_else(|error| (format!("err:{error:?}"), None))
+    } else {
+        unrun_count += 1;
+        ("unrun:missing_primary_session".to_owned(), None)
     };
-    let v4_obs = format!(
-        "winner:{}:spec_fenced:{}:charges:{}:pubs:{}",
-        winning_pub.winner_attempt.0,
-        matches!(pub_b, PublicationDecision::AlreadyCommitted { .. }),
-        charges.len(),
-        adapter.storage().publication_count()
-    );
     push_case(
         &mut cases,
         &mut aggregate,
@@ -2027,77 +2070,14 @@ pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
         v4_obs,
     );
 
-    // Vector 5: Delay first ACK, reconnect under a successor edge incarnation,
-    // preserve the unacknowledged delivery record, fence the predecessor, and
-    // deliver the single fenced result exactly once.
-    let mut edge = EdgeOwnership::cold_boot("edge-ucr39", 1, 7001);
-    let mut world = VisibleWorld::default();
-    let plan_items = vec![DeliveryItemKind::StatefulWrite, DeliveryItemKind::Terminal];
-    let _wal = adapter
-        .begin_fenced_stateful_delivery(
-            &edge,
-            7001,
-            BuildOperationId(500),
-            SubscriberId(9),
-            &winning_pub,
-            plan_items,
-            1,
-            &mut world,
-        )
-        .expect("write-ahead stateful delivery exposed, first ACK delayed");
-    let secret = [0x5A; 32];
-    let resumable_token = ResumableToken {
-        request: BuildOperationId(500),
-        subscriber: SubscriberId(9),
-        issued_by_incarnation: 7001,
-        secret,
+    // Vector 5: Recover a delayed first ACK under a successor incarnation.
+    let v5_obs = if let Some(publication) = winning_pub {
+        qualify_delivery(&mut adapter, &publication)
+            .unwrap_or_else(|error| format!("err:{error:?}"))
+    } else {
+        unrun_count += 1;
+        "unrun:missing_winning_publication".to_owned()
     };
-    let auth_digest = sample_digest("rabs.coordinator-authority.sha256.v1", 0x99);
-    let handoff = HandoffToken {
-        edge_id: "edge-ucr39".to_owned(),
-        predecessor_incarnation: 7001,
-        successor_incarnation: 7002,
-        session_set: vec![9],
-        authorized_by: auth_digest.clone(),
-    };
-    let report = WrapperResumeReport {
-        last_fully_exposed_seq: 0,
-        possibly_in_flight_seq: Some(1),
-        frontier: SubscriberFrontierReport {
-            transcript_exposed: false,
-            transcript_uncertain: false,
-            stateful_intent_recorded: true,
-            stateful_uncertain: true,
-            last_fully_delivered_seq: 0,
-        },
-    };
-    let reconnect = adapter
-        .reconnect_and_fence_delivery(
-            &mut edge,
-            handoff,
-            &auth_digest,
-            100,
-            10,
-            &resumable_token,
-            &secret,
-            &report,
-            &mut world,
-            true,
-        )
-        .expect("reconnect under successor incarnation");
-    let predecessor_fenced = edge.check_rights(7001).is_err();
-    let exposed_once = world.exposed == vec![1, 2];
-    let v5_obs = format!(
-        "uncertain:{}:intents:{:?}:fenced_old:{}:complete:{}:exposed_once:{}",
-        matches!(
-            reconnect.initial_recovery_class,
-            RecoveryClass::DeliveryUncertain { seq: 1 }
-        ),
-        reconnect.preserved_unacked_intents,
-        predecessor_fenced,
-        reconnect.delivery_complete,
-        exposed_once
-    );
     push_case(
         &mut cases,
         &mut aggregate,
@@ -2143,7 +2123,7 @@ pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
     );
 
     let passed_count = cases.iter().filter(|c| c.passed).count();
-    let failed_count = cases.iter().filter(|c| !c.passed).count();
+    let failed_count = cases.len() - passed_count - unrun_count;
     let first_divergence = cases.iter().find(|c| !c.passed).map(|c| c.id);
 
     CompatibilityVectorReport {
@@ -2152,10 +2132,152 @@ pub fn execute_compatibility_vectors() -> CompatibilityVectorReport {
         cases,
         passed_count,
         failed_count,
-        unrun_count: 0,
+        unrun_count,
         first_divergence,
         fixture_digest_hex: format!("{:016x}", aggregate.finish()),
     }
+}
+
+fn qualify_publication(
+    adapter: &mut ActionAdmissionAdapter<InMemoryStorageProvider, IdentityStore, FramedAtpPeer>,
+    constraints: &RouteConstraints,
+    session_a: &NegotiatedContractSession,
+    session_b: &NegotiatedContractSession,
+) -> Result<(String, Option<Box<WinningPublication>>), ContractError> {
+    let action_key = sample_digest("rabs.action-key.sha256.v1", 0x42);
+    let generation = ActionGenerationId(0x9001);
+    adapter.open_generation(generation)?;
+
+    let primary_grant = adapter.issue_replica_grant(
+        session_a,
+        constraints,
+        ReplicaRole::Primary,
+        action_key.clone(),
+        DurableWireIdentity {
+            operation: BuildOperationId(500),
+            generation,
+            attempt: AttemptId(1),
+            lease: ExecutionLeaseId(10),
+        },
+        30_000,
+        2_000,
+        100,
+    )?;
+    let spec_grant = adapter.issue_replica_grant(
+        session_b,
+        constraints,
+        ReplicaRole::Speculative,
+        action_key.clone(),
+        DurableWireIdentity {
+            operation: BuildOperationId(500),
+            generation,
+            attempt: AttemptId(2),
+            lease: ExecutionLeaseId(20),
+        },
+        30_000,
+        2_050,
+        100,
+    )?;
+
+    let manifest_obj = ObjectId(sample_digest("rabs.object.sha256.v1", 0x71));
+    let evidence_a = ObjectId(sample_digest("rabs.object.sha256.v1", 0x72));
+    let evidence_b = ObjectId(sample_digest("rabs.object.sha256.v1", 0x73));
+    adapter.storage_mut().insert_object(&manifest_obj);
+    adapter.storage_mut().insert_object(&evidence_a);
+    adapter.storage_mut().insert_object(&evidence_b);
+
+    let sem = sample_digest("rabs.semantic-result-projection.sha256.v1", 0x81);
+    let obs = sample_digest("rabs.observable-result-projection.sha256.v1", 0x82);
+
+    let offer_a = primary_grant.build_offer(manifest_obj.clone(), evidence_a);
+    let offer_b = spec_grant.build_offer(manifest_obj, evidence_b);
+
+    let pub_a =
+        adapter.adjudicate_offer(&primary_grant, &offer_a, sem.clone(), obs.clone(), 2_500)?;
+    let winning_pub = match pub_a {
+        PublicationDecision::Committed { publication, .. } => publication,
+        other => return Ok((format!("unexpected:{other:?}"), None)),
+    };
+    let pub_b = adapter.adjudicate_offer(&spec_grant, &offer_b, sem, obs, 2_600);
+    let charges = adapter.storage().attempt_charges(&action_key)?;
+    let v4_obs = format!(
+        "winner:{}:spec_fenced:{}:charges:{}:pubs:{}",
+        winning_pub.winner_attempt.0,
+        matches!(pub_b, Ok(PublicationDecision::AlreadyCommitted { .. })),
+        charges.len(),
+        adapter.storage().publication_count()
+    );
+    Ok((v4_obs, Some(winning_pub)))
+}
+
+fn qualify_delivery(
+    adapter: &mut ActionAdmissionAdapter<InMemoryStorageProvider, IdentityStore, FramedAtpPeer>,
+    winning_pub: &WinningPublication,
+) -> Result<String, ContractError> {
+    let mut edge = EdgeOwnership::cold_boot("edge-ucr39", 1, 7001);
+    let mut world = VisibleWorld::default();
+    let plan_items = vec![DeliveryItemKind::StatefulWrite, DeliveryItemKind::Terminal];
+    adapter.begin_fenced_stateful_delivery(
+        &edge,
+        7001,
+        BuildOperationId(500),
+        SubscriberId(9),
+        winning_pub,
+        plan_items,
+        1,
+        &mut world,
+    )?;
+    let secret = [0x5A; 32];
+    let resumable_token = ResumableToken {
+        request: BuildOperationId(500),
+        subscriber: SubscriberId(9),
+        issued_by_incarnation: 7001,
+        secret,
+    };
+    let auth_digest = sample_digest("rabs.coordinator-authority.sha256.v1", 0x99);
+    let handoff = HandoffToken {
+        edge_id: "edge-ucr39".to_owned(),
+        predecessor_incarnation: 7001,
+        successor_incarnation: 7002,
+        session_set: vec![9],
+        authorized_by: auth_digest.clone(),
+    };
+    let report = WrapperResumeReport {
+        last_fully_exposed_seq: 0,
+        possibly_in_flight_seq: Some(1),
+        frontier: SubscriberFrontierReport {
+            transcript_exposed: false,
+            transcript_uncertain: false,
+            stateful_intent_recorded: true,
+            stateful_uncertain: true,
+            last_fully_delivered_seq: 0,
+        },
+    };
+    let reconnect = adapter.reconnect_and_fence_delivery(
+        &mut edge,
+        handoff,
+        &auth_digest,
+        100,
+        10,
+        &resumable_token,
+        &secret,
+        &report,
+        &mut world,
+        true,
+    )?;
+    let predecessor_fenced = edge.check_rights(7001).is_err();
+    let exposed_once = world.exposed == vec![1, 2];
+    Ok(format!(
+        "uncertain:{}:intents:{:?}:fenced_old:{}:complete:{}:exposed_once:{}",
+        matches!(
+            reconnect.initial_recovery_class,
+            RecoveryClass::DeliveryUncertain { seq: 1 }
+        ),
+        reconnect.preserved_unacked_intents,
+        predecessor_fenced,
+        reconnect.delivery_complete,
+        exposed_once
+    ))
 }
 
 const fn overlap_version(a: VersionRange, b: VersionRange) -> Option<u32> {
@@ -2260,6 +2382,49 @@ mod tests {
             report_a.cases.iter().any(|c| c.is_failing_control),
             "suite must include explicit failing controls"
         );
+    }
+
+    #[test]
+    fn qualification_reports_failures_separately_from_missing_prerequisites() {
+        let admission = run_compatibility_vectors(u64::MAX, 2);
+        assert_eq!(
+            admission.first_divergence,
+            Some("ucr39.v1.compatible_platform_n_minus_1")
+        );
+        assert_eq!(admission.passed_count, 4);
+        assert_eq!(admission.failed_count, 1);
+        assert_eq!(admission.unrun_count, 2);
+        assert!(
+            admission.cases[0]
+                .observed
+                .contains("INSUFFICIENT_HEADROOM")
+        );
+        assert_eq!(admission.cases[3].observed, "unrun:missing_primary_session");
+
+        let grant = run_compatibility_vectors(10 << 30, 1);
+        assert_eq!(
+            grant.first_divergence,
+            Some("ucr39.v4.speculative_isolated_single_winner_both_charged")
+        );
+        assert_eq!(grant.passed_count, 5);
+        assert_eq!(grant.failed_count, 1);
+        assert_eq!(grant.unrun_count, 1);
+        assert!(
+            grant.cases[3]
+                .observed
+                .contains("SpeculativeReplicaRefused")
+        );
+        for report in [admission, grant] {
+            assert_eq!(
+                report.cases[4].observed,
+                "unrun:missing_winning_publication"
+            );
+            assert!(report.cases[5].passed && report.cases[6].passed);
+            assert_eq!(
+                report.passed_count + report.failed_count + report.unrun_count,
+                report.cases.len()
+            );
+        }
     }
 
     #[test]

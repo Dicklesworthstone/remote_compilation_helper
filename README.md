@@ -1209,6 +1209,21 @@ discovery, toolchain selection, opt-outs and preparation timeouts. Separate
 workers keep separate stores. Choosing a different worker can turn a likely
 hit into a cold build.
 
+For authenticated RABS dependency builds that produce Rust archives
+(`rlib`), the worker must offer `durable-result-v1` alongside its measured
+archive mode. The coordinator checks the offer during placement and the
+selection before uploading inputs. Upgrade workers missing this capability
+before routing archives to them. After a disconnect, a worker can deliver
+a sealed result for the original request even if it can no longer build
+that archive.
+
+The [public action API](rabs-protocol/src/action_contract.rs) checks the
+advertised platform and isolation profile when admitting a worker. Request
+new admission after a policy change, reconnect or expired snapshot. The
+[RABS object stream](rabs-asupersync/src/worker_transport/object_mux.rs)
+uses its own `rabs-object-atp/1` protocol. An ATP file-transfer client
+needs explicit support for that protocol to exchange RABS objects.
+
 #### What the worker checks before starting Cargo
 
 The [native preparer](rch-wkr/src/worker_cache/prepare.rs) asks the selected

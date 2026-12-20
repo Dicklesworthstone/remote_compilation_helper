@@ -3378,6 +3378,7 @@ mod worker_pool_tests {
             "canonical":true, "slots":4, "boot_generation":1,
             "incarnation":"00000000000000000000000000000001",
             "recovery_protocols":["request-journal-v1"],
+            "result_retentions":["durable-result-v1"],
             "output_transfers":["ranges-v1"], "artifact_transfers":["files-v1"],
             "source_transfers":["source-files-v1"],
             "toolchain_datasets":["toolchain-dataset-v1"],
@@ -3950,6 +3951,9 @@ mod worker_pool_tests {
             ("source_transfers", json!([])),
             ("execution_leases", json!([])),
             ("artifact_transfers", json!([])),
+            ("result_retentions", json!([])),
+            ("result_retentions", json!(["durable-result-v2"])),
+            ("result_retentions", json!("durable-result-v1")),
             ("slots", json!(0)),
         ] {
             let pool = pool(Path::new("/private/compatible-worker-pool"), 2);

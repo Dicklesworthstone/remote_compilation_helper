@@ -26,9 +26,10 @@ use std::path::Path;
 
 use rabs_protocol::action_contract::{
     ACTION_ADMISSION_CONTRACT_NAME, ACTION_ADMISSION_CONTRACT_VERSION, ActionAdmissionAdapter,
-    ContractError, ContractPeerHello, DeliveryRecoveryRecord, FramedAtpPeer,
-    InMemoryStorageProvider, PublicationDecision, ReplicaRole, RouteConstraints, StorageProvider,
-    WorkerRouteCandidate, default_contract_range, execute_compatibility_vectors,
+    AtpTransportProvider, ContractError, ContractPeerHello, DecodedControlFrame,
+    DeliveryRecoveryRecord, FramedAtpPeer, InMemoryStorageProvider, NegotiatedContractSession,
+    ProviderError, PublicationDecision, ReplicaGrant, ReplicaRole, RouteConstraints,
+    StorageProvider, WorkerRouteCandidate, default_contract_range, execute_compatibility_vectors,
     redact_qualification_field,
 };
 use rabs_protocol::authority::{ClusterId, CoordinatorAuthority, CoordinatorIncarnationId};
@@ -136,6 +137,12 @@ fn make_candidate(peer: &str, boot: u64, inc: u128) -> WorkerRouteCandidate {
 }
 
 fn make_adapter() -> ActionAdmissionAdapter<InMemoryStorageProvider, IdentityStore, FramedAtpPeer> {
+    adapter_with_transport(FramedAtpPeer::new(local_hello()))
+}
+
+fn adapter_with_transport<T: AtpTransportProvider>(
+    transport: T,
+) -> ActionAdmissionAdapter<InMemoryStorageProvider, IdentityStore, T> {
     let mut store = IdentityStore::default();
     store
         .create([0x11; 32], [0xA1; 32], TrustScope::Worker, 1)
@@ -157,17 +164,12 @@ fn make_adapter() -> ActionAdmissionAdapter<InMemoryStorageProvider, IdentitySto
         authority,
         InMemoryStorageProvider::default(),
         store,
-        FramedAtpPeer::new(local_hello()),
+        transport,
     )
 }
 
-#[test]
-fn ucr39_compatible_and_incompatible_platform_negotiation_with_failing_controls() {
-    let mut adapter = make_adapter();
-    let constraints = route_constraints();
-
-    // Compatible strict-Linux peer using N-1 versions passes.
-    let ok_hello = ContractPeerHello {
+fn compatible_hello() -> ContractPeerHello {
+    ContractPeerHello {
         versions: VersionHello {
             transport: VersionRange {
                 minimum_compatible: 1,
@@ -192,7 +194,16 @@ fn ucr39_compatible_and_incompatible_platform_negotiation_with_failing_controls(
             incarnation: WorkerIncarnationId(101),
             reenrollment_proof: None,
         },
-    };
+    }
+}
+
+#[test]
+fn ucr39_compatible_and_incompatible_platform_negotiation_with_failing_controls() {
+    let mut adapter = make_adapter();
+    let constraints = route_constraints();
+
+    // Compatible strict-Linux peer using N-1 versions passes.
+    let ok_hello = compatible_hello();
     let session = adapter
         .negotiate_and_admit_worker(
             &ok_hello,
@@ -288,6 +299,266 @@ fn ucr39_compatible_and_incompatible_platform_negotiation_with_failing_controls(
             reason_code: "WORKER_EXCLUDED_UNTRUSTED_HEALTH_EVIDENCE",
         })
     );
+}
+
+#[test]
+fn ucr39_advertised_classes_must_back_the_negotiated_route_before_session_ok() {
+    let mut adapter = make_adapter();
+    let hello = compatible_hello();
+    let constraints = route_constraints();
+    let mut candidate = make_candidate("wkr-linux-1", 1, 101);
+    for label in ["x86_64-linux", "x86_64-linux-gnu.glibc-2.38", ""] {
+        candidate.received_snapshot.snapshot.supported_platforms = vec![label.into()];
+        assert_eq!(
+            adapter.negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_000, 1),
+            Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_INCOMPATIBLE_PLATFORM",
+            })
+        );
+    }
+    candidate.received_snapshot.snapshot.supported_platforms =
+        vec!["x86_64-linux-gnu.glibc-2.39".into()];
+    candidate.received_snapshot.snapshot.isolation_profiles = vec!["host-sandbox-audit".into()];
+    assert_eq!(
+        adapter.negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_000, 1),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_SANDBOX_CAPABILITY",
+        })
+    );
+    candidate.received_snapshot.snapshot.isolation_profiles = vec!["strict-hermetic-linux".into()];
+    candidate
+        .received_snapshot
+        .snapshot
+        .retrieval_reliability_permille = 1_001;
+    assert_eq!(
+        adapter.negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_000, 1),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_UNTRUSTED_HEALTH_EVIDENCE",
+        })
+    );
+    assert!(adapter.transport().sent_frames().is_empty());
+    candidate
+        .received_snapshot
+        .snapshot
+        .retrieval_reliability_permille = 1_000;
+    let admitted = adapter
+        .negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_000, 1)
+        .unwrap();
+    assert_eq!(
+        admitted.worker_admission,
+        WorkerAdmission::AdmitNewGeneration
+    );
+    assert_eq!(adapter.transport().sent_frames().len(), 1);
+}
+
+fn grant_for_route(
+    adapter: &mut ActionAdmissionAdapter<InMemoryStorageProvider, IdentityStore, FramedAtpPeer>,
+    session: &NegotiatedContractSession,
+    constraints: &RouteConstraints,
+    key: &TypedDigest,
+    now: u64,
+) -> Result<ReplicaGrant, ContractError> {
+    adapter.issue_replica_grant(
+        session,
+        constraints,
+        ReplicaRole::Primary,
+        key.clone(),
+        DurableWireIdentity {
+            operation: BuildOperationId(900),
+            generation: ActionGenerationId(1),
+            attempt: AttemptId(1),
+            lease: ExecutionLeaseId(1),
+        },
+        30_000,
+        now,
+        120,
+    )
+}
+
+#[test]
+fn ucr39_grant_requires_current_evidence_before_charging_or_dispatch() {
+    let mut adapter = make_adapter();
+    let constraints = route_constraints();
+    let candidate = make_candidate("wkr-linux-1", 1, 101);
+    let session = adapter
+        .negotiate_and_admit_worker(&compatible_hello(), &constraints, &candidate, 2_000, 1)
+        .unwrap();
+    adapter.open_generation(ActionGenerationId(1)).unwrap();
+    let key = digest("rabs.action-key.sha256.v1", 0x51);
+    let mut changed = constraints.clone();
+    changed.excluded_workers.push("wkr-linux-1".into());
+    assert_eq!(
+        grant_for_route(&mut adapter, &session, &changed, &key, 2_000),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_ROUTE_CHANGED",
+        })
+    );
+    let mut altered = session.clone();
+    altered.platform.profile = IsolationProfile::HostSandboxAudit;
+    assert_eq!(
+        grant_for_route(&mut adapter, &altered, &constraints, &key, 2_000),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_STALE_SESSION",
+        })
+    );
+    for now in [1_999, 11_001] {
+        assert_eq!(
+            grant_for_route(&mut adapter, &session, &constraints, &key, now),
+            Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_UNTRUSTED_HEALTH_EVIDENCE",
+            })
+        );
+    }
+    assert!(adapter.storage().attempt_charges(&key).unwrap().is_empty());
+    assert_eq!(adapter.transport().sent_frames().len(), 1);
+
+    // The validity window starts at receipt, not at negotiation. An
+    // already issued lease can finish even after the snapshot expires.
+    let grant = grant_for_route(&mut adapter, &session, &constraints, &key, 11_000).unwrap();
+    assert_eq!(grant.grant_id, 1);
+    assert_eq!(adapter.storage().attempt_charges(&key).unwrap().len(), 1);
+    assert_eq!(adapter.transport().sent_frames().len(), 2);
+    let manifest = ObjectId(digest("rabs.object.sha256.v1", 0x61));
+    let evidence = ObjectId(digest("rabs.object.sha256.v1", 0x62));
+    adapter.storage_mut().insert_object(&manifest);
+    adapter.storage_mut().insert_object(&evidence);
+    assert!(matches!(
+        adapter.adjudicate_offer(
+            &grant,
+            &grant.build_offer(manifest, evidence),
+            digest("rabs.semantic-result-projection.sha256.v1", 1),
+            digest("rabs.observable-result-projection.sha256.v1", 1),
+            11_001,
+        ),
+        Ok(PublicationDecision::Committed { .. })
+    ));
+}
+
+#[test]
+fn ucr39_uncertain_dispatch_consumes_the_attempt_lease_and_replica_slot() {
+    struct LostConfirmation(FramedAtpPeer);
+
+    impl AtpTransportProvider for LostConfirmation {
+        fn local_hello(&self) -> VersionHello {
+            self.0.local_hello()
+        }
+
+        fn send_control_frame(
+            &mut self,
+            wire_tag: u16,
+            extensions: &[(u32, Vec<u8>)],
+            payload: &[u8],
+        ) -> Result<Vec<u8>, ProviderError> {
+            let frame = self.0.send_control_frame(wire_tag, extensions, payload)?;
+            if wire_tag == CoordinatorFrame::CanonicalExec.wire_tag()
+                && self.0.sent_frames().len() == 2
+            {
+                return Err(ProviderError::TransportError("lost confirmation".into()));
+            }
+            Ok(frame)
+        }
+
+        fn recv_control_frame(&mut self) -> Result<Option<DecodedControlFrame>, ProviderError> {
+            self.0.recv_control_frame()
+        }
+    }
+
+    let mut adapter = adapter_with_transport(LostConfirmation(FramedAtpPeer::new(local_hello())));
+    let constraints = route_constraints();
+    let session = adapter
+        .negotiate_and_admit_worker(
+            &compatible_hello(),
+            &constraints,
+            &make_candidate("wkr-linux-1", 1, 101),
+            2_000,
+            1,
+        )
+        .unwrap();
+    let generation = ActionGenerationId(1);
+    adapter.open_generation(generation).unwrap();
+    let key = digest("rabs.action-key.sha256.v1", 0x51);
+    let mut issue = |attempt, lease| {
+        adapter.issue_replica_grant(
+            &session,
+            &constraints,
+            ReplicaRole::Primary,
+            key.clone(),
+            DurableWireIdentity {
+                operation: BuildOperationId(900),
+                generation,
+                attempt: AttemptId(attempt),
+                lease: ExecutionLeaseId(lease),
+            },
+            30_000,
+            2_000,
+            120,
+        )
+    };
+    assert!(matches!(
+        issue(1, 11),
+        Err(ContractError::Provider(ProviderError::TransportError(_)))
+    ));
+    for (attempt, lease) in [(1, 11), (1, 22), (2, 11)] {
+        assert_eq!(
+            issue(attempt, lease),
+            Err(ContractError::RouteExcluded {
+                reason_code: "WORKER_EXCLUDED_ATTEMPT_OR_LEASE_REUSED",
+            })
+        );
+    }
+    let distinct = issue(2, 22).unwrap();
+    assert_eq!(distinct.grant_id, 2);
+    assert_eq!(distinct.capability_token.token_id, 2);
+    assert!(matches!(
+        issue(3, 33),
+        Err(ContractError::SpeculativeReplicaRefused(_))
+    ));
+    let charges = adapter.storage().attempt_charges(&key).unwrap();
+    assert_eq!(charges.len(), 2);
+    assert_eq!(charges[0].attempt, AttemptId(1));
+    assert_eq!(charges[1].attempt, AttemptId(2));
+    assert_eq!(adapter.transport().0.sent_frames().len(), 3);
+}
+
+#[test]
+fn ucr39_reconnect_and_drain_supersede_prior_admissions_in_the_same_incarnation() {
+    let mut adapter = make_adapter();
+    let constraints = route_constraints();
+    let mut hello = compatible_hello();
+    let mut candidate = make_candidate("wkr-linux-1", 1, 101);
+    let first = adapter
+        .negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_000, 1)
+        .unwrap();
+    adapter.open_generation(ActionGenerationId(1)).unwrap();
+    let key = digest("rabs.action-key.sha256.v1", 0x51);
+    hello.session_id += 1;
+    candidate.received_snapshot.connection_epoch = 2;
+    candidate.received_snapshot.received_at_coordinator_ms = 2_100;
+    let second = adapter
+        .negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_100, 2)
+        .unwrap();
+    assert_eq!(
+        grant_for_route(&mut adapter, &first, &constraints, &key, 2_100),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_STALE_SESSION",
+        })
+    );
+    candidate.received_snapshot.received_at_coordinator_ms = 2_200;
+    candidate.received_snapshot.snapshot.admin_intent = AdminIntent::Draining;
+    assert_eq!(
+        adapter.negotiate_and_admit_worker(&hello, &constraints, &candidate, 2_200, 2),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_ADMIN",
+        })
+    );
+    assert_eq!(
+        grant_for_route(&mut adapter, &second, &constraints, &key, 2_200),
+        Err(ContractError::RouteExcluded {
+            reason_code: "WORKER_EXCLUDED_STALE_SESSION",
+        })
+    );
+    assert!(adapter.storage().attempt_charges(&key).unwrap().is_empty());
+    assert_eq!(adapter.transport().sent_frames().len(), 2);
 }
 
 #[test]
@@ -900,13 +1171,26 @@ fn ucr39_compatibility_vectors_and_dependency_closure() {
     // 2. Run executable compatibility vectors and verify independent expected
     //    outcomes + failing controls + redacted report output.
     let report = execute_compatibility_vectors();
+    let failing_controls = report.cases.iter().filter(|c| c.is_failing_control).count();
+    // Print the evidence before checking the verdict so a failed run
+    // still identifies the first divergence and skipped prerequisites.
+    println!(
+        "UCR39_QUALIFICATION contract={} version={} passed={} failed={} unrun={} failing_controls={} first_divergence={} fixture_digest={}",
+        report.contract_name,
+        report.contract_version,
+        report.passed_count,
+        report.failed_count,
+        report.unrun_count,
+        failing_controls,
+        report.first_divergence.unwrap_or("none"),
+        report.fixture_digest_hex,
+    );
     assert_eq!(report.contract_name, ACTION_ADMISSION_CONTRACT_NAME);
     assert_eq!(report.contract_version, ACTION_ADMISSION_CONTRACT_VERSION);
     assert_eq!(report.passed_count, 7);
     assert_eq!(report.failed_count, 0);
     assert_eq!(report.unrun_count, 0);
     assert_eq!(report.first_divergence, None);
-    let failing_controls = report.cases.iter().filter(|c| c.is_failing_control).count();
     assert_eq!(failing_controls, 3);
     assert_eq!(report.fixture_digest_hex.len(), 16);
 
@@ -922,17 +1206,4 @@ fn ucr39_compatibility_vectors_and_dependency_closure() {
     let redacted = redact_qualification_field("RABS_SECRET_TOKEN", "top-secret", "/home/ubuntu");
     assert_eq!(redacted, "RABS_SECRET_TOKEN=[REDACTED:secret]");
     assert!(!redacted.contains("top-secret"));
-
-    // Emit machine-readable qualification evidence when run with --nocapture.
-    println!(
-        "UCR39_QUALIFICATION contract={} version={} passed={} failed={} unrun={} failing_controls={} first_divergence={} fixture_digest={}",
-        report.contract_name,
-        report.contract_version,
-        report.passed_count,
-        report.failed_count,
-        report.unrun_count,
-        failing_controls,
-        report.first_divergence.unwrap_or("none"),
-        report.fixture_digest_hex,
-    );
 }

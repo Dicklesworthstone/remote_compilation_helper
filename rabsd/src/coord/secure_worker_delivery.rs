@@ -18,9 +18,9 @@ use super::source_delivery::SourceUpload;
 use super::worker_delivery::{
     ArtifactByteCache, DEFAULT_ARTIFACT_CACHE_BYTES, DEFAULT_ARTIFACT_CACHE_ENTRIES, Delivery,
     DeliveryFailure, DeliveryMode, EncodedWorkerFrame, MAX_ARTIFACT_CACHE_BYTES,
-    MAX_ARTIFACT_CACHE_ENTRIES, ResumePeer, ResumeSource, SealedResult, WorkerAuthentication,
-    WorkerPeer, negotiated_dependency_context, receive_operation, transport_interrupted,
-    validate_request, worker_transport_error,
+    MAX_ARTIFACT_CACHE_ENTRIES, NegotiatedDependencyContext, RESULT_RETENTION, ResumePeer,
+    ResumeSource, SealedResult, WorkerAuthentication, WorkerPeer, receive_operation,
+    supports_result_retention, transport_interrupted, validate_request, worker_transport_error,
 };
 use asupersync::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use asupersync::runtime::Runtime;
@@ -32,6 +32,7 @@ use rabs_protocol::version_negotiation::{VersionHello, VersionRange};
 use rabs_protocol::worker_fence::WorkerSessionOffer;
 use rabs_protocol::worker_session::{CoordinatorSession, SessionPolicy, WorkerHelloClaims};
 use rabs_protocol::worker_standby;
+use rabs_sandbox::dependency_context::DependencyExecutionMode;
 use rabs_sandbox::toolchain_transfer::TOOLCHAIN_UPLOAD_BUDGET;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -193,8 +194,16 @@ fn require(condition: bool, message: &str) -> io::Result<()> {
 pub(crate) fn validate_authenticated_worker_execution_capabilities(
     hello: &Value,
     request: &Value,
-) -> io::Result<()> {
-    super::worker_delivery::validate_worker_execution_capabilities(hello, request)?;
+) -> io::Result<Option<NegotiatedDependencyContext>> {
+    let context = super::worker_delivery::validate_worker_execution_capabilities(hello, request)?;
+    // A worker journal alone cannot deliver a sealed archive after a lost
+    // connection. Require result-only recovery before ranking or admission.
+    if context.is_some_and(|selected| selected.mode == DependencyExecutionMode::Rlib) {
+        require(
+            supports_result_retention(hello),
+            "authenticated archive execution requires durable result recovery",
+        )?;
+    }
     require(
         hello
             .get("slots")
@@ -225,7 +234,7 @@ pub(crate) fn validate_authenticated_worker_execution_capabilities(
             "worker does not support source-files-v1",
         )?;
     }
-    Ok(())
+    Ok(context)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -430,9 +439,13 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
             hello["kind"] == "worker-hello" && hello["peer_id"].as_str() == Some(peer.as_str()),
             "worker hello does not name the authenticated peer",
         )?;
-        if self.mode == DeliveryMode::Execute {
-            validate_authenticated_worker_execution_capabilities(hello, &self.expected_operation)?;
-        }
+        let dependency_context = match self.mode {
+            DeliveryMode::Execute => validate_authenticated_worker_execution_capabilities(
+                hello,
+                &self.expected_operation,
+            )?,
+            DeliveryMode::Resume => None,
+        };
         let slots = hello
             .get("slots")
             .and_then(Value::as_u64)
@@ -472,21 +485,19 @@ impl<P: WorkerPeer> WorkerPeer for AdmittedPeer<P> {
                 true
             }
         };
-        if self.mode == DeliveryMode::Resume {
+        if self.mode == DeliveryMode::Resume
+            || dependency_context
+                .is_some_and(|selected| selected.mode == DependencyExecutionMode::Rlib)
+        {
             require(
-                grant["result_retention"] == "durable-result-v1"
-                    && hello["result_retentions"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|item| item == "durable-result-v1")),
-                "resume requires negotiated durable result retention",
+                grant["result_retention"] == RESULT_RETENTION && supports_result_retention(hello),
+                "archive execution or resume requires negotiated durable result retention",
             )?;
         }
         // Unknown request fields are compatible with older canonical workers.
         // A dependency context changes mounts, argv and environment, so sending
         // one without an explicit negotiated selection could execute different
         // code. Refuse before the challenge, input upload or live action hook.
-        let dependency_context =
-            negotiated_dependency_context(hello, &self.expected_operation, self.mode)?;
         require(
             match (
                 grant.get("dependency_context"),
@@ -3301,6 +3312,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn archive_recovery_must_be_offered_and_selected_before_the_challenge() {
+        let mut operation = request();
+        operation["dependency_context"] = json!({
+            "version":DEPENDENCY_CONTEXT_VERSION, "execution_mode":"rlib"
+        });
+        operation["dependency_execution_host"] =
+            json!(DependencyExecutionHost::LinuxX86_64.as_str());
+        for (advertised, selected) in [
+            (None, Some(RESULT_RETENTION)),
+            (Some("durable-result-v2"), Some(RESULT_RETENTION)),
+            (Some(RESULT_RETENTION), None),
+            (Some(RESULT_RETENTION), Some("durable-result-v2")),
+        ] {
+            let mut offered = hello();
+            offered["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
+            offered["dependency_execution_modes"] = json!(["rlib"]);
+            if let Some(version) = advertised {
+                offered["result_retentions"] = json!([version]);
+            }
+            let mut selection = grant();
+            if let Some(version) = selected {
+                selection["result_retention"] = json!(version);
+            }
+            let script = Script {
+                replies: VecDeque::from([offered, response()]),
+                ..Script::default()
+            };
+            let mut peer = source_admission(script, &operation);
+            let offered = peer.receive().unwrap();
+            let error = peer.negotiate(&offered, &selection).unwrap_err();
+            assert!(error.to_string().contains("durable result"), "{error}");
+            assert!(peer.authentication().is_none());
+            assert!(peer.send(&operation).is_err());
+            assert!(peer.inner.sent.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn archive_only_worker_admission_requires_the_exact_measured_profile() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3329,6 +3379,7 @@ mod tests {
             script.replies[0]["canonical"] = json!(canonical);
             script.replies[0]["dependency_contexts"] = json!([DEPENDENCY_CONTEXT_VERSION]);
             script.replies[0]["dependency_execution_modes"] = advertised.clone();
+            script.replies[0]["result_retentions"] = json!([RESULT_RETENTION]);
             let calls = Arc::new(AtomicUsize::new(0));
             let callback_calls = Arc::clone(&calls);
             let mut peer = source_admission(script, &request)
@@ -3339,7 +3390,9 @@ mod tests {
                     Ok(())
                 })));
             let offered = peer.receive().unwrap();
-            let outcome = peer.negotiate(&offered, &grant());
+            let mut selection = grant();
+            selection["result_retention"] = json!(RESULT_RETENTION);
+            let outcome = peer.negotiate(&offered, &selection);
             assert_eq!(
                 outcome.is_ok(),
                 accepted,
@@ -3348,6 +3401,7 @@ mod tests {
             assert_eq!(calls.load(Ordering::SeqCst), usize::from(accepted));
             if accepted {
                 assert_eq!(peer.inner.sent[1]["dependency_execution_mode"], requested);
+                assert_eq!(peer.inner.sent[1]["result_retention"], RESULT_RETENTION);
                 assert_eq!(
                     peer.inner.sent[1]["dependency_context"],
                     DEPENDENCY_CONTEXT_VERSION

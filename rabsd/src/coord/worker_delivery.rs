@@ -62,7 +62,8 @@ pub(crate) const MAX_LOCAL_CANONICAL_REQUEST_BYTES: usize =
 /// Local operator intent, never inferred from a peer response or a failed run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryMode {
-    /// Admit one new execution; use durable result retention when advertised.
+    /// Admit one new execution. Authenticated archives require durable result
+    /// retention. Other executions select it when advertised.
     Execute,
     /// Retrieve a previously sealed result. No execution dispatch is permitted.
     Resume,
@@ -222,17 +223,6 @@ pub(crate) fn negotiated_dependency_context(
     }))
 }
 
-/// Check an execution's required protocols against one immutable worker hello.
-/// Placement may supply the request's capability-bearing fields before it owns
-/// a request id, captured source or artifact unit. This grants no admission and
-/// does not replace full request, transport or durable high-water validation.
-pub(crate) fn validate_worker_execution_capabilities(
-    hello: &Value,
-    request: &Value,
-) -> io::Result<()> {
-    execution_capabilities(hello, request).map(|_| ())
-}
-
 fn supports(hello: &Value, field: &str, version: &str) -> bool {
     hello
         .get(field)
@@ -256,7 +246,11 @@ fn delivery_capabilities(hello: &Value, require_canonical: bool) -> io::Result<(
     )
 }
 
-fn execution_capabilities(
+/// Check an execution's required protocols against one immutable worker hello.
+/// Placement may supply the request's capability-bearing fields before it owns
+/// a request id, captured source or artifact unit. This grants no admission and
+/// does not replace full request, transport or durable high-water validation.
+pub(crate) fn validate_worker_execution_capabilities(
     hello: &Value,
     request: &Value,
 ) -> io::Result<Option<NegotiatedDependencyContext>> {
@@ -353,7 +347,11 @@ fn execution_capabilities(
     Ok(context)
 }
 
-const RESULT_RETENTION: &str = "durable-result-v1";
+pub(super) const RESULT_RETENTION: &str = "durable-result-v1";
+
+pub(super) fn supports_result_retention(hello: &Value) -> bool {
+    supports(hello, "result_retentions", RESULT_RETENTION)
+}
 
 /// Evidence supplied by a trusted transport adapter AFTER session admission.
 /// Never deserialize this from a worker's JSON: labels and claimed peer IDs are
@@ -1235,7 +1233,7 @@ pub fn receive_operation(
         // actual hello before disk creation, authentication grants or upload.
         // Recovery retrieves a sealed result without requiring new execution.
         let dependency_context = match mode {
-            DeliveryMode::Execute => execution_capabilities(&hello, request)?,
+            DeliveryMode::Execute => validate_worker_execution_capabilities(&hello, request)?,
             DeliveryMode::Resume => {
                 delivery_capabilities(&hello, false)?;
                 None
@@ -1257,7 +1255,7 @@ pub fn receive_operation(
                 None => return Err(invalid("missing durable request high-water")),
             }
         }
-        let retention = supports(&hello, "result_retentions", RESULT_RETENTION);
+        let retention = supports_result_retention(&hello);
         require(
             mode != DeliveryMode::Resume || retention,
             "worker lacks durable result recovery",
