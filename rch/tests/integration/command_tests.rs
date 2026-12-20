@@ -2633,7 +2633,7 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
            esac\n\
          fi\n\
          printf '%s\\n' \"$$\" > \"$RCH_GC_FIXTURE_PID_FILE\"\n\
-         exec /bin/sleep 6\n",
+         exec /bin/sleep 30\n",
     )
     .unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2684,7 +2684,11 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
                     "--json",
                     &format!("--format={format}"),
                     "gc",
-                    "--worker-timeout=2",
+                    // Discovery, enumeration and batch one, each a fork of
+                    // the fixture with file IO, must fit before the deadline
+                    // so that it lands in batch two. 2 s did not fit on an
+                    // IO-saturated worker (2.1.44 and 2.1.46 gates).
+                    "--worker-timeout=6",
                 ])
                 .args(apply.then_some("--apply"))
                 .stdout(Stdio::piped())
@@ -2711,9 +2715,9 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
             text
         });
 
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let deadline = Instant::now() + Duration::from_secs(45);
         let mut fast_finished_while_running = false;
-        while let Ok(line) = receiver.recv_timeout(Duration::from_secs(10)) {
+        while let Ok(line) = receiver.recv_timeout(Duration::from_secs(40)) {
             if line.starts_with("[rch gc] fast: failed:") {
                 fast_finished_while_running = child.0.try_wait().unwrap().is_none();
                 break;
@@ -2746,10 +2750,10 @@ fn gc_timeout_streams_progress_reaps_ssh_and_emits_one_machine_response() {
             .unwrap();
         let process_path = std::path::PathBuf::from(format!("/proc/{pid}"));
         let ssh_was_reaped = !process_path.exists();
-        // A broken runner may leave our six-second fixture alive. Let that
+        // A broken runner may leave our 30-second fixture alive. Let that
         // bounded fixture finish before reporting failure; never kill by a
         // potentially reused PID or leave an indefinite sleeper behind.
-        let cleanup_deadline = Instant::now() + Duration::from_secs(7);
+        let cleanup_deadline = Instant::now() + Duration::from_secs(31);
         while !ssh_was_reaped && process_path.exists() && Instant::now() < cleanup_deadline {
             std::thread::sleep(Duration::from_millis(25));
         }

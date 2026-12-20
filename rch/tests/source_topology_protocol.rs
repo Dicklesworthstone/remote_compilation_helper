@@ -931,12 +931,16 @@ impl NativeTopologyFixture {
             .map(|argument| quote(argument))
             .collect::<Vec<_>>()
             .join(" ");
+        // The window runs from the first busy attempt through the owner's
+        // release and the successful retry; success ends the loop at once.
+        // 3 s ran out on an IO-saturated worker (2.1.46 gate), turning the
+        // success into deadline-after-success.
         let program = format!(
             "rch_source_attempt() {{ (\nset +e\n\
              flock {invocation} <<'RCH_TOPOLOGY_TEST_ROOTS'\n{}\
              RCH_TOPOLOGY_TEST_ROOTS\n\
              status=$?\nprintf '%s\\n' \"$status\" >> {}\nexit \"$status\"\n\
-             ); }}\nrch_admission_retry_seconds=3\n{}",
+             ); }}\nrch_admission_retry_seconds=30\n{}",
             self.roots,
             quote(self.root.path().join("attempts").to_str().unwrap()),
             compiled_retry_script(),
@@ -990,7 +994,7 @@ fn native_namespace_retry_releases_metadata_lock_for_legacy_owner_release() {
     let fixture = NativeTopologyFixture::new();
     assert_success(&fixture.operation("acquire", "a1"));
     let mut child = fixture.retry_command().spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while fixture.attempts().is_empty() {
         if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
