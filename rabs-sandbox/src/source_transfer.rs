@@ -1771,6 +1771,8 @@ mod tests {
         assert!(open_staging_file(&held, "aliased-input").is_err());
     }
 
+    // rustix has no mkfifoat on Apple targets; the other FIFO tests are Linux-only too.
+    #[cfg(target_os = "linux")]
     #[test]
     fn staging_input_reopen_refuses_fifo_without_waiting_for_a_writer() {
         use rustix::fs::{Mode, OFlags};
