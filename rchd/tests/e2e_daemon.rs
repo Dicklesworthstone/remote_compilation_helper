@@ -8,7 +8,7 @@
 use rch_common::e2e::{
     DaemonConfigFixture, HarnessResult, TestHarness, TestHarnessBuilder, WorkersFixture,
 };
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -120,18 +120,10 @@ fn send_socket_request_once(
     writeln!(stream, "{}", request)?;
     stream.flush()?;
 
-    // Read response
-    let mut reader = BufReader::new(stream);
+    // Like the CLI, require EOF. A socket read timeout is not EOF and
+    // must not turn a partial read into a successful response.
     let mut response = String::new();
-    loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
-            Ok(0) => break, // EOF
-            Ok(_) => response.push_str(&line),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(e) => return Err(e),
-        }
-    }
+    stream.read_to_string(&mut response)?;
 
     if response.is_empty() {
         return Err(std::io::Error::new(
@@ -234,20 +226,24 @@ fn wait_for_daemon_ready(socket_path: &std::path::Path, timeout: Duration) -> st
     let start = std::time::Instant::now();
     let mut delay = Duration::from_millis(10);
     let max_delay = Duration::from_millis(500);
+    let mut last_failure = String::new();
 
     while start.elapsed() < timeout {
-        match send_socket_request_once(socket_path, "GET /health") {
+        last_failure = match send_socket_request_once(socket_path, "GET /health") {
             Ok(response) if healthy_response(&response) => return Ok(()),
-            Ok(_) | Err(_) => {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(max_delay);
-            }
-        }
+            Ok(response) => format!("unexpected response {response:?}"),
+            Err(error) => format!("{error:?}"),
+        };
+        std::thread::sleep(delay.min(timeout.saturating_sub(start.elapsed())));
+        delay = (delay * 2).min(max_delay);
     }
 
     Err(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
-        format!("daemon health check failed after {:?}", timeout),
+        format!(
+            "daemon health check failed on {} after {timeout:?}: {last_failure}",
+            socket_path.display()
+        ),
     ))
 }
 
