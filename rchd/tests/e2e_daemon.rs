@@ -202,6 +202,29 @@ fn acquire_maintenance(socket_path: &std::path::Path) -> String {
     fence
 }
 
+fn healthy_response(response: &str) -> bool {
+    response.lines().next() == Some("HTTP/1.0 200 OK")
+        && extract_json_body(response)
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+            .is_some_and(|body| body["status"] == "healthy")
+}
+
+#[test]
+fn health_readiness_requires_a_complete_successful_response() {
+    assert!(healthy_response(
+        "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"healthy\"}\n"
+    ));
+    for rejected in [
+        "",
+        "HTTP/1.0 200 OK\r\n\r\n",
+        "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"healthy\"",
+        "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"unhealthy\"}",
+        "HTTP/1.0 503 Unavailable\r\n\r\n{\"status\":\"healthy\"}",
+    ] {
+        assert!(!healthy_response(rejected), "{rejected:?}");
+    }
+}
+
 /// Wait for daemon to be fully ready (responding to health checks).
 ///
 /// This is more robust than just waiting for socket connectivity because:
@@ -214,9 +237,7 @@ fn wait_for_daemon_ready(socket_path: &std::path::Path, timeout: Duration) -> st
 
     while start.elapsed() < timeout {
         match send_socket_request_once(socket_path, "GET /health") {
-            Ok(response) if response.contains("200 OK") || response.contains("healthy") => {
-                return Ok(());
-            }
+            Ok(response) if healthy_response(&response) => return Ok(()),
             Ok(_) | Err(_) => {
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(max_delay);
@@ -278,21 +299,11 @@ fn test_daemon_health_endpoint() {
 
     // Start the daemon
     start_daemon_with_socket(&harness, &socket_path, &[]).unwrap();
-    harness
-        .wait_for_socket(&socket_path, Duration::from_secs(10))
-        .unwrap();
-
-    // Send health check request
-    let response = send_socket_request(&socket_path, "GET /health").unwrap();
-
-    // Verify response
-    assert!(
-        response.contains("200 OK"),
-        "Expected 200 OK, got: {}",
-        response
-    );
-    let body = extract_json_body(&response).unwrap();
-    assert!(body.contains("healthy"), "Expected 'healthy' in: {}", body);
+    // Binding the listener precedes startup recovery. Wait for the request
+    // loop, then require a fresh connection to succeed without retries.
+    wait_for_daemon_ready(&socket_path, Duration::from_secs(10)).unwrap();
+    let response = send_socket_request_once(&socket_path, "GET /health").unwrap();
+    assert!(healthy_response(&response), "{response}");
 
     harness.mark_passed();
 }
@@ -305,9 +316,7 @@ fn test_daemon_ready_endpoint() {
 
     // Start the daemon
     start_daemon_with_socket(&harness, &socket_path, &[]).unwrap();
-    harness
-        .wait_for_socket(&socket_path, Duration::from_secs(10))
-        .unwrap();
+    wait_for_daemon_ready(&socket_path, Duration::from_secs(10)).unwrap();
 
     // Send readiness check request
     let response = send_socket_request(&socket_path, "GET /ready").unwrap();
@@ -337,9 +346,7 @@ fn test_daemon_status_endpoint() {
 
     // Start the daemon
     start_daemon_with_socket(&harness, &socket_path, &[]).unwrap();
-    harness
-        .wait_for_socket(&socket_path, Duration::from_secs(10))
-        .unwrap();
+    wait_for_daemon_ready(&socket_path, Duration::from_secs(10)).unwrap();
 
     // Send status request
     let response = send_socket_request(&socket_path, "GET /status").unwrap();

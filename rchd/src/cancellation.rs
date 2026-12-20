@@ -7293,10 +7293,17 @@ fi
             let circuit = rch_common::CircuitBreakerConfig {
                 failure_threshold: 2,
                 open_cooldown_secs: 0,
-                recovery_probe_interval_secs: 3,
                 ..Default::default()
             };
-            let normal_interval = Duration::from_secs(2);
+            // Both probe cadences outlast the parent fixture's 30 s watchdog.
+            // Only explicit clock advances can make a new dial due. Resume
+            // real time for each SSH child so its actual I/O deadlines apply.
+            let normal_interval = Duration::from_secs(60);
+            let advance_probes = |interval| async move {
+                tokio::time::pause();
+                tokio::time::advance(interval).await;
+                tokio::time::resume();
+            };
             let pool = WorkerPool::new()
                 .with_recovery_transport_policy(
                     circuit.clone(),
@@ -7368,7 +7375,7 @@ fi
             assert!(wait_for_process_exit(probe_pid, Duration::from_secs(2)).await);
 
             // A fresh owner cannot reset the endpoint's consecutive failures.
-            tokio::time::sleep(normal_interval + Duration::from_millis(50)).await;
+            advance_probes(normal_interval).await;
             let second = orch
                 .cancel_build(&ctx, build_ids[1], CancelReason::StuckDetector, true)
                 .await;
@@ -7418,7 +7425,7 @@ fi
                     .get(config.id.as_str())
                     .is_some()
             );
-            tokio::time::sleep(circuit.recovery_probe_interval() + Duration::from_millis(50)).await;
+            advance_probes(circuit.recovery_probe_interval()).await;
             std::fs::write(root.join("mode"), "confirmed").unwrap();
             let disabled = orch
                 .cancel_build(&ctx, build_ids[0], CancelReason::StuckDetector, true)

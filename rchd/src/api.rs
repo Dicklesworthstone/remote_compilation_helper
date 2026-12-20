@@ -12522,7 +12522,10 @@ mod tests {
         file.write_all(bytes).unwrap();
     }
 
-    #[tokio::test]
+    // This checks the ownership boundary across a real directory scan.
+    // Keep host scheduling and filesystem stalls off the admission clock.
+    // The timeout/permit test below advances it with a scan in flight.
+    #[tokio::test(start_paused = true)]
     async fn shared_lease_directory_does_not_gate_or_reap_another_daemons_jobs() {
         let directory = tempfile::Builder::new()
             .disable_cleanup(true)
@@ -14595,17 +14598,16 @@ mod tests {
         fence
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn restart_admission_scan_timeout_and_cancellation_retain_scan_budget() {
-        for cancel in [false, true] {
+        for (timeout, cancel) in [
+            (Duration::ZERO, false),
+            (Duration::from_secs(3), false),
+            (Duration::from_secs(60), true),
+        ] {
             let scans = Arc::new(tokio::sync::Semaphore::new(1));
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let timeout = if cancel {
-                Duration::from_secs(60)
-            } else {
-                Duration::ZERO
-            };
             let caller = tokio::spawn(run_bounded_client_lease_scan(
                 scans.clone(),
                 timeout,
@@ -14621,10 +14623,16 @@ mod tests {
                 .await
                 .expect("blocking scanner started")
                 .unwrap();
+            if !timeout.is_zero() {
+                tokio::time::advance(timeout - Duration::from_millis(1)).await;
+                assert!(!caller.is_finished(), "scan must keep its full deadline");
+            }
             if cancel {
                 caller.abort();
                 assert!(caller.await.unwrap_err().is_cancelled());
             } else {
+                // Cross the deadline even with the timer wheel's ms rounding.
+                tokio::time::advance(Duration::from_millis(2)).await;
                 let error = caller.await.unwrap().unwrap_err();
                 assert!(error.to_string().contains("quiescence is unknown"));
                 assert!(error.to_string().contains("lease journals among"));
