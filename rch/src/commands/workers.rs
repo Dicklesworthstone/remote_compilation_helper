@@ -2352,32 +2352,25 @@ pub async fn workers_drain(
     .await
     {
         Ok(response) => {
-            let failure = worker_action_failure(&response).or_else(|| {
-                if !allow_pinned {
-                    return None;
+            let receipt = worker_action_receipt(&response, worker_id, "drain").and_then(|value| {
+                if allow_pinned
+                    && (value["new_status"] != "pinned_only" || value["worker_id"] != worker_id)
+                {
+                    return Err(
+                        "Daemon did not confirm pinned-only drain. Check rchd version.".into(),
+                    );
                 }
-                let body = crate::status_types::extract_json_body(&response).unwrap_or(&response);
-                let confirmed =
-                    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
-                        value["new_status"] == "pinned_only" && value["worker_id"] == worker_id
-                    });
-                (!confirmed).then(|| {
-                    "Daemon did not confirm pinned-only drain. Check rchd version.".to_string()
-                })
+                if !allow_pinned && value["new_status"] == "pinned_only" {
+                    return Err(
+                        "Daemon confirmed pinned-only routing instead of a full drain.".into(),
+                    );
+                }
+                Ok(())
             });
-            if let Some(failure) = failure {
+            if let Err(failure) = receipt {
                 failed = true;
                 if ctx.is_json() {
-                    ctx.json(&ApiResponse::ok(
-                        "workers drain",
-                        WorkerActionResponse {
-                            worker_id: worker_id.to_string(),
-                            action: "drain".to_string(),
-                            success: false,
-                            message: Some(failure),
-                            expires_unix_ms: None,
-                        },
-                    ))?;
+                    ctx.json(&worker_action_error(worker_id, action, &failure))?;
                 } else {
                     println!(
                         "{} Failed to drain worker: {}",
@@ -2441,26 +2434,60 @@ pub async fn workers_drain(
     Ok(())
 }
 
-/// The daemon's verdict on a worker state change, from its JSON body: `None` when
-/// it applied the change, otherwise its message. The daemon answers HTTP 200 for
-/// refusals too (`{"status":"error",...}`, e.g. an unknown worker id), so the status
-/// field, not the HTTP line, decides. A body that is not JSON falls back to the old
-/// substring check.
-fn worker_action_failure(response: &str) -> Option<String> {
-    let body = crate::status_types::extract_json_body(response)
-        .unwrap_or(response)
-        .trim();
-    match serde_json::from_str::<serde_json::Value>(body) {
-        Ok(value) if value.get("status").and_then(|s| s.as_str()) == Some("ok") => None,
-        Ok(value) => Some(
-            ["message", "reason", "error"]
-                .iter()
-                .find_map(|key| value.get(*key).and_then(|m| m.as_str()))
-                .map_or_else(|| body.to_owned(), str::to_owned),
-        ),
-        Err(_) if response.contains("error") || response.contains("Error") => Some(body.to_owned()),
-        Err(_) => None,
+/// rchd also answers HTTP 200 for refusals. Require positive confirmation,
+/// including any identity fields supplied by the daemon. A lost reply leaves
+/// the actual state unknown, so never retry the mutation here.
+fn worker_action_receipt(
+    response: &str,
+    worker_id: &str,
+    action: &str,
+) -> Result<serde_json::Value, String> {
+    let body = if response.starts_with("HTTP/") {
+        let status = response.lines().next().unwrap_or_default();
+        if status.split_whitespace().nth(1) != Some("200") {
+            return Err(status.to_owned());
+        }
+        extract_json_body(response).unwrap_or_default()
+    } else {
+        response
     }
+    .trim();
+    if body == "OK" {
+        // Legacy acknowledgement carries no evidence of pinned routing or expiry.
+        return Ok(serde_json::Value::Null);
+    }
+    let value = serde_json::from_str::<serde_json::Value>(body).map_err(|_| {
+        if body.is_empty() || body.starts_with('{') {
+            "Missing or incomplete daemon acknowledgement. Check worker status.".to_string()
+        } else {
+            body.to_owned()
+        }
+    })?;
+    if value["status"] != "ok" {
+        return Err(["message", "reason", "error"]
+            .iter()
+            .find_map(|key| value.get(*key).and_then(|m| m.as_str()))
+            .unwrap_or(body)
+            .to_owned());
+    }
+    if value.get("worker_id").is_some_and(|id| id != worker_id)
+        || value.get("action").is_some_and(|op| op != action)
+    {
+        return Err(format!(
+            "Daemon acknowledgement does not match {action} for worker {worker_id}"
+        ));
+    }
+    Ok(value)
+}
+
+fn worker_action_error(worker_id: &str, action: &str, message: &str) -> ApiResponse<()> {
+    let command = action.strip_suffix("-pinned").unwrap_or(action);
+    ApiResponse::err(
+        format!("workers {command}"),
+        ApiError::new(ErrorCode::WorkerStateError, message)
+            .with_context("worker_id", worker_id)
+            .with_context("action", action),
+    )
 }
 
 fn worker_disable_request(
@@ -2492,14 +2519,13 @@ fn worker_disable_request(
 }
 
 fn worker_disable_response(worker_id: &str, timed: bool, response: &str) -> WorkerActionResponse {
-    let body = extract_json_body(response).unwrap_or(response).trim();
-    let value = serde_json::from_str::<serde_json::Value>(body).ok();
+    let receipt = worker_action_receipt(response, worker_id, "disable");
+    let value = receipt.as_ref().ok();
     let expires_unix_ms = value
-        .as_ref()
         .and_then(|value| value.get("expires_unix_ms"))
         .and_then(serde_json::Value::as_u64)
         .filter(|deadline| *deadline > 0);
-    let failure = worker_action_failure(response).or_else(|| {
+    let failure = receipt.as_ref().err().cloned().or_else(|| {
         (timed && expires_unix_ms.is_none()).then(|| {
             "Daemon did not confirm a durable timed disable. The worker may remain disabled; update the daemon or explicitly enable the worker."
                 .to_string()
@@ -2508,7 +2534,6 @@ fn worker_disable_response(worker_id: &str, timed: bool, response: &str) -> Work
     let success = failure.is_none();
     let message = failure.or_else(|| {
         value
-            .as_ref()
             .and_then(|value| value.get("message"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
@@ -2565,19 +2590,10 @@ pub async fn workers_enable(worker_id: &str, ctx: &OutputContext) -> Result<()> 
     .await
     {
         Ok(response) => {
-            if let Some(failure) = worker_action_failure(&response) {
+            if let Err(failure) = worker_action_receipt(&response, worker_id, "enable") {
                 failed = true;
                 if ctx.is_json() {
-                    ctx.json(&ApiResponse::ok(
-                        "workers enable",
-                        WorkerActionResponse {
-                            worker_id: worker_id.to_string(),
-                            action: "enable".to_string(),
-                            success: false,
-                            message: Some(failure),
-                            expires_unix_ms: None,
-                        },
-                    ))?;
+                    ctx.json(&worker_action_error(worker_id, "enable", &failure))?;
                 } else {
                     println!(
                         "{} Failed to enable worker: {}",
@@ -2695,7 +2711,16 @@ pub async fn workers_disable(
         Ok(response) => {
             let response = worker_disable_response(worker_id, for_secs.is_some(), &response);
             failed = !response.success;
-            if ctx.is_json() {
+            if ctx.is_json() && failed {
+                ctx.json(&worker_action_error(
+                    worker_id,
+                    "disable",
+                    response
+                        .message
+                        .as_deref()
+                        .unwrap_or("unknown daemon error"),
+                ))?;
+            } else if ctx.is_json() {
                 ctx.json(&ApiResponse::ok("workers disable", response))?;
             } else if failed {
                 println!(
@@ -3998,35 +4023,50 @@ mod probe_summary_tests {
 
 #[cfg(test)]
 mod worker_action_failure_tests {
-    use super::worker_action_failure;
+    use super::worker_action_receipt;
 
     #[test]
     fn daemon_status_field_decides_success_and_failure() {
         let ok = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n\
                   {\"status\":\"ok\",\"worker_id\":\"hz4\",\"action\":\"enable\",\
                   \"message\":\"no error\"}";
-        assert_eq!(worker_action_failure(ok), None);
+        assert!(worker_action_receipt(ok, "hz4", "enable").is_ok());
+        assert!(worker_action_receipt(ok, "other", "enable").is_err());
+        assert!(worker_action_receipt(ok, "hz4", "disable").is_err());
 
         let unknown = "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"error\",\"worker_id\":\"nope\",\
                        \"action\":\"enable\",\"message\":\"Worker 'nope' not found\"}";
         assert_eq!(
-            worker_action_failure(unknown).as_deref(),
-            Some("Worker 'nope' not found")
+            worker_action_receipt(unknown, "nope", "enable").unwrap_err(),
+            "Worker 'nope' not found"
         );
 
         let no_message = "{\"status\":\"error\",\"worker_id\":\"x\",\"action\":\"drain\"}";
         assert_eq!(
-            worker_action_failure(no_message).as_deref(),
-            Some(no_message)
+            worker_action_receipt(no_message, "x", "drain").unwrap_err(),
+            no_message
         );
     }
 
     #[test]
-    fn non_json_bodies_keep_the_legacy_substring_check() {
-        assert_eq!(worker_action_failure("OK\n"), None);
+    fn legacy_ok_is_explicit_and_incomplete_replies_never_confirm_a_change() {
+        assert!(worker_action_receipt("OK\n", "x", "enable").is_ok());
         assert_eq!(
-            worker_action_failure("Internal Error: boom").as_deref(),
-            Some("Internal Error: boom")
+            worker_action_receipt("Internal Error: boom", "x", "enable").unwrap_err(),
+            "Internal Error: boom"
         );
+        for reply in [
+            "",
+            "HTTP/1.0 200 OK\r\n\r\n",
+            "HTTP/1.0 503 Unavailable\r\n\r\n{\"status\":\"ok\"}",
+            "{\"status\":\"ok\"",
+            "pending",
+            "null",
+        ] {
+            assert!(
+                worker_action_receipt(reply, "x", "enable").is_err(),
+                "{reply:?}"
+            );
+        }
     }
 }

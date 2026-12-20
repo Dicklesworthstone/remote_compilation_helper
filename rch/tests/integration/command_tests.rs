@@ -6717,11 +6717,105 @@ esac
 }
 
 #[cfg(unix)]
+fn answer_cli_request(
+    listener: &std::os::unix::net::UnixListener,
+    cli: &mut Command,
+    expected: &str,
+    reply: &str,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+
+    let mut child = cli.stdout(std::process::Stdio::piped()).spawn()?;
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(child.try_wait()?.is_none(), "{expected}");
+                assert!(start.elapsed() < Duration::from_secs(10), "{expected}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut request = String::new();
+    BufReader::new(&stream).read_line(&mut request)?;
+    assert_eq!(request, expected);
+    stream.write_all(reply.as_bytes())?;
+    drop(stream);
+    child.wait_with_output()
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_worker_state_changes_require_daemon_confirmation() {
+    let root = rch_common::testing::short_socket_dir();
+    let socket = root.path().join("workers.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let run = |action: &str, reply: &str, success: bool| {
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_rch"));
+        let command = action.strip_suffix("-pinned").unwrap_or(action);
+        cli.env_clear()
+            .env("HOME", root.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .current_dir(root.path())
+            .args(["--no-self-healing", "--json", "workers", command, "fixture"]);
+        if action == "drain-pinned" {
+            cli.arg("--allow-pinned");
+        }
+        let out = answer_cli_request(
+            &listener,
+            &mut cli,
+            &format!("POST /workers/fixture/{action}\n"),
+            reply,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(i32::from(!success)), "{out:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(valid_envelope(&doc, &format!("workers {command}")), "{doc}");
+        assert_eq!(doc["success"], success, "{doc}");
+        if success {
+            assert_eq!(doc["data"]["worker_id"], "fixture");
+            assert_eq!(doc["data"]["action"], command);
+            assert_eq!(doc["data"]["success"], true);
+        } else {
+            assert!(doc["data"].is_null());
+            assert_eq!(doc["error"]["code"], "RCH-E206");
+            assert_eq!(doc["error"]["context"]["worker_id"], "fixture");
+            assert_eq!(doc["error"]["context"]["action"], action);
+        }
+        doc
+    };
+    let pinned = "HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\",\"action\":\"drain\",\
+                  \"worker_id\":\"fixture\",\"new_status\":\"pinned_only\"}\n";
+    let full = r#"{"status":"ok","worker_id":"fixture","new_status":"draining"}"#;
+    run("drain-pinned", pinned, true);
+    run("drain", full, true);
+    run("drain", pinned, false);
+    run("drain-pinned", full, false);
+    run("drain-pinned", "OK\n", false);
+    run("drain", "", false);
+    run("enable", "OK\n", true);
+    run("enable", "{\"status\":\"ok\"", false);
+    for action in ["drain-pinned", "drain", "enable", "disable"] {
+        let refused = run(
+            action,
+            r#"{"status":"error","message":"unknown worker"}"#,
+            false,
+        );
+        assert_eq!(refused["error"]["details"], "unknown worker");
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn cli_envelope_contract_self_test_run_and_preview() {
-    use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::time::{Duration, Instant};
 
     let root = rch_common::testing::short_socket_dir();
     let socket = root.path().join("self-test.sock");
@@ -6758,39 +6852,18 @@ fn cli_envelope_contract_self_test_run_and_preview() {
             std::io::ErrorKind::WouldBlock
         );
 
-        let mut child = cli()
-            .args(flags)
-            .args(["self-test", "--worker", "fixture"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let start = Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(child.try_wait().unwrap().is_none());
-                    assert!(start.elapsed() < Duration::from_secs(10));
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("self-test socket: {e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = String::new();
-        BufReader::new(&stream).read_line(&mut request).unwrap();
-        assert_eq!(request, "POST /self-test/run?worker=fixture&timeout=300\n");
         let reply = serde_json::json!({
             "run":{"id":42,"run_type":"manual","started_at":"a","completed_at":"b",
                 "workers_tested":1,"workers_passed":1,"workers_failed":0,"duration_ms":7},
             "results":[{"run_id":42,"worker_id":"fixture","passed":true}]
         });
-        writeln!(stream, "{reply}").unwrap();
-        drop(stream);
-        let out = child.wait_with_output().unwrap();
+        let out = answer_cli_request(
+            &listener,
+            cli().args(flags).args(["self-test", "--worker", "fixture"]),
+            "POST /self-test/run?worker=fixture&timeout=300\n",
+            &format!("{reply}\n"),
+        )
+        .unwrap();
         assert!(out.status.success());
         let text = String::from_utf8(out.stdout).unwrap();
         let report = if format == "toon" {
