@@ -315,10 +315,11 @@ pub use binary_hash::{
 };
 #[cfg(feature = "full")]
 pub use bypass_record::{
-    AutoRejoinCriteria, BypassBackoff, BypassFailureClass, BypassRecord, BypassRecordStore,
-    BypassState, DisabledMigration, DisabledWorkerSnapshot, MAX_DIAGNOSTIC_CHARS,
-    bypass_record_schema, bypass_record_schema_version, classify_disable_reason,
-    default_bypass_record_path, migrate_disabled_worker, truncate_diagnostic,
+    AutoRejoinCriteria, BypassBackoff, BypassFailureClass, BypassPolicy, BypassRecord,
+    BypassRecordStore, BypassState, DisabledMigration, DisabledWorkerSnapshot,
+    MAX_DIAGNOSTIC_CHARS, bypass_record_schema, bypass_record_schema_version,
+    classify_disable_reason, default_bypass_record_path, migrate_disabled_worker,
+    truncate_diagnostic,
 };
 #[cfg(feature = "full")]
 pub use bypass_recovery::{

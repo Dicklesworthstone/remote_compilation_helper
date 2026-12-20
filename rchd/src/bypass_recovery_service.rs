@@ -41,7 +41,7 @@ use tokio::time::{Instant, interval};
 use tracing::{debug, info, warn};
 
 use rch_common::bypass_record::{
-    BypassBackoff, BypassRecord, BypassRecordStore, BypassRetirementOutcome, BypassState,
+    BypassPolicy, BypassRecord, BypassRecordStore, BypassRetirementOutcome, BypassState,
     classify_disable_reason,
 };
 use rch_common::bypass_recovery::{
@@ -330,7 +330,12 @@ fn recovery_endpoint(config: &WorkerConfig) -> String {
 /// Recovery evidence belongs to an endpoint, not just a reusable worker id.
 /// Legacy records cannot attest their former key/OS and need one fresh start.
 /// Incident history and disk roots remain obligations of the worker record.
-fn rebind_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64) -> bool {
+fn rebind_recovery(
+    record: &mut BypassRecord,
+    config: &WorkerConfig,
+    now_ms: u64,
+    policy: BypassPolicy,
+) -> bool {
     let endpoint = recovery_endpoint(config);
     if record.host == config.host
         && record.user == config.user
@@ -338,11 +343,16 @@ fn rebind_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64
     {
         return false;
     }
-    reset_recovery(record, config, now_ms);
+    reset_recovery(record, config, now_ms, policy);
     true
 }
 
-pub(crate) fn reset_recovery(record: &mut BypassRecord, config: &WorkerConfig, now_ms: u64) {
+pub(crate) fn reset_recovery(
+    record: &mut BypassRecord,
+    config: &WorkerConfig,
+    now_ms: u64,
+    policy: BypassPolicy,
+) {
     record.host.clone_from(&config.host);
     record.user.clone_from(&config.user);
     record
@@ -351,7 +361,7 @@ pub(crate) fn reset_recovery(record: &mut BypassRecord, config: &WorkerConfig, n
     record.state = BypassState::TemporaryBypass;
     record.consecutive_failures = 0;
     record.consecutive_passes = 0;
-    record.backoff = BypassBackoff::initial();
+    record.backoff = policy.initial_backoff;
     record.next_probe_unix_ms = now_ms;
 }
 
@@ -362,6 +372,7 @@ pub(crate) fn recovery_after_timed_disable(
     existing: Option<&BypassRecord>,
     config: &WorkerConfig,
     now_ms: u64,
+    policy: BypassPolicy,
 ) -> BypassRecord {
     let mut record = existing.cloned().unwrap_or_else(|| {
         BypassRecord::new(
@@ -371,6 +382,7 @@ pub(crate) fn recovery_after_timed_disable(
             BypassFailureClass::StaleTelemetry,
             now_ms,
         )
+        .with_policy(policy)
         .with_diagnostic("timed administrative disable requires fresh recovery before rejoin")
     });
     record.host.clone_from(&config.host);
@@ -385,6 +397,7 @@ pub(crate) fn recovery_after_timed_disable(
     record.auto_rejoin.required_consecutive_passes = record
         .auto_rejoin
         .required_consecutive_passes
+        .max(policy.auto_rejoin.required_consecutive_passes)
         .max(rch_common::bypass_record::AutoRejoinCriteria::default().required_consecutive_passes);
     record.auto_rejoin.canary_required = true;
     record
@@ -525,12 +538,12 @@ impl BypassRecoveryConfig {
     /// Build the recovery config from the central remediation config (bd-28xs5).
     ///
     /// The probe-dimension knobs come from `remediation.auto_rejoin` and the
-    /// freshness tolerance from `remediation.telemetry_freshness`; the
-    /// consecutive-pass / canary-required thresholds live in
-    /// [`rch_common::bypass_record::AutoRejoinCriteria`] (also derived from
-    /// `auto_rejoin`) and are applied by the recovery state machine, so they are
-    /// intentionally absent here. The [`Default`] impl mirrors the central
-    /// defaults; the `drift_guard_bypass_recovery_config` test fails on divergence.
+    /// freshness tolerance from `remediation.telemetry_freshness`. The backoff
+    /// and the consecutive-pass / canary-required thresholds are stamped on each
+    /// record from the store's [`BypassPolicy`] (set from the same config at
+    /// startup), so they are absent here. The [`Default`] impl mirrors the
+    /// central defaults; the `drift_guard_bypass_recovery_config` test fails on
+    /// divergence.
     #[must_use]
     pub fn from_remediation(rem: &rch_common::remediation_config::RemediationConfig) -> Self {
         let ar = &rem.auto_rejoin;
@@ -1123,11 +1136,12 @@ fn record_worker_bypass_locked(
     remediation::record_worker_ineligible(class);
     record_worker_bypass_incident(&id, class, &format!("worker_bypass:{}", class.as_str()));
 
+    let policy = store.policy();
     let mut record = if let Some(existing) = store.get(&id) {
         let mut rec = existing.clone();
         rec.failure_class = class;
         rec.reason_code = class.incident_reason_code();
-        if rebind_recovery(&mut rec, config, now_ms) {
+        if rebind_recovery(&mut rec, config, now_ms, policy) {
             rec.last_failure_unix_ms = now_ms;
             rec.consecutive_failures = 1;
             rec = rec.with_diagnostic(diagnostic);
@@ -1136,7 +1150,9 @@ fn record_worker_bypass_locked(
         }
         rec
     } else {
-        BypassRecord::new(id, host, user, class, now_ms).with_diagnostic(diagnostic)
+        BypassRecord::new(id, host, user, class, now_ms)
+            .with_policy(policy)
+            .with_diagnostic(diagnostic)
     };
     record
         .details
@@ -1244,9 +1260,10 @@ async fn record_owned_execution_failure(
     } else {
         requested_class
     };
+    let policy = store.policy();
     let mut record = if let Some(previous) = previous {
         let mut record = previous.clone();
-        let retargeted = rebind_recovery(&mut record, &config, now_ms);
+        let retargeted = rebind_recovery(&mut record, &config, now_ms, policy);
         if retargeted {
             record.last_failure_unix_ms = now_ms;
             record.consecutive_failures = 1;
@@ -1258,7 +1275,9 @@ async fn record_owned_execution_failure(
         record.reason_code = class.incident_reason_code();
         record
     } else {
-        BypassRecord::new(id, &config.host, &config.user, class, now_ms).with_diagnostic(diagnostic)
+        BypassRecord::new(id, &config.host, &config.user, class, now_ms)
+            .with_policy(policy)
+            .with_diagnostic(diagnostic)
     };
     record.local_fallback_allowed = false;
     record
@@ -1507,9 +1526,11 @@ async fn record_worker_disk_bypass_locked(
         already_recorded || incidents.len() < 4096,
         "too many unretired disk incidents"
     );
+    let policy = store.policy();
     let mut record = if let Some(previous) = previous {
         let mut record = previous.clone();
-        let retargeted = config.is_some_and(|config| rebind_recovery(&mut record, config, now_ms));
+        let retargeted =
+            config.is_some_and(|config| rebind_recovery(&mut record, config, now_ms, policy));
         record.failure_class = BypassFailureClass::DiskInodePressure;
         record.reason_code = record.failure_class.incident_reason_code();
         if !already_recorded {
@@ -1530,6 +1551,7 @@ async fn record_worker_disk_bypass_locked(
             BypassFailureClass::DiskInodePressure,
             now_ms,
         )
+        .with_policy(policy)
         .with_diagnostic(diagnostic)
     };
     if let Some(config) = config {
@@ -1744,11 +1766,12 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
         let endpoint = worker.lock_current_endpoint(&snapshot).await?;
         let mut record = store.get(snapshot.config.id.as_str())?.clone();
         let rejected_current = rejected_trial == Some(&record);
-        let retargeted = rebind_recovery(&mut record, &endpoint, now_ms);
+        let policy = store.policy();
+        let retargeted = rebind_recovery(&mut record, &endpoint, now_ms, policy);
         if rejected_current {
             // A -> B -> A has the same stable identity but a new generation.
             // Discard this old trial without erasing a newer incident record.
-            reset_recovery(&mut record, &endpoint, now_ms);
+            reset_recovery(&mut record, &endpoint, now_ms, policy);
         }
         if retargeted || rejected_current {
             // enter_bypass changes only eligibility, preserving admin disable.
@@ -2345,7 +2368,7 @@ impl<P: RecoveryProber + 'static> BypassRecoveryService<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rch_common::bypass_record::AutoRejoinCriteria;
+    use rch_common::bypass_record::{AutoRejoinCriteria, BypassBackoff};
     use rch_common::capability_probe::ProbedFacts;
     use std::collections::VecDeque;
 
@@ -7029,6 +7052,63 @@ mod tests {
         let linux = worker_config("linux-worker");
         assert!(!recovery_telemetry_ok(&linux, false));
         assert!(recovery_telemetry_ok(&linux, true));
+    }
+
+    #[tokio::test]
+    async fn bypass_records_take_the_configured_backoff_and_rejoin_policy() {
+        let policy = BypassPolicy {
+            initial_backoff: BypassBackoff {
+                current_ms: 45_000,
+                attempts: 0,
+                max_ms: 600_000,
+            },
+            auto_rejoin: AutoRejoinCriteria {
+                required_consecutive_passes: 3,
+                canary_required: false,
+            },
+        };
+        let store = store();
+        {
+            let mut guard = store.lock().await;
+            *guard = guard.clone().with_policy(policy);
+        }
+        let pool = pool_with(&["policy-ssh", "policy-disk"]).await;
+        let ssh = pool.get(&WorkerId::new("policy-ssh")).await.unwrap();
+        record_worker_bypass(&store, &ssh, BypassFailureClass::Ssh, "down", T0).await;
+        let disk = pool.get(&WorkerId::new("policy-disk")).await.unwrap();
+        record_worker_disk_bypass(
+            &store,
+            Some(&disk),
+            "policy-disk",
+            "incident-a",
+            &["/build volume/rch".to_string()],
+            "disk full",
+            T0,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+        let guard = store.lock().await;
+        for id in ["policy-ssh", "policy-disk"] {
+            let record = guard.get(id).unwrap();
+            assert_eq!(record.backoff, policy.initial_backoff, "{id}");
+            assert_eq!(record.auto_rejoin, policy.auto_rejoin, "{id}");
+            assert_eq!(record.next_probe_unix_ms, T0 + 45_000, "{id}");
+        }
+
+        // A record re-armed for a new endpoint restarts from the configured backoff.
+        let config = ssh.config.read().await.clone();
+        let mut moved = guard.get("policy-ssh").unwrap().clone();
+        moved.host = "elsewhere".to_string();
+        moved.backoff = moved.backoff.advanced().advanced();
+        assert!(rebind_recovery(&mut moved, &config, T0 + 5, policy));
+        assert_eq!(moved.backoff, policy.initial_backoff);
+
+        // Timed-disable recovery keeps its floor: a full streak and a canary.
+        let timed = recovery_after_timed_disable(None, &config, T0, policy);
+        assert_eq!(timed.backoff, policy.initial_backoff);
+        assert_eq!(timed.auto_rejoin.required_consecutive_passes, 3);
+        assert!(timed.auto_rejoin.canary_required);
     }
 
     #[test]

@@ -1826,10 +1826,12 @@ async fn async_main() -> Result<()> {
     // The durable bypass-record store is shared between the bypass recovery
     // service (which reads/writes records) and the DaemonContext (so
     // `handle_worker_enable` can delete a record on operator re-enable). Create
-    // it here so both hold the same Arc.
-    let bypass_store = Arc::new(Mutex::new(BypassRecordStore::load(
-        default_bypass_record_path(),
-    )));
+    // it here so both hold the same Arc. New and re-armed records take their
+    // backoff and rejoin criteria from `[remediation]`.
+    let bypass_store = Arc::new(Mutex::new(
+        BypassRecordStore::load(default_bypass_record_path())
+            .with_policy((&rch_config.remediation).into()),
+    ));
 
     let context = DaemonContext {
         pool: worker_pool.clone(),

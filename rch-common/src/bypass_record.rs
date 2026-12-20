@@ -277,6 +277,17 @@ impl Default for AutoRejoinCriteria {
     }
 }
 
+/// The backoff and rejoin criteria given to records a store's owner creates or
+/// re-arms. `Default` is the built-in policy; rchd derives the live one from
+/// `[remediation.temporary_bypass]` and `[remediation.auto_rejoin]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BypassPolicy {
+    /// Backoff a new or re-armed record starts from.
+    pub initial_backoff: BypassBackoff,
+    /// Rejoin criteria a new record carries.
+    pub auto_rejoin: AutoRejoinCriteria,
+}
+
 /// A durable record of one temporarily-bypassed worker.
 ///
 /// This is the persisted, status-surfaceable description of a transient
@@ -360,6 +371,18 @@ impl BypassRecord {
             disk_roots: Vec::new(),
             details: BTreeMap::new(),
         }
+    }
+
+    /// Give a just-begun record `policy`'s backoff and rejoin criteria; the
+    /// first probe moves to one initial-backoff window after the failure.
+    #[must_use]
+    pub fn with_policy(mut self, policy: BypassPolicy) -> Self {
+        self.backoff = policy.initial_backoff;
+        self.auto_rejoin = policy.auto_rejoin;
+        self.next_probe_unix_ms = self
+            .first_failure_unix_ms
+            .saturating_add(self.backoff.current_ms);
+        self
     }
 
     /// Set the diagnostic summary (truncated to [`MAX_DIAGNOSTIC_CHARS`]).
@@ -502,6 +525,7 @@ pub fn default_bypass_record_path() -> PathBuf {
 pub struct BypassRecordStore {
     path: PathBuf,
     records: BTreeMap<String, BypassRecord>,
+    policy: BypassPolicy,
 }
 
 /// Whether a staged retirement replaced the durable document. Once published,
@@ -586,7 +610,22 @@ impl BypassRecordStore {
         Self {
             path: path.into(),
             records: BTreeMap::new(),
+            policy: BypassPolicy::default(),
         }
+    }
+
+    /// Use `policy` for the records this store's owner creates or re-arms.
+    /// Records already on disk keep the backoff and criteria they were given.
+    #[must_use]
+    pub fn with_policy(mut self, policy: BypassPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// The policy for new and re-armed records.
+    #[must_use]
+    pub const fn policy(&self) -> BypassPolicy {
+        self.policy
     }
 
     /// Load the store from `path`. A missing or unparseable file yields an empty
@@ -604,7 +643,11 @@ impl BypassRecordStore {
                 records.insert(record.worker_id.clone(), record);
             }
         }
-        Self { path, records }
+        Self {
+            path,
+            records,
+            policy: BypassPolicy::default(),
+        }
     }
 
     /// The store file path.

@@ -1092,6 +1092,16 @@ impl From<&AutoRejoinConfig> for crate::bypass_record::AutoRejoinCriteria {
 }
 
 #[cfg(feature = "full")]
+impl From<&RemediationConfig> for crate::bypass_record::BypassPolicy {
+    fn from(cfg: &RemediationConfig) -> Self {
+        Self {
+            initial_backoff: (&cfg.temporary_bypass).into(),
+            auto_rejoin: (&cfg.auto_rejoin).into(),
+        }
+    }
+}
+
+#[cfg(feature = "full")]
 impl From<&IncidentLedgerPolicy> for IncidentLedgerConfig {
     fn from(cfg: &IncidentLedgerPolicy) -> Self {
         Self {
@@ -1138,7 +1148,7 @@ impl From<&DiskPressureConfig> for crate::disk_pressure_report::PressureThreshol
 #[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;
-    use crate::bypass_record::{AutoRejoinCriteria, BypassBackoff};
+    use crate::bypass_record::{AutoRejoinCriteria, BypassBackoff, BypassPolicy};
     use crate::disk_pressure_report::PressureThresholds;
     use crate::log_retention::LogRetentionPolicy;
 
@@ -1514,6 +1524,35 @@ mod tests {
     fn drift_guard_auto_rejoin_criteria() {
         let from_cfg = AutoRejoinCriteria::from(&AutoRejoinConfig::default());
         assert_eq!(from_cfg, AutoRejoinCriteria::default());
+    }
+
+    #[test]
+    fn bypass_policy_carries_configured_backoff_and_rejoin_criteria() {
+        assert_eq!(
+            BypassPolicy::from(&RemediationConfig::default()),
+            BypassPolicy::default()
+        );
+        let mut cfg = RemediationConfig::default();
+        cfg.temporary_bypass.backoff_initial_secs = 45;
+        cfg.temporary_bypass.backoff_max_secs = 600;
+        cfg.auto_rejoin.required_consecutive_passes = 3;
+        cfg.auto_rejoin.canary_required = false;
+        let policy = BypassPolicy::from(&cfg);
+        assert_eq!(
+            policy.initial_backoff,
+            BypassBackoff {
+                current_ms: 45_000,
+                attempts: 0,
+                max_ms: 600_000
+            }
+        );
+        assert_eq!(
+            policy.auto_rejoin,
+            AutoRejoinCriteria {
+                required_consecutive_passes: 3,
+                canary_required: false
+            }
+        );
     }
 
     #[test]

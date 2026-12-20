@@ -3737,6 +3737,7 @@ impl WorkerPool {
                 bypass.get(&record.worker_id),
                 &config,
                 now_ms,
+                bypass.policy(),
             );
             let failure_class = recovery.failure_class;
             if let Err(error) = bypass.upsert(recovery) {
@@ -3892,6 +3893,7 @@ impl WorkerPool {
                         &mut record,
                         &config,
                         u64::try_from(current_unix_ms()).unwrap_or(0),
+                        store.policy(),
                     );
                     state.enter_bypass(record.failure_class).await;
                     if let Err(error) = store.upsert(record) {
@@ -5030,6 +5032,7 @@ async fn prepare_timed_disable_recovery(
             store.get(worker_id.as_str()),
             endpoint,
             now_ms,
+            store.policy(),
         )
     } else {
         store.get(worker_id.as_str()).cloned().ok_or_else(|| {
