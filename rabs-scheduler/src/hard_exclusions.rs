@@ -19,7 +19,7 @@ pub enum HardExclusion {
     UntrustedHealthEvidence,
     /// Insufficient disk/memory headroom for the envelope.
     InsufficientHeadroom,
-    /// Admin disabled/draining.
+    /// Admin disabled/draining or worker capability probes failed.
     AdminExcluded,
     /// Project-level worker exclusion list.
     ProjectExcluded,
@@ -89,19 +89,23 @@ pub fn check_hard_exclusions(
     context: &ExclusionContext,
 ) -> Result<(), HardExclusion> {
     // R25: stale/contradictory evidence fails CLOSED for remote work.
-    if context.freshness != Freshness::Fresh || context.evidence_contradictory {
+    if context.freshness != Freshness::Fresh
+        || context.evidence_contradictory
+        || snapshot.retrieval_reliability_permille > 1_000
+    {
         return Err(HardExclusion::UntrustedHealthEvidence);
     }
-    if !snapshot
-        .supported_platforms
-        .contains(&context.required_platform)
+    if context.required_platform.trim().is_empty()
+        || !snapshot
+            .supported_platforms
+            .contains(&context.required_platform)
     {
         return Err(HardExclusion::IncompatiblePlatform);
     }
     if snapshot.free_disk_bytes < context.demanded_disk_bytes {
         return Err(HardExclusion::InsufficientHeadroom);
     }
-    if snapshot.admin_intent != AdminIntent::Active {
+    if snapshot.admin_intent != AdminIntent::Active || !snapshot.eligible {
         return Err(HardExclusion::AdminExcluded);
     }
     if context.project_exclusions.contains(&snapshot.identity.0) {
@@ -113,7 +117,7 @@ pub fn check_hard_exclusions(
     if !context
         .required_sandbox_capabilities
         .iter()
-        .all(|c| context.worker_sandbox_capabilities.contains(c))
+        .all(|c| !c.trim().is_empty() && context.worker_sandbox_capabilities.contains(c))
     {
         return Err(HardExclusion::SandboxCapabilityMismatch);
     }
@@ -181,6 +185,39 @@ mod tests {
     #[test]
     fn eligible_candidates_pass_to_scoring() {
         assert_eq!(check_hard_exclusions(&snapshot(), &context()), Ok(()));
+    }
+
+    #[test]
+    fn active_workers_need_positive_capability_and_platform_evidence() {
+        let mut worker = snapshot();
+        worker.eligible = false;
+        assert_eq!(
+            check_hard_exclusions(&worker, &context()),
+            Err(HardExclusion::AdminExcluded)
+        );
+        worker.eligible = true;
+        worker.retrieval_reliability_permille = 1_001;
+        assert_eq!(
+            check_hard_exclusions(&worker, &context()),
+            Err(HardExclusion::UntrustedHealthEvidence)
+        );
+        worker.retrieval_reliability_permille = 1_000;
+        let mut requirements = context();
+        requirements.required_platform = " ".into();
+        worker.supported_platforms.push(" ".into());
+        assert_eq!(
+            check_hard_exclusions(&worker, &requirements),
+            Err(HardExclusion::IncompatiblePlatform)
+        );
+        let mut requirements = context();
+        requirements
+            .required_sandbox_capabilities
+            .push(String::new());
+        requirements.worker_sandbox_capabilities.push(String::new());
+        assert_eq!(
+            check_hard_exclusions(&worker, &requirements),
+            Err(HardExclusion::SandboxCapabilityMismatch)
+        );
     }
 
     #[test]

@@ -88,7 +88,23 @@ pub fn may_share(
             reason: "producer/consumer isolation profiles differ; authority is per-profile",
         };
     }
+    // Two peers can agree on the same impossible proof. WindowsInitial
+    // goes through the matrix above, without inheriting Unix authority.
+    if (producer.profile == IsolationProfile::StrictHermeticLinux
+        && producer.platform != Platform::Linux)
+        || (producer.platform == Platform::Windows
+            && producer.profile != IsolationProfile::WindowsInitial)
+    {
+        return SharingDecision::ExcludedHard {
+            reason: "isolation profile is not qualified for this platform",
+        };
+    }
     // 4. Filesystem semantic class equality (D022 default rule).
+    if producer.filesystem_class.trim().is_empty() || consumer.filesystem_class.trim().is_empty() {
+        return SharingDecision::ExcludedHard {
+            reason: "unknown filesystem semantic class",
+        };
+    }
     if producer.filesystem_class != consumer.filesystem_class {
         return SharingDecision::ExcludedHard {
             reason: "filesystem semantic classes differ",
@@ -96,8 +112,8 @@ pub fn may_share(
     }
     // 5. SDK/ABI class: exact match required; unknown excludes.
     match (&producer.sdk_abi_class, &consumer.sdk_abi_class) {
-        (Some(p), Some(c)) if p == c => SharingDecision::Shareable,
-        (Some(_), Some(_)) => SharingDecision::ExcludedHard {
+        (Some(p), Some(c)) if p == c && !p.trim().is_empty() => SharingDecision::Shareable,
+        (Some(p), Some(c)) if p != c => SharingDecision::ExcludedHard {
             reason: "SDK/ABI classes differ",
         },
         _ => SharingDecision::ExcludedHard {
@@ -131,6 +147,25 @@ mod tests {
             ),
             SharingDecision::Shareable
         );
+    }
+
+    #[test]
+    fn matching_unqualified_proofs_do_not_grant_authority() {
+        let mut mac = linux_strict();
+        mac.platform = Platform::MacOs;
+        let mut windows = linux_strict();
+        windows.platform = Platform::Windows;
+        windows.profile = IsolationProfile::StrictHermeticVm;
+        let mut missing_fs = linux_strict();
+        missing_fs.filesystem_class.clear();
+        let mut missing_sdk = linux_strict();
+        missing_sdk.sdk_abi_class = Some("  ".into());
+        for facts in [mac, windows, missing_fs, missing_sdk] {
+            assert!(matches!(
+                may_share(&facts, &facts, ServingScope::DependencyServing),
+                SharingDecision::ExcludedHard { .. }
+            ));
+        }
     }
 
     #[test]

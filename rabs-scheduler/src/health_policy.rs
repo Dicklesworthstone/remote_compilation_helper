@@ -133,12 +133,16 @@ pub fn evaluate_candidate(
         &mut exclusion,
         &mut score,
         "hard-eligibility",
-        if snapshot.eligible {
-            RuleOutcome::Neutral
-        } else {
+        if !snapshot.eligible {
             RuleOutcome::Exclude {
                 reason: "capability probes failed",
             }
+        } else if snapshot.retrieval_reliability_permille > 1_000 {
+            RuleOutcome::Exclude {
+                reason: "invalid retrieval reliability",
+            }
+        } else {
+            RuleOutcome::Neutral
         },
     );
     push(
@@ -146,9 +150,10 @@ pub fn evaluate_candidate(
         &mut exclusion,
         &mut score,
         "isolation-profile",
-        if snapshot
-            .isolation_profiles
-            .contains(&demands.required_isolation_profile)
+        if !demands.required_isolation_profile.trim().is_empty()
+            && snapshot
+                .isolation_profiles
+                .contains(&demands.required_isolation_profile)
         {
             RuleOutcome::Neutral
         } else {
@@ -162,9 +167,10 @@ pub fn evaluate_candidate(
         &mut exclusion,
         &mut score,
         "platform-class",
-        if snapshot
-            .supported_platforms
-            .contains(&demands.required_platform)
+        if !demands.required_platform.trim().is_empty()
+            && snapshot
+                .supported_platforms
+                .contains(&demands.required_platform)
         {
             RuleOutcome::Neutral
         } else {
@@ -178,8 +184,11 @@ pub fn evaluate_candidate(
         &mut exclusion,
         &mut score,
         "disk-envelope",
-        if snapshot.free_disk_bytes
-            >= demands.envelope.temp_space_bytes + demands.envelope.disk_write_bytes
+        if demands
+            .envelope
+            .temp_space_bytes
+            .checked_add(demands.envelope.disk_write_bytes)
+            .is_some_and(|required| snapshot.free_disk_bytes >= required)
         {
             RuleOutcome::Neutral
         } else {
@@ -373,6 +382,35 @@ mod tests {
             receipt.decision,
             AdmissionDecision::Exclude {
                 rule: "disk-envelope",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn impossible_disk_demand_and_invalid_probe_data_never_score_as_admitted() {
+        let mut worker = snapshot();
+        worker.free_disk_bytes = u64::MAX;
+        let mut demand = demands();
+        demand.envelope.temp_space_bytes = u64::MAX;
+        demand.envelope.disk_write_bytes = 1;
+        assert!(matches!(
+            evaluate_candidate(&worker, Freshness::Fresh, &demand).decision,
+            AdmissionDecision::Exclude {
+                rule: "disk-envelope",
+                ..
+            }
+        ));
+        demand.envelope.disk_write_bytes = 0;
+        assert!(matches!(
+            evaluate_candidate(&worker, Freshness::Fresh, &demand).decision,
+            AdmissionDecision::Admit { .. }
+        ));
+        worker.retrieval_reliability_permille = u16::MAX;
+        assert!(matches!(
+            evaluate_candidate(&worker, Freshness::Fresh, &demand).decision,
+            AdmissionDecision::Exclude {
+                rule: "hard-eligibility",
                 ..
             }
         ));

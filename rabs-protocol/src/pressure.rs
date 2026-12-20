@@ -110,8 +110,10 @@ pub fn judge_freshness(
     if received.connection_epoch != current_connection_epoch {
         return Freshness::StaleByReconnect;
     }
-    let age = now_coordinator_ms.saturating_sub(received.received_at_coordinator_ms);
-    if age > received.snapshot.valid_for_ms {
+    // Both stamps belong to the coordinator. A clock regression does not
+    // prove the snapshot is still inside its validity window.
+    let age = now_coordinator_ms.checked_sub(received.received_at_coordinator_ms);
+    if age.is_none_or(|age| age > received.snapshot.valid_for_ms) {
         return Freshness::StaleByAge;
     }
     Freshness::Fresh
@@ -162,6 +164,8 @@ mod tests {
     #[test]
     fn staleness_is_judged_on_the_coordinator_clock() {
         let r = received(10_000, 1);
+        assert_eq!(judge_freshness(&r, 9_999, 1), Freshness::StaleByAge);
+        assert_eq!(judge_freshness(&r, 10_000, 1), Freshness::Fresh);
         // Inside the window: fresh.
         assert_eq!(judge_freshness(&r, 12_000, 1), Freshness::Fresh);
         // Window edge inclusive; one past: stale.
