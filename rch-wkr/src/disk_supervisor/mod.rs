@@ -165,6 +165,7 @@ mod unix {
         reservation_lock: Duration,
         admission: Duration,
         finalization: Duration,
+        receipt: Duration,
         bootstrap: Duration,
     }
 
@@ -185,6 +186,7 @@ mod unix {
                 reservation_lock: duration(2),
                 admission: duration(5),
                 finalization: duration(2),
+                receipt: duration(300),
                 bootstrap: duration(40),
             })
         }
@@ -1074,13 +1076,34 @@ mod unix {
             .map_err(|error| Failure::unavailable(error.to_string()))?;
         // Syncing the staged file does not make the rename durable. Keep this
         // barrier before complete diagnostics and the successful return to the
-        // guardian; its existing heartbeat fence also bounds stalled I/O here.
+        // guardian. Stalled I/O here is bounded by the guardian's heartbeat
+        // fence, or by persist_finished_receipt's own deadline.
         sync_directory(&directory)?;
         let named = std::fs::metadata(parent)?;
         if named.dev() != identity.dev() || named.ino() != identity.ino() {
             return Err(Failure::unavailable("disk receipt parent changed"));
         }
         Ok(())
+    }
+
+    /// Publish a finished workload's receipt while still reporting progress.
+    /// One small durable write took 84 s on a worker with a saturated disk.
+    /// Done on the supervisor's own thread, that silenced the heartbeat and
+    /// the guardian killed a job that had already succeeded (bd-xwrmh).
+    fn persist_finished_receipt(
+        path: &Path,
+        receipts: &[(String, Option<Value>)],
+        allowance: Duration,
+        heartbeat: &Heartbeat,
+        signals: &SignalState,
+        sync_directory: impl FnOnce(&File) -> io::Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let path = path.to_owned();
+        let receipts = receipts.to_vec();
+        Pending::spawn(allowance, "disk receipt deadline reached", move || {
+            persist_receipt_with_directory_sync(&path, &receipts, sync_directory)
+        })?
+        .wait(heartbeat, signals)
     }
 
     fn failure_receipts(
@@ -1318,9 +1341,13 @@ mod unix {
             }
             let receipts = vec![(format!("{}_DISK_USAGE:", invocation.prefix()), Some(usage))];
             if receipt_owned {
-                persist_receipt(
+                persist_finished_receipt(
                     invocation.receipt.as_ref().expect("owned receipt"),
                     &receipts,
+                    timing.receipt,
+                    heartbeat,
+                    signals,
+                    File::sync_all,
                 )?;
             }
             diagnostic(&diagnostic_receipt(&receipts)?);
@@ -1779,6 +1806,85 @@ mod unix {
             assert_eq!(changed.detail, "disk receipt parent changed");
             assert!(!receipt.exists());
             assert_eq!(std::fs::read(retained.join("receipt")).unwrap(), expected);
+        }
+
+        #[test]
+        fn stalled_finished_receipt_keeps_the_heartbeat_alive() {
+            let fixture = tempfile::tempdir().unwrap().keep();
+            let receipt = fixture.join("receipt");
+            let receipts = vec![(
+                "RCH_TEST_DISK_USAGE:".into(),
+                Some(json!({"complete": true, "exit_code": 0})),
+            )];
+            let (reader, writer) = crate::pipe_cloexec(true).unwrap();
+            // The guardian holds its end open for the supervisor's whole life.
+            let guardian_end = File::from(reader);
+            let mut progress = guardian_end.try_clone().unwrap();
+            let heartbeat = Heartbeat {
+                writer: Arc::new(File::from(writer)),
+                guardian: rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32,
+                group: own_group().unwrap(),
+            };
+            let signals = SignalState::new().unwrap();
+
+            // The directory sync finishes only after the guardian's end of the
+            // pipe has received progress sent while that sync was blocked.
+            persist_finished_receipt(
+                &receipt,
+                &receipts,
+                Duration::from_secs(10),
+                &heartbeat,
+                &signals,
+                move |directory| {
+                    let mut drained = [0; 4096];
+                    while progress.read(&mut drained).is_ok_and(|count| count > 0) {}
+                    let limit = Instant::now() + Duration::from_secs(5);
+                    let mut received = 0;
+                    while received < 3 {
+                        if Instant::now() >= limit {
+                            return Err(io::Error::other("no heartbeat during a stalled sync"));
+                        }
+                        received += progress.read(&mut drained).unwrap_or(0);
+                        thread::sleep(TASK_POLL);
+                    }
+                    directory.sync_all()
+                },
+            )
+            .unwrap();
+            drop(guardian_end);
+            assert_eq!(
+                std::fs::read(&receipt).unwrap(),
+                receipt_text(&receipts).unwrap()
+            );
+        }
+
+        #[test]
+        fn stalled_finished_receipt_is_still_bounded() {
+            let fixture = tempfile::tempdir().unwrap().keep();
+            let heartbeat = Heartbeat {
+                writer: Arc::new(File::options().write(true).open("/dev/null").unwrap()),
+                guardian: rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32,
+                group: own_group().unwrap(),
+            };
+            let (release, released) = mpsc::sync_channel::<()>(1);
+            let failure = persist_finished_receipt(
+                &fixture.join("receipt"),
+                &[(
+                    "RCH_TEST_DISK_USAGE:".into(),
+                    Some(json!({"complete": true, "exit_code": 0})),
+                )],
+                Duration::from_millis(200),
+                &heartbeat,
+                &SignalState::new().unwrap(),
+                move |_| {
+                    // Unblocks when the test drops its end.
+                    let _ = released.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            drop(release);
+            assert_eq!(failure.detail, "disk receipt deadline reached");
         }
 
         #[test]
