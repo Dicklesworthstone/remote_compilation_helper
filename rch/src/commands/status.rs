@@ -2386,6 +2386,13 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                     style.value(&worker.slots_available.to_string())
                 );
                 println!("  {} {:.1}", style.key("Speed score:"), worker.speed_score);
+                if let Some(budget) = &worker.disk_budget {
+                    println!(
+                        "  {} {}",
+                        style.key("Disk budget:"),
+                        style.value(&format_preview_disk_budget(budget))
+                    );
+                }
                 println!(
                     "  {} {}",
                     style.key("Reason:"),
@@ -2560,7 +2567,10 @@ fn no_admissible_rejection_summary(
             "insufficient_slots" | "insufficient_total_slots" => C::InsufficientSlots,
             "circuit_open" | "quarantined" => C::CircuitOpen,
             "telemetry_stale" => C::TelemetryStale,
-            "hard_preflight" | "preflight_blocked" => C::HardPreflight,
+            // The selector only counts disk_headroom when the request
+            // cannot wait for another reservation to retire. A feasible
+            // waiter gets AllWorkersBusy and should still queue.
+            "hard_preflight" | "preflight_blocked" | "disk_headroom" => C::HardPreflight,
             "missing_runtime" => C::MissingRuntime,
             "missing_toolchain" => C::MissingToolchain,
             "missing_rust_target" => C::MissingRustTarget,
@@ -2770,6 +2780,33 @@ fn apply_admit_policy(
     }
 }
 
+/// Describe the daemon's preview without reconstructing the estimate from
+/// local settings. A warm pool still needs verification before execution.
+fn format_preview_disk_budget(budget: &rch_common::BuildDiskBudget) -> String {
+    let amount = |bytes: u64| {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        if bytes.is_multiple_of(GIB) {
+            format!("{} GiB", bytes / GIB)
+        } else {
+            format!("{bytes} bytes")
+        }
+    };
+    let mut growth = amount(budget.max_growth_bytes);
+    if let Some(original) = budget.uncapped_growth_bytes {
+        growth.push_str(&format!(" (capped from {})", amount(original)));
+    }
+    if let Some(warm) = &budget.warm_policy {
+        growth.push_str(&format!(
+            " (requires a verified warm pool, cold retry needs {} growth)",
+            amount(warm.cold_growth_bytes)
+        ));
+    }
+    format!(
+        "growth {growth}, protected floor {}",
+        amount(budget.min_free_bytes)
+    )
+}
+
 pub async fn admit(
     command: &str,
     job: bool,
@@ -2968,6 +3005,36 @@ pub async fn admit(
                 style.key("Worker:"),
                 style.value(worker.id.as_str())
             );
+            if let Some(budget) = &worker.disk_budget {
+                println!(
+                    "{} {}",
+                    style.key("Disk budget:"),
+                    style.value(&format_preview_disk_budget(budget))
+                );
+            }
+        } else if let Some(diagnostics) = &selection.diagnostics {
+            for worker in &diagnostics.workers {
+                if worker.final_decision == rch_common::WorkerSelectionDiagnosticDecision::Deny
+                    && let Some(code) = worker.reason_codes.iter().find(|code| {
+                        matches!(
+                            code.as_str(),
+                            "disk_headroom_insufficient"
+                                | "disk_headroom_reserved"
+                                | "disk_headroom_awaiting_probe"
+                                | "disk_headroom_stale"
+                                | "disk_headroom_unknown"
+                        )
+                    })
+                {
+                    println!(
+                        "{} {} [{}] {}",
+                        style.key("Disk:"),
+                        worker.worker_id.as_str().escape_debug(),
+                        code,
+                        worker.final_reason.escape_debug()
+                    );
+                }
+            }
         }
     }
     if let Some(error) = observation_error.as_deref() {
@@ -7158,6 +7225,8 @@ output_flag = "--output"
         }
         for structural in [
             "hard_preflight=1",
+            "disk_headroom=1",
+            "disk_headroom=11",
             "missing_runtime=2",
             "active_project_exclusion=1",
             "critical_pressure=1,missing_toolchain=2",
@@ -7179,6 +7248,9 @@ output_flag = "--output"
             "critical_pressure",
             "critical_pressure=0",
             "critical_pressure=not-a-number",
+            "disk_headroom=0",
+            "disk_headroom=1000001",
+            "disk_headroom=1,future_reason=2",
             "future_reason=1",
             "critical_pressure=1,future_reason=1",
         ] {
@@ -7278,6 +7350,50 @@ output_flag = "--output"
                 "tool:clang",
                 "native-tool:cc",
             ]
+        );
+    }
+
+    #[test]
+    fn preview_disk_budget_separates_warm_growth_cold_retry_and_floor() {
+        use rch_common::{BuildDiskBudget, BuildDiskPool, BuildDiskWarmPolicy};
+
+        const GIB: u64 = BuildDiskBudget::GIB;
+        let mut pools = [None; 8];
+        pools[0] = Some(BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 90 * GIB,
+        });
+        let budget = BuildDiskBudget {
+            max_growth_bytes: 4 * GIB,
+            min_free_bytes: 10 * GIB,
+            uncapped_growth_bytes: None,
+            warm_policy: Some(BuildDiskWarmPolicy {
+                cold_growth_bytes: 30 * GIB,
+                pools,
+            }),
+        };
+        let warm = format_preview_disk_budget(&budget.with_growth_cap(12 * GIB));
+        assert!(warm.contains("growth 4 GiB"), "{warm}");
+        assert!(warm.contains("verified warm pool"), "{warm}");
+        assert!(warm.contains("cold retry needs 12 GiB"), "{warm}");
+        assert!(warm.contains("protected floor 10 GiB"), "{warm}");
+        assert!(!warm.contains("30 GiB") && !warm.contains("90 GiB"));
+
+        // A cap below the warm estimate removes the pool condition entirely.
+        let capped = format_preview_disk_budget(&budget.with_growth_cap(3 * GIB));
+        assert!(capped.contains("growth 3 GiB"), "{capped}");
+        assert!(capped.contains("from 4 GiB"), "{capped}");
+        assert!(!capped.contains("warm") && !capped.contains("retry"));
+        let fractional = BuildDiskBudget {
+            max_growth_bytes: GIB - 1,
+            min_free_bytes: 0,
+            warm_policy: None,
+            ..budget
+        };
+        assert_eq!(
+            format_preview_disk_budget(&fractional),
+            "growth 1073741823 bytes, protected floor 0 GiB"
         );
     }
 
