@@ -797,11 +797,15 @@ rch footprints show|forget <PROJECT> [--command COMMAND]
 rch gc [--root DIR]... [--workers <id>...]      # PREVIEW stale rch runtime dirs
 rch gc --apply [--root DIR]...                  # ...and actually collect them
 rch cache warm|status [--workers <id>...]       # remote source/target caches
-rch cache clean [--older 24h] [--execute]       # prune stale local staging trees (dry-run by default)
+rch cache clean [--older 24h] [--base DIR]... [--execute]  # preview local staging cleanup by default
 rch rabs gc plan|run|history [--cas-root DIR] [--mode normal|emergency]
 rch rabs worker|doctor|inventory
 rch rabs worker reconcile <WORKER>
 ```
+
+`rch cache clean` always includes `transfer.remote_base`. Each `--base` adds
+another directory. If configuration loading fails, both the preview and
+`--execute` stop before scanning any directory.
 
 `rch status --json` reports test command outcomes under `data.daemon.test_stats`.
 Check `scope` for the reporting window. When failures are present, new daemons
@@ -3473,6 +3477,9 @@ syncing files or starting a build. A successful inspection can still report
 priority and cgroup placement. Missing or malformed policy evidence fails the
 inspection.
 
+Run the inspection from the project you intend to build. Like `rch admit`, it
+detects scratch projects outside the canonical root automatically and respects
+an explicit `RCH_CANONICAL_PROJECT_ROOT`.
 Compare `mirror_root` with `staging_base` and inspect `source_topology` for the
 worker's physical namespace check. Ordinary builds under the canonical root
 still share that mirror. A worker's `remote_base` applies to isolated and

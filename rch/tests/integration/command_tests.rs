@@ -58,6 +58,76 @@ fn unsupported_artifact_verification_is_rejected_before_execution_and_can_be_dis
 
 #[cfg(unix)]
 #[test]
+fn cache_clean_requires_valid_configuration_before_scanning_any_base() {
+    let temp = tempfile::Builder::new()
+        .prefix("rch-clean-")
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.file_name().unwrap();
+    let configured = home.join("configured");
+    let extra = home.join("extra");
+    let config = home.join("config.toml");
+    let tree = |base: &std::path::Path| base.join(project).join("tree");
+    for base in [&configured, &extra] {
+        std::fs::create_dir_all(tree(base)).unwrap();
+        std::fs::write(tree(base).join("sentinel"), b"retained").unwrap();
+    }
+    let run = |contents: &str, success: bool| {
+        std::fs::write(&config, contents).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CONFIG_DIR", &home)
+            .env("RCH_DISABLE_CONFIG_CACHE", "1")
+            .current_dir(&home)
+            .args(["--no-self-healing", "--json", "cache", "clean", "--project"])
+            .arg(project)
+            .arg("--base")
+            .arg(&extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+        let doc = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(valid_envelope(&doc, "cache clean"), "{doc}");
+        assert_eq!(doc["success"], success);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), contents);
+        doc
+    };
+    let valid = format!("[transfer]\nremote_base = {configured:?}\n");
+    let plan = run(&valid, true);
+    assert_eq!(plan["data"]["total_bytes"], 16);
+    let entries = plan["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    for base in [&configured, &extra] {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["path"] == tree(base).to_str().unwrap())
+        );
+    }
+    let rejected = run(&format!("{valid}verify_artifacts = true\n"), false);
+    assert_eq!(rejected["error"]["code"], "RCH-E004");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("transfer.verify_artifacts")
+    );
+    let malformed = run("[transfer\n", false);
+    assert_eq!(malformed["error"]["code"], "RCH-E003");
+    for base in [&configured, &extra] {
+        assert_eq!(
+            std::fs::read(tree(base).join("sentinel")).unwrap(),
+            b"retained"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
     use std::os::unix::net::UnixListener;
 
@@ -2278,6 +2348,107 @@ fn advise_counts_literal_test_requests_and_never_prices_a_share_as_time_saved() 
     }
     assert!(!root.join("Cargo.lock").try_exists()?);
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workers_policy_uses_the_current_project_for_both_mirror_and_probe() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let canonical = home.join("projects");
+    let scratch = home.join("scratch");
+    let nested = scratch.join("app/src");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&canonical).unwrap();
+    std::fs::write(scratch.join("app/Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[transfer]\nremote_base = '/data/shared'\n[path_topology]\ncanonical_root = {canonical:?}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("workers.toml"),
+        "[[workers]]\nid='w'\nhost='fixture.invalid'\nuser='fixture'\nidentity_file='missing'\n\
+         enabled=false\nremote_base='/data/staging'\n",
+    )
+    .unwrap();
+    // A compatible reply requires the actual SSH check to request the
+    // worker's staging base for both roots. Never execute the payload.
+    let ssh = home.join("ssh");
+    std::fs::write(
+        &ssh,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    -G) printf 'hostname none\nforkafterauthentication no\n'; exit 0 ;;
+    -E) [ "$3" = -S ] && [ "$5" = -M ] || exit 91
+        : > "$4"; exec sleep 15 ;;
+esac
+case " $* " in *" -O check "*) exit 0 ;; esac
+request="$* $(cat)"
+case "$request" in
+    *"RCH_WORKER_POLICY_V1 absent"*) echo 'RCH_WORKER_POLICY_V1 absent' ;;
+    *"rch-source-topology check /data/staging /data/staging --report-json"*)
+        echo 'RCH_SOURCE_TOPOLOGY_CHECK_V1 {"canonical":"/data/staging","alias":"/data/staging","canonical_physical":"/data/staging","alias_physical":"/data/staging","outcome":"compatible"}' ;;
+    *) exit 92 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths([
+        home.as_path(),
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+    ])
+    .unwrap();
+    let inspect = |cwd: &std::path::Path, root: Option<&std::path::Path>, json: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("RCH_CONFIG_DIR", &home)
+            .env("PATH", &path)
+            .current_dir(cwd)
+            .args(["--no-self-healing", "workers", "policy", "w"]);
+        if let Some(root) = root {
+            command.env("RCH_CANONICAL_PROJECT_ROOT", root);
+        }
+        if json {
+            command.arg("--json");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report = |cwd: &std::path::Path, root: Option<&std::path::Path>| {
+        let doc = serde_json::from_str(&inspect(cwd, root, true)).unwrap();
+        assert!(valid_envelope(&doc, "workers policy"), "{doc}");
+        doc["data"].clone()
+    };
+    let automatic = report(&nested, None);
+    assert_eq!(automatic["ordinary_placement"], "off_root");
+    assert_eq!(automatic["source_topology"]["outcome"], "compatible");
+    let mirror = automatic["mirror_root"].as_str().unwrap();
+    assert!(mirror.starts_with("/data/staging/offroot/"));
+    assert_eq!(automatic, report(&nested, Some(&scratch)));
+    assert!(inspect(&nested, None, false).contains(mirror));
+
+    for data in [report(&canonical, None), report(&nested, Some(&canonical))] {
+        assert_eq!(data["ordinary_placement"], "canonical_mirror");
+        assert_eq!(data["mirror_root"], canonical.to_str().unwrap());
+        assert_eq!(
+            data["source_topology"]["topology"]["canonical_root"],
+            data["mirror_root"]
+        );
+    }
 }
 
 // =============================================================================

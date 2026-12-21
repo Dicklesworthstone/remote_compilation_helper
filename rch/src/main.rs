@@ -5402,7 +5402,9 @@ async fn handle_cache_clean(
     let min_age = cache_gc::parse_human_duration(&older)
         .map_err(|e| anyhow::anyhow!("invalid --older value: {e}"))?;
 
-    let config = crate::config::load_config().unwrap_or_default();
+    // --base is additive. A failed config load must never redirect either
+    // the preview or execution to the default staging directory.
+    let config = crate::config::load_config()?;
     let mut bases = vec![PathBuf::from(&config.transfer.remote_base)];
     for base in extra_bases {
         if !bases.contains(&base) {

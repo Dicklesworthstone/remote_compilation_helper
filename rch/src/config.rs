@@ -2845,8 +2845,8 @@ fn derived_scratch_alias_root(
 /// Give a build outside the canonical root the off-root topology that
 /// `RCH_CANONICAL_PROJECT_ROOT=<parent of its project>` would give it, so it
 /// is mirrored under `<remote_base>/offroot/<hash>` (bd-5edh1) instead of
-/// compiling on the dispatcher (bd-raobv's local fallback). Only the build
-/// decisions call this (`rch exec`, `rch diagnose`, `rch admit`), with the
+/// compiling on the dispatcher (bd-raobv's local fallback). Build decisions
+/// and previews (`exec`, `diagnose`, `admit`, `workers policy`) pass the
 /// directory the build runs in. An explicit `RCH_CANONICAL_PROJECT_ROOT`
 /// stays authoritative, even when the build is outside it.
 pub(crate) fn adopt_automatic_off_root(config: &mut RchConfig, cwd: &Path) {

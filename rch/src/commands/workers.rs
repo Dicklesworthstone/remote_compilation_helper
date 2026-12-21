@@ -1493,7 +1493,12 @@ pub async fn workers_policy(id: &str, ctx: &OutputContext) -> Result<()> {
         )
         .into());
     }
-    let config = crate::config::load_config()?;
+    let mut config = crate::config::load_config()?;
+    // Resolve the current project before deriving either the SSH probe's
+    // namespace or the mirror path, just as exec and admit do.
+    if let Ok(cwd) = std::env::current_dir() {
+        crate::config::adopt_automatic_off_root(&mut config, &cwd);
+    }
     let requested = source_topology_probe::requested_topology(&config);
     let roots = source_topology_probe::for_worker(&requested, &worker);
     let policy = config.path_topology.to_policy();
