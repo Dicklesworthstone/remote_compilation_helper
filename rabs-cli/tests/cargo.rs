@@ -23,17 +23,9 @@ fn private_directory(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn new_file(path: &Path, bytes: &[u8], mode: u32) {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .unwrap();
-    file.write_all(bytes).unwrap();
-    file.set_permissions(fs::Permissions::from_mode(mode))
-        .unwrap();
-}
+#[path = "support/new_file.rs"]
+mod fixture_file;
+use fixture_file::new_file;
 
 fn rewrite_json(path: &Path, change: impl FnOnce(&mut Value)) {
     let mut value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
