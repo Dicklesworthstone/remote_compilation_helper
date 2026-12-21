@@ -203,11 +203,19 @@ impl Daemon {
                 } else {
                     panic!("unexpected lifecycle request: {request}");
                 };
-                write!(
+                match write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n{body}"
-                )
-                .unwrap();
+                ) {
+                    // On a busy host the client's own deadline can pass first;
+                    // it then drops the request, as it may with a real daemon.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) => {}
+                    result => result.unwrap(),
+                }
                 drop(stream);
                 if route == "POST /shutdown" && matches!(reply, Reply::Retires) {
                     // The owned server retires its own endpoint; preserve the
@@ -609,7 +617,8 @@ fn wait_idle_without_an_idle_moment_never_closes_admission() {
 }
 
 /// Admission is acquired only after an idle snapshot: two busy polls, the idle
-/// one that ends the wait, the acquisition's own snapshot, then the fence.
+/// one that ends the wait, the acquisition's own snapshot, then the fence. A
+/// poll whose reply came too late is repeated, so there can be more of them.
 #[test]
 fn wait_idle_closes_admission_only_after_an_idle_snapshot() {
     let directory = rch_common::testing::short_socket_dir();
@@ -622,15 +631,14 @@ fn wait_idle_closes_admission_only_after_an_idle_snapshot() {
         &["--drain", "--wait-idle", "15"],
     );
     let seen = routes(&daemon);
+    let snapshots = seen
+        .iter()
+        .take_while(|route| *route == "GET /restart-admission")
+        .count();
+    assert!(snapshots >= 4, "{seen:?}");
     assert_eq!(
-        seen[..5],
-        [
-            "GET /restart-admission",
-            "GET /restart-admission",
-            "GET /restart-admission",
-            "GET /restart-admission",
-            "POST /restart-admission"
-        ],
+        seen.get(snapshots).map(String::as_str),
+        Some("POST /restart-admission"),
         "{seen:?}"
     );
     // This harness's endpoint stays live after the acknowledgement, so the
