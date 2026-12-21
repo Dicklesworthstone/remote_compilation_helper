@@ -1152,7 +1152,7 @@ mod bounded_verifier_tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match tokio::fs::read_to_string(&stat_path).await {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) if crate::local_builds::process_gone(&error) => break,
                     Err(error) => panic!("cannot inspect owned test child: {error}"),
                     Ok(stat) => {
                         let (_, fields) = stat.rsplit_once(") ").unwrap();

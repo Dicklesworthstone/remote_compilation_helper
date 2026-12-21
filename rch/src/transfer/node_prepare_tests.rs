@@ -132,7 +132,7 @@ fn dependency_preparation_shell_protocol() {
 #[cfg(unix)]
 mod shell_protocol_tests {
     use std::collections::BTreeMap;
-    use std::fs::{self, Permissions};
+    use std::fs;
     use std::io::{Read, Write};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -212,8 +212,7 @@ exec compiler "$@"
     }
 
     fn write_executable(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, Permissions::from_mode(0o700)).unwrap();
+        rch_common::testing::write_program(path, body, 0o700);
     }
 
     fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1016,8 +1015,6 @@ fn check_generated_wrapper(
     argument: &str,
     preparation_status: &str,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path().join("project with ' quotes");
     let tools = fixture.path().join("worker-tools");
@@ -1025,10 +1022,8 @@ fn check_generated_wrapper(
     std::fs::create_dir_all(&local).unwrap();
     std::fs::create_dir_all(&tools).unwrap();
     std::fs::write(project.join("package.json"), "{}").unwrap();
-    let write_tool = |path: &Path, source: &str| {
-        std::fs::write(path, source).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    };
+    let write_tool =
+        |path: &Path, source: &str| rch_common::testing::write_program(path, source, 0o700);
     write_tool(
         &tools.join("rch-wkr"),
         "#!/bin/sh\nset -eu\n\
@@ -1081,8 +1076,6 @@ fn check_generated_wrapper(
 #[cfg(unix)]
 #[test]
 fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools() {
-    use std::os::unix::fs::PermissionsExt;
-
     let _guard = rch_common::test_guard!();
     for kind in [CompilationKind::Tsc, CompilationKind::BunTest] {
         for (member_tool, preparation_status) in [(false, "0"), (true, "0"), (false, "2")] {
@@ -1099,10 +1092,8 @@ fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools()
             for path in [&tools, &root_bin, &member_bin] {
                 std::fs::create_dir_all(path).unwrap();
             }
-            let write_tool = |path: &Path, source: &str| {
-                std::fs::write(path, source).unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            };
+            let write_tool =
+                |path: &Path, source: &str| rch_common::testing::write_program(path, source, 0o700);
             write_tool(
                 &tools.join("rch-wkr"),
                 "#!/bin/sh\nset -eu\n\
@@ -1186,8 +1177,6 @@ fn rust_generated_workspace_wrapper_preserves_member_context_and_hoisted_tools()
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn large_prepared_commands_preserve_environment_stdio_and_once_only_execution() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let _guard = rch_common::test_guard!();
     for (kind, program, argument, runtime) in [
         (CompilationKind::Tsc, "tsc", "--noEmit", "node"),
@@ -1207,10 +1196,8 @@ fn large_prepared_commands_preserve_environment_stdio_and_once_only_execution() 
                 std::fs::create_dir_all(path).unwrap();
             }
             std::fs::write(project.join("package.json"), "{}").unwrap();
-            let write_tool = |path: &Path, source: &str| {
-                std::fs::write(path, source).unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            };
+            let write_tool =
+                |path: &Path, source: &str| rch_common::testing::write_program(path, source, 0o700);
             write_tool(
                 &tools.join("rch-wkr"),
                 "#!/bin/sh\nset -eu\n\

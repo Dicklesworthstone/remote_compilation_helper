@@ -302,7 +302,7 @@ fn read_comm(proc_dir: &Path) -> io::Result<Option<String>> {
 /// dispatcher that aborted the whole scan ("Local build detection
 /// unavailable: No such process (os error 3)").
 #[cfg(any(target_os = "linux", test))]
-fn process_gone(error: &io::Error) -> bool {
+pub(crate) fn process_gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error())
 }
