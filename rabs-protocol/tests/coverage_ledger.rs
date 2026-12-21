@@ -548,12 +548,12 @@ fn scan_target_tree_lexical(target: &CargoTargetSpec) -> (usize, BTreeSet<String
     let root_file = PathBuf::from(&target.src_path);
     let mut visited = BTreeSet::new();
     let mut files = Vec::new();
-    collect_recursive_mod_files(&root_file, &mut visited, &mut files);
+    collect_recursive_mod_files(&root_file, "", None, &mut visited, &mut files);
 
     let mut test_count = 0usize;
     let mut markers = BTreeSet::new();
-    for file in files {
-        let Ok(text) = std::fs::read_to_string(&file) else {
+    for module in &files {
+        let Ok(text) = std::fs::read_to_string(&module.file) else {
             continue;
         };
         let real_tests = count_real_test_attributes_lexical(&text);
@@ -562,20 +562,105 @@ fn scan_target_tree_lexical(target: &CargoTargetSpec) -> (usize, BTreeSet<String
         }
         test_count += real_tests;
         markers.extend(markers_in(&text));
+        if let Some(tested) = module_under_test(&files, module)
+            && let Ok(text) = std::fs::read_to_string(&tested.file)
+        {
+            markers.extend(markers_in(&text));
+        }
     }
     (test_count, markers)
 }
 
+/// A module file and the index of the module that declares it (`None` for the target root).
+struct ModuleFile {
+    file: PathBuf,
+    name: String,
+    declared_in: Option<usize>,
+}
+
+/// The module whose tests live in `module`, by the rule `resolve_owning_source_files` applies to
+/// compiled tests: a `tests` or `*_tests` module, or one inside `tests`, tests the module that
+/// declares it. The target root is never credited this way.
+fn module_under_test<'a>(files: &'a [ModuleFile], module: &ModuleFile) -> Option<&'a ModuleFile> {
+    let mut tested = &files[module.declared_in?];
+    if tested.name == "tests" {
+        tested = &files[tested.declared_in?];
+    } else if module.name != "tests" && !module.name.ends_with("_tests") {
+        return None;
+    }
+    tested.declared_in.map(|_| tested)
+}
+
+/// `#[test]` attributes in each crate's target trees.
+fn scan_crate_sources(targets: &[CargoTargetSpec]) -> BTreeMap<String, usize> {
+    let mut scans = BTreeMap::new();
+    for target in targets {
+        *scans.entry(target.crate_name.clone()).or_insert(0) += scan_target_tree_lexical(target).0;
+    }
+    scans
+}
+
+fn render_source_floor(scans: &BTreeMap<String, usize>) -> String {
+    let mut out = String::from(
+        "\n## Source floor\n\n\
+         `#[test]` attributes in each crate's target trees. Tests that macros generate are not\n\
+         counted, so these can be lower than the compiled counts. A run that does not build\n\
+         every suite of a crate checks this floor instead of the compiled one.\n\n\
+         | Crate | Tests in source |\n|---|---|\n",
+    );
+    for (crate_name, tests) in scans {
+        out.push_str(&format!("| {crate_name} | {tests} |\n"));
+    }
+    out
+}
+
+/// The two-column rows of the ledger; `parse_committed_floor` skips them.
+fn parse_source_floor(markdown: &str) -> BTreeMap<String, usize> {
+    markdown
+        .lines()
+        .filter(|line| line.starts_with("| "))
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            match cells.as_slice() {
+                [name, tests] => Some(((*name).to_owned(), tests.parse().ok()?)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn check_source_floor(
+    crate_name: &str,
+    min_tests: usize,
+    scans: &BTreeMap<String, usize>,
+) -> Result<(), String> {
+    let found = scans.get(crate_name).copied().unwrap_or(0);
+    if found < min_tests {
+        return Err(format!(
+            "{crate_name} lost coverage: the ledger claims {min_tests} tests in its source, \
+             which now has {found}"
+        ));
+    }
+    Ok(())
+}
+
 fn collect_recursive_mod_files(
     file: &Path,
+    name: &str,
+    declared_in: Option<usize>,
     visited: &mut BTreeSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
+    out: &mut Vec<ModuleFile>,
 ) {
     let canon = canonical_or_raw(file);
     if !visited.insert(canon) || !file.is_file() {
         return;
     }
-    out.push(file.to_path_buf());
+    let index = out.len();
+    out.push(ModuleFile {
+        file: file.to_path_buf(),
+        name: name.to_owned(),
+        declared_in,
+    });
     let Ok(text) = std::fs::read_to_string(file) else {
         return;
     };
@@ -588,17 +673,20 @@ fn collect_recursive_mod_files(
         .map(|s| dir.join(s));
 
     for mod_name in extract_external_mod_decls(&text) {
-        let mut candidates = vec![
-            dir.join(format!("{mod_name}.rs")),
-            dir.join(&mod_name).join("mod.rs"),
-        ];
+        // A target root's modules sit beside it, another file's in the directory named after it.
+        // The other place covers `#[path]` modules.
+        let mut bases = vec![dir];
         if let Some(sd) = &stem_dir {
-            candidates.push(sd.join(format!("{mod_name}.rs")));
-            candidates.push(sd.join(&mod_name).join("mod.rs"));
+            bases.insert(if declared_in.is_some() { 0 } else { 1 }, sd);
         }
-        for cand in candidates {
+        for cand in bases.iter().flat_map(|base| {
+            [
+                base.join(format!("{mod_name}.rs")),
+                base.join(&mod_name).join("mod.rs"),
+            ]
+        }) {
             if cand.is_file() {
-                collect_recursive_mod_files(&cand, visited, out);
+                collect_recursive_mod_files(&cand, &mod_name, Some(index), visited, out);
                 break;
             }
         }
@@ -1313,6 +1401,11 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
         .map(|c| (c.crate_name.as_str(), c))
         .collect();
 
+    // Test attributes in the source, per crate. Unlike the compiled counts, these depend on
+    // nothing but the code.
+    let source_floor = parse_source_floor(&committed);
+    let source_scans = scan_crate_sources(&expected_targets);
+
     // When explicit workspace artifacts are provided (or RABS_COVERAGE_COMPILE_ALL=1),
     // verify the full compiled ledger directly against the committed floor and allow explicit regeneration.
     let full_compiled = std::env::var_os("RABS_COVERAGE_ARTIFACTS_JSON").is_some()
@@ -1342,7 +1435,16 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
                 panic!("refusing to regenerate weakened floor: {violation}");
             }
         }
-        let rendered = render_ledger_markdown(&compiled_report);
+        for (crate_name, min_tests) in &source_floor {
+            if let Err(violation) = check_source_floor(crate_name, *min_tests, &source_scans) {
+                panic!("refusing to regenerate weakened floor: {violation}");
+            }
+        }
+        let rendered = format!(
+            "{}{}",
+            render_ledger_markdown(&compiled_report),
+            render_source_floor(&source_scans)
+        );
         std::fs::write(&path, &rendered).expect("write ledger");
         if std::env::var_os("RABS_COVERAGE_PRINT_LEDGER").is_some() {
             println!("---BEGIN_RABS_COVERAGE_LEDGER---\n{rendered}---END_RABS_COVERAGE_LEDGER---");
@@ -1364,15 +1466,29 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
     // - In a full `--all-features` compiled run (`RABS_COVERAGE_COMPILE_ALL=1` or
     //   `RABS_COVERAGE_ARTIFACTS_JSON`), verify EVERY crate strictly against compiled
     //   `--list` counts and compiled-file markers with zero lexical fallback.
-    // - In a default-feature or single-crate `-p rabs-protocol` run, experimental
-    //   feature-gated modules (`#[cfg(feature = "experimental-...")]`) are intentionally
-    //   absent from default-feature test binaries and sibling crates may be unbuilt; keep
-    //   suites honestly `Unbuilt` in `compiled_report` (so release proof is `Partial`, never
-    //   `Verified`), and check each target's max(compiled, recursive-tree) count + union of
-    //   markers against the full `--all-features` floor so deleting ANY test (default or
-    //   experimental) still trips the gate immediately.
+    // - In a default-feature run, experimental feature-gated modules
+    //   (`#[cfg(feature = "experimental-...")]`) are intentionally absent from the test
+    //   binaries. A crate whose suites are all built is checked with each target's
+    //   max(compiled, recursive-tree) count + union of markers against the full
+    //   `--all-features` floor.
+    // - A crate with an unbuilt suite (a run of only some crates) stays `Unbuilt` in
+    //   `compiled_report`, so release proof is `Partial`, never `Verified`. Its compiled
+    //   floor includes tests that macros generate, which no source scan can count, so it is
+    //   held to its source floor and to every marker instead.
+    // - Every crate is held to its source floor in every mode, so deleting any `#[test]`
+    //   trips the gate no matter what the target dir holds.
     let all_features_compiled = full_compiled && compiled_report.features == "all-features";
     for row in &floor {
+        let min_source_tests = *source_floor.get(&row.crate_name).unwrap_or_else(|| {
+            panic!(
+                "{LEDGER_PATH} has no source floor for {}; regenerate it",
+                row.crate_name
+            )
+        });
+        if let Err(violation) = check_source_floor(&row.crate_name, min_source_tests, &source_scans)
+        {
+            panic!("source floor violation: {violation}");
+        }
         let compiled_crate = compiled_by_crate
             .get(row.crate_name.as_str())
             .unwrap_or_else(|| {
@@ -1398,16 +1514,25 @@ fn the_ledger_never_overstates_coverage_and_coverage_never_disappears() {
         } else {
             let mut crate_tests = 0usize;
             let mut crate_markers = BTreeSet::new();
+            let mut unbuilt = 0usize;
             for suite in &compiled_crate.suites {
                 let (lex_tests, lex_markers) = scan_target_tree_lexical(&suite.target);
+                crate_markers.extend(lex_markers);
                 if suite.build_status == SuiteBuildStatus::Built {
                     crate_tests += suite.counts.discovered.max(lex_tests);
                     crate_markers.extend(suite.markers.iter().cloned());
-                    crate_markers.extend(lex_markers);
                 } else {
-                    crate_tests += lex_tests;
-                    crate_markers.extend(lex_markers);
+                    unbuilt += 1;
                 }
+            }
+            if unbuilt > 0 {
+                // The source floor above already covers the count.
+                crate_tests = row.min_tests;
+                println!(
+                    "{}: compiled floor not checked, {unbuilt} of {} suites unbuilt",
+                    row.crate_name,
+                    compiled_crate.suites.len()
+                );
             }
             if let Err(violation) = check_crate_floor(row, crate_tests, &crate_markers) {
                 panic!("workspace floor violation: {violation}");
@@ -1470,6 +1595,65 @@ fn the_floor_still_bites_on_deleted_tests_and_lost_markers() {
     let lost = check_crate_floor(&row, 50, &without_marker)
         .expect_err("a marker that lost its coverage must fail the floor");
     assert!(lost.contains("R121"), "{lost}");
+}
+
+#[test]
+fn the_source_scan_credits_the_module_that_a_split_test_file_tests() {
+    let fixture = TempFixtureDir::create("split_test_files");
+    let src = fixture.path.join("src");
+    for (file, text) in [
+        ("lib.rs", "//! F001\nmod cache;\nmod plain;\nmod tests;\n"),
+        ("cache.rs", "//! F002\nmod tests;\nmod drop_tests;\n"),
+        (
+            "cache/tests.rs",
+            "//! F003\nmod deep;\n#[test]\nfn a() {}\n",
+        ),
+        ("cache/tests/deep.rs", "//! F004\n#[test]\nfn b() {}\n"),
+        ("cache/drop_tests.rs", "//! F005\n#[test]\nfn c() {}\n"),
+        ("plain.rs", "//! F006\nmod helper;\n"),
+        ("plain/helper.rs", "//! F007\n#[test]\nfn d() {}\n"),
+        // Has the name of cache's own test module.
+        ("tests.rs", "//! F008\n#[test]\nfn e() {}\n"),
+    ] {
+        write_file(&src.join(file), text);
+    }
+    let target = CargoTargetSpec {
+        crate_name: "rabs-fixture".to_owned(),
+        kind: CargoTargetKind::Lib,
+        name: "rabs_fixture".to_owned(),
+        src_path: src.join("lib.rs").to_string_lossy().into_owned(),
+        test_enabled: true,
+        required_features: Vec::new(),
+    };
+    let (tests, markers) = scan_target_tree_lexical(&target);
+    assert_eq!(tests, 5);
+    // Not credited: the root (F001), and plain.rs (F006), whose helper is no test module.
+    let credited: Vec<&str> = markers.iter().map(String::as_str).collect();
+    assert_eq!(credited, ["F002", "F003", "F004", "F005", "F007", "F008"]);
+}
+
+#[test]
+fn the_source_floor_round_trips_and_bites_on_a_deleted_test() {
+    let scans = BTreeMap::from([("rabs-key".to_owned(), 671), ("rabs-cli".to_owned(), 196)]);
+    let ledger = format!(
+        "| rabs-key | 21/21 | 673 | 669 | 4 | 0 | 0 | 669 | 0 | F010 |\n{}",
+        render_source_floor(&scans)
+    );
+    assert_eq!(parse_source_floor(&ledger), scans);
+
+    // Neither table is read as the other.
+    let compiled = parse_committed_floor(&ledger);
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(compiled[0].min_tests, 673);
+
+    assert!(check_source_floor("rabs-key", 671, &scans).is_ok());
+    let dropped = check_source_floor("rabs-key", 672, &scans)
+        .expect_err("a deleted test must fail the source floor");
+    assert!(
+        dropped.contains("claims 672") && dropped.contains("671"),
+        "{dropped}"
+    );
+    assert!(check_source_floor("rabs-gone", 1, &scans).is_err());
 }
 
 #[test]
