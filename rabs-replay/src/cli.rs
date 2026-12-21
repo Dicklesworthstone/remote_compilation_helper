@@ -3354,8 +3354,17 @@ mod tests {
     fn pair_command_keeps_cargo_intermediates_in_the_measured_target() {
         let scratch = ScratchDir::create("pair-layout").unwrap();
         let target = scratch.path.join("private arm's output");
+        let cargo = PathBuf::from(env!("CARGO"));
+        // Where rch wraps the toolchain, this is `cargo-rch-real`. A benchmark
+        // command says `cargo`, and pair_command goes by the name.
+        #[cfg(unix)]
+        let cargo = {
+            let link = scratch.path.join("cargo");
+            std::os::unix::fs::symlink(cargo, &link).unwrap();
+            link
+        };
         let mut command = vec![
-            env!("CARGO").to_owned(),
+            cargo.to_str().unwrap().to_owned(),
             "metadata".into(),
             "--no-deps".into(),
             "--offline".into(),
