@@ -452,6 +452,7 @@ fn build_cleanup_command_with_source_guard(
              continue; \
            fi; \
            dir=$__gc_candidate; \
+           __gc_source_yield; \
            size_kb=$(du -sk \"$dir\" 2>/dev/null | awk '{{print $1}}'); \
            if [ -z \"$size_kb\" ]; then size_kb=0; fi; \
          if rm -rf \"$dir\" 2>/dev/null; then \
@@ -2913,6 +2914,22 @@ flock -n "$__gc_source_registry/metadata.lock" true;
         // A surviving candidate or an unreapable husk produces a per-dir
         // diagnostic instead of being silently swallowed by 2>/dev/null.
         assert!(command.contains("RCH_CLEANUP_RM_FAILURE dir=%s kb=%s"));
+    }
+
+    #[test]
+    fn test_build_cleanup_command_releases_the_registry_lock_only_while_claimed() {
+        let _guard = test_guard!();
+        let command = build_cleanup_command("'/tmp/rch'", REMOTE_RUN_ROOT, 72, 10);
+        // bd-mi576: the claim fences the candidate while it is sized and
+        // removed. Holding the registry lock that long refused every other
+        // admission on the worker.
+        let claimed = command.find("dir=$__gc_candidate; ").unwrap();
+        let yielded = command.find("__gc_source_yield; ").unwrap();
+        let removal = command.find("if rm -rf \"$dir\"").unwrap();
+        let retired = command
+            .find("if ! rch_cleanup_source_candidate_end \"$dir\"")
+            .unwrap();
+        assert!(claimed < yielded && yielded < removal && removal < retired);
     }
 
     /// Backdate a fixture directory so the sweep's `-mmin +max_age` filter

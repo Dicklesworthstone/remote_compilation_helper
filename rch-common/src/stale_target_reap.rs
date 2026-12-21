@@ -374,7 +374,7 @@ fn checked_source_admission(trigger_argument: &str) -> String {
 fn checked_source_admission_with_hold(trigger_argument: &str, on_hold: &str) -> String {
     let skip = if on_hold.is_empty() { "1|3" } else { "1" };
     format!(
-        "if __gc_source_begin \"$d\"; then d=$__gc_candidate; else \
+        "if __gc_source_begin \"$d\"; then d=$__gc_candidate; __gc_source_yield; else \
            __gc_admission_status=$?; \
            case \"$__gc_admission_status\" in \
              {on_hold}\
@@ -654,8 +654,26 @@ __gc_source_inspect() {
     if [ "$__gc_inspection_lock" -eq 1 ]; then exec 8>&-; fi;
     return "$__gc_inspection_status";
 };
+__gc_source_yield() {
+    # Sweeps call this once their claim is published. The claim alone fences
+    # the candidate: a build's durable grant includes its target root, so an
+    # overlapping admission meets the claim with or without this lock, while
+    # the walk and removal that follow can outlast the nine seconds every
+    # other admission on the worker waits for it (bd-mi576). Concurrent
+    # sweeps stop waiting for each other's removal too, so a pressure sweep
+    # may measure before another's removal lands. force-resync and
+    # reserve-funded sweeps keep FD8: their native callbacks verify it.
+    [ -n "${__gc_reservation-}" ] && [ -z "${RCH_RECOVERY_RESERVE_FD-}" ] || return 0;
+    exec 8>&-; __gc_unlocked=1;
+};
 __gc_source_end() {
     if [ -n "${__gc_reservation-}" ]; then
+        if [ "${__gc_unlocked-0}" = 1 ]; then
+            __gc_unlocked=0;
+            [ ! -L "$__gc_source_registry/metadata.lock" ] || return 1;
+            exec 8>"$__gc_source_registry/metadata.lock" || return 1;
+            if ! flock -x 8; then exec 8>&-; return 1; fi;
+        fi;
         if [ -L "$__gc_reservation" ] || [ ! -f "$__gc_reservation" ]; then
             exec 8>&-; return 1;
         fi;
@@ -685,7 +703,7 @@ __gc_source_end() {
     exec 8>&-;
 };
 __gc_source_begin() {
-    __gc_reservation="";
+    __gc_reservation=""; __gc_unlocked=0;
     [ ! -L "$__gc_source_registry" ] || return 2;
     [ ! -L "$__gc_source_registry/quarantine" ] || return 2;
     (umask 077; mkdir -p -- "$__gc_source_registry") || return 2;
@@ -4823,9 +4841,11 @@ exit "$TEST_CYGPATH_STATUS"
             .unwrap();
         let gate = pass.find("RCH_GC_SKIP pressure gate").unwrap();
         let admission = pass.find("__gc_source_begin \"$d\"").unwrap();
+        let yielded = pass.find("__gc_source_yield;").unwrap();
         let removal = pass.find("rm -rf -- \"$d\"").unwrap();
         assert!(remeasure < same_fs && same_fs < idle && idle < gate);
-        assert!(gate < admission && admission < removal);
+        // The registry lock is released only once the claim fences "$d".
+        assert!(gate < admission && admission < yielded && yielded < removal);
         assert!(pass.contains("RCH_REAP_RM %s pressure %s"));
         // Under pressure the idle floor applies, not the 12 h TTL window.
         assert!(pass.contains("__gc_source_recent_activity \"$d\" 60;"));
@@ -6122,6 +6142,57 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
         assert!(String::from_utf8_lossy(&unknown.stderr).contains("RCH_GC_ACTIVITY_UNKNOWN"));
         assert_eq!(std::fs::read(original).unwrap(), b"recent input bytes");
         assert!(!directory.join("unused-registry").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_removes_its_candidate_under_its_claim_without_holding_the_registry_lock() {
+        let directory = tempfile::Builder::new()
+            .prefix("source-gc-yield-")
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep()
+            .canonicalize()
+            .unwrap();
+        let candidate = directory.join("project/.rch-target-yield");
+        let registry = directory.join("claims");
+        std::fs::create_dir_all(&candidate).unwrap();
+        let script = format!(
+            "{}\nset -eu; candidate=$1; ready=$2;\n{}",
+            source_claim_gc_guard_fragment_with_registry(registry.to_str().unwrap()),
+            r#"
+lock="$__gc_source_registry/metadata.lock";
+__gc_source_begin "$candidate";
+claim=$__gc_reservation;
+RCH_RECOVERY_RESERVE_FD=9; __gc_source_yield; unset RCH_RECOVERY_RESERVE_FD;
+if flock -n -E 73 "$lock" true; then exit 11; else [ "$?" -eq 73 ]; fi;
+__gc_source_yield;
+flock -n "$lock" true;
+rch_claim_record_valid "$claim";
+[ "$(cat "$claim")" = "$candidate" ];
+flock -x "$lock" sh -c ': > "$1"; sleep 1; [ -f "$2" ]' holder "$ready" "$claim" &
+holder=$!;
+while [ ! -e "$ready" ]; do sleep 0.05; done;
+__gc_source_end;
+wait "$holder";
+[ ! -e "$claim" ];
+rch_claim_record_valid "$__gc_source_registry/released/${claim##*/}";
+flock -n "$lock" true;
+"#,
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script, "source-gc-yield"])
+            .arg(&candidate)
+            .arg(directory.join("holder-ready"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{output:?}"
+        );
+        assert!(candidate.is_dir());
     }
 
     #[cfg(target_os = "linux")]
