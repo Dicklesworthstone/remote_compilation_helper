@@ -812,13 +812,19 @@ Check `scope` for the reporting window. When failures are present, new daemons
 group nonzero exits in `failures_by_reason` using evidence from the worker or
 test harness. The counts sum to `failed_runs`. A generic failure is `failed`,
 while a row with missing or inconsistent evidence is `unknown`. Older daemons
-omit the breakdown. Admission refusals before execution have no test row.
+omit the breakdown. RCH reports the confirmed command exit before collecting
+artifacts. A successful test command can therefore have a passing row even
+when `rch exec` later exits 102 because delivery failed. A telemetry error
+produces a warning and leaves the command result intact. Admission refusals
+before execution have no test row.
 Use `rch --json status --remediation` to investigate those incidents.
 
 For maintenance, `rch workers drain <id>` refuses every new job, including
 jobs that name the worker. To reserve a worker for a measurement, use
 `rch workers drain <id> --allow-pinned`. Wait for existing jobs to finish,
-then use `rch exec --worker <id> -- cargo test` or `RCH_WORKER=<id>`.
+then use `rch exec --worker <id> -- cargo test`. The flag overrides inherited
+worker preferences. With `RCH_WORKER=<id>`, the combined environment and
+project preferences must name just that worker.
 Automatic placement and multi-worker lists skip that worker, even when a
 retry has only one candidate left. The usual health, slot and disk checks
 still apply. Use an up-to-date `rch` client for measurements. Older clients

@@ -1034,17 +1034,6 @@ async fn send_telemetry(
     source: TelemetrySource,
     telemetry: &WorkerTelemetry,
 ) -> anyhow::Result<()> {
-    if !Path::new(socket_path).exists() {
-        return Ok(());
-    }
-
-    let stream = match timeout(Duration::from_secs(2), UnixStream::connect(socket_path)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Ok(()), // Timeout connecting — don't block hook
-    };
-    let (reader, mut writer) = stream.into_split();
-
     let body = telemetry.to_json()?;
     let request = format!(
         "POST /telemetry/ingest?source={}\n{}\n",
@@ -1052,15 +1041,7 @@ async fn send_telemetry(
         body
     );
 
-    writer.write_all(request.as_bytes()).await?;
-    writer.flush().await?;
-    writer.shutdown().await?;
-
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    let _ = timeout(Duration::from_secs(5), reader.read_line(&mut line)).await;
-
-    Ok(())
+    super::daemon_ipc::post_telemetry(socket_path, &request).await
 }
 
 /// Observe both streams before the bounded UI and SSH previews can discard
@@ -1239,29 +1220,9 @@ impl TestRunEvidence {
 }
 
 async fn send_test_run(socket_path: &str, record: &TestRunRecord) -> anyhow::Result<()> {
-    if !Path::new(socket_path).exists() {
-        return Ok(());
-    }
-
-    let stream = match timeout(Duration::from_secs(2), UnixStream::connect(socket_path)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e.into()),
-        Err(_) => return Ok(()), // Timeout connecting — don't block hook
-    };
-    let (reader, mut writer) = stream.into_split();
-
     let body = record.to_json()?;
     let request = format!("POST /test-run\n{}\n", body);
-
-    writer.write_all(request.as_bytes()).await?;
-    writer.flush().await?;
-    writer.shutdown().await?;
-
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-    let _ = timeout(Duration::from_secs(5), reader.read_line(&mut line)).await;
-
-    Ok(())
+    super::daemon_ipc::post_telemetry(socket_path, &request).await
 }
 
 /// Environment opt-out for the retrieved-artifact typing gate (GitHub #65).
@@ -4568,6 +4529,26 @@ async fn execute_remote_compilation_inner(
         return Err(error);
     }
 
+    // The remote command and its setup are confirmed. Count its actual exit
+    // once, before source verification or artifact collection can fail or
+    // delay the completion timestamp. Recovery only resumes delivery.
+    if let (Some(evidence), Some(kind)) = (test_evidence, kind) {
+        let mut record = TestRunRecord::new(
+            project_id.clone(),
+            worker_config.id.as_str().to_string(),
+            command.to_string(),
+            kind,
+            result.exit_code,
+            result.duration_ms,
+        );
+        evidence
+            .borrow()
+            .apply(&mut record, deadline_triggered.get());
+        if let Err(e) = send_test_run(socket_path, &record).await {
+            warn!("Failed to forward test run telemetry: {}", e);
+        }
+    }
+
     let stderr_capture = std::mem::take(&mut *stderr_capture_cell.borrow_mut());
 
     if result.success()
@@ -5253,23 +5234,6 @@ async fn execute_remote_compilation_inner(
         && let Err(e) = send_telemetry(socket_path, TelemetrySource::Piggyback, &telemetry).await
     {
         warn!("Failed to forward telemetry to daemon: {}", e);
-    }
-
-    if let (Some(evidence), Some(kind)) = (test_evidence, kind) {
-        let mut record = TestRunRecord::new(
-            project_id.clone(),
-            worker_config.id.as_str().to_string(),
-            command.to_string(),
-            kind,
-            result.exit_code,
-            result.duration_ms,
-        );
-        evidence
-            .borrow()
-            .apply(&mut record, deadline_triggered.get());
-        if let Err(e) = send_test_run(socket_path, &record).await {
-            warn!("Failed to forward test run telemetry: {}", e);
-        }
     }
 
     // Construct per-phase timing breakdown

@@ -4571,6 +4571,7 @@ enum FallbackDaemonFixture {
     Stale,
     RestartDisappears,
     UnconfirmedSelection,
+    UnconfirmedSelectionWithWorkerEnv(&'static str),
     QueueTimeout,
     TransferSkipped {
         completion_exit: Option<i32>,
@@ -4579,6 +4580,7 @@ enum FallbackDaemonFixture {
         exit_code: i32,
         stderr: &'static str,
         fail_collection: bool,
+        reject_test_report: bool,
         full_stderr: bool,
     },
 }
@@ -4660,6 +4662,7 @@ impl FallbackDaemonServer {
                 let mut listener = Some(listener);
                 let mut requests = Vec::new();
                 let mut release_timing = None;
+                let mut saw_sync_down = false;
                 while !server_stop.load(Ordering::Acquire) {
                     let Some(active) = listener.as_ref() else {
                         break;
@@ -4703,7 +4706,10 @@ impl FallbackDaemonServer {
                                 "worker": null,
                                 "reason": {"selection_error": "restart_admission_barrier_active"},
                             }),
-                            FallbackDaemonFixture::UnconfirmedSelection => json!({}),
+                            FallbackDaemonFixture::UnconfirmedSelection
+                            | FallbackDaemonFixture::UnconfirmedSelectionWithWorkerEnv(_) => {
+                                json!({})
+                            }
                             FallbackDaemonFixture::QueueTimeout => json!({
                                 "worker": null,
                                 "reason": {"selection_error":"queue_timeout"},
@@ -4751,8 +4757,11 @@ impl FallbackDaemonServer {
                         && route.starts_with("POST /record-build?")
                     {
                         json!({"status": "ok"})
-                    } else if let FallbackDaemonFixture::MockCompletedJob { exit_code, .. } =
-                        fixture
+                    } else if let FallbackDaemonFixture::MockCompletedJob {
+                        exit_code,
+                        reject_test_report,
+                        ..
+                    } = fixture
                         && route == "POST /test-run"
                     {
                         // A completed remote test command forwards its outcome
@@ -4762,7 +4771,16 @@ impl FallbackDaemonServer {
                         let record: serde_json::Value = serde_json::from_str(&record).unwrap();
                         assert_eq!(record["worker_id"], "mock-job-worker", "{record}");
                         assert_eq!(record["exit_code"], exit_code, "{record}");
-                        json!({"status": "ok"})
+                        if reject_test_report {
+                            assert!(
+                                !saw_sync_down,
+                                "test outcome arrived after collection began"
+                            );
+                            assert_eq!(record["reason"], "passed", "{record}");
+                            json!({"status": "error", "error": "test report rejected"})
+                        } else {
+                            json!({"status": "ok"})
+                        }
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
                         && route == "POST /build-heartbeat"
                     {
@@ -4770,6 +4788,7 @@ impl FallbackDaemonServer {
                         reader.read_line(&mut heartbeat).unwrap();
                         let heartbeat: serde_json::Value =
                             serde_json::from_str(&heartbeat).unwrap();
+                        saw_sync_down |= heartbeat["phase"] == "sync_down";
                         json!({
                             "status": "ok",
                             "build_id": heartbeat["build_id"],
@@ -4878,6 +4897,15 @@ impl FallbackDaemonServer {
                     ) {
                         panic!("reply to {route}: {error}");
                     }
+                }
+                if matches!(
+                    fixture,
+                    FallbackDaemonFixture::MockCompletedJob {
+                        reject_test_report: true,
+                        ..
+                    }
+                ) {
+                    assert!(saw_sync_down, "expected the collection phase");
                 }
                 (requests, release_timing)
             })),
@@ -5136,11 +5164,15 @@ fn run_isolated_exec_with_socket(
     if require_remote {
         command.env("RCH_REQUIRE_REMOTE", "1");
     }
+    if let FallbackDaemonFixture::UnconfirmedSelectionWithWorkerEnv(worker) = daemon_fixture {
+        command.env("RCH_WORKER", worker);
+    }
     if let FallbackDaemonFixture::MockCompletedJob {
         exit_code,
         stderr,
         fail_collection,
         full_stderr,
+        ..
     } = daemon_fixture
     {
         command
@@ -5508,6 +5540,7 @@ fn exec_preserves_numeric_status_without_a_second_admission() {
                     "error: toolchain example is not installed"
                 },
                 fail_collection: false,
+                reject_test_report: false,
                 full_stderr: false,
             },
         );
@@ -5571,6 +5604,7 @@ fn exec_cargo_child_fault_is_reported_under_the_live_owner_before_release() {
             exit_code: 101,
             stderr: "  process didn't exit successfully: `/target/build-script-build` (signal: 4, SIGILL: illegal instruction)",
             fail_collection: false,
+            reject_test_report: false,
             full_stderr: false,
         },
     );
@@ -5632,6 +5666,7 @@ fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
                 exit_code,
                 stderr,
                 fail_collection: false,
+                reject_test_report: false,
                 full_stderr: false,
             },
         );
@@ -5680,6 +5715,7 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
                 exit_code,
                 stderr: "connection lost",
                 fail_collection: false,
+                reject_test_report: false,
                 full_stderr: false,
             },
         );
@@ -5743,6 +5779,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             exit_code: 101,
             stderr: "compile failed",
             fail_collection: false,
+            reject_test_report: false,
             full_stderr: false,
         },
     );
@@ -5898,6 +5935,22 @@ fn exec_marks_only_a_defaulted_job_estimate_as_fittable() {
         "--job", "--worker", "small", "--", "cargo", "test", "-j", "3",
     ];
     let compilation = ["--worker", "small", "--", "cargo", "build"];
+    // Both ways of pinning must put exactly one selector on the wire.
+    // An explicit CLI pin also supersedes any inherited environment list.
+    for (args, inherited) in [
+        (&compilation[2..], "small"),
+        (&compilation[..], "other,another"),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            true,
+            true,
+            args,
+            FallbackDaemonFixture::UnconfirmedSelectionWithWorkerEnv(inherited),
+        );
+        selection(&run);
+    }
     for (args, cores, job, marked) in [
         (&shell_job[..], default.as_str(), true, true),
         (&cargo_job[..], "3", true, false),
@@ -6477,8 +6530,10 @@ fn exec_require_remote_flag_outranks_force_local_config() {
 fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
     let job = ["--job", "--result-dir=reports", "--", "gate-fixture"];
     let cargo = ["--", "cargo", "build"];
+    let test = ["--", "cargo", "test", "--no-run"];
     for (args, classified, exit_code, full_stderr) in [
         (cargo.as_slice(), true, 0, false),
+        (test.as_slice(), true, 0, false),
         (job.as_slice(), false, 0, false),
         (job.as_slice(), false, 17, false),
         (job.as_slice(), false, 102, false),
@@ -6499,6 +6554,7 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
                 // failure after successful execution into a second build.
                 stderr: "error: toolchain example is not installed",
                 fail_collection: true,
+                reject_test_report: args == test,
                 full_stderr,
             },
         );
@@ -6509,6 +6565,24 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
         assert_eq!(output["error_code"], "RCH-E309");
         assert_eq!(output["remote_exit_code"], 102);
         assert_eq!(output["payload_exit_code"], exit_code);
+        assert_eq!(
+            run.daemon_requests
+                .iter()
+                .filter(|r| *r == "POST /test-run")
+                .count(),
+            usize::from(args == test),
+            "{args:?}: {:?}",
+            run.daemon_requests
+        );
+        if args == test {
+            // A rejected report must surface before retrieval and must not
+            // replace either the payload success or the delivery failure.
+            assert!(
+                run.stderr.contains("daemon rejected telemetry report"),
+                "{}",
+                run.stderr
+            );
+        }
         #[cfg(target_os = "linux")]
         if classified {
             let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
@@ -6610,6 +6684,7 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
                 exit_code,
                 stderr,
                 fail_collection: false,
+                reject_test_report: false,
                 full_stderr: false,
             },
         );

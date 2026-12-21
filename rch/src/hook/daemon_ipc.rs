@@ -230,6 +230,37 @@ fn validate_daemon_status(line: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// One best-effort report, without retries. The daemon can accept a row and
+/// lose the reply, so a retry could double-count a completed test command.
+pub(super) async fn post_telemetry(socket_path: &str, request: &str) -> anyhow::Result<()> {
+    let budget = Duration::from_secs(2);
+    timeout(budget, async {
+        let stream = UnixStream::connect(socket_path).await?;
+        exchange_telemetry(stream, request, budget).await
+    })
+    .await
+    .context("daemon telemetry request timed out")?
+}
+
+async fn exchange_telemetry<S>(mut stream: S, request: &str, budget: Duration) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    #[derive(Deserialize)]
+    struct Acknowledgement {
+        status: String,
+    }
+
+    write_daemon_request(&mut stream, request.as_bytes(), budget).await?;
+    stream.shutdown().await?;
+    let body = read_daemon_body(stream, budget, false).await?;
+    // Both handlers return HTTP 200 even when the JSON body reports failure.
+    let reply: Acknowledgement =
+        serde_json::from_str(&body).context("invalid daemon telemetry acknowledgement")?;
+    anyhow::ensure!(reply.status == "ok", "daemon rejected telemetry report");
+    Ok(())
+}
+
 pub(super) async fn read_daemon_ack<R: tokio::io::AsyncRead + Unpin>(
     reader: R,
     budget: Duration,
@@ -1737,6 +1768,58 @@ mod daemon_io_timeout_tests {
 #[cfg(test)]
 mod bounded_ipc_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn telemetry_requires_a_complete_ingestion_acknowledgement() {
+        let request = "POST /test-run\n{\"exit_code\":101}\n";
+        for (reply, accepted) in [
+            ("HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\"}\n", true),
+            ("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"error\"}", false),
+            ("HTTP/1.1 503 Busy\r\n\r\n{\"status\":\"ok\"}", false),
+            ("HTTP/1.0 200 OK\r\n\r\n{}", false),
+            ("HTTP/1.0 200 OK\r\n\r\n{\"status\":\"ok\"", false),
+            ("{\"status\":\"ok\"}", false),
+            ("", false),
+        ] {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            let peer = async {
+                let mut received = String::new();
+                daemon.read_to_string(&mut received).await.unwrap();
+                assert_eq!(received, request);
+                daemon.write_all(reply.as_bytes()).await.unwrap();
+                daemon.shutdown().await.unwrap();
+            };
+            let (result, ()) = timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    exchange_telemetry(client, request, Duration::from_secs(2)),
+                    peer
+                )
+            })
+            .await
+            .unwrap();
+            assert_eq!(result.is_ok(), accepted, "{reply:?}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn telemetry_is_bounded_when_the_daemon_stops_reading_or_replying() {
+        // A one-byte pipe stalls writing. The larger one accepts the full
+        // report but never acknowledges it. Keep the peer open in both cases.
+        for (capacity, stage) in [(1, "write"), (256, "response")] {
+            let (client, _peer) = tokio::io::duplex(capacity);
+            let error = timeout(
+                Duration::from_secs(3),
+                exchange_telemetry(client, "POST /test-run\n{}\n", Duration::from_millis(30)),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("{stage} timed out")),
+                "{error}"
+            );
+        }
+    }
 
     #[test]
     fn pinned_only_worker_selectors_preserve_the_callers_scope() {
