@@ -124,7 +124,9 @@ impl<'a> ExecutionRequirements<'a> {
         self.request.required_runtime
     }
 
-    /// Affinity and multi-worker routing lists are not single-worker pins.
+    /// Only a single selector is a pin. The Unix client sends both worker
+    /// and preferred_workers when steering an automatic retry. Preserving
+    /// the request as received also preserves queued selection identities.
     pub(crate) fn pins(&self, id: &rch_common::WorkerId) -> bool {
         self.request.preferred_workers.as_slice() == std::slice::from_ref(id)
     }

@@ -393,10 +393,46 @@ fn unresolved_toolchain_refusal(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionQueryIntent {
+pub(super) enum SelectionQueryIntent<'a> {
     Admit,
-    ColdRetry,
+    Retry {
+        original_workers: &'a [WorkerId],
+        cold: bool,
+    },
     Preview,
+}
+
+impl SelectionQueryIntent<'_> {
+    fn append_worker_selectors(self, query: &mut String, workers: &[WorkerId]) {
+        if workers.is_empty() {
+            return;
+        }
+        for worker in workers {
+            query.push_str("&worker=");
+            append_urlencoded(query, worker.as_str());
+        }
+        // rchd concatenates both spellings and accepts exactly one selector
+        // for a pinned-only drain. Send a caller's single pin exactly once.
+        // Keep the existing wire form for automatic steering, even when a
+        // retry narrowed the original list to one worker. A drain can begin
+        // between reading /status and actually reserving that worker.
+        let caller_workers = match self {
+            Self::Admit | Self::Preview => workers,
+            Self::Retry {
+                original_workers, ..
+            } => original_workers,
+        };
+        if workers.len() == 1 && workers == caller_workers {
+            return;
+        }
+        query.push_str("&preferred_workers=");
+        for (index, worker) in workers.iter().enumerate() {
+            if index > 0 {
+                query.push_str("%2C");
+            }
+            append_urlencoded(query, worker.as_str());
+        }
+    }
 }
 
 /// The core count a selection asks the daemon to reserve.
@@ -473,52 +509,6 @@ pub(crate) async fn query_daemon(
         job_mode,
         required_tools,
         SelectionQueryIntent::Admit,
-        source_topology,
-        isolated_source,
-    )
-    .await
-}
-
-/// Obtain an unconditional cold reservation after an acknowledged prelaunch
-/// refusal. The numeric headroom remains a minimum: it must not be the signal
-/// that disables warm admission, since ordinary callers also set that minimum.
-#[allow(clippy::too_many_arguments)] // Mirrors the owning selection query.
-pub(crate) async fn query_daemon_cold(
-    socket_path: &str,
-    project: &str,
-    cores: impl Into<CoreRequest>,
-    disk_headroom_gib: u32,
-    command: &str,
-    toolchain: Option<&ToolchainInfo>,
-    required_runtime: RequiredRuntime,
-    command_priority: CommandPriority,
-    classification_duration_us: Option<u64>,
-    hook_pid: Option<u32>,
-    local_wrapper_id: Option<&str>,
-    wait_for_worker: bool,
-    preferred_workers: &[WorkerId],
-    job_mode: bool,
-    required_tools: &[String],
-    source_topology: Option<&rch_common::SourceTopology>,
-    isolated_source: bool,
-) -> anyhow::Result<SelectionResponse> {
-    query_daemon_with_mode(
-        socket_path,
-        project,
-        cores,
-        disk_headroom_gib,
-        command,
-        toolchain,
-        required_runtime,
-        command_priority,
-        classification_duration_us,
-        hook_pid,
-        local_wrapper_id,
-        wait_for_worker,
-        preferred_workers,
-        job_mode,
-        required_tools,
-        SelectionQueryIntent::ColdRetry,
         source_topology,
         isolated_source,
     )
@@ -634,7 +624,7 @@ pub(crate) async fn query_admission_preview(
 }
 
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
-async fn query_daemon_with_mode(
+pub(super) async fn query_daemon_with_mode(
     socket_path: &str,
     project: &str,
     cores: impl Into<CoreRequest>,
@@ -650,7 +640,7 @@ async fn query_daemon_with_mode(
     preferred_workers: &[WorkerId],
     job_mode: bool,
     required_tools: &[String],
-    intent: SelectionQueryIntent,
+    intent: SelectionQueryIntent<'_>,
     source_topology: Option<&rch_common::SourceTopology>,
     isolated_source: bool,
 ) -> anyhow::Result<SelectionResponse> {
@@ -695,7 +685,7 @@ async fn query_daemon_with_mode_excluding(
     preferred_workers: &[WorkerId],
     job_mode: bool,
     required_tools: &[String],
-    intent: SelectionQueryIntent,
+    intent: SelectionQueryIntent<'_>,
     source_topology: Option<&rch_common::SourceTopology>,
     isolated_source: bool,
     excluded_workers: &[WorkerId],
@@ -755,7 +745,9 @@ async fn query_daemon_with_mode_excluding(
     // Explicit cold retries omit capability even if concurrent learning raises
     // the cold requirement above the requested minimum. An ordinary positive
     // minimum must not disable verified retained-pool credit.
-    if intent != SelectionQueryIntent::ColdRetry && (local_wrapper_id.is_some() || dry_run) {
+    if !matches!(intent, SelectionQueryIntent::Retry { cold: true, .. })
+        && (local_wrapper_id.is_some() || dry_run)
+    {
         query.push_str(&format!(
             "&disk_observation_version={}",
             rch_common::BuildDiskObservation::VERSION
@@ -829,20 +821,7 @@ async fn query_daemon_with_mode_excluding(
         ));
     }
 
-    for worker in preferred_workers {
-        query.push_str(&format!("&worker={}", urlencoding_encode(worker.as_str())));
-    }
-    if !preferred_workers.is_empty() {
-        let legacy_preferred_workers = preferred_workers
-            .iter()
-            .map(|worker| worker.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        query.push_str(&format!(
-            "&preferred_workers={}",
-            urlencoding_encode(&legacy_preferred_workers)
-        ));
-    }
+    intent.append_worker_selectors(&mut query, preferred_workers);
 
     // Job-mode admissions (bd-g7rpy) may queue on active-project exclusion.
     if job_mode {
@@ -1554,10 +1533,14 @@ pub(crate) async fn report_repo_convergence_observation(
 /// Encodes characters that are not URL-safe (RFC 3986 unreserved characters).
 /// Optimized to avoid allocations by using direct hex conversion.
 pub(super) fn urlencoding_encode(s: &str) -> String {
+    let mut result = String::with_capacity(s.len() * 3); // Worst case: all encoded
+    append_urlencoded(&mut result, s);
+    result
+}
+
+fn append_urlencoded(result: &mut String, s: &str) {
     // Hex digits lookup table for zero-allocation encoding
     const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-
-    let mut result = String::with_capacity(s.len() * 3); // Worst case: all encoded
 
     for byte in s.as_bytes() {
         match *byte {
@@ -1573,8 +1556,6 @@ pub(super) fn urlencoding_encode(s: &str) -> String {
             }
         }
     }
-
-    result
 }
 
 pub(super) const DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS: u64 = 30;
@@ -1757,6 +1738,43 @@ mod daemon_io_timeout_tests {
 mod bounded_ipc_tests {
     use super::*;
 
+    #[test]
+    fn pinned_only_worker_selectors_preserve_the_callers_scope() {
+        let workers = [WorkerId::new("timing"), WorkerId::new("other")];
+        let timing = &workers[..1];
+        let selectors = |intent: SelectionQueryIntent<'_>, candidates: &[WorkerId]| {
+            let mut query = String::new();
+            intent.append_worker_selectors(&mut query, candidates);
+            query
+        };
+        for intent in [SelectionQueryIntent::Admit, SelectionQueryIntent::Preview] {
+            assert_eq!(selectors(intent, &[]), "");
+            assert_eq!(selectors(intent, timing), "&worker=timing");
+            assert_eq!(
+                selectors(intent, &[WorkerId::new("x&worker=y+z")]),
+                "&worker=x%26worker%3Dy%2Bz"
+            );
+            assert_eq!(
+                selectors(intent, &workers),
+                "&worker=timing&worker=other&preferred_workers=timing%2Cother"
+            );
+        }
+        for cold in [false, true] {
+            for original_workers in [&[][..], &workers[..], &workers[1..], timing] {
+                let intent = SelectionQueryIntent::Retry {
+                    original_workers,
+                    cold,
+                };
+                let expected = if original_workers == timing {
+                    "&worker=timing"
+                } else {
+                    "&worker=timing&preferred_workers=timing"
+                };
+                assert_eq!(selectors(intent, timing), expected, "{intent:?}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn warm_capability_distinguishes_minimum_headroom_from_cold_retry() {
         let directory = rch_common::testing::short_socket_dir();
@@ -1818,7 +1836,7 @@ mod bounded_ipc_tests {
             // Explicit cold intent stays unconditional even if the minimum
             // is smaller than newly learned cold history during selection.
             for headroom in [1, 103] {
-                query_daemon_cold(
+                query_daemon_with_mode(
                     path.to_str().unwrap(),
                     "project",
                     1,
@@ -1834,6 +1852,10 @@ mod bounded_ipc_tests {
                     &[],
                     false,
                     &[],
+                    SelectionQueryIntent::Retry {
+                        original_workers: &[],
+                        cold: true,
+                    },
                     None,
                     false,
                 )
@@ -2578,7 +2600,10 @@ mod bounded_ipc_tests {
         let client = async {
             for intent in [
                 SelectionQueryIntent::Admit,
-                SelectionQueryIntent::ColdRetry,
+                SelectionQueryIntent::Retry {
+                    original_workers: &[],
+                    cold: true,
+                },
                 SelectionQueryIntent::Preview,
             ] {
                 for isolated_source in [false, true] {
@@ -2675,7 +2700,7 @@ mod bounded_ipc_tests {
         let client = async {
             for (cores, job_mode, cold, _) in cases {
                 let response = if cold {
-                    query_daemon_cold(
+                    query_daemon_with_mode(
                         path.to_str().unwrap(),
                         "project",
                         cores,
@@ -2691,6 +2716,10 @@ mod bounded_ipc_tests {
                         &pin,
                         job_mode,
                         &[],
+                        SelectionQueryIntent::Retry {
+                            original_workers: &pin,
+                            cold: true,
+                        },
                         None,
                         false,
                     )
@@ -2730,7 +2759,8 @@ mod bounded_ipc_tests {
         .unwrap();
         for (request, (_, job_mode, _, marked)) in observed.iter().zip(cases) {
             assert!(request.contains("&cores=4&"), "{request}");
-            assert!(request.contains("&worker=small"), "{request}");
+            assert_eq!(request.matches("&worker=small").count(), 1, "{request}");
+            assert!(!request.contains("&preferred_workers="), "{request}");
             assert_eq!(request.contains("&job_mode=1"), job_mode, "{request}");
             assert_eq!(request.contains("&cores_default=1"), marked, "{request}");
         }

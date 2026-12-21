@@ -819,8 +819,10 @@ For maintenance, `rch workers drain <id>` refuses every new job, including
 jobs that name the worker. To reserve a worker for a measurement, use
 `rch workers drain <id> --allow-pinned`. Wait for existing jobs to finish,
 then use `rch exec --worker <id> -- cargo test` or `RCH_WORKER=<id>`.
-Automatic placement and multi-worker lists skip that worker. The usual
-health, slot and disk checks still apply.
+Automatic placement and multi-worker lists skip that worker, even when a
+retry has only one candidate left. The usual health, slot and disk checks
+still apply. Use an up-to-date `rch` client for measurements. Older clients
+can send the same pin twice, which the daemon treats as a list.
 
 `rch status --workers` shows `pinned only` (`pinned_only` in JSON).
 The restriction survives daemon restarts. Run `rch workers enable <id>`

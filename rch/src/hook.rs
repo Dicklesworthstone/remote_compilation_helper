@@ -2002,7 +2002,7 @@ async fn try_retry_on_bigger_worker(
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
         dispatch_retry_selection(durable_lease, release_acknowledged, async || {
-            query_daemon(
+            daemon_ipc::query_daemon_with_mode(
                 socket_path,
                 project,
                 daemon_ipc::CoreRequest {
@@ -2021,6 +2021,10 @@ async fn try_retry_on_bigger_worker(
                 preferred,
                 job_mode,
                 required_tools,
+                daemon_ipc::SelectionQueryIntent::Retry {
+                    original_workers: worker_pin,
+                    cold: false,
+                },
                 Some(source_topology),
                 isolated_source,
             )
@@ -6588,7 +6592,7 @@ pub async fn run_exec(
             let preferred = vec![worker.id.clone()];
             if let Some(next_response) =
                 dispatch_retry_selection(&durable_lease, release_acknowledged, async || {
-                    daemon_ipc::query_daemon_cold(
+                    daemon_ipc::query_daemon_with_mode(
                         &config.general.socket_path,
                         &selection_project,
                         core_request,
@@ -6604,6 +6608,10 @@ pub async fn run_exec(
                         &preferred,
                         classification.kind == Some(CompilationKind::Job),
                         &required_tools,
+                        daemon_ipc::SelectionQueryIntent::Retry {
+                            original_workers: &preferred_workers,
+                            cold: true,
+                        },
                         Some(&source_topology),
                         isolated_source,
                     )

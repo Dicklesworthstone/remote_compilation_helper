@@ -6518,7 +6518,6 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
                     "&require_tool=git",
                     "&require_tool=cmake",
                     "&worker=next-worker",
-                    "&preferred_workers=next-worker",
                 ] {
                     assert!(
                         request.contains(parameter),
@@ -6528,6 +6527,9 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
                 assert!(
                     request.contains(&format!("&local_wrapper_id={}", server_writer.wrapper_id()))
                 );
+                // This caller explicitly requested just next-worker.
+                assert_eq!(request.matches("&worker=").count(), 1, "{request}");
+                assert!(!request.contains("&preferred_workers="), "{request}");
                 let encoded_toolchain =
                     urlencoding_encode(&serde_json::to_string(&server_toolchain).unwrap());
                 assert!(request.contains(&format!("&toolchain={encoded_toolchain}")));
@@ -6696,6 +6698,8 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
                 let worker_id = worker_ids[index];
                 assert!(request.starts_with("GET /select-worker?"), "{request}");
                 assert!(request.contains(&format!("&worker={worker_id}")));
+                // Automatic relocation cannot become an explicit pin.
+                assert!(request.contains(&format!("&preferred_workers={worker_id}")));
                 assert_eq!(read_retry_lease(&server_writer).phase, "selection_pending");
                 serde_json::to_string(&SelectionResponse {
                     worker: Some(rch_common::SelectedWorker {

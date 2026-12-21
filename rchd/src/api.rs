@@ -18321,15 +18321,41 @@ mod tests {
                 .worker
                 .is_none()
         );
-        let mut pinned = request.clone();
-        pinned.preferred_workers = vec![id.clone(), WorkerId::new("other")];
-        assert!(
-            handle_select_worker_dry_run(&ctx, &pinned)
-                .await
-                .worker
-                .is_none()
-        );
-        pinned.preferred_workers = vec![id.clone()];
+        // Exercise the Unix query parser. A client steering an automatic
+        // retry uses the legacy pair of selectors, even for one candidate.
+        // A caller pin names the worker exactly once.
+        let routed = |routing: &str| {
+            let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+                "GET /select-worker?project=timing-run&command=cargo%20test%20--workspace&cores=1&runtime=none&{routing}"
+            )).unwrap() else { panic!("routed placement") };
+            request
+        };
+        for routing in [
+            "worker=timing&worker=other&preferred_workers=timing%2Cother",
+            "worker=timing&preferred_workers=timing",
+        ] {
+            let automatic = routed(routing);
+            assert!(
+                handle_select_worker_dry_run(&ctx, &automatic)
+                    .await
+                    .worker
+                    .is_none(),
+                "{routing}"
+            );
+            let worker = ctx.pool.get(&id).await.unwrap();
+            assert!(
+                worker
+                    .reserve_slots_for_endpoint(
+                        1,
+                        &worker.endpoint_snapshot().await,
+                        &crate::admission::ExecutionRequirements::new(&automatic),
+                    )
+                    .await
+                    .is_none(),
+                "{routing}"
+            );
+        }
+        let mut pinned = routed("worker=timing");
         set_test_build_disk(&ctx.pool, "timing", 32.0).await;
         assert!(
             handle_select_worker_dry_run(&ctx, &pinned)

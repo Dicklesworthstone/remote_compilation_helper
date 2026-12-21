@@ -5855,6 +5855,19 @@ fn exec_marks_only_a_defaulted_job_estimate_as_fittable() {
             .iter()
             .find(|request| request.starts_with("GET /select-worker?"))
             .unwrap_or_else(|| panic!("no selection: {:?}; {}", run.daemon_requests, run.stderr));
+        // Check before collecting into a map. rchd counts repeated keys
+        // and aliases separately when deciding if this is a pin (GH #156).
+        let selectors: Vec<_> = request
+            .split(['?', '&'])
+            .filter_map(|field| field.split_once('='))
+            .filter(|(key, _)| {
+                matches!(
+                    *key,
+                    "worker" | "workers" | "preferred" | "preferred_worker" | "preferred_workers"
+                )
+            })
+            .collect();
+        assert_eq!(selectors, [("worker", "small")], "{request}");
         request
             .split_once('?')
             .unwrap()
