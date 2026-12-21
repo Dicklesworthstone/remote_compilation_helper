@@ -953,6 +953,73 @@ fn execution_deadline_keeps_an_incomplete_usage_receipt() {
     assert_eq!(receipt(&path, USAGE)["complete"], false);
 }
 
+/// Command lines of the processes in `group` that have `path` open.
+#[cfg(target_os = "linux")]
+fn holders(path: &Path, group: Pid) -> Vec<String> {
+    let mut found = Vec::new();
+    for process in fs::read_dir("/proc").unwrap().flatten() {
+        // Unrelated scans on a busy worker may open the cache as well. Read
+        // the group from stat: getpgid asserts on a kernel thread's group 0.
+        let member = fs::read_to_string(process.path().join("stat"))
+            .ok()
+            .and_then(|record| {
+                let (_, tail) = record.rsplit_once(") ")?;
+                tail.split_ascii_whitespace().nth(2)?.parse::<i32>().ok()
+            })
+            .is_some_and(|pgrp| pgrp == group.as_raw_nonzero().get());
+        // A member may exit during the walk.
+        let Some(descriptors) = member
+            .then(|| fs::read_dir(process.path().join("fd")).ok())
+            .flatten()
+        else {
+            continue;
+        };
+        if descriptors
+            .flatten()
+            .any(|descriptor| fs::read_link(descriptor.path()).is_ok_and(|link| link == path))
+        {
+            let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+            found.push(String::from_utf8_lossy(&command).replace('\0', " "));
+        }
+    }
+    found
+}
+
+/// A worker's cleaner removed a build's empty cache while the build was
+/// starting, because no live process had it open (bd-4vup3).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_empty_cache_stays_open_in_the_supervisor_until_the_job_ends() {
+    let fixture = Fixture::new();
+    let (_, plan, mut command) = fixture.invocation(8 * MIB, 0);
+    // Work outside the cache, as a build does, so no process is in it.
+    command
+        .current_dir(&fixture.root)
+        .arg(plan.to_string())
+        .args([
+            "tracked",
+            "/bin/sh",
+            "-c",
+            "printf ready > ready; while [ ! -e finish ]; do sleep 0.05; done",
+        ]);
+    let child = OwnedGroup::spawn(command, None);
+    child.ready(&fixture.root.join("ready"));
+    // Longer than one periodic scan, which opens the cache only briefly.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let holders = holders(&fixture.target, child.pid);
+        assert!(!holders.is_empty(), "no live process has the cache open");
+        assert!(
+            holders.iter().all(|line| line.contains("disk-supervise")),
+            "the job inherited the supervisor's descriptor: {holders:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(fixture.root.join("finish"), b"").unwrap();
+    let output = child.finish();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[cfg(target_os = "linux")]
 fn assert_writer_stopped(path: &Path, group: Pid) {
     let pid: u32 = fs::read_to_string(path).unwrap().trim().parse().unwrap();

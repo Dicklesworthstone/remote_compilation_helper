@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -227,6 +227,29 @@ fn verify_output_bindings(paths: &[PathBuf], bindings: &Bindings) -> Result<()> 
         }
     }
     Ok(())
+}
+
+/// Keep every output root open while the job is supervised. Worker cleaners
+/// spare a cache that a live process has open and otherwise judge it by its
+/// newest file, so a cache the build had not written to yet looked abandoned
+/// and was removed under it (bd-4vup3).
+fn hold_outputs(paths: &[PathBuf], bindings: &Bindings) -> Result<Vec<OwnedFd>> {
+    paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let held = rustix::fs::open(path, DIRECTORY_FLAGS, Mode::empty())
+                .map_err(|error| root_error("open output", index, error))?;
+            let opened = rustix::fs::fstat(&held)
+                .map_err(|error| root_error("stat held output", index, error))?;
+            if bindings.get(path) != Some(&identity(&opened)) {
+                return Err(Failure::unavailable(format!(
+                    "output[{index}] root changed during execution"
+                )));
+            }
+            Ok(held)
+        })
+        .collect()
 }
 
 /// Resolve known cache redirects even when their final directory is absent.
@@ -832,6 +855,8 @@ pub(super) struct Scanner {
     paths: Vec<PathBuf>,
     outputs: Vec<PathBuf>,
     bindings: Bindings,
+    /// Never read: being open is what protects the roots (`hold_outputs`).
+    _held_outputs: Vec<OwnedFd>,
     cargo_aliases: Aliases,
     pool_identity: [u8; 32],
     initial: OutputScan,
@@ -891,6 +916,7 @@ impl Scanner {
             paths,
             outputs: selected_outputs,
             bindings,
+            _held_outputs: Vec::new(),
             cargo_aliases,
             pool_identity,
             initial: OutputScan {
@@ -906,11 +932,12 @@ impl Scanner {
         let samples = scanner.sample()?.0;
         let free = samples.values().copied().min().unwrap_or(0);
         scanner.devices = samples.into_keys().collect();
-        scanner.initial = (|| {
+        (scanner._held_outputs, scanner.initial) = (|| {
+            let held = hold_outputs(&scanner.outputs, &scanner.bindings)?;
             scanner.verify_bindings()?;
             let initial = measure_outputs(&scanner.outputs, target, None, record_limit, || {})?;
             scanner.verify_bindings()?;
-            Ok(initial)
+            Ok((held, initial))
         })()
         .map_err(|mut failure: Failure| {
             failure.free = free;
