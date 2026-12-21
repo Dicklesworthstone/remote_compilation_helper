@@ -295,6 +295,20 @@ mod unix {
         }
     }
 
+    /// A pair without an unfinished owner can still have an empty source folder:
+    /// on a network mount, a `mkdir` that timed out may take effect after the
+    /// failed upload has released the pair. No later claim would get past that
+    /// folder. `rmdir` removes an empty directory and nothing else, so retire
+    /// that and refuse any other leftover.
+    fn retire_empty_root(root: &str) -> Result<()> {
+        match rustix::fs::unlinkat(CWD, root, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT | Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => {
+                require_root_absent(root)
+            }
+            Err(error) => Err(error).context("retire empty source pair root"),
+        }
+    }
+
     fn record_path(path: &str) -> Result<(&str, &str)> {
         let (parent, name) = path
             .rsplit_once('/')
@@ -359,7 +373,7 @@ mod unix {
                     owner_bytes.is_none() || owner_bytes == Some(RELEASED),
                     "source pair has an unfinished owner; refusing reuse"
                 );
-                require_root_absent(root)?;
+                retire_empty_root(root)?;
                 custody.publish(owner_name, &custody.token.clone(), owner.as_ref())?;
             }
             "recover" => {
@@ -578,6 +592,39 @@ mod unix {
                 b"preserve"
             );
             assert!(fixture.execute("claim", "bbb").is_err());
+        }
+
+        #[test]
+        fn claim_retires_only_an_empty_folder_that_no_owner_holds() {
+            let fixture = Fixture::new();
+            let root = &fixture.root;
+            std::fs::create_dir(root).unwrap();
+            fixture.execute("claim", "aaa").unwrap();
+            assert!(!root.exists(), "never owned");
+            // A timed-out mkdir takes effect after the failed upload's release.
+            fixture.execute("cancel-unowned", "aaa").unwrap();
+            std::fs::create_dir(root).unwrap();
+            fixture.execute("claim", "bbb").unwrap();
+            assert!(!root.exists(), "released");
+
+            // An unfinished owner keeps its folder, even an empty one.
+            std::fs::create_dir(root).unwrap();
+            assert!(fixture.execute("claim", "ccc").is_err());
+            assert!(fixture.execute("release", "bbb").is_err());
+            assert!(root.is_dir());
+            fixture.execute("cancel-unowned", "bbb").unwrap();
+
+            // Anything else stays where it is and still refuses the claim.
+            std::fs::write(root.join(".hidden"), b"source").unwrap();
+            assert!(fixture.execute("claim", "ccc").is_err());
+            assert_eq!(std::fs::read(root.join(".hidden")).unwrap(), b"source");
+            std::fs::rename(root, fixture.directory.join("retired")).unwrap();
+            let elsewhere = fixture.directory.join("empty");
+            std::fs::create_dir(&elsewhere).unwrap();
+            symlink(&elsewhere, root).unwrap();
+            assert!(fixture.execute("claim", "ccc").is_err());
+            assert!(root.is_symlink() && elsewhere.is_dir());
+            assert_eq!(std::fs::read(&fixture.owner).unwrap(), RELEASED);
         }
 
         #[test]
