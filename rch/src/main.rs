@@ -5660,7 +5660,7 @@ async fn handle_mirror_state(
 ) -> Result<()> {
     const COMMAND: &str = "workers stale-mirror-state";
     let workers = selected_reap_workers(filter)?;
-    let config = config::load_config().map_err(|error| anyhow::anyhow!("load config: {error}"))?;
+    let config = config::load_config()?;
     let policy = config.path_topology.to_policy();
     let deadline = gc_deadline(worker_timeout)?;
     let tasks = workers.iter().map(|worker| {
@@ -5819,7 +5819,7 @@ impl ReapSurfaceConfig {
 fn reap_surface_config(cli_roots: &[String]) -> Result<ReapSurfaceConfig> {
     use rch_common::stale_target_reap as reap;
 
-    let rch_config = config::load_config().map_err(|e| anyhow::anyhow!("load config: {e}"))?;
+    let rch_config = config::load_config()?;
     let pooled = &rch_config.remediation.pooled_target;
     let roots = rch_common::gc_roots::derive_gc_roots(pooled, cli_roots);
     let windows_roots = rch_common::gc_roots::derive_windows_gc_roots(pooled, cli_roots);
@@ -7769,7 +7769,7 @@ async fn handle_cache_warm(
     ctx: &OutputContext,
 ) -> Result<()> {
     let style = ctx.theme();
-    let rch_config = config::load_config().map_err(|e| anyhow::anyhow!("load config: {e}"))?;
+    let rch_config = config::load_config()?;
     let topology_policy = rch_config.path_topology.to_policy();
     let project_root = match project {
         Some(p) => p,

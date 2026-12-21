@@ -618,8 +618,7 @@ pub async fn status(ctx: &OutputContext, worker: Option<String>, watch: bool) ->
     let workers = fleet_workers(ctx, "fleet status")?;
     let target_workers = fleet_targets(ctx, "fleet status", &workers, worker.as_deref())?;
 
-    // Load configuration for fleet operations
-    let config = load_config().unwrap_or_default();
+    let config = load_config()?;
     let fleet_config = &config.fleet;
 
     // Get status for each worker
@@ -751,8 +750,7 @@ pub async fn verify(ctx: &OutputContext, worker: Option<String>) -> Result<()> {
     let workers = fleet_workers(ctx, "fleet verify")?;
     let target_workers = fleet_targets(ctx, "fleet verify", &workers, worker.as_deref())?;
 
-    // Load configuration for fleet operations
-    let config = load_config().unwrap_or_default();
+    let config = load_config()?;
     let fleet_config = &config.fleet;
 
     if !ctx.is_json() {
