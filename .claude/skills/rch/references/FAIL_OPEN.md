@@ -81,7 +81,8 @@ form in the summary, snake_case tag in JSON), and requested-worker refusals
 | `no_admissible_workers` | `no admissible workers: <summary>` | `rch admit "<cmd>"` lists per-candidate rejections (`critical_pressure`, `insufficient_slots`, `circuit_open`, `telemetry_stale`, `hard_preflight`, `missing_runtime`, `missing_toolchain`, `missing_rust_target`, `os_arch_mismatch`, `active_project_exclusion`, …) |
 | `no_matching_workers` | `no matching workers found` | an explicit `RCH_WORKER`/preferred set matched no configured worker; check ids with `rch workers list`. (The `os` gate surfaces as `no admissible workers: os_gate_excluded=… required_os=…` instead) |
 | `no_workers_with_runtime` | `no workers with Bun installed` (capitalized: `Bun`, `Go`, `Nix`, `Node`, `Rust`, `Zig`) | install the runtime on a worker, `rch workers capabilities --refresh` |
-| `selection_error` | `selection error: <msg>` — payloads seen: `restart_admission_barrier_active` (daemon just restarted; retry), `queue_timeout`, `hook_exited` | retry; if persistent capture `rch doctor --json` + `rch daemon logs -n 200` |
+| `selection_error` | `selection error: <msg>` — payloads seen: `restart_admission_barrier_active` (daemon just restarted; retry), `hook_exited` | retry; if persistent capture `rch doctor --json` + `rch daemon logs -n 200` |
+| `queue_timeout` | `selection error: queue_timeout; blocked when the queue wait ended: <code> (<workers>), …` (the list needs 2.1.48+ on both rch and rchd) | act on the most common code: `disk_headroom_*` → disk reservations and free space, `pressure.critical` → that host's memory or IO, `slots.insufficient` → genuinely full, so raise the wait or add slots |
 
 `affinity_pinned` / `affinity_fallback` are success paths and never appear in
 `local (...)`.

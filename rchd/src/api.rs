@@ -4299,6 +4299,9 @@ async fn handle_select_worker_request_inner(
         history: &ctx.history,
         queue_id: queued.id,
     };
+    // A timeout reports what blocked each worker in the latest round. The
+    // reason alone cannot tell a full fleet from one short of disk or memory.
+    let mut last_diagnostics = initial.diagnostics;
 
     loop {
         if local_wrapper_id
@@ -4363,7 +4366,7 @@ async fn handle_select_worker_request_inner(
                     worker: None,
                     reason: SelectionReason::SelectionError("queue_timeout".to_string()),
                     build_id: None,
-                    diagnostics: None,
+                    diagnostics: last_diagnostics,
                 },
                 None,
             ));
@@ -4504,6 +4507,8 @@ async fn handle_select_worker_request_inner(
                 None => ctx.history.release_queue_hold(queued.id),
             }
         }
+        // A lost reservation race carries no diagnostics; keep the round before.
+        last_diagnostics = response.diagnostics.or(last_diagnostics);
 
         tokio::time::sleep(QUEUE_POLL_INTERVAL).await;
     }
@@ -24283,6 +24288,16 @@ mod tests {
             deadline_resp.reason,
             SelectionReason::SelectionError("queue_timeout".to_string())
         );
+        let blocked = deadline_resp
+            .diagnostics
+            .expect("a timeout reports the last round");
+        let worker_a_codes = &blocked
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id.as_str() == "worker-a")
+            .expect("worker-a was considered")
+            .reason_codes;
+        assert_eq!(worker_a_codes, &["slots.insufficient"]);
         assert_eq!(
             ctx.history.queue_depth(),
             0,

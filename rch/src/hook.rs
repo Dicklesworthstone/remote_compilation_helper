@@ -1363,6 +1363,50 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
     ))
 }
 
+/// What stopped each worker in the last round before the queue wait ran out,
+/// grouped by reason code. Without it the caller cannot tell a full fleet from
+/// one short of disk or memory (bd-ysq58). Workers this request could never
+/// use are left out. An older daemon sends no diagnostics with a timeout.
+fn queue_timeout_blockers(response: &SelectionResponse) -> Option<String> {
+    use rch_common::WorkerSelectionDiagnosticDecision;
+    const WORKERS_NAMED: usize = 8;
+    if !matches!(&response.reason, SelectionReason::SelectionError(tag) if tag == "queue_timeout") {
+        return None;
+    }
+    let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for worker in &response.diagnostics.as_ref()?.workers {
+        let Some(code) = worker.reason_codes.first() else {
+            continue;
+        };
+        let never_eligible = worker.status.eq_ignore_ascii_case("disabled")
+            || matches!(
+                code.as_str(),
+                "selection.not_requested" | "worker.pinned_only"
+            );
+        if worker.final_decision == WorkerSelectionDiagnosticDecision::Deny && !never_eligible {
+            groups
+                .entry(code)
+                .or_default()
+                .push(worker.worker_id.as_str());
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    // Stable, so equally common reasons stay in code order.
+    groups.sort_by_key(|(_, workers)| std::cmp::Reverse(workers.len()));
+    let groups = groups
+        .into_iter()
+        .map(|(code, workers)| {
+            let named = workers[..workers.len().min(WORKERS_NAMED)].join(", ");
+            match workers.len().saturating_sub(WORKERS_NAMED) {
+                0 => format!("{code} ({named})"),
+                more => format!("{code} ({named} and {more} more)"),
+            }
+        })
+        .collect::<Vec<_>>();
+    (!groups.is_empty())
+        .then(|| format!("blocked when the queue wait ended: {}", groups.join(", ")))
+}
+
 fn exit_with_local_fallback(
     command: &str,
     reporter: &HookReporter,
@@ -6132,6 +6176,9 @@ pub async fn run_exec(
             let mut reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
+            if let Some(blockers) = queue_timeout_blockers(&response) {
+                reason = format!("{reason}; {blockers}");
+            }
             // Issue #63(c): an explicit --job admission with no admissible
             // worker refuses instead of silently compiling locally on the
             // orchestrator. Preserve the admission retry class through this prefix.
@@ -9127,6 +9174,57 @@ mod requested_worker_retry_tests {
                 workers,
             }),
         }
+    }
+
+    #[test]
+    fn a_queue_timeout_names_what_blocked_each_worker() {
+        let timeout = || SelectionReason::SelectionError("queue_timeout".to_owned());
+        let blocked = |id: &str, code: &str| diagnostic(id, Some(4), 4, 0, code);
+        let mut disabled = blocked("off", "worker.status_not_assignable");
+        disabled.status = "disabled".to_owned();
+        let mut usable = blocked("idle", "slots.insufficient");
+        usable.final_decision = WorkerSelectionDiagnosticDecision::Allow;
+
+        let mut reply = response(
+            timeout(),
+            vec![
+                blocked("ram", "pressure.critical"),
+                blocked("disk-a", "disk_headroom_reserved"),
+                blocked("other", "selection.not_requested"),
+                blocked("disk-b", "disk_headroom_reserved"),
+                disabled,
+                usable,
+            ],
+        );
+        assert_eq!(
+            queue_timeout_blockers(&reply).as_deref(),
+            Some(
+                "blocked when the queue wait ended: \
+                 disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)"
+            )
+        );
+
+        // Any other reason already carries its own explanation.
+        reply.reason = SelectionReason::AllWorkersBusy;
+        assert_eq!(queue_timeout_blockers(&reply), None);
+        // An older daemon sends the timeout alone.
+        reply.reason = timeout();
+        reply.diagnostics = None;
+        assert_eq!(queue_timeout_blockers(&reply), None);
+        // Nothing to add when no worker the request could use was denied.
+        let idle = response(timeout(), vec![blocked("x", "selection.not_requested")]);
+        assert_eq!(queue_timeout_blockers(&idle), None);
+
+        let many = (0..10)
+            .map(|n| blocked(&format!("w{n}"), "slots.insufficient"))
+            .collect();
+        assert_eq!(
+            queue_timeout_blockers(&response(timeout(), many)).as_deref(),
+            Some(
+                "blocked when the queue wait ended: \
+                 slots.insufficient (w0, w1, w2, w3, w4, w5, w6, w7 and 2 more)"
+            )
+        );
     }
 
     #[test]
