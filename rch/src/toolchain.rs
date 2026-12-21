@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const TOOLCHAIN_PROBE_BUDGET: Duration = Duration::from_secs(2);
+/// Bound for one `rustup show` and its fallback. A healthy host answers in
+/// about 50 ms, but on a saturated one the same query took up to 3.7 s. Giving
+/// up early there refuses the build or runs it on the already busy local host.
+const TOOLCHAIN_PROBE_BUDGET: Duration = Duration::from_secs(15);
 const MAX_TOOLCHAIN_PROBE_BYTES: u64 = 64 * 1024;
 
 /// Errors that can occur during toolchain detection.
@@ -1341,6 +1344,27 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rustup_query_slowed_by_a_busy_host_still_resolves() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("active"),
+            show_report(
+                "nightly-2026-08-31-x86_64-unknown-linux-gnu",
+                "it's the default toolchain",
+                true,
+            ),
+        )
+        .unwrap();
+        let rustup = root.join("slow-rustup");
+        script(&rustup, "#!/bin/sh\nsleep 3\ncat active\n");
+        let rustup = rustup.to_str().unwrap();
+        let info = detect_resolved_toolchain_with(root, None, rustup, rustup).unwrap();
+        assert_eq!(info.rustup_toolchain(), "nightly-2026-08-31");
     }
 
     #[cfg(unix)]

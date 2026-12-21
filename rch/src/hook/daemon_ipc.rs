@@ -382,9 +382,9 @@ fn unresolved_toolchain_refusal(
     Some(SelectionResponse {
         worker: None,
         reason: SelectionReason::SelectionError(
-            "client_toolchain_unresolved: Rust toolchain selection is missing or invalid; \
-             no worker was requested. Inspect the caller's Rustup selection and project pin \
-             before retrying; a worker default is not a substitute."
+            "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
+             resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
+             project pin (`rustup show`) before retrying; a worker default is not a substitute."
                 .to_owned(),
         ),
         build_id: None,
