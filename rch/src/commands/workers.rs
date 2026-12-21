@@ -1143,6 +1143,9 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
 
         println!("{}", stats_line);
         println!("    {}", format_worker_disk(&info.disk));
+        if let Some(cap) = info.max_build_growth_gib {
+            println!("    Configured growth cap: {cap} GiB per build");
+        }
         if let Some(disabled) = info.admin_disable.as_ref() {
             println!(
                 "    {}",
@@ -1153,12 +1156,20 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
             println!("    {}", style.warning(&warning));
         }
 
-        if !worker.tags.is_empty() {
+        // Keep the wire tags intact for existing clients. In human output
+        // the growth cap already has a label and units above.
+        let tags = worker
+            .tags
+            .iter()
+            .filter(|tag| !tag.starts_with(rch_common::types::GROWTH_CAP_TAG_PREFIX))
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        if !tags.is_empty() {
             println!(
                 "    {} {} {}",
                 style.key("Tags"),
                 style.muted(":"),
-                style.muted(&worker.tags.join(", "))
+                style.muted(&tags.join(", "))
             );
         }
 
@@ -1546,6 +1557,7 @@ pub async fn workers_policy(id: &str, ctx: &OutputContext) -> Result<()> {
 
     let report = WorkerPolicyReport {
         id: id.into(),
+        max_build_growth_gib: rch_common::types::worker_growth_cap(&worker.tags),
         execution_policy: execution,
         applies_to: "tracked_payload",
         enforcement_verified: false,
@@ -1567,6 +1579,9 @@ pub async fn workers_policy(id: &str, ctx: &OutputContext) -> Result<()> {
             report.mirror_root
         );
         println!("Isolated staging base: {:?}", report.staging_base);
+        if let Some(cap) = report.max_build_growth_gib {
+            println!("Configured growth cap: {cap} GiB per build");
+        }
         println!("Source namespace: {}", report.source_topology.describe());
         println!("Configuration only. Enforcement and checkout isolation remain unverified.");
     }

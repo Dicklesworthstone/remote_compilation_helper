@@ -2403,7 +2403,7 @@ fn workers_policy_uses_the_current_project_for_both_mirror_and_probe() -> anyhow
     std::fs::write(
         home.join("workers.toml"),
         "[[workers]]\nid='w'\nhost='fixture.invalid'\nuser='fixture'\nidentity_file='missing'\n\
-         enabled=false\nremote_base='/data/staging'\n",
+         enabled=false\nremote_base='/data/staging'\nmax_build_growth_gib=12\n",
     )?;
     // A compatible reply requires the actual SSH check to request the
     // worker's staging base for both roots. Never execute the payload.
@@ -2454,13 +2454,16 @@ esac
     };
     let automatic = report(&nested, None)?;
     assert_eq!(automatic["ordinary_placement"], "off_root");
+    assert_eq!(automatic["max_build_growth_gib"], 12);
     assert_eq!(automatic["source_topology"]["outcome"], "compatible");
     let mirror = automatic["mirror_root"]
         .as_str()
         .context("missing mirror")?;
     assert!(mirror.starts_with("/data/staging/offroot/"));
     assert_eq!(automatic, report(&nested, Some(&scratch))?);
-    assert!(inspect(&nested, None, false)?.contains(mirror));
+    let plain = inspect(&nested, None, false)?;
+    assert!(plain.contains(mirror));
+    assert!(plain.contains("Configured growth cap: 12 GiB per build"));
 
     for data in [
         report(&canonical, None)?,
@@ -7677,8 +7680,11 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
     #[derive(Clone, Copy)]
     enum Scenario {
         Healthy,
+        LegacySelection,
         NoCommandCapability,
         PressureBlocked,
+        DiskRefused,
+        DiskReserved,
         UnverifiedHealth,
         StalePoolReadiness,
     }
@@ -7989,11 +7995,15 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                             "avg_duration_ms": 0
                         }
                     })
-                } else if route.starts_with("GET /select-worker") {
-                    assert!(
-                        route.contains("dry_run=1"),
-                        "diagnose must NEVER open a real build reservation: {route}"
-                    );
+                } else if route.starts_with("GET /select-worker")
+                    || route.starts_with("GET /admission-preview?request=")
+                {
+                    if route.starts_with("GET /select-worker") {
+                        assert!(
+                            route.contains("dry_run=1"),
+                            "diagnose must NEVER open a real build reservation: {route}"
+                        );
+                    }
                     let mk_diag = |id: &str, decision: &str, pressure: &str, codes: &[&str]| {
                         json!({
                             "worker_id": id,
@@ -8016,7 +8026,15 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                             "reason_codes": codes
                         })
                     };
-                    match mode {
+                    let selection = match mode {
+                        Scenario::LegacySelection => json!({
+                            "worker": {
+                                "id": "w1", "host": "127.0.0.1", "user": "u",
+                                "identity_file": "~/.ssh/id_rsa",
+                                "slots_available": 4, "speed_score": 80.0
+                            },
+                            "reason": "success",
+                        }),
                         Scenario::Healthy
                         | Scenario::UnverifiedHealth
                         | Scenario::StalePoolReadiness => json!({
@@ -8026,7 +8044,12 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                                 "user": "u",
                                 "identity_file": "~/.ssh/id_rsa",
                                 "slots_available": 4,
-                                "speed_score": 80.0
+                                "speed_score": 80.0,
+                                "disk_budget": {
+                                    "max_growth_bytes": 12 * rch_common::BuildDiskBudget::GIB,
+                                    "uncapped_growth_bytes": 20 * rch_common::BuildDiskBudget::GIB,
+                                    "min_free_bytes": 10 * rch_common::BuildDiskBudget::GIB
+                                }
                             },
                             "reason": "success",
                             "diagnostics": {
@@ -8058,6 +8081,32 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                                 ]
                             }
                         }),
+                        Scenario::DiskRefused | Scenario::DiskReserved => {
+                            let (reason, code, detail) = match mode {
+                                Scenario::DiskReserved => (
+                                    json!("all_workers_busy"),
+                                    "disk_headroom_reserved",
+                                    "request fits after competing disk reservations retire",
+                                ),
+                                _ => (
+                                    json!({"no_admissible_workers": "disk_headroom=1"}),
+                                    "disk_headroom_insufficient",
+                                    "requires 30 GiB including the floor, worker reported 27 GiB free",
+                                ),
+                            };
+                            let mut disk = mk_diag("w1", "deny", "healthy", &[code]);
+                            disk["final_reason"] = json!(detail);
+                            json!({
+                                "worker": null,
+                                "reason": reason,
+                                "diagnostics": {
+                                    "required_runtime": "rust", "estimated_cores": 2,
+                                    "min_success_rate": 0.7, "fallback_min_success_rate": 0.5,
+                                    "active_project_exclusion_count": 0,
+                                    "workers": [disk, mk_diag("w2", "deny", "healthy", &["target.missing"])]
+                                }
+                            })
+                        }
                         Scenario::PressureBlocked => json!({
                             "worker": null,
                             "reason": { "no_admissible_workers": "critical_pressure=3" },
@@ -8074,6 +8123,14 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                                 ]
                             }
                         }),
+                    };
+                    if route.starts_with("GET /admission-preview?request=") {
+                        json!({
+                            "protocol_version": rch_common::admission_preview::PROTOCOL_VERSION,
+                            "selection": selection,
+                        })
+                    } else {
+                        selection
                     }
                 } else {
                     json!({ "workers": [] })
@@ -8140,6 +8197,50 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
     let ready_queue = parse_json(&run_cli(&["--json", "queue"], &[]));
     assert_eq!(ready_queue["data"]["workers_available"], 3);
     assert_eq!(ready_queue["data"]["slots_available"], 12);
+
+    // Both human previews must describe the allowance from the daemon,
+    // even if the local config contains no cap or has a different floor.
+    for args in [
+        &["diagnose", "--dry-run", "--", "cargo", "build"][..],
+        &["admit", "--", "cargo", "build"],
+    ] {
+        let output = run_cli(args, &[]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.matches("Disk budget:").count(), 1, "{text}");
+        for field in ["growth 12 GiB", "from 20 GiB", "protected floor 10 GiB"] {
+            assert!(text.contains(field), "{text}");
+        }
+        *scenario.lock().unwrap() = Scenario::LegacySelection;
+        let legacy = run_cli(args, &[]);
+        assert!(legacy.status.success(), "{legacy:?}");
+        assert!(!String::from_utf8_lossy(&legacy.stdout).contains("Disk budget:"));
+        *scenario.lock().unwrap() = Scenario::Healthy;
+    }
+    for (mode, recommendation, detail) in [
+        (Scenario::DiskRefused, "defer", "27 GiB free"),
+        (
+            Scenario::DiskReserved,
+            "queue",
+            "competing disk reservations",
+        ),
+    ] {
+        *scenario.lock().unwrap() = mode;
+        let doc = parse_json(&run_cli(&["--json", "admit", "--", "cargo", "build"], &[]));
+        assert_eq!(doc["data"]["observation"], "observed", "{doc}");
+        assert_eq!(doc["data"]["recommendation"], recommendation, "{doc}");
+        let output = run_cli(&["admit", "--", "cargo", "build"], &[]);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains("w1 [disk_headroom_") && text.contains(detail),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Disk budget:") && !text.contains("w2"),
+            "{text}"
+        );
+    }
 
     // 3. Healthy fleet, zero command capability (classifier accepts while admission refuses).
     *scenario.lock().unwrap() = Scenario::NoCommandCapability;

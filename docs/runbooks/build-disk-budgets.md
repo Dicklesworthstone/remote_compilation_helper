@@ -18,14 +18,14 @@ history. The exact history key includes command options and the validated Cargo
 profile environment bound into the command before selection. A successful small
 package check cannot establish the requirement for a different workspace test.
 
-Without usable history, Rust commands start with these conservative estimates:
+Without usable history, RCH starts with these cold footprint estimates.
 
-| Command family | Ordinary command | Command with a broad build flag |
-| --- | ---: | ---: |
-| Cargo test, nextest, bench | 24 GiB | 32 GiB |
-| Cargo build, zigbuild | 8 GiB | 16 GiB |
-| Cargo check, clippy | 2 GiB | 8 GiB |
-| Cargo doc | 8 GiB | 8 GiB |
+| Command family | One literal package (`-p` or `--package`) | Other narrow commands | Broad build |
+| --- | ---: | ---: | ---: |
+| Cargo test, nextest, bench | 10 GiB | 24 GiB | 32 GiB |
+| Cargo build, zigbuild | 4 GiB | 8 GiB | 16 GiB |
+| Cargo check, clippy | 2 GiB | 2 GiB | 8 GiB |
+| Cargo doc | 8 GiB | 8 GiB | 8 GiB |
 
 The broad flags are `--workspace`, `--all`, `--all-targets`, and `--all-features`.
 These are command-based estimates, not a dependency graph or a prediction of
@@ -40,6 +40,42 @@ growth budget = ceil(estimated footprint + max(25% of that footprint, 2 GiB))
 
 A request's explicit `disk_headroom_gib` can raise this minimum. It cannot lower
 the budget below the estimate. The worker's free-space floor is added separately.
+
+### Reading a worker's budget
+
+Use `rch workers list --json` to check `max_build_growth_gib` on each enabled
+worker. For a disabled Linux worker, use `rch workers policy nitro --json`.
+Both commands read `workers.toml` and omit the field when no cap is configured.
+
+Run `rch admit --worker nitro -- cargo build --workspace` from the project
+to see the daemon's current decision.
+The preview shows the selected worker's growth allowance and protected floor.
+A conditional warm allowance also shows how much growth a fresh cold admission
+would need. A refusal lists the daemon's disk reason for each affected worker.
+The preview reserves no space. A failed disk preflight returns `defer`.
+If the request fits after competing reservations retire, the daemon can
+report a busy worker and recommend `queue`.
+
+For example, a cold workspace build starts at 16 GiB. Its 25% margin adds
+4 GiB, giving the 20 GiB budget seen in [#154](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/154).
+With `[selection] min_free_gb = 10.0` and no other reservations, that requires
+30 GiB free. The daemon rounds the floor up to whole GiB. A worker reporting
+decimal GB displays the 10 GiB floor as 10.7 GB. `disk_gb_per_slot` controls
+slot capacity independently of the 20 GiB calculation.
+
+If measurements support a smaller limit, set `max_build_growth_gib = 12`
+in that worker's `[[workers]]` entry in `workers.toml`, then run
+`rch daemon reload`. The cap applies last, including to explicit headroom
+and cold retries. In this example the new requirement is 22 GiB free.
+The worker can stop a job that exceeds its allowance with `RCH-E330`.
+Existing reservations keep their limits.
+
+`rch --json admit` reports byte counts under `data.selection.worker.disk_budget`.
+`max_growth_bytes` is the proposed allowance and `min_free_bytes` is the
+protected floor. `uncapped_growth_bytes` records the previous allowance when
+the cap reduced it. A missing budget from an older daemon gives no estimate.
+
+### Learning from completed builds
 
 History uses the largest unexpired measurement, preserving high-water samples
 within a bounded window of eight samples per key and a 30-day age limit. The

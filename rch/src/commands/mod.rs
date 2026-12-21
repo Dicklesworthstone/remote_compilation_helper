@@ -404,6 +404,7 @@ mod tests {
         std::fs::write(
             temp_dir.path().join("workers.toml"),
             "[[workers]]\nid='worker1'\nhost='fixture.invalid'\nenabled=true\n\
+             max_build_growth_gib=12\ntags=['fast','max_build_growth_gib:999']\n\
              [[workers]]\nid='parked'\nhost='parked.invalid'\nenabled=false\n",
         )
         .unwrap();
@@ -420,6 +421,12 @@ mod tests {
         assert_eq!(value["data"]["count"], 1);
         assert_eq!(value["data"]["workers"][0]["id"], "worker1");
         assert_eq!(value["data"]["workers"][0]["host"], "fixture.invalid");
+        let worker = &value["data"]["workers"][0];
+        assert_eq!(worker["max_build_growth_gib"], 12);
+        assert_eq!(
+            worker["tags"],
+            serde_json::json!(["fast", "max_build_growth_gib:12"])
+        );
     }
 
     #[test]
@@ -514,6 +521,7 @@ mod tests {
         assert_eq!(json["host"], "host");
         assert_eq!(json["total_slots"], 4);
         assert_eq!(json["tags"].as_array().unwrap().len(), 1);
+        assert!(json.get("max_build_growth_gib").is_none());
     }
 
     // -------------------------------------------------------------------------
@@ -545,6 +553,7 @@ mod tests {
                 total_slots: 8,
                 priority: 100,
                 tags: vec![],
+                max_build_growth_gib: None,
                 speedscore: None,
                 disk: Default::default(),
             },
@@ -557,6 +566,7 @@ mod tests {
                 total_slots: 16,
                 priority: 50,
                 tags: vec!["fast".to_string()],
+                max_build_growth_gib: None,
                 speedscore: Some(85.5),
                 disk: Default::default(),
             },

@@ -45,6 +45,9 @@ pub struct WorkerInfo {
     pub total_slots: u32,
     pub priority: u32,
     pub tags: Vec<String>,
+    /// Per-build growth limit from workers.toml. The daemon may need a reload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_build_growth_gib: Option<std::num::NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speedscore: Option<f64>,
     #[serde(flatten)]
@@ -66,6 +69,7 @@ impl From<&WorkerConfig> for WorkerInfo {
             total_slots: w.total_slots,
             priority: w.priority,
             tags: w.tags.clone(),
+            max_build_growth_gib: rch_common::types::worker_growth_cap(&w.tags),
             speedscore: None,
             disk: WorkerDiskInfo::default(),
             source_topology_mismatches: Vec::new(),
@@ -103,6 +107,9 @@ pub enum WorkerPolicy {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WorkerPolicyReport {
     pub id: String,
+    /// Configured per-build limit, independent of any daemon reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_build_growth_gib: Option<std::num::NonZeroU32>,
     pub execution_policy: WorkerPolicy,
     pub applies_to: &'static str,
     pub enforcement_verified: bool,

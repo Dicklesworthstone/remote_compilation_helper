@@ -831,6 +831,19 @@ where
 }
 
 fn print_worker_inventory(style: &Theme, selection: &DiagnoseWorkerSelection) {
+    // Both diagnose formats print the inventory. Older daemons can supply
+    // a selected worker's budget without sending per-worker diagnostics.
+    if let Some(budget) = selection
+        .worker
+        .as_ref()
+        .and_then(|worker| worker.disk_budget.as_ref())
+    {
+        println!(
+            "  {} {}",
+            style.key("Disk budget:"),
+            style.value(&format_preview_disk_budget(budget))
+        );
+    }
     let Some(inventory) = selection.inventory.as_ref() else {
         println!(
             "  {} {}",
@@ -2386,13 +2399,6 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                     style.value(&worker.slots_available.to_string())
                 );
                 println!("  {} {:.1}", style.key("Speed score:"), worker.speed_score);
-                if let Some(budget) = &worker.disk_budget {
-                    println!(
-                        "  {} {}",
-                        style.key("Disk budget:"),
-                        style.value(&format_preview_disk_budget(budget))
-                    );
-                }
                 println!(
                     "  {} {}",
                     style.key("Reason:"),
