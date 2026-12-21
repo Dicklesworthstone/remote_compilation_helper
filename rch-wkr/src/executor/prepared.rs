@@ -636,6 +636,81 @@ mod tests {
         assert!(!output.exists(), "workload ran after a cwd mismatch");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn selector_accepts_only_exact_layout_frames_and_encodes_the_reply_once() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path().canonicalize().unwrap();
+        let worker = project.join("worker");
+        let od = project.join("od");
+        let od_log = project.join("od.log");
+        rch_common::testing::write_program(
+            &worker,
+            "#!/bin/sh\nprintf \"$REPLY_FORMAT\"\nexit \"$REPLY_STATUS\"\n",
+            0o700,
+        );
+        rch_common::testing::write_program(
+            &od,
+            format!(
+                "#!/bin/sh\nprintf 'od\\n' >> {}\nexec {} \"$@\"\n",
+                super::super::quote_shell_argument(od_log.to_str().unwrap()),
+                super::super::quote_shell_argument(
+                    control_tool("od", &project).unwrap().to_str().unwrap()
+                ),
+            ),
+            0o700,
+        );
+        let head = control_tool("head", &project).unwrap();
+        let shell = control_tool("sh", &project).unwrap();
+        // The status the caller sees: the workload's own 23, or a refusal.
+        let run = |reply: &str, status: &str| {
+            std::fs::write(&od_log, "").unwrap();
+            let result = std::process::Command::new("/bin/sh")
+                .args(["-c", DISK_PREPARE_SELECTOR, "rch-worker-prepare"])
+                .args([&worker, &project, &project])
+                .args(["node", "exit 23"])
+                .args([&head, &od, &shell])
+                .current_dir(&project)
+                .env("REPLY_FORMAT", reply)
+                .env("REPLY_STATUS", status)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&od_log).unwrap(),
+                "od\n",
+                "{reply:?} started one od"
+            );
+            result.status.code()
+        };
+        for parents in ["0", "9", "10", "59", "60", "64"] {
+            let reply = format!("RCH_PREPARED_NODE_MODULES:{parents}\\n");
+            assert_eq!(run(&reply, "0"), Some(23), "{reply}");
+        }
+        for (reply, status) in [
+            ("RCH_PREPARED_NODE_MODULES:0\\n", "1"),
+            ("RCH_PREPARED_NODE_MODULES:0\\n", "10"),
+            ("RCH_PREPARED_NODE_MODULES:0", "0"),
+            ("RCH_PREPARED_NODE_MODULES:0\\n\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:0\\000\\n", "0"),
+            ("\\000RCH_PREPARED_NODE_MODULES:0\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:00\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:07\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:65\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:100\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES:a\\n", "0"),
+            ("RCH_PREPARED_NODE_MODULES\\n", "0"),
+            // Accepted as a layout, then refused: no literal PnP arguments.
+            ("RCH_PREPARED_YARN_PNP:0\\n", "0"),
+            ("unknown\\n", "0"),
+            ("", "0"),
+            ("", "121"),
+        ] {
+            assert_eq!(run(reply, status), Some(121), "{reply:?} {status}");
+        }
+    }
+
     #[test]
     fn pnp_launch_preserves_literal_compiler_arguments_without_a_shell() {
         let command = workload_command(

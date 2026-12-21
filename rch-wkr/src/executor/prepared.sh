@@ -39,17 +39,38 @@ rch_worker_prepare_output=$(
         printf 'RCH_PREPARE_STATUS:%s' "$rch_worker_prepare_status"
     } | "$rch_worker_prepare_head" -c 256 | "$rch_worker_prepare_od" -An -v -tx1
 ) || exit 121
+# od separates bytes with spaces and breaks its lines at a fixed width, so join
+# the bytes before matching: an unset IFS splits at both. The frame is a layout
+# marker, a parent count from 0 to 64 and a zero status, all as ASCII hex, where
+# the digit N is 3N. Matching starts no process. Encoding each candidate instead
+# started 130 of them before a failed preparation was reported, which took
+# seconds on a busy worker.
+rch_worker_prepare_frame=$(
+    unset IFS
+    set -f
+    set -- $rch_worker_prepare_output
+    IFS=
+    printf '%s' "$*"
+) || exit 121
 rch_worker_prepare_layout=unknown
-rch_worker_prepare_parents=0
-while [ "$rch_worker_prepare_parents" -le 64 ]; do
-    rch_worker_prepare_node=$(printf '%s\nRCH_PREPARE_STATUS:0' "RCH_PREPARED_NODE_MODULES:$rch_worker_prepare_parents" | "$rch_worker_prepare_od" -An -v -tx1) || exit 121
-    rch_worker_prepare_pnp=$(printf '%s\nRCH_PREPARE_STATUS:0' "RCH_PREPARED_YARN_PNP:$rch_worker_prepare_parents" | "$rch_worker_prepare_od" -An -v -tx1) || exit 121
-    case "$rch_worker_prepare_output" in
-        "$rch_worker_prepare_node") rch_worker_prepare_layout=node_modules; break ;;
-        "$rch_worker_prepare_pnp") rch_worker_prepare_layout=yarn_pnp; break ;;
-    esac
-    rch_worker_prepare_parents=$((rch_worker_prepare_parents + 1))
-done
+rch_worker_prepare_rest=
+case "$rch_worker_prepare_frame" in
+    # RCH_PREPARED_NODE_MODULES:
+    5243485f50524550415245445f4e4f44455f4d4f44554c45533a*)
+        rch_worker_prepare_layout=node_modules
+        rch_worker_prepare_rest=${rch_worker_prepare_frame#5243485f50524550415245445f4e4f44455f4d4f44554c45533a} ;;
+    # RCH_PREPARED_YARN_PNP:
+    5243485f50524550415245445f5941524e5f504e503a*)
+        rch_worker_prepare_layout=yarn_pnp
+        rch_worker_prepare_rest=${rch_worker_prepare_frame#5243485f50524550415245445f5941524e5f504e503a} ;;
+esac
+# The count, then a newline and RCH_PREPARE_STATUS:0
+case "$rch_worker_prepare_rest" in
+    3[0-9]0a5243485f505245504152455f5354415455533a30) ;;
+    3[1-5]3[0-9]0a5243485f505245504152455f5354415455533a30) ;;
+    363[0-4]0a5243485f505245504152455f5354415455533a30) ;;
+    *) rch_worker_prepare_layout=unknown ;;
+esac
 case "$rch_worker_prepare_layout" in
     node_modules)
         # Only this layout uses .bin. Adding it before preparation could let a
