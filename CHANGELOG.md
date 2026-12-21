@@ -5,7 +5,7 @@ Compilation Helper): the PreToolUse hook + CLI (`rch`), the local daemon (`rchd`
 worker agent (`rch-wkr`), the RABS build sidecar (`rabs-*`, `rabsd`), and the fleet
 dashboard (`dashboard/`).
 
-Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.46` (2026-12-20).
+Scope window: project inception (`v0.1.0`, 2026-01-25) through `v2.1.47` (2026-12-22).
 
 This document was rebuilt from git history (`git log --no-merges` per tag range, `git show`
 on representative commits), version tags (`git for-each-ref`), GitHub release metadata
@@ -29,6 +29,240 @@ history. They are kept as-is because the descriptions were verified against the 
 but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
+
+## 2.1.47 — 2026-12-22
+
+This release stops `rch-wkr` from killing builds that already finished on a slow disk and from losing a starting
+build's cache folder to worker cleaners, and cache cleanup no longer makes other builds on the worker wait out its
+deletions. A narrow `cargo test -p X` is now budgeted from its own package's history, a
+job pinned with `--worker` reaches a worker drained with `--allow-pinned`, and a saturated dispatcher no longer refuses
+builds because `rustup show` took more than 2 s. Worker and fleet maintenance commands need a confirmed daemon reply,
+an invalid config stops cache, GC and fleet commands instead of falling back to defaults, and the new
+`rch workers policy <id>` inspects a Linux worker before it is enabled.
+
+- **A slow receipt write no longer kills a build that already finished** (`bd-xwrmh`). After the workload exits,
+  `rch-wkr`'s disk supervisor writes its usage receipt durably (file fsync, rename, directory fsync). It did so on the
+  thread that sends the guardian's heartbeat, and the guardian stops the job's process group once the heartbeat is 3 s
+  old. One appended line plus the two syncs took 84 s on hz3 and over 3 s in 3 of 14 tries on hz4 (max 28 s), against
+  0.65 s at worst in 224 tries on fmd. The 2.1.46 test gate hit this stop on both hosts, each time after a trivial
+  command had already finished; no real build is known to have been lost this way. The receipt of a finished workload
+  is now written on a helper thread while heartbeats continue, for up to 300 s. The failure path is unchanged, because
+  the workload may still be running there. Not tested on macOS workers, and starting the workload still happens on the
+  heartbeat thread (`bd-qs0yy`)
+  ([`36121d66`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/36121d664a171c4dddace69b921b77b55b6e9859)).
+- **A starting build's cache folder is held open so worker cleaners leave it alone** (`bd-4vup3`). A build's cache
+  folder starts out empty, and until Cargo opens a file in it no process holds it open. The cleaner that removes idle
+  pools on Linux workers spares a cache that a live process has open and otherwise judges it by its newest file, so it
+  could remove the folder under a build that had just started or was waiting for admission. The supervisor then
+  stopped the build with RCH-E330 `stat output[0]: No such file or directory`; on vmi1149989 on 2026-12-20 a
+  `cargo clippy` exited 137 with that error. `rch-wkr`'s disk supervisor now opens each output root when it records
+  the root's identity and keeps it open until the supervisor exits; the build does not inherit the descriptor. Each of
+  the three such losses on record (vmi1149989 on 2026-12-18 and 2026-12-20, vmi1153651 on 2026-12-19) came seconds
+  after the cleaner's log recorded removing that exact folder. With the previous scanner, the new test finds no process
+  holding the empty folder open. The fix has not yet been observed on a live worker
+  ([`4e0b1265`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/4e0b126502635fb8da044322a772c967ad021f81)).
+- **Cache cleanup no longer holds up every build admission on a worker while it deletes** (`bd-mi576`). Every
+  collection that claims a folder held the worker registry's metadata lock from claiming it until it had sized and
+  removed it: rchd's stale-target passes and project-cache cleanup, `rch gc --apply`, and `rch-wkr`'s transfer-time
+  idle-cache collection. A build's admission waits at most 9 s for that lock, so a slow removal on a busy disk could
+  refuse unrelated builds with `RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY`. That refusal ended 15 strict-remote builds on
+  mac-studio and about 21 across the fleet in the 24 hours to 2026-12-21 18:20Z. Two earlier ones were caught during a
+  sweep (`bd-3n1qs`); the rest were not attributed to a cause. A collection now releases the lock once its claim on
+  the folder is published and takes it again to retire the claim. The claim still refuses any build whose source or
+  target roots overlap the folder, so only builds elsewhere stop waiting. force-resync and reserve-funded sweeps keep
+  the lock. Two collections on one worker no longer wait for each other's removal, so a pressure sweep can measure
+  free space before another removal lands and remove one idle cache more than it needed to
+  ([`d004d501`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d004d501853810f08f55314b360f3608c04585a0)).
+- **A narrow `cargo test -p X` is budgeted from its own package's history** (`bd-e4yxe`). Every narrow Cargo test in a
+  project shared one footprint family, so a one-crate filter was charged the heaviest `-p` test the project had ever
+  run. On 2026-12-20, `cargo test -p rch-common --lib -- cargo_run_invocation` had no record of its own and a 30.45 GiB
+  family high-water, so it reserved 39 GiB of growth (49 GiB free with the 10 GiB floor) and 2 of 19 workers could
+  admit it. rchd now also records each narrow Cargo command under a version 6 family keyed by its literal `-p` and
+  `--package` set (sorted, duplicates removed), and uses that family instead of the project-wide one once it has a
+  sample. Until then, and after a budget stop on the command or on its package family, the project-wide family applies
+  as before. At startup rchd builds each missing package family from the samples it already holds for that set's exact
+  commands, so the change takes effect with the upgrade instead of after one more oversized build per package set. In
+  mac-studio's book of 2026-12-21 that lowers 347 of 905 `cargo test` package sets, from a median of 39 GiB to 10 GiB,
+  and leaves the rest unchanged (computed from a copy of the book, not measured on a daemon). The cold estimate stays a
+  minimum, so nothing shrinks before a package set has evidence of its own. Wide,
+  package-less, `--exclude` and non-literal commands keep the old scope, and a command's own high-water still counts.
+  An undersized budget still costs a run stopped with RCH-E330, not a full disk. `rch footprints show --command` lists
+  the new row as a version 6 family whose command column shows the `-p` arguments, and project and command-scoped
+  forgets remove its samples. The bead stays open until the fleet shows package families funding narrow tests
+  ([`73a23479`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/73a2347915b4c0de272656cfd531405b75543f4e),
+  [`461612c4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/461612c47a0457dbda94b9f4d64cb568fc76a8f2)).
+- **A job pinned with `--worker` reaches a worker drained with `--allow-pinned`** (#156, `bd-rzjgc`). The 2.1.46 client
+  sent a one-worker pin as both `worker=X` and `preferred_workers=X`. rchd joins the two into one list, so its
+  reservation saw two entries instead of a pin and refused `rch exec --worker X` and `RCH_WORKER=X` on a pinned-only
+  worker, while its dry-run preview saw one entry. The client now sends a caller's single pin once. Automatic cold and
+  capacity retries keep the two-field form even when one candidate is left, so a retry that narrows to one worker never
+  becomes a pin; a retry of the caller's own pin stays one. rchd is unchanged, so a 2.1.47 client fixes this against a
+  2.1.46 daemon, and a 2.1.46 client is still refused by either
+  ([`a063f6f0`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a063f6f0d22e9d46025c1519ba9a95f5d82c6d91)).
+- **A saturated dispatcher no longer refuses builds because `rustup show` was slow** (`bd-00ha6`). The client gave
+  `rustup show` 2 s to name the active toolchain. On trj at load ~140 it took 0.9-3.7 s (2 of 8 calls over the limit;
+  other dispatchers answer in about 50 ms), and admission refused the build as `client_toolchain_unresolved`, blaming
+  the caller's pin. A caller that did not require a worker could compile on the busy host instead; an sbh gate from trj
+  lost four stage launches this way. The query and its fallback now share a 15 s limit, so a rustup that never answers
+  holds the command for up to 15 s, and the refusal adds that the selection may not have resolved in time. The bead
+  stays open until a day of trj dispatches shows no such refusal for an installed pin
+  ([`2328eb45`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2328eb4579c8ce46264144ef3bb7f35f522ecdb4)).
+- **A failed dependency install is reported at once on a busy worker** (`bd-yzv69`). Under the disk supervisor,
+  `rch-wkr` prepares Node and Bun dependencies in a small shell wrapper. The wrapper recognized the reply by encoding
+  each of 65 possible folder depths for two layouts with `od`, so a failed preparation started 130 processes before it
+  was reported. On two busy workers (load 25-35 on 10 CPUs) that took 6-10 s after the install had already failed. The
+  wrapper now decodes the reply itself and accepts the same replies as before; a successful preparation starts at least
+  two processes fewer
+  ([`d0497d09`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d0497d09f27ce3f02d48e730b1c00dfc9016935f)).
+- **A dead client's build gives its worker slots back sooner** (`bd-zx43j`). When a client dies, rchd recovers its job
+  in the background, and the build keeps its worker slots until that succeeds. After each failed try rchd waited twice
+  as long, from 10 minutes up to 6 hours. On 2026-12-21 five tries in a row for one job on trj ended in
+  `SSH command timed out after 15s`, which left 4 of trj's 8 slots reserved for more than five hours; the same recovery
+  run by hand then took 20 s. A job whose build still holds slots is now retried at most 10 minutes after a failure.
+  Other jobs keep the growing delay, and the SSH limit is unchanged
+  ([`a4703c1b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a4703c1bada24b28cbc7ce4c75f6821c162fdd88)).
+- **An empty leftover source folder no longer blocks a project on a worker** (`bd-an80x`). An isolated build stages its
+  source in a folder that must not exist when the build claims it. On mac-mini-max, whose staging folder is a network
+  mount, two `mkdir` calls timed out on 2026-12-21 but took effect on the server after the failed builds had given up
+  their claims. The next 26 `franken_whisper` builds were refused with `source pair has unretired source`, and nothing
+  would have cleared the two folders. A claim now first removes the folder if it is empty and no unfinished job owns
+  it. A folder with any content, a file or a symlink still refuses the claim
+  ([`91e4bebf`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/91e4bebf5c4f09b8f846224facd0d01ea7e136b2)).
+- **Worker and fleet maintenance commands require a confirmed daemon reply** (#156, `bd-y3k6t`, `bd-9v31e`).
+  `rch workers drain`, `enable` and `disable` could exit 0 after an empty or truncated daemon reply, and a refused
+  `drain --allow-pinned` printed a success envelope in JSON mode. They now need HTTP 200 and either the legacy `OK` or
+  JSON with `status: ok` whose `worker_id` and `action` match the request. A plain drain must report `draining`,
+  `drained` or `disabled`, and `--allow-pinned` must report `pinned_only`. Anything else exits 1 with RCH-E206 and the
+  worker, action and daemon message; a lost reply is not retried
+  ([`6009b2c9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6009b2c993853613eb74e7e5018ce77c74d0bd7b)).
+  `rch fleet drain`, `rch fleet deploy --drain-first` and the `rch dashboard` drain and enable keys accepted any reply
+  containing `"status":"ok"`: on 2.1.45 a fleet drain reported success for a reply naming another worker with
+  `new_status: pinned_only`. They now use the same check. A target missing from daemon status no longer counts as idle;
+  the idle wait needs each target listed once and still out of routing. `fleet deploy --drain-first` refuses before
+  draining anything when a target is `pinned_only`, missing or listed twice, and reports refusals as structured errors
+  ([`f59501f8`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/f59501f8f6462b874e6b7dd4e1a6d5578d862d77)).
+- **An invalid config stops cache, GC and fleet commands instead of falling back to defaults** (#177, `bd-hlwkg`). With
+  an invalid setting such as `transfer.verify_artifacts = true`, `rch cache clean` loaded the default config, scanned
+  the default staging base instead of the configured `transfer.remote_base` and reported a successful empty plan;
+  `--execute` used the same fallback. It now stops before scanning any directory, in preview and with `--execute`.
+  `transfer.remote_base` is always scanned and each `--base` adds one more directory
+  ([`073a2a2e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/073a2a2e8bec368dea9e9696d2fcdc171a0bc8f2)).
+  `rch cache warm`, `cache status`, `gc` and `workers stale-mirror-state` returned RCH-E504, `rch fleet status`
+  reported workers as unreachable and succeeded, and `rch fleet verify` returned RCH-E206. All of them now return the
+  same config error and remediation as `rch config show` (RCH-E004 for an invalid setting, RCH-E003 for a malformed
+  file) before any SSH connection
+  ([`621667b0`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/621667b03eb7d74e95295e6d1753fe549f4672e8)).
+- **Admission previews show the disk budget, and a disk-headroom refusal returns `defer`** (#154, #132, `bd-4x910`).
+  `rch --json admit` carried the selected worker's growth allowance and protected floor, but the terminal output showed
+  neither. `rch admit` and `rch diagnose` (with or without `--dry-run`) now print a line such as
+  `Disk budget: growth 20 GiB, protected floor 10 GiB`, noting a worker cap (`capped from`) or a warm-pool condition
+  with the growth a cold retry would need. When no worker is chosen, `rch admit` prints a `Disk:` line for each worker
+  refused on disk headroom, with the daemon's code and reason. A daemon summary of `disk_headroom=N` used to leave the
+  observation unknown and the recommendation null; it now counts as a hard preflight, so `rch admit` recommends
+  `defer`. A request that only waits for other reservations still gets `queue`
+  ([`a87aa803`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a87aa803b1fb305d386ea5d87de67f8d362f37e4),
+  [`da0d97fe`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/da0d97fe14b44f6ed8d4cd590e5616d252d0d9a7)).
+  `rch workers list` and `rch workers policy` show a configured `max_build_growth_gib` on its own line and as a JSON
+  field; before, only the `max_build_growth_gib:N` tag showed it, and that tag stays in JSON `tags`. The disk-budget
+  runbook works through the 20 GiB budget from #154.
+- **`rch workers policy <id>` inspects a Linux worker before it is enabled** (#104, `bd-2pwpw`, `bd-m7lpy`). The new
+  read-only command takes one exact worker ID from `workers.toml`, even an `enabled = false` entry, and runs from a
+  Unix dispatcher. Over SSH it runs the tracked launcher's policy selection without applying it, syncing files,
+  refreshing the daemon or starting a build. It reports the policy as `absent`, `configured` (user or system file, nice
+  level, slice and manager) or `refused` with the launcher's reason, plus the ordinary mirror root, the staging base
+  and the source namespace check. Missing and ambiguous IDs, workers declared as non-Linux and mock workers are refused
+  before SSH, and incomplete evidence fails the inspection. `--json` and `rch --schema workers policy` are supported.
+  It verifies neither enforcement nor that the mirror is separate from a live checkout
+  ([`582251d0`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/582251d0b040d3465f9886cdd60d7ff7601498b9)).
+  Like `exec`, `diagnose` and `admit`, it places a project outside the canonical root from the current directory, and
+  an explicit `RCH_CANONICAL_PROJECT_ROOT` still wins
+  ([`073a2a2e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/073a2a2e8bec368dea9e9696d2fcdc171a0bc8f2)).
+  `rch workers probe` and `rch doctor` now check each worker's own `remote_base` for off-root layouts. Keeping ordinary
+  builds out of developer checkouts on dual-role hosts is still open (`bd-p00ha`).
+- **`rch status` breaks down failed test commands by cause** (#160, `bd-zrr5o`). 2.1.46 stored a reason with each test
+  run, but nothing reported it: a live `rch status --json` showed 14,908 stored runs, 6,908 failed, with no breakdown.
+  `data.daemon.test_stats` now has `failures_by_reason`, summing to `failed_runs`, with `unknown` for rows that
+  have no reason (older rows) or an unrecognized one. `rch status` prints a line such as
+  `test failures 3, build failures 1, unknown 2` under the test command summary. The hook now reads evidence from the
+  command's own tool: Go's `--- FAIL:` and `[build failed]` lines and `go test -json` events, Bun's pass and fail
+  summary, and Cargo and nextest JSON events. Go and Bun failures were all `failed` before, and text that looks like
+  another tool's failure no longer counts. Older daemons omit the field
+  ([`d0a600ee`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d0a600eed9bbd96a95e9b4515d0cb6ae84349971)).
+- **`rch gc` names the processes that block its open-file check** (#181, `bd-jf6r1`). On Linux workers without the
+  dedicated process reader, the native census stopped at the first process it could not read (`/proc/1` on one worker)
+  and its error output was discarded, so `rch gc` showed only `gates.open_descriptors: false` and collected nothing
+  without saying why. `rch-wkr` now checks every process, retries the unreadable ones together (a 255 ms retry per
+  process could use up the snapshot deadline on a multi-user host) and writes one `RCH_GC_CENSUS_BLOCKER` record per
+  process it still cannot read. `rch gc --json` adds `gates.open_descriptor_blockers` (`pid`, best-effort `comm`,
+  `error`), and `rch gc --dry-run --verbose` prints them. The gate still fails closed: a process name is never
+  evidence, so unreadable SSH sessions and `(sd-pam)` still block collection until the worker has the dedicated reader
+  described in the worker-recovery runbook
+  ([`ba7aecf6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ba7aecf6583b39ef600ed5931f5b0ff905b42ae7)).
+- **An OS-gate refusal names the declared workers that are unavailable** (`bd-0yj73`). When every worker it examined
+  was excluded by the OS gate, rchd said ``no worker declares `os = "darwin"` in workers.toml`` even when workers.toml
+  declared Macs that were unreachable, disabled, circuit-open, pinned-only or outside the requested set. mac-studio
+  printed it 6 times in the 6 hours to 09:00Z on 2026-12-20, while mac-mini-max was in bypass recovery and mminiold
+  was disabled. The refusal now reads ``every worker that declares `os = "darwin"` is unavailable: mac-mini-max
+  (unreachable)``, giving each such worker's status and, where they apply, `not connected`, `circuit <state>`,
+  `pinned-only` and `not requested`. The old wording remains when no worker declares the OS
+  ([`41627bee`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/41627bee5b5eb9502f815b9ac07d4c84a0a132f6)).
+- **Pooling and bypass settings in `[remediation]` now take effect** (`bd-88zks`, `bd-ask3h`). `rch config` printed
+  `[remediation.pooled_target] pooling_enabled`, but nothing read it. Setting it to `false` now gives each job a unique
+  remote target directory, as `RCH_DISABLE_TARGET_REUSE=1` does
+  ([`567b571a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/567b571a14cc2064100228519b8e900ed4d2022c)).
+  `[remediation.temporary_bypass] backoff_initial_secs` and `backoff_max_secs` and `[remediation.auto_rejoin]
+  required_consecutive_passes` and `canary_required` were validated, but every bypass record started from the built-in
+  values. rchd now reads them at startup and applies them to each new bypass record and to a record re-armed for a
+  changed endpoint. Recovery after a timed disable still needs at least 2 passes and a canary, and records already on
+  disk keep their values
+  ([`60a1b3ff`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/60a1b3ff894f47b12095008a443f7f7b0519bf72)).
+  Every dispatcher sets the defaults today, so nothing changes until someone tunes these keys.
+- **Changed output:** `rch workers drain|enable|disable --json` report a refused or unconfirmed change as an error
+  envelope with RCH-E206 instead of a success envelope with `data.success: false`. `rch admit` recommends `defer`
+  instead of null when every worker failed the disk check. `rch status --json` may carry
+  `test_stats.failures_by_reason`, `rch gc --json` always carries `gates.open_descriptor_blockers`, and
+  `rch workers list --json` carries `max_build_growth_gib` when a cap is set. With an invalid config, cache, GC,
+  mirror-state and fleet commands return the config error instead of RCH-E504, RCH-E206 or success, and
+  `rch cache clean` fails. The `client_toolchain_unresolved` refusal reads "missing, invalid or did not resolve in
+  time" and names `rustup show`. `rch fleet deploy --drain-first` refusals are structured errors.
+- **Tests only:** rchd tests no longer depend on wall-clock timing on a loaded worker. Admission scans and recovery
+  probes run on a paused Tokio clock, and a test daemon counts as ready only after a complete `200 OK` health reply
+  (#151, `bd-co92z`,
+  [`b4c4ecd7`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b4c4ecd7153e11d14ac1e85981f8b3752bc0ab6b),
+  [`a65d67cc`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a65d67cc72f8379cf3284df91777279b510d15e1)).
+  Process-exit checks, stub programs and SSH readiness budgets in the client tests no longer race a busy host
+  ([`05e8bf4e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/05e8bf4ef01c47e0a20cba82fef7745b193b3b6c)).
+  One rabs-sandbox FIFO test runs on Linux only, so that crate's tests compile on macOS; other RABS crates still do not
+  build there (`bd-kcix9`,
+  [`63759e4a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/63759e4a899233402c5a2f5cb5449ba542363669)).
+
+**Upgrade:** upgrade `rch-wkr` on every worker first, then `rchd`, then `rch`. The finished-receipt fix, the held cache
+folders, the empty-folder claim and the GC blocker records need the new `rch-wkr`; against an older worker, `gates.open_descriptor_blockers` is
+an empty list. The registry lock is released by whichever binary runs the collection: `rchd` for its sweeps and
+project-cache cleanup, `rch` for `rch gc --apply`, and `rch-wkr` for transfer-time collection. Package-family budgets,
+the faster retry for dead clients, the OS-gate wording and the configured bypass settings need the new `rchd`, and
+rchd reads the bypass settings only at startup, not on `rch daemon reload`. The pinned-drain fix is in the client: a
+2.1.47 `rch` works against a 2.1.46 `rchd`, while a 2.1.46 client is still refused by a pinned-only worker. Older
+daemons keep the new version 6 rows in `history.footprints.json` but never use, show or forget them; after a downgrade
+they age out within 30 days, and a forget run under the old daemon leaves them for the next upgrade. Scripts that read
+`rch workers drain|enable|disable --json` must handle an RCH-E206 error envelope. Fully drain a pinned-only worker
+before `rch fleet deploy --drain-first`. Check that no config sets `pooling_enabled = false` or non-default bypass keys
+by accident, since they now take effect.
+
+**Known issues:** The held cache folders (`bd-4vup3`) and the released registry lock (`bd-mi576`) have not yet been
+observed on a live worker. The worker registry folder keeps growing (17,000-29,000 entries on the hosts measured, mostly
+activity locks), and pair-mode release waiters still list it under the lock four times a second (`bd-mi576`). Starting
+a workload
+still runs on the guardian's heartbeat thread, so a slow exec on a stalled disk could still trip the 3 s stop; this has
+not been observed (`bd-qs0yy`). The SSDs in hz3 and hz4 stall for seconds to minutes (`bd-idh88`). On Linux workers
+without the dedicated process reader, GC still frees nothing while SSH sessions are unreadable (#181). Ordinary builds
+on dual-role workers still go to the canonical mirror (`bd-p00ha`). Windows workers still refuse every build
+(`bd-wlkkr`). `rch jobs` is still slow on a machine with tens of thousands of old failed jobs (`bd-rqyhi`), the
+clean-overlay warm archive cache is still bypassed on the vmi hosts and hz3 (`bd-0m1np`), and workers never retire
+rustup toolchains (`bd-39sk8`). Disk budgets for commands outside a `-p` package family are as large as before
+(`bd-e4yxe`).
+
+Scope window: `v2.1.46..v2.1.47`.
 
 ## 2.1.46 — 2026-12-20
 
