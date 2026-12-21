@@ -14,6 +14,11 @@
 //!   for "the agent formed an intent";
 //! - the loop ends at the first invocation that exits 0 — GREEN — and
 //!   intent-to-green is `green.end - loop_start.begin` on that clock;
+//! - records carry no intent ID, so when one agent's invocations overlap
+//!   nothing says which of them share an intent. A failure is then resolved
+//!   only by a success that started after it ended, and a loop that turns
+//!   green across an overlap is AMBIGUOUS: counted apart, and kept out of
+//!   the completed loops, their percentiles and their stages;
 //! - a session that ends RED leaves an UNRESOLVED loop: counted and
 //!   reported, never dropped — a corpus where half the loops never
 //!   green is a finding, not noise;
@@ -183,6 +188,14 @@ pub struct IntentToGreenReport {
     /// Whole-loop intent-to-green percentiles (None when no loop
     /// completed — never a fabricated zero).
     pub intent_to_green: Option<Percentiles>,
+    /// Loops that turned green while some of their invocations overlapped,
+    /// in start order. Each runs to the end of the last overlapping
+    /// invocation. Not part of `loops`: which command answered which failure
+    /// is unknown.
+    pub ambiguous_loops: Vec<AgentLoop>,
+    /// Invocations that ran while another one of the same agent did, in any
+    /// loop.
+    pub overlapping_invocations: usize,
     /// Loops still red when their session's records ran out —
     /// the countermetric; a corpus that rarely greens is a finding.
     pub unresolved_loops: usize,
@@ -194,6 +207,23 @@ pub struct IntentToGreenReport {
     /// completed-loop invocations carry complete, non-truncated stage timings;
     /// stays `NotInstrumented` when rings are absent or truncated.
     pub stage_breakdown: MetricGroup<StageBreakdown>,
+}
+
+/// One invocation on an agent's timeline.
+struct TimedInvocation {
+    timing: InvocationTiming,
+    green: bool,
+    stages: Option<StageTimingsMs>,
+    stages_truncated: bool,
+}
+
+/// The loop an agent has open.
+struct OpenLoop {
+    start_ns: u64,
+    ingress_ms: u64,
+    ambiguous: bool,
+    invocations: usize,
+    stages: Vec<(Option<StageTimingsMs>, bool)>,
 }
 
 /// Reconstruct agent loops from corpus lines. Lines may arrive in any
@@ -217,61 +247,105 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
                 sessions
                     .entry((event.repo, run, agent, t.domain))
                     .or_insert_with(Vec::new)
-                    .push((
-                        t.start_ns,
-                        t.end_ns,
-                        t.ingress_ms,
-                        event.green,
-                        event.stages,
-                        event.stages_truncated,
-                    ));
+                    .push(TimedInvocation {
+                        timing: t,
+                        green: event.green,
+                        stages: event.stages,
+                        stages_truncated: event.stages_truncated,
+                    });
             }
             Err(_) => skipped_malformed += 1,
         }
     }
 
     let mut loops: Vec<AgentLoop> = Vec::new();
+    let mut ambiguous_loops: Vec<AgentLoop> = Vec::new();
+    let mut overlapping_invocations = 0;
     let mut unresolved_loops = 0;
     let mut completed_stage_samples: Vec<StageTimingsMs> = Vec::new();
     let mut completed_invocations_total = 0usize;
     let mut any_stage_missing = false;
     let mut any_stage_truncated = false;
     for ((repo, _, _, _), mut session) in sessions {
-        session
-            .sort_unstable_by_key(|(start, end, wall, green, _, _)| (*start, *end, *wall, *green));
+        session.sort_unstable_by_key(|i| {
+            (
+                i.timing.start_ns,
+                i.timing.end_ns,
+                i.timing.ingress_ms,
+                i.green,
+            )
+        });
         // Walk loops: start at first record (or first after a green),
         // close at the first green.
-        let mut loop_start = None;
-        let mut pending_stages: Vec<(Option<StageTimingsMs>, bool)> = Vec::new();
-        for (start, end, wall, green, stages, truncated) in session {
-            let (started, ingress_ms, count) = loop_start.get_or_insert((start, wall, 0));
-            *count += 1;
-            pending_stages.push((stages, truncated));
-            if green {
-                loops.push(AgentLoop {
-                    repo: repo.clone(),
-                    started_at_unix_ms: *ingress_ms,
-                    intent_to_green_ms: (end - *started) / 1_000_000,
-                    invocations: *count,
-                });
-                completed_invocations_total += pending_stages.len();
-                for (sample, is_trunc) in pending_stages.drain(..) {
-                    if is_trunc {
-                        any_stage_truncated = true;
-                    }
-                    match sample {
-                        Some(s) => completed_stage_samples.push(s),
-                        None => any_stage_missing = true,
-                    }
+        let mut open: Option<OpenLoop> = None;
+        let mut session = session.into_iter().peekable();
+        while let Some(first) = session.next() {
+            // Invocations that overlap, directly or through one another. An
+            // invocation that ran alone is a group of its own.
+            let mut end_ns = first.timing.end_ns;
+            let current = open.get_or_insert_with(|| OpenLoop {
+                start_ns: first.timing.start_ns,
+                ingress_ms: first.timing.ingress_ms,
+                ambiguous: false,
+                invocations: 0,
+                stages: Vec::new(),
+            });
+            let mut group = vec![first];
+            while let Some(next) = session.next_if(|next| next.timing.start_ns < end_ns) {
+                end_ns = end_ns.max(next.timing.end_ns);
+                group.push(next);
+            }
+            if group.len() > 1 {
+                current.ambiguous = true;
+                overlapping_invocations += group.len();
+            }
+            // Every failure of an earlier group ended before this one began.
+            let last_red_end = group
+                .iter()
+                .filter(|i| !i.green)
+                .map(|i| i.timing.end_ns)
+                .max();
+            let resolved = group
+                .iter()
+                .any(|i| i.green && last_red_end.is_none_or(|end| i.timing.start_ns >= end));
+            current.invocations += group.len();
+            current
+                .stages
+                .extend(group.iter().map(|i| (i.stages, i.stages_truncated)));
+            if !resolved {
+                continue;
+            }
+            let Some(closed) = open.take() else {
+                continue;
+            };
+            let agent_loop = AgentLoop {
+                repo: repo.clone(),
+                started_at_unix_ms: closed.ingress_ms,
+                intent_to_green_ms: (end_ns - closed.start_ns) / 1_000_000,
+                invocations: closed.invocations,
+            };
+            if closed.ambiguous {
+                ambiguous_loops.push(agent_loop);
+                continue;
+            }
+            loops.push(agent_loop);
+            completed_invocations_total += closed.stages.len();
+            for (sample, is_trunc) in closed.stages {
+                if is_trunc {
+                    any_stage_truncated = true;
                 }
-                loop_start = None;
+                match sample {
+                    Some(s) => completed_stage_samples.push(s),
+                    None => any_stage_missing = true,
+                }
             }
         }
-        if loop_start.is_some() {
+        if open.is_some() {
             unresolved_loops += 1;
         }
     }
     loops.sort_by_key(|l| l.started_at_unix_ms);
+    ambiguous_loops.sort_by_key(|l| l.started_at_unix_ms);
     let durations: Vec<u64> = loops.iter().map(|l| l.intent_to_green_ms).collect();
     let stage_breakdown = if !loops.is_empty()
         && completed_invocations_total > 0
@@ -313,6 +387,8 @@ pub fn reconstruct(lines: &[&str]) -> IntentToGreenReport {
     IntentToGreenReport {
         intent_to_green: percentiles(&durations),
         loops,
+        ambiguous_loops,
+        overlapping_invocations,
         unresolved_loops,
         skipped_malformed,
         unknown_timing_or_identity,
@@ -347,6 +423,8 @@ pub fn report_to_ndjson(report: &IntentToGreenReport) -> String {
         "schema": "rabs.intent-to-green",
         "schema_version": 1,
         "completed_loops": report.loops.len(),
+        "ambiguous_loops": report.ambiguous_loops.len(),
+        "overlapping_invocations": report.overlapping_invocations,
         "unresolved_loops": report.unresolved_loops,
         "skipped_malformed": report.skipped_malformed,
         "unknown_timing_or_identity": report.unknown_timing_or_identity,
@@ -1016,6 +1094,142 @@ mod tests {
             parsed["stage_breakdown"]["not_instrumented"].is_string(),
             "stage decomposition is honestly unmeasured until the taps exist"
         );
+    }
+
+    /// Each loop's `(intent_to_green_ms, invocations)`.
+    type Loops = Vec<(u64, usize)>;
+
+    /// `(completed, ambiguous, overlapping invocations, unresolved)`. The same
+    /// in file order, reversed and rotated.
+    fn outcome(lines: &[String]) -> (Loops, Loops, usize, usize) {
+        let summary = |refs: &[&str]| {
+            let report = reconstruct(refs);
+            let sizes = |loops: &[AgentLoop]| {
+                loops
+                    .iter()
+                    .map(|l| (l.intent_to_green_ms, l.invocations))
+                    .collect::<Vec<_>>()
+            };
+            (
+                sizes(&report.loops),
+                sizes(&report.ambiguous_loops),
+                report.overlapping_invocations,
+                report.unresolved_loops,
+            )
+        };
+        let mut refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let expected = summary(&refs);
+        for _ in 0..refs.len() {
+            refs.rotate_left(1);
+            assert_eq!(summary(&refs), expected);
+        }
+        refs.reverse();
+        assert_eq!(summary(&refs), expected);
+        expected
+    }
+
+    #[test]
+    fn a_success_cannot_resolve_a_failure_that_ends_later() {
+        // The failure has 70 ms to run when the other command succeeds.
+        let red = line("~/a", 100, 100, 1);
+        let green = line("~/a", 110, 20, 0);
+        assert_eq!(
+            outcome(&[red.clone(), green.clone()]),
+            (vec![], vec![], 2, 1)
+        );
+
+        // Another agent's success is a loop of its own, as before.
+        let mut other: serde_json::Value = serde_json::from_str(&green).unwrap();
+        other["timing"]["agent"] = 2.into();
+        assert_eq!(
+            outcome(&[red.clone(), other.to_string()]),
+            (vec![(20, 1)], vec![], 0, 1)
+        );
+
+        // A later success answers both. The loop had an overlap, so it is not
+        // a completed one.
+        assert_eq!(
+            outcome(&[red.clone(), green, line("~/a", 300, 50, 0)]),
+            (vec![], vec![(250, 3)], 2, 0)
+        );
+
+        // Intervals are half-open: a success that starts as the failure ends
+        // is the next attempt. One that starts with it is not.
+        assert_eq!(
+            outcome(&[red.clone(), line("~/a", 200, 30, 0)]),
+            (vec![(130, 2)], vec![], 0, 0)
+        );
+        assert_eq!(
+            outcome(&[red, line("~/a", 100, 30, 0)]),
+            (vec![], vec![], 2, 1)
+        );
+    }
+
+    #[test]
+    fn overlapping_successes_are_not_separate_completed_loops() {
+        // Equal records may be two submissions: both are counted.
+        let green = line("~/a", 110, 20, 0);
+        assert_eq!(
+            outcome(&[green.clone(), green]),
+            (vec![], vec![(20, 2)], 2, 0)
+        );
+        // Either success could have answered the earlier failure. The next
+        // loop starts clean.
+        assert_eq!(
+            outcome(&[
+                line("~/a", 20, 50, 1),
+                line("~/a", 100, 100, 0),
+                line("~/a", 110, 20, 0),
+                line("~/a", 400, 10, 1),
+                line("~/a", 500, 10, 0),
+            ]),
+            (vec![(110, 2)], vec![(180, 3)], 2, 0)
+        );
+        // The last success overlaps the middle one but started after the
+        // failure ended.
+        assert_eq!(
+            outcome(&[
+                line("~/a", 100, 100, 1),
+                line("~/a", 150, 150, 0),
+                line("~/a", 250, 150, 0),
+            ]),
+            (vec![], vec![(300, 3)], 3, 0)
+        );
+    }
+
+    #[test]
+    fn ambiguous_loops_are_reported_without_percentiles_or_stages() {
+        let staged = |line: String| {
+            let mut value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            value["stage_timings_ms"] = serde_json::json!({
+                "queueing_ms": 1, "capture_ms": 1, "key_ms": 1, "lookup_ms": 1,
+                "transfer_ms": 1, "execution_ms": 9, "materialization_ms": 1,
+                "notification_ms": 1, "cancellation_ms": 0, "retries_ms": 0
+            });
+            value.to_string()
+        };
+        // Only the overlapping pair lacks stages.
+        let lines = [
+            staged(line("~/a", 10, 40, 1)),
+            staged(line("~/a", 60, 20, 0)),
+            line("~/a", 100, 100, 0),
+            line("~/a", 110, 20, 0),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let report = reconstruct(&refs);
+        assert_eq!(report.intent_to_green.unwrap().samples, 1);
+        let MetricGroup::Measured(stages) = &report.stage_breakdown else {
+            panic!("{:?}", report.stage_breakdown);
+        };
+        assert_eq!(stages.total_invocations, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&report_to_ndjson(&report)).unwrap();
+        assert_eq!(parsed["completed_loops"], 1);
+        assert_eq!(parsed["ambiguous_loops"], 1);
+        assert_eq!(parsed["overlapping_invocations"], 2);
+
+        let report = reconstruct(&refs[2..]);
+        assert_eq!(report.intent_to_green, None);
+        assert_eq!(report.loops, []);
     }
 
     #[test]

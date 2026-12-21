@@ -943,6 +943,8 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         "concurrency": concurrency_json(&report.concurrency),
         "intent_to_green": {
             "completed_loops": report.intent_to_green.loops.len(),
+            "ambiguous_loops": report.intent_to_green.ambiguous_loops.len(),
+            "overlapping_invocations": report.intent_to_green.overlapping_invocations,
             "unknown_timing_or_identity": report.intent_to_green.unknown_timing_or_identity,
             "skipped_malformed": report.intent_to_green.skipped_malformed,
             "unresolved_loops": report.intent_to_green.unresolved_loops,
@@ -1015,9 +1017,12 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
             )
         });
     lines.push(format!(
-        "  intent_to_green: {} completed loops{latency}, {} unresolved, unknown timing or identity={}",
+        "  intent_to_green: {} completed loops{latency}, {} ambiguous, {} unresolved, \
+         overlapping invocations={}, unknown timing or identity={}",
         intent.loops.len(),
+        intent.ambiguous_loops.len(),
         intent.unresolved_loops,
+        intent.overlapping_invocations,
         intent.unknown_timing_or_identity
     ));
     match &intent.stage_breakdown {

@@ -1837,8 +1837,11 @@ one agent in one repository, run and clock domain. It starts at the first
 invocation after the preceding success and ends at the first successful
 completion in that sequence. A failed check followed by a successful test
 includes the time between them. Another agent's success leaves that loop
-open. Read `unresolved_loops` alongside the percentiles to see how much
-work never reached green.
+open. So does a success that started before the failure ended: records do
+not say which of an agent's overlapping commands belong together. A loop that
+reaches green after such an overlap counts in `ambiguous_loops`, outside the
+percentiles. Read `ambiguous_loops` and `unresolved_loops` alongside the
+percentiles to see how much work they leave out.
 
 `rabs-replay inspect invocations.ndjsonl --json | jq .intent_to_green.stage_breakdown`
 shows per-invocation percentiles for completed loops. A failed check and its

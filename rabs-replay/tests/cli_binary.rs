@@ -453,7 +453,8 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(
         report["intent_to_green"],
         serde_json::json!({
-            "completed_loops": 0, "unresolved_loops": 1,
+            "completed_loops": 0, "ambiguous_loops": 0, "unresolved_loops": 1,
+            "overlapping_invocations": 0,
             "unknown_timing_or_identity": 1, "skipped_malformed": 0,
             "percentiles": null,
             "stage_breakdown": {"not_instrumented": "at least one completed loop"}
@@ -489,6 +490,34 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
     assert_eq!(intent["unknown_timing_or_identity"], 1);
     assert_eq!(intent["percentiles"]["p50_ms"], 11000);
     assert!(inspect(&pending, false).contains("1 completed loops (p50=11000ms"));
+
+    // The same agent's quick success while the failure is still running
+    // answers nothing.
+    let mut quick = retry.clone();
+    let start = serde_json::from_str::<serde_json::Value>(&lines[1]).unwrap()["timing"]["start_ns"]
+        .as_u64()
+        .unwrap();
+    quick["timing"]["start_ns"] = (start + 1_000_000).into();
+    quick["timing"]["end_ns"] = (start + 2_000_000).into();
+    quick["timing"]["elapsed_ns"] = 1_000_000.into();
+    quick["duration_ms"] = 1.into();
+    let quick = quick.to_string();
+    for (first, second) in [(&quick, &lines[1]), (&lines[1], &quick)] {
+        fs::write(&pending, format!("{first}\n{second}\n")).unwrap();
+        let report: serde_json::Value = serde_json::from_str(&inspect(&pending, true)).unwrap();
+        let intent = &report["intent_to_green"];
+        assert_eq!(intent["completed_loops"], 0);
+        assert_eq!(intent["unresolved_loops"], 1);
+        assert_eq!(intent["overlapping_invocations"], 2);
+        assert_eq!(intent["percentiles"], serde_json::Value::Null);
+        let text = inspect(&pending, false);
+        assert!(
+            text.contains(
+                "0 completed loops, 0 ambiguous, 1 unresolved, overlapping invocations=2,"
+            ),
+            "{text}"
+        );
+    }
     check_retry_stages(&base.join("stages.ndjsonl"), &lines[1], retry);
 
     let mut second: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
