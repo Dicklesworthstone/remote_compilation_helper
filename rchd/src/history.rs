@@ -6466,6 +6466,89 @@ mod tests {
     }
 
     #[test]
+    fn a_book_without_package_families_gains_them_from_its_exact_samples_on_load() {
+        // bd-e4yxe: the book a 2.1.46 daemon leaves behind. Every narrow test
+        // was recorded under its exact command and the project-wide family.
+        let project = "remote_compilation_helper-f59f0839";
+        let clean_overlay = format!("{project}::clean-overlay::0123456789abcdef");
+        let outlier = "env RABS_COVERAGE_COMPILE_ALL=1 cargo test -p rabs-protocol -p rabs-cas";
+        let new_filter = "cargo test -p rch-common --lib -- a_filter_never_run_before";
+        let stopped_set = "cargo test -p rch-wkr --test setsid";
+        let wide = "cargo test --workspace";
+        let now = Utc::now().timestamp();
+        let mut old = FootprintBook::default();
+        for (command, growth, age, complete) in [
+            (outlier, 39.39, 900, false),
+            (
+                "cargo test -p rch-common --test footprints",
+                12.5,
+                800,
+                true,
+            ),
+            ("cargo test -p rch-common --lib -- hooks::", 1.0, 700, false),
+            ("cargo test -p rchd --bin rchd", 14.0, 600, false),
+            (wide, 30.0, 500, false),
+        ] {
+            old.record(
+                &footprint_key(&clean_overlay, command),
+                growth,
+                now - age,
+                complete,
+            );
+            old.record(
+                &family_footprint_key(project, command),
+                growth,
+                now - age,
+                false,
+            );
+        }
+        old.record_budget_stop(&footprint_key(project, stopped_set), 13.0, now - 400);
+        // This set was measured by a newer daemon already.
+        old.record(
+            &package_family_footprint_key(project, "cargo test -p rchd").unwrap(),
+            11.0,
+            now - 300,
+            false,
+        );
+        let learned = |book: &FootprintBook, command: &str| {
+            BuildHistory::learned_footprint_from_book(book, project, command, now)
+        };
+        assert_eq!(learned(&old, new_filter), Some(39.39), "before the load");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("history.footprints.json");
+        old.persist(&path).unwrap();
+        let loaded = FootprintBook::load(&path);
+        assert_eq!(
+            learned(&loaded, new_filter),
+            Some(12.5),
+            "funded by the largest measurement of its own package set, not the smallest or latest"
+        );
+        let family = package_family_footprint_key(project, new_filter).unwrap();
+        assert!(
+            !loaded.has_complete_observation(&family, now),
+            "another command's complete build proves nothing about this one"
+        );
+        assert_eq!(learned(&loaded, outlier), Some(39.39));
+        assert_eq!(
+            learned(&loaded, "cargo test -p rchd --test stability"),
+            Some(11.0),
+            "an existing package family is left alone"
+        );
+        assert_eq!(
+            learned(&loaded, "cargo test -p rch-wkr --test source_lock"),
+            Some(39.39),
+            "a seeded budget stop still widens to the project-wide family"
+        );
+        assert_eq!(
+            learned(&loaded, "cargo test -p rch-hook"),
+            Some(39.39),
+            "a package set with no measurement keeps the project-wide family"
+        );
+        assert_eq!(learned(&loaded, wide), learned(&old, wide));
+    }
+
+    #[test]
     fn total_output_without_growth_never_establishes_a_family_footprint() {
         for exit_code in [0, 101] {
             let history = BuildHistory::new(10);

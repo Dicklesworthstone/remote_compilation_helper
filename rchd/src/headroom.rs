@@ -988,6 +988,7 @@ impl FootprintBook {
             Err(_) => Self::default(),
         };
         book.merge_run_stamped_keys();
+        book.seed_package_families();
         book
     }
 
@@ -1010,7 +1011,45 @@ impl FootprintBook {
                 merged.entry(rekeyed).or_default().extend(samples);
             }
         }
-        for (key, mut samples) in merged {
+        self.replay_samples(merged);
+    }
+
+    /// Package families start with the daemon that first writes them, but
+    /// learning also records every build under its exact command. Rebuild a
+    /// package family that has no row from the exact rows of its package set.
+    /// Otherwise an upgraded daemon funds each package set from the project's
+    /// heaviest narrow command until one of its builds is admitted at that
+    /// size, and then from that one sample alone, below what the set's other
+    /// commands already measured (bd-e4yxe). An existing row is left alone.
+    fn seed_package_families(&mut self) {
+        let mut seeded: HashMap<String, Vec<FootprintSample>> = HashMap::new();
+        for (key, samples) in &self.entries {
+            let Ok((3, project, command)) = serde_json::from_str::<(u32, String, String)>(key)
+            else {
+                continue;
+            };
+            let Some(family) = package_family_footprint_key(&project, &command)
+                .filter(|family| !self.entries.contains_key(family))
+            else {
+                continue;
+            };
+            // As when learned: a family sample keeps its budget stop and
+            // never proves a complete build of another command.
+            seeded
+                .entry(family)
+                .or_default()
+                .extend(samples.iter().map(|sample| FootprintSample {
+                    complete: false,
+                    ..*sample
+                }));
+        }
+        self.replay_samples(seeded);
+    }
+
+    /// Merge samples into their rows, replayed oldest first through the
+    /// retention rule a new sample takes.
+    fn replay_samples(&mut self, rows: HashMap<String, Vec<FootprintSample>>) {
+        for (key, mut samples) in rows {
             samples.extend(self.entries.remove(&key).unwrap_or_default());
             samples.sort_by_key(|sample| sample.observed_unix);
             let entry = self.entries.entry(key).or_default();
@@ -2152,7 +2191,12 @@ mod tests {
         let run_free = footprint_key("p", &row("20261215T000000Z"));
         let mut keys: Vec<_> = loaded.entries.keys().cloned().collect();
         keys.sort();
-        let mut expected = vec![run_free.clone(), footprint_key("p", "cargo test -p core")];
+        let mut expected = vec![
+            run_free.clone(),
+            footprint_key("p", "cargo test -p core"),
+            // Seeded from the exact row by the same load.
+            package_family_footprint_key("p", "cargo test -p core").unwrap(),
+        ];
         expected.sort();
         assert_eq!(keys, expected, "no run-stamped key survives the load");
         let samples: Vec<_> = loaded.entries[&run_free]

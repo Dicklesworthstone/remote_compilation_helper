@@ -99,7 +99,9 @@ for the command, so `cargo test -p small` is no longer charged the largest
 package family's largest sample is a build the worker stopped at its budget,
 the project's narrow family applies. The cold estimate remains a minimum.
 `rch footprints show --command` lists the package family as a version 6 family
-row whose command column shows its `-p` arguments.
+row whose command column shows its `-p` arguments. At startup the daemon builds
+any missing package family from the measurements it already holds for that
+package set's exact commands.
 
 ### Retained Cargo pools and incremental admission
 
