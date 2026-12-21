@@ -1948,6 +1948,33 @@ that run, replay retains the local evidence and leaves that domain out of
 the calibrated join. The caller supplies the measurements. Replay cannot
 establish their accuracy from matching wall-clock timestamps.
 
+#### Showing which tool contexts a trial captured
+
+`inspect` reports two things under `b003_coverage`. `distinct_repos`,
+`tools_present` and `missing_tools` count labels: `distinct_repos` is the
+number of working directories, and two of those can lie in one repository.
+`satisfies_two_repo_all_contexts` asks whether all ten tool contexts were
+captured in each of two repositories. A record holds only a redacted
+directory, so the answer is `false` until you say which repositories you ran.
+Give each its own `RCH_BENCH_SESSION`, then pass `--capture-trial FILE` with
+the session digests from the spool:
+
+```json
+{
+  "schema": "rabs.capture-trial.v1",
+  "captures": [
+    {"repository": "rch", "session": 17, "root": "~/work/remote_compilation_helper"},
+    {"repository": "asupersync", "session": 18, "root": "~/work/asupersync"}
+  ]
+}
+```
+
+A record counts for a repository when its session matches, its directory lies
+under `root`, and the tool's own exit was observed. `captured` then shows the
+records and the missing contexts of each repository, and `unmet` says why the
+answer is `false`. One rejected line is enough for that. The report cannot
+notice a tool that ran without leaving a record.
+
 ### Named Cargo JSON for installer consumers
 
 An installer can request caller-visible Cargo JSON when building named binaries

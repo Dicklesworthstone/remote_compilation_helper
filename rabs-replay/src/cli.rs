@@ -17,7 +17,7 @@ use rabs_protocol::dashboards::{
     TerminalActionDisposition, TerminalActionOutcome, terminal_served_telemetry_from_outcomes,
 };
 use rabs_protocol::invocation_record::{
-    CorpusRow, MAX_CORPUS_LINE_BYTES, NormalizedOutcome, read_corpus_row,
+    CorpusRow, MAX_CORPUS_LINE_BYTES, NormalizedOutcome, ToolKind, read_corpus_row,
 };
 use rabs_protocol::redaction::REDACTED;
 use rabs_protocol::rolling_upgrade::parse_action_class_token;
@@ -30,7 +30,8 @@ use crate::benchmark_report::{
 use crate::intent_to_green::{self, IntentToGreenReport};
 use crate::scenario_labels::{ClockBounds, StormEvidence, parse_session_record, storm_evidence};
 use crate::stratified_selection::{
-    MultiRepoCorpusAudit, StratifiedSample, audit_multi_repo_corpus, select_stratified_where,
+    CaptureTrial, MultiRepoCorpusAudit, StratifiedSample, audit_multi_repo_corpus,
+    select_stratified_where,
 };
 use crate::{Availability, PathObservation, ReplayCommand, ReplaySkip, SessionReport, compare};
 
@@ -64,8 +65,10 @@ pub enum ReplayCliCommand {
         top: usize,
         /// Explicit calibration supplied independently of the trace.
         clock_bounds: Option<PathBuf>,
+        /// Which repositories the trial captured, supplied independently.
+        capture_trial: Option<PathBuf>,
     },
-    /// Run B010 stratified selection and B003 multi-repo coverage audit.
+    /// Run B010 stratified selection and count B003 labels.
     Stratify {
         /// Path to the B002 `invocations.ndjsonl` file.
         path: PathBuf,
@@ -301,7 +304,7 @@ pub struct PairBenchmarkReport {
 /// Usage text for `rabs-replay`.
 #[must_use]
 pub const fn usage() -> &'static str {
-    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--replayable-only] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
+    "Usage:\n  rabs-replay inspect <invocations.ndjsonl> [--top N] [--clock-bounds FILE] [--capture-trial FILE] [--json]\n  rabs-replay stratify <invocations.ndjsonl> [--per-stratum N] [--replayable-only] [--min-overlap N] [--clock-bounds FILE] [--json]\n  rabs-replay pair --workdir <DIR> [--rabs-wrap <PATH>] [--rabs-socket <PATH>] [--iterations N] [--arm-kind aa|stock|incumbent] [--workload NAME] [--host NAME] [--artifact TARGET_RELATIVE_FILE]... [--aa-check] [--json] -- <cmd...>\n"
 }
 
 /// Parse command-line arguments (excluding argv[0]).
@@ -324,12 +327,19 @@ pub fn parse_args(args: &[String]) -> Result<ReplayCliCommand, String> {
 fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
     let mut path: Option<PathBuf> = None;
     let mut clock_bounds = None;
+    let mut capture_trial = None;
     let mut json = false;
     let mut top: usize = 10;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
+            "--capture-trial" => {
+                i += 1;
+                capture_trial = Some(PathBuf::from(
+                    args.get(i).ok_or("missing capture trial file")?,
+                ));
+            }
             "--clock-bounds" => {
                 i += 1;
                 clock_bounds = Some(PathBuf::from(
@@ -367,6 +377,7 @@ fn parse_inspect_args(args: &[String]) -> Result<ReplayCliCommand, String> {
         json,
         top,
         clock_bounds,
+        capture_trial,
     })
 }
 
@@ -623,6 +634,16 @@ fn load_bounds(path: Option<&Path>) -> Result<ClockBounds, String> {
     ClockBounds::parse(&contents)
 }
 
+fn load_trial(path: Option<&Path>) -> Result<Option<CaptureTrial>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let contents = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    CaptureTrial::parse(&contents)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn corpus_evidence(lines: &[&str], bounds: &ClockBounds, threshold: u32) -> StormEvidence {
     let (indexes, records): (Vec<_>, Vec<_>) = lines
         .iter()
@@ -688,7 +709,7 @@ fn contains_secret_marker(value: &serde_json::Value) -> bool {
 /// # Errors
 /// File open/read errors.
 pub fn inspect_corpus(path: &Path, top: usize) -> Result<CorpusInspectReport, String> {
-    inspect_with_bounds(path, top, &ClockBounds::default())
+    inspect_with_bounds(path, top, &ClockBounds::default(), None)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -696,6 +717,7 @@ fn inspect_with_bounds(
     path: &Path,
     top: usize,
     bounds: &ClockBounds,
+    trial: Option<&CaptureTrial>,
 ) -> Result<CorpusInspectReport, String> {
     let (lines, read_errors) = read_non_empty_lines(path)?;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
@@ -807,7 +829,7 @@ fn inspect_with_bounds(
     let p99_duration_ms = exact_percentile(&durations, 99);
     let concurrency = corpus_evidence(&line_refs, bounds, 2);
     let intent_to_green = intent_to_green::reconstruct(&line_refs);
-    let b003_audit = audit_multi_repo_corpus(&line_refs);
+    let b003_audit = audit_multi_repo_corpus(&line_refs, trial);
 
     let mut top_repos: Vec<RepoInspectRow> = per_repo
         .into_iter()
@@ -862,6 +884,15 @@ fn inspect_with_bounds(
     })
 }
 
+/// The contexts a repository's records do not show.
+fn uncaptured(contexts: &BTreeMap<ToolKind, usize>) -> Vec<&'static str> {
+    ToolKind::ALL
+        .iter()
+        .filter(|tk| !contexts.contains_key(tk))
+        .map(|tk| tk.as_str())
+        .collect()
+}
+
 /// Serialize a [`CorpusInspectReport`] to structured JSON.
 #[must_use]
 pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
@@ -889,6 +920,20 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
         .iter()
         .map(|tk| format!("{tk:?}"))
         .collect();
+    let captured = report.b003_audit.captured.as_ref().map(|captured| {
+        captured
+            .iter()
+            .map(|(repository, contexts)| {
+                let records: BTreeMap<_, _> =
+                    contexts.iter().map(|(tk, n)| (tk.as_str(), n)).collect();
+                let cells = serde_json::json!({
+                    "records": records,
+                    "missing_tools": uncaptured(contexts),
+                });
+                (repository.clone(), cells)
+            })
+            .collect::<serde_json::Map<_, _>>()
+    });
     let exit_codes: serde_json::Map<String, serde_json::Value> = report
         .exit_codes
         .iter()
@@ -955,7 +1000,13 @@ pub fn inspect_to_json(report: &CorpusInspectReport) -> serde_json::Value {
             "distinct_repos": report.b003_audit.repos.len(),
             "tools_present": tools_present,
             "missing_tools": missing_tools,
+            "valid_records": report.b003_audit.valid_records,
+            "rejected_records": report.b003_audit.rejected_records,
+            "unobserved_records": report.b003_audit.unobserved_records,
+            "unbound_records": report.b003_audit.unbound_records,
+            "captured": captured,
             "satisfies_two_repo_all_contexts": report.b003_audit.satisfies_b003(2),
+            "unmet": report.b003_audit.unmet(2),
         },
         "top_repos": top_repos,
     })
@@ -1045,11 +1096,23 @@ pub fn format_inspect(report: &CorpusInspectReport) -> String {
         }
     }
     lines.push(format!(
-        "  b003 coverage: {} repos, {}/{} tool contexts present",
+        "  b003 labels: {} directories, {}/{} tool contexts",
         report.b003_audit.repos.len(),
         report.b003_audit.tools_present.len(),
-        rabs_protocol::invocation_record::ToolKind::ALL.len()
+        ToolKind::ALL.len()
     ));
+    let unmet = report.b003_audit.unmet(2);
+    lines.push(if unmet.is_empty() {
+        "  b003 capture: all contexts in two repositories".to_owned()
+    } else {
+        format!("  b003 capture: not shown ({})", unmet.join(", "))
+    });
+    for (repository, contexts) in report.b003_audit.captured.iter().flatten() {
+        let missing = uncaptured(contexts);
+        if !missing.is_empty() {
+            lines.push(format!("    {repository} lacks {}", missing.join(", ")));
+        }
+    }
     for (tool, count) in &report.tool_counts {
         lines.push(format!("  tool {tool}: {count}"));
     }
@@ -1094,7 +1157,7 @@ fn stratify_with_bounds(
         }
         min_overlap.is_none() || concurrency.members.contains(&index)
     });
-    let b003_audit = audit_multi_repo_corpus(&line_refs);
+    let b003_audit = audit_multi_repo_corpus(&line_refs, None);
 
     let mut selected_durations = Vec::with_capacity(sample.selected_indexes.len());
     for &idx in &sample.selected_indexes {
@@ -3039,8 +3102,14 @@ pub fn run_from_args(args: &[String]) -> Result<String, String> {
             json,
             top,
             clock_bounds,
+            capture_trial,
         } => {
-            let report = inspect_with_bounds(&path, top, &load_bounds(clock_bounds.as_deref())?)?;
+            let report = inspect_with_bounds(
+                &path,
+                top,
+                &load_bounds(clock_bounds.as_deref())?,
+                load_trial(capture_trial.as_deref())?.as_ref(),
+            )?;
             if json {
                 serde_json::to_string_pretty(&inspect_to_json(&report))
                     .map_err(|e| format!("json encode failed: {e}"))
@@ -3153,11 +3222,11 @@ mod tests {
 
     #[test]
     fn corpus_reader_corruption_alone_disqualifies_complete_coverage() {
-        let corpus = crate::stratified_selection::canonical_b003_multi_repo_corpus();
+        let (corpus, trial) = crate::stratified_selection::tests::captured_corpus();
         let inspect = |input: &[u8]| {
             let (lines, errors) = read_corpus(input, MAX_CORPUS_LINE_BYTES).unwrap();
             let refs: Vec<_> = lines.iter().map(String::as_str).collect();
-            (audit_multi_repo_corpus(&refs), errors)
+            (audit_multi_repo_corpus(&refs, Some(&trial)), errors)
         };
         let intact = corpus.join("\n");
         let (control, errors) = inspect(intact.as_bytes());
@@ -3169,7 +3238,8 @@ mod tests {
         assert_eq!(partial.repos, control.repos);
         assert_eq!(partial.tools_present, control.tools_present);
         assert_eq!(partial.malformed_lines, 1);
-        assert!(!partial.satisfies_b003(2));
+        assert_eq!(partial.captured, control.captured);
+        assert_eq!(partial.unmet(2), ["rejected_records"]);
     }
 
     #[test]
@@ -4112,6 +4182,7 @@ mod tests {
                 json: true,
                 top: 5,
                 clock_bounds: None,
+                capture_trial: None,
             }
         );
         let pair = parse_args(&[

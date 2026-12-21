@@ -606,7 +606,101 @@ fn binary_inspect_stratify_and_pair_emit_valid_json() {
         .unwrap();
     assert!(!bad.status.success());
 
+    check_capture_trial(&base);
+
     let _ = fs::remove_dir_all(&base);
+}
+
+fn check_capture_trial(base: &std::path::Path) {
+    use serde_json::{Value, json};
+    // One benchmark session per repository, as `RCH_BENCH_SESSION` tags them.
+    let mut rows: Vec<Value> =
+        rabs_replay::stratified_selection::canonical_b003_multi_repo_corpus()
+            .iter()
+            .map(|line| {
+                let mut row: Value = serde_json::from_str(line).unwrap();
+                let session = if row["cwd_redacted"] == "~/work/asupersync" {
+                    18
+                } else {
+                    17
+                };
+                row["timing"] = json!({
+                    "version": 2, "ingress_unix_ms": 1000, "completion_unix_ms": 1001,
+                    "start_ns": 10, "end_ns": 20, "elapsed_ns": 10,
+                    "clock_domain": 1, "session": session, "agent": 1,
+                });
+                row
+            })
+            .collect();
+    let corpus = base.join("captured.ndjsonl");
+    let trial = base.join("trial.json");
+    let captures = json!([
+        {"repository": "rch", "session": 17, "root": "~/work/remote_compilation_helper"},
+        {"repository": "asupersync", "session": 18, "root": "~/work/asupersync"},
+    ]);
+    fs::write(
+        &trial,
+        json!({"schema": "rabs.capture-trial.v1", "captures": captures}).to_string(),
+    )
+    .unwrap();
+    let run = |rows: &[Value], trial: Option<&std::path::Path>, json: bool| {
+        let text: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&corpus, text).unwrap();
+        let mut command = Command::new(replay_bin());
+        command.arg("inspect").arg(&corpus);
+        if let Some(trial) = trial {
+            command.arg("--capture-trial").arg(trial);
+        }
+        if json {
+            command.arg("--json");
+        }
+        command.output().unwrap()
+    };
+    let coverage = |rows: &[Value], trial: Option<&std::path::Path>| {
+        let out = run(rows, trial, true);
+        assert!(out.status.success(), "{out:?}");
+        let mut report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["b003_coverage"].take()
+    };
+
+    let complete = coverage(&rows, Some(&trial));
+    assert_eq!(complete["satisfies_two_repo_all_contexts"], true);
+    assert_eq!(complete["unmet"], json!([]));
+    assert_eq!(complete["captured"]["asupersync"]["records"]["Linker"], 1);
+
+    // Without a trial the same records are labels.
+    let labels = coverage(&rows, None);
+    assert_eq!(labels["satisfies_two_repo_all_contexts"], false);
+    assert_eq!(labels["unmet"], json!(["no_capture_trial"]));
+    assert_eq!(labels["captured"], Value::Null);
+    for key in ["distinct_repos", "tools_present", "missing_tools"] {
+        assert_eq!(labels[key], complete[key], "{key}");
+    }
+
+    let linker = rows
+        .iter()
+        .rposition(|row| row["tool"] == "Linker")
+        .unwrap();
+    rows.remove(linker);
+    let partial = coverage(&rows, Some(&trial));
+    assert_eq!(partial["satisfies_two_repo_all_contexts"], false);
+    assert_eq!(partial["missing_tools"], json!([]));
+    assert_eq!(partial["unmet"], json!(["missing_contexts"]));
+    assert_eq!(
+        partial["captured"]["asupersync"]["missing_tools"],
+        json!(["Linker"])
+    );
+    let text = String::from_utf8(run(&rows, Some(&trial), false).stdout).unwrap();
+    assert!(
+        text.contains("b003 capture: not shown (missing_contexts)"),
+        "{text}"
+    );
+    assert!(text.contains("asupersync lacks Linker"), "{text}");
+
+    fs::write(&trial, "{}").unwrap();
+    let refused = run(&rows, Some(&trial), true);
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
 }
 
 #[cfg(unix)]

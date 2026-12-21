@@ -217,10 +217,84 @@ pub fn coverage_to_ndjson(sample: &StratifiedSample) -> String {
     .to_string()
 }
 
+/// Which benchmark session and directory captured each repository, stated by
+/// whoever ran the trial. A record alone cannot say: its directory is a
+/// redacted display string.
+#[derive(Debug)]
+pub struct CaptureTrial(Vec<Capture>);
+
+#[derive(Debug)]
+struct Capture {
+    repository: String,
+    session: u64,
+    root: String,
+}
+
+impl CaptureTrial {
+    /// Load the captures of one trial.
+    ///
+    /// # Errors
+    /// Reject an empty or malformed trial, and captures of one session whose
+    /// directories overlap: their records could belong to either.
+    pub fn parse(json: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        if value["schema"] != "rabs.capture-trial.v1" {
+            return Err("unsupported capture trial schema".into());
+        }
+        let mut captures = Vec::<Capture>::new();
+        for row in value["captures"]
+            .as_array()
+            .ok_or("missing captures array")?
+        {
+            let text = |k: &str| {
+                row[k]
+                    .as_str()
+                    .map(|s| s.trim_end_matches('/'))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("invalid {k}"))
+            };
+            let capture = Capture {
+                repository: text("repository")?,
+                session: row["session"].as_u64().ok_or("invalid session")?,
+                root: text("root")?,
+            };
+            if captures.iter().any(|c| {
+                c.session == capture.session
+                    && (is_within(&c.root, &capture.root) || is_within(&capture.root, &c.root))
+            }) {
+                return Err("overlapping captures in one session".into());
+            }
+            captures.push(capture);
+        }
+        if captures.is_empty() {
+            return Err("capture trial names no captures".into());
+        }
+        Ok(Self(captures))
+    }
+
+    fn repository(&self, session: u64, cwd: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|c| c.session == session && is_within(cwd, &c.root))
+            .map(|c| c.repository.as_str())
+    }
+}
+
+fn is_within(path: &str, root: &str) -> bool {
+    path.strip_prefix(root).is_some_and(|rest| {
+        (rest.is_empty() || rest.starts_with('/')) && rest.split('/').all(|part| part != "..")
+    })
+}
+
 /// Audit result for B003 multi-context, multi-repo corpus coverage (`plan §140`).
+///
+/// The first four fields count labels. They need only the fields that
+/// sampling reads and show no capture. The others count records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiRepoCorpusAudit {
-    /// Distinct repositories (`cwd_redacted`) observed in the corpus.
+    /// Distinct working directories (`cwd_redacted`) in the corpus. Two of
+    /// them can lie in one repository.
     pub repos: std::collections::BTreeSet<String>,
     /// Distinct [`rabs_protocol::invocation_record::ToolKind`] contexts present across the corpus.
     pub tools_present: std::collections::BTreeSet<rabs_protocol::invocation_record::ToolKind>,
@@ -228,33 +302,129 @@ pub struct MultiRepoCorpusAudit {
     pub missing_tools: Vec<rabs_protocol::invocation_record::ToolKind>,
     /// Count of malformed NDJSON lines encountered.
     pub malformed_lines: usize,
+    /// Complete records of a supported version. A redacted command is valid.
+    pub valid_records: usize,
+    /// All other nonempty lines, by reason.
+    pub rejected_records: std::collections::BTreeMap<&'static str, usize>,
+    /// Valid records without the tool's own exit, only a transport's status.
+    pub unobserved_records: usize,
+    /// Valid, observed records that no capture of the trial accounts for.
+    pub unbound_records: usize,
+    /// Observed records per repository and context. `None` without a trial.
+    pub captured: Option<CapturedContexts>,
 }
 
+/// Record counts per repository and tool context.
+pub type CapturedContexts = std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<rabs_protocol::invocation_record::ToolKind, usize>,
+>;
+
 impl MultiRepoCorpusAudit {
-    /// Whether the corpus covers at least `min_repos` repositories and all ten
-    /// [`rabs_protocol::invocation_record::ToolKind`] contexts with zero malformed records.
+    /// Whether the trial captured all ten
+    /// [`rabs_protocol::invocation_record::ToolKind`] contexts in each of at
+    /// least `min_repos` repositories, with no rejected record.
     #[must_use]
     pub fn satisfies_b003(&self, min_repos: usize) -> bool {
-        self.malformed_lines == 0
-            && self.repos.len() >= min_repos
-            && self.missing_tools.is_empty()
-            && self.tools_present.len() == rabs_protocol::invocation_record::ToolKind::ALL.len()
+        self.unmet(min_repos).is_empty()
+    }
+
+    /// What [`Self::satisfies_b003`] lacks.
+    #[must_use]
+    pub fn unmet(&self, min_repos: usize) -> Vec<&'static str> {
+        let contexts = rabs_protocol::invocation_record::ToolKind::ALL.len();
+        let mut unmet = Vec::new();
+        if !self.rejected_records.is_empty() {
+            unmet.push("rejected_records");
+        }
+        match &self.captured {
+            None => unmet.push("no_capture_trial"),
+            Some(captured) if captured.len() < min_repos => unmet.push("too_few_repositories"),
+            Some(captured) => {
+                let complete = captured.values().filter(|c| c.len() == contexts).count();
+                if complete < min_repos {
+                    unmet.push("missing_contexts");
+                }
+            }
+        }
+        unmet
     }
 }
 
-/// Audit a slice of B002 NDJSON corpus lines for B003 multi-repo and 10-context coverage.
+/// The tool of a complete record, and whether its own exit was observed.
+fn observed_tool(
+    value: &serde_json::Value,
+) -> Result<(rabs_protocol::invocation_record::ToolKind, bool), &'static str> {
+    use rabs_protocol::invocation_record::{INVOCATION_RECORD_VERSION, ToolKind};
+
+    if value["schema"] != "rabs.invocation-record"
+        || (value["schema_version"] != 1 && value["schema_version"] != INVOCATION_RECORD_VERSION)
+    {
+        return Err("unsupported_schema");
+    }
+    let tool = value["tool"]
+        .as_str()
+        .and_then(ToolKind::from_str_name)
+        .ok_or("unknown_tool")?;
+    let outcome = crate::recorded_outcome(value).ok_or("invalid_outcome")?;
+    let complete = value["cwd_redacted"].is_string()
+        && value["duration_ms"].is_u64()
+        && value["argv_redacted"]
+            .as_array()
+            .is_some_and(|argv| argv.iter().all(serde_json::Value::is_string));
+    if !complete {
+        return Err("incomplete_record");
+    }
+    Ok((tool, outcome.wait.is_some()))
+}
+
+/// Audit a slice of B002 NDJSON corpus lines for B003 multi-repo and
+/// 10-context coverage. Only a trial can turn records into coverage.
 #[must_use]
-pub fn audit_multi_repo_corpus(lines: &[&str]) -> MultiRepoCorpusAudit {
+pub fn audit_multi_repo_corpus(
+    lines: &[&str],
+    trial: Option<&CaptureTrial>,
+) -> MultiRepoCorpusAudit {
     use rabs_protocol::invocation_record::ToolKind;
 
     let mut repos = std::collections::BTreeSet::new();
     let mut tools_present = std::collections::BTreeSet::new();
     let mut malformed_lines = 0;
+    let mut valid_records = 0;
+    let mut rejected_records = std::collections::BTreeMap::new();
+    let mut unobserved_records = 0;
+    let mut unbound_records = 0;
+    let mut captured = trial.map(|t| {
+        t.0.iter()
+            .map(|c| (c.repository.clone(), std::collections::BTreeMap::new()))
+            .collect::<CapturedContexts>()
+    });
 
     for raw in lines {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(trimmed);
+        match value.map_or(Err("malformed_json"), |v| Ok((observed_tool(&v)?, v))) {
+            Err(reason) => *rejected_records.entry(reason).or_default() += 1,
+            Ok(((tool, observed), value)) => {
+                valid_records += 1;
+                let bound = trial.and_then(|t| {
+                    let timing = crate::scenario_labels::InvocationTiming::parse(&value)?;
+                    t.repository(timing.session?, value["cwd_redacted"].as_str()?)
+                });
+                let contexts = captured
+                    .as_mut()
+                    .and_then(|captured| captured.get_mut(bound?));
+                if !observed {
+                    unobserved_records += 1;
+                } else if let Some(contexts) = contexts {
+                    *contexts.entry(tool).or_default() += 1;
+                } else {
+                    unbound_records += 1;
+                }
+            }
         }
         let Ok(sk) = stratum_of(trimmed) else {
             malformed_lines += 1;
@@ -278,6 +448,11 @@ pub fn audit_multi_repo_corpus(lines: &[&str]) -> MultiRepoCorpusAudit {
         tools_present,
         missing_tools,
         malformed_lines,
+        valid_records,
+        rejected_records,
+        unobserved_records,
+        unbound_records,
+        captured,
     }
 }
 
@@ -424,8 +599,241 @@ pub fn canonical_b003_multi_repo_corpus() -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    const RCH: &str = "~/work/remote_compilation_helper";
+
+    fn trial(captures: &[(&str, u64, &str)]) -> Result<CaptureTrial, String> {
+        let captures: Vec<_> = captures
+            .iter()
+            .map(|(repository, session, root)| {
+                serde_json::json!({"repository": repository, "session": session, "root": root})
+            })
+            .collect();
+        CaptureTrial::parse(
+            &serde_json::json!({"schema": "rabs.capture-trial.v1", "captures": captures})
+                .to_string(),
+        )
+    }
+
+    /// The canonical records as the recorder writes them inside a benchmark
+    /// session, one session per repository, with the trial that ran them.
+    pub(crate) fn captured_corpus() -> (Vec<String>, CaptureTrial) {
+        let corpus = canonical_b003_multi_repo_corpus()
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let i = i as u64;
+                let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+                let session = if row["cwd_redacted"] == RCH { 17 } else { 18 };
+                row["timing"] = serde_json::json!({
+                    "version": 2, "ingress_unix_ms": 1_000 + i, "completion_unix_ms": 1_001 + i,
+                    "start_ns": 1_000 * i, "end_ns": 1_000 * i + 10, "elapsed_ns": 10,
+                    "clock_domain": 1, "session": session, "agent": 1,
+                });
+                row.to_string()
+            })
+            .collect();
+        let trial = trial(&[("rch", 17, RCH), ("asupersync", 18, "~/work/asupersync/")]).unwrap();
+        (corpus, trial)
+    }
+
+    /// Audit after `edit` changed every row it accepts.
+    fn audit_edited(
+        trial: &CaptureTrial,
+        mut edit: impl FnMut(&mut serde_json::Value),
+    ) -> MultiRepoCorpusAudit {
+        let rows: Vec<String> = captured_corpus()
+            .0
+            .iter()
+            .map(|line| {
+                let mut row = serde_json::from_str(line).unwrap();
+                edit(&mut row);
+                row.to_string()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        audit_multi_repo_corpus(&refs, Some(trial))
+    }
+
+    #[test]
+    fn b003_labels_without_a_captured_invocation_certify_nothing() {
+        // Ten rows with the three fields sampling needs, in two directories
+        // of one repository. They used to certify two repositories.
+        let rows: Vec<String> = rabs_protocol::invocation_record::ToolKind::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, tool)| {
+                let cwd = ["/isolated/demo", "/isolated/demo/src"][i % 2];
+                serde_json::json!({
+                    "tool": tool.as_str(), "cwd_redacted": cwd, "duration_ms": 5,
+                })
+                .to_string()
+            })
+            .collect();
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let demo = trial(&[("demo", 17, "/isolated/demo")]).unwrap();
+        for trial in [None, Some(&demo)] {
+            let audit = audit_multi_repo_corpus(&refs, trial);
+            // The labels are still counted.
+            assert_eq!(audit.repos.len(), 2);
+            assert_eq!(audit.missing_tools, []);
+            assert_eq!(audit.malformed_lines, 0);
+            assert_eq!(audit.valid_records, 0);
+            assert_eq!(audit.rejected_records["unsupported_schema"], 10);
+            assert!(!audit.satisfies_b003(2));
+        }
+        assert_eq!(select_stratified(&refs, 5).selected_indexes.len(), 10);
+    }
+
+    #[test]
+    fn b003_every_repository_needs_every_context_itself() {
+        let (corpus, both) = captured_corpus();
+        let refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        let audit = audit_multi_repo_corpus(&refs, Some(&both));
+        assert_eq!(audit.unmet(2), [""; 0]);
+        assert_eq!(audit.unmet(3), ["too_few_repositories"]);
+
+        // Repeated records add counts, not contexts.
+        let mut repeated = refs[..19].to_vec();
+        repeated.push(refs[18]);
+        let audit = audit_multi_repo_corpus(&repeated, Some(&both));
+        assert_eq!(audit.valid_records, 20);
+        assert_eq!(audit.unmet(2), ["missing_contexts"]);
+
+        // One context gone from one repository, though the other has it.
+        let audit = audit_edited(&both, |row| {
+            if row["cwd_redacted"] != RCH && row["tool"] == "Linker" {
+                row["tool"] = "Rustc".into();
+            }
+        });
+        assert_eq!(audit.missing_tools, []);
+        assert_eq!(audit.captured.as_ref().unwrap()["rch"].len(), 10);
+        assert_eq!(audit.captured.as_ref().unwrap()["asupersync"].len(), 9);
+        assert_eq!(audit.unmet(2), ["missing_contexts"]);
+
+        // Each context in one of the two.
+        let mut row_number = 0;
+        let audit = audit_edited(&both, |row| {
+            let half = (row_number % 10 < 5) == (row_number < 10);
+            row_number += 1;
+            if !half {
+                row["timing"]["session"] = 99.into();
+            }
+        });
+        assert_eq!(audit.missing_tools, []);
+        assert_eq!(audit.unbound_records, 10);
+        assert_eq!(audit.unmet(2), ["missing_contexts"]);
+
+        // One repository in several directories is one repository.
+        let audit = audit_edited(&trial(&[("rch", 17, RCH)]).unwrap(), |row| {
+            if row["cwd_redacted"] != RCH {
+                row["cwd_redacted"] = format!("{RCH}/rchd").into();
+                row["timing"]["session"] = 17.into();
+            }
+        });
+        assert_eq!(audit.repos.len(), 2);
+        assert_eq!(audit.unbound_records, 0);
+        assert_eq!(audit.unmet(2), ["too_few_repositories"]);
+    }
+
+    #[test]
+    fn b003_binds_records_by_session_and_directory() {
+        // Two repositories that show the same directory are told apart by
+        // their sessions.
+        let same_name = trial(&[("one", 17, RCH), ("two", 18, RCH)]).unwrap();
+        let audit = audit_edited(&same_name, |row| row["cwd_redacted"] = RCH.into());
+        assert_eq!(audit.repos.len(), 1);
+        assert!(audit.satisfies_b003(2));
+
+        let (_, both) = captured_corpus();
+        for (name, field, value) in [
+            ("another session", "session", serde_json::json!(19)),
+            ("no session", "session", serde_json::Value::Null),
+            ("no valid interval", "end_ns", serde_json::json!(0)),
+        ] {
+            let audit = audit_edited(&both, |row| row["timing"][field] = value.clone());
+            assert_eq!(audit.valid_records, 20, "{name}");
+            assert_eq!(audit.unbound_records, 20, "{name}");
+            assert_eq!(audit.unmet(2), ["missing_contexts"], "{name}");
+        }
+        for cwd in [
+            "~/work/remote_compilation_helper_old",
+            "~/work/remote_compilation_helper/../other",
+            "~/work",
+        ] {
+            let audit = audit_edited(&both, |row| {
+                if row["cwd_redacted"] == RCH {
+                    row["cwd_redacted"] = cwd.into();
+                }
+            });
+            assert_eq!(audit.unbound_records, 10, "{cwd}");
+            assert_eq!(audit.unmet(2), ["missing_contexts"], "{cwd}");
+        }
+    }
+
+    #[test]
+    fn b003_counts_only_complete_records_of_observed_tools() {
+        let (_, both) = captured_corpus();
+        let edit_one = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut first = true;
+            audit_edited(&both, |row| {
+                if std::mem::take(&mut first) {
+                    edit(row);
+                }
+            })
+        };
+        // The command need not be readable.
+        let audit = edit_one(&|row| row["argv_redacted"] = serde_json::json!(["<redacted>"]));
+        assert!(audit.satisfies_b003(2), "{audit:?}");
+
+        for (reason, field, value) in [
+            ("unsupported_schema", "schema_version", 999.into()),
+            ("unknown_tool", "tool", "Frobnicator".into()),
+            ("invalid_outcome", "outcome_value", 4096.into()),
+            ("incomplete_record", "argv_redacted", ().into()),
+        ] {
+            let value: serde_json::Value = value;
+            let audit = edit_one(&|row| row[field] = value.clone());
+            assert_eq!(audit.valid_records, 19, "{reason}");
+            assert_eq!(audit.rejected_records[reason], 1);
+            assert_eq!(
+                audit.unmet(2),
+                ["rejected_records", "missing_contexts"],
+                "{reason}"
+            );
+        }
+
+        // A transport's status says nothing about the tool.
+        let audit = edit_one(&|row| {
+            row["wait_scope"] = "unobserved".into();
+            row["outcome_kind"] = "shell_status".into();
+        });
+        assert_eq!(audit.unobserved_records, 1);
+        assert_eq!(audit.unmet(2), ["missing_contexts"]);
+    }
+
+    #[test]
+    fn b003_refuses_ambiguous_trials() {
+        for captures in [
+            vec![("a", 17, "~/x"), ("b", 17, "~/x")],
+            vec![("a", 17, "~/x"), ("b", 17, "~/x/y")],
+            vec![("a", 17, "~/x/y"), ("b", 17, "~/x/")],
+        ] {
+            assert_eq!(
+                trial(&captures).unwrap_err(),
+                "overlapping captures in one session"
+            );
+        }
+        assert!(trial(&[("a", 17, "~/x"), ("b", 17, "~/xy")]).is_ok());
+        for captures in [vec![], vec![("", 17, "~/x")], vec![("a", 17, "/")]] {
+            assert!(trial(&captures).is_err(), "{captures:?}");
+        }
+        for json in ["", "{}", r#"{"schema": "rabs.capture-trial.v1"}"#] {
+            assert!(CaptureTrial::parse(json).is_err(), "{json}");
+        }
+    }
 
     fn line(tool: &str, duration_ms: u64, repo: &str, toolchain: Option<&str>) -> String {
         let env: Vec<String> = toolchain
@@ -541,13 +949,24 @@ mod tests {
         let corpus = canonical_b003_multi_repo_corpus();
         assert_eq!(corpus.len(), 20);
         let refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
-        let audit = audit_multi_repo_corpus(&refs);
+        let audit = audit_multi_repo_corpus(&refs, None);
         assert!(
-            audit.satisfies_b003(2),
-            "B003 corpus must cover >=2 repos and all 10 tool contexts: {audit:?}"
+            audit.malformed_lines == 0
+                && audit.missing_tools.is_empty()
+                && audit.tools_present.len() == 10,
+            "B003 corpus must label all 10 tool contexts: {audit:?}"
         );
+        assert_eq!(audit.repos.len(), 2);
         assert!(audit.repos.contains("~/work/remote_compilation_helper"));
         assert!(audit.repos.contains("~/work/asupersync"));
+        // The builder made these records. Nothing captured them.
+        assert_eq!(audit.valid_records, 20);
+        assert_eq!(audit.unbound_records, 20);
+        assert_eq!(audit.unmet(2), ["no_capture_trial"]);
+        let (_, trial) = captured_corpus();
+        let audit = audit_multi_repo_corpus(&refs, Some(&trial));
+        assert_eq!(audit.unbound_records, 20);
+        assert_eq!(audit.unmet(2), ["missing_contexts"]);
 
         // Stratified selection over the 20-record B003 corpus must select all 20 distinct strata.
         let sample = select_stratified(&refs, 2);
