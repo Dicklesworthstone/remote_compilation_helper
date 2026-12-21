@@ -7194,8 +7194,10 @@ exit 37
 
     #[tokio::test]
     async fn stalled_readiness_probe_shares_deadline_and_is_reaped() {
+        // The budget must outlast starting the master and one probe on a
+        // loaded worker; the stalled probe then uses up whatever is left.
         let fake = FakeSsh::new("probe-stall");
-        let mut client = fake.client(Duration::from_millis(200), true);
+        let mut client = fake.client(Duration::from_secs(2), true);
         let error = fake.connect(&mut client).await.unwrap_err();
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
         assert_eq!(fake.pids("master-pids").len(), 1);
@@ -7205,8 +7207,9 @@ exit 37
 
     #[tokio::test]
     async fn unsuccessful_readiness_probe_never_marks_client_connected() {
+        // As above: time for at least one probe to start and be refused.
         let fake = FakeSsh::new("probe-reject");
-        let mut client = fake.client(Duration::from_millis(200), false);
+        let mut client = fake.client(Duration::from_secs(2), false);
         assert!(fake.connect(&mut client).await.is_err());
         assert!(!client.is_connected());
         assert!(!fake.pids("check-pids").is_empty());

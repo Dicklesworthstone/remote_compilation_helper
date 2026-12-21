@@ -17944,7 +17944,7 @@ Number of files transferred: 42
                 tokio::time::timeout(std::time::Duration::from_secs(3), async {
                     loop {
                         match std::fs::read_to_string(&stat_path) {
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(error) if crate::local_builds::process_gone(&error) => break,
                             Ok(stat) if stat.split_whitespace().nth(2) == Some("Z") => break,
                             Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
                             Err(error) => panic!("read owned descendant state: {error}"), // ubs:ignore — test fails on unexpected fixture I/O

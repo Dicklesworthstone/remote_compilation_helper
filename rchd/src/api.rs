@@ -11368,7 +11368,17 @@ mod tests {
             serde_json::from_value(shown["data"].clone()).unwrap();
         assert_eq!(snapshot.project, project);
         assert_eq!(snapshot.learned_gib, Some(72.0));
-        assert_eq!(snapshot.records.len(), 2);
+        // The exact row, the project-wide family, and the package family that
+        // loading the book built from the exact row.
+        assert_eq!(snapshot.records.len(), 3);
+        let package_family = |snapshot: &rch_common::footprints::FootprintSnapshot| {
+            snapshot
+                .records
+                .iter()
+                .find(|record| record.version == 6)
+                .and_then(|record| record.high_water_gib)
+        };
+        assert_eq!(package_family(&snapshot), Some(72.0));
 
         let forgotten = request(
             &ctx,
@@ -11377,9 +11387,14 @@ mod tests {
         .await;
         assert_eq!(forgotten["success"], true);
         assert_eq!(forgotten["command"], "footprints forget");
-        assert_eq!(forgotten["data"]["removed_entries"], 1);
+        assert_eq!(forgotten["data"]["removed_entries"], 2);
         assert_eq!(forgotten["data"]["persisted"], true);
         let reloaded = BuildHistory::load_from_file(&path, 20).unwrap();
+        assert_eq!(
+            package_family(&reloaded.footprint_snapshot(project, Some(command))),
+            None,
+            "a restart does not bring forgotten evidence back"
+        );
         assert_eq!(reloaded.learned_footprint_gib(project, command), Some(50.0));
         assert_eq!(
             reloaded.learned_footprint_gib(project, "cargo check"),

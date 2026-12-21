@@ -785,6 +785,10 @@ struct RecoveryCandidate {
     /// Exact terminal history observed during selection, never mutation
     /// authority. A fresh local daemon query must still confirm completion.
     terminal_exit: Option<i32>,
+    /// The daemon still counts this dead owner's build as active, so its
+    /// worker slots stay reserved until recovery settles it. This only sets
+    /// how soon a failed recovery is retried.
+    holds_slots: bool,
     readiness: RecoveryReadiness,
 }
 
@@ -882,7 +886,18 @@ fn recoverable_candidates(
                     RecoveryReadiness::observed(&lease, terminal_exit),
                 )
             };
+            let holds_slots = history.is_some_and(|history| {
+                lease
+                    .identity
+                    .remote_build_id
+                    .and_then(|id| history.active_build(id))
+                    .is_some_and(|build| {
+                        build.local_wrapper_id.as_deref()
+                            == Some(lease.identity.local_wrapper_id.as_str())
+                    })
+            });
             Some(RecoveryCandidate {
+                holds_slots,
                 wrapper_id: lease.identity.local_wrapper_id,
                 daemon_socket_path: lease.daemon_socket_path,
                 case,
@@ -924,6 +939,13 @@ impl Backoff {
         self.failures
             .insert(id.to_string(), (failures, now + backoff_after(failures)));
         failures
+    }
+
+    /// Bring a scheduled retry forward to `latest`, never back.
+    fn retry_by(&mut self, id: &str, latest: Instant) {
+        if let Some((_, next)) = self.failures.get_mut(id) {
+            *next = (*next).min(latest);
+        }
     }
 
     /// Forget leases that are no longer candidates (recovered, or reaped).
@@ -1039,8 +1061,15 @@ impl RecoveryQueue {
         self.pending
             .retain(|pending| pending.wrapper_id != candidate.wrapper_id);
         if outcome.is_err() {
-            self.backoff
-                .record_failure(&candidate.wrapper_id, Instant::now());
+            let now = Instant::now();
+            self.backoff.record_failure(&candidate.wrapper_id, now);
+            // A doubling delay is for a job that costs nothing while it waits.
+            // This one keeps worker slots from other builds: a few slow SSH
+            // probes in a row left four of them reserved for over five hours.
+            if candidate.holds_slots {
+                self.backoff
+                    .retry_by(&candidate.wrapper_id, now + BACKOFF_BASE);
+            }
         } else if outcome == Ok(RecoveryOutcome::Recovered) {
             self.backoff.failures.remove(&candidate.wrapper_id);
             self.last_started.remove(&candidate.wrapper_id);
@@ -2324,6 +2353,7 @@ mod tests {
             },
             heartbeat_unix_ms: 0,
             terminal_exit: None,
+            holds_slots: false,
             readiness: RecoveryReadiness::Network(None),
         }
     }
@@ -5852,6 +5882,68 @@ mod tests {
         assert_eq!(backoff.record_failure("a", now), 2);
         backoff.retain(&[]);
         assert!(backoff.ready("a", now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_build_that_holds_slots_is_retried_without_a_growing_delay() {
+        for (holds_slots, delay) in [(true, BACKOFF_BASE), (false, BACKOFF_BASE * 8)] {
+            let mut job = candidate("dead", "worker");
+            job.holds_slots = holds_slots;
+            let mut queue = RecoveryQueue::default();
+            for failures in 1..=4 {
+                tokio::time::advance(BACKOFF_MAX).await;
+                queue.refresh(vec![job.clone()]);
+                queue.start_ready(Instant::now(), |_| async {
+                    Err("SSH command timed out after 15s".into())
+                });
+                queue.next_completed().await.unwrap().1.unwrap_err();
+                assert_eq!(queue.backoff.failures["dead"].0, failures);
+            }
+            let failed = Instant::now();
+            let early = failed + delay - Duration::from_secs(1);
+            assert!(!queue.backoff.ready("dead", early), "{holds_slots}");
+            assert!(queue.backoff.ready("dead", failed + delay), "{holds_slots}");
+        }
+    }
+
+    #[test]
+    fn only_an_active_build_marks_a_dead_owner_as_holding_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let history = BuildHistory::new(16);
+        let now = 100 * 60 * 60 * 1000;
+        let mut owned = lease(
+            now,
+            11,
+            serde_json::json!({"source_roots":["/owned/source"],"retired":false}),
+        );
+        let build = history.start_active_build_with_wrapper(
+            "dead-project".into(),
+            "worker1".into(),
+            "cargo test".into(),
+            owned.wrapper_pid,
+            Some(owned.identity.local_wrapper_id.clone()),
+            4,
+            rch_common::BuildLocation::Remote,
+        );
+        owned.admit(build.id, "worker1".into(), now);
+        persist_recovery_fixture(directory.path(), &owned);
+        let holds_slots = |history: Option<&BuildHistory>| {
+            let selected = recoverable_candidates(
+                directory.path(),
+                Path::new("/tmp/test.sock"),
+                now,
+                |_| OwnerPresence::Absent,
+                history,
+            );
+            assert_eq!(selected.len(), 1);
+            selected[0].holds_slots
+        };
+        assert!(holds_slots(Some(&history)));
+        assert!(!holds_slots(None));
+        history
+            .finish_active_build(build.id, 1, None, None, None)
+            .unwrap();
+        assert!(!holds_slots(Some(&history)));
     }
 
     fn handoff_lease(stale: u64, pid: u32, exit: i32) -> DurableJobLease {
