@@ -9926,31 +9926,20 @@ mod tests {
             let self_status = std::fs::read_to_string("/proc/self/status").unwrap();
             let parent = field(&self_status, "Pid:").expect("outer parent PID");
             let inner_pid = pid.to_string();
-            let mut candidates = std::collections::BTreeSet::new();
-            let mut has_children_files = false;
-            for task in std::fs::read_dir("/proc/self/task").unwrap() {
-                match std::fs::read_to_string(task.unwrap().path().join("children")) {
-                    Ok(children) => {
-                        has_children_files = true;
-                        candidates.extend(children.split_whitespace().map(str::to_owned));
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => panic!("read owned children: {error}"),
-                }
-            }
-            // Some kernels omit task/children. Parent + namespaced PID still
-            // identify only our child; a failed lookup never passes cleanup.
-            if !has_children_files {
-                for entry in std::fs::read_dir("/proc").unwrap() {
-                    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-                    if name.parse::<u32>().is_ok() {
-                        candidates.insert(name);
-                    }
-                }
-            }
+            // Parent + namespaced PID identify only our child; a failed lookup
+            // never passes cleanup. /proc/self/task/*/children would be a
+            // shorter list, but it can skip a live child while other tests'
+            // children and threads exit.
             let mut matches = Vec::new();
-            for candidate in candidates {
-                let path = PathBuf::from("/proc").join(candidate);
+            for entry in std::fs::read_dir("/proc").unwrap() {
+                let path = entry.unwrap().path();
+                let is_process = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.parse::<u32>().is_ok());
+                if !is_process {
+                    continue;
+                }
                 let Ok(status) = std::fs::read_to_string(path.join("status")) else {
                     continue;
                 };
