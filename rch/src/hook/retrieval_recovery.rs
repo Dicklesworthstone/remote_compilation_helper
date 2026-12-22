@@ -17716,6 +17716,8 @@ func TestValue(t *testing.T) {{
                 let neighbor = directory.join("retrieval/another-live-job/0");
                 std::fs::create_dir_all(&neighbor).unwrap();
                 std::fs::write(neighbor.join("output"), b"another job's pending bytes").unwrap();
+                let manifest = session.recipe.project_root.join("Cargo.toml");
+                let expected_manifest = std::fs::read(&manifest).unwrap();
                 let delivery = session.recipe.caller_delivery.as_ref().unwrap().clone();
                 let producer = session.recipe.cargo_stdout.as_ref().unwrap();
                 let expected_stdout = delivery.read(producer).unwrap();
@@ -17775,10 +17777,7 @@ func TestValue(t *testing.T) {{
                     std::fs::read(neighbor.join("output")).unwrap(),
                     b"another job's pending bytes"
                 );
-                assert_eq!(
-                    std::fs::read(session.recipe.project_root.join("Cargo.toml")).unwrap(),
-                    b"[workspace]\n"
-                );
+                assert_eq!(std::fs::read(&manifest).unwrap(), expected_manifest);
                 assert_eq!(producer.read().unwrap(), expected_producer);
                 assert_eq!(delivery.read(producer).unwrap(), expected_stdout);
                 assert_eq!(
