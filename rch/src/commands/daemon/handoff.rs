@@ -129,6 +129,8 @@ pub(super) struct Handoff {
     /// daemon that cannot say which do.
     persistent_connections: bool,
     closed: Instant,
+    /// Until admission is closed, `waiting` and `before` hold what the last
+    /// check saw, in case the old daemon ends in that moment.
     waiting: usize,
     before: Vec<ActiveBuildFromApi>,
 }
@@ -148,7 +150,8 @@ impl Handoff {
         let to = program_version(&program)
             .await
             .with_context(|| format!("{} would not start", program.display()))?;
-        let running = query_status(socket).await?.daemon;
+        let status = query_status(socket).await?;
+        let running = status.daemon;
         ensure!(
             running.pid == process.pid,
             "the daemon at {} changed during the check",
@@ -167,8 +170,8 @@ impl Handoff {
             rollback,
             persistent_connections,
             closed: Instant::now(),
-            waiting: 0,
-            before: Vec::new(),
+            waiting: status.queued_builds.len(),
+            before: status.active_builds,
         })
     }
 
@@ -186,12 +189,12 @@ impl Handoff {
             self.rollback = None;
             anyhow::bail!(reason);
         }
-        self.before = query_status(&lease.path)
-            .await?
-            .active_builds
-            .into_iter()
-            .filter(|build| workload.active_build_ids.contains(&build.id))
-            .collect();
+        let status = query_status(&lease.path)
+            .await
+            .map(|status| self.before = status.active_builds);
+        self.before
+            .retain(|build| workload.active_build_ids.contains(&build.id));
+        status?;
         if self.waiting > 0 {
             while !workload.queued_build_ids.is_empty()
                 && self.closed.elapsed() < QUEUE_REFUSAL_LIMIT

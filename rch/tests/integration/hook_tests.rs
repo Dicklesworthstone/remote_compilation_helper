@@ -764,6 +764,124 @@ fn gemini_install_uses_its_own_home_and_status_does_not_assert_host_discovery() 
     assert!(!root.join("home/.gemini/settings.json").exists());
 }
 
+/// bd-eh0nw.33: one small case per settings file through the real program. The other hook in each has a name and
+/// arguments close to RCH's. It is run afterwards with `sh -c`, and must get the arguments that it always got.
+#[cfg(unix)]
+#[test]
+fn hook_edits_leave_a_similar_hook_in_place_and_able_to_run() {
+    use serde_json::{Value, json};
+    let fixture = HookInstallFixture::new();
+    fixture.frontend(true);
+    let root = fixture.root.path().canonicalize().unwrap();
+    let helper = root.join("rch-hook-helper");
+    let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$HOME/argv\"\n";
+    rch_common::testing::write_program(&helper, script, 0o755);
+    let other = format!("'{}' --after rch-hook 'two words'", helper.display());
+    let hooks =
+        json!([{"type": "command", "command": other}, {"type": "command", "command": "rch"}]);
+    let json_file = |event: &str, matcher: &str| {
+        json!({"hooks": {event: [{"matcher": matcher, "hooks": hooks}]}}).to_string()
+    };
+    let handler = |command: &str| {
+        let command = Value::from(command);
+        format!("[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {command}\n")
+    };
+    let toml_file = format!(
+        "[[hooks.PreToolUse]]\nmatcher = \"^Bash$\"\n{}{}",
+        handler(&other),
+        handler("rch")
+    );
+    for (agent, file, event, original) in [
+        (
+            "claude-code",
+            "home/.claude/settings.json",
+            "PreToolUse",
+            json_file("PreToolUse", "Bash"),
+        ),
+        (
+            "gemini",
+            "gemini/.gemini/settings.json",
+            "BeforeTool",
+            json_file("BeforeTool", "^run_shell_command$"),
+        ),
+        ("codex", "codex-1/config.toml", "PreToolUse", toml_file),
+        (
+            "codex",
+            "codex-2/hooks.json",
+            "PreToolUse",
+            json_file("PreToolUse", "^Bash$"),
+        ),
+    ] {
+        let path = root.join(file);
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let command = |action: &str| {
+            let mut command = fixture.command();
+            command
+                .env("CODEX_HOME", folder)
+                .env("GEMINI_CLI_HOME", root.join("gemini"))
+                .args(["--no-self-healing", "--json", "agents", action, agent])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            command
+        };
+        let commands = || -> Vec<String> {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let document: Value = if file.ends_with(".toml") {
+                toml::from_str(&text).unwrap()
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+            let handlers = document["hooks"][event][0]["hooks"].as_array().unwrap();
+            let command = |handler: &Value| handler["command"].as_str().unwrap().to_owned();
+            handlers.iter().map(command).collect()
+        };
+
+        let cut = &original[..original.len() - 2];
+        std::fs::write(&path, cut).unwrap();
+        for action in ["install-hook", "uninstall-hook"] {
+            assert!(!command(action).status().unwrap().success(), "{file}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "{file}");
+        }
+        assert_eq!(folder.read_dir().unwrap().count(), 1, "{file}");
+
+        // Installers that run at the same time either finish or refuse. None of them may undo another's edit.
+        std::fs::write(&path, &original).unwrap();
+        let running: Vec<_> = (0..6)
+            .map(|_| command("install-hook").spawn().unwrap())
+            .collect();
+        let finished = running
+            .into_iter()
+            .map(|mut child| child.wait().unwrap().success())
+            .filter(|success| *success)
+            .count();
+        assert!(finished > 0, "{file}: every installer refused");
+        let installed = commands();
+        assert_eq!(installed.len(), 2, "{file}: {installed:?}");
+        assert_eq!(
+            shell_words::split(&installed[1]).unwrap(),
+            [fixture.frontend.to_string_lossy()],
+            "{file}"
+        );
+        assert!(command("uninstall-hook").status().unwrap().success());
+        assert_eq!(commands(), [other.as_str()], "{file}");
+
+        for text in [&installed[0], &commands()[0]] {
+            let ran = Command::new("sh")
+                .args(["-c", text])
+                .env("HOME", folder)
+                .status()
+                .unwrap();
+            assert!(ran.success(), "{file}: {text}");
+            assert_eq!(
+                std::fs::read_to_string(folder.join("argv")).unwrap(),
+                "--after\nrch-hook\ntwo words\n",
+                "{file}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn hook_discovery_is_explicit_redacted_and_consistent_across_formats() {
