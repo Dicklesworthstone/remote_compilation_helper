@@ -1339,11 +1339,24 @@ pub fn inspect_quarantine(
     }))
 }
 
-/// Repair needs a logical content digest. Checking the encoded file's
+/// An artifact bundle root is stored as its own canonical bytes, and its key
+/// is their digest under the bundle root's domain.
+pub(crate) fn is_bundle_root_key(object_key: &str) -> bool {
+    object_key
+        .strip_prefix(rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Whether a verified copy proves the object itself. Checking an encoded file's
 /// representation checksum alone cannot establish that identity.
-pub(crate) fn verified_repair_bytes(path: &str, encoding: &str, key: &str) -> bool {
+fn copy_proves_object(encoding: &str, object_key: &str) -> bool {
     matches!(encoding, RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1)
-        && verify_location_matches_object_key(path, encoding, key)
+        || is_bundle_root_key(object_key)
+}
+
+/// Repair needs a logical content digest.
+pub(crate) fn verified_repair_bytes(path: &str, encoding: &str, key: &str) -> bool {
+    copy_proves_object(encoding, key) && verify_location_matches_object_key(path, encoding, key)
 }
 
 /// Verify one recorded location (`raw-v1`, `pack-v1`, or an encoded H030
@@ -1367,6 +1380,9 @@ fn verify_location_with_budget(
     expected_object_key: &str,
     budget: &mut ScrubReadBudget<'_>,
 ) -> bool {
+    if is_bundle_root_key(expected_object_key) {
+        return verify_bundle_root_with_budget(path, expected_object_key, budget);
+    }
     if encoding == RAW_PROFILE_V1 {
         return verify_file_with_budget(path, expected_object_key, budget);
     }
@@ -1432,6 +1448,33 @@ fn verify_location_with_budget(
             .is_ok_and(|set| digest_key(&set.atp_content_id) == expected_object_key);
     }
     verify_encoded_file_matches_layout(path, encoding, expected_object_key, budget)
+}
+
+/// The digest covers the length before the bytes, so a root is read whole. It
+/// has one short row for each output of the action.
+fn verify_bundle_root_with_budget(
+    path: &str,
+    expected_object_key: &str,
+    budget: &mut ScrubReadBudget<'_>,
+) -> bool {
+    let Ok(mut file) = open_cas_copy(path) else {
+        return false;
+    };
+    let mut root = Vec::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        match budget.read(&mut file, &mut buffer) {
+            Ok(0) => break,
+            Ok(count) if root.len() + count <= (128 << 20) => {
+                root.extend_from_slice(&buffer[..count]);
+            }
+            _ => return false,
+        }
+    }
+    digest_key(&rabs_key::typed_digest::compute(
+        rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT,
+        &root,
+    )) == expected_object_key
 }
 
 /// Verify an H030 encoded representation file (`<logical_hex>.<profile>.<encoded_hex>`)
@@ -1793,10 +1836,7 @@ pub fn scrub_and_repair_batch(
                 .iter()
                 .zip(&location_sizes)
                 .try_fold(0_u64, |total, ((_, encoding, _), size)| {
-                    if !matches!(
-                        encoding.as_str(),
-                        RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1
-                    ) {
+                    if !copy_proves_object(encoding, key) {
                         return Some(total);
                     }
                     // A repaired raw location will have the donor's length,
@@ -1905,10 +1945,7 @@ fn scrub_object_locations(
         if verify_location_with_budget(path, encoding, object_key, budget) {
             report.healthy_locations += 1;
             healthy_any = true;
-            healthy_logical_copy |= matches!(
-                encoding.as_str(),
-                RAW_PROFILE_V1 | crate::pack::PACK_PROFILE_V1
-            );
+            healthy_logical_copy |= copy_proves_object(encoding, object_key);
             if encoding == RAW_PROFILE_V1 {
                 healthy_raw_paths.push(path.clone());
             }
