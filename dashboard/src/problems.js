@@ -32,6 +32,22 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+export function mountLabel(mount) {
+  if (!mount?.mount_point) return null;
+  return mount.fs_type ? `${mount.mount_point} (${mount.fs_type})` : mount.mount_point;
+}
+
+// Only the legacy percentage-based classifier knows the capacity disk
+// caused the verdict. The daemon can also flag /tmp, memory or disk IO.
+export function pressureReason(pressure, diskUsedPct, fallback) {
+  const reason = pressure.reason ? `pressure: ${pressure.reason}` : null;
+  if (!pressure.state && diskUsedPct != null) {
+    return reason ?? `disk ${diskUsedPct.toFixed(0)}% full`;
+  }
+  const trigger = mountLabel(pressure.mounts_v1?.trigger);
+  return trigger ? `${reason ?? fallback} on ${trigger}` : reason ?? fallback;
+}
+
 /** A cancellation target must be an exact decimal u64, never a rounded JSON
  * number. Large strings from old active-build snapshots also lack provenance:
  * their collectors used String(number), which cannot restore lost digits. */
@@ -150,7 +166,7 @@ export const PROBLEM_KINDS = {
     severity: "critical",
     meaning:
       "Critical pressure (disk ≥95% or the daemon's pressure policy fired). Admission is refused; every dev machine derates it to 0 slots.",
-    fix: "Free disk on the worker (`rch gc --workers <id>`, `rch cache clean --workers <id>`), then `rch workers capabilities --refresh`.",
+    fix: "Check the pressure reason in `rch status --workers`. For disk space, check the reported trigger mount with `df -h` on the worker.",
   },
   "worker.warn": {
     severity: "warn",

@@ -986,6 +986,82 @@ chk(
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
 
+// A tmpfs floor can fire while a third filesystem has the lowest free
+// percentage. A capability refresh may even see a different mount at /tmp.
+{
+  const pressure = {
+    ...w().pressure,
+    state: "critical", reason: "tmp_free_below_floor",
+    disk_source: "build", disk_free_gb: 50, disk_total_gb: 100,
+    tightest_disk_free_gb: 136, tightest_disk_total_gb: 387,
+    mounts_v1: {
+      trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+      build: { mount_point: "/scratch", fs_type: "xfs" },
+      tightest: { mount_point: "/data", fs_type: "ext4" },
+    },
+  };
+  const row = w({
+    pressure,
+    caps: {
+      ...w().caps, tmp_disk_free_gb: 1.5, tmp_disk_total_gb: 2,
+      tmp_disk_mount: { mount_point: "/", fs_type: "ext4" },
+    },
+  });
+  const input = { ...snap, workers: [row] };
+  const diagnose = buildLlmView(input, { view: "diagnose", target: row.id, now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const browser = derive.classify(row, SNAP_MS);
+  const reason = "pressure: tmp_free_below_floor on /tmp (tmpfs)";
+  chk("trigger alone explains pressure in the browser, worker and problem rows",
+    browser.healthReason === reason && diagnose.worker.reason === reason &&
+    diagnose.problems.find((p) => p.kind === "worker.critical")?.detail === reason &&
+    full.workers[0].reason === reason);
+  const detail = diagnose.detail;
+  chk("agent detail separates capacity, trigger, lowest free ratio and capability probe",
+    detail.pressure_trigger_mount === "/tmp" && detail.pressure_trigger_fs_type === "tmpfs" &&
+    detail.build_disk_mount === "/scratch" && detail.build_disk_fs_type === "xfs" &&
+    diagnose.worker.disk_source === "build" && diagnose.worker.disk_free_gb === 50 &&
+    detail.disk_total_gb === 100 && diagnose.worker.disk_pct === 50 &&
+    detail.tightest_disk_mount === "/data" && detail.tightest_disk_fs_type === "ext4" &&
+    detail.tightest_disk_free_gb === 136 && detail.tightest_disk_total_gb === 387 &&
+    detail.tmp_disk_mount === "/" && detail.tmp_disk_fs_type === "ext4" &&
+    diagnose.worker.tmp_disk_free_gb === 1.5 && detail.tmp_disk_total_gb === 2);
+  const toon = encodeView(full);
+  chk("worker detail preserves mount fields in a flat TOON table",
+    toon.includes("worker_detail[1]{") && isDeepStrictEqual(full.worker_detail[0], detail) &&
+    isDeepStrictEqual(decodeToon(toon).worker_detail[0], detail));
+  for (const [patch, expected] of [
+    [{ reason: null }, "critical pressure on /tmp (tmpfs)"],
+    [{ reason: null, mounts_v1: { build: pressure.mounts_v1.build } }, "critical pressure"],
+    [{ mounts_v1: undefined }, "pressure: tmp_free_below_floor"],
+    [{ state: "warning", reason: null, mounts_v1: { trigger: { mount_point: "/cache disk" } } },
+      "pressure warning on /cache disk"],
+    [{ state: null, reason: null, disk_free_gb: 4, mounts_v1: undefined }, "disk 96% full"],
+  ]) {
+    const worker = w({ pressure: { ...pressure, ...patch } });
+    chk(`pressure labels respect missing and legacy readings (${expected})`,
+      derive.classify(worker, SNAP_MS).healthReason === expected &&
+      classifyWorker(worker, SNAP_MS).reason === expected);
+  }
+  const unnamed = [null, 0].map((free, i) => w({
+    id: `legacy-${i}`, pressure: { ...w().pressure, disk_free_gb: free, disk_total_gb: null },
+  }));
+  const mixed = buildLlmView({ ...snap, workers: unnamed }, { view: "full", now: SNAP_MS });
+  for (const [reporting, expected] of [[0, null], [1, 0]]) {
+    const totals = { disk_reporting_workers: reporting, disk_free_gb: 0, disk_total_gb: reporting * 100 };
+    const { summary } = buildLlmView({ ...snap, totals }, { now: SNAP_MS });
+    chk(`fleet summary distinguishes a full disk from unknown capacity (${reporting} reporting)`,
+      summary.disk_reporting_workers === reporting && summary.disk_free_gb === expected &&
+      summary.disk_used_pct === (reporting ? 100 : null));
+  }
+  for (const [format, result] of [["JSON", mixed], ["TOON", decodeToon(encodeView(mixed))]]) {
+    chk(`missing disk readings stay distinct from measured zero in ${format}`,
+      result.workers.find((r) => r.id === "legacy-0").disk_free_gb === null &&
+      result.workers.find((r) => r.id === "legacy-1").disk_free_gb === 0 &&
+      result.worker_detail.every((r) => r.disk_total_gb === null && r.pressure_trigger_mount === ""));
+  }
+}
+
 // Keep outcomes per dispatcher. A memory window and stored history can
 // overlap, and a refusal is already counted once in the failure total.
 {

@@ -1,7 +1,9 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, Dispatcher, Issue, RemediationHint, Worker } from "./types";
+import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, Issue, RemediationHint, Worker, WorkerPressure } from "./types";
 
+export function mountLabel(mount?: DiskMount): string | null;
+export function pressureReason(pressure: WorkerPressure, diskUsedPct: number | null, fallback: string): string;
 export function recordLocation(value: unknown): "remote" | "local" | "unknown";
 export function buildWindow(d: Dispatcher): BuildWindow;
 export function retainedCoverage(devs: readonly Dispatcher[]): {

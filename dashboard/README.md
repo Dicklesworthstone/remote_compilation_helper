@@ -334,8 +334,8 @@ the same format `rch -F toon` emits — encodes arrays of objects as one header
 plus rows, so per-worker keys appear once instead of N times:
 
 ```
-workers[16]{id,health,used,total,cores,load,disk_free_gb,disk_pct,speed,circuit,reason}:
-  worker-a,warn,0,16,64,7.4,349,61.5,74.9,closed,pressure: disk_io_high
+workers[1]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,disk_pct,speed,circuit,tags,reason}:
+  worker-a,critical,0,16,64,7.4,50,build,1,50,74.9,closed,"","pressure: tmp_free_below_floor on /tmp (tmpfs)"
 ```
 
 Measured on a real 16-worker fleet: **3.4 KB of TOON vs 10.1 KB of JSON — 66%
@@ -408,7 +408,8 @@ problems[]{severity,kind,target,detail,since,action,on}
 next_actions[]{severity,on,run,fixes}       the problems folded into distinct commands, per machine
 dev_machines[]{id,level,posture,offload_pct,basis,remote_builds,local_builds,
                local_now,hook,shim,doctor,workers_healthy,...,version,uptime_h}
-workers[]{id,health,used,total,cores,load,disk_free_gb,disk_pct,speed,circuit,tags,reason}
+workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,
+          disk_pct,speed,circuit,tags,reason}
 # view=full adds dev_detail[] (hints, alerts, issues, active/queued builds
 # with stall detectors, hook/shim/doctor, convergence, recent builds),
 # worker_detail[] (pressure confidence/rule, recovery, bypass, probe history,
@@ -520,12 +521,26 @@ produce multiple records for one command. `offload_coverage` is
 |---|---|
 | slots | **derated** used / total, per `rch status` |
 | cpu | 1-minute load against core count |
-| disk | build-filesystem free space and used percentage when reported; otherwise the tightest mount, with the independent `/tmp` sample shown separately in the worker details |
+| disk | Free space and usage on the build filesystem when available. Older workers can report the filesystem with the lowest free percentage instead. |
 | SpeedScore | `rch`'s own worker ranking |
 | pressure | state + reason code (disk ratio, disk IO, memory) |
 | circuit | breaker state, consecutive failures, probe history strip |
 
-Worker health, worst first:
+Open **Pressure** in a worker's details to see which filesystem triggered a
+warning or refusal. For example, `/tmp` can fall below its free-space floor
+while `/scratch` still has 50 GB for builds and `/data` has the lowest free
+percentage. The separate `/tmp` capability probe may have run at a different
+time. Older workers can omit mount names.
+
+In JSON and TOON, `disk_source` identifies the capacity reading as `build`
+or `tightest` when known. The `full` and `diagnose` views expose
+`pressure_trigger_mount`, `build_disk_mount`, `tightest_disk_mount` and
+`tmp_disk_mount` with corresponding `_fs_type` fields. Missing labels are
+empty strings and missing measurements are `null`.
+`summary.disk_reporting_workers` counts workers with both free and total
+space. If none report both, fleet free space and usage are `null`.
+
+The table lists worker health states in priority order.
 
 | Status | Meaning |
 |---|---|

@@ -503,6 +503,30 @@ function num(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+// Mirror rch_common::DiskMount::is_valid. Paths are measured labels only,
+// never command arguments. Keep only the two fields in the wire contract.
+function diskMount(value) {
+  const path = value?.mount_point;
+  const fs = value?.fs_type;
+  if (typeof path !== "string" || !path.startsWith("/") || Buffer.byteLength(path) > 4096 ||
+    /[\p{Cc}\p{Cs}]/u.test(path) || path.split("/").some((part) => part === "." || part === "..")) {
+    return null;
+  }
+  if (fs == null) return { mount_point: path };
+  if (typeof fs !== "string" || !/^[a-zA-Z0-9_.+-]{1,64}$/.test(fs)) return null;
+  return { mount_point: path, fs_type: fs };
+}
+
+function pressureMounts(raw) {
+  if (!raw) return undefined;
+  const mounts = {};
+  for (const role of ["trigger", "build", "tightest"]) {
+    const mount = diskMount(raw[role]);
+    if (mount) mounts[role] = mount;
+  }
+  return Object.keys(mounts).length ? mounts : undefined;
+}
+
 function validCount(n) {
   return Number.isSafeInteger(n) && n >= 0;
 }
@@ -1208,17 +1232,26 @@ export function dispatcherFromProbe(host, probe) {
   const configDegraded = Boolean(listRes.error);
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
-  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w.capabilities ?? {}]));
+  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
   const cfgById = new Map((list?.workers ?? []).map((w) => [w.id, w]));
 
   const workers = statusWorkers.map((w) => {
-    const c = capsById.get(w.id) ?? {};
+    // Status and capabilities are separate requests. A config reload can
+    // reassign an ID between them. Older responses only identify the ID.
+    const observation = capsById.get(w.id);
+    const sameEndpoint = observation &&
+      (observation.host == null || observation.host === w.host) &&
+      (observation.user == null || observation.user === w.user);
+    const c = sameEndpoint ? observation.capabilities ?? {} : {};
     const cfg = cfgById.get(w.id) ?? {};
     // Match rchd's capacity_disk(): use the build sample as one pair, never
     // pair its free space with a different filesystem's total. Legacy pressure
     // telemetry names the tightest mount, which is not necessarily /tmp.
     const buildFree = num(w.pressure_build_disk_free_gb);
     const buildDisk = buildFree !== null;
+    const tightestFree = num(w.pressure_disk_free_gb);
+    const tightestTotal = num(w.pressure_disk_total_gb);
+    const hasTightest = tightestFree !== null || tightestTotal !== null;
     return {
       id: w.id,
       host: w.host ?? null,
@@ -1252,11 +1285,12 @@ export function dispatcherFromProbe(host, probe) {
         // telemetry vs reclaim disk).
         confidence: w.pressure_confidence ?? null,
         policy_rule: w.pressure_policy_rule ?? null,
-        disk_source: buildDisk ? "build" : "tightest",
-        disk_free_gb: buildDisk ? buildFree : num(w.pressure_disk_free_gb),
-        disk_total_gb: buildDisk ? num(w.pressure_build_disk_total_gb) : num(w.pressure_disk_total_gb),
-        tightest_disk_free_gb: num(w.pressure_disk_free_gb),
-        tightest_disk_total_gb: num(w.pressure_disk_total_gb),
+        mounts_v1: pressureMounts(w.pressure_mounts_v1),
+        disk_source: buildDisk ? "build" : hasTightest ? "tightest" : undefined,
+        disk_free_gb: buildDisk ? buildFree : tightestFree,
+        disk_total_gb: buildDisk ? num(w.pressure_build_disk_total_gb) : tightestTotal,
+        tightest_disk_free_gb: tightestFree,
+        tightest_disk_total_gb: tightestTotal,
         disk_io_util_pct: num(w.pressure_disk_io_util_pct),
         memory_pressure: num(w.pressure_memory_pressure),
         telemetry_age_secs: num(w.pressure_telemetry_age_secs),
@@ -1278,6 +1312,7 @@ export function dispatcherFromProbe(host, probe) {
         projects_root_ok: c.projects_root_ok ?? null,
         tmp_disk_free_gb: num(c.tmp_disk_free_gb),
         tmp_disk_total_gb: num(c.tmp_disk_total_gb),
+        tmp_disk_mount: diskMount(c.disk_mounts_v1?.tmp) ?? undefined,
       },
       tags: Array.isArray(cfg.tags) ? cfg.tags : [],
       priority: num(cfg.priority),
@@ -1613,7 +1648,7 @@ export function mergeWorkers(dispatchers) {
         prev.recovery_in_secs = w.recovery_in_secs;
       if ((prev.tags?.length ?? 0) === 0 && w.tags?.length) prev.tags = [...w.tags];
       for (const k of Object.keys(w.caps)) {
-        if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb") continue;
+        if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb" || k === "tmp_disk_mount") continue;
         if (prev.caps[k] == null && w.caps[k] != null) prev.caps[k] = w.caps[k];
       }
       // Keep /tmp's numerator and denominator from one capability probe.
@@ -1625,11 +1660,11 @@ export function mergeWorkers(dispatchers) {
       if (incomingTmpKnown && (previousTmpMissing || (previousTmpPartial && incomingTmpComplete))) {
         prev.caps.tmp_disk_free_gb = w.caps.tmp_disk_free_gb ?? null;
         prev.caps.tmp_disk_total_gb = w.caps.tmp_disk_total_gb ?? null;
+        prev.caps.tmp_disk_mount = w.caps.tmp_disk_mount;
       }
 
-      // Take the pressure block WHOLE from the freshest observer. Merging it
-      // field by field could pair disk_free_gb from one dispatcher with
-      // disk_total_gb from another and compute a nonsense percentage.
+      // Take the pressure block WHOLE from the winning observer. Never pair
+      // one dispatcher's free space or mount with another's pressure verdict.
       if (pressureIsBetter(w.pressure, prev.pressure)) prev.pressure = { ...w.pressure };
 
       if (!prev.failure_history.length && w.failure_history.length)

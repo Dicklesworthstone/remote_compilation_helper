@@ -17,7 +17,7 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS, recordLocation, retainedCoverage } from "../src/problems.js";
+import { activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -67,15 +67,6 @@ export function classifyWorker(w, snapshotMs) {
   let health = "healthy";
   let reason = "healthy";
 
-  // A pressure event does not always carry a disk number; falling back to the
-  // percentage unconditionally rendered the literal "disk undefined% full".
-  const pressureReason = (fallback) =>
-    p.reason
-      ? `pressure: ${p.reason}`
-      : diskUsedPct != null
-        ? `disk ${diskUsedPct.toFixed(0)}% full`
-        : fallback;
-
   if (st === "disabled") {
     health = "disabled";
     reason = "manually disabled";
@@ -87,7 +78,7 @@ export function classifyWorker(w, snapshotMs) {
     reason = `not seen for ${Math.round(staleSeconds / 60)}m`;
   } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
-    reason = pressureReason("critical pressure");
+    reason = pressureReason(p, diskUsedPct, "critical pressure");
   } else if (st === "draining") {
     health = "warn";
     reason = "draining (finishing current jobs)";
@@ -96,7 +87,7 @@ export function classifyWorker(w, snapshotMs) {
     reason = "drained — accepting no new jobs";
   } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
-    reason = pressureReason("pressure warning");
+    reason = pressureReason(p, diskUsedPct, "pressure warning");
   } else if (p.state === "telemetry_gap") {
     health = "warn";
     reason = p.reason ? `pressure: ${p.reason}` : "no pressure telemetry";
@@ -387,6 +378,8 @@ export function helpView() {
       on: "where to run `action`: a dev machine id (ssh there, or you are there), `collector` (the box that publishes this dashboard), or empty when informational",
       since: "ISO time the daemon first raised the underlying alert, when known",
     },
+    worker_disks:
+      "disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown worker disk readings are null.",
     next_actions:
       "problems folded into distinct commands, grouped by machine, most severe first. `fixes` lists the targets each command addresses.",
     kinds: Object.entries(PROBLEM_KINDS).map(([kind, k]) => ({
@@ -514,8 +507,9 @@ export function buildLlmView(snap, opts = {}) {
     slots_used: t.slots_used ?? 0,
     slots_total: t.slots ?? 0,
     cores: t.cores ?? 0,
-    disk_free_gb: Math.round(t.disk_free_gb ?? 0),
-    disk_used_pct: t.disk_total_gb
+    disk_reporting_workers: t.disk_reporting_workers ?? null,
+    disk_free_gb: t.disk_total_gb > 0 ? r1(t.disk_free_gb) : null,
+    disk_used_pct: t.disk_total_gb > 0 && t.disk_free_gb != null
       ? r1(((t.disk_total_gb - t.disk_free_gb) / t.disk_total_gb) * 100)
       : null,
     dev_machines: t.dispatchers_total ?? devs.length,
@@ -615,7 +609,7 @@ export function buildLlmView(snap, opts = {}) {
     total: w.total_slots ?? 0,
     cores: w.caps?.num_cpus ?? null,
     load: r1(w.caps?.load_avg_1),
-    disk_free_gb: Math.round(w.pressure?.disk_free_gb ?? 0),
+    disk_free_gb: r1(w.pressure?.disk_free_gb),
     disk_source: w.pressure?.disk_source ?? "",
     tmp_disk_free_gb: r1(w.caps?.tmp_disk_free_gb),
     disk_pct: r1(w.diskUsedPct),
@@ -753,7 +747,18 @@ export function buildLlmView(snap, opts = {}) {
       pressure_confidence: w.pressure?.confidence ?? "",
       pressure_rule: w.pressure?.policy_rule ?? "",
       telemetry_age_s: w.pressure?.telemetry_age_secs ?? null,
-      disk_total_gb: Math.round(w.pressure?.disk_total_gb ?? 0),
+      pressure_trigger_mount: w.pressure?.mounts_v1?.trigger?.mount_point ?? "",
+      pressure_trigger_fs_type: w.pressure?.mounts_v1?.trigger?.fs_type ?? "",
+      disk_total_gb: r1(w.pressure?.disk_total_gb),
+      build_disk_mount: w.pressure?.mounts_v1?.build?.mount_point ?? "",
+      build_disk_fs_type: w.pressure?.mounts_v1?.build?.fs_type ?? "",
+      tightest_disk_mount: w.pressure?.mounts_v1?.tightest?.mount_point ?? "",
+      tightest_disk_fs_type: w.pressure?.mounts_v1?.tightest?.fs_type ?? "",
+      tightest_disk_free_gb: r1(w.pressure?.tightest_disk_free_gb),
+      tightest_disk_total_gb: r1(w.pressure?.tightest_disk_total_gb),
+      tmp_disk_mount: w.caps?.tmp_disk_mount?.mount_point ?? "",
+      tmp_disk_fs_type: w.caps?.tmp_disk_mount?.fs_type ?? "",
+      tmp_disk_total_gb: r1(w.caps?.tmp_disk_total_gb),
       disk_io_pct: r1(w.pressure?.disk_io_util_pct),
       mem_pressure: r1(w.pressure?.memory_pressure),
       latency_ms: r1(w.latency_ms),

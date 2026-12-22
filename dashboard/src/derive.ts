@@ -22,7 +22,7 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
-import { buildWindow, exactBuildId } from "./problems";
+import { buildWindow, exactBuildId, pressureReason } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -91,16 +91,6 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
   let health: HealthLevel = "healthy";
   let healthReason = "healthy";
 
-  // A pressure event does not always carry a disk number (memory pressure, or a
-  // telemetry gap). Falling back to the raw percentage unconditionally rendered
-  // the literal string "disk undefined% full" on those workers.
-  const pressureReason = (fallback: string) =>
-    p.reason
-      ? `pressure: ${p.reason}`
-      : diskUsedPct != null
-        ? `disk ${diskUsedPct.toFixed(0)}% full`
-        : fallback;
-
   if (st === "disabled") {
     health = "disabled";
     healthReason = "manually disabled";
@@ -113,7 +103,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     healthReason = `not seen for ${Math.round(staleSeconds / 60)}m`;
   } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
-    healthReason = pressureReason("critical pressure");
+    healthReason = pressureReason(p, diskUsedPct, "critical pressure");
   } else if (st === "draining") {
     health = "warn";
     healthReason = "draining (finishing current jobs)";
@@ -124,7 +114,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     healthReason = "drained — accepting no new jobs";
   } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
-    healthReason = pressureReason("pressure warning");
+    healthReason = pressureReason(p, diskUsedPct, "pressure warning");
   } else if (p.state === "telemetry_gap") {
     // rch's own fourth pressure state. Treating it as healthy meant "I have no
     // idea how this worker is doing" rendered green.

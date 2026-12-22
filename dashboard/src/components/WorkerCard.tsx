@@ -190,7 +190,7 @@ export function WorkerCard({ w, onOpen, totalFleetSlots, weightedSizing = true }
       </div>
 
       {w.health !== "healthy" && (
-        <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-dim)" }}>
+        <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-dim)", overflowWrap: "anywhere" }}>
           {w.healthReason}
         </div>
       )}

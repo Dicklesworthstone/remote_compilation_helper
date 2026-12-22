@@ -1497,6 +1497,103 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     computeTotals(current.workers, [current]).disk_free_gb === 200 &&
       computeTotals(current.workers, [current]).disk_total_gb === 900,
   );
+  // rchd's disk_mount_verdict_follows_the_winning_rule_independently_of_capacity
+  // case. The pressure verdict, capacity and lowest ratio are three observations.
+  const mounts = {
+    trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+    build: { mount_point: "/scratch", fs_type: "xfs" },
+    tightest: { mount_point: "/data", fs_type: "ext4" },
+  };
+  const mountedWorker = {
+    ...FULL.workers[0], pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
+    pressure_mounts_v1: mounts, pressure_telemetry_age_secs: 7,
+    pressure_build_disk_free_gb: 50, pressure_build_disk_total_gb: 100,
+    pressure_disk_free_gb: 136, pressure_disk_total_gb: 387,
+  };
+  const tmpCaps = {
+    id: "worker-a", host: "h", user: "u",
+    capabilities: { tmp_disk_free_gb: 1, tmp_disk_total_gb: 2, disk_mounts_v1: { tmp: mounts.trigger } },
+  };
+  const diskObserver = (patch, caps = tmpCaps, ssh = false) => {
+    const daemon = { ...FULL, workers: [{ ...mountedWorker, ...patch }] };
+    const capabilities = { workers: [caps] };
+    const sample = ssh
+      ? { sections: new Map([
+          ["s", { rc: 0, text: JSON.stringify({ success: true, data: { daemon } }) }],
+          ["c", { rc: 0, text: JSON.stringify({ success: true, data: capabilities }) }],
+        ]) }
+      : sectionsFromApi({ status: ok(daemon), caps: ok(capabilities) }, null);
+    return dispatcherFromProbe(ssh ? "ssh-dev" : "api-dev", sample);
+  };
+  const mounted = diskObserver({});
+  const unseenDisk = diskObserver({
+    pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+    pressure_disk_free_gb: null, pressure_disk_total_gb: null,
+  }).workers[0].pressure;
+  chk("a trigger alone cannot establish the capacity source",
+    !unseenDisk.disk_source && unseenDisk.mounts_v1?.trigger?.mount_point === "/tmp" &&
+    unseenDisk.disk_free_gb === null && unseenDisk.disk_total_gb === null);
+  const measured = mounted.workers[0];
+  const sshWorker = diskObserver({}, tmpCaps, true).workers[0];
+  chk(
+    "CLI and API retain the independent trigger, capacity, lowest ratio and temporary probe",
+    measured.pressure.mounts_v1?.trigger?.fs_type === "tmpfs" &&
+      measured.pressure.mounts_v1?.build?.mount_point === "/scratch" &&
+      measured.pressure.mounts_v1?.tightest?.mount_point === "/data" &&
+      measured.pressure.disk_free_gb === 50 && measured.pressure.tightest_disk_free_gb === 136 &&
+      measured.caps.tmp_disk_mount?.mount_point === "/tmp" && measured.caps.tmp_disk_free_gb === 1 &&
+      JSON.stringify(sshWorker.pressure) === JSON.stringify(measured.pressure) &&
+      JSON.stringify(sshWorker.caps) === JSON.stringify(measured.caps),
+  );
+  for (const [label, patch] of [["host", { host: "new" }], ["user", { user: "changed" }]]) {
+    const moved = diskObserver({}, { ...tmpCaps, ...patch }).workers[0];
+    chk(
+      `capability measurements from a different ${label} cannot name the status worker's /tmp`,
+      moved.caps.tmp_disk_free_gb == null && !moved.caps.tmp_disk_mount &&
+        moved.pressure.mounts_v1?.trigger?.mount_point === "/tmp",
+    );
+  }
+  for (const invalid of [
+    { mount_point: "relative" }, { mount_point: "/data/../wrong" }, { mount_point: "/./tmp" },
+    { mount_point: "/bad\nname" }, { mount_point: "/bad\u009b" }, { mount_point: "/" + "é".repeat(2048) },
+    { mount_point: "/tmp", fs_type: "a b" }, { mount_point: "/", fs_type: "x".repeat(65) },
+    { mount_point: "/tmp", fs_type: 1 }, "/tmp", null,
+  ]) {
+    const p = diskObserver({ pressure_mounts_v1: {
+      trigger: invalid, tightest: { mount_point: "/data disk", noise: "unused" },
+    } }).workers[0].pressure;
+    chk(
+      "invalid trigger is omitted without inventing a replacement or dropping valid siblings",
+      JSON.stringify(p.mounts_v1) === JSON.stringify({ tightest: { mount_point: "/data disk" } }),
+    );
+  }
+  const missing = diskObserver({
+    pressure_mounts_v1: undefined, pressure_build_disk_free_gb: 0,
+    pressure_telemetry_age_secs: 1,
+  });
+  const stale = diskObserver({
+    pressure_mounts_v1: { trigger: { mount_point: "/old" } },
+    pressure_build_disk_free_gb: 9, pressure_telemetry_age_secs: 99,
+  });
+  for (const observers of [[mounted, stale], [stale, mounted]]) {
+    const sample = mergeWorkers(observers)[0].pressure;
+    const newer = mergeWorkers([...observers, missing])[0].pressure;
+    chk(
+      "pressure labels follow the winning observer and cannot leak into a newer unnamed sample",
+      sample.mounts_v1?.trigger?.mount_point === "/tmp" && sample.disk_free_gb === 50 &&
+        newer.disk_free_gb === 0 && !newer.mounts_v1,
+    );
+  }
+  const withoutTmpTotal = diskObserver({}, {
+    ...tmpCaps, capabilities: { ...tmpCaps.capabilities, tmp_disk_total_gb: null },
+  });
+  const otherTmp = diskObserver({}, {
+    ...tmpCaps, capabilities: { tmp_disk_free_gb: 8, tmp_disk_total_gb: 9 },
+  });
+  const combined = mergeWorkers([withoutTmpTotal, otherTmp])[0].caps;
+  chk("a replacement temporary sample cannot inherit a different probe's mount",
+    withoutTmpTotal.workers[0].caps.tmp_disk_mount?.mount_point === "/tmp" &&
+    combined.tmp_disk_free_gb === 8 && !combined.tmp_disk_mount);
   const partialTmp = {
     ...current.workers[0],
     caps: { ...current.workers[0].caps, tmp_disk_free_gb: 1, tmp_disk_total_gb: null },

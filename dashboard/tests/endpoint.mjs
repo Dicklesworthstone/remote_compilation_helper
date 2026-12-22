@@ -116,6 +116,7 @@ try {
   let activeBundlePath = builtBundlePath;
   let activeEnvelopePath = defaultSnapshotPath;
   let testDispatcher;
+  let testWorker;
 
   if (!hasExplicitBundleAndPassphrase) {
     // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
@@ -133,8 +134,25 @@ try {
       failures_by_reason: { worker_refused: 3, tests_failed: 2 },
       worker_refusals_by_code: { "RCH-E330": 2, unknown: 1 },
     };
-    const status = { ok: true, text: JSON.stringify({ daemon: dev.daemon, test_stats }) };
-    dev.tests = dispatcherFromProbe(dev.id, sectionsFromApi({ status }, null)).tests;
+    // Keep an unrelated offline verdict from masking this pressure event.
+    const worker = snapshot.workers[0];
+    worker.status = "healthy";
+    worker.circuit_state = "closed";
+    worker.last_seen_unix = Date.parse(snapshot.generated_at) / 1000;
+    testWorker = worker.id;
+    const workers = [{
+      id: worker.id, pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
+      pressure_build_disk_free_gb: worker.pressure.disk_free_gb,
+      pressure_build_disk_total_gb: worker.pressure.disk_total_gb,
+      pressure_mounts_v1: {
+        trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+        build: { mount_point: "/scratch", fs_type: "xfs" },
+      },
+    }];
+    const status = { ok: true, text: JSON.stringify({ daemon: dev.daemon, test_stats, workers }) };
+    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status }, null));
+    dev.tests = observed.tests;
+    worker.pressure = observed.workers[0].pressure;
     const synthEnvelope = await encrypt(JSON.stringify(snapshot), PW);
     activeEnvelopePath = join(synthDir, "fleet.enc.json");
     await writeFile(activeEnvelopePath, JSON.stringify(synthEnvelope));
@@ -287,6 +305,20 @@ chk(
   r.status === 200 && r.body.includes("worker_detail"),
   `${r.body.length}B`,
 );
+
+if (testWorker) {
+  const result = await call(
+    `/api/fleet?view=diagnose&target=${encodeURIComponent("worker:" + testWorker)}&format=json`,
+    { authorization: `Bearer ${PW}` },
+  );
+  const { worker, detail } = JSON.parse(result.body);
+  chk(
+    "encrypted snapshot preserves the pressure trigger separately from the capacity mount",
+    result.status === 200 && worker?.reason === "pressure: tmp_free_below_floor on /tmp (tmpfs)" &&
+      worker.disk_source === "build" && detail?.pressure_trigger_mount === "/tmp" &&
+      detail.pressure_trigger_fs_type === "tmpfs" && detail.build_disk_mount === "/scratch",
+  );
+}
 
 if (testDispatcher) {
   const result = await call(

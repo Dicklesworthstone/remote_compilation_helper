@@ -1,5 +1,10 @@
 /** Shapes emitted by `tools/snapshot.mjs` (schema rch.dashboard.snapshot.v2). */
 
+export interface DiskMount {
+  mount_point: string;
+  fs_type?: string;
+}
+
 export interface WorkerCaps {
   num_cpus: number | null;
   load_avg_1: number | null;
@@ -15,6 +20,7 @@ export interface WorkerCaps {
   /** Independent /tmp sample from the worker capability probe. */
   tmp_disk_free_gb?: number | null;
   tmp_disk_total_gb?: number | null;
+  tmp_disk_mount?: DiskMount;
 }
 
 export interface WorkerPressure {
@@ -24,6 +30,8 @@ export interface WorkerPressure {
   confidence?: string | null;
   /** Which pressure policy rule fired, when reported. */
   policy_rule?: string | null;
+  /** Filesystems reported alongside this specific pressure verdict. */
+  mounts_v1?: { trigger?: DiskMount; build?: DiskMount; tightest?: DiskMount };
   disk_free_gb: number | null;
   disk_total_gb: number | null;
   /** Capacity disk when separately reported, otherwise the tightest mount. */
