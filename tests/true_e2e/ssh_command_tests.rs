@@ -200,7 +200,8 @@ async fn test_cmd_exit_code() {
         (0, "exit 0"),
         (1, "exit 1"),
         (42, "exit 42"),
-        (255, "exit 255"),
+        (127, "exit 127"),
+        (254, "exit 254"),
     ];
 
     for (expected_code, cmd) in test_cases.iter() {
@@ -242,6 +243,11 @@ async fn test_cmd_exit_code() {
             }
         }
     }
+
+    // ssh itself exits 255 when it loses the connection, so the client must
+    // not pass 255 off as the command's own result.
+    let reserved = client.execute("exit 255").await;
+    assert!(reserved.is_err(), "255 proves no exit: {reserved:?}");
 
     client.disconnect().await.ok();
     logger.info("Exit code test passed");

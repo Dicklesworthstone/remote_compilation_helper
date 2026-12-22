@@ -1785,19 +1785,15 @@ impl SshClient {
 
             let ((), stdout, stderr) = tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
 
-            let status = child
-                .wait()
-                .await
-                .with_context(|| "Failed to wait for command completion")?;
+            let exit_code = finished_exit_code(child.wait().await)?;
 
-            Ok::<_, anyhow::Error>((status, stdout, stderr))
+            Ok::<_, anyhow::Error>((exit_code, stdout, stderr))
         };
 
         match tokio::time::timeout(command_timeout, execution_future).await {
             Ok(result) => {
-                let (status, stdout, stderr) = result?;
+                let (exit_code, stdout, stderr) = result?;
                 let duration = start.elapsed();
-                let exit_code = status.code().unwrap_or(-1);
 
                 debug!(
                     "Command completed on {} (exit={}, duration={}ms)",
@@ -1931,17 +1927,13 @@ impl SshClient {
         };
         let streaming_future = async {
             tokio::try_join!(upload, drain)?;
-            child
-                .wait()
-                .await
-                .context("Failed to wait for command completion")
+            finished_exit_code(child.wait().await)
         };
 
         match tokio::time::timeout(self.options.command_timeout, streaming_future).await {
             Ok(result) => {
-                let status = result?;
+                let exit_code = result?;
                 let duration = start.elapsed();
-                let exit_code = status.code().unwrap_or(-1);
 
                 activity.complete();
                 Ok(CommandResult {
@@ -2201,6 +2193,21 @@ async fn ssh_can_disable_background_before(ssh_program: &Path, deadline: Instant
             .next()
             .is_some_and(|key| key.eq_ignore_ascii_case("forkafterauthentication"))
     }))
+}
+
+/// The exit code of a remote command that ended.
+///
+/// The openssh crate reports exit 127 as a `NotFound` error. The command did
+/// end on the worker, and its stderr says what was missing, so it is a result
+/// here. Exit 255 stays an error: OpenSSH also uses it for a lost connection.
+fn finished_exit_code(waited: Result<std::process::ExitStatus, openssh::Error>) -> Result<i32> {
+    match waited {
+        Ok(status) => Ok(status.code().unwrap_or(-1)),
+        Err(openssh::Error::Remote(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(127)
+        }
+        Err(error) => Err(error).context("Failed to wait for command completion"),
+    }
 }
 
 async fn wait_for_ssh_master(
@@ -7779,6 +7786,24 @@ exit 37
         assert!(!status.success());
         assert!(!process.is_running());
         assert!(process.begin_use().is_err());
+    }
+
+    #[test]
+    fn a_missing_remote_command_is_a_result_and_a_lost_connection_is_not() {
+        use std::io::{Error as IoError, ErrorKind};
+        let missing = IoError::new(ErrorKind::NotFound, "remote command not found");
+        assert_eq!(
+            finished_exit_code(Err(openssh::Error::Remote(missing))).unwrap(),
+            127
+        );
+        for lost in [
+            openssh::Error::RemoteProcessTerminated,
+            openssh::Error::Disconnected,
+            openssh::Error::Remote(IoError::new(ErrorKind::BrokenPipe, "wait failed")),
+        ] {
+            let error = finished_exit_code(Err(lost)).unwrap_err();
+            assert_eq!(error.to_string(), "Failed to wait for command completion");
+        }
     }
 
     #[tokio::test]
