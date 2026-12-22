@@ -598,7 +598,13 @@ fn config_native_policy_path_and_unset_defaults_preserve_authorization_precedenc
 
 #[test]
 fn daemon_boot_preserves_the_build_identity_in_one_event() {
-    let root = tempfile::tempdir_in("/tmp").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    // A host umask of 0002 would leave this group-writable, and the daemon
+    // refuses such a state directory.
+    let root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let identity = "a\"\nb\\c";
     let out = private_daemon(root.path())
         .env("RABS_BUILD_ID", identity)

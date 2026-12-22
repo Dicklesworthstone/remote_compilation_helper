@@ -18,11 +18,11 @@
 //!
 //! ## Degraded mode
 //!
-//! If the coord region is down (lab-injected today, crashed tomorrow),
-//! edge consults DO NOT fail: they answer in the typed
-//! `shadow-coord-degraded` mode — fail-open extends to the authority
-//! split itself, and the shutdown receipt shows the coord region
-//! abandoned so nothing hides.
+//! While the coord region is not up, edge consults DO NOT fail: they
+//! answer in the typed `shadow-coord-degraded` mode, so fail-open extends
+//! to the authority split itself. A coord region that fails also stops the
+//! daemon, so the mode only covers its boot and the shutdown that follows.
+//! The process exits 1 and its receipt shows the coord region abandoned.
 
 mod metadata_replay;
 mod output_install;
@@ -5884,9 +5884,9 @@ pub fn coord_work(
     Box::new(move |cx, mut shutdown| {
         Box::pin(async move {
             if std::env::var("RABS_LAB_COORD_DOWN").is_ok() {
-                // Lab fault injection: the coord region dies at boot;
-                // edge consults must survive in degraded mode and the
-                // receipt must show this region abandoned.
+                // Lab fault injection: the coord region dies at boot. The
+                // daemon must stop by itself, and its receipt must show
+                // this region abandoned.
                 return Err("lab: coord region down (RABS_LAB_COORD_DOWN)".to_string());
             }
             coord.mark_up();

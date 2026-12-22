@@ -582,6 +582,8 @@ mod tests {
         }
 
         fn with_sdk(sdk_source: &Path) -> Self {
+            use std::os::unix::fs::DirBuilderExt as _;
+
             let owner = Arc::new(crate::test_util::private_tempdir());
             let image = Arc::new(
                 capture_toolchain(
@@ -607,7 +609,10 @@ mod tests {
                     image.root().to_owned()
                 } else {
                     let backing = owner.path().join(format!("root-{index}"));
-                    std::fs::create_dir(&backing).unwrap();
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&backing)
+                        .unwrap();
                     backing
                 };
                 (PathBuf::from(visible), backing)

@@ -2498,6 +2498,33 @@ mod edge_liveness_tests {
     }
 
     #[test]
+    fn a_consult_without_a_coordinator_passes_through_in_typed_degraded_mode() {
+        let state = crate::test_util::private_tempdir();
+        let plane = crate::edge::shadow::ShadowPlane::open(state.path()).unwrap();
+        // Never marked up, like a coord region that is still booting or died.
+        let coord = Arc::new(crate::coord::live::CoordLive::new());
+        let (reply, flight) = shadow_reply(
+            "trace",
+            None,
+            crate::edge::shadow::ConsultObservation {
+                argv: ["/tc/rustc", "--crate-name", "dg"]
+                    .map(str::to_owned)
+                    .into(),
+                cwd: "/work".to_owned(),
+                env_names: Vec::new(),
+            },
+            Arc::new(std::sync::Mutex::new(plane)),
+            coord.edge_subscriber(),
+        );
+        let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["kind"], "decision");
+        assert_eq!(reply["decision"], "pass-through");
+        assert_eq!(reply["mode"], "shadow-coord-degraded");
+        assert_eq!(reply["flight"], "degraded");
+        assert!(flight.is_none());
+    }
+
+    #[test]
     fn log_records_survive_a_foreign_partial_diagnostic_on_the_same_pipe() {
         use std::fs::File;
         use std::io::{Read, Write};

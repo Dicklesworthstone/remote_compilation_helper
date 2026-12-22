@@ -4077,7 +4077,11 @@ mod tests {
         use std::path::Path;
 
         let mut fixture = SharedDependencyFixture::new();
-        let retention_parent = tempfile::tempdir().unwrap();
+        // Retention refuses a group-writable parent, whatever the host's umask.
+        let retention_parent = tempfile::Builder::new()
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let executable = std::env::current_exe().unwrap();
         let runtime = rabs_sandbox::runtime_cohort::retain_runtime_cohort(
             &executable,
