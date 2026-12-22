@@ -4808,6 +4808,10 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         // with it the activity lock. KILL also reaches a child that has not
         // executed `head` yet; there a TERM can be lost.
         //
+        // Each idle look starts two processes. A follower that has had nothing
+        // to copy for about 20 s looks every 0.5 s, and after about five more
+        // minutes every second; new output restores the first rate (bd-o9wqe).
+        //
         // Wait for the supervisor we spawned, not for the receipt it intends
         // to publish (bd-t5c8p). A killed supervisor or failed receipt write
         // cannot create that file later. Polling for it kept this shell and
@@ -4824,11 +4828,13 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
              nohup sh -s >{out} 2>{err} <<'{delimiter}' &\n{supervisor}\n{delimiter}\n\
              p=$!; \
              rch_follow() {{ h=$!; trap '[ \"$!\" = \"$h\" ] || kill -KILL \"$!\" 2>/dev/null; exit 1' TERM; \
-               o=0; while :; do if [ -f {done} ]; then d=1; else d=; fi; s=$(($(wc -c < \"$1\"))); \
+               o=0; i=0; while :; do if [ -f {done} ]; then d=1; else d=; fi; s=$(($(wc -c < \"$1\"))); \
                if [ \"$s\" -gt \"$o\" ]; then n=$((s - o)); [ \"$n\" -le 1048576 ] || n=1048576; \
                tail -c +$((o + 1)) -- \"$1\" | head -c \"$n\" & wait \"$!\" || :; h=$!; \
-               o=$((o + n)); echo \"$o\" > \"$2\"; continue; fi; \
-               [ -n \"$d\" ] && {{ echo done > \"$2\"; return 0; }}; sleep 0.2 2>/dev/null || sleep 1; done; }}; \
+               o=$((o + n)); echo \"$o\" > \"$2\"; i=0; continue; fi; \
+               [ -n \"$d\" ] && {{ echo done > \"$2\"; return 0; }}; \
+               i=$((i + 1)); w=0.2; [ \"$i\" -lt 100 ] || w=0.5; [ \"$i\" -lt 700 ] || w=1; \
+               sleep \"$w\" 2>/dev/null || sleep 1; done; }}; \
              rch_follow {out} {out_progress} & a=$!; rch_follow {err} {err_progress} >&2 & b=$!; \
              trap 'kill \"$a\" \"$b\" 2>/dev/null || :; wait \"$a\" 2>/dev/null || :; wait \"$b\" 2>/dev/null || :' EXIT; \
              wait \"$p\" || :; \
@@ -14883,6 +14889,77 @@ esac
             .status()
             .unwrap();
         assert!(free.success(), "a leftover follower still holds the lock");
+    }
+
+    /// bd-o9wqe: a follower with nothing to copy started two processes five
+    /// times a second for the whole build. It must look less often while idle,
+    /// return to the first rate on new output, and still deliver every byte.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_followers_look_less_often_until_new_output_arrives() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let receipt = directory.path().join("recovery-9-id");
+        let looks = directory.path().join("looks");
+        std::fs::create_dir(&looks).unwrap();
+        // First on PATH: records each pause per follower and shortens it.
+        let tools = directory.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let sleep = tools.join("sleep");
+        std::fs::write(
+            &sleep,
+            "#!/bin/sh\necho \"$1\" >> \"$RCH_LOOKS/$PPID\"\nexec /bin/sleep 0.001\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pipeline = TransferPipeline::new(
+            PathBuf::from("/home/user/project"),
+            "myproject".to_string(),
+            "abc123".to_string(),
+            TransferConfig::default(),
+        )
+        .with_recovery_completion(receipt.to_str().unwrap().to_owned(), "id".to_string());
+        // The workload is silent until both followers have passed both steps,
+        // then prints one line and is silent again for a while.
+        let command = pipeline.durable_execution_command(
+            "n=0; while [ \"$(cat \"$RCH_LOOKS\"/* 2>/dev/null | grep -c '^1$')\" -lt 40 ]; do \
+             n=$((n + 1)); [ \"$n\" -lt 1200 ] || exit 97; /bin/sleep 0.05; done; \
+             echo late-line; /bin/sleep 1; exit 3"
+                .to_string(),
+        );
+        let path = format!(
+            "{}:{}",
+            tools.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let output = std::process::Command::new("timeout")
+            .args(["--kill-after=2s", "90s", "sh", "-c", &command])
+            .env("PATH", path)
+            .env("RCH_LOOKS", &looks)
+            .env("RCH_WKR_BIN", native_control_worker_for_test())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert_eq!(output.stdout, b"late-line\n", "{output:?}");
+
+        let mut resumed = 0;
+        let mut followers = 0;
+        for entry in std::fs::read_dir(&looks).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            let pauses: Vec<&str> = text.lines().collect();
+            // The waiting shell pauses a few times after the workload ended.
+            if pauses.len() < 700 {
+                continue;
+            }
+            followers += 1;
+            assert!(pauses[..99].iter().all(|pause| *pause == "0.2"));
+            assert!(pauses[99..699].iter().all(|pause| *pause == "0.5"));
+            assert_eq!(pauses[699], "1");
+            resumed += usize::from(pauses[699..].contains(&"0.2"));
+        }
+        assert_eq!(followers, 2, "both followers must be observed");
+        assert_eq!(resumed, 1, "only the stream with new output speeds up");
     }
 
     /// A successful workload is not a completed job until its receipt is

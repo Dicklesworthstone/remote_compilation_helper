@@ -3021,6 +3021,102 @@ rch_scope_launch_supervise "$RCH_WATCHDOG_TEST_ROOT/receipt" "$RCH_WATCHDOG_TEST
         }
     }
 
+    // Records every pause of the two polling loops, then really sleeps it.
+    // Each pass counts as 100, so a short payload crosses both steps. One
+    // parent check fails once the watchdog polls at its slowest rate.
+    const POLL_RECORDER: &str = r#"
+rch_scope_launch_pause() {
+    rch_fixture_polled=$1
+    rch_fixture_pause "$1" "$(($2 * 100))"
+}
+sleep() {
+    [ -z "${rch_fixture_polled:-}" ] ||
+        printf '%s\n' "$1" >> "$RCH_POLL_TEST_ROOT/polls-$rch_fixture_polled" || exit 98
+    command sleep "$1"
+}
+rch_scope_launch_process() {
+    if [ "$1" = "${__sl_parent:-}" ] && [ "${rch_fixture_polled:-}" = 0.2 ] &&
+        [ "$__sl_pause" = 1 ] && [ ! -e "$RCH_POLL_TEST_ROOT/injected" ]; then
+        : > "$RCH_POLL_TEST_ROOT/injected"
+        return 2
+    fi
+    rch_fixture_process "$@"
+}
+"#;
+
+    /// bd-o9wqe: both loops kept their first rate for a whole build, which
+    /// cost its worker about a fifth of a CPU for hours.
+    #[test]
+    fn polling_slows_as_a_build_ages_and_a_failed_check_restores_the_first_rate() {
+        let launch = include_str!("../src/remote_scoped_launch.sh");
+        let hooks = format!(
+            "\n{}{}{POLL_RECORDER}",
+            alias(launch, "rch_scope_launch_pause", "rch_fixture_pause"),
+            alias(launch, "rch_scope_launch_process", "rch_fixture_process"),
+        );
+        let script = format!(
+            r#"{PROTOCOL}
+rch_policy_select_file() {{ rch_policy_file=; }}
+for rch_fixture_pass in 1 499 500 1099 1100 90000; do
+    rch_scope_launch_pause 0.1 "$rch_fixture_pass"
+    printf '%s\n' "$__sl_pause" >> "$RCH_POLL_TEST_ROOT/steps"
+done
+rch_launch_source="$rch_launch_source"{}{hooks}
+exec 3>&2
+rch_scope_launch_supervise "$RCH_POLL_TEST_ROOT/receipt" 0 RCH_POLL_TEST_DEADLINE 4344 \
+    /bin/sh -c '
+        tries=0
+        until [ "$(wc -l < "$RCH_POLL_TEST_ROOT/polls-0.2")" -ge 13 ]; do
+            tries=$((tries + 1)); [ "$tries" -lt 150 ] || exit 97
+            sleep 0.1
+        done 2>/dev/null
+        printf "PAYLOAD_DONE\n"
+    '
+"#,
+            shell_escape::unix::escape(hooks.as_str().into()),
+        );
+        std::thread::scope(|scope| {
+            for shell in ["/bin/sh", "/bin/bash"] {
+                let script = &script;
+                scope.spawn(move || {
+                    let directory = tempfile::tempdir().expect("poll fixture directory");
+                    let output = Command::new("/usr/bin/timeout")
+                        .args(["--signal=KILL", "40s", shell, "-c", script, "rch-polls"])
+                        .env_remove("RCH_TIMING_SCALE")
+                        .env("RCH_WKR_BIN", rch_common::testing::worker_binary())
+                        .env("RCH_POLL_TEST_ROOT", directory.path())
+                        .output()
+                        .expect("run the real loops with recorded pauses");
+                    assert_eq!(output.status.code(), Some(0), "{shell}: {output:?}");
+                    assert_eq!(output.stdout, b"PAYLOAD_DONE\n", "{shell}: {output:?}");
+                    let recorded = |name: &str| {
+                        std::fs::read_to_string(directory.path().join(name))
+                            .unwrap_or_else(|error| panic!("{shell}, {name}: {error}"))
+                            .lines()
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(recorded("steps"), ["0.1", "0.1", "0.5", "0.5", "1", "1"]);
+                    let aged = |first: &str| {
+                        let mut pauses = vec![first.to_owned(); 4];
+                        pauses.extend(vec!["0.5".to_owned(); 6]);
+                        pauses.push("1".to_owned());
+                        pauses
+                    };
+                    let supervisor = recorded("polls-0.1");
+                    assert!(
+                        supervisor.starts_with(&aged("0.1")),
+                        "{shell}: {supervisor:?}"
+                    );
+                    let mut expected = aged("0.2");
+                    expected.extend(["0.2".to_owned(), "1".to_owned()]);
+                    let watchdog = recorded("polls-0.2");
+                    assert!(watchdog.starts_with(&expected), "{shell}: {watchdog:?}");
+                });
+            }
+        });
+    }
+
     /// GH #166: one or two observations that fail or answer late are no
     /// evidence that the build should stop; a healthy payload finishes. With
     /// no deadline the clock is never read, so its failure cannot stop it.

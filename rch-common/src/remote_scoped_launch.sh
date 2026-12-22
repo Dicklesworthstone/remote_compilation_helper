@@ -148,6 +148,14 @@ rch_scope_launch_clock() {
     rch_launch_now=$((rch_launch_secs * 100 + 1$rch_launch_frac - 100))
 }
 
+# Pause after pass $2 of a running build: $1, later 0.5s, then 1s. Every pass
+# forks, and the added delay stays under 1% of the run time (bd-o9wqe).
+rch_scope_launch_pause() {
+    __sl_pause=$1
+    [ "$2" -lt 500 ] || __sl_pause=0.5
+    [ "$2" -lt 1100 ] || __sl_pause=1
+}
+
 rch_scope_launch_parent_alive() {
     rch_scope_launch_process "$__sl_parent" && [ "$rch_launch_birth" = "$__sl_parent_start" ]
 }
@@ -240,7 +248,7 @@ rch_scope_launch_child() {
     # until proven cleanup. Only V2 covers detached descendants.
     (
         trap '' HUP INT TERM
-        __sl_misses=0
+        __sl_misses=0 __sl_passes=0
         while :; do
             # This member must stop its pinned group after leader loss, even
             # with a live supervisor and no configured build deadline. Proof
@@ -269,7 +277,11 @@ rch_scope_launch_child() {
                 rch_scope_launch_kill_self
                 exit 255
             fi
-            sleep 0.2 3>&- || exit 255
+            # A failed check is repeated at the first rate, whatever the age.
+            __sl_passes=$((__sl_passes + 1))
+            rch_scope_launch_pause 0.2 "$__sl_passes"
+            [ "$__sl_misses" = 0 ] || __sl_pause=0.2
+            sleep "$__sl_pause" 3>&- || exit 255
         done
     ) >/dev/null 2>&1 </dev/null &
     # Watchdog must not inherit borrowed input. Post-admission failure is
@@ -421,6 +433,7 @@ rch_scope_launch_finish() {
     rch_scope_launch_close_input
     __sl_child_start=; __sl_admitted=0; __sl_admission_record=; __sl_reason=setup
     __sl_admission_observations=0; __sl_misses=0; __sl_clock_misses=0
+    __sl_passes=0; __sl_pause=0.1
     __sl_last_clock=$((__sl_setup_started - 1))
     while :; do
         rch_scope_launch_process "$__sl_child"
@@ -512,8 +525,10 @@ rch_scope_launch_finish() {
             if [ "$__sl_limit" -gt 0 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100))" ]; then
                 __sl_reason=deadline; break
             fi
+            __sl_passes=$((__sl_passes + 1))
+            rch_scope_launch_pause 0.1 "$__sl_passes"
         fi
-        sleep 0.1 || { __sl_reason=unknown; break; }
+        sleep "$__sl_pause" || { __sl_reason=unknown; break; }
     done
     __sl_cleanup=0
     __sl_cleanup_status=0; __sl_record_status=0
