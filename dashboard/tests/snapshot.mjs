@@ -732,7 +732,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   );
 
   // ---- the daemon facts that used to be thrown away ----------------------
-  const RICH = JSON.stringify({
+  const richStatus = {
     success: true,
     data: {
       posture: "degraded",
@@ -836,7 +836,8 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         test_stats: { total_runs: 10, passed_runs: 7, failed_runs: 3 },
       },
     },
-  });
+  };
+  const RICH = JSON.stringify(richStatus);
   const rich = dispatcherFromProbe(
     "dev-a",
     probe([
@@ -878,6 +879,43 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "queued builds survive as [id, project, command, position, slots_needed, wait_time]",
     JSON.stringify(rich.queued) === JSON.stringify([["43", "q", "cargo build", 1, 4, "2m"]]),
   );
+  {
+    const owner = "rchw-11111111-2222-4333-8444-555555555555";
+    const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const status = structuredClone(richStatus);
+    const daemon = status.data.daemon;
+    const [active] = daemon.active_builds;
+    const [waiting] = daemon.queued_builds;
+    active.local_wrapper_id = owner;
+    active.detector_slots_owned = 8;
+    waiting.project_id = active.project_id;
+    waiting.command = active.command;
+    waiting.local_wrapper_id = waiter;
+    const viaCli = () => dispatcherFromProbe("dev-a", probe([["s", JSON.stringify(status)]]));
+    const viaApi = () => dispatcherFromProbe("dev-a", sectionsFromApi(
+      { status: { ok: true, text: JSON.stringify(daemon) } }, null,
+    ));
+    for (const [source, observation] of [["CLI", viaCli()], ["API", viaApi()]]) {
+      chk(`${source} keeps the active owner and same-command waiter on their own rows`,
+        JSON.stringify(observation.active[0].slice(14)) === JSON.stringify([owner, 8]) &&
+        JSON.stringify(observation.queued[0].slice(6)) === JSON.stringify([waiter]));
+    }
+    active.slots = null;
+    chk("the detector cannot corroborate its own count when reported slots are missing",
+      viaApi().active[0][12] === null && viaCli().active[0][15] === 8);
+    active.slots = 8;
+    for (const invalid of [
+      waiter.toUpperCase(), waiter.replaceAll("-", ""), waiter.slice(5), owner + "\n",
+      owner + " extra", owner.slice(0, -1), "", null, { id: owner }, 42,
+    ]) {
+      active.local_wrapper_id = invalid;
+      waiting.local_wrapper_id = invalid;
+      const sample = viaCli();
+      chk("invalid wrapper metadata preserves the original active and waiting rows",
+        JSON.stringify(sample.active) === JSON.stringify(rich.active) &&
+        JSON.stringify(sample.queued[0]) === JSON.stringify(["43", "p", "cargo test", 1, 4, "2m"]));
+    }
+  }
   {
     // These adjacent real u64 IDs collapse to one JavaScript number during
     // JSON parsing. The string companion must survive collector projection.
@@ -1526,6 +1564,41 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     return dispatcherFromProbe(ssh ? "ssh-dev" : "api-dev", sample);
   };
   const mounted = diskObserver({});
+  {
+    const config = {
+      id: "worker-a", host: "h", user: "u", priority: 125,
+      tags: ["small", "max_build_growth_gib:99"], max_build_growth_gib: 12,
+    };
+    const read = (rows, status = FULL) => dispatcherFromProbe("dev",
+      sectionsFromApi({ status: ok(status), config: ok({ workers: rows }) }, null));
+    const good = read([config]);
+    const cap = good.pool_growth_caps_v1?.["worker-a"];
+    chk("typed growth cap stays with its dispatcher and reserved tags stay out of fleet metadata",
+      cap?.max_build_growth_gib === 12 && cap.source === "daemon" &&
+      good.workers[0].tags.join() === "small" && good.workers[0].priority === 125);
+    for (const [label, rows] of [
+      ["different host", [{ ...config, host: "other" }]],
+      ["different login", [{ ...config, user: "other" }]],
+      ["duplicate worker", [config, { ...config, max_build_growth_gib: 24 }]],
+    ]) {
+      const observed = read(rows);
+      chk(`ignore config from a ${label} without losing slot observations`,
+        !observed.pool_growth_caps_v1 && !observed.workers[0].tags.length &&
+        observed.workers[0].priority === null && observed.workers[0].total_slots === 8);
+    }
+    for (const value of [undefined, null, 0, -1, 3.5, 4294967296, "12", { value: 12 }]) {
+      const observed = read([{ ...config, max_build_growth_gib: value }]);
+      chk(`no inferred growth cap for ${JSON.stringify(value)} or an internal tag`,
+        !observed.pool_growth_caps_v1 && observed.workers[0].tags.join() === "small");
+    }
+    chk("a cap needs an identified endpoint in both responses",
+      !read([{ ...config, host: undefined }]).pool_growth_caps_v1 &&
+      !read([config], { ...FULL, workers: [{ ...FULL.workers[0], user: undefined }] }).pool_growth_caps_v1);
+    chk("duplicate status IDs cannot identify a capped endpoint",
+      !read([config], { ...FULL, workers: [...FULL.workers, ...FULL.workers] }).pool_growth_caps_v1);
+    chk("maximum u32 growth cap survives collection",
+      read([{ ...config, max_build_growth_gib: 4294967295 }]).pool_growth_caps_v1?.["worker-a"]?.max_build_growth_gib === 4294967295);
+  }
   const unseenDisk = diskObserver({
     pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
     pressure_disk_free_gb: null, pressure_disk_total_gb: null,

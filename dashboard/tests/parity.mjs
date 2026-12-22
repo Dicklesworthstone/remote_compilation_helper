@@ -986,6 +986,132 @@ chk(
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
 
+// One dispatcher can report two invocations of the very same command. Only
+// the journal on the individual row identifies the build or the waiter.
+{
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const busy = "rchw-66666666-7777-4888-8999-aaaaaaaaaaaa";
+  const active = ["42", "p", "w", "cargo test", null, 220, 310, "execute",
+    false, true, true, 0.9, 3, 500, owner, 3];
+  const live = ["44", "p", "w", "cargo test", null, 3, 1900, "execute",
+    true, false, true, 0.9, 3, 2000, busy, 3];
+  const queued = ["9223372036854775809", "p", "cargo test", 1, 3, "2m", waiter];
+  const source = d({ id: "dev-a", active_builds: 2, active: [active, live], queued: [queued], queued_builds: 1 });
+  const input = { ...snap, dispatchers: [source] };
+  const browser = derive.classifyDispatcher(source);
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w", now: SNAP_MS });
+  const inspect = `rch jobs show ${owner}`;
+  const recover = `rch jobs recover ${owner}`;
+  chk("browser preserves the active journal separately from the waiter",
+    browser.active_records[0].local_wrapper_id === owner && browser.queued_records[0].local_wrapper_id === waiter &&
+    browser.active_records[0].detector_slots_owned === 3);
+  for (const [format, result] of [["JSON", dev], ["TOON", decodeToon(encodeView(dev))]]) {
+    const [first, second] = result.detail.active_builds;
+    const [pending] = result.detail.queued_builds;
+    chk(`${format} keeps exact job and wait identities in diagnosis`,
+      first.local_wrapper_id === owner && second.local_wrapper_id === busy &&
+      pending.local_wrapper_id === waiter && pending.id === queued[0] &&
+      pending.inspect === `rch jobs show ${waiter}` && !pending.recovery_hint);
+    chk(`${format} makes inspection the action and limits recovery to a conditional hint`,
+      first.inspect === inspect && first.recovery_hint?.includes(recover) && !second.recovery_hint &&
+      result.next_actions.some((a) => a.on === "dev-a" && a.run === inspect) &&
+      !result.next_actions.some((a) => /rch (cancel|jobs recover)/.test(a.run)));
+  }
+  const hook = dev.problems.find((p) => p.kind === "build.hook_dead");
+  const stalled = dev.problems.find((p) => p.kind === "build.stalled");
+  chk("a quiet live job and a dead hook lead to separate inspections",
+    hook?.action === inspect && hook.detail.includes(recover) &&
+    stalled?.action === `rch jobs show ${busy}` && !/cancel|recover/.test(stalled.detail));
+  chk("worker diagnosis identifies the dispatcher and owner without borrowing the waiter",
+    worker.builds_running_here.some((b) => b.from === "dev-a" && b.local_wrapper_id === owner &&
+      b.inspect === inspect) && !JSON.stringify(worker).includes(waiter));
+  for (const [index, value] of [[9, false], [10, false], [8, true], [8, null], [12, null], [15, null], [15, 2]]) {
+    const changed = active.with(index, value);
+    const row = { ...source, active_builds: 1, active: [changed] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    const [detail] = full.dev_detail[0].active_builds;
+    chk(`no recovery suggestion with incomplete or conflicting ownership (${index}=${value})`,
+      detail.inspect === inspect && !detail.recovery_hint && !JSON.stringify(full).includes(recover));
+  }
+  for (const slots of [0, -1, 3.5, 4294967296, "3"]) {
+    const row = { ...source, active_builds: 1, active: [active.with(12, slots).with(15, slots)] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    chk(`matching invalid slot counts never authorize recovery (${slots})`,
+      full.dev_detail[0].active_builds[0].inspect === inspect && !JSON.stringify(full).includes(recover));
+  }
+  const invalid = active.with(14, owner + " extra");
+  const bad = { ...source, active: [invalid], queued: [queued.with(6, waiter.toUpperCase())] };
+  const rejected = buildLlmView({ ...snap, dispatchers: [bad] }, { view: "full", now: SNAP_MS });
+  chk("readers reject noncanonical journals even on already collected rows",
+    !derive.classifyDispatcher(bad).active_records[0].local_wrapper_id &&
+    !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
+}
+
+// Growth caps come from a dispatcher's inventory. A fleet merge used to
+// advertise whichever reserved tag arrived first as a property of the host.
+{
+  const identity = { id: "nitro", host: "h", user: "dev" };
+  const daemon = {
+    daemon: { workers_total: 1, workers_healthy: 1, slots_total: 4, slots_available: 4 },
+    workers: [{ ...identity, total_slots: 4, used_slots: 0, status: "healthy" }],
+    active_builds: [],
+  };
+  const config = (cap) => ({ workers: [{
+    ...identity, tags: ["small", `max_build_growth_gib:${cap}`], max_build_growth_gib: cap,
+  }] });
+  const ok = (body) => ({ ok: true, text: JSON.stringify(body) });
+  const section = (data) => ({ rc: 0, text: JSON.stringify({ success: true, data }) });
+  const east = dispatcherFromProbe("east", sectionsFromApi({ status: ok(daemon), config: ok(config(12)) }, null));
+  const west = dispatcherFromProbe("west", { sections: new Map([
+    ["s", section({ daemon })], ["l", section(config(24))],
+  ]) });
+  for (const raw of [[east, west], [west, east]]) {
+    const workers = mergeWorkers(raw);
+    const dispatchers = projectDispatchers(raw, workers);
+    const input = { ...snap, workers, dispatchers };
+    const diagnose = (target) => buildLlmView(input, { view: "diagnose", target, now: SNAP_MS });
+    const worker = diagnose("worker:nitro");
+    const slots = derive.classifyAll(input)[0].slots_by_dispatcher;
+    chk("growth caps follow each dispatcher through browser slot expansion in either order",
+      isDeepStrictEqual(slots.east.growth_cap, { max_build_growth_gib: 12, source: "daemon" }) &&
+      isDeepStrictEqual(slots.west.growth_cap, { max_build_growth_gib: 24, source: "workers.toml" }) &&
+      slots.east.total === 4 && slots.west.total === 4);
+    chk("worker diagnosis never promotes one growth cap to fleet health or tags",
+      worker.worker.health === "healthy" && worker.worker.tags === "small" &&
+      worker.growth_caps?.length === 2 &&
+      worker.growth_caps.some((r) => r.dev === "west" && r.max_build_growth_gib === 24 && r.source === "workers.toml") &&
+      worker.growth_caps.some((r) => r.dev === "east" && r.max_build_growth_gib === 12 && r.source === "daemon") &&
+      isDeepStrictEqual(decodeToon(encodeView(worker)).growth_caps, worker.growth_caps));
+    const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+    for (const [id, cap, source] of [["east", 12, "daemon"], ["west", 24, "workers.toml"]]) {
+      const dev = diagnose(id);
+      const browser = derive.classifyDispatcher(dispatchers.find((d) => d.id === id));
+      const pool = decodeToon(encodeView(dev)).pool_as_seen_here[0];
+      chk(`dev ${id} retains its own growth cap and source in browser and agent views`,
+        pool.max_build_growth_gib === cap && pool.growth_cap_source === source &&
+        browser.growth_caps?.[0]?.worker === "nitro" && browser.growth_caps[0].max_build_growth_gib === cap &&
+        isDeepStrictEqual(browser.growth_caps, full.dev_detail.find((d) => d.id === id).growth_caps));
+    }
+  }
+  const workers = mergeWorkers([east]);
+  const [projected] = projectDispatchers([east], workers);
+  for (const patch of [{ host: "different" }, { user: "other" }, { source: "tag" }, { max_build_growth_gib: -1 }]) {
+    const changed = { ...east.pool_growth_caps_v1.nitro, ...patch };
+    const dispatchers = [{ ...projected, pool_growth_caps_v1: { nitro: changed } }];
+    const input = { ...snap, workers, dispatchers };
+    const worker = buildLlmView(input, { view: "diagnose", target: "worker:nitro", now: SNAP_MS });
+    chk(`worker diagnosis rejects unrelated or malformed cap evidence (${Object.keys(patch)[0]})`,
+      !worker.growth_caps.length && !derive.classifyAll(input)[0].slots_by_dispatcher.east.growth_cap);
+  }
+  const legacy = { ...snap, workers: [{ ...w({ id: "nitro" }), tags: ["rust", "max_build_growth_gib:24"] }] };
+  const old = buildLlmView(legacy, { view: "diagnose", target: "worker:nitro", now: SNAP_MS });
+  chk("merged tags in an old snapshot cannot identify a growth cap",
+    old.worker.tags === "rust" && !old.growth_caps?.length &&
+    derive.classifyAll(legacy)[0].tags.join() === "rust");
+}
+
 // The same two workers have identical slot readings on each dispatcher.
 // Only the local pin identifies which worker accepts ordinary jobs there.
 {
@@ -1896,6 +2022,15 @@ chk(
       forward.problems[0].action === `rch cancel ${rows[n - 1].id_text}` &&
       JSON.stringify(forward.problems) === JSON.stringify(reverse.problems));
   }
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const tail = buildRow(40, { local_wrapper_id: owner, detector_hook_alive: false });
+  const healthyRows = Array.from({ length: 40 }, (_, i) => buildRow(i));
+  const retained = inspect(snapshot([...healthyRows, tail]));
+  chk("a stopped owner beyond the detail cap retains its own inspection command",
+    retained.dev_detail[0].active_builds.length === 40 &&
+    retained.dev_detail[0].active_builds[0].id === tail.id_text &&
+    retained.next_actions[0].run === `rch jobs show ${owner}` &&
+    JSON.stringify(retained) === JSON.stringify(inspect(snapshot([tail, ...healthyRows]))));
   const many = Array.from({ length: 4096 }, (_, i) => buildRow(i, {
     detector_hook_alive: i >= 60,
     detector_progress_stale: i >= 60 && i < 80,

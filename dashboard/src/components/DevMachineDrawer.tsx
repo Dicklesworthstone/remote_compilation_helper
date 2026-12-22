@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, recordLocation } from "../problems";
-import type { DispatcherView } from "../types";
+import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, recordLocation } from "../problems";
+import type { ActiveBuild, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
 interface Props {
@@ -21,6 +21,20 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
     <div className="kv">
       <dt>{k}</dt>
       <dd>{v ?? "—"}</dd>
+    </div>
+  );
+}
+
+function JobJournal({ row, dev }: { row: ActiveBuild | QueuedBuild; dev: string }) {
+  const command = jobInspection(row);
+  if (!command) return null;
+  const active = "hook_alive" in row;
+  const recovery = active && jobRecoveryHint(row);
+  return (
+    <div className="job-inspection">
+      Inspect {active ? "owner" : "waiter"} on {dev}
+      <code>{command}</code>
+      {recovery && <span>{recovery}</span>}
     </div>
   );
 }
@@ -406,7 +420,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                     <span className="metric-value">{b.worker_id ?? "—"}</span>
                   )}
                   <span
-                    className="metric-value"
+                    className="metric-value build-age"
                     title="build age / since last progress (snapshot time)"
                   >
                     {b.build_age_secs != null ? fmtAge(b.build_age_secs).replace(" ago", "") : "—"}
@@ -421,6 +435,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                     {b.slots != null ? `${b.slots} slots` : ""}
                     {b.id ? ` · #${b.id}` : ""}
                   </span>
+                  <JobJournal row={b} dev={d.id} />
                 </div>
               );
             })}
@@ -433,8 +448,9 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                 <span className="pill warn">queued #{q.position ?? "?"}</span>
                 <span className="build-proj">{q.project ?? "—"}</span>
                 <span className="metric-value">needs {q.slots_needed ?? "?"} slots</span>
-                <span className="metric-value">waiting {q.wait_time ?? "—"}</span>
+                <span className="metric-value build-age">waiting {q.wait_time ?? "—"}</span>
                 <span className="metric-value">{q.id ? `#${q.id}` : ""}</span>
+                <JobJournal row={q} dev={d.id} />
               </div>
             ))}
           </div>
@@ -505,7 +521,25 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                 : worker
             } />
           ))}
+          {d.growth_caps.map(({ worker, max_build_growth_gib, source }) => (
+            <Row key={`cap-${worker}`} k="Build growth cap" v={
+              <>
+                {fleetWorkerIds.has(worker)
+                  ? <button className="link" onClick={() => onOpenWorker(worker)}>{worker}</button>
+                  : worker}
+                {` · ${max_build_growth_gib} GiB (${source})`}
+              </>
+            } />
+          ))}
         </dl>
+        {d.growth_caps.length > 0 && (
+          <p className="note">
+            Each cap limits disk growth per build.{" "}
+            {d.growth_caps.some((cap) => cap.source === "workers.toml") &&
+              "The daemon may still be using an older file. "}
+            Preview the allowance and protected floor with <code>rch admit --worker &lt;id&gt; -- &lt;command&gt;</code>.
+          </p>
+        )}
         {pinned != null && pinned > 0 && (
           <p className="note">
             Use <code style={{ whiteSpace: "nowrap" }}>--worker &lt;id&gt;</code> to select one reserved worker.

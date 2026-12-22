@@ -5537,14 +5537,14 @@ fn toolchain_preflight_command_result(output: rch_common::CommandResult) -> Resu
 /// Test both Cargo entry points in the managed environment used by real jobs.
 /// A healthy rustc alone cannot establish that a dual-role worker's shims will
 /// permit Cargo. Keep the requested toolchain active for the PATH shim too.
-fn worker_toolchain_probe_command(toolchain_name: &str) -> String {
+fn worker_toolchain_probe_fragment(toolchain_name: &str) -> String {
     let escaped_toolchain = shell_escape::escape(std::borrow::Cow::from(toolchain_name));
     let managed_environment = rch_common::exec_policy::managed_cargo_shell_exports();
     format!(
         "{managed_environment}export RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN={escaped_toolchain}; \
 rustup run {escaped_toolchain} rustc --version >/dev/null && \
-cargo --version >/dev/null && \
-rustup run {escaped_toolchain} cargo --version >/dev/null"
+rch_cargo_version cargo >/dev/null && \
+rch_cargo_version rustup run {escaped_toolchain} cargo >/dev/null"
     )
 }
 
@@ -5556,14 +5556,15 @@ fn worker_toolchain_and_targets_probe_command(
     toolchain_name: &str,
     requirements: &[RustTargetRequirement],
 ) -> String {
+    let mut command = String::from(rch_common::exec_policy::CARGO_VERSION_PROBE_SHELL);
     if requirements.is_empty() {
-        return worker_toolchain_probe_command(toolchain_name);
+        command.push_str(&worker_toolchain_probe_fragment(toolchain_name));
+        return command;
     }
-    let mut command = String::new();
     for requirement in requirements {
         command.push_str(&format!(
             "({}) || exit $?;\n",
-            worker_toolchain_probe_command(&requirement.toolchain)
+            worker_toolchain_probe_fragment(&requirement.toolchain)
         ));
         if requirement.targets.is_empty() {
             continue;
@@ -5660,6 +5661,7 @@ mod tests {
             (bin.join("cargo"), "path-cargo", 17),
             (toolchain_bin.join("cargo"), "toolchain-cargo", 18),
         ] {
+            let binary = if name == "rustc" { "rustc" } else { "cargo" };
             std::fs::write(
                 &path,
                 format!(
@@ -5672,10 +5674,12 @@ mod tests {
 [ \"$RUSTUP_TOOLCHAIN\" = \"$RCH_TEST_TOOLCHAIN\" ] || exit 92\n\
                      [ \"$#\" = 1 ] && [ \"$1\" = --version ] || exit 93\n\
                      if [ \"$RCH_TEST_FAIL\" = '{name}' ]; then\n\
+                       printf '{binary} 1.99.0\\n'\n\
                        printf 'fixture {name} failed\\n' >&2\n\
                        exit {failure}\n\
                      fi\n\
-                     printf '{name} fixture-version\\n'\n"
+                     if [ \"$RCH_TEST_FAIL\" = 'empty-{name}' ]; then exit 0; fi\n\
+                     printf '{binary} 1.99.0 ({name})\\n'\n"
                 ),
             )
             .unwrap();
@@ -5694,7 +5698,10 @@ mod tests {
         std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let output = std::process::Command::new("/bin/sh")
-            .args(["-c", &worker_toolchain_probe_command(toolchain)])
+            .args([
+                "-c",
+                &worker_toolchain_and_targets_probe_command(toolchain, &[]),
+            ])
             .env_clear()
             .env("HOME", root.path())
             .env("PATH", &bin)
@@ -5740,6 +5747,18 @@ mod tests {
                 .flat_map(|name| [name, "1", "rch", toolchain, "--version"])
                 .collect();
             assert_eq!(invocations, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_toolchain_probe_rejects_empty_success_from_either_cargo_route() {
+        for (fail, count) in [("empty-path-cargo", 2), ("empty-toolchain-cargo", 3)] {
+            let (output, invocations) = run_toolchain_probe_fixture("nightly-fixture", fail);
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.stderr, b"invalid Cargo version output\n");
+            assert_eq!(invocations.len(), count * 5, "{invocations:?}");
         }
     }
 
@@ -5804,6 +5823,7 @@ case "$1" in
       rustc:--version|cargo:--version)
         [ "$#" = 2 ] && [ "$RUSTUP_TOOLCHAIN" = "$owner" ] &&
         [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 92
+        printf '%s 1.99.0\n' "$1"
         ;;
       rustc:--print)
         [ "$#" = 5 ] && [ "$3" = target-libdir ] && [ "$4" = --target ] || exit 93
@@ -5827,6 +5847,7 @@ esac
 [ "$RUSTUP_AUTO_INSTALL" = 0 ] && [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] &&
 [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] && [ "$#" = 1 ] && [ "$1" = --version ] || exit 97
 printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
+printf 'cargo 1.99.0\n'
 "#;
         for (name, script) in [("rustup", rustup), ("cargo", cargo)] {
             let path = bin.join(name);

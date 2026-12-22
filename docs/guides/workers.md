@@ -405,7 +405,7 @@ source_sync_silence_timeout_secs = 300 # abort an upload silent this long (defau
 scale = 2.0                            # stretches SSH connect (10 s) and other slow-path deadlines (default 1.0, max 10.0)
 ```
 
-Remote command limits are `[compilation] build_timeout_sec` (default 300) and
+Remote command limits are `[compilation] build_timeout_sec` (default 1800) and
 `test_timeout_sec` (default 1800). The daemon's health probes allow
 `worker_timeout_secs` (default 10, in `daemon.toml`), also scaled by
 `[timeouts] scale`. Each key is described in the

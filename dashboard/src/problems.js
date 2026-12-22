@@ -32,6 +32,31 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// rchd carries its normalized cap in a reserved tag. A merged worker can
+// contain another dispatcher's tags, including in pre-cap snapshots.
+export function workerTags(tags) {
+  return Array.isArray(tags)
+    ? tags.filter((t) => typeof t === "string" && !t.startsWith("max_build_growth_gib:"))
+    : [];
+}
+
+export function validGrowthCap(value) {
+  return Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+}
+
+// A merged worker with the same ID may name a different SSH endpoint.
+export function growthCap(d, worker, endpoint) {
+  const caps = d?.pool_growth_caps_v1;
+  if (!d?.reachable || d.config_degraded || !worker || !caps || typeof caps !== "object" ||
+      Array.isArray(caps) || !Object.hasOwn(caps, worker)) return null;
+  const cap = caps[worker];
+  if (!validGrowthCap(cap?.max_build_growth_gib) ||
+      (cap.source !== "daemon" && cap.source !== "workers.toml") ||
+      typeof cap.host !== "string" || !cap.host || typeof cap.user !== "string" || !cap.user ||
+      (endpoint && (cap.host !== endpoint.host || cap.user !== endpoint.user))) return null;
+  return { max_build_growth_gib: cap.max_build_growth_gib, source: cap.source };
+}
+
 // Administrative restrictions are local to the dispatching daemon. Neither
 // a positive slot count nor the fleet-wide status establishes local policy.
 export function placementHold(status) {
@@ -61,6 +86,11 @@ function poolHolds(d) {
 
 export function poolPolicy(d) {
   const worker_holds = poolHolds(d);
+  const growth_caps = [];
+  for (const worker of Object.keys(d.pool_growth_caps_v1 ?? {})) {
+    const cap = growthCap(d, worker);
+    if (cap) growth_caps.push({ worker, ...cap });
+  }
   const workers_pinned_only = worker_holds?.filter(({ hold }) => hold === "pinned_only").length ?? null;
   // A local-only verdict can also come from build history. Only explain it
   // as a reservation when the whole pool matches the same observation.
@@ -69,6 +99,7 @@ export function poolPolicy(d) {
     d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
   return {
     worker_holds,
+    growth_caps,
     workers_pinned_only,
     reservationReason: reserved ? "All workers are reserved for pinned jobs. Automatic placement is unavailable." : null,
   };
@@ -125,6 +156,28 @@ export function exactBuildId(value, exactText = false) {
   const id = BigInt(value);
   if (id > 18446744073709551615n || (!exactText && id > BigInt(Number.MAX_SAFE_INTEGER))) return null;
   return value;
+}
+
+// Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
+// truncate or case-fold an identifier used to select a local journal.
+export function canonicalWrapper(value) {
+  return typeof value === "string" && value.length === 41 &&
+    /^rchw-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) ? value : null;
+}
+
+export function jobInspection(row) {
+  const id = canonicalWrapper(row?.local_wrapper_id);
+  return id ? `rch jobs show ${id}` : null;
+}
+
+// Follow rch queue's stale_slot_warning. A snapshot can suggest checking
+// delivery, but only the local journal can establish that it is pending.
+export function jobRecoveryHint(b) {
+  const id = canonicalWrapper(b?.local_wrapper_id);
+  const slots = b?.detector_slots_owned;
+  if (!id || !isHookDead(b) || b.heartbeat_stale !== true || b.progress_stale !== true ||
+      !Number.isInteger(slots) || slots < 1 || slots > 0xffffffff || b.slots !== slots) return null;
+  return `If the wrapper has stopped and delivery is still pending, run rch jobs recover ${id}.`;
 }
 
 /**
@@ -249,14 +302,14 @@ export const PROBLEM_KINDS = {
   "build.hook_dead": {
     severity: "critical",
     meaning:
-      "An active build's dispatching hook process is gone. The build cannot complete and its slots stay reserved until cancelled.",
-    fix: "`rch cancel <build id>` on the dev machine that owns it.",
+      "The daemon reported a stopped hook for a build it still listed as active.",
+    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch -v queue` for current slot ownership.",
   },
   "build.stalled": {
     severity: "warn",
     meaning:
       "An active build has stopped heartbeating and progressing, or has made no progress for 30+ minutes with the daemon's stall detector fairly confident.",
-    fix: "`rch queue --json` on the owning dev machine to confirm; `rch cancel <build id>` if it is genuinely hung.",
+    fix: "Inspect the journal and `rch -v queue` on the reporting dev machine. A quiet build with a fresh heartbeat may still be working.",
   },
 };
 
@@ -787,18 +840,21 @@ export function buildProblems({
     for (const b of d.active_records ?? []) {
       if (worker != null && b.worker_id !== worker) continue;
       const id = exactBuildId(b.id, true);
+      const inspect = jobInspection(b);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
-      const held = b.slots != null ? `${b.slots} slots held` : "slots held";
       if (isHookDead(b)) {
+        const recovery = jobRecoveryHint(b);
+        const held = b.slots != null ? ` (${b.slots} ${b.slots === 1 ? "slot" : "slots"} reported)` : "";
         problems.push(
           row(
             "critical",
             "build.hook_dead",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: dispatching hook process is gone after ${fmtSecs(b.build_age_secs)}; ${held} until cancelled`,
+            `${who} had a stopped hook at build age ${fmtSecs(b.build_age_secs)}${held}.` +
+              (recovery ? ` ${recovery}` : ""),
             {
               since: b.started_at,
-              action: id ? `rch cancel ${id}` : "rch queue --json",
+              action: inspect ?? (id ? `rch cancel ${id}` : "rch queue --json"),
               on: d.id,
             },
           ),
@@ -809,10 +865,10 @@ export function buildProblems({
             "warn",
             "build.stalled",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: no heartbeat for ${fmtSecs(b.heartbeat_age_secs)}, no progress for ${fmtSecs(b.progress_age_secs)}` +
-              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}); ` +
-              (id ? `cancel with: rch cancel ${id}` : "inspect rch queue --json for its exact ID"),
-            { since: b.started_at, action: "rch queue --json", on: d.id },
+            `${who} last reported a heartbeat ${fmtSecs(b.heartbeat_age_secs)} ago and progress ${fmtSecs(b.progress_age_secs)} ago` +
+              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}).` +
+              (!inspect && id && b.heartbeat_stale === true ? ` If confirmed hung, run rch cancel ${id}.` : ""),
+            { since: b.started_at, action: inspect ?? "rch queue --json", on: d.id },
           ),
         );
       }

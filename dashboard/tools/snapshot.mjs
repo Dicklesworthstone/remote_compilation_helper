@@ -44,7 +44,10 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
+import {
+  canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild,
+  placementHold, validGrowthCap, workerTags,
+} from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1000,7 +1003,7 @@ export function sectionsFromApi(r, selfChecks) {
     const sec = selfChecks?.sections?.[key];
     if (sec && typeof sec.text === "string") sections.set(key, { text: sec.text, rc: sec.rc ?? 0 });
   }
-  return { sections, error: null, errors, selfChecks };
+  return { sections, error: null, errors, selfChecks, configSource: "daemon" };
 }
 
 function parsedShim(section) {
@@ -1154,13 +1157,17 @@ function activeBuilds(daemon, workers) {
     }
 
     // ActiveBuildTuple. Only the displayed sample carries command text.
+    const wrapper = canonicalWrapper(b.local_wrapper_id);
+    const owned = num(b.detector_slots_owned);
     const tuple = [
       b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
       text(b.project_id, 240), worker, text(b.command, 120), text(b.started_at, 64),
       num(b.heartbeat_age_secs), num(b.progress_age_secs), text(b.heartbeat_phase, 64),
       detector.hook_alive, detector.heartbeat_stale, detector.progress_stale,
-      detector.confidence, num(b.slots) ?? num(b.detector_slots_owned), detector.build_age_secs,
+      // Keep the two counts independent when checking journal ownership.
+      detector.confidence, num(b.slots) ?? (wrapper ? null : owned), detector.build_age_secs,
     ];
+    if (wrapper) tuple.push(wrapper, owned);
     const item = { rank, key: JSON.stringify(tuple), tuple };
     if (details.length < limit) {
       details.push(item);
@@ -1233,7 +1240,12 @@ export function dispatcherFromProbe(host, probe) {
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
   const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
-  const cfgById = new Map((list?.workers ?? []).map((w) => [w.id, w]));
+  const cfgById = new Map();
+  for (const cfg of Array.isArray(list?.workers) ? list.workers : []) {
+    if (cfg?.id) cfgById.set(cfg.id, cfgById.has(cfg.id) ? null : cfg);
+  }
+  const growthCaps = Object.create(null);
+  const seenIds = new Set();
 
   const workers = statusWorkers.map((w) => {
     // Status and capabilities are separate requests. A config reload can
@@ -1243,7 +1255,21 @@ export function dispatcherFromProbe(host, probe) {
       (observation.host == null || observation.host === w.host) &&
       (observation.user == null || observation.user === w.user);
     const c = sameEndpoint ? observation.capabilities ?? {} : {};
-    const cfg = cfgById.get(w.id) ?? {};
+    const inventory = cfgById.get(w.id);
+    const cfg = inventory && (inventory.host == null || inventory.host === w.host) &&
+      (inventory.user == null || inventory.user === w.user) ? inventory : {};
+    // Old inventory responses can provide ID-only display tags. A limit
+    // needs a typed value and two complete, matching endpoint identities.
+    if (seenIds.has(w.id)) {
+      delete growthCaps[w.id];
+    } else if (typeof w.id === "string" && w.id && typeof cfg.host === "string" && cfg.host &&
+        typeof cfg.user === "string" && cfg.user && validGrowthCap(cfg.max_build_growth_gib)) {
+      growthCaps[w.id] = {
+        host: cfg.host, user: cfg.user, max_build_growth_gib: cfg.max_build_growth_gib,
+        source: probe.configSource ?? "workers.toml",
+      };
+    }
+    seenIds.add(w.id);
     // Match rchd's capacity_disk(): use the build sample as one pair, never
     // pair its free space with a different filesystem's total. Legacy pressure
     // telemetry names the tightest mount, which is not necessarily /tmp.
@@ -1314,7 +1340,7 @@ export function dispatcherFromProbe(host, probe) {
         tmp_disk_total_gb: num(c.tmp_disk_total_gb),
         tmp_disk_mount: diskMount(c.disk_mounts_v1?.tmp) ?? undefined,
       },
-      tags: Array.isArray(cfg.tags) ? cfg.tags : [],
+      tags: workerTags(cfg.tags),
       priority: num(cfg.priority),
     };
   });
@@ -1392,17 +1418,22 @@ export function dispatcherFromProbe(host, probe) {
     issueWorkerId(i),
   ]);
 
-  // Queued builds: [id, project, command, position, slots_needed, wait_time]
-  const queued = objs(status?.daemon?.queued_builds, 40).map((q) => [
-    // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
-    // string; an older server's rounded JSON number is not a usable cancel ID.
-    q.id_text != null ? exactBuildId(q.id_text, true) : exactBuildId(q.id),
-    q.project_id ?? null,
-    str(q.command, 120),
-    num(q.position),
-    num(q.slots_needed),
-    str(q.wait_time, 40),
-  ]);
+  // QueuedBuildTuple. Only the waiter's own row can identify its journal.
+  const queued = objs(status?.daemon?.queued_builds, 40).map((q) => {
+    const tuple = [
+      // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
+      // string; an older server's rounded JSON number is not a usable cancel ID.
+      q.id_text != null ? exactBuildId(q.id_text, true) : exactBuildId(q.id),
+      q.project_id ?? null,
+      str(q.command, 120),
+      num(q.position),
+      num(q.slots_needed),
+      str(q.wait_time, 40),
+    ];
+    const wrapper = canonicalWrapper(q.local_wrapper_id);
+    if (wrapper) tuple.push(wrapper);
+    return tuple;
+  });
 
   // Repo convergence: which workers are missing repos this box's builds need.
   const conv = status?.convergence ?? null;
@@ -1499,6 +1530,7 @@ export function dispatcherFromProbe(host, probe) {
     collection_errors: collectionErrors,
     /** True when `workers list` failed, so tags/priority are missing rather than genuinely unset. */
     config_degraded: configDegraded,
+    ...(Object.keys(growthCaps).length ? { pool_growth_caps_v1: growthCaps } : {}),
     compiler_survey: survey,
     readiness: poolObservation(full, posture),
     // The headline dev-machine question: can this box offload at all?

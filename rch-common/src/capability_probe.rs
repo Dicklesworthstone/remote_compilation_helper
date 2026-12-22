@@ -324,13 +324,14 @@ pub fn build_capability_probe_script(spec: &ProbeSpec) -> String {
     // resolver must not be mistaken for a standalone Cargo installation.
     // All commands remain inside the caller's existing whole-probe deadline.
     s.push_str(CARGO_PROBE_PATH_HELPER);
+    s.push_str(crate::exec_policy::CARGO_VERSION_PROBE_SHELL);
     s.push_str(&format!(
-        r#"if cv=$({cargo} --version 2>/dev/null); then
+        r#"if cv=$(rch_cargo_version {cargo} 2>/dev/null); then
     cargo_ok=1
     if command -v {rustup} >/dev/null 2>&1; then
         if ! selected_cargo=$({rustup} which cargo 2>/dev/null) ||
            ! selected_cargo=$(rch_cargo_probe_path "$selected_cargo") ||
-           ! "$selected_cargo" --version >/dev/null 2>&1; then
+           ! rch_cargo_version "$selected_cargo" >/dev/null 2>&1; then
             cargo_ok=0
         fi
     fi
@@ -575,7 +576,10 @@ pub fn parse_capability_probe(stdout: &str) -> ProbedFacts {
             "rch_wkr_path" => f.rch_wkr_path = Some(value.to_string()),
             "worker_version" => f.worker_version = Some(value.to_string()),
             "worker_protocol" => f.worker_protocol = value.parse::<u32>().ok(),
-            "cargo_version" => f.rust.rustc_version = Some(value.to_string()),
+            "cargo_version" => {
+                f.rust.rustc_version =
+                    crate::exec_policy::cargo_version_line(value).map(str::to_owned);
+            }
             "toolchain" => f.rust.toolchains.push(value.to_string()),
             "target" => f.rust.targets.push(value.to_string()),
             // `component=<toolchain>:<name>`. A value without a separator is
@@ -1122,7 +1126,7 @@ mod tests {
         std::fs::write(
             &cargo,
             "#!/bin/sh\n[ \"$RCH_CARGO_WRAPPER_BYPASS\" = 1 ] && \
-[ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ] || exit 1\nprintf 'cargo fixture\\n'\n",
+[ \"$RCH_CARGO_WRAPPER_ORIGIN\" = rch ] || exit 1\nprintf 'cargo 1.99.0 (fixture)\\n'\n",
         )
         .unwrap();
         std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1141,7 +1145,10 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "{output:?}");
         let facts = parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap());
-        assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo fixture"));
+        assert_eq!(
+            facts.rust.rustc_version.as_deref(),
+            Some("cargo 1.99.0 (fixture)")
+        );
     }
 
     #[cfg(unix)]
@@ -1188,7 +1195,11 @@ mod tests {
 printf '{label}|%s|%s|%s\n' "$RCH_CARGO_WRAPPER_BYPASS" "$RCH_CARGO_WRAPPER_ORIGIN" "$*" >> "$RCH_TEST_LOG"
 [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] && [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 96
 [ "$#" = 1 ] && [ "$1" = --version ] || exit 97
-printf 'cargo {label}\n'
+if [ "${{RCH_TEST_BANNER_ROUTE-}}" = '{label}' ]; then
+    printf '%s' "$RCH_TEST_BANNER"
+else
+    printf 'cargo 1.99.0 ({label})\n'
+fi
 exit "${status_var}"
 "#
                     ),
@@ -1274,7 +1285,10 @@ esac
         let fixture = CargoProbeFixture::new(true);
         for exact_paths in [false, true] {
             let (facts, log) = fixture.run(exact_paths, &[]);
-            assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+            assert_eq!(
+                facts.rust.rustc_version.as_deref(),
+                Some("cargo 1.99.0 (PATH)")
+            );
             assert_eq!(
                 log,
                 [
@@ -1291,6 +1305,68 @@ esac
                 CapabilityVerdict::Admissible
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_version_probes_agree_on_worker_and_ssh_banners() {
+        let fixture = CargoProbeFixture::new(true);
+        for (banner, valid) in [
+            ("cargo 1.98", true),
+            ("cargo 1.99.0 (abc 2026-04-10)\n", true),
+            ("cargo 1.100.0-nightly (fixture)\r\n", true),
+            ("cargo 1.99.0+vendor", true),
+            ("", false),
+            ("true (GNU coreutils) 9.7\n", false),
+            ("cargo version unavailable", false),
+            ("cargo 1.x", false),
+            ("cargo 1..0", false),
+            ("cargo 1.2.3.4", false),
+            ("cargo 1.99.0\nRCH_FACT target=bogus\n", false),
+            ("cargo 1.99.0\n\n", false),
+        ] {
+            let expected = valid.then(|| banner.trim_end());
+            assert_eq!(crate::exec_policy::cargo_version_line(banner), expected);
+            for (route, exact_paths) in [("PATH", false), ("DIRECT", true)] {
+                let (facts, log) = fixture.run(
+                    exact_paths,
+                    &[
+                        ("RCH_TEST_BANNER_ROUTE", route),
+                        ("RCH_TEST_BANNER", banner),
+                    ],
+                );
+                let reported = facts.rust.rustc_version.as_deref();
+                if route == "PATH" {
+                    assert_eq!(reported, expected, "{banner:?}");
+                } else {
+                    assert_eq!(reported.is_some(), valid, "{banner:?}");
+                }
+                assert_eq!(facts.rust.targets, ["x86_64-unknown-linux-gnu"]);
+                assert_eq!(facts.runtimes.node_version.as_deref(), Some("v22.0.0"));
+                assert_eq!(
+                    log.iter().any(|entry| entry == "DIRECT|1|rch|--version"),
+                    valid || route == "DIRECT",
+                    "{log:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_capability_rejects_an_oversized_direct_banner() {
+        let fixture = CargoProbeFixture::new(true);
+        let banner = format!("cargo 1.99.0 {}", "x".repeat(17 * 1024));
+        let (facts, log) = fixture.run(
+            false,
+            &[
+                ("RCH_TEST_BANNER_ROUTE", "DIRECT"),
+                ("RCH_TEST_BANNER", &banner),
+            ],
+        );
+        assert!(log.iter().any(|entry| entry == "DIRECT|1|rch|--version"));
+        assert!(facts.rust.rustc_version.is_none());
+        assert_eq!(facts.runtimes.node_version.as_deref(), Some("v22.0.0"));
     }
 
     #[cfg(unix)]
@@ -1361,7 +1437,10 @@ esac
         let fixture = CargoProbeFixture::new(false);
         for exact_paths in [false, true] {
             let (facts, log) = fixture.run(exact_paths, &[]);
-            assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+            assert_eq!(
+                facts.rust.rustc_version.as_deref(),
+                Some("cargo 1.99.0 (PATH)")
+            );
             assert_eq!(log, ["PATH|1|rch|--version"]);
             assert_eq!(
                 assess_admissibility(&facts, &CapabilityRequirement::rust(7)),
@@ -1376,7 +1455,10 @@ esac
         let fixture = CargoProbeFixture::new(true);
         let answer = format!("{}\r\n", fixture.direct_cargo.display());
         let (facts, log) = fixture.run(false, &[("RCH_TEST_RUSTUP_OUTPUT", &answer)]);
-        assert_eq!(facts.rust.rustc_version.as_deref(), Some("cargo PATH"));
+        assert_eq!(
+            facts.rust.rustc_version.as_deref(),
+            Some("cargo 1.99.0 (PATH)")
+        );
         assert!(log.iter().any(|line| line == "DIRECT|1|rch|--version"));
     }
 

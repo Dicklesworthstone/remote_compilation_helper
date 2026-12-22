@@ -321,6 +321,21 @@ machine. Its diagnosis lists `detail.worker_holds` and pairs the local
 produce a null count and list. A null hold means no restriction was reported
 for this worker. Check pool readiness before assuming a job can run.
 
+**Build disk limits.** Each dispatcher can set a different
+`max_build_growth_gib` for the same worker. The worker drawer shows each
+reported cap under **Slots per dev machine**. The dev machine drawer shows
+the limits for its own pool. A `daemon` label identifies the loaded value
+from `/workers/config`. A `workers.toml` label identifies the file read by
+`rch workers list --json`, which can be ahead of the running daemon.
+
+In JSON and TOON, dev machine diagnosis pairs `max_build_growth_gib` with
+`growth_cap_source` in `pool_as_seen_here`. Worker diagnosis lists
+`growth_caps` by dev machine. A missing value means no cap was reported.
+Older snapshots and older daemons may omit the field. For the actual
+allowance and protected floor, preview the command on that dev machine
+with `rch admit --worker nitro -- cargo build --workspace`, substituting
+your worker and build. See [how RCH derives the budget](../docs/runbooks/build-disk-budgets.md#reading-a-workers-budget).
+
 The compiler survey uses the timestamp from `rch shim status`. Each scan
 counts visible Cargo and rustc processes on a Linux dispatcher, excluding
 RCH ancestry, managed fallbacks and zombies. The drawer and agent rows
@@ -456,8 +471,22 @@ fix, are served by `?view=help`:
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
 | `worker.offline` / `worker.critical` / `worker.warn` | critical / critical / warn | as before, now with `since`, circuit recovery countdown, bypass code, pressure confidence, and rch's own suggested action |
 | `worker.convergence_drift` | warn | worker missing repos a dev machine's builds need |
-| `build.hook_dead` / `build.stalled` | critical / warn | an active build whose dispatching hook is gone (slots leak until `rch cancel <id>`), or that has stopped heartbeating and progressing |
+| `build.hook_dead` / `build.stalled` | critical / warn | the daemon reported a stopped hook for an active build, or detected a possible stall |
 | `snapshot.stale` / `snapshot.timestamp_unreadable` | critical | this feed itself |
+
+**Build ownership.** In the dev machine drawer or the `diagnose` and `full`
+views, use the row's `inspect` command (`rch jobs show <local_wrapper_id>`)
+on the reporting dev machine. Worker diagnosis names that machine in `from`.
+The queued row identifies the waiter, which has its own journal even when
+its command matches an active build. Older snapshots can lack these IDs.
+
+An active row can include a conditional `recovery_hint` when the hook has
+stopped, heartbeat and progress are stale, and both slot counts agree on
+a positive reservation. Check the journal for pending delivery before
+recovery. If admission refuses the project with an empty queue, run
+`rch diagnose --dry-run "cargo test"` in the project on that dev machine,
+substituting the original command. Look for the excluding lease under
+`project.source_fenced`.
 
 Worker **last seen** is the most recent successful health probe for that
 endpoint. A failed probe leaves this time unchanged. The daemon clears it
@@ -587,7 +616,7 @@ human-readable output:
 |---|---|
 | `rch status --json` | posture, daemon, derated slots, pressure (state, reason, confidence, policy rule), circuit state + recovery countdown, bypass records, recent builds, remote/local counts, remediation hints, **alerts** (with first-seen), **issues** (with the daemon's remediation command), **active builds with stall detectors**, queued builds, repo convergence, test counters |
 | `rch workers capabilities --json` | cores, load average, toolchain versions |
-| `rch workers list --json` | tags, priority (static config) |
+| `rch workers list --json` | tags, priority and per-build disk growth cap from the worker inventory |
 | `:9100/metrics` | probe latency, last-seen timestamps for older daemons |
 | `rch doctor --json` | the dev machine's own self-checks: hook wired, daemon socket up, config valid, SSH keys — only non-passing checks are shipped |
 | `rch shim status --json` | Cargo shim installation, version, PATH order and timestamped dispatcher compiler survey |

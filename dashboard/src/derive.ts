@@ -23,7 +23,10 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
-import { buildWindow, exactBuildId, holdsByWorker, pinReason, poolPolicy, pressureReason } from "./problems";
+import {
+  buildWindow, canonicalWrapper, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
+  pressureReason, workerTags,
+} from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -162,7 +165,7 @@ export function classify(w: Worker, snapshotMs: number, holds?: ReadonlyMap<stri
     healthReason = health === "healthy" ? policy : `${healthReason} · ${policy}`;
     if (health === "healthy" || health === "busy") health = "warn";
   }
-  return { ...w, health, healthReason, diskUsedPct, loadPerCore, staleSeconds, slotPct };
+  return { ...w, tags: workerTags(w.tags), health, healthReason, diskUsedPct, loadPerCore, staleSeconds, slotPct };
 }
 
 /**
@@ -237,7 +240,11 @@ function attachSlotColumns(snap: Snapshot, views: WorkerView[], holds: ReturnTyp
           const pair = d?.pool_slots?.[i];
           if (!Array.isArray(pair)) continue;
           const hold = restrictions?.get(d.id);
-          built[d.id] = { used: pair[0] ?? null, total: pair[1] ?? null, ...(hold ? { hold } : {}) };
+          const cap = growthCap(d, view.id, view);
+          built[d.id] = {
+            used: pair[0] ?? null, total: pair[1] ?? null,
+            ...(hold ? { hold } : {}), ...(cap ? { growth_cap: cap } : {}),
+          };
         }
         Object.defineProperty(view, "slots_by_dispatcher", {
           value: built,
@@ -467,6 +474,8 @@ export function expandActive(rows: ActiveBuildTuple[] | undefined, exactIds = fa
     confidence: Array.isArray(b) ? (b[11] ?? null) : null,
     slots: Array.isArray(b) ? (b[12] ?? null) : null,
     build_age_secs: Array.isArray(b) ? (b[13] ?? null) : null,
+    local_wrapper_id: Array.isArray(b) ? canonicalWrapper(b[14]) : null,
+    detector_slots_owned: Array.isArray(b) ? (b[15] ?? null) : null,
   }));
 }
 
@@ -479,6 +488,7 @@ export function expandQueued(rows: QueuedBuildTuple[] | undefined): QueuedBuild[
     position: Array.isArray(q) ? (q[3] ?? null) : null,
     slots_needed: Array.isArray(q) ? (q[4] ?? null) : null,
     wait_time: Array.isArray(q) ? (q[5] ?? null) : null,
+    local_wrapper_id: Array.isArray(q) ? canonicalWrapper(q[6]) : null,
   }));
 }
 

@@ -118,6 +118,8 @@ try {
   let testDispatcher;
   let testWorker;
   let reservedWorker;
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
   if (!hasExplicitBundleAndPassphrase) {
     // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
@@ -146,7 +148,8 @@ try {
     worker.last_seen_unix = Date.parse(snapshot.generated_at) / 1000;
     testWorker = worker.id;
     const workers = [{
-      id: worker.id, pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
+      id: worker.id, host: worker.host, user: worker.user,
+      pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
       pressure_build_disk_free_gb: worker.pressure.disk_free_gb,
       pressure_build_disk_total_gb: worker.pressure.disk_total_gb,
       pressure_mounts_v1: {
@@ -154,9 +157,28 @@ try {
         build: { mount_point: "/scratch", fs_type: "xfs" },
       },
     }];
-    const status = { ok: true, text: JSON.stringify({ daemon: dev.daemon, test_stats, workers }) };
-    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status }, null));
+    const job = { project_id: "demo", command: "cargo test" };
+    const status = { ok: true, text: JSON.stringify({
+      daemon: dev.daemon, test_stats, workers,
+      active_builds: [{
+        ...job, worker_id: worker.id, id_text: "42", slots: 3, local_wrapper_id: owner,
+        detector_hook_alive: false, detector_heartbeat_stale: true,
+        detector_progress_stale: true, detector_slots_owned: 3,
+      }],
+      queued_builds: [{ ...job, id_text: "9223372036854775809", position: 1, local_wrapper_id: waiter }],
+    }) };
+    const config = { ok: true, text: JSON.stringify({ workers: [{
+      id: worker.id, host: worker.host, user: worker.user, max_build_growth_gib: 12,
+    }] }) };
+    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status, config }, null));
+    dev.pool_growth_caps_v1 = observed.pool_growth_caps_v1;
     dev.tests = observed.tests;
+    dev.active = observed.active;
+    dev.active_ids_exact = observed.active_ids_exact;
+    dev.active_summary = observed.active_summary;
+    dev.active_builds = observed.active_builds;
+    dev.queued = observed.queued;
+    dev.queued_builds = observed.queued_builds;
     worker.pressure = observed.workers[0].pressure;
     const synthEnvelope = await encrypt(JSON.stringify(snapshot), PW);
     activeEnvelopePath = join(synthDir, "fleet.enc.json");
@@ -316,7 +338,12 @@ if (testWorker) {
     `/api/fleet?view=diagnose&target=${encodeURIComponent("worker:" + testWorker)}&format=json`,
     { authorization: `Bearer ${PW}` },
   );
-  const { worker, detail } = JSON.parse(result.body);
+  const { worker, detail, growth_caps } = JSON.parse(result.body);
+  chk(
+    "encrypted snapshot binds the loaded growth cap to the reporting dispatcher",
+    result.status === 200 && growth_caps?.length === 1 && growth_caps[0].dev === testDispatcher &&
+      growth_caps[0].max_build_growth_gib === 12 && growth_caps[0].source === "daemon",
+  );
   chk(
     "encrypted snapshot preserves the pressure trigger separately from the capacity mount",
     result.status === 200 && worker?.reason === "pressure: tmp_free_below_floor on /tmp (tmpfs)" &&
@@ -332,6 +359,22 @@ if (testDispatcher) {
   );
   const { dev_machine, detail, pool_as_seen_here } = JSON.parse(result.body);
   const tests = detail?.tests;
+  const active = detail?.active_builds?.[0];
+  const queued = detail?.queued_builds?.[0];
+  const capped = pool_as_seen_here?.find(({ worker }) => worker === testWorker);
+  chk(
+    "encrypted snapshot keeps the per-job limit distinct from a placement hold",
+    result.status === 200 && capped?.max_build_growth_gib === 12 && capped.growth_cap_source === "daemon" &&
+      detail.growth_caps?.[0]?.worker === testWorker &&
+      pool_as_seen_here.find(({ worker }) => worker === reservedWorker)?.max_build_growth_gib === null,
+  );
+  chk(
+    "encrypted snapshot preserves separate owner and waiter inspections",
+    result.status === 200 && active?.local_wrapper_id === owner && active.inspect === `rch jobs show ${owner}` &&
+      active.recovery_hint?.includes(`rch jobs recover ${owner}`) &&
+      queued?.local_wrapper_id === waiter && queued.id === "9223372036854775809" &&
+      queued.inspect === `rch jobs show ${waiter}` && !queued.recovery_hint,
+  );
   chk(
     "encrypted snapshot binds a pinned worker to the reporting dispatcher",
     result.status === 200 && dev_machine?.workers_pinned_only === 1 &&
