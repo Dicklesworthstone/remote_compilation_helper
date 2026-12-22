@@ -64,6 +64,11 @@ pub enum JobsAction {
     ///
     /// Use the original wrapper ID for pending delivery. Reading an already
     /// terminal report cannot restore files from a retired attempt.
+    ///
+    /// To relocate unfinished collection after publication starts, set
+    /// transfer.retrieval_staging_dir to a fresh, private absolute directory.
+    /// Run this command with RCH_RECOVERY_RELOCATE_STAGING set to the same
+    /// wrapper ID. Leave RCH_RECOVERY_ARTIFACT_EXCLUSIONS unset.
     Recover {
         wrapper_id: String,
         #[arg(long, default_value_t = 300)]

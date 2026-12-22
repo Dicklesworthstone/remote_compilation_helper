@@ -4321,7 +4321,9 @@ impl RecoverySession {
                                 && phase.patterns.is_empty()))
                             && phase.published.is_empty()
                             && phase.pending.is_none()),
-                    "cannot change retrieval staging after publication began; retained staging and ownership are unchanged"
+                    "configuration alone cannot change retrieval staging after publication began. \
+                     The retained staging and ownership are unchanged. Keep the recorded location or see \
+                     `rch jobs recover --help` for wrapper-specific relocation."
                 );
                 next.transfer.retrieval_staging_dir = Some(root.clone());
                 if next
@@ -12900,16 +12902,16 @@ func TestValue(t *testing.T) {{
             64 * 1024 * 1024
         );
         reloaded.recipe.phases[0].pending = Some((PathBuf::from("worker-output"), "hash".into()));
-        assert!(
-            reloaded
-                .apply_retrieval_config(&TransferConfig {
-                    retrieval_staging_dir: Some(old),
-                    ..Default::default()
-                })
-                .is_err()
-        );
-        assert_eq!(reloaded.stage(0), new.join(original_identity).join("0"));
         let journal = std::fs::read(&reloaded.writer.path).unwrap();
+        let refused = reloaded
+            .apply_retrieval_config(&TransferConfig {
+                retrieval_staging_dir: Some(old),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(refused.to_string().contains("rch jobs recover --help"));
+        assert_eq!(reloaded.stage(0), new.join(original_identity).join("0"));
+        assert_eq!(std::fs::read(&reloaded.writer.path).unwrap(), journal);
         for invalid in [
             TransferConfig {
                 retrieval_staging_dir: Some(PathBuf::from("relative")),

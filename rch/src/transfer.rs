@@ -5763,7 +5763,10 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             .context("retrieval staging size overflow")?;
             anyhow::ensure!(
                 available >= required,
-                "insufficient controller retrieval storage at {}: need {} bytes, available {}; outputs and ownership retained",
+                "insufficient controller retrieval storage at {}: need {} bytes, available {}, \
+                 outputs and ownership retained. Check transfer.retrieval_staging_dir and \
+                 transfer.retrieval_min_free_bytes with `rch config show --sources`. \
+                 See `rch jobs recover --help` for relocation.",
                 self.project_root.display(),
                 required,
                 available
@@ -29443,12 +29446,10 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 ..Default::default()
             },
         );
-        let error = pipeline.check_retrieval_space(1).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("insufficient controller retrieval storage")
-        );
+        let error = pipeline.check_retrieval_space(1).unwrap_err().to_string();
+        assert!(error.contains("insufficient controller retrieval storage"));
+        assert!(error.contains("transfer.retrieval_staging_dir"));
+        assert!(error.contains("transfer.retrieval_min_free_bytes"));
         assert_eq!(
             std::fs::read(retained).unwrap(),
             b"successful worker output"

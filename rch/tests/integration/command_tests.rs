@@ -92,6 +92,107 @@ fn unsupported_artifact_verification_is_rejected_before_execution_and_can_be_dis
 
 #[cfg(unix)]
 #[test]
+fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let path = root.join("config.toml");
+    let original = "# operator settings\n[transfer]\ncompression_level = 7 # keep\n";
+    std::fs::write(&path, original).unwrap();
+    let run = |args: &[&str], success: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", &root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_CONFIG_DIR", &root)
+            .env("RCH_SOCKET_PATH", root.join("absent.sock"))
+            .current_dir(&root)
+            .args(["--no-self-healing", "--json", "config"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{args:?}: {output:?}");
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|e| panic!("{args:?}: {e}: {output:?}"));
+        assert_eq!(response["success"], success, "{args:?}: {response}");
+        response["data"].clone()
+    };
+
+    let stage = root.join("fast disk/保留");
+    let settings = [
+        (
+            "transfer.retrieval_staging_dir",
+            stage.to_str().unwrap(),
+            "(none)",
+        ),
+        ("transfer.retrieval_min_free_bytes", "67108864", "0"),
+        ("transfer.max_transfer_time_ms", "900000", "(none)"),
+    ];
+    for (key, value, _) in settings {
+        run(&["set", key, value], true);
+    }
+    let show = run(&["show", "--sources"], true);
+    let diff = run(&["diff"], true);
+    assert_eq!(show["transfer"]["retrieval_staging_dir"], settings[0].1);
+    assert_eq!(show["transfer"]["retrieval_min_free_bytes"], 67_108_864);
+    assert_eq!(show["transfer"]["max_transfer_time_ms"], 900_000);
+    assert_eq!(show["transfer"]["compression_level"], 7);
+    for (key, value, default) in settings {
+        let get = run(&["get", "--sources", key], true);
+        assert_eq!(get["value"], value);
+        assert_eq!(get["source"], format!("user:{}", path.display()));
+        assert!(show["value_sources"].as_array().unwrap().contains(&get));
+        let change = diff["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["key"] == key)
+            .unwrap();
+        assert_eq!(change["current"], value);
+        assert_eq!(change["default"], default);
+    }
+    let saved = std::fs::read(&path).unwrap();
+    for (key, invalid) in [
+        (settings[0].0, "relative"),
+        (settings[0].0, "/bad\npath"),
+        (settings[1].0, "9223372036854775808"),
+        (settings[2].0, "900s"),
+    ] {
+        run(&["set", key, invalid], false);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+    run(&["set", settings[2].0, "0"], true);
+    assert_eq!(run(&["get", settings[2].0], true)["value"], "0");
+    for (key, _, default) in settings {
+        assert_eq!(run(&["reset", key], true)["value"], default);
+        let get = run(&["get", "--sources", key], true);
+        assert_eq!(get["value"], default);
+        assert_eq!(get["source"], "default");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let reset_diff = run(&["diff"], true);
+    for entry in reset_diff["entries"].as_array().unwrap() {
+        assert!(settings.iter().all(|(key, _, _)| entry["key"] != *key));
+    }
+
+    // An explicit project reserve of zero overrides the user setting.
+    run(&["set", settings[1].0, "1234"], true);
+    std::fs::create_dir_all(root.join(".rch")).unwrap();
+    std::fs::write(
+        root.join(".rch/config.toml"),
+        "[transfer]\nretrieval_min_free_bytes = 0\n",
+    )
+    .unwrap();
+    let project = run(&["get", "--sources", settings[1].0], true);
+    assert_eq!(project["value"], "0");
+    assert!(project["source"].as_str().unwrap().starts_with("project:"));
+    assert!(!stage.exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn cache_clean_requires_valid_configuration_before_scanning_any_base() -> anyhow::Result<()> {
     use anyhow::Context;
 
