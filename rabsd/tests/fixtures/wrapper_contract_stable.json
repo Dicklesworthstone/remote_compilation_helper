@@ -8,15 +8,19 @@
         "--edition",
         "--emit",
         "--error-format",
+        "--force-warn",
         "--json",
         "--out-dir",
         "-C embed-bitcode",
-        "-C extra-filename",
-        "-C metadata",
-        "-L"
+        "-C metadata"
       ],
       "error_format": "json",
-      "json": ["artifacts", "diagnostic-rendered-ansi", "future-incompat"]
+      "json": [
+        "artifacts",
+        "diagnostic-rendered-ansi",
+        "future-incompat",
+        "unused-externs-silent"
+      ]
     },
     "crate": {
       "flags": [
@@ -26,17 +30,21 @@
         "--edition",
         "--emit",
         "--error-format",
+        "--force-warn",
         "--json",
         "--out-dir",
         "-C debuginfo",
         "-C embed-bitcode",
-        "-C extra-filename",
         "-C metadata",
-        "-C split-debuginfo",
-        "-L"
+        "-C split-debuginfo"
       ],
       "error_format": "json",
-      "json": ["artifacts", "diagnostic-rendered-ansi", "future-incompat"]
+      "json": [
+        "artifacts",
+        "diagnostic-rendered-ansi",
+        "future-incompat",
+        "unused-externs-silent"
+      ]
     }
   },
   "env_keys": [
