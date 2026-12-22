@@ -42,6 +42,15 @@ pub const SOURCE_RELEASE_WINDOW: Duration = Duration::from_secs(120);
 pub const SOURCE_RELEASE_CLIENT_BUDGET: Duration =
     Duration::from_secs(SOURCE_RELEASE_WINDOW.as_secs() + 15);
 
+/// The dispatcher's wait to take back a source lock it owns after the session
+/// holding it is gone: when a job is recovered or its preparation cancelled.
+///
+/// The worker must first notice the lost session, and the reattachment then
+/// queues on the same metadata lock as a release. A loaded worker outlasted a
+/// 15-second wait three times in a row and answered within 60 (bd-j77zi).
+/// Callers scale it with the installed policy.
+pub const SOURCE_REATTACH_BUDGET: Duration = Duration::from_secs(60);
+
 /// Round a duration up for transports that accept only integer seconds.
 /// Preserve zero and saturate if the mathematical ceiling exceeds u64::MAX.
 #[must_use]

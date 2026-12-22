@@ -387,6 +387,11 @@ fn source_release_budget() -> Duration {
     rch_common::timing::scale_duration(rch_common::timing::SOURCE_RELEASE_CLIENT_BUDGET)
 }
 
+/// The scaled wait to take back a source lock whose holder session is gone.
+fn source_reattach_budget() -> Duration {
+    rch_common::timing::scale_duration(rch_common::timing::SOURCE_REATTACH_BUDGET)
+}
+
 // Observe cancellation without publishing retirement or changing ownership.
 // The heartbeat supervisor remains responsible for transport liveness; this
 // waiter only relinquishes kernel locks for this exact cancelled invocation.
@@ -596,6 +601,19 @@ impl RemoteSourceAuthorityLock {
             );
         }
         Ok(())
+    }
+
+    /// Keep a live holder session so that its owner can release it directly.
+    /// A lost one is dropped: its durable ownership stays on the worker, and
+    /// only an exact reattachment may settle it.
+    pub(super) fn if_held(mut self) -> Option<Self> {
+        match self.ensure_held() {
+            Ok(()) => Some(self),
+            Err(error) => {
+                tracing::debug!(worker = %self.worker_id, %error, "source holder is gone; reattaching");
+                None
+            }
+        }
     }
 
     /// Release the locks after Cargo exits and prove the holder stayed healthy.
@@ -1661,7 +1679,6 @@ pub(super) async fn recover_remote_source_authority_lock(
     authority_roots: &[String],
     source_pair: Option<&mut RemoteSourceAuthorityLock>,
     identity: &str,
-    wait_timeout: Duration,
     namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     source_authority_lock(
@@ -1670,7 +1687,7 @@ pub(super) async fn recover_remote_source_authority_lock(
         source_pair,
         identity,
         "recover",
-        wait_timeout,
+        source_reattach_budget(),
         namespace,
     )
     .await
@@ -1834,14 +1851,12 @@ pub(super) async fn recover_clean_overlay_source_pair(
     worker: &WorkerConfig,
     source_root: &str,
     token: &str,
-    wait_timeout: Duration,
     namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
     recover_clean_overlay_source_pair_with_mode(
         worker,
         source_root,
         token,
-        wait_timeout,
         SourcePairRecoveryMode::Normal,
         namespace,
     )
@@ -1857,7 +1872,6 @@ async fn recover_clean_overlay_source_pair_with_mode(
     worker: &WorkerConfig,
     source_root: &str,
     token: &str,
-    wait_timeout: Duration,
     mode: SourcePairRecoveryMode,
     namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<RemoteSourceAuthorityLock> {
@@ -1891,7 +1905,8 @@ async fn recover_clean_overlay_source_pair_with_mode(
         quote(&lock_path),
         quote(&script)
     );
-    let mut guard = spawn_source_authority_lock(worker, &command, &ready, wait_timeout).await?;
+    let mut guard =
+        spawn_source_authority_lock(worker, &command, &ready, source_reattach_budget()).await?;
     guard.release_request = Some(release);
     guard.pair_root = Some(source_root.to_owned());
     guard.namespace = namespace;
@@ -1905,7 +1920,6 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
     worker: &WorkerConfig,
     source_root: &str,
     token: &str,
-    wait_timeout: Duration,
     namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<Option<RemoteSourceAuthorityLock>> {
     validate_source_identity(token)?;
@@ -1928,8 +1942,13 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
         unowned = source_pair_custody_command("cancel-unowned", &lock, source_root, token),
     );
     let command = format!("flock -x -- {} sh -c {}", quote(&lock), quote(&script));
-    let output =
-        run_source_metadata_rpc(worker, &command, "RCH_SOURCE_INTENT_CANCEL", wait_timeout).await?;
+    let output = run_source_metadata_rpc(
+        worker,
+        &command,
+        "RCH_SOURCE_INTENT_CANCEL",
+        Duration::from_secs(15),
+    )
+    .await?;
     anyhow::ensure!(
         output.status.success(),
         "cannot reconcile cancelled source pair on {} (status {:?}): {}",
@@ -1943,7 +1962,6 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
                 worker,
                 source_root,
                 token,
-                wait_timeout,
                 SourcePairRecoveryMode::CancellationCleanup,
                 namespace,
             )
@@ -2177,6 +2195,32 @@ async fn finish_source_authority_lock_acquisition(
         heartbeat,
     )
     .await
+}
+
+/// A local process standing in for one worker lock session, for tests of the
+/// owners that settle it. `script` must first print `READY`.
+#[cfg(all(test, unix))]
+pub(super) async fn local_lock_holder(script: &str, release: String) -> RemoteSourceAuthorityLock {
+    let child = Command::new("sh")
+        .args(["-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut guard = finish_source_authority_lock_acquisition(
+        child,
+        WorkerId::new("local-lock-holder"),
+        "READY",
+        None,
+        Duration::from_secs(60),
+        false,
+    )
+    .await
+    .unwrap();
+    guard.release_request = Some(release);
+    guard
 }
 
 async fn finish_source_authority_lock_acquisition_until(

@@ -4437,9 +4437,10 @@ async fn execute_remote_compilation_inner(
                 )
             };
             session.returned(result.exit_code).map_err(unconfirmed)?;
-            drop(source_authority_lock.take());
-            drop(source_pair_lock.take());
-            session.retire_returned().await.map_err(unconfirmed)?;
+            session
+                .retire_returned_holding(source_authority_lock.take(), source_pair_lock.take())
+                .await
+                .map_err(unconfirmed)?;
         }
         report_prelaunch_retention();
         return Err(failure.into());
@@ -4459,10 +4460,8 @@ async fn execute_remote_compilation_inner(
             session
                 .returned(result.exit_code)
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
-            drop(source_authority_lock.take());
-            drop(source_pair_lock.take());
             session
-                .retire_returned()
+                .retire_returned_holding(source_authority_lock.take(), source_pair_lock.take())
                 .await
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         }
@@ -4491,9 +4490,10 @@ async fn execute_remote_compilation_inner(
                 )
             };
             session.returned(result.exit_code).map_err(unconfirmed)?;
-            drop(source_authority_lock.take());
-            drop(source_pair_lock.take());
-            session.retire_returned().await.map_err(unconfirmed)?;
+            session
+                .retire_returned_holding(source_authority_lock.take(), source_pair_lock.take())
+                .await
+                .map_err(unconfirmed)?;
         }
         if !failure.started {
             report_prelaunch_retention();
@@ -4521,10 +4521,8 @@ async fn execute_remote_compilation_inner(
             session
                 .returned(result.exit_code)
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
-            drop(source_authority_lock.take());
-            drop(source_pair_lock.take());
             session
-                .retire_returned()
+                .retire_returned_holding(source_authority_lock.take(), source_pair_lock.take())
                 .await
                 .context(crate::transfer::RemoteExecutionUnconfirmed)?;
             report_prelaunch_retention();
