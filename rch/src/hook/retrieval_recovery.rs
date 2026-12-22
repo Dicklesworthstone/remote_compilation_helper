@@ -6532,6 +6532,29 @@ async fn finish_recovered_delivery_with(
     Ok(exit)
 }
 
+/// Read the completion receipt of a dead job. The read first syncs the receipt,
+/// and on a stalled disk that can outlast the read's own limit. The sync goes
+/// on at the worker, so the next read is quick, while the next recovery starts
+/// ten minutes or more later, when the disk may well be behind again.
+async fn read_dead_job_completion(
+    pipeline: &TransferPipeline,
+    worker: &WorkerConfig,
+) -> anyhow::Result<Option<i32>> {
+    let mut read = pipeline.read_recovery_completion(worker).await;
+    for _ in 0..2 {
+        let timed_out = read.as_ref().is_err_and(|error| {
+            error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+        });
+        if !timed_out {
+            break;
+        }
+        read = pipeline.read_recovery_completion(worker).await;
+    }
+    read
+}
+
 async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow::Result<i32> {
     // Hold one journal owner across the ENTIRE detached recovery, including
     // worker probes, source release and final daemon reservation reconciliation.
@@ -6616,7 +6639,7 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
         session.recipe.transfer.clone(),
     );
     let base = session.completion_pipeline(base);
-    let Some(mut exit) = base.read_recovery_completion(&worker).await? else {
+    let Some(mut exit) = read_dead_job_completion(&base, &worker).await? else {
         // A supervisor that died without its receipt (worker reboot, OOM,
         // kill) never writes one, and waiting for it kept the lease's source
         // claim fencing the worker forever. When the probe proves the
@@ -19426,6 +19449,7 @@ case "$*" in
     case "$mode" in
       receipt-failed) exit 7 ;;
       foreign-receipt) printf 'another-execution 0\n' ;;
+      slow-receipt) [ "$(grep -c completion "$root/calls")" -gt 1 ] || exec sleep 12 ;;
     esac
     ;;
   *'sh -s'*)
@@ -19436,7 +19460,7 @@ case "$*" in
     esac
     printf 'probe\n' >> "$root/calls"
     case "$mode" in
-      active) printf 'RCH_EXEC_ACTIVE\n' ;;
+      active|slow-receipt) printf 'RCH_EXEC_ACTIVE\n' ;;
       completion-race) printf 'RCH_EXEC_COMPLETED\n' ;;
       malformed) printf 'RCH_EXEC_ACTIVE\nRCH_EXEC_LOST\n' ;;
       failed) printf 'RCH_EXEC_ACTIVE\n'; exit 9 ;;
@@ -19509,6 +19533,8 @@ esac
             ("failed", false, "completion\nprobe\n"),
             ("receipt-failed", false, "completion\n"),
             ("foreign-receipt", false, "completion\n"),
+            // The first read outlasts its ten seconds, as on a stalled disk.
+            ("slow-receipt", true, "completion\ncompletion\nprobe\n"),
         ] {
             std::fs::write(root.join("mode"), mode).unwrap();
             std::fs::write(root.join("calls"), b"").unwrap();
