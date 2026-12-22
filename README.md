@@ -3853,7 +3853,9 @@ for transparent offloading. A pool consisting entirely of usable degraded
 workers can return HTTP 200 and check exit 1. With `general.force_local` set,
 the same pool can return HTTP 200 and check exit 2. The nested `readiness`
 object describes shared capacity. The outer `status` includes this caller's
-configuration.
+configuration. If every worker is reserved, `rch check` returns 2.
+When reservations exist, `data.workers.pinned_only` lists their IDs
+separately from `data.workers.unhealthy`.
 
 The version 1 pool observation records `observed_unix_ms` at the start of
 sampling. Compare `daemon_incarnation` and `maintenance_generation` with
