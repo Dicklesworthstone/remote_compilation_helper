@@ -175,20 +175,6 @@ impl LoadOutcome {
     }
 }
 
-fn worker_is_diagnostic_target(worker: &WorkerStatusFromApi) -> bool {
-    worker.total_slots > 0
-        && worker.bypass.is_none()
-        && worker.circuit_state.eq_ignore_ascii_case("closed")
-        && !worker
-            .pressure_state
-            .as_deref()
-            .is_some_and(|state| state.eq_ignore_ascii_case("critical"))
-        && matches!(
-            worker.status.to_ascii_lowercase().as_str(),
-            "healthy" | "ready" | "busy" | "degraded"
-        )
-}
-
 fn resolve_load_params(
     schedulable: usize,
     env: impl Fn(&str) -> Option<String>,
@@ -212,18 +198,29 @@ fn resolve_load_params(
     Ok((waves, concurrency))
 }
 
+struct LoadPlan {
+    workers: Vec<StormWorker>,
+    specs: Vec<LoadJobSpec>,
+    diagnostic_targets: usize,
+    waves: usize,
+    concurrency: usize,
+}
+
 fn plan_load_jobs(
     workers: &[WorkerStatusFromApi],
     selected: Option<&str>,
-    waves: usize,
-) -> Result<Vec<LoadJobSpec>> {
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<LoadPlan> {
+    // Keep the pre-submission snapshot for qualification. A pin limits the
+    // scheduler's choices, so unrelated workers cannot share these placements.
+    let workers = storm_workers_from_status(workers, selected);
     let targets: Vec<_> = workers
         .iter()
-        .filter(|worker| worker_is_diagnostic_target(worker))
-        .filter(|worker| selected.is_none_or(|id| worker.id == id))
+        .filter(|worker| worker.eligibility.is_schedulable())
         .collect();
-    let total = targets
-        .len()
+    let diagnostic_targets = targets.len();
+    let (waves, concurrency) = resolve_load_params(diagnostic_targets, env)?;
+    let total = diagnostic_targets
         .checked_mul(waves)
         .context("Load job count overflow")?;
     anyhow::ensure!(
@@ -240,7 +237,13 @@ fn plan_load_jobs(
             });
         }
     }
-    Ok(jobs)
+    Ok(LoadPlan {
+        workers,
+        specs: jobs,
+        diagnostic_targets,
+        waves,
+        concurrency,
+    })
 }
 
 #[cfg(test)]
@@ -672,18 +675,22 @@ impl LoadTrace {
     }
 }
 
-fn storm_workers_from_status(workers: &[WorkerStatusFromApi]) -> Vec<StormWorker> {
+fn storm_workers_from_status(
+    workers: &[WorkerStatusFromApi],
+    selected: Option<&str>,
+) -> Vec<StormWorker> {
     workers
         .iter()
+        .filter(|worker| selected.is_none_or(|id| worker.id == id))
         .map(|worker| {
             let status_lower = worker.status.to_ascii_lowercase();
             let critical_pressure = worker
                 .pressure_state
                 .as_deref()
                 .is_some_and(|state| state.eq_ignore_ascii_case("critical"));
-            let eligibility = if status_lower == "disabled"
-                || status_lower == "drained"
-                || status_lower == "draining"
+            let eligibility = if worker.admin_disable.is_some()
+                || matches!(status_lower.as_str(), "disabled" | "drained" | "draining")
+                || (status_lower == "pinned_only" && selected.is_none())
             {
                 WorkerEligibility::AdminDisabled
             } else if worker.bypass.is_some()
@@ -695,7 +702,10 @@ fn storm_workers_from_status(workers: &[WorkerStatusFromApi]) -> Vec<StormWorker
                 WorkerEligibility::CapabilityInadmissible
             } else if status_lower == "degraded" {
                 WorkerEligibility::Degraded
-            } else if worker_is_diagnostic_target(worker) {
+            } else if matches!(
+                status_lower.as_str(),
+                "healthy" | "ready" | "busy" | "pinned_only"
+            ) {
                 WorkerEligibility::Healthy
             } else {
                 WorkerEligibility::CapabilityInadmissible
@@ -721,7 +731,7 @@ struct LoadQualification {
 
 fn evaluate_load_qualification(
     run_id: &str,
-    workers: &[WorkerStatusFromApi],
+    workers: &[StormWorker],
     specs: &[LoadJobSpec],
     outcomes: &[LoadOutcome],
     timeout_secs: u64,
@@ -747,7 +757,6 @@ fn evaluate_load_qualification(
         };
     }
 
-    let storm_workers = storm_workers_from_status(workers);
     let live_outcomes: Vec<_> = outcomes
         .iter()
         .filter_map(|o| o.scheduler_receipt.as_ref())
@@ -759,10 +768,10 @@ fn evaluate_load_qualification(
         Some(latest.max(outcome.client_elapsed_ms?))
     });
 
-    let storm_run = build_live_storm_run(&cfg, &storm_workers, &live_outcomes);
+    let storm_run = build_live_storm_run(&cfg, workers, &live_outcomes);
     let invariants = check_all_invariants(
         &storm_run,
-        &storm_workers,
+        workers,
         DEFAULT_LIVE_FAIRNESS_TOLERANCE,
         DEFAULT_LIVE_MAX_FALLBACK_RATIO,
     );
@@ -917,12 +926,13 @@ pub(super) async fn run_load_storm(
             )),
         ),
     };
-    let schedulable = workers
-        .iter()
-        .filter(|worker| worker_is_diagnostic_target(worker))
-        .count();
-    let (waves, concurrency) = resolve_load_params(schedulable, |key| std::env::var(key).ok())?;
-    let specs = plan_load_jobs(&workers, selected_worker, waves)?;
+    let LoadPlan {
+        workers,
+        specs,
+        diagnostic_targets,
+        waves,
+        concurrency,
+    } = plan_load_jobs(&workers, selected_worker, |key| std::env::var(key).ok())?;
     if specs.is_empty() && problem.is_none() {
         problem = Some((
             ErrorCode::WorkerNoneAvailable,
@@ -1006,7 +1016,7 @@ pub(super) async fn run_load_storm(
             "run_id": run_id, "bead_id": LOAD_BEAD_ID, "mode": "load",
             "execution_kind": execution_kind,
             "dry_run": dry_run, "daemon_reachable": daemon_reachable,
-            "diagnostic_targets": schedulable, "planned_jobs": specs.len(),
+            "diagnostic_targets": diagnostic_targets, "planned_jobs": specs.len(),
             "waves": waves, "concurrency": concurrency,
             "timeout_secs": timeout,
             "executed": outcomes.iter().any(|outcome| outcome.request_attempted),
@@ -1347,6 +1357,118 @@ mod tests {
         assert!(resolve_load_params(3, |_| Some(usize::MAX.to_string())).is_err());
     }
 
+    #[tokio::test]
+    async fn only_an_explicit_pin_can_plan_and_qualify_a_pinned_only_worker() {
+        let workers = [
+            status_worker("timing", "pinned_only", "closed"),
+            status_worker("other", "healthy", "closed"),
+        ];
+        for pin in [Some("timing"), None] {
+            let plan = plan_load_jobs(&workers, pin, |key| {
+                (key == "RCH_LOAD_WAVES").then(|| "1".into())
+            })
+            .unwrap();
+            assert_eq!(plan.diagnostic_targets, 1);
+            assert_eq!(plan.specs.len(), 1);
+            let job = &plan.specs[0];
+            assert_eq!(job.requested_worker, pin.unwrap_or("other"));
+            assert_eq!(job.pinned_worker.as_deref(), pin);
+
+            // Return the same placement in both cases. The unpinned request
+            // must catch a scheduler that sent work to the reserved worker.
+            let id = job.submission_id.clone();
+            let outcomes = execute_load_canary_swarm_with(&plan.specs, 30, 1, move |cmd| {
+                let id = id.clone();
+                async move {
+                    let suffix = if pin.is_some() { "&worker=timing" } else { "" };
+                    assert_eq!(
+                        cmd,
+                        format!("POST /self-test/load-canary?submission_id={id}&timeout=30&slots=1{suffix}\n")
+                    );
+                    Ok(serde_json::json!({
+                        "submission_id": id, "disposition": "remote",
+                        "selected_worker": "timing", "remote_job_id": 42,
+                        "admitted_slots": 1, "queued": false, "queue_depth": 0,
+                        "queue_wait_ms": 0, "runtime_ms": 5, "canary_verified": true,
+                        "probe_v1": live_probe(), "reason": "admitted_and_verified"
+                    }).to_string())
+                }
+            })
+            .await;
+            let q = evaluate_load_qualification("pin", &plan.workers, &plan.specs, &outcomes, 30);
+            assert!(q.qualified, "{outcomes:?}");
+            assert_eq!(q.passed, pin.is_some(), "{:?}", q.invariants);
+            if pin.is_none() {
+                assert!(
+                    q.invariants
+                        .iter()
+                        .any(|inv| inv.name == "no_ineligible_worker_selected" && !inv.passed)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_pin_scopes_capacity_and_fairness_without_overriding_worker_holds() {
+        use rch_common::bypass_record::{AdminDisableRecord, BypassFailureClass, BypassRecord};
+
+        let workers = [
+            status_worker("target", "healthy", "closed"),
+            status_worker("other", "healthy", "closed"),
+        ];
+        let fleet = plan_load_jobs(&workers, None, |_| None).unwrap();
+        assert_eq!(fleet.diagnostic_targets, 2);
+        assert_eq!(fleet.concurrency, 4);
+        assert_eq!(fleet.specs.len(), 2 * DEFAULT_WAVES);
+        assert!(fleet.specs.iter().all(|job| job.pinned_worker.is_none()));
+
+        let plan = plan_load_jobs(&workers, Some("target"), |_| None).unwrap();
+        assert_eq!(plan.diagnostic_targets, 1);
+        assert_eq!(plan.concurrency, 2);
+        assert_eq!(plan.workers.len(), 1);
+        assert_eq!(plan.workers[0].id, "target");
+        assert_eq!(plan.specs.len(), DEFAULT_WAVES);
+        let missing = plan_load_jobs(&workers, Some("missing"), |_| None).unwrap();
+        assert_eq!(missing.diagnostic_targets, 0);
+        assert!(missing.specs.is_empty());
+
+        let reserved = || status_worker("target", "pinned_only", "closed");
+        let mut critical = reserved();
+        critical.pressure_state = Some("critical".into());
+        let mut no_slots = reserved();
+        no_slots.total_slots = 0;
+        let mut bypass = reserved();
+        bypass.bypass = Some(BypassRecord::new(
+            "target",
+            "host",
+            "u",
+            BypassFailureClass::Ssh,
+            1,
+        ));
+        let mut disabled = reserved();
+        disabled.admin_disable = Some(AdminDisableRecord {
+            worker_id: "target".into(),
+            reason: None,
+            disabled_unix_ms: 1,
+            expires_unix_ms: None,
+        });
+        for worker in [
+            critical,
+            no_slots,
+            bypass,
+            disabled,
+            status_worker("target", "pinned_only", "open"),
+            status_worker("target", "draining", "closed"),
+            status_worker("target", "drained", "closed"),
+            status_worker("target", "disabled", "closed"),
+            status_worker("target", "unreachable", "closed"),
+        ] {
+            let plan = plan_load_jobs(&[worker], Some("target"), |_| None).unwrap();
+            assert_eq!(plan.diagnostic_targets, 0);
+            assert!(plan.specs.is_empty());
+        }
+    }
+
     #[test]
     fn unsupported_execution_contract_refuses_the_complete_plan() {
         let error = require_load_execution_contract().unwrap_err();
@@ -1468,11 +1590,12 @@ mod tests {
 
     #[tokio::test]
     async fn daemon_receipts_qualify_load_run_and_evaluate_all_five_invariants() {
-        let workers = vec![
+        let workers = [
             status_worker("w1", "healthy", "closed"),
             status_worker("w2", "healthy", "closed"),
             status_worker("w-disabled", "disabled", "closed"),
         ];
+        let workers = storm_workers_from_status(&workers, None);
         let specs = vec![
             spec("rchw-1"),
             spec("rchw-2"),
@@ -1602,7 +1725,7 @@ mod tests {
     async fn serial_probes_share_one_observation_window_across_waves() {
         let mut worker = status_worker("w1", "healthy", "closed");
         worker.total_slots = 1;
-        let workers = [worker];
+        let workers = storm_workers_from_status(&[worker], None);
         let specs = [spec("rchw-1"), spec("rchw-2"), spec("rchw-3")];
         let mut outcomes = execute_load_canary_swarm_with(&specs, 30, 1, |command| async move {
             let (id, _) = command
@@ -1649,7 +1772,7 @@ mod tests {
 
     #[test]
     fn scheduler_probe_rejects_missing_live_evidence_and_preserves_admitted_failures() {
-        let workers = vec![status_worker("w1", "healthy", "closed")];
+        let workers = storm_workers_from_status(&[status_worker("w1", "healthy", "closed")], None);
         let specs = [spec("rchw-probe")];
         let evaluate = |wire: &serde_json::Value| {
             let outcome = decode_load_canary_receipt(&specs[0], &wire.to_string()).unwrap();
@@ -1722,10 +1845,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_or_duplicate_receipt_keeps_load_run_unqualified() {
-        let workers = vec![
+        let workers = [
             status_worker("w1", "healthy", "closed"),
             status_worker("w2", "healthy", "closed"),
         ];
+        let workers = storm_workers_from_status(&workers, None);
         let specs = vec![spec("rchw-ok"), spec("rchw-missing")];
 
         // Planted negative 1: one job lacks a receipt (e.g. legacy 404 / transport drop).
@@ -1793,10 +1917,11 @@ mod tests {
 
     #[test]
     fn ineligible_worker_receipt_fails_storm_control_invariant() {
-        let workers = vec![
+        let workers = [
             status_worker("w1", "healthy", "closed"),
             status_worker("w-disabled", "disabled", "closed"),
         ];
+        let workers = storm_workers_from_status(&workers, None);
         let specs = vec![spec("rchw-bad-worker")];
         let receipt = LoadCanaryReceipt {
             submission_id: "rchw-bad-worker".to_string(),
@@ -1834,16 +1959,20 @@ mod tests {
         let mut critical_worker = status_worker("w-crit", "healthy", "closed");
         critical_worker.total_slots = 0;
         critical_worker.pressure_state = Some("critical".to_string());
-        let workers = vec![
+        let workers = [
             status_worker("w-healthy", "healthy", "closed"),
             status_worker("w-draining", "draining", "closed"),
             critical_worker,
         ];
-        assert!(worker_is_diagnostic_target(&workers[0]));
-        assert!(!worker_is_diagnostic_target(&workers[1]));
-        assert!(!worker_is_diagnostic_target(&workers[2]));
-
-        let storm_workers = storm_workers_from_status(&workers);
+        let plan = plan_load_jobs(&workers, None, |_| None).unwrap();
+        assert_eq!(plan.diagnostic_targets, 1);
+        assert_eq!(plan.specs.len(), DEFAULT_WAVES);
+        assert!(
+            plan.specs
+                .iter()
+                .all(|job| job.requested_worker == "w-healthy")
+        );
+        let storm_workers = plan.workers;
         assert_eq!(storm_workers[0].eligibility, WorkerEligibility::Healthy);
         assert_eq!(
             storm_workers[1].eligibility,

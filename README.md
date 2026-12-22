@@ -848,6 +848,13 @@ retry has only one candidate left. The usual health, slot and disk checks
 still apply. Use an up-to-date `rch` client for measurements. Older clients
 can send the same pin twice, which the daemon treats as a list.
 
+Use `rch self-test --load --worker <id> --dry-run --json` to check the plan.
+A worker reserved with `--allow-pinned` counts as one diagnostic target when
+you name it. A full drain leaves zero targets for that pin. Omit `--dry-run`
+to probe scheduling and slot release with `rustc --version`. A pinned run
+cannot measure how the scheduler distributes work across the fleet. Use
+`rch self-test --load --all` for that check. It skips reserved workers.
+
 `rch status --workers` shows `pinned only` (`pinned_only` in JSON).
 The restriction survives daemon restarts. Run `rch workers enable <id>`
 to restore automatic placement. Clear all pinned-only drains before
