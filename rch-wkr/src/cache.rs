@@ -141,6 +141,8 @@ mod discovery {
     struct Found {
         candidates: Vec<u8>,
         directories: usize,
+        skipped: usize,
+        first_skipped: Option<PathBuf>,
     }
 
     /// Held while a reader works. Its end wakes the others, also after a
@@ -190,6 +192,8 @@ mod discovery {
             for part in found {
                 all.candidates.extend(part.candidates);
                 all.directories += part.directories;
+                all.skipped += part.skipped;
+                all.first_skipped = all.first_skipped.or(part.first_skipped);
             }
             ensure!(
                 all.candidates.len() < MAX_OUTPUT_BYTES,
@@ -285,10 +289,15 @@ mod discovery {
                 return Ok(false);
             }
             let bytes = path.as_os_str().as_bytes();
-            ensure!(
-                !bytes.contains(&b'\n') && !bytes.contains(&b'\r'),
-                "invalid discovery path"
-            );
+            // Candidates are listed one per line, so a line break in this
+            // path could forge another one. It is left out, and only a listed
+            // directory is ever removed. Ending the walk instead turned all
+            // cleanup of a worker off for one such directory (bd-ym68w).
+            if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+                found.skipped += 1;
+                found.first_skipped.get_or_insert_with(|| path.to_owned());
+                return Ok(true);
+            }
             ensure!(
                 found.candidates.len() + bytes.len() < MAX_OUTPUT_BYTES,
                 "discovery output too large"
@@ -384,6 +393,9 @@ mod discovery {
         walk.queue().roots = records.split('\n').map(Path::new).collect();
         let found = walk.run()?;
         report(&walk.roots, &found.candidates, output)?;
+        if let Some(first) = &found.first_skipped {
+            eprintln!("RCH_GC_SKIPPED_PATH {} first={first:?}", found.skipped);
+        }
         Ok(found.directories)
     }
 
@@ -561,21 +573,67 @@ mod discovery {
             }
         }
 
+        /// One such directory, left by a test, stopped every sweep of hz4.
+        #[test]
+        fn a_line_break_in_one_path_leaves_only_that_directory_out() {
+            let fixture = tempfile::tempdir().unwrap();
+            // Workers scan the TMPDIR of an offloaded test, and those before
+            // this fix stop at such a name. Keep it below their walk's reach.
+            let base = (0..super::super::inventory::BASE_DEPTH)
+                .fold(fixture.path().canonicalize().unwrap(), |parent, _| {
+                    parent.join("d")
+                });
+            let listed = base.join("a/.rch-target-w-job-1");
+            let left_out = [
+                base.join("a/.rch-target-w-job-\n"),
+                base.join("b\r/.rch-target-w-job-2"),
+                // Its second line reads as an absolute path outside the root.
+                base.join("c\n/projects/other/.rch-target-w-job-3"),
+            ];
+            for dir in left_out.iter().chain([&listed]) {
+                fs::create_dir_all(dir).unwrap();
+            }
+            let args = ["1", ".rch-target-*-job-*"].map(OsString::from);
+            let input = format!("{}\n", base.display());
+            let mut output = Vec::new();
+            run(&args, input.as_bytes(), &mut output).unwrap();
+            assert_eq!(output, format!("{}\n", listed.display()).as_bytes());
+
+            let walk = Walk {
+                roots: HashMap::from([(base.as_os_str(), open_root(&base).unwrap().1)]),
+                patterns: vec![pattern(&args[1]).unwrap()],
+                queue: Mutex::default(),
+                changed: Condvar::new(),
+            };
+            walk.queue().roots.push(&base);
+            let found = walk.run().unwrap();
+            assert_eq!(found.skipped, left_out.len());
+            assert!(left_out.contains(&found.first_skipped.unwrap()));
+        }
+
         #[test]
         fn one_failed_reader_ends_the_walk_for_all() {
             let base = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
             for index in 0..64 {
                 fs::create_dir_all(base.join(format!("dir-{index}/a/b"))).unwrap();
             }
-            // Not a path the line protocol can carry.
-            fs::create_dir(base.join("dir-7/a/.rch-target-w-job-\n")).unwrap();
-            let args = ["1", ".rch-target-*-job-*"].map(OsString::from);
-            let input = format!("{}\n", base.display());
-            let mut output = Vec::new();
-            let error = run(&args, input.as_bytes(), &mut output).unwrap_err();
-            let error = format!("{error:#}");
-            assert!(error.contains("invalid discovery path"), "{error}");
-            assert!(output.is_empty());
+            let replaced = base.join("dir-7/a");
+            let mut roots = HashMap::new();
+            for root in [&base, &replaced] {
+                roots.insert(root.as_os_str(), open_root(root).unwrap().1);
+            }
+            // Another directory than the one that was recorded.
+            roots.get_mut(replaced.as_os_str()).unwrap().1 += 1;
+            let glob = OsString::from(".rch-target-*-job-*");
+            let walk = Walk {
+                roots,
+                patterns: vec![pattern(&glob).unwrap()],
+                queue: Mutex::default(),
+                changed: Condvar::new(),
+            };
+            walk.queue().roots = vec![base.as_path(), replaced.as_path()];
+            let error = walk.run().map(|found| found.directories).unwrap_err();
+            assert!(format!("{error:#}").contains("root changed"), "{error:#}");
 
             // A reader that panics while another one waits for its work.
             let walk = Walk {

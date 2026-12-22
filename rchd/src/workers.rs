@@ -2150,6 +2150,15 @@ impl WorkerState {
         self.disk_slot_policy.cold_test_admission_free_gib()
     }
 
+    /// Free GiB at which this worker admits one more unmeasured `cargo test`
+    /// beside the builds in its ledger. `None` without a current probe.
+    pub(crate) async fn cold_test_room_gib(&self) -> Option<u64> {
+        let sample = self.disk_capacity_observation().await?;
+        let id = self.config.read().await.id.clone();
+        sample.current_free_gib(id.as_str())?;
+        Some(self.disk_slot_policy.cold_test_room_gib(&sample))
+    }
+
     /// Continuous disk-headroom credit using the same floor as slot admission.
     pub async fn disk_headroom(&self) -> f64 {
         let assessment = self.pressure_assessment.read().await;
