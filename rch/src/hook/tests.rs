@@ -18926,7 +18926,7 @@ fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay
     let worker = WorkerId::new("selected");
     let ledger = IncidentLedger::with_path(dir.path().join("incidents.jsonl"));
     // A pending selection has no admitted worker or build identity.
-    assert!(unconfirmed_attempt_incident(&writer, "demo", None, false, 1).is_none());
+    assert!(unconfirmed_attempt_incident(&writer, "demo", "execute", None, false, 1).is_none());
     writer.admit(30156269612433519, &worker).unwrap();
     let before = std::fs::read(&writer.path).unwrap();
     for (report, phase) in [
@@ -18967,7 +18967,9 @@ fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay
             RemotePipelineFailurePolicy::FailClosedNoLocalFallback
         );
         let event =
-            unconfirmed_attempt_incident(&writer, "demo", Some(&error), false, 123).unwrap();
+            unconfirmed_attempt_incident(&writer, "demo", "execute", Some(&error), false, 123)
+                .unwrap();
+        assert_eq!(event.details["phase"], "execute");
         assert_eq!(event.reason_code, IncidentReasonCode::QueueAmbiguity);
         assert_eq!(event.event_type, IncidentEventType::WorkerLifecycle);
         assert_eq!(event.selected_mode, SelectedMode::Remote);
@@ -18984,11 +18986,11 @@ fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay
         assert!(!event.details.contains_key("exit_code"));
         ledger.append(&event).unwrap();
     }
-    let lost = unconfirmed_attempt_incident(&writer, "demo", None, false, 124).unwrap();
+    let lost = unconfirmed_attempt_incident(&writer, "demo", "execute", None, false, 124).unwrap();
     assert_eq!(lost.details["reason"], "daemon_release_unconfirmed");
     assert!(!lost.details.contains_key("reported_refusal"));
     ledger.append(&lost).unwrap();
-    assert!(unconfirmed_attempt_incident(&writer, "demo", None, true, 125).is_none());
+    assert!(unconfirmed_attempt_incident(&writer, "demo", "execute", None, true, 125).is_none());
     let read = IncidentLedger::with_path(ledger.path()).read_all();
     assert_eq!(read.len(), 4);
     assert_eq!(read[3], lost);
