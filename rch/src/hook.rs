@@ -1890,13 +1890,15 @@ struct PrelaunchDiskRefusal {
     allow_queue_on_busy: bool,
 }
 
-/// The worker refused this project's source before granting it, so nothing ran
-/// there. The placement was wrong, not the build, and a fleet that is busy at
-/// that instant must not turn it into a lost build (bd-1tash).
+/// The worker refused this project's source before granting it, or its CPU slots
+/// were taken by builds this daemon cannot see, so nothing ran there. The
+/// placement was wrong, not the build, and a fleet that is busy at that instant
+/// must not turn it into a lost build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
-    /// before the build. A lock timeout still spends a retry attempt.
+    /// before the build. A lock timeout or a full worker still spends a retry
+    /// attempt.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
 }
@@ -1907,10 +1909,18 @@ impl PlacementRefusal {
             return None;
         }
         let live_checkout = crate::transfer::sync_refused_by_live_checkout(error);
-        (live_checkout || crate::transfer::source_authority_busy(error)).then_some(Self {
-            preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
-            allow_queue_on_busy,
-        })
+        // Only a measured shortage. A worker that could not read its own load
+        // is faulty, and waiting for others would hide that.
+        let cpu_busy = error
+            .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+            .is_some_and(|refusal| !refusal.started && refusal.reason == "capacity_busy");
+        (live_checkout || cpu_busy || crate::transfer::source_authority_busy(error)).then_some(
+            Self {
+                preserve_attempt: live_checkout
+                    || error.is::<crate::transfer::SourcePairOccupied>(),
+                allow_queue_on_busy,
+            },
+        )
     }
 }
 
@@ -1927,7 +1937,8 @@ struct RetryableRemoteFault {
     /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
     /// refusal (`started == false && growth_bytes == 0`).
     disk_refusal: Option<PrelaunchDiskRefusal>,
-    /// Present when the worker refused the source before any grant.
+    /// Present when the worker refused the source before any grant, or had no
+    /// CPU slots left for the build.
     placement_refusal: Option<PlacementRefusal>,
 }
 
@@ -1943,6 +1954,29 @@ impl RetryableRemoteFault {
             on_exhaust,
             disk_refusal: None,
             placement_refusal: None,
+        }
+    }
+
+    /// The worker refused CPU admission before the build started.
+    fn cpu_refusal(
+        error: &anyhow::Error,
+        reason: &str,
+        failed_worker: WorkerId,
+        exit_code: i32,
+        allow_queue_on_busy: bool,
+    ) -> Self {
+        let summary = remote_pipeline_failure_summary(&failed_worker, error);
+        Self {
+            placement_refusal: PlacementRefusal::from_error(error, allow_queue_on_busy),
+            ..Self::new(
+                format!("worker CPU admission refused: {reason}"),
+                failed_worker,
+                RemoteFaultExhaustAction::ExitWithCode {
+                    code: exit_code,
+                    summary,
+                    error_code: None,
+                },
+            )
         }
     }
 
@@ -7309,14 +7343,12 @@ pub async fn run_exec(
                     // and source ownership. The shared retry path below also
                     // requires acknowledged daemon release, excludes this
                     // worker, and consumes the ordinary bounded retry budget.
-                    RetryableRemoteFault::new(
-                        format!("worker CPU admission refused: {}", failure.reason),
+                    RetryableRemoteFault::cpu_refusal(
+                        &e,
+                        &failure.reason,
                         worker.id.clone(),
-                        RemoteFaultExhaustAction::ExitWithCode {
-                            code: release_exit_code,
-                            summary: remote_pipeline_failure_summary(&worker.id, &e),
-                            error_code: None,
-                        },
+                        release_exit_code,
+                        wait_for_worker,
                     )
                 } else if let Some(failure) =
                     e.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
