@@ -86,7 +86,8 @@ struct LoadOutcome {
     reported_remote_time_ms: Option<u64>,
     reported_local_hash: Option<String>,
     reported_remote_hash: Option<String>,
-    /// Includes client-side semaphore waiting; it is NOT scheduler queue time.
+    /// Time from swarm start through this reply, including client concurrency
+    /// waits. Scheduler queue time is reported separately by the daemon.
     client_elapsed_ms: Option<u64>,
     /// Daemon-attested scheduler admission fields (populated ONLY from a
     /// validated `LoadCanaryReceipt`, never fabricated from legacy history).
@@ -529,6 +530,9 @@ where
 {
     let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
     let mut tasks = Vec::with_capacity(specs.len());
+    // Use one monotonic origin even if earlier tasks finish before later
+    // tasks are spawned. The last response bounds the whole observation.
+    let started = tokio::time::Instant::now();
     for spec in specs {
         let owned_spec = spec.clone();
         let semaphore = semaphore.clone();
@@ -536,7 +540,6 @@ where
         let task_attempted = attempted.clone();
         let request = request.clone();
         let handle = tokio::spawn(async move {
-            let started = std::time::Instant::now();
             let permit = semaphore.acquire_owned().await;
             let Ok(_permit) = permit else {
                 return LoadOutcome::unobserved(
@@ -752,6 +755,9 @@ fn evaluate_load_qualification(
         .collect();
     let mut cfg = StormConfig::new(run_id, LOAD_BEAD_ID);
     cfg.queue_timeout_ms = timeout_secs.saturating_mul(1000);
+    cfg.live_observation_ms = outcomes.iter().try_fold(0_u64, |latest, outcome| {
+        Some(latest.max(outcome.client_elapsed_ms?))
+    });
 
     let storm_run = build_live_storm_run(&cfg, &storm_workers, &live_outcomes);
     let invariants = check_all_invariants(
@@ -893,6 +899,7 @@ pub(super) async fn run_load_storm(
     daemon_reachable: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
+    let timeout = rch_common::storm_control::load_probe_timeout_secs(timeout);
     let worker_result: Result<Vec<WorkerStatusFromApi>> = async {
         let response = send_daemon_command("GET /status\n").await?;
         let json = extract_json_body(&response).context("Missing daemon status body")?;
@@ -1535,6 +1542,109 @@ mod tests {
         let summary = load_summary(&outcomes, qualification.storm_run.as_ref());
         assert_eq!(summary["remote_successes"], 4);
         assert_eq!(summary["local_fallbacks"], 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn load_canary_preserves_delayed_socket_refusal_and_queue_wait() -> Result<()> {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = rch_common::testing::short_socket_dir();
+        let path = dir.path().join("load.sock");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let specs = [spec("rchw-1")];
+        let client = execute_load_canary_swarm_with(&specs, 30, 1, move |command| {
+            let path = path.clone();
+            async move { crate::commands::send_daemon_command_to_socket(&path, &command).await }
+        });
+        let server = async {
+            let (mut peer, _) =
+                tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+            let mut received = String::new();
+            peer.read_to_string(&mut received).await?;
+            assert_eq!(
+                received,
+                "POST /self-test/load-canary?submission_id=rchw-1&timeout=30&slots=1\n"
+            );
+            // Advance past the status-query deadline only after the actual
+            // socket request has been half-closed and the reader is waiting.
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(11)).await;
+            tokio::time::resume();
+            let receipt = serde_json::json!({
+                "submission_id": "rchw-1", "disposition": "proof_refused",
+                "admitted_slots": 0, "queued": true, "queue_depth": 1,
+                "queue_wait_ms": 11000, "runtime_ms": 0, "canary_verified": false,
+                "reason": "queue_timeout"
+            });
+            let reply = format!("HTTP/1.1 200 OK\r\n\r\n{receipt}\n");
+            peer.write_all(reply.as_bytes()).await?;
+            peer.shutdown().await?;
+            Result::<()>::Ok(())
+        };
+        let (outcomes, delivered) = tokio::join!(client, server);
+        delivered?;
+        assert_eq!(outcomes.len(), 1);
+        let outcome = &outcomes[0];
+        assert_eq!(outcome.state, LoadState::Refused);
+        assert_eq!(outcome.reason_code, "queue_timeout");
+        assert_eq!(outcome.queue_wait_ms, Some(11_000));
+        let summary = load_summary(&outcomes, None);
+        assert_eq!(summary["total_jobs"], 1);
+        assert_eq!(summary["proof_refusals"], 1);
+        assert_eq!(summary["unknown"], 0);
+        assert_eq!(summary["local_fallbacks"], 0);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serial_probes_share_one_observation_window_across_waves() {
+        let mut worker = status_worker("w1", "healthy", "closed");
+        worker.total_slots = 1;
+        let workers = [worker];
+        let specs = [spec("rchw-1"), spec("rchw-2"), spec("rchw-3")];
+        let mut outcomes = execute_load_canary_swarm_with(&specs, 30, 1, |command| async move {
+            let (id, _) = command
+                .strip_prefix("POST /self-test/load-canary?submission_id=rchw-")
+                .unwrap()
+                .split_once('&')
+                .unwrap();
+            // Each reply covers 500ms of work plus 100ms outside the slot.
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            Ok(format!(
+                "HTTP/1.1 200 OK\r\n\r\n{}",
+                serde_json::json!({
+                    "submission_id": format!("rchw-{id}"),
+                    "disposition": "remote",
+                    "selected_worker": "w1",
+                    "remote_job_id": id.parse::<u64>().unwrap(),
+                    "admitted_slots": 1,
+                    "queued": false,
+                    "queue_depth": 0,
+                    "queue_wait_ms": 0,
+                    "runtime_ms": 500,
+                    "canary_verified": true,
+                    "probe_v1": live_probe(),
+                    "reason": "admitted_and_verified",
+                })
+            ))
+        })
+        .await;
+        let qualification = evaluate_load_qualification("serial", &workers, &specs, &outcomes, 30);
+        assert!(qualification.passed, "{outcomes:?}");
+        let summary = qualification.storm_run.unwrap().summary;
+        assert_eq!(summary.p95_queue_wait_ms, 0);
+        assert_eq!(summary.p95_end_to_end_ms, 500);
+        let utilization = summary.per_worker_slot_utilization["w1"];
+        assert!((0.83..0.84).contains(&utilization), "{utilization}");
+
+        // A partial set of timestamps cannot establish the denominator.
+        outcomes[0].client_elapsed_ms = None;
+        let run = evaluate_load_qualification("partial", &workers, &specs, &outcomes, 30)
+            .storm_run
+            .unwrap();
+        assert!(run.summary.per_worker_slot_utilization.is_empty());
     }
 
     #[test]

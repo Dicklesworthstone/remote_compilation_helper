@@ -2046,7 +2046,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut submission_id: Option<String> = None;
         let mut worker_id: Option<String> = None;
         let mut slots: u32 = 1;
-        let mut timeout_secs: u64 = 60;
+        let timeout_secs = rch_common::storm_control::load_probe_query_timeout_secs(query);
 
         for param in query.split('&') {
             if param.is_empty() {
@@ -2071,11 +2071,6 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                 "slots" => {
                     if let Ok(parsed) = value.parse::<u32>() {
                         slots = parsed.clamp(1, 8);
-                    }
-                }
-                "timeout" => {
-                    if let Ok(parsed) = value.parse::<u64>() {
-                        timeout_secs = parsed.clamp(1, 600);
                     }
                 }
                 _ => {}
@@ -8334,7 +8329,7 @@ async fn handle_self_test_load_canary(
 ) -> Result<rch_common::storm_control::LoadCanaryReceipt> {
     use rch_common::storm_control::{LOAD_PROBE_COMMAND, LiveDisposition, LoadCanaryReceipt};
 
-    let timeout_secs = request.timeout_secs.clamp(1, 600);
+    let timeout_secs = rch_common::storm_control::load_probe_timeout_secs(request.timeout_secs);
     let slots = request.slots.clamp(1, 8);
     let selection_request = SelectionRequest {
         project: format!("rch-load-canary-{}", request.submission_id),
@@ -8428,7 +8423,18 @@ async fn handle_self_test_load_canary(
         .ok_or_else(|| anyhow!("load probe {build_id} has no recorded slot grant"))?;
     let exec_started = Instant::now();
     let exec_timeout = Duration::from_secs(timeout_secs);
-    let exec_result = execute_load_canary_on_worker(ctx, &selected.id, exec_timeout).await;
+    // Include connection setup even without an SSH pool. A timeout is a
+    // failed probe and must still pass through the normal release below.
+    let exec_result = tokio::time::timeout(
+        exec_timeout,
+        execute_load_canary_on_worker(ctx, &selected.id, exec_timeout),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(anyhow!(
+            "load probe {build_id} timed out after {timeout_secs}s"
+        ))
+    });
     let runtime_ms = u64::try_from(exec_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let exit_code = if exec_result.is_ok() { 0 } else { 1 };
 
@@ -25670,6 +25676,18 @@ mod tests {
         }
         assert!(parse_request("GET /self-test/load-canary?submission_id=rchw-1").is_err());
         assert!(parse_request("POST /self-test/load-canary?slots=1").is_err());
+        for (query, expected) in [
+            ("", 60),
+            ("&timeout=0", 1),
+            ("&timeout=30&timeout=bad", 30),
+            ("&timeout=30&timeout=601", 600),
+        ] {
+            let request = format!("POST /self-test/load-canary?submission_id=rchw-1{query}");
+            let ApiRequest::SelfTestLoadCanary(parsed) = parse_request(&request).unwrap() else {
+                panic!("expected load canary for {request}");
+            };
+            assert_eq!(parsed.timeout_secs, expected, "{request}");
+        }
     }
 
     #[test]

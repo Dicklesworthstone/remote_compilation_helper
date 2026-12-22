@@ -301,6 +301,15 @@ Older daemons that omit `probe_v1` leave the run unqualified. Inspect individual
 outcomes for grants, queue waits and release failures. Queue contention is
 reported only if a probe actually queued.
 
+For load probes, `--timeout` is bounded to 1–600 seconds. The daemon can use
+that budget once for queue admission and again for execution. The client
+allows another 60 seconds for scheduling, release and reply delivery.
+Each `client_elapsed_ms` measures time from the start of the swarm through
+that reply, including waits for the client concurrency limit. Slot utilization
+divides each worker's admitted slot-milliseconds of execution by its slot
+count times the full observation window (the largest `client_elapsed_ms`).
+Without a complete, positive window the report omits utilization values.
+
 The probe builds no source and returns no artifact. It cannot establish release
 readiness, source identity or correct artifact delivery. The retained trace
 leaves `artifact_verified_for_admitted_job` null.

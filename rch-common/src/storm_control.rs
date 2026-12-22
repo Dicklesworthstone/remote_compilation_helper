@@ -191,6 +191,24 @@ pub const LOAD_REPORT_SCHEMA_VERSION: u32 = 3;
 /// Scope of the live scheduler report and its retained trace.
 pub const LOAD_SCOPE: &str = "scheduler_rustc_version_probe";
 
+/// Queue admission and remote execution each get this bounded budget.
+#[must_use]
+pub fn load_probe_timeout_secs(requested: u64) -> u64 {
+    requested.clamp(1, 600)
+}
+
+/// Keep the socket reader and daemon on the same budget, even for an
+/// omitted timeout or repeated parameters. The last valid value wins.
+#[must_use]
+pub fn load_probe_query_timeout_secs(query: &str) -> u64 {
+    let requested = query
+        .split('&')
+        .rev()
+        .find_map(|param| param.strip_prefix("timeout=")?.parse().ok())
+        .unwrap_or(60);
+    load_probe_timeout_secs(requested)
+}
+
 /// The kind of command (only affects the `command_fingerprint`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -288,6 +306,9 @@ pub struct StormConfig {
     pub fairness_window: usize,
     /// Delay before a `cancel_when_queued` job is cancelled, once queued.
     pub cancel_delay_ms: u64,
+    /// Time from the start of live dispatch through the last observed reply.
+    /// The simulator computes its own elapsed time.
+    pub live_observation_ms: Option<u64>,
 }
 
 impl StormConfig {
@@ -301,6 +322,7 @@ impl StormConfig {
             queue_timeout_ms: 30_000,
             fairness_window: 16,
             cancel_delay_ms: 5,
+            live_observation_ms: None,
         }
     }
 }
@@ -326,6 +348,7 @@ pub struct StormSummary {
     /// 95th-percentile end-to-end time, milliseconds.
     pub p95_end_to_end_ms: u64,
     /// Per-worker slot utilization fraction over the run's makespan, by id.
+    /// Empty when no positive observation window was measured.
     pub per_worker_slot_utilization: BTreeMap<String, f64>,
 }
 
@@ -1371,7 +1394,9 @@ impl LiveJobOutcome {
 ///
 /// `workers` is the live fleet description (ids, slots, eligibility) so the
 /// fairness and ineligible-selection invariants — and per-worker slot
-/// utilization — can be computed against the real fleet shape.
+/// utilization — can be computed against the real fleet shape. Utilization
+/// requires [`StormConfig::live_observation_ms`] because an individual job's
+/// duration cannot tell us whether the jobs ran concurrently or in waves.
 #[must_use]
 pub fn build_live_storm_run(
     cfg: &StormConfig,
@@ -1529,13 +1554,17 @@ pub fn build_live_storm_run(
             }
         }
     }
-    let summary = summarize_live(workers, outcomes);
+    let summary = summarize_live(workers, outcomes, cfg.live_observation_ms);
     StormRun { events, summary }
 }
 
 /// Compute the [`StormSummary`] for a live run, mirroring the simulator's
 /// `Sim::finish` accounting.
-fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> StormSummary {
+fn summarize_live(
+    workers: &[StormWorker],
+    outcomes: &[LiveJobOutcome],
+    observation_ms: Option<u64>,
+) -> StormSummary {
     let mut remote_successes = 0u32;
     let mut local_fallbacks = 0u32;
     let mut proof_refusals = 0u32;
@@ -1544,7 +1573,6 @@ fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> Storm
     let mut queue_waits = Vec::with_capacity(outcomes.len());
     let mut end_to_ends = Vec::with_capacity(outcomes.len());
     let mut busy_slot_ms: BTreeMap<&str, u128> = BTreeMap::new();
-    let mut makespan = 0u64;
 
     for o in outcomes {
         queue_waits.push(o.queue_wait_ms);
@@ -1556,7 +1584,6 @@ fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> Storm
             LiveDisposition::Remote => {
                 remote_successes += 1;
                 end_to_ends.push(end_to_end);
-                makespan = makespan.max(end_to_end);
                 if let Some(w) = o.selected_worker.as_deref() {
                     *busy_slot_ms.entry(w).or_default() +=
                         u128::from(o.slots) * u128::from(o.runtime_ms);
@@ -1565,13 +1592,11 @@ fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> Storm
             LiveDisposition::LocalFallback => {
                 local_fallbacks += 1;
                 end_to_ends.push(end_to_end);
-                makespan = makespan.max(end_to_end);
             }
             LiveDisposition::QueueTimeoutFallback => {
                 local_fallbacks += 1;
                 queue_timeouts += 1;
                 end_to_ends.push(end_to_end);
-                makespan = makespan.max(end_to_end);
             }
             LiveDisposition::ProofRefused => {
                 proof_refusals += 1;
@@ -1584,18 +1609,19 @@ fn summarize_live(workers: &[StormWorker], outcomes: &[LiveJobOutcome]) -> Storm
         }
     }
 
-    let makespan = makespan.max(1);
     let mut per_worker_slot_utilization = BTreeMap::new();
-    for w in workers {
-        let capacity = u128::from(w.total_slots) * u128::from(makespan);
-        let busy = busy_slot_ms.get(w.id.as_str()).copied().unwrap_or(0);
-        #[allow(clippy::cast_precision_loss)]
-        let util = if capacity == 0 {
-            0.0
-        } else {
-            busy as f64 / capacity as f64
-        };
-        per_worker_slot_utilization.insert(w.id.clone(), util);
+    if let Some(makespan) = observation_ms.filter(|&ms| ms > 0) {
+        for w in workers {
+            let capacity = u128::from(w.total_slots) * u128::from(makespan);
+            let busy = busy_slot_ms.get(w.id.as_str()).copied().unwrap_or(0);
+            #[allow(clippy::cast_precision_loss)]
+            let util = if capacity == 0 {
+                0.0
+            } else {
+                busy as f64 / capacity as f64
+            };
+            per_worker_slot_utilization.insert(w.id.clone(), util);
+        }
     }
 
     StormSummary {
@@ -2224,13 +2250,15 @@ mod tests {
     #[test]
     fn live_healthy_run_upholds_all_invariants() {
         let workers = healthy_fleet();
+        let mut config = cfg();
+        config.live_observation_ms = Some(1500);
         let outcomes: Vec<LiveJobOutcome> = (0..30)
             .map(|i| {
                 let w = &workers[i % workers.len()].id;
                 LiveJobOutcome::remote(format!("rchw-{i:04}"), w.clone(), (i + 1) as u64, 1, 500)
             })
             .collect();
-        let run = build_live_storm_run(&cfg(), &workers, &outcomes);
+        let run = build_live_storm_run(&config, &workers, &outcomes);
         let reports = check_all_invariants(&run, &workers, 1.5, 0.25);
         for r in &reports {
             assert!(r.passed, "invariant {} failed: {:?}", r.name, r.violations);
@@ -2245,6 +2273,22 @@ mod tests {
                 "worker {} starved",
                 w.id
             );
+            // Ten 500ms jobs, four slots and three 500ms waves.
+            let utilization = run.summary.per_worker_slot_utilization[&w.id];
+            assert!((utilization - 5.0 / 6.0).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn live_slot_utilization_needs_a_measured_window() {
+        let workers = [StormWorker::healthy("w1", 1, 100.0)];
+        let outcomes = [LiveJobOutcome::remote("rchw-1", "w1", 1, 1, 500)];
+        let mut config = cfg();
+        for window in [None, Some(0)] {
+            config.live_observation_ms = window;
+            let run = build_live_storm_run(&config, &workers, &outcomes);
+            assert_eq!(run.summary.remote_successes, 1);
+            assert!(run.summary.per_worker_slot_utilization.is_empty());
         }
     }
 
