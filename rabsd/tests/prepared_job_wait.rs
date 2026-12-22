@@ -345,6 +345,32 @@ impl Fixture {
             self.saved_record
         );
     }
+    /// The daemon looks once through the deliveries of an uncertain job, before
+    /// or after a client gets its answer. Wait for that one attempt and require
+    /// that it changed nothing else in the job's record.
+    fn assert_only_tried_local_recovery(&self) {
+        let path = self.state.join(format!("prepared-operations/{ID}.json"));
+        let mut expected: Value = serde_json::from_slice(&self.saved_record).unwrap();
+        expected["attempt"] = json!(2);
+        expected["recovery_origin_attempt"] = json!(1);
+        expected["mode"] = json!("local_recovery");
+        expected["detail"] = json!(
+            "automatic local recovery: no complete receipt in owned local deliveries; \
+             explicit recovery required; explicit recovery required"
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if record == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < until,
+                "not the record of one local recovery attempt: {record}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]
@@ -518,7 +544,11 @@ fn actual_daemon_wait_never_reexecutes_uncertainty_or_reads_a_pre_start_cancelle
         }
         assert!(!fixture.delivery.exists());
         assert!(!fixture.root.join("installed").exists());
-        fixture.assert_unchanged();
+        if cancelled {
+            fixture.assert_unchanged();
+        } else {
+            fixture.assert_only_tried_local_recovery();
+        }
         assert!(
             !String::from_utf8_lossy(&read_log(&daemon.stderr)).contains("worker-exec-listening")
         );
