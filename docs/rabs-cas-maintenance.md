@@ -182,6 +182,12 @@ payload files under `blobs/`, excluding SQLite files, locks and operator records
 The command does not remove payload files. Successful metadata repairs, worker
 incarnation release and the offline maintenance receipt commit together.
 
+A published result whose output is lost this way is no longer served. The next
+build that needs it runs the compiler and stores the file again. Up to version
+2.1.49 every such build compiled the unit again without storing it; one build
+with a newer daemon ends that. A copy under quarantine isn't replaced: it
+needs the recovery flow below.
+
 ## Follow a compiler request to its action and artifacts
 
 Authenticated compiler requests expose an `operation_id` in their daemon replies
