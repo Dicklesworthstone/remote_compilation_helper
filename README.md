@@ -3260,8 +3260,10 @@ on compiler commands. A supervisor can report the signal it observed, and
 Cargo can report an illegal instruction in a compiler or build script.
 Commands that can run user code, such as `cargo run` and `cargo test`
 without `--no-run`, keep their result even if the program prints a matching
-diagnostic. An SSH status of 255 or a missing status leaves completion
-unconfirmed and the original job available for recovery.
+diagnostic. SSH reports its own errors as 255, so RCH accepts 255 as the
+program's exit only when the worker's records confirm it. Without that
+confirmation, or without any status, completion stays unconfirmed and the
+original job available for recovery.
 
 For projects with large build outputs, set `compilation.disk_headroom_gib` in
 `.rch/config.toml`. A value of `80` requires 80 GiB of additional space on the

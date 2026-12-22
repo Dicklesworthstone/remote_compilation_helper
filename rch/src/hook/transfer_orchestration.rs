@@ -303,15 +303,16 @@ async fn retry_completion_probe(
 fn confirm_source_pair_execution(
     lock: Option<&mut super::ssh::RemoteSourceAuthorityLock>,
     exit_code: i32,
+    own_255: bool,
 ) -> anyhow::Result<()> {
-    if !(0..255).contains(&exit_code) {
+    if !super::ssh::proves_remote_completion(exit_code, own_255) {
         return Err(anyhow::anyhow!(
             "SSH execution exit {exit_code} does not prove remote completion"
         )
         .context(crate::transfer::RemoteExecutionUnconfirmed));
     }
     if let Some(lock) = lock {
-        lock.ensure_execution_finished(exit_code)
+        lock.ensure_execution_finished(exit_code, own_255)
             .context(crate::transfer::RemoteExecutionUnconfirmed)?;
     }
     Ok(())
@@ -450,6 +451,14 @@ impl DiskUsageCapture {
         !self.conflict && (self.is_missing() || self.exit_code == Some(exit_code))
     }
 
+    /// The supervisor saw its command itself exit 255, with none of its
+    /// processes left. It is the innermost layer, so an outer launcher that
+    /// ends with 255 because it lost track of the build does not count.
+    fn observed_exit_255(&self) -> bool {
+        use rch_common::process_identity::SupervisorWait;
+        self.matches_exit(255) && self.supervisor_wait == Some(SupervisorWait::Exited(255))
+    }
+
     fn learning_measurements(&self) -> (Option<u64>, Option<rch_common::BuildDiskObservation>) {
         if !self.conflict && self.output_complete == Some(true) {
             (self.peak_output_bytes, self.observation)
@@ -465,8 +474,9 @@ pub(super) fn ensure_remote_process_setup_after_completion(
     pipeline: &TransferPipeline,
     result: &rch_common::CommandResult,
     source_pair_lock: Option<&mut super::ssh::RemoteSourceAuthorityLock>,
+    own_255: bool,
 ) -> anyhow::Result<()> {
-    confirm_source_pair_execution(source_pair_lock, result.exit_code)?;
+    confirm_source_pair_execution(source_pair_lock, result.exit_code, own_255)?;
     pipeline.ensure_remote_process_setup(result)
 }
 
@@ -4078,6 +4088,7 @@ async fn execute_remote_compilation_inner(
 
     let stderr_capture_cell = Rc::new(RefCell::new(String::new()));
     let deadline_triggered = Rc::new(Cell::new(false));
+    let launch_unconfirmed = Rc::new(Cell::new(false));
     let disk_failure = Rc::new(RefCell::new(None));
     let disk_guardian = Rc::new(RefCell::new(None));
     let cpu_failure = Rc::new(RefCell::new(None));
@@ -4137,6 +4148,7 @@ async fn execute_remote_compilation_inner(
     let ui_state_stderr = Rc::clone(&ui_state);
     let stderr_capture_stderr = Rc::clone(&stderr_capture_cell);
     let deadline_triggered_stderr = Rc::clone(&deadline_triggered);
+    let launch_unconfirmed_stderr = Rc::clone(&launch_unconfirmed);
     let disk_failure_stderr = Rc::clone(&disk_failure);
     let disk_guardian_stderr = Rc::clone(&disk_guardian);
     let cpu_failure_stderr = Rc::clone(&cpu_failure);
@@ -4303,6 +4315,10 @@ async fn execute_remote_compilation_inner(
                 deadline_triggered_stderr.set(true);
                 return;
             }
+            if line.contains("RCH_SCOPED_COMPLETION_UNCONFIRMED") {
+                // The launcher's own 255. The line itself stays visible.
+                launch_unconfirmed_stderr.set(true);
+            }
             if line.trim_end_matches(['\r', '\n']) == process_setup_marker {
                 // ubs:ignore[rust.security.constant-time-compare] — attempt setup sentinel display filter; guarded completion receipts remain independently required.
                 return;
@@ -4336,9 +4352,20 @@ async fn execute_remote_compilation_inner(
     // The transport clock has stopped. A receipt retry can still take
     // seconds, even when the command itself completed immediately.
     let confirmation_start = Instant::now();
+    // SSH reports a lost connection as 255, the status a program gets from
+    // `exit(-1)`. Only the worker's records can tell them apart: what the
+    // supervisor waited for, and the durable receipt read over a connection
+    // of its own. Without both, completion stays unconfirmed.
+    let own_255 = result.exit_code == 255
+        && !launch_unconfirmed.get()
+        && disk_usage.borrow().observed_exit_255()
+        && matches!(
+            pipeline.read_recovery_completion(&worker_config).await,
+            Ok(Some(255))
+        );
     // The execution SSH session is separate from the holder. A healthy holder
     // cannot prove Cargo stopped after that transport was lost.
-    confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+    confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
 
     if let Some(session) = recovery_session.as_mut() {
         async {
@@ -4417,7 +4444,7 @@ async fn execute_remote_compilation_inner(
         // Capacity is checked before the payload starts. A contradictory
         // completion or lost source owner cannot turn that claim into replay
         // authority, even when another dispatcher has filled the worker.
-        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
         anyhow::ensure!(
             result.exit_code == 120
                 && captured_disk_failure.is_none()
@@ -4448,7 +4475,7 @@ async fn execute_remote_compilation_inner(
         captured_disk_guardian.as_ref(),
         captured_disk_failure.as_ref(),
     ) {
-        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
         anyhow::ensure!(
             disk_usage.borrow().is_missing(),
             crate::transfer::RemoteExecutionUnconfirmed
@@ -4467,7 +4494,7 @@ async fn execute_remote_compilation_inner(
     if let Some(mut failure) = captured_disk_failure {
         // The holder may have disappeared while its durable receipts were
         // read. Recheck before turning pre-start evidence into a retry grant.
-        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
+        confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code, own_255)?;
         anyhow::ensure!(
             matches!(
                 (failure.started, result.exit_code),
@@ -4506,9 +4533,12 @@ async fn execute_remote_compilation_inner(
 
     // A setup refusal authorizes failover only after the execution and source
     // ownership checks above have established that this attempt has finished.
-    if let Err(error) =
-        ensure_remote_process_setup_after_completion(&pipeline, &result, source_pair_lock.as_mut())
-    {
+    if let Err(error) = ensure_remote_process_setup_after_completion(
+        &pipeline,
+        &result,
+        source_pair_lock.as_mut(),
+        own_255,
+    ) {
         if error.is::<crate::transfer::RemoteProcessSetupUnavailable>()
             && let Some(session) = recovery_session.as_mut()
         {
@@ -6219,6 +6249,51 @@ mod tests {
             assert_eq!(
                 captured.supervisor_wait,
                 expected.filter(|w| matches!(w, SupervisorWait::Exited(_)))
+            );
+        }
+    }
+
+    /// bd-rm713: `exit(-1)` is 255, the status SSH uses for a lost connection.
+    #[test]
+    fn only_a_supervised_exit_255_counts_as_the_programs_own() {
+        use super::*;
+        use serde_json::json;
+        let (pipeline, mut usage) = disk_usage_capture_fixture();
+        // No receipt at all, as after a connection that broke during the run.
+        assert!(!DiskUsageCapture::default().observed_exit_255());
+        for (exit_code, wait, own) in [
+            (255, json!({"exited":255}), true),
+            // A worker too old to record what it waited for.
+            (255, json!(null), false),
+            // The build ended with 0, then its launcher or the connection failed.
+            (0, json!({"exited":0}), false),
+            (137, json!({"signaled":9}), false),
+        ] {
+            usage["exit_code"] = json!(exit_code);
+            usage["wait_v1"] = wait;
+            let mut captured = DiskUsageCapture::default();
+            assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+            assert_eq!(captured.observed_exit_255(), own, "{usage}");
+            // A second, different receipt makes both worthless.
+            usage["exit_code"] = json!(1);
+            usage["wait_v1"] = json!({"exited":1});
+            assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+            assert!(!captured.observed_exit_255());
+        }
+        for (exit_code, own_255, confirmed) in [
+            (0, false, true),
+            (254, false, true),
+            (255, false, false),
+            (255, true, true),
+            (-1, false, false),
+            (-1, true, false),
+        ] {
+            let result = confirm_source_pair_execution(None, exit_code, own_255);
+            assert_eq!(result.is_ok(), confirmed, "{exit_code} {own_255}");
+            assert!(
+                result
+                    .err()
+                    .is_none_or(|error| error.is::<crate::transfer::RemoteExecutionUnconfirmed>())
             );
         }
     }

@@ -658,6 +658,14 @@ impl Drop for SourceLockHeartbeat {
     }
 }
 
+/// OpenSSH uses 255 for transport errors; a missing local exit status is
+/// represented as -1. Neither proves that remote Cargo has stopped. A program
+/// can exit 255 as well, for example with `exit(-1)`: `own_255` says that the
+/// worker's records prove it did.
+pub(super) fn proves_remote_completion(exit_code: i32, own_255: bool) -> bool {
+    (0..255).contains(&exit_code) || (exit_code == 255 && own_255)
+}
+
 impl RemoteSourceAuthorityLock {
     pub(super) fn pair_token(&self) -> Option<&str> {
         self.release_request
@@ -665,11 +673,14 @@ impl RemoteSourceAuthorityLock {
             .strip_prefix("RCH_SOURCE_PAIR_RELEASE:")
     }
 
-    /// OpenSSH uses 255 for transport errors; a missing local exit status is
-    /// represented as -1. Neither proves that remote Cargo has stopped.
-    pub(super) fn ensure_execution_finished(&mut self, exit_code: i32) -> anyhow::Result<()> {
+    /// See [`proves_remote_completion`] for `own_255`.
+    pub(super) fn ensure_execution_finished(
+        &mut self,
+        exit_code: i32,
+        own_255: bool,
+    ) -> anyhow::Result<()> {
         self.ensure_held()?;
-        if !(0..255).contains(&exit_code) {
+        if !proves_remote_completion(exit_code, own_255) {
             anyhow::bail!(
                 "source pair remains occupied: SSH execution exit {exit_code} does not prove remote completion"
             );
@@ -7280,6 +7291,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 &pipeline,
                 &result,
                 Some(&mut owner),
+                false,
             )
             .unwrap_err();
         assert!(
@@ -7300,6 +7312,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 &pipeline,
                 &result,
                 Some(&mut owner),
+                false,
             )
             .unwrap_err();
         assert!(error.downcast_ref::<RemoteExecutionUnconfirmed>().is_some());
@@ -7350,9 +7363,11 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
-            owner.ensure_execution_finished(0).unwrap();
-            owner.ensure_execution_finished(101).unwrap();
-            assert!(owner.ensure_execution_finished(exit_code).is_err());
+            owner.ensure_execution_finished(0, false).unwrap();
+            owner.ensure_execution_finished(101, false).unwrap();
+            owner.ensure_execution_finished(255, true).unwrap();
+            assert!(owner.ensure_execution_finished(-1, true).is_err());
+            assert!(owner.ensure_execution_finished(exit_code, false).is_err());
             drop(owner);
             assert!(claim_test_source_pair(&lock, &root).await.is_err());
             let mut stdin = reader.stdin.take().unwrap();

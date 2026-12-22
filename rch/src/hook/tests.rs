@@ -10611,7 +10611,8 @@ fn clean_overlay_disk_budget_diagnostic_survives_saturated_ui_and_unconfirmed_co
         stderr: captured.clone(),
         duration_ms: 0,
     };
-    let error = ensure_remote_process_setup_after_completion(&pipeline, &result, None).unwrap_err();
+    let error =
+        ensure_remote_process_setup_after_completion(&pipeline, &result, None, false).unwrap_err();
     assert!(is_remote_execution_unconfirmed(&error));
     assert!(format!("{error:#}").contains("SSH execution exit 255"));
     assert!(
