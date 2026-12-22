@@ -4117,7 +4117,14 @@ mod tests {
         );
 
         let handle = monitor.start();
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        // On a busy host the first check alone can take longer than a fixed pause.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while monitor.get_health(worker_id.as_str()).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor checks a draining worker");
         monitor.stop().await;
         handle.await.unwrap();
 

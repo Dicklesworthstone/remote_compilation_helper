@@ -322,10 +322,18 @@ mod linux_tests {
                 .write(true)
                 .open(&launch.lock_path)
                 .expect("open lock after exit");
-            assert!(
-                flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok(),
-                "an exited launch left an inherited ownership descriptor held"
-            );
+            // `timeout --signal=KILL` kills a blocked diagnostic writer and itself at
+            // once. The launch can return before the writer is gone, which took up to
+            // 51 ms on a busy host. A writer left running holds the lock for the rest
+            // of its 1 s budget and still fails here.
+            let released = Instant::now() + Duration::from_millis(500);
+            while flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+                assert!(
+                    Instant::now() < released,
+                    "an exited launch left an inherited ownership descriptor held"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
 
             // Only inspect diagnostics AFTER exit and release have been asserted.
             let Some(read_fd) = launch.read_fd.as_ref() else {
