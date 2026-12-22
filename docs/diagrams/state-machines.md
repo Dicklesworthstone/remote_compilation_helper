@@ -55,9 +55,9 @@ HEALTHY     │ DRAINING    │ `rch fleet drain`          │ Manual
 DEGRADED    │ HEALTHY     │ Response < 2000ms          │ Auto
 DEGRADED    │ UNREACHABLE │ 3 consecutive failures     │ Auto
 UNREACHABLE │ HEALTHY     │ 3 successful probes        │ Auto
-DRAINING    │ HEALTHY     │ `rch fleet enable`         │ Manual
-Any         │ DISABLED    │ `rch worker disable`       │ Manual
-DISABLED    │ HEALTHY     │ `rch worker enable`        │ Manual
+DRAINING    │ HEALTHY     │ `rch workers enable`       │ Manual
+Any         │ DISABLED    │ `rch workers disable`      │ Manual
+DISABLED    │ HEALTHY     │ `rch workers enable`       │ Manual
 ```
 
 ## Deployment Status State Machine

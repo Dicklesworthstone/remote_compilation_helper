@@ -72,7 +72,7 @@ half_open_max_calls = 1    # Concurrent calls in half-open
 
 - Tune thresholds based on observed failure patterns
 - Health checks in half-open state use lightweight probes
-- Manual override: `rch workers probe <id>` / `rch workers enable <id>` (originally envisioned as `rch workers reset <id>`)
+- Manual override: `rch workers probe <id>` / `rch workers enable <id>` (first planned as a `reset` command)
 
 ## State Transitions
 
@@ -117,7 +117,7 @@ Actions:
 
 - Circuit state is per-worker, stored in `WorkerPool`
 - Thread-safe updates using atomic/locked operations
-- **Drift note (2026-12):** Transient circuit-breaker state is in-memory per daemon incarnation (while persistent administrative disables and temporary bypass records are persisted on disk). Manual reset is handled via `rch workers probe <id>` / `rch workers enable <id>` rather than `rch workers reset`.
+- **Drift note (2026-12):** Transient circuit-breaker state is in-memory per daemon incarnation (while persistent administrative disables and temporary bypass records are persisted on disk). Manual reset is handled via `rch workers probe <id>` / `rch workers enable <id>`; a separate `reset` command was never built.
 
 ## Alternatives Considered
 

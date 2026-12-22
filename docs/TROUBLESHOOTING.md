@@ -33,7 +33,7 @@ This checks:
 rch hook status
 
 # Test classification manually
-rch classify "cargo build --release"
+rch diagnose --dry-run "cargo build --release"
 
 # Check if daemon is running
 rch daemon status
@@ -222,8 +222,8 @@ rch daemon logs -n 2000 | grep -i circuit
 ```bash
 # Wait for automatic recovery (half-open probes after cooldown)
 
-# Manually reset once the worker is fixed
-rch workers reset my-worker
+# Close the circuit once the worker is fixed (this also ends a disable or a drain)
+rch workers enable my-worker
 
 # Force re-probe
 rch workers probe my-worker
@@ -253,10 +253,11 @@ See the full guide: `docs/guides/circuit-breaker.md`.
 
 ```bash
 # Test specific command
-rch classify "your command here"
+rch diagnose --dry-run "your command here"
 
-# See classification with debug output
-RCH_LOG_LEVEL=debug rch classify "command"
+# See the classifier's reasons
+rch --json diagnose --dry-run "your command here" |
+  jq '.data | {classification, tiers, decision}'
 ```
 
 **Solutions:**
@@ -286,11 +287,11 @@ ssh user@worker "du -sh /tmp/rch/"
 **Solutions:**
 
 ```bash
-# Clean worker disk
-rch workers clean my-worker
+# See which idle build folders can go; nothing is removed without --apply
+rch gc --workers my-worker
 
-# Or manually clean old builds
-ssh user@worker "rm -rf /tmp/rch/*"
+# Remove what the preview listed (folders in use are kept)
+rch gc --workers my-worker --apply
 
 # Add more workers to distribute load
 ```
@@ -336,7 +337,7 @@ echo "nightly-2024-01-15" > rust-toolchain.toml
 | `rch workers probe --all` | Test all worker connections |
 | `rch workers probe <id>` | Test specific worker |
 | `rch hook status` | Check hook installation |
-| `rch classify "cmd"` | Test command classification |
+| `rch diagnose "cmd"` | Show how a command is classified and where it would run |
 | `rch config show` | Display current configuration |
 | `rch daemon logs` | View daemon logs |
 

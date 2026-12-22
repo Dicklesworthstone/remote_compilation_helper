@@ -83,7 +83,7 @@ fn golden_proof_handoff_refusal() {
             "failure_class": "admission_denial",
             "reason_code": "RCH-I012",
             "next_action": "queue_proof",
-            "replay_command": "rch exec --proof -- cargo build",
+            "replay_command": "rch exec --require-remote -- cargo build",
             "detail": "proof mode requires remote execution but no worker is admissible",
         }),
     );

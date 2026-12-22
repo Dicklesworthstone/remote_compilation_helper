@@ -680,16 +680,16 @@ impl ErrorCode {
             Self::ConfigEnvError => &[
                 "Check the environment variable value format",
                 "Unset the variable to use config file defaults",
-                "See 'rch help env' for valid environment variables",
+                "Run 'rch config show --sources' to see which settings come from variables",
             ],
             Self::ConfigProfileNotFound => &[
-                "List available profiles with 'rch config profiles'",
-                "Create the profile in your configuration file",
-                "Check for typos in the profile name",
+                "RCH does not read configuration profiles; unset RCH_PROFILE",
+                "Put the settings in ~/.config/rch/config.toml or the project's .rch/config.toml",
+                "Run 'rch config show --sources' to see where each setting comes from",
             ],
             Self::ConfigNoWorkers => &[
                 "Add at least one worker to your configuration",
-                "Run 'rch discover' to find available workers",
+                "Run 'rch workers discover' to find available workers",
                 "Check the [workers] section in your config",
             ],
             Self::ConfigInvalidWorker => &[
@@ -829,7 +829,7 @@ impl ErrorCode {
             // Worker
             Self::WorkerNoneAvailable => &[
                 "Configure at least one worker in config.toml",
-                "Run 'rch discover' to find available workers",
+                "Run 'rch workers discover' to find available workers",
                 "Check that configured workers are enabled",
             ],
             Self::WorkerAllUnhealthy => &[

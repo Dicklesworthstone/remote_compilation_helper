@@ -200,9 +200,11 @@ rch daemon logs -n 2000 | grep -i circuit
 4. **Manually reset after a fix**
 
 ```bash
-rch workers reset my-worker
+rch workers enable my-worker
 rch workers probe my-worker
 ```
+
+`rch workers enable` closes the circuit. It also ends an administrative disable or a drain.
 
 ## Related Docs
 
