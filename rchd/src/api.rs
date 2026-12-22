@@ -12605,6 +12605,7 @@ mod tests {
                     free_bytes: 200 * GIB,
                     reserved_bytes: reserved_gib * GIB,
                     floor_bytes: 10 * GIB,
+                    written_bytes: 0,
                 }],
                 build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
                     capacity_slots: 8,
@@ -25821,6 +25822,7 @@ mod tests {
             free_bytes: 75 * GIB,
             reserved_bytes: 46 * GIB,
             floor_bytes: 10 * GIB,
+            written_bytes: 0,
         }];
         worker.set_capabilities(live).await;
         for (growth, expected) in [(20, short(76)), (19, None)] {
@@ -26077,6 +26079,7 @@ mod tests {
                     free_bytes: 75 * GIB,
                     reserved_bytes: reserved_gib * GIB,
                     floor_bytes: 10 * GIB,
+                    written_bytes: 0,
                 })
                 .into_iter()
                 .collect(),

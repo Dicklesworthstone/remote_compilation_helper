@@ -1200,6 +1200,26 @@ mod unix {
             .unwrap_or(EXIT_BUDGET)
     }
 
+    /// Publishes what the build has written, on a thread of its own: a stalled
+    /// disk may delay this hint, never the supervisor. It ends with the process.
+    fn written_publisher(timing: Timing) -> Option<mpsc::SyncSender<ledger::Written>> {
+        let (sender, receiver) = mpsc::sync_channel::<ledger::Written>(1);
+        thread::Builder::new()
+            .name("rch-disk-written".into())
+            .spawn(move || {
+                let Ok(registry) = ledger::Registry::open(timing.reservation_lock) else {
+                    return;
+                };
+                for written in receiver {
+                    // Without a record admission charges the whole budget, and
+                    // an old one expires.
+                    let _ = registry.publish_written(&written);
+                }
+            })
+            .ok()?;
+        Some(sender)
+    }
+
     fn supervise(
         invocation: &Invocation,
         heartbeat: &Heartbeat,
@@ -1244,20 +1264,23 @@ mod unix {
             };
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
-            let admission = Pending::spawn(
+            let (admission, written) = Pending::spawn(
                 timing.admission,
                 rch_common::BuildDiskBudget::PROBE_DEADLINE,
                 move || {
-                    ledger::Registry::open(timing.reservation_lock)?.admit(
+                    let admission = ledger::Registry::open(timing.reservation_lock)?.admit(
                         &reservation,
                         || admitted_scanner.sample(),
                         || admission_heartbeat.progress(b'H'),
-                    )
+                    )?;
+                    let written = ledger::Written::new(&reservation, &admission);
+                    Ok((admission, written))
                 },
             )?
             .wait(heartbeat, signals)?;
             let accounting = accounting.as_mut().expect("initialized accounting");
             accounting.admit(admission.free, admission.floors, admission.sampled_at);
+            let written = written.and_then(|written| Some((written, written_publisher(timing)?)));
             signals.check()?;
             // Mark potentially started BEFORE spawn. A partial exec handoff or
             // interruption must never become permission to replay a workload.
@@ -1326,6 +1349,14 @@ mod unix {
                     pending.allow(timing.scan_allowance(accounting));
                     if let Some((observation, took)) = pending.ready()? {
                         accounting.observe_output(observation)?;
+                        if let Some((written, publisher)) = &written
+                            && let Some((bytes, free)) = accounting.written()
+                            && let Some(counted) = written.counted(*bytes, free)
+                        {
+                            // Still busy with an earlier count: the next walk
+                            // brings a newer one.
+                            let _ = publisher.try_send(counted);
+                        }
                         output = None;
                         last_walk = (Instant::now(), took);
                     }
