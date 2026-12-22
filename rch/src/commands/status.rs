@@ -274,40 +274,6 @@ fn classify_diagnostic_command(
     Ok((details, rule))
 }
 
-/// Why the hook leaves this shell command line to the shell, if it does.
-fn declined_shell_line(
-    command: &str,
-    classification: &rch_common::Classification,
-) -> Option<&'static str> {
-    if classification.is_compilation {
-        return None;
-    }
-    rch_common::first_shell_operator(command)?;
-    Some(
-        rch_common::declined_compilation_due_to_structure(command)
-            .unwrap_or("shell command line in a form that is not offloaded"),
-    )
-}
-
-/// Whether the command itself asks for a remote run. For a shell line this is
-/// the hook's own test, which looks at every build in the line.
-fn line_requires_remote(command: &str) -> bool {
-    if rch_common::first_shell_operator(command).is_some() {
-        rch_common::hook_decision::requires_remote_build(command)
-    } else {
-        rch_common::hook_decision::inline_remote_program(command).is_some()
-    }
-}
-
-/// What the hook hands to `rch exec`. Only the build that ends a compound line
-/// is offloaded, so its toolchain, size and identity are the ones to preview.
-fn offloaded_command(classification: &rch_common::Classification) -> Option<String> {
-    let extracted = classification.extracted_command.as_ref()?;
-    Some(crate::hook::preview_command(std::slice::from_ref(
-        extracted,
-    )))
-}
-
 /// Match the strictness of the job rail before source-topology admission.
 /// FORCE_REMOTE requests offload but permits fallback; its presence (even
 /// falsy) also overrides the dispatcher's default. Named tool requirements
@@ -1779,19 +1745,10 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         .unwrap_or_else(|| "default".to_string());
 
     let mut decision = build_diagnose_decision_with_config(&details.classification, &config);
-    let declined_line = declined_shell_line(command, &details.classification);
-    if let Some(structure) = declined_line {
-        decision.reason = format!("Command not classified as compilation: {structure}");
-    }
-    // The hook hands a line it declines to the shell. Only an assignment in the
-    // line itself makes it refuse; the ambient policy applies to `rch exec`.
-    let strict = declined_line.is_none()
-        && (crate::hook::exec_requires_remote()
-            || (details.classification.is_compilation
-                && crate::hook::role_requires_remote(config.general.role)));
-    let inline_strict = line_requires_remote(command);
-    let offloaded = offloaded_command(&details.classification);
-    let command = offloaded.as_deref().unwrap_or(command);
+    let strict = crate::hook::exec_requires_remote()
+        || (details.classification.is_compilation
+            && crate::hook::role_requires_remote(config.general.role));
+    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some();
     let local_policy = crate::hook::config_local_policy(&config, details.classification.kind);
     let mut refused = !decision.would_intercept
         && (inline_strict
@@ -2984,24 +2941,16 @@ pub async fn admit(
     let caller_strict = require_remote
         || worker.is_some()
         || !require_tool.is_empty()
-        || line_requires_remote(command);
+        || rch_common::hook_decision::inline_remote_program(command).is_some();
     let (mut pf, job_rule) =
         prepare_admit_preflight(command, job, require_tool, Some(&config), caller_strict)?;
     let job = pf.job_mode;
-    let classification = rch_common::classify_command_detailed(command).classification;
-    // The preflight looks at each part of a line. The hook decides on the whole.
-    let declined_line = if job {
-        None
-    } else {
-        declined_shell_line(command, &classification)
-    };
-    if declined_line.is_some() {
-        pf.is_compilation = false;
-    }
     let kind = if job {
         Some(rch_common::CompilationKind::Job)
     } else {
-        classification.kind
+        rch_common::classify_command_detailed(command)
+            .classification
+            .kind
     };
     // Non-compilations exit before exec reads box policy. A disabled automatic
     // rule never delegates, so its own tool/result requirements do not apply.
@@ -3018,29 +2967,13 @@ pub async fn admit(
     let project_root = std::env::current_dir()?;
     // Keep base_recommendation as the classifier's answer. The effective
     // decision also considers local policy, topology and live observations.
-    let mut effective = apply_admit_policy(
+    let effective = apply_admit_policy(
         &mut pf,
         policy,
-        declined_line.is_none()
-            && (crate::hook::exec_requires_remote()
-                || (eligible && crate::hook::role_requires_remote(config.general.role))),
+        crate::hook::exec_requires_remote()
+            || (eligible && crate::hook::role_requires_remote(config.general.role)),
         crate::hook::project_topology_local_reason(&topology_policy, &project_root),
     );
-    if let Some(structure) = declined_line {
-        pf.detail = format!("{}: {structure}", pf.detail);
-    }
-    // Only an explicit job reaches exec as a quoted line, and exec refuses it.
-    if job && let Some(refusal) = crate::hook::shell_line_refusal(std::slice::from_ref(&pf.command))
-    {
-        pf.detail = format!("Would refuse before admission: {refusal} [RCH-E301]");
-        effective = rch_common::admit_preflight::AdmitRecommendation::Defer;
-    }
-    let offloaded = if job {
-        None
-    } else {
-        offloaded_command(&classification)
-    };
-    let command = offloaded.as_deref().unwrap_or(command);
 
     // A utility-only client cannot offer an offload even if a daemon has
     // capacity. Explicit jobs require the transport even under local policy.

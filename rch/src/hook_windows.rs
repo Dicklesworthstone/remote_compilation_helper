@@ -24,8 +24,8 @@ pub(crate) use command_parsing::{
     cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
     exec_requires_remote, extract_project_name, extract_project_name_with_policy,
     job_estimate_is_default, join_exec_command, lease_command_fingerprint,
-    local_fallback_forbidden, preferred_workers, preview_command, project_topology_local_reason,
-    rewrite_directory, role_requires_remote, shell_line_refusal,
+    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
+    role_requires_remote,
 };
 
 // The Unix hook's exit-code contract (hook.rs). `rch` lists these codes on

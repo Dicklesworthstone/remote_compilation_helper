@@ -85,7 +85,7 @@ RCH currently recognizes and can offload:
 
 | Ecosystem | Intercepted Commands |
 |---|---|
-| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo run`, `cargo test`, `cargo nextest run`, `cargo bench`, `cargo zigbuild`, `rustc` |
+| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo nextest run`, `cargo bench`, `rustc` |
 | Bun/TypeScript | `bun test`, `bun typecheck` |
 | TypeScript | `tsc --noEmit`, `npx tsc --noEmit` |
 | Go | `go build`, `go build -o <file>`, ordinary `go test`, `go test -c`, `go test -c -o <file>`, `go test -coverprofile <file>`, `go vet` |
@@ -198,10 +198,7 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
 - Bun runners/dev: `bun run`, `bun build`, `bun dev`, `bun x` / `bunx`
 - Nix interactive/mutating: bare `nix develop` / `nix shell`, `nix run`, `nix repl`,
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
-- Watch modes, and pipes, redirects or chains where moving only the build would
-  change the result (`cargo build | xargs rm`, `cargo test < input`). A build
-  with a log redirect, a pipe into an output filter such as `tail` or `tee`, or a
-  trailing `&` is offloaded.
+- Watch/background/piped/redirected commands where deterministic offload is unsafe
 
 ### How RCH reads a shell command
 
@@ -3155,9 +3152,7 @@ precedence.
 enabled = true
 force_local = false
 force_remote = false
-# Default: $XDG_RUNTIME_DIR/rch.sock, else rch/rch.sock in the user cache
-# directory. A client and a daemon with different values cannot connect.
-# socket_path = "~/.cache/rch/rch.sock"
+socket_path = "~/.cache/rch/rch.sock"
 log_level = "info"
 
 [compilation]
@@ -3203,15 +3198,12 @@ remote_base = "/data/tmp/rch"
 # the keepalive and idle settings match; such a build does not survive a daemon
 # restart without recovery.
 # ssh_control_persist_secs = 60
-# Choose the zstd level from the payload size (default false: compression_level).
-# adaptive_compression = true
+adaptive_compression = true
 # The extra BLAKE3 pass requires a manifest from the producing job.
 # RCH rejects true until workers supply one. The reserved verify_max_size_bytes
 # setting has no effect on rsync checks or recovery publication checks.
 verify_artifacts = false
-# Do not upload more than this for one build (default: no limit). The build then
-# runs locally, or is refused where local fallback is off or remote is required.
-# max_transfer_mb = 2048
+max_transfer_mb = 2048
 # Optional worker-private directories, relative to the Cargo target root.
 # cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 
@@ -4547,9 +4539,7 @@ Yes, via `.rch/config.toml` (`general.force_local` / `general.force_remote`).
 Yes. Use `rch queue` and `rch cancel`.
 
 ### Can I inspect why a command is or is not intercepted?
-Yes. Use `rch diagnose "<command>"`. Quote the whole line, including pipes and
-`&&`, to get the hook's answer for it. `rch exec` starts programs without a
-shell, so it refuses a quoted line with an operator and prints the form to use.
+Yes. Use `rch diagnose "<command>"`.
 
 ---
 

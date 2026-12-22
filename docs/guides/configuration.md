@@ -299,34 +299,6 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   The `RCH_RSYNC_BIN` environment variable overrides this setting. `rch doctor`
   shows the resolved binary and flavour.
 
-### `[remediation.pooled_target]` — worker target sweep
-
-`rchd` can sweep its Linux and macOS workers for idle target directories and
-**delete** them. This is off by default. Preview what the workers hold with
-`rch gc` before turning it on. Each dispatcher sweeps all of its workers, so one
-dispatcher with the sweep on is enough for others that share them. Restart `rchd`
-after a change.
-
-```toml
-[remediation.pooled_target]
-reaper_enabled = true
-reaper_interval_mins = 120       # default
-reaper_idle_hours = 12           # per-job directories
-reaper_pooled_idle_hours = 168   # reused directories, 7 days
-```
-
-On a worker short of space the sweep also evicts target directories idle for an
-hour, oldest first, until the higher of two lines is reached:
-
-- the free-space ratio below which the worker gets no builds;
-- the room for one unmeasured `cargo test` beside the space that running builds
-  have reserved. The sweep evicts for this line only if the idle directories can
-  make that much room. Otherwise it keeps them, and the daemon log says how far
-  they reached (`Room for another build: avail_kb=… want_kb=… reach_kb=…`).
-
-It never takes a directory that a process has open, a running build claims or a
-keep marker covers.
-
 ### `[circuit]`
 
 - `failure_threshold` (u32, default `3`; alias `down_after_failures`) — Consecutive failures to open; consecutive connection failures also mark the worker temporarily offline.
@@ -660,8 +632,6 @@ Fields:
   ```
 
 Parsed for compatibility but not read, so setting them changes nothing:
-- `[stale_target_reap]` — the worker sweep is configured in `config.toml`, see
-  [`[remediation.pooled_target]`](#remediationpooled_target--worker-target-sweep).
 - `socket_path` — `rchd` listens where `rch` connects: `rchd --socket`, else
   `RCH_SOCKET_PATH` (alias `RCH_DAEMON_SOCKET`), else `[general] socket_path`
   in `config.toml`. Set the socket there so the hook and the daemon agree.
@@ -689,14 +659,6 @@ These are read by the hook configuration loader:
 - `RCH_SYNC_TIMEOUT_MS` (per-attempt source-upload timeout; `1000..=3600000`)
 - `RCH_CANONICAL_PROJECT_ROOT`
 - `RCH_ALIAS_PROJECT_ROOT`
-- `RCH_BUILD_SLOTS`, `RCH_TEST_SLOTS`, `RCH_CHECK_SLOTS` (slots one build, test or
-  check asks for; `[compilation]` settings of the same name)
-- `RCH_EXTERNAL_TIMEOUT_ENABLED` (`false` runs without the worker-side time limit)
-- `RCH_ENV_ALLOWLIST` (comma-separated variables to forward to the worker;
-  replaces `[environment] allowlist`)
-- `RCH_HOOK_STARTS_DAEMON` (`0` stops the hook from starting `rchd`)
-- `RCH_DAEMON_INSTALLS_HOOKS` (`0` stops `rchd` from installing agent hooks when
-  it starts). `RCH_NO_SELF_HEALING=1` turns off both.
 
 `rch config export` emits the loader-consumed names above so exported shell or
 `.env` output can be sourced directly. Use `rch config show --sources` to verify
@@ -710,13 +672,6 @@ which layer supplied each value.
 - `RCH_TRANSFER_ZSTD_LEVEL` (legacy alias for `RCH_COMPRESSION_LEVEL`, lowest precedence)
 - `RCH_WORKER` (preferred worker override)
 - `RCH_WORKERS` (comma-separated preferred worker override list)
-- `RCH_ALLOW_FOREIGN_ARTIFACTS` (`1` accepts returned binaries built for another
-  platform, for example a Linux binary on a Mac)
-- `RCH_STALE_TARGET_REAP_HOURS` (idle hours before an abandoned per-job target
-  directory on a worker can be removed; default `12`, minimum `1`)
-- `RCH_FLEET_WAIT_SECS` (seconds a fleet command waits for another one to release
-  the fleet lock; default `0`, fail at once)
-- `RCH_NO_UPDATE_CHECK` (set to any value to skip the background version check)
 
 SSH identities are per worker (`identity_file` in `workers.toml`); there is no
 global `RCH_SSH_KEY` override.

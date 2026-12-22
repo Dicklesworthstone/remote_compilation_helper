@@ -1887,46 +1887,6 @@ fn has_file_redirect(cmd: &str) -> bool {
     false
 }
 
-/// The first active shell operator in `cmd`: syntax that only a shell acts on.
-/// A program started without a shell receives it as a literal argument.
-///
-/// Unlike [`check_structure`] this also reports `2>&1` and substitutions inside
-/// double quotes. Both are safe to classify, but neither survives being passed
-/// as an argument.
-#[must_use]
-pub fn first_shell_operator(cmd: &str) -> Option<&'static str> {
-    let bytes = cmd.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        let next = bytes.get(index + 1);
-        match byte {
-            b'\\' if !in_single => escaped = true,
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'`' if !in_single => return Some("`"),
-            b'$' if !in_single && next == Some(&b'(') => return Some("$("),
-            _ if in_single || in_double => {}
-            b'&' if next == Some(&b'&') => return Some("&&"),
-            b'|' if next == Some(&b'|') => return Some("||"),
-            b'&' => return Some("&"),
-            b'|' => return Some("|"),
-            b';' => return Some(";"),
-            b'>' => return Some(">"),
-            b'<' => return Some("<"),
-            b'(' => return Some("("),
-            b'\n' | b'\r' => return Some("line break"),
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Check command structure for patterns that shouldn't be intercepted.
 ///
 /// Performance: single-pass O(n) state machine instead of 11+ separate scans.
@@ -4252,34 +4212,6 @@ pub fn split_shell_commands(cmd: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn first_shell_operator_reports_only_syntax_a_shell_would_act_on() {
-        for (command, expected) in [
-            ("cargo build | tail", Some("|")),
-            ("cargo build || true", Some("||")),
-            ("cd a && cargo build", Some("&&")),
-            ("cargo build &", Some("&")),
-            ("cargo build; ls", Some(";")),
-            ("cargo build 2>&1", Some(">")),
-            ("cargo build < in", Some("<")),
-            ("(cargo build)", Some("(")),
-            ("cargo build\ncargo test", Some("line break")),
-            ("cargo build $(flags)", Some("$(")),
-            // A shell expands these inside double quotes as well.
-            ("cargo build \"$(flags)\"", Some("$(")),
-            ("cargo build \"`flags`\"", Some("`")),
-            ("cargo test -- 'a|b' \"c&&d\"", None),
-            ("cargo test -- '$(flags)' '`flags`'", None),
-            (r"cargo test -- a\|b", None),
-            (r"cargo test -- 'a\' | tail", Some("|")),
-            ("cargo build --target $TARGET", None),
-            ("cargo build", None),
-            ("", None),
-        ] {
-            assert_eq!(first_shell_operator(command), expected, "{command}");
-        }
-    }
 
     #[test]
     fn native_build_admission_preserves_the_invoked_executable() {

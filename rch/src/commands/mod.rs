@@ -36,7 +36,6 @@ mod workers_init;
 mod workers_setup;
 
 // Re-export daemon commands for backward compatibility
-pub(crate) use daemon::observe_daemon_logs;
 pub use daemon::{
     StopOptions, daemon_logs, daemon_reload, daemon_restart, daemon_start, daemon_status,
     daemon_stop,

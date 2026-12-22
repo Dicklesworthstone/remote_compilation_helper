@@ -1312,68 +1312,6 @@ pub(super) fn normalize_exec_command_parts(command_parts: &[String]) -> Vec<Stri
     command_parts.to_vec()
 }
 
-/// The command line `rch diagnose` and `rch admit` judge. One argument with a
-/// shell operator is shell text: the hook judges it unparsed, and joining its
-/// words would turn the operator into an argument. Separate arguments keep
-/// their boundaries, so an operator among them stays literal.
-pub(crate) fn preview_command(command_parts: &[String]) -> String {
-    match command_parts {
-        [line] if rch_common::first_shell_operator(line).is_some() => line.trim().to_owned(),
-        _ => join_exec_command(command_parts),
-    }
-}
-
-/// Why `rch exec` refuses its single argument: it is a shell command line, and
-/// `rch exec` starts programs without a shell. Names a form that works.
-pub(crate) fn shell_line_refusal(command_parts: &[String]) -> Option<String> {
-    let [line] = command_parts else {
-        return None;
-    };
-    let operator = rch_common::first_shell_operator(line)?;
-    // One word is a program path, even if it is spelled `/opt/R&D/build`.
-    if normalize_exec_command_parts(command_parts).len() < 2 {
-        return None;
-    }
-    let classification = rch_common::classify_command(line.trim());
-    let form = match (
-        &classification.command_prefix,
-        &classification.extracted_command,
-    ) {
-        (Some(prefix), Some(command)) => format!("use `{prefix}rch exec -- {command}`"),
-        // The hook keeps such a line whole: `cargo build 2>&1`.
-        _ if classification.is_compilation => format!("use `rch exec -- {}`", line.trim()),
-        _ => "leave the operator outside the quotes, or run a job as \
-              `rch exec --job -- bash -c '<command line>'`"
-            .to_owned(),
-    };
-    Some(format!(
-        "refusing a quoted command line: rch exec starts programs without a shell, \
-         so `{operator}` would become an argument; {form}"
-    ))
-}
-
-/// The directory the hook's rewrite of `command` runs `rch exec` in, if the
-/// command changes it first: `cd app && cargo build` builds `app`. A path that
-/// only a shell can expand yields `None`.
-pub(crate) fn rewrite_directory(command: &str, cwd: &Path) -> Option<PathBuf> {
-    let prefix = rch_common::classify_command(command).command_prefix?;
-    let mut directory = cwd.to_path_buf();
-    for segment in rch_common::split_shell_commands(&prefix) {
-        let words = shell_words::split(segment).ok()?;
-        match words.as_slice() {
-            [program, path] if program == "cd" => {
-                if path.starts_with(['~', '-']) || path.contains(['$', '*', '?', '[', '`']) {
-                    return None;
-                }
-                directory.push(path);
-            }
-            [program, ..] if program == "cd" => return None,
-            _ => {}
-        }
-    }
-    (directory != cwd && directory.is_dir()).then_some(directory)
-}
-
 /// Exact identity shared by the durable job lease and incident replay.
 pub(crate) fn lease_command_fingerprint(command: &str) -> String {
     format!("blake3:{}", blake3::hash(command.as_bytes()).to_hex())

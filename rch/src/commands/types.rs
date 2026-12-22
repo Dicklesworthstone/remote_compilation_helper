@@ -320,19 +320,6 @@ pub struct DaemonLogsResponse {
     pub log_file: Option<String>,
     pub lines: Vec<String>,
     pub found: bool,
-    /// When the newest line was written, if the log says.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub newest_line_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub daemon_started_at: Option<String>,
-    /// Whether the running daemon wrote the newest line. Null when no daemon
-    /// answered, so an old line cannot be told from a current one.
-    pub current: Option<bool>,
-    /// Set when `current` is false: what is missing and where it may be.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
 }
 
 // =============================================================================
