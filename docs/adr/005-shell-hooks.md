@@ -188,8 +188,8 @@ All errors result in "allow" to enable local execution:
 # Auto-detect and install
 rch hook install
 
-# Manual installation
-rch hook install --agent=claude-code
+# For one agent
+rch agents install-hook claude-code
 
 # Verify
 rch hook status

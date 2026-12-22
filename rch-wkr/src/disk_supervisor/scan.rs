@@ -1037,6 +1037,11 @@ pub(super) struct Accounting {
     /// Growth proven by the last complete walk since admission, and the free
     /// space observed before that walk began.
     proven_walk: Option<(u64, BTreeMap<u64, u64>)>,
+    /// Net growth found by the last walk, if it was complete.
+    last_growth: Option<u64>,
+    /// The smaller net growth of the last two walks, if both were complete,
+    /// and the free space observed before the second began.
+    written: Option<(u64, BTreeMap<u64, u64>)>,
 }
 
 impl Accounting {
@@ -1080,6 +1085,8 @@ impl Accounting {
             previous: None,
             walk_start_free: None,
             proven_walk: None,
+            last_growth: None,
+            written: None,
         };
         accounting.require_warm_pool(warm)?;
         if strict && scanner.initial.records.is_none() {
@@ -1293,12 +1300,24 @@ impl Accounting {
         }
         // Inaccessible output leaves its bytes unknown, so only a complete
         // walk proves growth.
-        if let Some(start) = self.walk_start_free.take()
+        let start = self.walk_start_free.take();
+        let growth = scan.output_complete.then_some(net_growth);
+        self.written = (self.last_growth.zip(growth))
+            .and_then(|(before, now)| Some((before.min(now), start.clone()?)));
+        self.last_growth = growth;
+        if let Some(start) = start
             && self.output_complete
         {
             self.proven_walk = Some((self.peak_growth, start));
         }
         Ok(())
+    }
+
+    /// What this build has written of its budget and still occupies, and the
+    /// free space with those bytes written. Other builds may be admitted on
+    /// them, so files that existed for one walk only do not count.
+    pub(super) fn written(&self) -> Option<&(u64, BTreeMap<u64, u64>)> {
+        self.written.as_ref()
     }
 
     pub(super) fn last_free_bytes(&self) -> Option<u64> {
@@ -2080,6 +2099,64 @@ mod tests {
         admitted(&mut unmarked);
         unmarked.observe_output(walk(true)).unwrap();
         assert!(!unmarked.growth_since_walk_within_budget());
+    }
+
+    /// bd-xpan4.1: other builds are admitted on these bytes, so they are what
+    /// the build still occupies, not what it ever wrote.
+    #[test]
+    fn written_is_the_smaller_growth_of_the_last_two_complete_walks() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let mut accounting = Accounting::new(32 * GIB, 10 * GIB, &value, None, false).unwrap();
+        assert_eq!(accounting.written(), None);
+        let start = Instant::now();
+        accounting.admit(
+            BTreeMap::from([(device, 7_400 * GIB)]),
+            BTreeMap::from([(device, 10 * GIB)]),
+            start,
+        );
+        for (walk, (growth, complete, expected)) in [
+            (5, true, None),
+            (8, true, Some(5)),
+            // Deleted: counts at once. Written again: only from the next walk.
+            (2, true, Some(2)),
+            (9, true, Some(2)),
+            (9, true, Some(9)),
+            (9, false, None),
+            (9, true, None),
+            (9, true, Some(9)),
+            (0, true, Some(0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let free_before = BTreeMap::from([(device, (7_300 - walk as u64) * GIB)]);
+            let at = |minutes| start + Duration::from_secs(60 * (walk as u64 * 60 + minutes));
+            accounting
+                .observe_free(free_before.clone(), at(20))
+                .unwrap();
+            accounting.begin_output_walk();
+            // Taken while it runs, so it may miss what the walk has counted.
+            let during = BTreeMap::from([(device, 7_200 * GIB)]);
+            accounting.observe_free(during, at(40)).unwrap();
+            accounting
+                .observe_output(OutputScan {
+                    total: value.initial.total + growth * GIB,
+                    output_complete: complete,
+                    records: None,
+                    pool_state: None,
+                    pool_bytes: 0,
+                    added: None,
+                })
+                .unwrap();
+            assert_eq!(
+                accounting.written(),
+                expected.map(|gib| (gib * GIB, free_before)).as_ref(),
+                "{growth} GiB, complete: {complete}"
+            );
+        }
+        assert_eq!(accounting.peak_growth, 9 * GIB);
     }
 
     #[test]

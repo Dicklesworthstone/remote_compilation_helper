@@ -1207,8 +1207,10 @@ fn is_restart_barrier_refusal(response: &SelectionResponse) -> bool {
 
 /// Wait (bounded) while a daemon restart holds admission closed, keeping the
 /// durable lease's heartbeat fresh and telling the caller once why it waits.
+/// `refused`: the daemon has just refused this build because of the barrier.
 async fn await_restart_admission(
     socket_path: &str,
+    refused: bool,
     durable_lease: &DurableLeaseWriter,
     reporter: &HookReporter,
 ) -> anyhow::Result<RestartAdmissionWait> {
@@ -1219,6 +1221,7 @@ async fn await_restart_admission(
     let mut polls: u32 = 0;
     let outcome = wait_for_restart_admission(
         || restart_admission_is_closed(socket_path),
+        refused,
         restart_admission_wait_bound(),
         std::time::Duration::from_secs(1),
         || {
@@ -1490,8 +1493,10 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
 
 /// What stopped each worker, grouped by reason code: in the last round before
 /// the queue wait ran out (bd-ysq58), or when no worker was admissible at all
-/// (bd-lxo65). Without it the caller cannot tell a full fleet from one short
-/// of disk, memory or a Rust target. Workers this request could never use are
+/// (bd-lxo65), or when all were busy and the request does not wait. Without it
+/// the caller cannot tell a full fleet from one short of disk, memory or a
+/// Rust target: "at capacity" also covers a worker with free slots whose disk
+/// room is reserved (bd-eh0nw.11). Workers this request could never use are
 /// left out. The refusal of a `pinned` request already names its cause, except
 /// after a timeout. An older daemon sends no diagnostics with a timeout.
 /// Workers did not stop a request that found the wait queue full (bd-spkom).
@@ -1506,7 +1511,9 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         SelectionReason::SelectionError(tag) if tag == "queue_timeout" => {
             "blocked when the queue wait ended"
         }
-        SelectionReason::NoAdmissibleWorkers(_) if !pinned => "blocked",
+        SelectionReason::NoAdmissibleWorkers(_) | SelectionReason::AllWorkersBusy if !pinned => {
+            "blocked"
+        }
         _ => return None,
     };
     let blockers = diagnostics.blockers();
@@ -5655,11 +5662,22 @@ pub async fn run_exec(
                 && !no_overlay),
         "--sync-only requires ordinary working-tree sources and conflicts with jobs, result collection, clean overlays, and source-content receipts"
     );
-    if shell_wrapped_cargo_command(&command_parts) {
+    let unsupported_form = shell_operator_refusal(&command_parts)
+        .map(|message| ("shell operator in a single argument", message))
+        .or_else(|| {
+            shell_wrapped_cargo_command(&command_parts).then(|| {
+                (
+                    "shell-wrapped cargo command",
+                    "refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly"
+                        .to_string(),
+                )
+            })
+        });
+    if let Some((reason, message)) = unsupported_form {
         let reporter = HookReporter::new(OutputVisibility::Summary);
         let refusal = ExecRefusal::new(RefusalSource::Classification);
         reporter.summary_critical(&format!(
-            "[{}] refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly",
+            "[{}] {message}",
             ErrorCode::BuildUnknownCommand.code_string()
         ));
         emit_exec_envelope(&ExecResultEnvelope {
@@ -5667,7 +5685,7 @@ pub async fn run_exec(
             command: &command,
             outcome: "refused",
             location: "local",
-            fallback_reason: Some("shell-wrapped cargo command"),
+            fallback_reason: Some(reason),
             worker_id: None,
             remote_exit_code: None,
             measurements: ExecMeasurements::default().finish(exec_start.elapsed()),
@@ -6114,7 +6132,13 @@ pub async fn run_exec(
     let mut admission_start = Instant::now();
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
-    if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
+    if await_restart_admission(
+        &config.general.socket_path,
+        false,
+        &durable_lease,
+        &reporter,
+    )
+    .await?
         == RestartAdmissionWait::StillClosed
     {
         durable_lease.confirm_failed_before_admission()?;
@@ -6183,8 +6207,13 @@ pub async fn run_exec(
                 config.general.socket_path = durable_lease.bind_daemon_socket(&recovered_socket)?;
                 // The original endpoint's restart gate says nothing about
                 // a daemon discovered in another runtime-directory context.
-                if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter)
-                    .await?
+                if await_restart_admission(
+                    &config.general.socket_path,
+                    false,
+                    &durable_lease,
+                    &reporter,
+                )
+                .await?
                     == RestartAdmissionWait::StillClosed
                 {
                     durable_lease.confirm_failed_before_admission()?;
@@ -6338,7 +6367,8 @@ pub async fn run_exec(
         if !is_restart_barrier_refusal(&response) {
             break;
         }
-        if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
+        if await_restart_admission(&config.general.socket_path, true, &durable_lease, &reporter)
+            .await?
             == RestartAdmissionWait::StillClosed
         {
             break;
@@ -8392,11 +8422,11 @@ use daemon_ipc::{
 // the test suite, and the numeric `parse_*` helpers stay module-private.
 mod command_parsing;
 pub(crate) use command_parsing::{
-    cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
-    exec_requires_remote, extract_project_name, extract_project_name_with_policy,
-    job_estimate_is_default, join_exec_command, lease_command_fingerprint,
-    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
-    role_requires_remote,
+    ChainDirectory, PreviewCommand, cargo_job_count_for_command, cargo_scheduling_prefix,
+    estimate_cores_for_command, exec_requires_remote, extract_project_name,
+    extract_project_name_with_policy, job_estimate_is_default, join_exec_command,
+    lease_command_fingerprint, local_fallback_forbidden, preferred_workers,
+    project_topology_local_reason, role_requires_remote, shell_operator_refusal,
 };
 use command_parsing::{exec_argv, is_shell_assignment, normalize_exec_command_parts};
 
@@ -9567,8 +9597,15 @@ mod requested_worker_retry_tests {
             );
         }
 
-        // Any other reason already carries its own explanation.
+        // "All workers at capacity" can mean disk room on a worker with free slots.
         reply.reason = SelectionReason::AllWorkersBusy;
+        assert_eq!(
+            selection_blockers(&reply, false).as_deref(),
+            Some("blocked: disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)")
+        );
+        // A pinned refusal and any other reason carry their own explanation.
+        assert_eq!(selection_blockers(&reply, true), None);
+        reply.reason = SelectionReason::AllWorkersUnreachable;
         assert_eq!(selection_blockers(&reply, false), None);
         // An older daemon sends the timeout alone.
         reply.reason = timeout();

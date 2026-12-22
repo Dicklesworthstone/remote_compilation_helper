@@ -85,7 +85,7 @@ RCH currently recognizes and can offload:
 
 | Ecosystem | Intercepted Commands |
 |---|---|
-| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo nextest run`, `cargo bench`, `rustc` |
+| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo run`, `cargo nextest run`, `cargo bench`, `cargo zigbuild`, `rustc` |
 | Bun/TypeScript | `bun test`, `bun typecheck` |
 | TypeScript | `tsc --noEmit`, `npx tsc --noEmit` |
 | Go | `go build`, `go build -o <file>`, ordinary `go test`, `go test -c`, `go test -c -o <file>`, `go test -coverprofile <file>`, `go vet` |
@@ -198,7 +198,9 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
 - Bun runners/dev: `bun run`, `bun build`, `bun dev`, `bun x` / `bunx`
 - Nix interactive/mutating: bare `nix develop` / `nix shell`, `nix run`, `nix repl`,
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
-- Watch/background/piped/redirected commands where deterministic offload is unsafe
+- Watch modes, and pipelines, redirects or background jobs that offloading could change.
+  Simple forms such as `cargo build > log.txt`, `cargo build | tee log.txt` and
+  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine.
 
 ### How RCH reads a shell command
 
@@ -226,6 +228,12 @@ capacity or the chance of a cache hit.
 rch --json diagnose "cargo test --lib" |
   jq '.data | {classification, threshold, decision, required_runtime}'
 ```
+
+Quote the whole line to ask about one with a pipe or a redirect, for example
+`rch diagnose "cargo check --lib 2>&1 | head -n 20"`. `rch diagnose` and
+`rch admit` then answer for the line as the hook reads it, and `hook_runs` in the
+JSON of `diagnose` shows what the hook puts in its place. `rch exec` starts one
+program and no shell, so it refuses such a quoted line with `RCH-E301`.
 
 ### Yarn Berry / Plug'n'Play preparation
 
@@ -1827,8 +1835,10 @@ wrapper's decision. A child can be a shell that exits 137 after a nested
 tool dies. Only an observed signal on the child itself counts as
 `signaled`. A worker without wait evidence contributes a `shell_status`
 under `wait_scope: "unobserved"`. The reader also treats version 1 signal
-records, exits above 128 and exit 102 as ambiguous. Check
-`outcomes.shell_statuses` in the inspection report for these counts.
+records, exits above 128 and exit 102 as ambiguous, and in version 2 exits
+129 to 192, which a shell also reports for a killed tool. The inspection
+report counts the first group in `outcomes.shell_statuses`, the second in
+`outcomes.exit_codes`.
 
 If a compiler exits zero and required artifacts fail to arrive, the record
 keeps the zero alongside `delivery: "collection_error"` and
@@ -3152,7 +3162,9 @@ precedence.
 enabled = true
 force_local = false
 force_remote = false
-socket_path = "~/.cache/rch/rch.sock"
+# Leave this unset: rch and rchd then find each other in $XDG_RUNTIME_DIR, or
+# in the user cache directory without one.
+# socket_path = "~/.cache/rch/rch.sock"
 log_level = "info"
 
 [compilation]
@@ -3184,7 +3196,7 @@ remote_base = "/data/tmp/rch"
 # Free-space reserve in addition to the selected uncompressed outputs.
 # retrieval_min_free_bytes = 67108864
 # Optional per-attempt source-sync cap. When unset, the default is payload-aware:
-# 30 seconds plus one second per MiB, capped at one hour.
+# 30 seconds plus four seconds per MiB, capped at one hour.
 # sync_timeout_ms = 120000
 # Abort a source sync after this many seconds of NO rsync output (dead channel /
 # wedged rsync); a progressing transfer is never affected. 0 disables.
@@ -3198,12 +3210,14 @@ remote_base = "/data/tmp/rch"
 # the keepalive and idle settings match; such a build does not survive a daemon
 # restart without recovery.
 # ssh_control_persist_secs = 60
-adaptive_compression = true
+# Choose the zstd level by upload size instead of compression_level. Off by default.
+# adaptive_compression = true
 # The extra BLAKE3 pass requires a manifest from the producing job.
 # RCH rejects true until workers supply one. The reserved verify_max_size_bytes
 # setting has no effect on rsync checks or recovery publication checks.
 verify_artifacts = false
-max_transfer_mb = 2048
+# Run locally when the estimated upload is larger. No limit by default.
+# max_transfer_mb = 2048
 # Optional worker-private directories, relative to the Cargo target root.
 # cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 
@@ -3312,7 +3326,9 @@ qualified evidence for the exact command, endpoint, and retained output pool.
 The resulting growth allowance includes at least 2 GiB or 25% above the estimate;
 worker reserve floors and active reservations are accounted for separately.
 Recent high-water measurements are retained for 30 days in
-`history.footprints.json` beside the build history.
+`history.footprints.json` beside the build history. When that is a runtime
+directory that a reboot empties, `rchd` also keeps
+[copies in the state directory](docs/runbooks/daemon-restart.md#daemon-state-after-a-reboot).
 
 On a worker where you have measured smaller builds, set `max_build_growth_gib = 12`
 in its `[[workers]]` entry in `workers.toml` to limit each new job to 12 GiB of

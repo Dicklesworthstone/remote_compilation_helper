@@ -36,7 +36,7 @@ For full remediation details and the JSON error envelope, see `docs/api/error-co
 | `RCH-E003` | `config` | `ConfigParseError` | Configuration file contains invalid TOML syntax | Run `rch config validate` to identify syntax errors |
 | `RCH-E004` | `config` | `ConfigValidationError` | Configuration contains invalid values | Run `rch config validate` for detailed diagnostics |
 | `RCH-E005` | `config` | `ConfigEnvError` | Environment variable has invalid value | Check the environment variable value format |
-| `RCH-E006` | `config` | `ConfigProfileNotFound` | Profile not found in configuration | List available profiles with `rch config profiles` |
+| `RCH-E006` | `config` | `ConfigProfileNotFound` | Profile not found in configuration | RCH does not read configuration profiles; unset `RCH_PROFILE` |
 | `RCH-E007` | `config` | `ConfigNoWorkers` | No workers are configured | Add at least one worker to your configuration |
 | `RCH-E008` | `config` | `ConfigInvalidWorker` | Worker configuration is invalid | Verify worker hostname is correct |
 | `RCH-E009` | `config` | `ConfigSshKeyError` | SSH key path is invalid or inaccessible | Check that the SSH key file exists |

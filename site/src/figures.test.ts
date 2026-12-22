@@ -473,7 +473,8 @@ describe("agents: the captured output, drawn", () => {
     expect(refusals).toHaveLength(3);
     for (const { strict } of refusals) {
       expect(strict.line).toContain("policy allows it and retry budget remains");
-      expect(source).toContain(strict.line!.replace(/fallback \(.*?\) —/, "fallback ({reason}) —"));
+      // {code} is empty for these three causes.
+      expect(source).toContain(strict.line!.replace(/fallback \(.*?\) —/, "fallback{code} ({reason}) —"));
     }
   });
 });

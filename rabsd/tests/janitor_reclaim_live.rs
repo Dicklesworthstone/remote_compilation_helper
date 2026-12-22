@@ -20,11 +20,21 @@ struct Seeded {
     orphan_key: String,
 }
 
-fn seed() -> Seeded {
+fn private_root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let cas = mount_and_reconcile(&root.path().join("cas")).unwrap();
+    root
+}
+
+fn seed() -> Seeded {
+    let root = private_root();
+    let cas = root.path().join("cas");
+    seed_store(root, &cas)
+}
+
+fn seed_store(root: tempfile::TempDir, cas: &Path) -> Seeded {
+    let cas = mount_and_reconcile(cas).unwrap();
     let mut store = cas.store().lock().unwrap();
     let mut paths = Vec::new();
     let mut orphan_key = String::new();
@@ -229,4 +239,152 @@ fn recurring_accounting_and_quota_breach_never_enable_physical_deletion_implicit
         b"retain pinned raw bytes"
     );
     assert!(mount_and_reconcile(&fixture.root.path().join("cas")).is_ok());
+}
+
+/// A canonical compile service in its own folder, with a one second scrub
+/// interval. Its output goes to files, so no pipe can fill up.
+#[cfg(target_os = "linux")]
+struct Service {
+    child: std::process::Child,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Service {
+    fn start(root: &Path, scrub_objects: &str) -> Self {
+        let profile = root.join("service.json");
+        fs::write(
+            &profile,
+            serde_json::json!({
+                "version": "canonical-compile-service-v1",
+                "state_root": root,
+                "socket": root.join("service.sock"),
+                "max_roots": 1,
+                "jobs_per_root": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (stdout, stderr) = (root.join("service-stdout"), root.join("service-stderr"));
+        let child = Command::new(env!("CARGO_BIN_EXE_rabsd"))
+            .arg("--canonical-compile-service")
+            .arg(&profile)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("RABS_CONFIG", root.join("no-config.toml"))
+            .env("RABS_SCRUB_INTERVAL_SECS", "1")
+            .env("RABS_GC_INTERVAL_SECS", "1")
+            .env("RABS_SCRUB_MAX_OBJECTS", scrub_objects)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn scrubs(&self) -> Vec<Value> {
+        fs::read_to_string(&self.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row["kind"] == "janitor-cas-scrub")
+            .collect()
+    }
+
+    fn wait_until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "{what} never happened: {:?}\n{}",
+                self.scrubs(),
+                fs::read_to_string(&self.stderr).unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Service {
+    fn drop(&mut self) {
+        // This is the exact child this test created. It has usually exited.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_compile_service_finds_damage_in_its_own_store() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let root = private_root();
+    let state = root.path().join("canonical-compile-v1");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let fixture = seed_store(root, &state.join("cas"));
+    // Same size, one changed byte, and no healthy copy to repair it from.
+    let mut bytes = fs::read(&fixture.pinned).unwrap();
+    bytes[0] ^= 1;
+    fs::set_permissions(&fixture.pinned, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&fixture.pinned, &bytes).unwrap();
+
+    let mut service = Service::start(fixture.root.path(), "16");
+    service.wait_until("a completed scrub", |service| {
+        assert!(service.child.try_wait().unwrap().is_none());
+        service
+            .scrubs()
+            .iter()
+            .any(|row| row["state"] == "completed")
+    });
+    let scrubs = service.scrubs();
+    let first = scrubs.iter().find(|row| row["state"] == "completed");
+    assert_eq!(first.unwrap()["scanned_locations"], 2, "{scrubs:?}");
+    assert_eq!(first.unwrap()["quarantined_locations"], 1, "{scrubs:?}");
+    assert_eq!(first.unwrap()["repaired_locations"], 0, "{scrubs:?}");
+
+    let pid = i32::try_from(service.child.id()).unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    service.wait_until("the shutdown", |service| {
+        service.child.try_wait().unwrap().is_some()
+    });
+    assert!(service.child.wait().unwrap().success());
+
+    let reopened = mount_and_reconcile(&state.join("cas")).unwrap();
+    let mut store = reopened.store().lock().unwrap();
+    let held = store
+        .query(
+            "SELECT subject FROM quarantines WHERE scope = 'location'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        held,
+        [[rabs_cas::metadata_store::SqlValue::Text(
+            fixture.pinned.to_str().unwrap().into()
+        )]]
+    );
+    assert_eq!(fs::read(&fixture.pinned).unwrap(), bytes);
+    assert!(fixture.orphan.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_compile_service_refuses_unusable_maintenance_settings_before_it_listens() {
+    let root = private_root();
+    let mut service = Service::start(root.path(), "0");
+    service.wait_until("the refusal", |service| {
+        service.child.try_wait().unwrap().is_some()
+    });
+    assert_eq!(service.child.wait().unwrap().code(), Some(2));
+    let stderr = fs::read_to_string(&service.stderr).unwrap();
+    assert!(stderr.contains("RABS_SCRUB_MAX_OBJECTS"), "{stderr}");
+    assert!(!stderr.contains("canonical-service-listening"), "{stderr}");
 }

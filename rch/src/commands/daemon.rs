@@ -18,13 +18,15 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::helpers::configured_socket_path;
-use super::types::{
-    DaemonActionResponse, DaemonLogsResponse, DaemonReloadResponse, DaemonStatusResponse,
-};
-use super::{config_dir, send_daemon_command};
+use super::send_daemon_command;
+use super::types::{DaemonActionResponse, DaemonReloadResponse, DaemonStatusResponse};
 
 #[cfg(target_os = "linux")]
 mod force_stop;
+pub(super) mod handoff;
+mod logs;
+pub use logs::daemon_logs;
+pub(crate) use logs::running_daemon_log;
 
 #[derive(Debug, Deserialize)]
 struct ReloadApiResponse {
@@ -769,6 +771,7 @@ pub async fn daemon_start(ctx: &OutputContext) -> Result<()> {
                     success: false,
                     socket_path: socket_path_str.clone(),
                     message: Some("Daemon already running".to_string()),
+                    handoff: None,
                 },
             ));
         } else {
@@ -829,6 +832,7 @@ pub async fn daemon_start(ctx: &OutputContext) -> Result<()> {
                             success: true,
                             socket_path: socket_path_str.clone(),
                             message: Some("Daemon started successfully".to_string()),
+                            handoff: None,
                         },
                     ));
                 } else {
@@ -851,6 +855,7 @@ pub async fn daemon_start(ctx: &OutputContext) -> Result<()> {
                         success: false,
                         socket_path: socket_path_str.clone(),
                         message: Some("Process started but daemon did not respond".to_string()),
+                        handoff: None,
                     },
                 ));
             } else {
@@ -910,8 +915,13 @@ pub struct StopOptions {
     /// snapshot (0 = do not wait). Admission stays open while waiting, so a
     /// dispatcher whose builds outlast any drain window can still restart.
     pub wait_idle_secs: u64,
-    /// Interrupt active builds (after the drain window, if `drain` is set).
+    /// Stop although work is in flight (after the drain window, if `drain` is
+    /// set). Nothing kills the builds, but nothing checks on them either.
     pub force: bool,
+    /// Restart only: leave the builds in flight to the new daemon, after
+    /// checking that this is safe, and confirm each of them afterwards
+    /// (bd-xpan4.4).
+    pub handoff: bool,
 }
 
 /// In-flight work the daemon reported when asked about admission.
@@ -924,6 +934,8 @@ struct DaemonWorkload {
     queued_build_ids: Vec<u64>,
     client_lease_ids: Vec<String>,
     client_lease_scan_error: Option<String>,
+    /// `None` when the daemon doesn't report it.
+    borrowed_connection_build_ids: Option<Vec<u64>>,
 }
 
 impl DaemonWorkload {
@@ -934,6 +946,7 @@ impl DaemonWorkload {
             queued_build_ids: response.queued_build_ids,
             client_lease_ids: response.client_lease_ids,
             client_lease_scan_error: response.client_lease_scan_error,
+            borrowed_connection_build_ids: response.borrowed_connection_build_ids,
         }
     }
 
@@ -1353,6 +1366,31 @@ async fn admission_status_at(path: &Path) -> Result<RestartAdmissionResponse> {
     parse_admission_response(&response)
 }
 
+/// Nobody listens at this socket: its daemon ended without removing it. The
+/// next rchd replaces such a socket.
+async fn endpoint_is_stale(path: &Path) -> bool {
+    admission_status_at(path).await.is_err_and(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
+}
+
+/// Whether the original daemon ended without being asked to, for example
+/// killed for lack of memory. Its process can outlast its socket for a moment.
+async fn ended_by_itself(lease: &MaintenanceLease) -> bool {
+    for _ in 0..20 {
+        if lease.process.presence() == OwnerPresence::Absent {
+            return true;
+        }
+        if !endpoint_is_stale(&lease.path).await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 struct MaintenanceLease {
     path: PathBuf,
     fence: MaintenanceFence,
@@ -1667,6 +1705,7 @@ fn report_stopped(
                 success: true,
                 socket_path: socket_path_str.to_string(),
                 message: Some(how.to_string()),
+                handoff: None,
             },
         ));
     } else {
@@ -1686,6 +1725,7 @@ async fn stop_owned(
     lease: &mut MaintenanceLease,
     opts: StopOptions,
     restarting: bool,
+    handoff: Option<&mut handoff::Handoff>,
     ctx: &OutputContext,
 ) -> Result<()> {
     let style = ctx.theme();
@@ -1694,7 +1734,7 @@ async fn stop_owned(
     } else {
         "daemon stop"
     };
-    let workload = lease
+    let mut workload = lease
         .acquire(if restarting { "restart" } else { "stop" })
         .await?;
     if let Some(notice) = workload.orphan_notice()
@@ -1703,7 +1743,17 @@ async fn stop_owned(
         println!("{} {notice}", StatusIndicator::Warning.display(style));
     }
 
-    let mut decision = decide_stop_action(&workload, &opts);
+    let handing_off = handoff.is_some();
+    let mut decision = if let Some(handoff) = handoff {
+        workload = handoff.settle(lease, workload).await?;
+        if workload.is_idle() {
+            StopDecision::Proceed
+        } else {
+            StopDecision::Interrupt
+        }
+    } else {
+        decide_stop_action(&workload, &opts)
+    };
     if decision == StopDecision::Drain {
         if !ctx.is_json() {
             println!(
@@ -1730,7 +1780,7 @@ async fn stop_owned(
                         &remaining,
                         &[
                             "rch daemon stop --drain --drain-timeout <more seconds>",
-                            "rch daemon stop --force   # interrupts the listed builds",
+                            "rch daemon restart --handoff   # the listed builds go on",
                         ],
                         ctx,
                     ));
@@ -1745,18 +1795,24 @@ async fn stop_owned(
             return Err(refuse_stop(
                 command_name,
                 ErrorCode::WorkerAtCapacity,
-                "refusing to stop: builds are in flight (pass --drain to wait or --force to interrupt)",
+                "refusing to stop: builds are in flight (pass --drain to wait for them; \
+                 `rch daemon restart --handoff` restarts while they go on)",
                 &workload,
                 &[
                     "rch daemon stop --drain [--drain-timeout N]",
-                    "rch daemon stop --force",
+                    "rch daemon restart --handoff",
                 ],
                 ctx,
             ));
         }
         StopDecision::Interrupt => {
             if !ctx.is_json() {
-                println!("Stopping RCH daemon (interrupting in-flight builds)...");
+                let what = if handing_off {
+                    "the builds in flight go on"
+                } else {
+                    "without waiting for the builds in flight"
+                };
+                println!("Stopping RCH daemon ({what})...");
             }
             #[cfg(target_os = "linux")]
             verify_force_target(lease).await?;
@@ -1879,6 +1935,20 @@ async fn restart_ready(path: &Path, previous: Option<&str>) -> Result<()> {
     }
 }
 
+/// Start an rchd that no service manager owns.
+fn spawn_unmanaged(path: &Path) -> Result<tokio::process::Child> {
+    ensure_socket_parent(path)?;
+    Command::new("nohup")
+        .arg(which_rchd())
+        .args(daemon_start_args(path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false)
+        .spawn()
+        .context("failed to start daemon after confirmed shutdown")
+}
+
 async fn start_after_maintenance(
     path: &Path,
     previous: Option<&str>,
@@ -1887,7 +1957,8 @@ async fn start_after_maintenance(
 ) -> Result<()> {
     // A service manager may have already restarted the daemon. Never kill or
     // cycle that new process: it can have accepted unrelated builds already.
-    if path.try_exists()? {
+    // Starting its service once more changes nothing.
+    if path.try_exists()? && !endpoint_is_stale(path).await {
         return restart_ready(path, previous).await;
     }
     if let Some(scope) = systemd {
@@ -1897,16 +1968,7 @@ async fn start_after_maintenance(
             .await
             .map_err(anyhow::Error::msg)?;
     } else {
-        ensure_socket_parent(path)?;
-        Command::new("nohup")
-            .arg(which_rchd())
-            .args(daemon_start_args(path))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(false)
-            .spawn()
-            .context("failed to start daemon after confirmed shutdown")?;
+        spawn_unmanaged(path)?;
     }
     restart_ready(path, previous).await
 }
@@ -1916,8 +1978,6 @@ async fn daemon_maintenance(
     restarting: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
     let command_name = if restarting {
@@ -1931,10 +1991,7 @@ async fn daemon_maintenance(
         && !opts.yes
         && !ctx.is_json()
         && socket_path.exists()
-        && !Confirm::new()
-            .with_prompt("Interrupt in-flight builds if needed?")
-            .default(false)
-            .interact()?
+        && !super::confirm_or_explain_non_interactive("Stop even if builds are in flight?")?
     {
         println!("{} Aborted.", StatusIndicator::Info.display(ctx.theme()));
         return Ok(());
@@ -1944,6 +2001,8 @@ async fn daemon_maintenance(
     let mut launchd = None;
     let mut previous = None;
     let mut stopped_supervisor = None;
+    let mut handoff = None;
+    let mut already_gone = false;
     if socket_path.try_exists()? {
         if opts.wait_idle_secs > 0 {
             let waited = tokio::select! {
@@ -1978,6 +2037,13 @@ async fn daemon_maintenance(
                     result = tokio::time::timeout(LAUNCHD_OWNERSHIP_QUERY_TIMEOUT, detect_rchd_launchd_target()) => result.context("launchd ownership query timed out; no admission change was attempted")?,
                 };
             }
+            if opts.handoff {
+                handoff = Some(tokio::select! {
+                    biased;
+                    _ = signals.cancelled() => anyhow::bail!("maintenance cancelled before admission changed"),
+                    result = handoff::Handoff::prepare(socket_path, &lease.process, systemd, launchd.as_deref()) => result.context("no admission change was attempted")?,
+                });
+            }
         } else {
             stopped_supervisor = tokio::select! {
                 biased;
@@ -1986,18 +2052,29 @@ async fn daemon_maintenance(
             };
         }
         previous = Some(lease.fence.daemon_incarnation.clone());
+        let mut cancelled = false;
         let result = tokio::select! {
             biased;
-            _ = signals.cancelled() => Err(anyhow::anyhow!("maintenance cancelled by signal")),
-            result = stop_owned(&mut lease, opts, restarting, ctx) => result,
+            _ = signals.cancelled() => {
+                cancelled = true;
+                Err(anyhow::anyhow!("maintenance cancelled by signal"))
+            }
+            result = stop_owned(&mut lease, opts, restarting, handoff.as_mut(), ctx) => result,
         };
         if let Err(error) = result {
             let cleanup = lease.cleanup().await;
-            let detail = match cleanup {
-                Ok(cleanup) => format!("{error:#}; {cleanup}"),
-                Err(cleanup) => format!("{error:#}; {cleanup:#}"),
-            };
-            return Err(unconfirmed_stop(socket_path, detail));
+            // Only a daemon that did not answer the release can be gone.
+            already_gone =
+                restarting && !cancelled && cleanup.is_err() && ended_by_itself(&lease).await;
+            if !already_gone {
+                let detail = match cleanup {
+                    Ok(cleanup) => format!("{error:#}; {cleanup}"),
+                    Err(cleanup) => format!("{error:#}; {cleanup:#}"),
+                };
+                return Err(unconfirmed_stop(socket_path, detail));
+            }
+            // Its admission state went with it; only the start is left.
+            tracing::warn!("the old daemon ended by itself: {error:#}");
         }
     } else if restarting {
         // There is no prior peer to bind in this case. Preserve the ordinary
@@ -2022,11 +2099,34 @@ async fn daemon_maintenance(
     }
 
     if restarting {
-        tokio::select! {
-            biased;
-            _ = signals.cancelled() => anyhow::bail!("restart cancelled after confirmed shutdown; run `rch daemon start`"),
-            result = start_after_maintenance(socket_path, previous.as_deref(), systemd, launchd.as_deref()) => result?,
+        let mut report = None;
+        if let Some(handoff) = handoff {
+            // Builds are waiting for the new daemon: a signal does not stop this.
+            report = Some(
+                handoff
+                    .start(
+                        socket_path,
+                        previous.as_deref(),
+                        systemd,
+                        launchd.as_deref(),
+                    )
+                    .await?,
+            );
+        } else {
+            tokio::select! {
+                biased;
+                _ = signals.cancelled() => anyhow::bail!("restart cancelled after confirmed shutdown; run `rch daemon start`"),
+                result = start_after_maintenance(socket_path, previous.as_deref(), systemd, launchd.as_deref()) => result?,
+            }
         }
+        let unconfirmed = report
+            .as_ref()
+            .map_or(0, handoff::HandoffReport::unconfirmed);
+        let done = if already_gone {
+            "The old daemon had ended by itself; a new one was started"
+        } else {
+            "Daemon restarted"
+        };
         if ctx.is_json() {
             ctx.json(&ApiResponse::ok(
                 command_name,
@@ -2034,17 +2134,24 @@ async fn daemon_maintenance(
                     action: "restart".into(),
                     success: true,
                     socket_path: socket_path_str,
-                    message: Some(
-                        "Daemon restarted; new incarnation and open admission verified".into(),
-                    ),
+                    message: Some(format!(
+                        "{done}; new incarnation and open admission verified"
+                    )),
+                    handoff: report,
                 },
             ))?;
         } else {
             println!(
                 "{}",
                 StatusIndicator::Success
-                    .with_label(ctx.theme(), "Daemon restarted; open admission verified.")
+                    .with_label(ctx.theme(), &format!("{done}; open admission verified."))
             );
+            if let Some(report) = &report {
+                report.print(ctx);
+            }
+        }
+        if unconfirmed > 0 {
+            return Err(crate::doctor::DoctorExit(1).into());
         }
     } else {
         tokio::select! {
@@ -2228,137 +2335,6 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
             }
             return Err(crate::doctor::DoctorExit(1).into());
         }
-    }
-
-    Ok(())
-}
-
-/// Show daemon logs.
-pub fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
-    let style = ctx.theme();
-
-    // Try common log file locations first
-    let log_paths = vec![
-        PathBuf::from("/tmp/rchd.log"),
-        config_dir()
-            .map(|d| d.join("daemon.log"))
-            .unwrap_or_default(),
-        config_dir()
-            .map(|d| d.join("logs").join("daemon.log"))
-            .unwrap_or_default(),
-        dirs::cache_dir()
-            .map(|d| d.join("rch").join("daemon.log"))
-            .unwrap_or_default(),
-    ];
-
-    for path in &log_paths {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            let all_lines: Vec<&str> = content.lines().collect();
-            let start = all_lines.len().saturating_sub(lines);
-            let log_lines: Vec<String> = all_lines[start..].iter().map(|s| s.to_string()).collect();
-
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some(path.display().to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log file"),
-                    style.muted(":"),
-                    style.value(&path.display().to_string())
-                );
-
-                for line in &all_lines[start..] {
-                    println!("{}", line);
-                }
-            }
-
-            return Ok(());
-        }
-    }
-
-    // No log files found - try journald (for systemd service)
-    if let Ok(output) = std::process::Command::new("journalctl")
-        .args([
-            "--user",
-            "-u",
-            "rchd",
-            "-n",
-            &lines.to_string(),
-            "--no-pager",
-        ])
-        .output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let log_lines: Vec<String> = stdout.lines().map(|s| s.to_string()).collect();
-
-        // Check if we got actual log output (not just "No entries")
-        if !log_lines.is_empty()
-            && !stdout.contains("-- No entries --")
-            && !stdout.contains("No journal files were found")
-        {
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some("journalctl --user -u rchd".to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log source"),
-                    style.muted(":"),
-                    style.value("journalctl --user -u rchd")
-                );
-
-                for line in &log_lines {
-                    println!("{}", line);
-                }
-            }
-
-            return Ok(());
-        }
-    }
-
-    // No logs found anywhere
-    if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
-            "daemon logs",
-            DaemonLogsResponse {
-                log_file: None,
-                lines: vec![],
-                found: false,
-            },
-        ));
-    } else {
-        println!(
-            "{} No log file found.",
-            StatusIndicator::Warning.display(style)
-        );
-        println!("\n{}", style.key("Checked locations:"));
-        for path in &log_paths {
-            if !path.as_os_str().is_empty() {
-                println!("  {}", style.muted(&format!("• {}", path.display())));
-            }
-        }
-        println!("  {}", style.muted("• journalctl --user -u rchd"));
-        println!();
-        println!(
-            "{} If running via systemd, use: {}",
-            StatusIndicator::Info.display(style),
-            style.highlight("journalctl --user -u rchd -f")
-        );
     }
 
     Ok(())
@@ -2587,6 +2563,7 @@ mod tests {
             queued_build_ids: vec![43],
             client_lease_ids: Vec::new(),
             client_lease_scan_error: None,
+            borrowed_connection_build_ids: None,
         }
     }
 

@@ -212,12 +212,13 @@ bunx prettier       # NOT intercepted
 
 ```bash
 # Test specific commands
-rch classify "cargo build --release"
-rch classify "bun test"
-rch classify "gcc main.c -o main"
+rch diagnose --dry-run "cargo build --release"
+rch diagnose --dry-run "bun test"
+rch diagnose --dry-run "gcc main.c -o main"
 
-# Verbose output
-RCH_LOG_LEVEL=debug rch classify "command"
+# The result of each tier
+rch --json diagnose --dry-run "cargo build --release" |
+  jq '.data | {classification, tiers}'
 ```
 
 ## Extending the Classifier

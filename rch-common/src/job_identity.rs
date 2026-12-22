@@ -79,12 +79,11 @@ pub fn normalize_daemon_socket_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Resolve the durable client-lease directory using RCH's shared state-home
-/// policy.  Both the hook and restart remediator use this function so they
-/// cannot accidentally inspect different state roots.
+/// The directory for RCH state that must survive a reboot: `RCH_STATE_HOME`,
+/// else `$XDG_STATE_HOME/rch`, else `~/.local/state/rch`.
 #[must_use]
-pub fn default_job_lease_directory() -> PathBuf {
-    let state_dir = std::env::var_os("RCH_STATE_HOME")
+pub fn default_state_root() -> PathBuf {
+    std::env::var_os("RCH_STATE_HOME")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .or_else(|| {
@@ -95,8 +94,15 @@ pub fn default_job_lease_directory() -> PathBuf {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state/rch"))
         })
-        .unwrap_or_else(|| PathBuf::from("/tmp/rch"));
-    state_dir.join("job-leases")
+        .unwrap_or_else(|| PathBuf::from("/tmp/rch"))
+}
+
+/// Resolve the durable client-lease directory using RCH's shared state-home
+/// policy.  Both the hook and restart remediator use this function so they
+/// cannot accidentally inspect different state roots.
+#[must_use]
+pub fn default_job_lease_directory() -> PathBuf {
+    default_state_root().join("job-leases")
 }
 
 /// Descriptor-bound journal ownership shared by live writers, recovery and

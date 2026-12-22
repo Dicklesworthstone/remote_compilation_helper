@@ -318,6 +318,69 @@ fn deploy_refuses_a_pinned_target_before_draining_its_neighbors() {
     assert_eq!(*requests.lock().unwrap(), ["GET /status"]);
 }
 
+/// Agents and scripts run the commands that ask before they act, too. With
+/// nobody to answer, such a command changes nothing, exits 1 and names `--yes`.
+#[test]
+fn a_question_nobody_can_answer_names_the_flag_and_changes_nothing() {
+    const HOOK: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rch-hook"}]}]}}"#;
+    let temp = rch_common::testing::short_socket_dir();
+    let dir = temp.path();
+    let config = dir.join("config");
+    let socket = dir.join("rchd.sock");
+    for folder in ["config", ".claude", ".ssh"] {
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+    }
+    let workers = config.join("workers.toml");
+    let settings = dir.join(".claude/settings.json");
+    std::fs::write(&workers, TWO_WORKERS).unwrap();
+    std::fs::write(&settings, HOOK).unwrap();
+    std::fs::write(
+        dir.join(".ssh/config"),
+        "Host newbox\n  HostName 192.0.2.7\n  User ubuntu\n",
+    )
+    .unwrap();
+    let requests = serve_daemon(&socket, 1, "none");
+    let bin = env!("CARGO_BIN_EXE_rch");
+    std::os::unix::fs::symlink(bin, dir.join("rch-wkr")).unwrap();
+
+    for args in [
+        &["hook", "uninstall"][..],
+        &["cancel", "--all"],
+        &["daemon", "stop", "--force"],
+        &["daemon", "restart", "--force"],
+        &["fleet", "deploy"],
+        &["fleet", "rollback"],
+        &["fleet", "drain", "--all"],
+        &["workers", "drain", "w1"],
+        &["workers", "disable", "w1"],
+        &["workers", "discover", "--add"],
+    ] {
+        let output = Command::new(bin)
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", dir)
+            .env("PATH", dir)
+            .env("RCH_CONFIG_DIR", &config)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("RCH_SOCKET_PATH", &socket)
+            .arg("--no-self-healing")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("re-run with --yes"), "{args:?}: {message}");
+        let sent = requests.lock().unwrap().clone();
+        assert!(
+            sent.iter().all(|line| line.starts_with("GET ")),
+            "{args:?} asked the daemon for a change: {sent:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), HOOK);
+        assert_eq!(std::fs::read_to_string(&workers).unwrap(), TWO_WORKERS);
+    }
+}
+
 #[test]
 fn drain_reports_a_worker_still_busy_at_the_timeout() {
     let dir = rch_common::testing::short_socket_dir();

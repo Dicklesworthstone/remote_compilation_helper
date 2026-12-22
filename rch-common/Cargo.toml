@@ -70,6 +70,9 @@ full = [
     "dep:chrono",
     "dep:rand",
     "dep:regex",
+    # `hooks` rewrites settings files that belong to the user. Without this, a
+    # daemon built apart from `rch` would sort every key in them.
+    "serde_json/preserve_order",
 ]
 runtime = ["dep:tokio", "dep:uuid"]
 ssh = ["runtime", "dep:openssh", "dep:whoami", "dep:rustix", "dep:libproc"]

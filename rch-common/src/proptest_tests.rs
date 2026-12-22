@@ -639,7 +639,7 @@ mod tests {
                     proptest::option::of("[a-z_]{3,64}"),
                     proptest::option::of(1i64..4_102_444_800_000i64),
                 ),
-                proptest::collection::vec(any::<[u64; 3]>(), 0..4),
+                proptest::collection::vec(any::<[u64; 4]>(), 0..4),
                 proptest::option::of(any::<(u32, u64)>()),
             )
                 .prop_map(
@@ -687,11 +687,12 @@ mod tests {
                             build_disk_total_gb: disk_total_gb,
                             build_disk_reservations_v1: reservations
                                 .into_iter()
-                                .map(|[free_bytes, reserved_bytes, floor_bytes]| {
+                                .map(|[free_bytes, reserved_bytes, floor_bytes, written_bytes]| {
                                     BuildDiskReservation {
                                         free_bytes,
                                         reserved_bytes,
                                         floor_bytes,
+                                        written_bytes,
                                     }
                                 })
                                 .collect(),

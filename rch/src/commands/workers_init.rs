@@ -535,13 +535,10 @@ pub async fn workers_discover(
     for host in &hosts {
         let selected_for_import = add
             && (yes
-                || dialoguer::Confirm::new()
-                    .with_prompt(format!(
-                        "Add {} ({}@{})?",
-                        host.alias, host.user, host.hostname
-                    ))
-                    .default(false)
-                    .interact()?);
+                || super::confirm_or_explain_non_interactive(&format!(
+                    "Add {} ({}@{})?",
+                    host.alias, host.user, host.hostname
+                ))?);
         let mut worker = if selected_for_import {
             Some(discovered_worker(host)?)
         } else {

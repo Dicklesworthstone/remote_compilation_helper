@@ -351,11 +351,15 @@ pub(crate) enum RestartAdmissionWait {
 /// been seen, an unreachable daemon is the restart in progress, so keep
 /// waiting for it. If no barrier was ever seen, a probe error keeps the
 /// previous meaning: proceed and let selection and recovery handle the daemon.
+/// `refused` says that the daemon has just refused this build because of the
+/// barrier. That counts as having seen it: the old daemon can remove its socket
+/// before the first probe, and the new one needs a moment to create its own.
 /// `on_wait` runs before each sleep (the caller heartbeats and reports).
 /// After a closed observation, later probes share the remaining wait budget;
 /// a stalled socket cannot extend that budget by its independent I/O timeout.
 pub(crate) async fn wait_for_restart_admission<F, Fut>(
     mut probe: F,
+    refused: bool,
     bound: Duration,
     poll: Duration,
     mut on_wait: impl FnMut() -> anyhow::Result<()>,
@@ -365,9 +369,10 @@ where
     Fut: std::future::Future<Output = anyhow::Result<bool>>,
 {
     let started = tokio::time::Instant::now();
-    let mut saw_closed = false;
+    let mut saw_closed = refused;
+    let mut probed = false;
     loop {
-        let observation = if saw_closed {
+        let observation = if std::mem::replace(&mut probed, true) {
             let remaining = bound.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Ok(RestartAdmissionWait::StillClosed);
@@ -396,6 +401,12 @@ where
     }
 }
 
+/// The one selection error that this client produces itself, before it opens a
+/// socket. Compare the whole text: a daemon's answer never equals it.
+pub(super) const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
+     resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
+     project pin (`rustup show`) before retrying; a worker default is not a substitute.";
+
 /// An optional field must not turn a failed client-side Rustup resolution into
 /// permission to use the worker's default compiler. Apply the same preflight to
 /// actual admission and dry-run diagnostics, before any socket or queue owner
@@ -414,12 +425,7 @@ fn unresolved_toolchain_refusal(
     }
     Some(SelectionResponse {
         worker: None,
-        reason: SelectionReason::SelectionError(
-            "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
-             resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
-             project pin (`rustup show`) before retrying; a worker default is not a substitute."
-                .to_owned(),
-        ),
+        reason: SelectionReason::SelectionError(CLIENT_TOOLCHAIN_UNRESOLVED.to_owned()),
         build_id: None,
         diagnostics: None,
     })
@@ -3170,6 +3176,13 @@ mod bounded_ipc_tests {
             script: &[Option<bool>],
             bound_ms: u64,
         ) -> (RestartAdmissionWait, usize, usize) {
+            run_after(false, script, bound_ms).await
+        }
+        async fn run_after(
+            refused: bool,
+            script: &[Option<bool>],
+            bound_ms: u64,
+        ) -> (RestartAdmissionWait, usize, usize) {
             let mut script: VecDeque<Option<bool>> = script.iter().copied().collect();
             let mut probes = 0;
             let mut waits = 0;
@@ -3182,6 +3195,7 @@ mod bounded_ipc_tests {
                     };
                     std::future::ready(result)
                 },
+                refused,
                 Duration::from_millis(bound_ms),
                 Duration::from_millis(1),
                 || {
@@ -3218,6 +3232,17 @@ mod bounded_ipc_tests {
             run(&[Some(true)], 0).await,
             (RestartAdmissionWait::StillClosed, 1, 0)
         );
+        // The daemon refused this build and was gone before the first probe.
+        assert_eq!(
+            run_after(true, &[None, None, Some(false)], 60_000).await,
+            (RestartAdmissionWait::Open, 3, 2)
+        );
+        // Refused, and admission is open again: ask at once, however short
+        // the wait may be.
+        assert_eq!(
+            run_after(true, &[Some(false)], 0).await,
+            (RestartAdmissionWait::Open, 1, 0)
+        );
     }
 
     #[tokio::test]
@@ -3237,6 +3262,7 @@ mod bounded_ipc_tests {
                         }
                     }
                 },
+                false,
                 Duration::from_millis(100),
                 Duration::ZERO,
                 || Ok(()),
@@ -3257,6 +3283,7 @@ mod bounded_ipc_tests {
                 probes += 1;
                 std::future::ready(Ok(true))
             },
+            false,
             Duration::from_secs(30),
             Duration::from_secs(1),
             || anyhow::bail!("durable heartbeat failed"),

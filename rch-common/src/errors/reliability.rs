@@ -561,7 +561,7 @@ impl ReliabilityReasonCode {
             }
             Self::WorkersHealthy => "No action needed.",
             Self::WorkerCircuitOpen => {
-                "Run `rch workers reset-circuit <worker>` once the underlying issue is fixed."
+                "Run `rch workers enable <worker>` once the underlying issue is fixed; it closes the circuit and also ends a disable or a drain."
             }
             Self::WorkerUnreachable => "Verify SSH connectivity with `rch workers probe <worker>`.",
             Self::WorkerDegraded => {
@@ -579,10 +579,10 @@ impl ReliabilityReasonCode {
             }
             Self::DiskPressureUnavailable => "Start the daemon with `rch daemon start` and retry.",
             Self::WorkerDiskPressureCritical => {
-                "Run `rch worker disk-cleanup --worker <name>` immediately."
+                "Preview what can be freed now with `rch gc --workers <worker>`; `--apply` removes it."
             }
             Self::WorkerDiskPressureWarning => {
-                "Plan a `rch worker disk-cleanup --worker <name>` cycle."
+                "Plan a cleanup: `rch gc --workers <worker>` previews it, `--apply` removes what it lists."
             }
             Self::WorkerDiskPressureHealthy => "No action needed.",
             Self::WorkerDiskPressureTelemetryGap => {
@@ -614,11 +614,15 @@ impl ReliabilityReasonCode {
             Self::RepoConvergenceUnavailable => {
                 "Start the daemon with `rch daemon start` and retry."
             }
-            Self::RepoConvergenceFailed => "Run `rch repo sync --all` to drive convergence.",
-            Self::RepoConvergenceDrift => "Run `rch repo sync --all` to refresh worker state.",
+            Self::RepoConvergenceFailed => {
+                "Find the workers with `rch convergence status`, then run `rch convergence repair <worker>` for each."
+            }
+            Self::RepoConvergenceDrift => {
+                "Preview the repair of a worker with `rch convergence dry-run <worker>`, then run `rch convergence repair <worker>`."
+            }
             Self::RepoConvergenceNoWorkers => "No action needed.",
             Self::RepoConvergenceReady => "No action needed.",
-            Self::WorkerRepoNotReady => "Run `rch repo sync --worker <name>` to converge.",
+            Self::WorkerRepoNotReady => "Run `rch convergence repair <worker>` to converge.",
             Self::HelperAvailable => "No action needed.",
             Self::HelperMissing => "Install the missing helper via the system package manager.",
             Self::HelperProbeUnavailable => {
@@ -828,7 +832,7 @@ impl ReliabilityReasonCode {
                     "`rch workers list` returns an empty list",
                 ],
                 diagnosis_steps: &[
-                    "rch workers list --json | jq '.data | length'",
+                    "rch workers list --json | jq '.data.count'",
                     "cat ~/.config/rch/workers.toml",
                 ],
                 remediation_steps: &[
@@ -838,7 +842,7 @@ impl ReliabilityReasonCode {
                 verification_command: "rch doctor --reliability --scope=topology --json",
                 escalation: Some(
                     "If no remote worker is available, the project may need a local-only \
-                     config: `rch config set general.enabled=false` to skip the hook entirely.",
+                     config: `rch config set general.enabled false` to skip the hook entirely.",
                 ),
                 references: &[
                     "AGENTS.md > Architecture > Worker Fleet Management",
@@ -854,9 +858,9 @@ impl ReliabilityReasonCode {
                     "Hook latency spikes (no fast remote target)",
                 ],
                 diagnosis_steps: &[
-                    "rch status --workers --json | jq '.data.workers[] | {id, status, last_error}'",
+                    "rch status --workers --json | jq '.data.daemon.workers[] | {id, status, last_error}'",
                     "rch workers probe --all --verbose",
-                    "for w in $(rch workers list --json | jq -r '.data[].id'); do echo \"--- $w ---\"; rch workers probe --worker=$w --verbose; done",
+                    "for w in $(rch workers list --json | jq -r '.data.workers[].id'); do echo \"--- $w ---\"; rch workers probe $w --verbose; done",
                 ],
                 remediation_steps: &[
                     "# 1. Check network from this host:",
@@ -869,7 +873,7 @@ impl ReliabilityReasonCode {
                 verification_command: "rch doctor --reliability --scope=topology",
                 escalation: Some(
                     "If all workers are reachable via raw SSH but RCH still reports \
-                     unhealthy, capture daemon logs with `rch daemon logs --tail=200 --json` \
+                     unhealthy, capture daemon logs with `rch daemon logs -n 200 --json` \
                      and file an issue. This is likely a daemon-side regression.",
                 ),
                 references: &[
@@ -885,17 +889,17 @@ impl ReliabilityReasonCode {
                     "Builds still succeed but on a shrunk fleet",
                 ],
                 diagnosis_steps: &[
-                    "rch status --workers --json | jq '.data.workers[] | select(.status != \"ready\") | {id, status, last_error}'",
+                    "rch status --workers --json | jq '.data.daemon.workers[] | select(.status != \"healthy\") | {id, status, last_error}'",
                     "rch workers probe --all --verbose 2>&1 | grep -E 'FAIL|ERROR'",
                 ],
                 remediation_steps: &[
                     "# Identify the unhealthy worker(s):",
-                    "UNHEALTHY=$(rch status --workers --json | jq -r '.data.workers[] | select(.status != \"ready\") | .id')",
+                    "UNHEALTHY=$(rch status --workers --json | jq -r '.data.daemon.workers[] | select(.status != \"healthy\") | .id')",
                     "# Probe each in turn for forensics:",
-                    "for w in $UNHEALTHY; do rch workers probe --worker=$w --verbose; done",
+                    "for w in $UNHEALTHY; do rch workers probe $w --verbose; done",
                     "# If the cause is a transient network blip, the daemon may auto-recover.",
-                    "# Force-clear the circuit breaker if needed:",
-                    "rch workers reset-circuit --worker=<id>",
+                    "# Close the circuit breaker if needed (this also ends a disable or a drain):",
+                    "rch workers enable <id>",
                 ],
                 verification_command: "rch doctor --reliability --scope=topology",
                 escalation: None,
@@ -905,13 +909,13 @@ impl ReliabilityReasonCode {
             WorkerUnreachable => Some(RunbookEntry {
                 symptoms: &[
                     "Single worker reports `RCH-R010` (Critical) in topology",
-                    "`rch workers probe --worker=<id>` fails with SSH error",
+                    "`rch workers probe <id>` fails with SSH error",
                     "Builds skip this worker via selection but fleet still works",
                 ],
                 diagnosis_steps: &[
-                    "rch workers probe --worker=<id> --verbose",
+                    "rch workers probe <id> --verbose",
                     "ssh -i <identity> <user>@<host> 'echo ok'  # raw SSH test",
-                    "rch workers list --json | jq '.data[] | select(.id==\"<id>\")'",
+                    "rch workers list --json | jq '.data.workers[] | select(.id==\"<id>\")'",
                 ],
                 remediation_steps: &[
                     "# If raw SSH works but rch probe fails, the daemon's SSH cache may be stale:",
@@ -920,7 +924,7 @@ impl ReliabilityReasonCode {
                     "ping <host>",
                     "ssh -vvv -i <identity> <user>@<host>",
                 ],
-                verification_command: "rch workers probe --worker=<id>",
+                verification_command: "rch workers probe <id>",
                 escalation: None,
                 references: &["AGENTS.md > Worker Fleet Management"],
                 authored_at: "2026-05-16",
@@ -932,13 +936,14 @@ impl ReliabilityReasonCode {
                     "Build failures from this worker recently exceeded the threshold",
                 ],
                 diagnosis_steps: &[
-                    "rch status --workers --json | jq '.data.workers[] | select(.id==\"<id>\") | {circuit_state, consecutive_failures, last_error}'",
-                    "rch daemon logs --tail=200 | grep <worker-id>",
+                    "rch status --workers --json | jq '.data.daemon.workers[] | select(.id==\"<id>\") | {circuit_state, consecutive_failures, last_error}'",
+                    "rch daemon logs -n 200 | grep <worker-id>",
                 ],
                 remediation_steps: &[
-                    "# Manual reset (use after confirming the underlying cause is resolved):",
-                    "rch workers reset-circuit --worker=<id>",
-                    "# Or wait for auto-recovery (typically 5 minutes after the last failure)",
+                    "# Close the circuit once the cause is fixed (this also ends a disable or a drain):",
+                    "rch workers enable <id>",
+                    "# Or wait: this shows the seconds until the daemon tries the worker again",
+                    "rch status --workers --json | jq '.data.daemon.workers[] | select(.id==\"<id>\") | .recovery_in_secs'",
                 ],
                 verification_command: "rch doctor --reliability --scope=topology",
                 escalation: None,
@@ -956,7 +961,7 @@ impl ReliabilityReasonCode {
                 diagnosis_steps: &[
                     "ls -la /tmp/rch.sock        # socket exists?",
                     "pgrep -af rchd              # process running?",
-                    "rch daemon logs --tail=50",
+                    "rch daemon logs -n 50",
                 ],
                 remediation_steps: &[
                     "rch daemon start            # cold-start if not running",
@@ -1014,18 +1019,18 @@ impl ReliabilityReasonCode {
                     "Builds may compile against the wrong revision",
                 ],
                 diagnosis_steps: &[
-                    "rch status --json | jq '.data.repo_convergence'",
-                    "rch workers probe --all --verbose | grep -E 'commit|revision'",
+                    "rch convergence status",
+                    "rch convergence dry-run <id>  # what a repair would change on this worker",
                 ],
                 remediation_steps: &[
-                    "# Force a fresh sync to all workers:",
+                    "# Repair the worker that failed:",
+                    "rch convergence repair <id>",
+                    "# To send the project's sources to every worker ahead of the next build:",
                     "rch cache warm",
-                    "# If a specific worker is the outlier, target it:",
-                    "rch cache warm --workers <id>",
                 ],
                 verification_command: "rch doctor --reliability --scope=convergence",
                 escalation: None,
-                references: &["br-4zm6u (rch cache warm subcommand)"],
+                references: &["rch convergence repair --help"],
                 authored_at: "2026-05-16",
             }),
 
@@ -1045,8 +1050,9 @@ impl ReliabilityReasonCode {
                     "# Validate the TOML structure first:",
                     "rch config lint",
                     "# If a key has the wrong type, the error message names the line.",
-                    "# To start from a known-good template:",
-                    "rch config init --force",
+                    "# To start from a known-good template, keep the broken file under another name:",
+                    "mv ~/.config/rch/config.toml ~/.config/rch/config.toml.broken",
+                    "rch config init",
                 ],
                 verification_command: "rch doctor --reliability --scope=rollout",
                 escalation: None,

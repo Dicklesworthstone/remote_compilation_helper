@@ -9733,6 +9733,7 @@ mod tests {
                 free_bytes: 75 * GIB,
                 reserved_bytes: reserved_gib * GIB,
                 floor_bytes: 10 * GIB,
+                written_bytes: 0,
             }],
             ..Default::default()
         };

@@ -353,10 +353,11 @@ rch daemon restart
 ### Generate Fresh Config
 
 ```bash
+# Writes templates; files that already exist stay as they are
 rch config init
 
-# Or with specific profile
-rch config init --profile prod
+# Or answer questions; asks before it overwrites a file
+rch config init --wizard
 ```
 
 ## Debug Mode
@@ -371,12 +372,16 @@ RCH_LOG_LEVEL=debug rch config show --sources
 RCH_LOG_LEVEL=debug rch daemon start 2>&1 | grep -i config
 ```
 
-## Export/Import Configuration
+## Copy a Configuration to Another Machine
 
 ```bash
-# Export effective config
-rch config export > rch-config-backup.toml
+# The settings are plain files
+scp ~/.config/rch/config.toml ~/.config/rch/workers.toml other-machine:.config/rch/
 
-# Import on another machine
-rch config import rch-config-backup.toml
+# On the other machine
+rch config validate
 ```
+
+`rch config export` prints the effective settings as shell variables (`--format
+shell` or `env`) or as JSON or TOON. There is no import; to use the shell form,
+run `source <(rch config export)`.

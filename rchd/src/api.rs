@@ -4930,6 +4930,7 @@ async fn admission_response(
         .partition(|build| crate::cancellation::is_orphaned_build(build, now));
     response.active_build_ids = active.into_iter().map(|build| build.id).collect();
     response.orphaned_build_ids = orphaned.into_iter().map(|build| build.id).collect();
+    response.borrowed_connection_build_ids = Some(ctx.history.builds_on_lent_connections());
     response.queued_build_ids = ctx
         .history
         .queued_builds()
@@ -12604,6 +12605,7 @@ mod tests {
                     free_bytes: 200 * GIB,
                     reserved_bytes: reserved_gib * GIB,
                     floor_bytes: 10 * GIB,
+                    written_bytes: 0,
                 }],
                 build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
                     capacity_slots: 8,
@@ -25820,6 +25822,7 @@ mod tests {
             free_bytes: 75 * GIB,
             reserved_bytes: 46 * GIB,
             floor_bytes: 10 * GIB,
+            written_bytes: 0,
         }];
         worker.set_capabilities(live).await;
         for (growth, expected) in [(20, short(76)), (19, None)] {
@@ -26076,6 +26079,7 @@ mod tests {
                     free_bytes: 75 * GIB,
                     reserved_bytes: reserved_gib * GIB,
                     floor_bytes: 10 * GIB,
+                    written_bytes: 0,
                 })
                 .into_iter()
                 .collect(),

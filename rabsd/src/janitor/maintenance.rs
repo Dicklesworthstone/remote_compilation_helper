@@ -112,6 +112,12 @@ struct Config {
     scrub: ScrubConfig,
 }
 
+/// Whether the maintenance thread will accept its `RABS_GC_*` and
+/// `RABS_SCRUB_*` settings, for an owner that reports readiness before it runs.
+pub(crate) fn check_maintenance_settings() -> Result<(), String> {
+    Config::from_environment().map(|_| ())
+}
+
 impl Config {
     fn from_environment() -> Result<Self, String> {
         let read = |key: &str| match std::env::var(key) {

@@ -6,6 +6,7 @@
 
 use crate::patterns;
 use crate::protocol::{HookInput, HookOutput};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(serde::Serialize)]
@@ -33,12 +34,13 @@ struct HookReply<'a> {
 ///
 /// The wire types, their constructors and `to_hook_json` are rch-common/src/protocol.rs; the verdict
 /// is `classify_command`. The steps between them follow the Unix default-config path shared by
-/// both frontends in rch-common/src/hook_decision.rs. site/src/facts.ts checks those paths.
+/// both frontends in rch-common/src/hook_decision.rs. `the_websites_demo_answers_like_this_hook`
+/// (rch-hook/tests/protocol.rs) compiles this file too and compares its answers with the real hook's.
 /// With no configured job rules, empty, unparseable and non-Bash input falls open; a non-compilation command
 /// is allowed, with a note when its shell structure declined a build; a confidence below the
 /// threshold stays local; otherwise the build is delegated to `rch exec --`, keeping a compound
 /// command's prefix and leaving that prefix to the user's permission rules.
-#[wasm_bindgen]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn hook(input: &str, confidence_threshold: f64) -> String {
     let input = input.trim();
     let mut stderr = Vec::new();

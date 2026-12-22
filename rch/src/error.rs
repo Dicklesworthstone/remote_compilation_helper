@@ -595,7 +595,7 @@ pub enum HookError {
     #[error("RCH hook is already installed")]
     #[diagnostic(
         code("RCH-E504"),
-        help("Use 'rch uninstall' to remove and reinstall if needed")
+        help("Use 'rch hook uninstall' to remove and reinstall if needed")
     )]
     AlreadyInstalled,
 
@@ -609,7 +609,7 @@ pub enum HookError {
     #[diagnostic(
         code("RCH-E506"),
         help(
-            "Not all AI coding agents support hook integration. Check 'rch agent list' for supported agents."
+            "Not all AI coding agents support hook integration. Check 'rch agents list --all' for supported agents."
         )
     )]
     NotSupported {

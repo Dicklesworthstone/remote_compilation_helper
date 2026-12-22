@@ -484,6 +484,9 @@ impl SharedRuntime {
             (1..=4096).contains(&max_roots) && (1..=4096).contains(&jobs_per_root),
             "canonical service root and per-root job limits must be between 1 and 4096",
         )?;
+        // The maintenance thread would refuse these only after the service
+        // had announced itself.
+        crate::janitor::check_maintenance_settings().map_err(invalid)?;
         private_directory(state_root)?;
         let state = Arc::new(StateOwner::acquire(state_root)?);
         // The state owner stays locked through pool shutdown. Every returned
@@ -499,7 +502,7 @@ impl SharedRuntime {
                 .map_err(io::Error::other)?,
         );
         let coord = Arc::new(
-            CoordLive::with_cas(cas)
+            CoordLive::with_cas(Arc::clone(&cas))
                 .with_release_authorization(build_identity.clone(), release_mode),
         );
         coord
@@ -519,6 +522,18 @@ impl SharedRuntime {
         let options = DaemonRunOptions {
             coord_work: Some(stop_on_exit(
                 coordinator_work(Arc::clone(&coord)),
+                Arc::clone(&stopped),
+                Arc::clone(&controller),
+            )),
+            // The service holds this store for as long as it runs, so no
+            // operator command or other daemon can check or collect it. The
+            // thread defers to every admitted Cargo root.
+            janitor_work: Some(stop_on_exit(
+                crate::janitor::store::janitor_work_with_gc(
+                    Ok(cas),
+                    crate::janitor::store::quota_from_environment(),
+                    Arc::clone(&coord),
+                ),
                 Arc::clone(&stopped),
                 Arc::clone(&controller),
             )),

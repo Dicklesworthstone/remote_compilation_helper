@@ -5,5 +5,10 @@ exclude = [
     "*/examples/*",
 ]
 
+# The first fetch of asupersync brings its whole history (about 760 MB). Cargo's own Git client then
+# needs more than 15 minutes on one core to index it, without a word; the git program needs three.
+[net]
+git-fetch-with-cli = true
+
 [build]
 rustflags = ["-Z", "threads=4"]

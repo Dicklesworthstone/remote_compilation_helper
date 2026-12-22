@@ -277,8 +277,9 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   Project and environment settings still take precedence.
 - `sync_timeout_ms` (u64, optional; `1000..=3600000`) — Per-attempt timeout for
   uploading source to the worker. When unset, RCH uses a payload-aware default:
-  30 seconds plus one second per MiB at a conservative 1 MiB/s floor, capped at
-  one hour. Each retry receives this full timeout and resumes the same partial
+  30 seconds plus four seconds per MiB (256 KiB/s, or a slower `bwlimit_kbps`),
+  capped at one hour. Up to version 2.1.48 it was one second per MiB. Each retry
+  receives this full timeout and resumes the same partial
   immutable-base upload. This setting does not affect remote Cargo execution or
   artifact-return timeouts.
 - `source_sync_silence_timeout_secs` (u64, default `120`) — Abort a source sync
@@ -659,6 +660,16 @@ These are read by the hook configuration loader:
 - `RCH_SYNC_TIMEOUT_MS` (per-attempt source-upload timeout; `1000..=3600000`)
 - `RCH_CANONICAL_PROJECT_ROOT`
 - `RCH_ALIAS_PROJECT_ROOT`
+- `RCH_TEST_SLOTS`, `RCH_CHECK_SLOTS` (`[compilation] test_slots`, `check_slots`)
+- `RCH_EXTERNAL_TIMEOUT_ENABLED` (`[compilation] external_timeout_enabled`)
+- `RCH_ENV_ALLOWLIST` (`[environment] allowlist`, comma-separated; replaces the configured list)
+- `RCH_HOOK_STARTS_DAEMON`, `RCH_DAEMON_INSTALLS_HOOKS` (the `[self_healing]` keys of the same name;
+  `0` or `false` switches one off, `RCH_NO_SELF_HEALING=1` both)
+- `RCH_ALLOW_FOREIGN_ARTIFACTS` (`1` keeps programs built for another platform instead of failing with
+  `RCH-E327`)
+- `RCH_STALE_TARGET_REAP_HOURS` (idle hours before an abandoned per-job target folder on a worker may be
+  removed; default `12`, at least `1`; also read by `rchd`)
+- `RCH_NO_UPDATE_CHECK` (set to anything: no background check for a new version)
 
 `rch config export` emits the loader-consumed names above so exported shell or
 `.env` output can be sourced directly. Use `rch config show --sources` to verify
@@ -672,6 +683,8 @@ which layer supplied each value.
 - `RCH_TRANSFER_ZSTD_LEVEL` (legacy alias for `RCH_COMPRESSION_LEVEL`, lowest precedence)
 - `RCH_WORKER` (preferred worker override)
 - `RCH_WORKERS` (comma-separated preferred worker override list)
+- `RCH_FLEET_WAIT_SECS` (seconds a fleet command waits for another one to finish; default `0`, fail at
+  once)
 
 SSH identities are per worker (`identity_file` in `workers.toml`); there is no
 global `RCH_SSH_KEY` override.
