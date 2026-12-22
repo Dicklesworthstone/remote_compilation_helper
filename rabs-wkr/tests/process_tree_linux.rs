@@ -40,13 +40,25 @@ fn namespace_supported() -> bool {
     ok
 }
 
-fn link_or_copy(src: &std::path::Path, dst: &std::path::Path) {
-    if std::fs::hard_link(src, dst).is_err() {
-        std::fs::copy(src, dst).unwrap();
+/// The host's compiler without the rest of its toolchain, shared by the tests
+/// that run at the same time (about 600 MB).
+///
+/// It is a copy. A hard link changes the ctime of the host's own files, so
+/// every other capture of that toolchain on the machine, in another test or
+/// in a running worker, would see it change.
+fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> std::sync::Arc<tempfile::TempDir> {
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
+    static STAGED: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
+    let mut shared = STAGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(staged) = shared.upgrade() {
+        return staged;
     }
+    let staged = Arc::new(copy_minimal_rustc(host_toolchain));
+    *shared = Arc::downgrade(&staged);
+    staged
 }
 
-fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
+fn copy_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let staged = tempfile::Builder::new()
         .prefix("rabs-min-rustc-")
@@ -57,7 +69,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("lib")).unwrap();
     let rustc_src = host_toolchain.join("bin/rustc");
-    link_or_copy(&rustc_src, &root.join("bin/rustc"));
+    std::fs::copy(&rustc_src, root.join("bin/rustc")).unwrap();
 
     let vv = std::process::Command::new(&rustc_src)
         .arg("-vV")
@@ -77,7 +89,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
         if (name_str.starts_with("librustc_driver-") || name_str.starts_with("libLLVM"))
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join("lib").join(&name));
+            std::fs::copy(entry.path(), root.join("lib").join(&name)).unwrap();
         }
     }
 
@@ -92,7 +104,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
             && !name_str.starts_with("libproc_macro-")
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join(&rel_target_lib).join(&name));
+            std::fs::copy(entry.path(), root.join(&rel_target_lib).join(&name)).unwrap();
         }
     }
     let rel_target_bin = format!("lib/rustlib/{host_triple}/bin");
@@ -101,7 +113,7 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
         if src_tool.is_file() {
             let dst_tool = root.join(&rel_target_bin).join(rel_tool);
             std::fs::create_dir_all(dst_tool.parent().unwrap()).unwrap();
-            link_or_copy(&src_tool, &dst_tool);
+            std::fs::copy(&src_tool, &dst_tool).unwrap();
         }
     }
     staged
@@ -220,7 +232,10 @@ fn canonical_action_observes_only_worker_authored_jobserver_env() {
     let workspace = tempfile::tempdir().expect("workspace tempdir");
     let cargo_home = tempfile::tempdir().expect("cargo-home tempdir");
     let home = tempfile::tempdir().expect("home tempdir");
-    let host_budget_root = tempfile::tempdir().expect("host budget tempdir");
+    let host_budget_root = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir()
+        .expect("host budget tempdir");
     let host_budget = rabs_wkr::host_budget::HostBudget::open(host_budget_root.path(), 6)
         .expect("fixed shared host capacity");
 
@@ -512,7 +527,9 @@ fn main() {
         captured_stdin: None,
     };
     let original = request.clone();
-    let control = ExecutionControl::new(std::time::Duration::from_secs(120)).unwrap();
+    // Only a guard against a hang. It also covers copying and hashing the staged
+    // toolchain, minutes of work for an unoptimized build next to other tests.
+    let control = ExecutionControl::new(std::time::Duration::from_secs(600)).unwrap();
     let result = execute_canonical_controlled(
         &request,
         cargo_home.path(),

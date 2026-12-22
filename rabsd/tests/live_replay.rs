@@ -9,12 +9,13 @@
 mod test_util;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 
 use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, PutOutcome, put_if_absent};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::metadata_store::{RabsMetadataStore, digest_key};
-use rabs_cas::publication::{OfferPreparedActionResult, PublicationOutcome};
+use rabs_cas::publication::{OfferPreparedActionResult, PublicationOutcome, authority_digest};
 use rabs_cas::serving_state::ServeDecision;
 use rabs_cas::test_support::{
     divergent_offer_with_manifest_bytes, install_admission_world, install_admission_world_with_ids,
@@ -126,10 +127,17 @@ fn matching_comparison(
     };
     install_admission_world_with_ids(&mut *cas.store().lock().unwrap(), &authority, ids);
     let mut comparison = original.clone();
+    comparison
+        .authority
+        .action_generation
+        .created_under_authority_digest = authority_digest(&authority);
     comparison.authority.coordinator = authority;
     comparison.authority.action_generation.generation_id = ActionGenerationId(ids.generation);
     comparison.authority.attempt_id = AttemptId(ids.attempt);
     comparison.authority.execution_lease_id = ExecutionLeaseId(ids.lease);
+    // Each execution delivers its evidence with its offer. The fixture's
+    // evidence has no bytes on disk, so a restart forgets the earlier copies.
+    install_offer_closure(&mut *cas.store().lock().unwrap(), &comparison);
     comparison
 }
 
@@ -257,6 +265,55 @@ fn live_replay_budget_survives_restart_and_only_new_comparisons_renew_it() {
     assert!(!refused.exists());
 }
 
+/// Serve until one installation fails, and return how many permits that took.
+///
+/// The output is staged beside its destination between the check of that
+/// destination and the installation, and the installation needs the store
+/// lock. A stage that is visible while this thread holds the lock therefore
+/// means that the check is over and the installation has not begun, so a
+/// directory put in the way now makes the final rename fail. A serve that
+/// finishes before it is seen has spent its permit too, and the next one is
+/// tried.
+fn spend_until_an_installation_fails(cas: &LiveCas, coord: &Arc<CoordLive>, dir: &Path) -> usize {
+    for spent in 1..16 {
+        let root = dir.join(format!("obstructed-{spent}"));
+        let output = root.join("out/lib.rlib");
+        let outcome = std::thread::scope(|scope| {
+            let serving = scope.spawn(|| {
+                coord.edge_subscriber().serve_action(
+                    &sample_action_key(),
+                    &root,
+                    &ExpectedOutputs::WhateverWasCommitted,
+                    now_micros(),
+                    0,
+                )
+            });
+            while !serving.is_finished() {
+                let store = cas.store().lock().unwrap();
+                let staged = std::fs::read_dir(root.join("out"))
+                    .is_ok_and(|mut entries| entries.next().is_some());
+                if staged && !output.exists() {
+                    std::fs::create_dir(&output).unwrap();
+                    break;
+                }
+                drop(store);
+                std::thread::yield_now();
+            }
+            serving.join().unwrap()
+        });
+        match outcome {
+            Err(ServeError::Materialize(failure)) => {
+                assert!(failure.installed.is_empty(), "{failure:?}");
+                assert!(output.is_dir());
+                return spent;
+            }
+            Ok(ServeOutcome::Served { .. }) => assert!(output.is_file()),
+            other => panic!("unexpected obstructed replay outcome: {other:?}"),
+        }
+    }
+    panic!("no installation failed in 15 serves");
+}
+
 #[test]
 fn live_replay_budget_is_atomic_and_failed_installation_spends_its_permit() {
     use rabsd::edge::destination_arbiter::{BundleId, reserve_scoped};
@@ -282,6 +339,25 @@ fn live_replay_budget_is_atomic_and_failed_installation_spends_its_permit() {
     ));
     assert!(!blocked.exists());
     drop(reservation);
+
+    let occupied = dir.path().join("occupied-output");
+    std::fs::create_dir_all(occupied.join("out/lib.rlib/kept")).unwrap();
+    let outcome = coord.edge_subscriber().serve_action(
+        &sample_action_key(),
+        &occupied,
+        &ExpectedOutputs::WhateverWasCommitted,
+        now_micros(),
+        0,
+    );
+    assert!(
+        matches!(outcome, Err(ServeError::Preparation { .. })),
+        "{outcome:?}"
+    );
+    assert!(occupied.join("out/lib.rlib/kept").is_dir());
+
+    // Neither destination above got as far as an installation, so neither
+    // spent a permit. The next one passes the first check and then fails.
+    let spent = spend_until_an_installation_fails(&cas, &coord, dir.path());
 
     let outcomes = std::thread::scope(|scope| {
         let barrier = Arc::new(std::sync::Barrier::new(24));
@@ -328,7 +404,7 @@ fn live_replay_budget_is_atomic_and_failed_installation_spends_its_permit() {
             other => panic!("unexpected concurrent replay outcome: {other:?}"),
         }
     }
-    assert_eq!((served, refused), (15, 9));
+    assert_eq!((served, refused), (16 - spent, 24 - (16 - spent)));
 }
 
 #[test]

@@ -46,6 +46,16 @@ use rabs_cas::test_support::{
 use rabsd::coord::live::{CommitRefusal, CoordLive, cluster_id};
 use rabsd::janitor::store::{LiveCas, mount_and_reconcile};
 
+/// A store root only its owner can write, whatever the host's umask is: the
+/// store refuses a group-writable one, and `tempdir` follows the umask.
+fn private_store_root() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 /// Run the shipped `rabsd` binary over `state_dir` for a short bounded
 /// life (the cross-process restart step).
 fn boot_binary(state_dir: &std::path::Path, ms: &str) -> std::process::Output {
@@ -278,7 +288,7 @@ fn coordinator_recovers_released_authority_without_reusing_term() {
 
 #[test]
 fn released_authority_keeps_its_cluster_after_store_reopen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_store_root();
     {
         let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
         let coord = CoordLive::with_cas(Arc::clone(&cas));
@@ -315,7 +325,7 @@ fn released_authority_keeps_its_cluster_after_store_reopen() {
 
 #[test]
 fn exhausted_boot_term_does_not_release_the_active_authority() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_store_root();
     let previous = {
         let cas = Arc::new(mount_and_reconcile(dir.path()).unwrap());
         let coord = CoordLive::with_cas(Arc::clone(&cas));

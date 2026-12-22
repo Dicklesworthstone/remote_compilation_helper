@@ -1136,25 +1136,55 @@ done'; "#;
 /// vanished entry can be neither measured nor removed, so a find that
 /// supports `-ignore_readdir_race` (GNU and BSD) skips only that error. It
 /// still reports a vanished starting point and every other walk failure.
+///
+/// The option does not cover a directory removed between its stat and its
+/// opening, so a complete walk is repeated, twice at most, when a vanished
+/// entry was its only complaint (bd-lvebw). Only a walk without any error is
+/// used, and a failed one leaves no records behind.
+///
+/// On macOS the temp base also holds a `TemporaryItems` folder for the login
+/// and for many system services. Opening a protected one blocks for about ten
+/// seconds and then fails with "Interrupted system call", every time, which
+/// failed each sweep of such a Mac. rch keeps its own trees under `rch/`, so
+/// these folders are skipped in the rest of the temp base and nowhere else.
 const DISCOVERY_WALK: &str = r#"__gc_prune_denied=0
 if find / -maxdepth 0 -readable -executable -prune >/dev/null 2>&1; then __gc_prune_denied=1; fi
 __gc_race=
 if find / -maxdepth 0 -ignore_readdir_race -prune >/dev/null 2>&1; then __gc_race=-ignore_readdir_race; fi
+__gc_apple=
+if [ "$(uname -s)" = Darwin ]; then __gc_apple=$__tmpscan; fi
+__gc_walk_once() {
+  if [ "$__gc_prune_denied" -eq 1 ]; then
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+      -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
+      -o \( "$@" \) -prune \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \
+      -o \( ! -readable -o ! -executable \) -prune \)
+  else
+    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
+      -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
+      -o \( "$@" \) -prune \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \)
+  fi
+}
 __gc_walk() {
   __gc_walk_root=$1; __gc_walk_depth=$2; shift 2
   if [ ! -r "$__gc_walk_root" ] || [ ! -x "$__gc_walk_root" ]; then
     printf 'RCH_GC_DISCOVERY_UNREADABLE_ROOT\n' >&2; return 1
   fi
-  if [ "$__gc_prune_denied" -eq 1 ]; then
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
-      -type d \( \( "$@" \) -prune \
-      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} + \
-      -o \( ! -readable -o ! -executable \) -prune \)
-  else
-    find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
-      -type d \( "$@" \) -prune \
-      -exec sh -c "$__discover" RCH_GC_DISCOVERY_INVALID_PATH {} +
-  fi
+  __gc_walk_out=$(rch_gc_mktemp) || return 1
+  __gc_walk_left=3
+  until __gc_walk_err=$(__gc_walk_once "$@" 2>&1 > "$__gc_walk_out"); do
+    __gc_walk_left=$((__gc_walk_left - 1))
+    if [ "$__gc_walk_left" -eq 0 ] || [ -z "$__gc_walk_err" ] ||
+       printf '%s\n' "$__gc_walk_err" | grep -qv ': No such file or directory$'; then
+      printf '%s\n' "$__gc_walk_err" >&2
+      rm -f -- "$__gc_walk_out"; return 1
+    fi
+  done
+  [ -z "$__gc_walk_err" ] || printf '%s\n' "$__gc_walk_err" >&2
+  cat -- "$__gc_walk_out" || { rm -f -- "$__gc_walk_out"; return 1; }
+  rm -f -- "$__gc_walk_out"
 }; "#;
 
 // Negotiate GNU-style discovery even for one root. A single mirror can
@@ -4207,6 +4237,109 @@ exit "$TEST_CYGPATH_STATUS"
         }
     }
 
+    /// `-ignore_readdir_race` does not cover a directory removed just before
+    /// find opens it (bd-lvebw). Only that complaint repeats a walk, at most
+    /// twice, and only a walk without any error counts.
+    #[cfg(unix)]
+    #[test]
+    fn posix_inventory_repeats_a_walk_only_for_a_vanished_directory() {
+        use std::fs;
+
+        const VANISHED: &str = "No such file or directory";
+        for (failures, error, complete, walks) in [
+            (1, VANISHED, true, 2),
+            (2, VANISHED, true, 3),
+            (9, VANISHED, false, 3),
+            (1, "Input/output error", false, 1),
+        ] {
+            let fixture = posix_inventory_fixture();
+            let root = fixture.path();
+            let base = root.join("projects");
+            let temp = root.join("worker-temp");
+            let candidate = base.join("repo/.rch-target-worker-job-1");
+            fs::create_dir_all(&candidate).unwrap();
+            fs::create_dir_all(&temp).unwrap();
+            let log = root.join("walks");
+            // The walk of the configured root lists its candidate and then
+            // fails, as find does for a directory it can no longer open.
+            let wrapper = format!(
+                "#!/bin/sh\n\
+                 if [ \"${{2:-}}\" = -maxdepth ] && [ \"${{3:-}}\" = 8 ]; then\n\
+                 echo walk >> '{log}'\n\
+                 /usr/bin/find \"$@\" || exit $?\n\
+                 [ \"$(grep -c walk '{log}')\" -gt {failures} ] || {{\n\
+                 echo \"find: '$1/.tmpGone': {error}\" >&2; exit 1; }}\n\
+                 exit 0\n\
+                 fi\n\
+                 exec /usr/bin/find \"$@\"\n",
+                log = log.display(),
+            );
+            let output = posix_inventory_fixture_output(root, &base, &temp, Some(&wrapper));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                complete,
+                "{failures} {error}: {output:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap().lines().count(),
+                walks,
+                "{failures} {error}"
+            );
+            // Repeating a walk must not list its candidate twice.
+            assert_eq!(
+                parse_target_entries(&stdout).len(),
+                usize::from(complete),
+                "{stdout}"
+            );
+            if !complete {
+                assert!(stderr.contains("RCH_GC_DISCOVERY_INCOMPLETE"), "{stderr}");
+                assert!(stderr.contains(error), "{stderr}");
+            }
+        }
+    }
+
+    /// macOS refuses to open some of its own folders in the user temp base,
+    /// every time. A find without `-readable` reported each as an error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn posix_inventory_skips_protected_apple_folders_only_in_the_temp_base() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = posix_inventory_fixture();
+        let root = fixture.path();
+        let base = root.join("projects");
+        let temp = root.join("worker-temp");
+        let candidates = [
+            base.join("TemporaryItems/.rch-target-worker-job-1"),
+            temp.join("rch/TemporaryItems/hash/.rch-target-worker-pool-key"),
+        ];
+        for candidate in &candidates {
+            fs::create_dir_all(candidate).unwrap();
+            fs::write(candidate.join("artifact"), b"preserved").unwrap();
+        }
+        let protected = [
+            temp.join("TemporaryItems"),
+            temp.join("com.apple.appleaccountd/TemporaryItems"),
+        ];
+        for folder in &protected {
+            fs::create_dir_all(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let wrapper = "#!/bin/sh\nfor arg do if [ \"$arg\" = -readable ]; then \
+             echo 'find: -readable: unknown primary or operator' >&2; exit 1; fi; done\n\
+             exec /usr/bin/find \"$@\"\n";
+        let output = posix_inventory_fixture_output(root, &base, &temp, Some(wrapper));
+        for folder in &protected {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(output.status.success(), "{output:?}");
+        let entries = parse_target_entries(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(entries.len(), candidates.len(), "{output:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn posix_inventory_refuses_unframed_roots_without_trimming_them() {
@@ -5710,8 +5843,7 @@ exit "$TEST_CYGPATH_STATUS"
         assert!(cmd.contains(
             "__gc_walk \"$__rt\" 8 -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" >> \"$__all\""
         ));
-        assert!(cmd.contains("-type d \\( \\( \"$@\" \\) -prune"));
-        assert!(cmd.contains("-type d \\( \"$@\" \\) -prune"));
+        assert_eq!(cmd.matches("-o \\( \"$@\" \\) -prune").count(), 2);
         assert!(!cmd.contains("sweep-pool"));
         // 6dj11: the legacy tmp-base pass, depth-guarded so /tmp is never swept.
         assert!(cmd.contains(
@@ -5840,18 +5972,20 @@ exit "$TEST_CYGPATH_STATUS"
             "generated sweep emitted shell errors: {stderr}"
         );
 
+        // The sweep's own output says why it kept something.
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             !stale_pool.exists(),
-            "stale pool under the TMP BASE must be reaped (the regression this fixes)"
+            "stale pool under the TMP BASE must be reaped (the regression this fixes); \
+             stdout: {stdout}; stderr: {stderr}"
         );
         assert!(
             !stale_job.exists(),
-            "stale job dir under $base must be reaped"
+            "stale job dir under $base must be reaped; stdout: {stdout}; stderr: {stderr}"
         );
         assert!(active_pool.exists(), "recently-touched pool must survive");
         assert!(active_job.exists(), "recently-touched job dir must survive");
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
         let (removed, _freed) =
             parse_worker_reap_metrics(&stdout).expect("sweep must print its metrics line");
         assert_eq!(removed, 2, "exactly the two idle dirs; stdout: {stdout}");

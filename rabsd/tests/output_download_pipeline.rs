@@ -51,12 +51,21 @@ struct Peer {
     scheduled: BTreeMap<String, usize>,
     pending: usize,
     maximum_pending: usize,
-    draining: bool,
-    batches: Vec<usize>,
+    /// Requests in flight when each chunk was read.
+    windows: Vec<usize>,
     range_writes: usize,
     chunk_reads: usize,
     acknowledgments: usize,
     fault: Fault,
+}
+
+/// The windows of a receiver that keeps four requests in flight and replaces
+/// each one as soon as its chunk is verified, for files of these many ranges.
+fn sliding_windows(files: &[usize]) -> Vec<usize> {
+    files
+        .iter()
+        .flat_map(|&ranges| (1..=ranges).rev().map(|left| left.min(4)))
+        .collect()
 }
 
 impl Peer {
@@ -124,8 +133,7 @@ impl Peer {
             scheduled: BTreeMap::new(),
             pending: 0,
             maximum_pending: 0,
-            draining: false,
-            batches: Vec::new(),
+            windows: Vec::new(),
             range_writes: 0,
             chunk_reads: 0,
             acknowledgments: 0,
@@ -189,10 +197,6 @@ impl WorkerPeer for Peer {
                 self.replies.push_back(self.result.clone());
             }
             Some("output-read" | "artifact-read") => {
-                assert!(
-                    !self.draining,
-                    "a batch must drain before new range requests"
-                );
                 self.pending += 1;
                 self.range_writes += 1;
                 self.maximum_pending = self.maximum_pending.max(self.pending);
@@ -276,12 +280,8 @@ impl WorkerPeer for Peer {
             frame["kind"].as_str(),
             Some("output-chunk" | "artifact-chunk")
         ) {
-            if !self.draining {
-                self.batches.push(self.pending);
-                self.draining = true;
-            }
+            self.windows.push(self.pending);
             self.pending -= 1;
-            self.draining = self.pending != 0;
             self.chunk_reads += 1;
             if self.chunk_reads == 1 {
                 match self.fault {
@@ -302,14 +302,16 @@ impl WorkerPeer for Peer {
 }
 
 #[test]
-fn output_pipeline_drains_four_range_batches_and_the_final_tail_before_release() {
+fn output_pipeline_keeps_four_ranges_in_flight_and_drains_before_release() {
     let owner = tempfile::tempdir().unwrap();
     let destination = owner.path().join("delivery");
     let mut peer = Peer::new(&destination, 9 * CHUNK_BYTES + 13, DeliveryMode::Execute);
     let delivery = peer.dispatch(DeliveryMode::Execute, None).unwrap();
     assert!(delivery.acknowledgments_confirmed);
     peer.delivered_bytes();
-    assert_eq!(peer.batches, [4, 4, 2, 1, 4, 2, 1]);
+    // stdout, the empty stderr, then bin/app and deps/lib.rlib together: the
+    // artifacts of one result share a window across file boundaries (495fb407).
+    assert_eq!(peer.windows, sliding_windows(&[10, 1, 6 + 1]));
     assert_eq!(
         peer.maximum_pending, 4,
         "serial range I/O must fail this gate"
@@ -429,7 +431,8 @@ fn output_pipeline_lost_writes_and_deadlines_never_retry_or_release_partial_outp
             if matches!(fault, Fault::FailThirdWrite) {
                 3
             } else {
-                4
+                // Four, and one more for the first verified chunk.
+                5
             }
         );
         assert_eq!(peer.acknowledgments, 0);
@@ -485,7 +488,8 @@ fn output_pipeline_resumes_unaligned_prefixes_and_skips_complete_local_files() {
         .collect();
     assert_eq!(ranges[0], prefix as u64);
     assert_eq!(ranges.len(), 10);
-    assert_eq!(peer.batches, [4, 4, 2, 1, 1]);
+    // stdout, the empty stderr, deps/lib.rlib; bin/app is complete locally
+    assert_eq!(peer.windows, sliding_windows(&[10, 1, 1]));
     assert!(
         peer.sent
             .iter()

@@ -18,11 +18,11 @@
 //!
 //! ## Degraded mode
 //!
-//! If the coord region is down (lab-injected today, crashed tomorrow),
-//! edge consults DO NOT fail: they answer in the typed
-//! `shadow-coord-degraded` mode — fail-open extends to the authority
-//! split itself, and the shutdown receipt shows the coord region
-//! abandoned so nothing hides.
+//! While the coord region is not up, edge consults DO NOT fail: they
+//! answer in the typed `shadow-coord-degraded` mode, so fail-open extends
+//! to the authority split itself. A coord region that fails also stops the
+//! daemon, so the mode only covers its boot and the shutdown that follows.
+//! The process exits 1 and its receipt shows the coord region abandoned.
 
 mod metadata_replay;
 mod output_install;
@@ -5884,29 +5884,29 @@ pub fn coord_work(
     Box::new(move |cx, mut shutdown| {
         Box::pin(async move {
             if std::env::var("RABS_LAB_COORD_DOWN").is_ok() {
-                // Lab fault injection: the coord region dies at boot;
-                // edge consults must survive in degraded mode and the
-                // receipt must show this region abandoned.
+                // Lab fault injection: the coord region dies at boot. The
+                // daemon must stop by itself, and its receipt must show
+                // this region abandoned.
                 return Err("lab: coord region down (RABS_LAB_COORD_DOWN)".to_string());
             }
             coord.mark_up();
-            match coord.acquire_boot_authority(&cluster_id()) {
-                Ok(authority) => println!(
-                    "{{\"v\":1,\"kind\":\"coord-authority-acquired\",\"cluster_id\":\"{}\",\
-                     \"credential_generation\":{},\"term\":{},\"incarnation\":\"{}\",\
-                     \"digest\":\"{}\",\"prior_generations_closed\":{}}}",
-                    authority.cluster_id.0,
-                    authority.credential_generation,
-                    authority.term,
-                    authority.incarnation_id.0,
-                    digest_key(&authority_digest(&authority)),
-                    coord.closed_prior_generations(),
-                ),
-                Err(reason) => println!(
-                    "{{\"v\":1,\"kind\":\"coord-authority-refused\",\"reason\":\"{}\"}}",
-                    reason.replace('"', "'")
-                ),
-            }
+            let record = match coord.acquire_boot_authority(&cluster_id()) {
+                Ok(authority) => serde_json::json!({
+                    "v": 1, "kind": "coord-authority-acquired",
+                    "cluster_id": authority.cluster_id.0,
+                    "credential_generation": authority.credential_generation,
+                    "term": authority.term,
+                    "incarnation": authority.incarnation_id.0.to_string(),
+                    "digest": digest_key(&authority_digest(&authority)),
+                    "prior_generations_closed": coord.closed_prior_generations(),
+                }),
+                Err(reason) => serde_json::json!({
+                    "v": 1, "kind": "coord-authority-refused", "reason": reason,
+                }),
+            };
+            // This runs on the daemon's only reactor thread: a plain print
+            // into a full pipe would stop every region, shutdown included.
+            crate::janitor::write_event(&record.to_string(), &AtomicBool::new(false));
             cx.trace("coord region up: leases + arbiter + singleflight mounted");
             shutdown.wait().await;
             coord.mark_down();

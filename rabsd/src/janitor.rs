@@ -15,3 +15,4 @@
 mod maintenance;
 pub mod reclaim;
 pub mod store;
+pub(crate) use maintenance::write_event;

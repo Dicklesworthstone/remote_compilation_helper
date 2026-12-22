@@ -1199,7 +1199,30 @@ pub(super) fn kill_descendant(record: &ProcessRecord, group: u32) -> Result<()> 
             Err(error) => Err(io::Error::from(error).into()),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use rustix::process::{Pid, Signal};
+        let pid = i32::try_from(record.pid)
+            .ok()
+            .filter(|pid| *pid > 1)
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| Failure::unavailable("invalid background writer identity"))?;
+        // macOS has no pidfd. The witness reads the birth time on both sides
+        // of the group, right before the signal. Hitting another process would
+        // take this one exiting and its PID coming round again in between.
+        // Without a witness it has exited or is changing: signal nothing. The
+        // caller takes another census and gives up at its own deadline.
+        let member = rch_common::process_identity::remote_process_witness(record.pid)
+            .and_then(|witness| witness.rsplit(' ').next()?.parse::<u32>().ok());
+        if member != Some(group) {
+            return Ok(());
+        }
+        match rustix::process::kill_process(pid, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => Ok(()),
+            Err(error) => Err(io::Error::from(error).into()),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = record;
         Err(Failure::unavailable(

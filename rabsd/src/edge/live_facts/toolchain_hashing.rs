@@ -15,6 +15,7 @@ mod digest_flights;
 mod disk_memo;
 
 use super::{FileSig, ToolchainInputs, digest_stable_at, lstat_regular};
+use crate::edge::server::report_log_line;
 use rabs_protocol::result_identity::TypedDigest;
 use std::collections::HashMap;
 use std::io;
@@ -41,12 +42,12 @@ impl DigestMemo {
     fn configured() -> Self {
         match disk_memo::DiskMemo::configured() {
             Ok(Some((disk, entries))) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
+                report_log_line(
+                    &serde_json::json!({
                         "v": 1, "kind": "rabsd-toolchain-digest-cache",
                         "decision": "ready", "entries": entries.len(),
                     })
+                    .to_string(),
                 );
                 Self {
                     entries: Mutex::new(entries),
@@ -55,12 +56,12 @@ impl DigestMemo {
             }
             Ok(None) => Self::default(),
             Err(error) => {
-                eprintln!(
-                    "{}",
-                    serde_json::json!({
+                report_log_line(
+                    &serde_json::json!({
                         "v": 1, "kind": "rabsd-toolchain-digest-cache",
                         "decision": "cold", "reason": error.to_string(),
                     })
+                    .to_string(),
                 );
                 Self::default()
             }

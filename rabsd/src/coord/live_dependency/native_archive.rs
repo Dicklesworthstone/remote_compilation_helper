@@ -1362,6 +1362,8 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            use std::os::unix::fs::DirBuilderExt as _;
+
             let source = crate::test_util::private_tempdir();
             std::fs::create_dir(source.path().join("bin")).unwrap();
             let archiver = std::fs::canonicalize("/usr/bin/ar").unwrap();
@@ -1392,7 +1394,10 @@ mod tests {
                         image.root().to_owned()
                     } else {
                         let path = owner.path().join(format!("root-{index}"));
-                        std::fs::create_dir(&path).unwrap();
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .create(&path)
+                            .unwrap();
                         path
                     };
                     (PathBuf::from(visible), backing)

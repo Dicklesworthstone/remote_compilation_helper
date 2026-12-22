@@ -122,12 +122,9 @@ fn toolchain() -> PathBuf {
         .to_path_buf()
 }
 
-fn link_or_copy(src: &Path, dst: &Path) {
-    if std::fs::hard_link(src, dst).is_err() {
-        std::fs::copy(src, dst).unwrap();
-    }
-}
-
+/// A copy of the host's compiler. A hard link would change the ctime of the
+/// host's own toolchain, and a capture of it running elsewhere would see it
+/// change.
 fn stage_minimal_rustc(host_toolchain: &Path) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let staged = tempfile::Builder::new()
@@ -139,7 +136,7 @@ fn stage_minimal_rustc(host_toolchain: &Path) -> tempfile::TempDir {
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("lib")).unwrap();
     let rustc_src = host_toolchain.join("bin/rustc");
-    link_or_copy(&rustc_src, &root.join("bin/rustc"));
+    std::fs::copy(&rustc_src, root.join("bin/rustc")).unwrap();
 
     let vv = Command::new(&rustc_src)
         .arg("-vV")
@@ -159,7 +156,7 @@ fn stage_minimal_rustc(host_toolchain: &Path) -> tempfile::TempDir {
         if (name_str.starts_with("librustc_driver-") || name_str.starts_with("libLLVM"))
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join("lib").join(&name));
+            std::fs::copy(entry.path(), root.join("lib").join(&name)).unwrap();
         }
     }
 
@@ -174,7 +171,7 @@ fn stage_minimal_rustc(host_toolchain: &Path) -> tempfile::TempDir {
             && !name_str.starts_with("libproc_macro-")
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join(&rel_target_lib).join(&name));
+            std::fs::copy(entry.path(), root.join(&rel_target_lib).join(&name)).unwrap();
         }
     }
     staged

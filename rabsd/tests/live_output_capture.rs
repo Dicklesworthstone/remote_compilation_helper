@@ -1240,24 +1240,24 @@ fn streamed_multiple_outputs_publish_only_as_one_complete_immutable_result() {
     });
     let captured = attempt.capture(&success()).unwrap();
     assert!(fixture.published(&key).is_none());
-    let candidates = gc_candidates(&fixture);
+    let located = |digest| {
+        let mut store = fixture.cas.store().lock().unwrap();
+        store.object_durably_located(digest).unwrap()
+    };
+    // The capture holds private copies; the store gets them on publication.
     for (_, digest) in &expected {
-        assert!(
-            fixture
-                .cas
-                .store()
-                .lock()
-                .unwrap()
-                .object_durably_located(digest)
-                .unwrap()
-        );
-        assert!(!candidates.contains(&rabs_cas::metadata_store::digest_key(digest)));
+        assert!(!located(digest));
     }
     let manifest = captured.manifest_key().to_owned();
     std::fs::rename(&fixture.out, fixture.out.with_file_name("captured-outputs")).unwrap();
     let (outcome, known) = captured.publish();
     assert_eq!(outcome, CompletionOutcome::Committed);
     assert_eq!(fixture.published(&key), Some(manifest));
+    let candidates = gc_candidates(&fixture);
+    for (_, digest) in &expected {
+        assert!(located(digest));
+        assert!(!candidates.contains(&digest_key(digest)));
+    }
     assert_eq!(known.len(), expected.len());
     for (name, digest) in &expected {
         let output = known
@@ -1307,7 +1307,7 @@ fn missing_later_output_retires_streamed_attempt_without_partial_publication() {
     };
     streamed_outputs(&fixture);
     // Omit the last DECLARED artifact so the real capture must already have
-    // staged and pinned at least one native output before the later failure.
+    // staged at least one native output before the later failure.
     let missing = fixture.out.join(capture_order.last().unwrap());
     let retained = fixture.out.with_file_name("retained-missing-output");
     std::fs::rename(&missing, &retained).unwrap();
@@ -1326,18 +1326,10 @@ fn missing_later_output_retires_streamed_attempt_without_partial_publication() {
     assert_eq!(report.exit_code, Some(0));
     assert!(fixture.published(&key).is_none());
     assert!(fixture.coord.submitted_actor(&key).unwrap().is_none());
-    let candidates = gc_candidates(&fixture);
+    // An attempt that never published leaves nothing in the store.
     for digest in &earlier {
-        assert!(
-            fixture
-                .cas
-                .store()
-                .lock()
-                .unwrap()
-                .object_durably_located(digest)
-                .unwrap()
-        );
-        assert!(candidates.contains(&rabs_cas::metadata_store::digest_key(digest)));
+        let mut store = fixture.cas.store().lock().unwrap();
+        assert!(store.object_locations(digest).unwrap().is_empty());
     }
     assert_eq!(
         std::fs::read_dir(fixture.cas.layout().root().join("staging"))

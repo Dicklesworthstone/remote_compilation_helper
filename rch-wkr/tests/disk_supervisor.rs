@@ -1020,6 +1020,25 @@ fn an_empty_cache_stays_open_in_the_supervisor_until_the_job_ends() {
     assert!(output.status.success(), "{output:?}");
 }
 
+#[cfg(target_os = "macos")]
+fn assert_writer_stopped(path: &Path, group: Pid) {
+    let pid = fs::read_to_string(path).unwrap();
+    let output = Command::new("/bin/ps")
+        .args(["-o", "pgid=,stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let record = String::from_utf8(output.stdout).unwrap();
+    let fields: Vec<_> = record.split_ascii_whitespace().collect();
+    // ps prints nothing for a PID that is gone. A recycled PID in another
+    // group is no longer this test's writer.
+    if fields.first() == Some(&group.as_raw_nonzero().to_string().as_str()) {
+        assert!(
+            fields[1].starts_with('Z'),
+            "writer still alive before test cleanup: {record}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn assert_writer_stopped(path: &Path, group: Pid) {
     let pid: u32 = fs::read_to_string(path).unwrap().trim().parse().unwrap();
@@ -1079,7 +1098,7 @@ fn guardian_death_and_supervisor_death_revoke_live_writers() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn foreground_success_stops_background_writers_before_confirmation() {
     let fixture = Fixture::new();

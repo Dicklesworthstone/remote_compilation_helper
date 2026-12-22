@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -199,8 +199,10 @@ impl Fixture {
     fn new(exit: Option<u8>, before_start: bool) -> Self {
         let owner = tempfile::tempdir().unwrap();
         let root = owner.path().canonicalize().unwrap();
+        // The daemon refuses a state directory its group can write, which a
+        // host umask of 0002 would give it.
         let state = root.join("state");
-        fs::create_dir(&state).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
         let store = PreparedOperationStore::open(&state.join("prepared-operations")).unwrap();
         let bundle = root.join("bundle");
         fs::create_dir(&bundle).unwrap();

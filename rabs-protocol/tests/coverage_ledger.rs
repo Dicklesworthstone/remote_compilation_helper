@@ -672,19 +672,31 @@ fn collect_recursive_mod_files(
         .filter(|s| *s != "lib" && *s != "main" && *s != "mod")
         .map(|s| dir.join(s));
 
-    for mod_name in extract_external_mod_decls(&text) {
-        // A target root's modules sit beside it, another file's in the directory named after it.
-        // The other place covers `#[path]` modules.
-        let mut bases = vec![dir];
-        if let Some(sd) = &stem_dir {
-            bases.insert(if declared_in.is_some() { 0 } else { 1 }, sd);
-        }
-        for cand in bases.iter().flat_map(|base| {
+    // A target root's modules sit beside it, another file's in the directory named after it.
+    // The other place covers the modules of a `#[path]` file.
+    let mut bases = vec![dir.to_path_buf()];
+    if let Some(sd) = &stem_dir {
+        bases.insert(if declared_in.is_some() { 0 } else { 1 }, sd.clone());
+    }
+    // An inline module's files sit in a directory of its own below that.
+    let (declarations, inline) = extract_mod_decls(&text);
+    let inline: Vec<PathBuf> = bases
+        .iter()
+        .flat_map(|base| inline.iter().map(|name| base.join(name)))
+        .collect();
+    for (mod_name, path) in declarations {
+        let declared = path.iter().flat_map(|path| {
+            std::iter::once(dir)
+                .chain(inline.iter().map(PathBuf::as_path))
+                .map(move |base| base.join(path))
+        });
+        let named = bases.iter().chain(&inline).flat_map(|base| {
             [
                 base.join(format!("{mod_name}.rs")),
                 base.join(&mod_name).join("mod.rs"),
             ]
-        }) {
+        });
+        for cand in declared.chain(named) {
             if cand.is_file() {
                 collect_recursive_mod_files(&cand, &mod_name, Some(index), visited, out);
                 break;
@@ -693,13 +705,28 @@ fn collect_recursive_mod_files(
     }
 }
 
-fn extract_external_mod_decls(source: &str) -> Vec<String> {
+/// Every `mod name;` with its `#[path]`, if it has one, and the directory of every
+/// `mod name { … }`, which is its name or its `#[path]`.
+fn extract_mod_decls(source: &str) -> (Vec<(String, Option<PathBuf>)>, Vec<PathBuf>) {
     let mut mods = Vec::new();
+    let mut inline = Vec::new();
+    let mut path = None;
     for line in source.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("//") || trimmed.starts_with("/*") {
             continue;
         }
+        if let Some(value) = trimmed
+            .strip_prefix("#[path = \"")
+            .and_then(|rest| rest.strip_suffix("\"]"))
+        {
+            path = Some(PathBuf::from(value));
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with("#[") {
+            continue;
+        }
+        let path = path.take();
         let rest = trimmed
             .strip_prefix("pub(crate) mod ")
             .or_else(|| trimmed.strip_prefix("pub(super) mod "))
@@ -708,14 +735,19 @@ fn extract_external_mod_decls(source: &str) -> Vec<String> {
         let Some(rest) = rest else {
             continue;
         };
-        if let Some(name) = rest.strip_suffix(';') {
-            let name = name.trim();
-            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                mods.push(name.to_owned());
-            }
+        let Some(name) = rest.strip_suffix([';', '{']).map(str::trim) else {
+            continue;
+        };
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        if rest.ends_with(';') {
+            mods.push((name.to_owned(), path));
+        } else {
+            inline.push(path.unwrap_or_else(|| name.into()));
         }
     }
-    mods
+    (mods, inline)
 }
 
 struct TempFixtureDir {
@@ -1630,6 +1662,42 @@ fn the_source_scan_credits_the_module_that_a_split_test_file_tests() {
     // Not credited: the root (F001), and plain.rs (F006), whose helper is no test module.
     let credited: Vec<&str> = markers.iter().map(String::as_str).collect();
     assert_eq!(credited, ["F002", "F003", "F004", "F005", "F007", "F008"]);
+}
+
+#[test]
+fn the_source_scan_follows_path_attributes_and_inline_modules() {
+    let fixture = TempFixtureDir::create("path_attributes");
+    let src = fixture.path.join("src");
+    let one = "#[test]\nfn a() {}\n";
+    let two = "#[test]\nfn a() {}\n#[test]\nfn b() {}\n";
+    for (file, text) in [
+        (
+            "main.rs",
+            "mod endpoint;\n#[cfg(test)]\n#[path = \"cases\"]\nmod tests {\n    \
+             #[path = \"../main/moved.rs\"]\n    mod moved;\n    #[cfg(unix)]\n    mod beside;\n}\n",
+        ),
+        // Named like the file next to it, which belongs to nobody.
+        (
+            "endpoint.rs",
+            "#[cfg(test)]\n#[path = \"endpoint_tests.rs\"]\nmod tests;\nmod inner {\n    mod deep;\n}\n",
+        ),
+        ("endpoint_tests.rs", two),
+        ("endpoint/inner/deep.rs", one),
+        ("tests.rs", "#[test]\nfn never_declared() {}\n"),
+        ("main/moved.rs", two),
+        ("cases/beside.rs", one),
+    ] {
+        write_file(&src.join(file), text);
+    }
+    let target = CargoTargetSpec {
+        crate_name: "rabs-fixture".to_owned(),
+        kind: CargoTargetKind::Bin,
+        name: "rabs-fixture".to_owned(),
+        src_path: src.join("main.rs").to_string_lossy().into_owned(),
+        test_enabled: true,
+        required_features: Vec::new(),
+    };
+    assert_eq!(scan_target_tree_lexical(&target).0, 6);
 }
 
 #[test]

@@ -952,10 +952,10 @@ mod unix {
                         && !owner.controls.contains(&record.pid)
                         && record.is_alive()
                         // Linux stops any member race-free through a pidfd
-                        // and keeps the strict rule. Elsewhere a member can
-                        // only go by whole-group cancellation, so launcher
-                        // scaffolding that predates the workload (the scoped
-                        // launch's watchdog) is not a writer (bd-jp071).
+                        // and keeps the strict rule. macOS can only signal a
+                        // PID, so launcher scaffolding that predates the
+                        // workload (the scoped launch's watchdog) is left to
+                        // its own shutdown and is not a writer (bd-jp071).
                         && (cfg!(target_os = "linux")
                             || !ledger::is_launcher_scaffolding(
                                 record,
@@ -1406,7 +1406,7 @@ mod unix {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         #[test]
         fn slow_first_writer_census_preserves_exit_window() {
             use std::os::unix::process::CommandExt as _;

@@ -116,13 +116,13 @@ fn handshake_consult_roundtrip_and_socket_permissions() {
     let mut daemon = spawn_daemon(&socket, &marker);
     wait_for_socket(&socket);
 
-    // Socket 0600.
+    let mut stream = connect(&socket);
+    let reply = handshake(&mut stream);
+    // The path appears at bind, just before the daemon sets its mode. Anything
+    // it serves comes after that.
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "socket must be 0600, got {mode:o}");
-
-    let mut stream = connect(&socket);
-    let reply = handshake(&mut stream);
     assert!(reply.contains("hello-ok"), "{reply}");
     assert!(reply.contains("\"transport\":1"), "{reply}");
 
@@ -317,10 +317,12 @@ fn live_socket_status_advertises_the_actual_dependency_lane() {
 }
 
 #[test]
-fn coord_down_leaves_edge_alive_in_typed_degraded_mode() {
-    // S6 fault arm: the coord region dies at boot (lab injection); edge
-    // consults still answer, loudly degraded; the shutdown receipt
-    // names the abandoned coord region (exit code 1 = unclean, honest).
+fn dead_coordinator_stops_the_daemon_with_an_unclean_receipt() {
+    // S6 fault arm: the coord region dies at boot (lab injection). Nobody
+    // signals the daemon: it must stop by itself, exit 1 and name the
+    // abandoned region. The degraded answer to a consult that arrives
+    // meanwhile is a unit test beside `shadow_reply`, because here it would
+    // race with this shutdown.
     let dir = socket_test_dir();
     let socket = dir.path().join("rabsd.sock");
     let marker = dir.path().join("rabsd.boot");
@@ -334,29 +336,19 @@ fn coord_down_leaves_edge_alive_in_typed_degraded_mode() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn rabsd");
-    wait_for_socket(&socket);
-
-    let mut stream = connect(&socket);
-    assert!(handshake(&mut stream).contains("hello-ok"));
-    send_line(
-        &mut stream,
-        "{\"kind\":\"consult\",\"argv\":[\"/tc/rustc\",\"--crate-name\",\"dg\"],\
-         \"cwd\":\"/work\",\"env_names\":[]}",
-    );
-    let decision = read_line(&mut stream);
-    assert!(
-        decision.contains("pass-through"),
-        "fail-open held: {decision}"
-    );
-    assert!(
-        decision.contains("shadow-coord-degraded"),
-        "degradation must be TYPED: {decision}"
-    );
-    assert!(decision.contains("\"flight\":\"degraded\""), "{decision}");
-    drop(stream);
-
-    let (code, _) = terminate(&mut daemon);
-    assert_eq!(code, 1, "unclean receipt: coord region was abandoned");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            daemon.kill().unwrap();
+            daemon.wait().unwrap();
+            panic!("the daemon kept running without its coordinator");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1), "unclean receipt");
     let mut stdout = String::new();
     use std::io::Read as _;
     daemon
@@ -542,7 +534,22 @@ fn compat_info_is_read_only_and_matches_cli_flag() {
         entries.sort();
         entries
     };
-    let before = snapshot_dir(&state_dir);
+    // The edge listens before the coordinator has opened its store, so wait
+    // until startup has stopped writing there.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut before = snapshot_dir(&state_dir);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = snapshot_dir(&state_dir);
+        if now == before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon state never settled: {now:?}"
+        );
+        before = now;
+    }
 
     let mut stream = connect(&socket);
     assert!(handshake(&mut stream).contains("\"kind\":\"hello-ok\""));

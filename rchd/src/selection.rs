@@ -10204,19 +10204,27 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
     }
 
     /// High load alone never refuses a build. Together with another build's
-    /// disk reservation it used to refuse at once instead of waiting.
+    /// disk reservation it used to refuse at once instead of waiting. For a
+    /// set of requested workers one that will free up is enough, even when
+    /// another one is out for good.
     #[tokio::test]
     async fn disk_contention_on_a_loaded_worker_waits_like_a_busy_slot() {
-        for pinned in [true, false] {
+        for requested in [
+            &["active-project"][..],
+            &["free-small", "active-project"],
+            &[],
+        ] {
             let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
             let history = Arc::new(crate::history::BuildHistory::new(10));
             selector.set_build_history(Arc::clone(&history));
             request.estimated_cores = 1;
             request.disk_headroom_gib = 64;
-            if pinned {
-                request.preferred_workers = vec![WorkerId::new("active-project")];
-            }
-            let exclusions = HashSet::from(["free-small".to_string()]);
+            request.preferred_workers = requested.iter().map(|id| WorkerId::new(*id)).collect();
+            let exclusions = HashSet::new();
+            let critical = pool.get(&WorkerId::new("free-small")).await.unwrap();
+            let mut pressure = critical.pressure_assessment().await;
+            pressure.state = PressureState::Critical;
+            critical.set_pressure_assessment(pressure).await;
             let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
             let mut caps = worker.capabilities().await;
             caps.load_avg_1 = Some(80.0);
@@ -10226,7 +10234,7 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             let free = selector
                 .preview_with_exclusions(&pool, &request, &exclusions)
                 .await;
-            assert!(free.worker.is_some(), "pinned={pinned}: {:?}", free.reason);
+            assert!(free.worker.is_some(), "{requested:?}: {:?}", free.reason);
 
             history
                 .try_start_active_build_with_waiter(
@@ -10255,11 +10263,11 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 .preview_with_exclusions(&pool, &request, &exclusions)
                 .await;
             for result in [waiting, preview] {
-                assert!(result.worker.is_none(), "pinned={pinned}");
+                assert!(result.worker.is_none(), "{requested:?}");
                 assert_eq!(
                     result.reason,
                     SelectionReason::AllWorkersBusy,
-                    "pinned={pinned}"
+                    "{requested:?}"
                 );
             }
             assert!(

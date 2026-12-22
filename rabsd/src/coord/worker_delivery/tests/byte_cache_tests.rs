@@ -620,7 +620,11 @@ fn corrupt_cached_suffix_falls_back_to_the_original_unaligned_prefix() {
     let files = vec![Artifact::new("a", b"good bytes", false)];
     BytePeer::new(&owner.path().join("first"), 7, files.clone()).deliver(&cache);
     let object = objects(&cache).pop().unwrap();
-    fs::write(object, b"good WRONG").unwrap();
+    // Stored objects are read-only; only root can write them as they are.
+    let permissions = fs::metadata(&object).unwrap().permissions();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&object, b"good WRONG").unwrap();
+    fs::set_permissions(&object, permissions).unwrap();
     let abandoned = owner.path().join("abandoned");
     fs::create_dir_all(abandoned.join("artifacts")).unwrap();
     fs::write(abandoned.join("artifacts/a"), b"goo").unwrap();
