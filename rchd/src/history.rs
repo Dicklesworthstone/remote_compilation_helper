@@ -538,6 +538,57 @@ struct QueueHold {
 /// A hold not refreshed for this long is ignored (its waiter polls every second).
 const QUEUE_HOLD_STALE: Duration = Duration::from_secs(30);
 
+/// Match the release handler's slow-stage warning threshold.
+pub(crate) const SLOW_OWNERSHIP_WARN: Duration = Duration::from_secs(1);
+
+/// One ownership operation, including revalidation after a competing edit.
+/// Declare before taking either lock so even early returns log after unlock.
+struct OwnershipTiming {
+    operation: &'static str,
+    build_id: u64,
+    started: Instant,
+    lock_wait: Duration,
+    durability_wait: Duration,
+    sequence: Option<u64>,
+}
+
+impl OwnershipTiming {
+    fn new(operation: &'static str, build_id: u64) -> Self {
+        Self {
+            operation,
+            build_id,
+            started: Instant::now(),
+            lock_wait: Duration::ZERO,
+            durability_wait: Duration::ZERO,
+            sequence: None,
+        }
+    }
+
+    fn lock<T>(&mut self, acquire: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let guard = acquire();
+        self.lock_wait += started.elapsed();
+        guard
+    }
+}
+
+impl Drop for OwnershipTiming {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total >= SLOW_OWNERSHIP_WARN {
+            warn!(
+                operation = self.operation,
+                build_id = self.build_id,
+                sequence = self.sequence,
+                total_ms = total.as_millis() as u64,
+                lock_wait_ms = self.lock_wait.as_millis() as u64,
+                durability_wait_ms = self.durability_wait.as_millis() as u64,
+                "Slow build ownership update"
+            );
+        }
+    }
+}
+
 // Sequence numbers order snapshots within this daemon only. The durable
 // schema version and restart high-water marks are independent of them.
 struct OwnershipWrite {
@@ -557,7 +608,7 @@ struct OwnershipProgress {
 }
 
 #[cfg(test)]
-type OwnershipStep = (u64, mpsc::Sender<()>);
+type OwnershipStep = (std::ops::RangeInclusive<u64>, mpsc::Sender<()>);
 
 #[derive(Default)]
 struct OwnershipWriter {
@@ -578,31 +629,49 @@ impl OwnershipWriter {
 
     fn run(&self, wake: mpsc::Receiver<()>) {
         while wake.recv().is_ok() {
-            let Some(write) = self
-                .progress
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .pending
-                .take()
-            else {
-                continue;
+            let (first_sequence, write) = {
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(write) = progress.pending.take() else {
+                    continue;
+                };
+                (progress.durable + 1, write)
             };
             // No state or progress lock may span serialization or filesystem I/O.
+            let started = Instant::now();
             #[cfg(test)]
             if let Some(notify) = self.before_write.lock().unwrap().clone() {
                 let (resume, paused) = mpsc::channel();
-                if notify.send((write.sequence, resume)).is_ok() {
+                if notify
+                    .send((first_sequence..=write.sequence, resume))
+                    .is_ok()
+                {
                     let _ = paused.recv_timeout(Duration::from_secs(30));
                 }
             }
             let sequence = write.sequence;
-            if let Err(error) = write.commit() {
+            let result = write.commit();
+            let elapsed = started.elapsed();
+            if let Err(error) = &result {
                 self.fail(error.to_string());
+            } else {
+                let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+                progress.durable = sequence;
+                self.changed.notify_all();
+            }
+            // Wake waiters before logging. A single physical commit may
+            // account for several waiting admissions and heartbeats.
+            if elapsed >= SLOW_OWNERSHIP_WARN {
+                warn!(
+                    first_sequence,
+                    last_sequence = sequence,
+                    write_ms = elapsed.as_millis() as u64,
+                    success = result.is_ok(),
+                    "Slow ownership snapshot write"
+                );
+            }
+            if result.is_err() {
                 return;
             }
-            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-            progress.durable = sequence;
-            self.changed.notify_all();
         }
     }
 }
@@ -707,11 +776,12 @@ impl OwnershipJournal {
         Ok(sequence)
     }
 
-    fn wait(&self, sequence: u64) -> std::io::Result<()> {
+    fn wait(&self, sequence: u64, timing: Option<&mut OwnershipTiming>) -> std::io::Result<()> {
         if sequence == 0 {
             return Ok(());
         }
-        wait_for_ownership(|| {
+        let started = Instant::now();
+        let result = wait_for_ownership(|| {
             let mut progress = self
                 .writer
                 .progress
@@ -728,7 +798,12 @@ impl OwnershipJournal {
                     .unwrap_or_else(|e| e.into_inner());
             }
             Ok(())
-        })
+        });
+        if let Some(timing) = timing {
+            timing.sequence = Some(sequence);
+            timing.durability_wait = started.elapsed();
+        }
+        result
     }
 }
 
@@ -1014,10 +1089,11 @@ impl BuildHistory {
             recovered: false,
         };
 
-        let edit = self.journal.edit();
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut timing = OwnershipTiming::new("admission", id);
+        let edit = timing.lock(|| self.journal.edit());
+        let mut active = self.active_write_for_update(Some(&mut timing));
         active.insert(id, state.clone());
-        self.persist_ownership(active, edit)
+        self.persist_ownership(active, edit, Some(&mut timing))
             .expect("persist active build before exposing ownership");
         state
     }
@@ -1211,8 +1287,9 @@ impl BuildHistory {
             recovered: false,
         };
 
-        let edit = self.journal.edit();
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut timing = OwnershipTiming::new("admission", id);
+        let edit = timing.lock(|| self.journal.edit());
+        let mut active = self.active_write_for_update(Some(&mut timing));
         if self.ownership_failed() {
             return Ok(ActiveBuildAdmission::Rejected);
         }
@@ -1355,9 +1432,9 @@ impl BuildHistory {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             remaining.retain(|row| row.id != claim.queue_id);
-            self.commit_queue(active, remaining, None)?;
+            self.commit_queue(active, remaining, None, Some(&mut timing))?;
         } else {
-            self.persist_ownership(active, edit)?;
+            self.persist_ownership(active, edit, Some(&mut timing))?;
         }
         Ok(ActiveBuildAdmission::Admitted(Box::new(state)))
     }
@@ -1940,13 +2017,15 @@ impl BuildHistory {
         &self,
         heartbeat: BuildHeartbeatRequest,
     ) -> Option<ActiveBuildState> {
-        self.update_heartbeat(heartbeat, self.journal.edit.try_lock().ok())
+        let mut timing = OwnershipTiming::new("heartbeat", heartbeat.build_id);
+        self.update_heartbeat(heartbeat, self.journal.edit.try_lock().ok(), &mut timing)
     }
 
     fn update_heartbeat(
         &self,
         heartbeat: BuildHeartbeatRequest,
         edit: Option<MutexGuard<'_, ()>>,
+        timing: &mut OwnershipTiming,
     ) -> Option<ActiveBuildState> {
         if self.ownership_failed() {
             return None;
@@ -1954,7 +2033,7 @@ impl BuildHistory {
         let now = Instant::now();
         let now_rfc3339 = Utc::now().to_rfc3339();
 
-        let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut active = self.active_write_for_update(Some(timing));
         let state = active.get_mut(&heartbeat.build_id)?;
 
         // Ignore worker mismatch updates to avoid cross-build contamination.
@@ -2011,7 +2090,8 @@ impl BuildHistory {
         // Ordinary progress never waits for the move or the writer.
         if edit.is_none() && (identity_changed || state.heartbeat_phase != heartbeat.phase) {
             drop(active);
-            return self.update_heartbeat(heartbeat, Some(self.journal.edit()));
+            let edit = timing.lock(|| self.journal.edit());
+            return self.update_heartbeat(heartbeat, Some(edit), timing);
         }
         if let Some(local_wrapper_id) = heartbeat.local_wrapper_id {
             state.local_wrapper_id = Some(local_wrapper_id);
@@ -2087,7 +2167,7 @@ impl BuildHistory {
             persisted.insert(heartbeat.build_id, now);
             drop(persisted);
             let result = if identity_changed || phase_changed {
-                self.persist_ownership(active, edit)
+                self.persist_ownership(active, edit, Some(timing))
             } else {
                 // This checkpoint changes no authority. The writer will
                 // close admission and surface any failure on the next beat.
@@ -2711,7 +2791,7 @@ impl BuildHistory {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             remaining.retain(|row| row.local_wrapper_id.as_deref() != Some(wrapper));
-            self.commit_queue(active, remaining, Some(wrapper))?;
+            self.commit_queue(active, remaining, Some(wrapper), None)?;
         }
         if queued {
             Ok(WrapperCancellation::BeforeStart)
@@ -2751,7 +2831,7 @@ impl BuildHistory {
             let mut remaining = queue.clone();
             remaining.retain(|state| state.id != queue_id);
             drop(queue);
-            self.commit_queue(active, remaining, None)?;
+            self.commit_queue(active, remaining, None, None)?;
         }
         Ok(cancelled)
     }
@@ -2897,7 +2977,7 @@ impl BuildHistory {
         drop(queue);
         pending.push_back(state.clone());
         let position = pending.len();
-        self.commit_queue(active, pending, None).ok()?;
+        self.commit_queue(active, pending, None, None).ok()?;
         debug!(
             "Build queued: id={}, position={}, project={}",
             id, position, state.project_id
@@ -3089,7 +3169,7 @@ impl BuildHistory {
         let mut remaining = queue.clone();
         drop(queue);
         let removed = remaining.remove(pos)?;
-        self.commit_queue(active, remaining, None).ok()?;
+        self.commit_queue(active, remaining, None, None).ok()?;
         Some(removed)
     }
 
@@ -3747,7 +3827,7 @@ impl BuildHistory {
         if ownership_existed {
             let edit = history.journal.edit();
             let active = history.active.write().unwrap_or_else(|e| e.into_inner());
-            history.persist_ownership(active, edit)?;
+            history.persist_ownership(active, edit, None)?;
         }
         Ok(history)
     }
@@ -4022,7 +4102,7 @@ impl BuildHistory {
         if archive {
             receipt.unapplied_disk_fault = fault;
         }
-        let _active = self.commit_receipt(active, &receipt)?;
+        let _active = self.commit_receipt(active, &receipt, None)?;
         self.terminal
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -4098,8 +4178,9 @@ impl BuildHistory {
             timing,
             cancellation,
         } = completion;
-        let edit = self.journal.edit();
-        let active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        let mut stages = OwnershipTiming::new("completion", build_id);
+        let edit = stages.lock(|| self.journal.edit());
+        let active = self.active_write_for_update(Some(&mut stages));
         let Some(state) = active.get(&build_id) else {
             let terminal = self.terminal.read().unwrap_or_else(|e| e.into_inner());
             if terminal.get(&build_id).is_some_and(|receipt| {
@@ -4239,7 +4320,7 @@ impl BuildHistory {
             Utc::now(),
             &queue_predecessors,
         );
-        let mut active = self.commit_receipt(active, &receipt)?;
+        let mut active = self.commit_receipt(active, &receipt, Some(&mut stages))?;
         let state = active
             .remove(&build_id)
             .expect("edit gate retains the owner until durable");
@@ -4265,6 +4346,7 @@ impl BuildHistory {
         }
         drop(active);
         drop(edit);
+        drop(stages);
         if !prelaunch_refused {
             self.learn_footprint(
                 &state,
@@ -4287,6 +4369,14 @@ impl BuildHistory {
         Ok(Some((state, record)))
     }
 
+    fn active_write_for_update(&self, timing: Option<&mut OwnershipTiming>) -> ActiveWrite<'_> {
+        let acquire = || self.active.write().unwrap_or_else(|e| e.into_inner());
+        match timing {
+            Some(timing) => timing.lock(acquire),
+            None => acquire(),
+        }
+    }
+
     /// Keep the caller's edit gate across rollback-sensitive updates.
     fn commit_in_place(&self, active: ActiveWrite<'_>) -> std::io::Result<()> {
         let version = self.snapshot_ownership(
@@ -4296,7 +4386,7 @@ impl BuildHistory {
             None,
         )?;
         drop(active);
-        self.journal.wait(version)
+        self.journal.wait(version, None)
     }
 
     /// An in-place change (e.g. reserving a new lane) is already present in
@@ -4306,6 +4396,7 @@ impl BuildHistory {
         &self,
         active: ActiveWrite<'_>,
         edit: MutexGuard<'_, ()>,
+        timing: Option<&mut OwnershipTiming>,
     ) -> std::io::Result<()> {
         let queued = self.queued.read().unwrap_or_else(|e| e.into_inner());
         if !queued.is_empty() {
@@ -4325,14 +4416,14 @@ impl BuildHistory {
             });
             if remaining.len() != queued.len() {
                 drop(queued);
-                return self.commit_queue(active, remaining, None);
+                return self.commit_queue(active, remaining, None, timing);
             }
         }
         let version = self.snapshot_ownership(&active, None, &queued, None)?;
         drop(queued);
         drop(active);
         drop(edit);
-        self.journal.wait(version)
+        self.journal.wait(version, timing)
     }
 
     /// The caller holds the edit gate through publication. A failed write
@@ -4342,11 +4433,12 @@ impl BuildHistory {
         active: ActiveWrite<'_>,
         queued: VecDeque<QueuedBuildState>,
         cancel: Option<&str>,
+        mut timing: Option<&mut OwnershipTiming>,
     ) -> std::io::Result<()> {
         let version = self.snapshot_ownership(&active, None, &queued, cancel)?;
         drop(active);
-        self.journal.wait(version)?;
-        let _active = self.active.write().unwrap_or_else(|e| e.into_inner());
+        self.journal.wait(version, timing.as_deref_mut())?;
+        let _active = self.active_write_for_update(timing);
         if let Some(wrapper) = cancel {
             self.cancelled_wrappers
                 .write()
@@ -4364,6 +4456,7 @@ impl BuildHistory {
         &self,
         active: ActiveWrite<'_>,
         receipt: &TerminalOwnership,
+        mut timing: Option<&mut OwnershipTiming>,
     ) -> std::io::Result<ActiveWrite<'_>> {
         let version = self.snapshot_ownership(
             &active,
@@ -4372,8 +4465,8 @@ impl BuildHistory {
             None,
         )?;
         drop(active);
-        self.journal.wait(version)?;
-        Ok(self.active.write().unwrap_or_else(|e| e.into_inner()))
+        self.journal.wait(version, timing.as_deref_mut())?;
+        Ok(self.active_write_for_update(timing))
     }
 
     fn snapshot_ownership(
@@ -10535,6 +10628,71 @@ mod tests {
     }
 
     #[test]
+    fn ownership_timing_distinguishes_progress_revalidation_and_failed_writes() {
+        let dir = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let history = BuildHistory::new(10).with_persistence(dir.path().join("history.jsonl"));
+        let build = history
+            .try_start_active_build(
+                "project".into(),
+                "worker".into(),
+                "cargo check".into(),
+                0,
+                1,
+                BuildLocation::Remote,
+            )
+            .unwrap();
+        let beat = |phase| BuildHeartbeatRequest {
+            build_id: build.id,
+            worker_id: WorkerId::new("worker"),
+            hook_pid: None,
+            local_wrapper_id: None,
+            remote_pgid_file: None,
+            phase,
+            detail: None,
+            progress_counter: Some(1),
+            progress_percent: None,
+        };
+        let timed = || OwnershipTiming::new("heartbeat", build.id);
+
+        // A progress update may run while another operation holds the edit
+        // gate. It neither requests a sequence nor waits for the writer.
+        let mut progress = timed();
+        let gate = history.journal.edit();
+        history
+            .update_heartbeat(beat(BuildHeartbeatPhase::SyncUp), None, &mut progress)
+            .unwrap();
+        drop(gate);
+        assert_eq!(progress.sequence, None);
+        assert_eq!(progress.durability_wait, Duration::ZERO);
+
+        // A phase change must reacquire the gate and revalidate the owner.
+        // Charge the wait to the original request, even on a failed commit.
+        let mut changed = timed();
+        history
+            .update_heartbeat(beat(BuildHeartbeatPhase::Execute), None, &mut changed)
+            .unwrap();
+        assert_eq!(changed.sequence, Some(2));
+        assert_eq!(history.journal.writer.progress.lock().unwrap().durable, 2);
+        history
+            .fail_after_ownership_rename
+            .store(true, Ordering::SeqCst);
+        let mut failed = timed();
+        assert!(
+            history
+                .update_heartbeat(beat(BuildHeartbeatPhase::SyncDown), None, &mut failed)
+                .is_none()
+        );
+        assert_eq!(failed.sequence, Some(3));
+        assert_eq!(history.journal.writer.progress.lock().unwrap().durable, 2);
+        assert!(history.ownership_failed());
+        assert!(history.active.try_write().is_ok());
+        assert!(history.journal.edit.try_lock().is_ok());
+    }
+
+    #[test]
     fn terminal_receipts_are_bounded_by_age_then_count() {
         let receipt = |id: u64, completed: DateTime<Utc>| {
             let mut record = make_build_record(id);
@@ -10936,7 +11094,7 @@ mod tests {
             let edit = history.journal.edit();
             let mut active = history.active.write().unwrap();
             active.get_mut(&build_id).unwrap().hook_process_identity = identity;
-            history.persist_ownership(active, edit).unwrap();
+            history.persist_ownership(active, edit, None).unwrap();
         }
 
         fn assert_unchanged(history: &BuildHistory, before: &ActiveBuildState) {
@@ -12707,8 +12865,8 @@ mod tests {
                 .store(fail_first, Ordering::SeqCst);
             let first = start("first");
             let timeout = Duration::from_secs(5);
-            let (sequence, resume) = writes.recv_timeout(timeout).unwrap();
-            assert_eq!(sequence, 1);
+            let (covered, resume) = writes.recv_timeout(timeout).unwrap();
+            assert_eq!(covered, 1..=1);
             let second = start("second");
             let third = start("third");
             let writer = &history.journal.writer;
@@ -12735,8 +12893,8 @@ mod tests {
                 assert_eq!(restored.active_builds().len(), 1);
                 assert_eq!(restored.active_builds()[0].project_id, "first");
             } else {
-                let (sequence, resume) = writes.recv_timeout(timeout).unwrap();
-                assert_eq!(sequence, 3, "the middle snapshot was superseded");
+                let (covered, resume) = writes.recv_timeout(timeout).unwrap();
+                assert_eq!(covered, 2..=3, "the middle snapshot was superseded");
                 let owner = first.join().unwrap().unwrap().unwrap();
                 assert!(!second.is_finished() && !third.is_finished());
                 let disk: DurableOwnership = serde_json::from_slice(

@@ -6122,6 +6122,51 @@ pub(crate) async fn handle_release_worker(
     handle_release_worker_from(ctx, request, None, false).await
 }
 
+/// Start before the release gate and log after it drops. A duplicate
+/// acknowledgement can spend its whole deadline waiting to enter.
+struct ReleaseTiming<'a> {
+    build_id: Option<u64>,
+    worker_id: &'a WorkerId,
+    started: Instant,
+    gate_acquired: Option<Duration>,
+    ownership_done: Option<Duration>,
+    slots_done: Option<Duration>,
+}
+
+impl ReleaseTiming<'_> {
+    /// Charge an early return to the stage it reached and zero later ones.
+    fn stages(&self, total: Duration) -> [Duration; 4] {
+        let gate = self.gate_acquired.unwrap_or(total);
+        let ownership = self.ownership_done.unwrap_or(total);
+        let slots = self.slots_done.unwrap_or(total);
+        [
+            gate,
+            ownership.saturating_sub(gate),
+            slots.saturating_sub(ownership),
+            total.saturating_sub(slots),
+        ]
+    }
+}
+
+impl Drop for ReleaseTiming<'_> {
+    fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if total >= crate::history::SLOW_OWNERSHIP_WARN {
+            let [gate, ownership, slots, completion] = self.stages(total);
+            warn!(
+                build_id = ?self.build_id,
+                worker_id = %self.worker_id,
+                release_lock_wait_ms = gate.as_millis() as u64,
+                ownership_ms = ownership.as_millis() as u64,
+                slots_ms = slots.as_millis() as u64,
+                completion_ms = completion.as_millis() as u64,
+                "Slow release-worker handling ({} ms)",
+                total.as_millis()
+            );
+        }
+    }
+}
+
 /// Handle a release-worker request.
 ///
 /// `peer` is the release connection's kernel-reported process, captured when
@@ -6147,7 +6192,16 @@ async fn handle_release_worker_from(
         }),
         "Disk observation requires a valid peak and explicit release exit code"
     );
+    let mut stages = ReleaseTiming {
+        build_id: request.build_id,
+        worker_id: &request.worker_id,
+        started: Instant::now(),
+        gate_acquired: None,
+        ownership_done: None,
+        slots_done: None,
+    };
     let _release_guard = ctx.history.lock_releases().await;
+    stages.gate_acquired = Some(stages.started.elapsed());
     if request.local_wrapper_id.is_none()
         && let (Some(build_id), Some(peer)) = (request.build_id, peer)
         && let Some(wrapper) = ctx.history.legacy_release_wrapper(
@@ -6167,7 +6221,6 @@ async fn handle_release_worker_from(
         );
         request.local_wrapper_id = Some(wrapper);
     }
-    let started = std::time::Instant::now();
     let exit_code = request.exit_code.unwrap_or(0);
     let worker_disk_full = exit_code != 0 && request.worker_disk_full;
     if let Some(mismatch) = &request.worker_source_topology_mismatch {
@@ -6263,7 +6316,7 @@ async fn handle_release_worker_from(
     } else {
         anyhow::bail!("release requires durable build_id; unowned slot release refused")
     };
-    let ownership_done = started.elapsed();
+    stages.ownership_done = Some(stages.started.elapsed());
 
     // A completed build's exact owner, not an uncorrelated error string or
     // arbitrary worker id, supplies this signal. Quarantine before returning
@@ -6295,7 +6348,7 @@ async fn handle_release_worker_from(
     ctx.pool
         .release_slots(&release_worker_id, release_slots)
         .await;
-    let slots_done = started.elapsed();
+    stages.slots_done = Some(stages.started.elapsed());
 
     if let Some(ref rec) = record {
         // Expire cached repo convergence observations whenever ownership,
@@ -6495,20 +6548,6 @@ async fn handle_release_worker_from(
         .await;
     }
 
-    // The hook fails a finished build closed when this ack is late, so name
-    // the slow stage instead of leaving only the client-side timeout.
-    let total = started.elapsed();
-    if total >= SLOW_RELEASE_WARN {
-        warn!(
-            build_id = ?request.build_id,
-            worker_id = %release_worker_id,
-            ownership_ms = ownership_done.as_millis() as u64,
-            slots_ms = (slots_done - ownership_done).as_millis() as u64,
-            completion_ms = (total - slots_done).as_millis() as u64,
-            "Slow release-worker handling ({} ms)",
-            total.as_millis()
-        );
-    }
     // Ownership is already terminal even if the separate quarantine journal
     // failed. Release its slots exactly once, but refuse acknowledgment until
     // the pending durable fault can be finished by retry or daemon startup.
@@ -6690,9 +6729,6 @@ fn ownership_mismatch_message(build_id: u64, owner: Option<Option<&str>>) -> Str
         None => format!("build ownership mismatch: build {build_id} has already completed"),
     }
 }
-
-/// Release handling at or above this logs its per-stage breakdown.
-const SLOW_RELEASE_WARN: Duration = Duration::from_secs(1);
 
 /// Handle a record-build request.
 async fn handle_record_build(
@@ -21388,6 +21424,30 @@ mod tests {
                 .exit_code,
             0
         );
+    }
+
+    #[test]
+    fn release_timing_charges_gate_wait_before_duplicate_or_failed_acknowledgement() {
+        let worker = WorkerId::new("worker1");
+        let mut timing = ReleaseTiming {
+            build_id: Some(42),
+            worker_id: &worker,
+            started: Instant::now(),
+            gate_acquired: None,
+            ownership_done: None,
+            slots_done: None,
+        };
+        let ms = Duration::from_millis;
+        let breakdown =
+            |timing: &ReleaseTiming<'_>| timing.stages(ms(5000)).map(|stage| stage.as_millis());
+        // Cancellation while waiting, duplicate release, and full completion.
+        assert_eq!(breakdown(&timing), [5000, 0, 0, 0]);
+        timing.gate_acquired = Some(ms(3000));
+        assert_eq!(breakdown(&timing), [3000, 2000, 0, 0]);
+        timing.ownership_done = Some(ms(4500));
+        assert_eq!(breakdown(&timing), [3000, 1500, 500, 0]);
+        timing.slots_done = Some(ms(4700));
+        assert_eq!(breakdown(&timing), [3000, 1500, 200, 300]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
