@@ -1290,6 +1290,18 @@ impl FootprintBook {
         now_unix: i64,
         success: bool,
     ) {
+        // Several commands build in one target folder. This build changed it,
+        // so the proofs the others hold for it cannot match any more. Offering
+        // one would cost its command a refusal and a second wait in the queue.
+        let left = observation.final_pool;
+        for (_, pools) in self.pools.iter_mut().filter(|(other, _)| *other != key) {
+            for pool in pools.iter_mut().filter(|pool| {
+                pool.identity == left.identity
+                    && pool.anchor.is_some_and(|anchor| anchor.state != left.state)
+            }) {
+                pool.qualified = false;
+            }
+        }
         let pools = self.pools.entry(key.to_owned()).or_default();
         pools.retain(|pool| pool.fresh_at(now_unix));
         let previous = pools
@@ -1303,7 +1315,15 @@ impl FootprintBook {
             qualified: false,
             samples: VecDeque::new(),
         });
-        let matches_anchor = pool.anchor == Some(observation.baseline_pool);
+        // Nothing wrote to the pool since its anchor, but its files can hold
+        // more blocks: the kernel allocates some only when it flushes them,
+        // after the build ended. The worker charges those and admits the pool.
+        // It refuses one that holds less than its proof.
+        let matches_anchor = pool.anchor.is_some_and(|anchor| {
+            anchor.identity == observation.baseline_pool.identity
+                && anchor.state == observation.baseline_pool.state
+                && anchor.retained_bytes <= observation.baseline_pool.retained_bytes
+        });
         let growth_gib = (observation.additional_bytes() as f64
             / rch_common::BuildDiskBudget::GIB as f64)
             .max(FOOTPRINT_MIN_GROWTH_GIB);
@@ -2837,6 +2857,65 @@ mod tests {
         assert_eq!(pools[0], Some(retained));
         assert_eq!(pools.iter().flatten().count(), 1);
         assert_eq!(book.estimate_gib("k", now + 1), None);
+    }
+
+    #[test]
+    fn warm_pool_matches_an_anchor_whose_files_gained_blocks_after_the_build() {
+        let now = 1_800_000_000;
+        let empty = pool_snapshot(1, 1, 0);
+        let at_exit = pool_snapshot(1, 2, 81);
+        let resized = |retained_bytes| BuildDiskPool {
+            retained_bytes,
+            ..at_exit
+        };
+        let warm_after = |baseline: BuildDiskPool| {
+            let mut book = FootprintBook::default();
+            let cold = pool_observation(empty, at_exit, at_exit.retained_bytes, 0);
+            book.record_pool("k", &cold, now, true);
+            let next = pool_observation(baseline, baseline, 0, 0);
+            book.record_pool("k", &next, now + 1, true);
+            book.warm_estimate("k", now + 1)
+        };
+
+        let flushed = resized(at_exit.retained_bytes + 4096);
+        let (growth, pools) = warm_after(flushed).unwrap();
+        assert_eq!(growth, 1.0);
+        assert_eq!(pools[0], Some(flushed), "the next proof is the newest size");
+        assert_eq!(
+            warm_after(resized(at_exit.retained_bytes - 4096)),
+            None,
+            "the worker refuses a pool that holds less than its proof"
+        );
+        assert_eq!(warm_after(pool_snapshot(1, 3, 81)), None, "a changed file");
+    }
+
+    #[test]
+    fn a_build_withdraws_the_proofs_other_commands_hold_for_its_folder() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let shared = pool_snapshot(1, 2, 81);
+        let elsewhere = pool_snapshot(2, 2, 81);
+        for (key, pool) in [("test", shared), ("clippy", elsewhere)] {
+            for offset in 0..2 {
+                let unchanged = pool_observation(pool, pool, 0, 0);
+                book.record_pool(key, &unchanged, now + offset, true);
+            }
+            assert!(book.warm_estimate(key, now + 1).is_some());
+        }
+
+        // Another command that leaves the folder as it was ends no proof.
+        let unchanged = pool_observation(shared, shared, 0, 0);
+        book.record_pool("check", &unchanged, now + 2, true);
+        assert!(book.warm_estimate("test", now + 2).is_some());
+
+        // One that changes it does, even when it fails.
+        let changed = pool_observation(shared, pool_snapshot(1, 3, 82), 0, 0);
+        book.record_pool("check", &changed, now + 3, false);
+        assert_eq!(book.warm_estimate("test", now + 3), None);
+        assert!(
+            book.warm_estimate("clippy", now + 3).is_some(),
+            "a proof for another folder stays"
+        );
     }
 
     #[test]

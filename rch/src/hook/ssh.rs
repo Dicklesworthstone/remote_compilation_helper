@@ -3218,7 +3218,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         struct Fixture {
-            root: PathBuf,
+            root: super::SourceLockTestDir,
             registry: PathBuf,
             pair_root: PathBuf,
             tools: PathBuf,
@@ -4234,8 +4234,22 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         assert!(parse_remote_execution_probe(&unavailable).is_err());
     }
 
+    /// Removed when the test ends. A registry holds a 64 MiB recovery reserve,
+    /// so one run of these tests used to leave 1 GB behind in `/tmp`.
     #[cfg(target_os = "linux")]
-    fn source_lock_test_dir() -> PathBuf {
+    struct SourceLockTestDir(tempfile::TempDir);
+
+    #[cfg(target_os = "linux")]
+    impl std::ops::Deref for SourceLockTestDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn source_lock_test_dir() -> SourceLockTestDir {
         use std::os::unix::fs::PermissionsExt as _;
 
         // RCH places TMPDIR inside its exclusively held source snapshot.
@@ -4244,12 +4258,11 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
         let directory = tempfile::Builder::new()
             .prefix("rch-source-lock-test-")
             .tempdir_in("/tmp")
-            .unwrap()
-            .keep();
+            .unwrap();
         // Custody rejects writable-by-others parents independently of the
         // caller's umask. Positive fixtures must establish that contract.
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        directory
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        SourceLockTestDir(directory)
     }
 
     #[cfg(target_os = "linux")]
@@ -6445,7 +6458,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         )
         .unwrap();
         let source = nested.join("src/lib.rs");
-        let policy = PathTopologyPolicy::new(dir.clone(), dir.join("alias"));
+        let policy = PathTopologyPolicy::new(dir.to_path_buf(), dir.join("alias"));
         // Exercise the production collapse that caused this race: the parent
         // transfer covers the child, while a child-cwd invocation syncs only
         // the child. Neither manifest declares a Cargo workspace.
@@ -7139,7 +7152,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             let lock = dir.join("pair.lock");
             let owner = dir.join("pair.lock.owner");
             if writable_parent {
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+                std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o770)).unwrap();
             } else {
                 std::fs::write(&owner, b"released\n").unwrap();
                 std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o620)).unwrap();

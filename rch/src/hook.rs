@@ -3667,9 +3667,12 @@ fn exhausted_retry_error(tried_workers: &[WorkerId], error: Option<&str>) -> Opt
 /// A lost completion or release acknowledgement belongs with unresolved
 /// admitted jobs (RCH-I015). RCH-I001 would claim that nothing ran. Use
 /// only the current lease identity and typed evidence, never raw stderr.
+/// `phase` is the last phase the attempt reported. In `execute` the command's
+/// end was not seen; in `finalize` only the steps after collection were left.
 fn unconfirmed_attempt_incident(
     writer: &DurableLeaseWriter,
     project: &str,
+    phase: &str,
     error: Option<&anyhow::Error>,
     release_acknowledged: bool,
     now_ms: u64,
@@ -3699,6 +3702,7 @@ fn unconfirmed_attempt_incident(
     )
     .with_worker_id(worker)
     .with_detail("reason", reason)
+    .with_detail("phase", phase)
     .with_detail("build_id", build.to_string())
     .with_detail("local_wrapper_id", &lease.identity.local_wrapper_id)
     .with_control(ControlState {
@@ -6519,6 +6523,8 @@ pub async fn run_exec(
         // all (their envelopes carry None for both).
         let exec_transfer = remote_release_transfer(&result);
         let exec_dir_stats = result.as_ref().ok().map(|r| r.result_dirs.clone());
+        // How far the attempt got. The heartbeat below overwrites it.
+        let attempt_phase = durable_lease.snapshot().phase;
         if let Err(error) = durable_lease.heartbeat("finalize") {
             warn!(
                 "Failed to persist durable lease finalize heartbeat: {}",
@@ -6639,6 +6645,7 @@ pub async fn run_exec(
         if let Some(incident) = unconfirmed_attempt_incident(
             &durable_lease,
             &project,
+            &attempt_phase,
             result.as_ref().err(),
             release_acknowledged,
             now_unix_ms(),

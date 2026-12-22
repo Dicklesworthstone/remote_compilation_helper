@@ -265,6 +265,9 @@ mod retirement {
             }
             let output = shell.output().unwrap();
             assert!(output.status.success(), "{output:?}");
+            // The pass reads every process on the host. When it refuses a
+            // listing, only stderr says why; a failed test prints it.
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
             let stdout = String::from_utf8(output.stdout).unwrap();
             let sweep = parse_retained_source_sweep(&stdout)
                 .unwrap_or_else(|| panic!("no totals: {stdout}"));

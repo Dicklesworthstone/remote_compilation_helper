@@ -4769,6 +4769,12 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         // for `stall_secs` are killed. Any live reader drains 1 MiB well
         // within that window.
         //
+        // The trap compares `$!` with the last `head` that was waited for,
+        // because the shell sets `$!` as it forks. With a variable assigned
+        // after the fork, a TERM in between left a blocked `head` behind, and
+        // with it the activity lock. KILL also reaches a child that has not
+        // executed `head` yet; there a TERM can be lost.
+        //
         // Wait for the supervisor we spawned, not for the receipt it intends
         // to publish (bd-t5c8p). A killed supervisor or failed receipt write
         // cannot create that file later. Polling for it kept this shell and
@@ -4784,10 +4790,10 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             "set -e; rch_umask=$(umask); umask 077; mkdir -p -- {directory}; mkdir {claim}; : > {out}; : > {err}; : > {out_progress}; : > {err_progress}; umask \"$rch_umask\"; \
              nohup sh -s >{out} 2>{err} <<'{delimiter}' &\n{supervisor}\n{delimiter}\n\
              p=$!; \
-             rch_follow() {{ h=; trap '[ -z \"$h\" ] || kill \"$h\" 2>/dev/null; exit 1' TERM; \
+             rch_follow() {{ h=$!; trap '[ \"$!\" = \"$h\" ] || kill -KILL \"$!\" 2>/dev/null; exit 1' TERM; \
                o=0; while :; do if [ -f {done} ]; then d=1; else d=; fi; s=$(($(wc -c < \"$1\"))); \
                if [ \"$s\" -gt \"$o\" ]; then n=$((s - o)); [ \"$n\" -le 1048576 ] || n=1048576; \
-               tail -c +$((o + 1)) -- \"$1\" | head -c \"$n\" & h=$!; wait \"$h\" || :; h=; \
+               tail -c +$((o + 1)) -- \"$1\" | head -c \"$n\" & wait \"$!\" || :; h=$!; \
                o=$((o + n)); echo \"$o\" > \"$2\"; continue; fi; \
                [ -n \"$d\" ] && {{ echo done > \"$2\"; return 0; }}; sleep 0.2 2>/dev/null || sleep 1; done; }}; \
              rch_follow {out} {out_progress} & a=$!; rch_follow {err} {err_progress} >&2 & b=$!; \
