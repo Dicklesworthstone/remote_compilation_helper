@@ -71,6 +71,12 @@ rch exec --require-remote -- cargo check --workspace
 | What a cache cleanup would actually touch | [Inspecting a RABS store](#inspecting-a-rabs-store) |
 | How to test a small edit in a busy checkout | [Clean Git overlays for shared working trees](#clean-git-overlays-for-shared-working-trees) |
 
+### Companion skill
+
+The [rch skill](https://jeffreys-skills.md/skills/rch?utm_source=github&utm_campaign=remote_compilation_helper) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to offload builds with rch and fix them when a worker, sync or the hook fails.
+It needs a paid subscription; rch works without it.
+
 ---
 
 ## What RCH Intercepts
