@@ -12,8 +12,10 @@
  * Usage: npm run test:llm
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
-import { dispatcherFromProbe } from "../tools/snapshot.mjs";
+import { decode as decodeToon } from "@toon-format/toon";
+import { dispatcherFromProbe, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
 import { buildProblems, compilerSurvey, compilerTotals, PROBLEM_KINDS } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
@@ -21,6 +23,7 @@ import {
   buildLlmView,
   classifyDev,
   classifyWorker,
+  encodeView,
   expandActive,
   expandAlerts,
   expandBuilds,
@@ -982,6 +985,64 @@ chk(
   derive.classifyAll(snap, wayLater)[0].health === "healthy",
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
+
+// Keep outcomes per dispatcher. A memory window and stored history can
+// overlap, and a refusal is already counted once in the failure total.
+{
+  const tests = {
+    total_runs: 20, passed_runs: 8, failed_runs: 12,
+    scope: { source: "recent_memory", max_records: 30 },
+    failures_by_reason: {
+      worker_refused: 6, tests_failed: 2, build_failed: 1, killed: 1, timed_out: 1, failed: 1,
+    },
+    worker_refusals_by_code: { "RCH-E330": 4, RCH_SOURCE_LOCK_UNAVAILABLE: 1, unknown: 1 },
+  };
+  const collect = (id, test_stats) => {
+    const body = { daemon: d().daemon, workers: [], test_stats };
+    return dispatcherFromProbe(id, sectionsFromApi({ status: { ok: true, text: JSON.stringify(body) } }, null));
+  };
+  const dispatchers = projectDispatchers([
+    collect("dev-a", tests),
+    collect("dev-b", { total_runs: 3, passed_runs: 2, failed_runs: 1 }),
+  ], []);
+  const input = { ...snap, dispatchers, workers: [] };
+  const browser = derive.classifyDispatcher(dispatchers[0]);
+  const diagnosis = buildLlmView(input, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const expected = {
+    runs: 20, passed: 8, failed: 12, scope: tests.scope,
+    failures_by_reason: tests.failures_by_reason,
+    worker_refusals_by_code: tests.worker_refusals_by_code,
+  };
+  for (const [format, read] of [
+    ["browser", () => browser.tests],
+    ["full view", () => full.dev_detail.find((row) => row.id === "dev-a")?.tests],
+    ["JSON", () => JSON.parse(encodeView(diagnosis, "json")).detail.tests],
+    ["TOON", () => decodeToon(encodeView(diagnosis)).detail.tests],
+  ]) {
+    const name = `${format} retains the test failure evidence`;
+    try {
+      const actual = read();
+      chk(name, isDeepStrictEqual(actual, expected), JSON.stringify(actual));
+    } catch (error) {
+      chk(name, false, error.message);
+    }
+  }
+  const older = full.dev_detail.find((row) => row.id === "dev-b")?.tests;
+  chk(
+    "an older dispatcher keeps its own counts without borrowing causes or scope",
+    older?.failed === 1 && older.scope.source === "unknown" &&
+      !older.failures_by_reason && !older.worker_refusals_by_code,
+  );
+  const without = dispatchers.map(({ tests, ...rest }) => rest);
+  const baseline = buildLlmView({ ...input, dispatchers: without }, { view: "full", now: SNAP_MS });
+  chk(
+    "recorded test failures never change current fleet problems or dispatcher health",
+    browser.level === derive.classifyDispatcher(without[0]).level &&
+      JSON.stringify(full.problems) === JSON.stringify(baseline.problems) &&
+      JSON.stringify(full.dev_machines) === JSON.stringify(baseline.dev_machines),
+  );
+}
 
 // ------------------------------------------ the re-added daemon facts
 //

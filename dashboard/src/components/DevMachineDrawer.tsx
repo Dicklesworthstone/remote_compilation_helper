@@ -25,6 +25,77 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
   );
 }
 
+const failureLabels: Record<string, string> = {
+  tests_failed: "Test failures",
+  build_failed: "Build failures",
+  worker_refused: "Worker refusals",
+  timed_out: "Timeouts",
+  killed: "Killed",
+  failed: "Unclassified failures",
+  unknown: "Unknown cause",
+};
+
+function rankedCounts(counts?: Record<string, number>) {
+  return Object.entries(counts ?? {}).sort(([a, x], [b, y]) => y - x || a.localeCompare(b, "en"));
+}
+
+function TestCommands({ tests }: { tests: NonNullable<DispatcherView["tests"]> }) {
+  const { runs, passed, failed, scope } = tests;
+  const windowLabel = scope?.source === "stored_history"
+    ? "all stored records"
+    : scope?.source === "recent_memory" &&
+        Number.isSafeInteger(scope.max_records) && scope.max_records >= runs
+      ? `recent memory up to ${scope.max_records}`
+      : "scope unknown";
+  const failures = rankedCounts(tests.failures_by_reason);
+  const codes = rankedCounts(tests.worker_refusals_by_code).map(([code, count]) => (
+    <div key={code} className="kv">
+      <dt>
+        {code === "unknown" ? "Unknown code" : (
+          <code style={{ overflowWrap: "anywhere" }}>
+            {code.split("_").map((part, i) => (
+              <span key={i}>{i > 0 && <>_<wbr /></>}{part}</span>
+            ))}
+          </code>
+        )}
+      </dt>
+      <dd>{count}</dd>
+    </div>
+  ));
+  return (
+    <div className="kv-group">
+      <h4>Test commands ({windowLabel})</h4>
+      <dl style={{ margin: 0 }}>
+        <Row
+          k="Outcomes"
+          v={<>{runs} total · {passed} succeeded · <span style={{ whiteSpace: "nowrap" }}>{failed} failed</span></>}
+        />
+        {failed > 0 && failures.length === 0 && <Row k="Failure reasons" v="Unavailable" />}
+        {failures.map(([reason, count]) => (
+          <Row key={reason} k={failureLabels[reason] ?? "Unknown cause"} v={count} />
+        ))}
+        {!!tests.failures_by_reason?.worker_refused && codes.length === 0 && (
+          <Row k="Worker refusal codes" v="Unavailable" />
+        )}
+      </dl>
+      {codes.length > 0 && (
+        <>
+          <h4 style={{ marginTop: 12 }}>Worker refusals by code</h4>
+          <dl style={{ margin: 0 }}>{codes.slice(0, 3)}</dl>
+          {codes.length > 3 && (
+            <details>
+              <summary style={{ cursor: "pointer", fontSize: 13 }}>
+                {codes.length - 3} more {codes.length === 4 ? "code" : "codes"}
+              </summary>
+              <dl style={{ margin: 0 }}>{codes.slice(3)}</dl>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fleetWorkerIds }: Props) {
   const { ref, onCancel, onClick, onKeyDown } = useDialog(d != null, onClose);
   const [copied, setCopied] = useState(false);
@@ -294,22 +365,10 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
               v={`${d.convergence.status} · ${d.convergence.ready} ready · ${d.convergence.drifting} drifting · ${d.convergence.failed} failed`}
             />
           )}
-          {d.tests && d.tests.runs > 0 && (
-            <Row
-              k={`Test commands (${
-                d.tests.scope?.source === "stored_history"
-                  ? "all stored records"
-                  : d.tests.scope?.source === "recent_memory" &&
-                      Number.isSafeInteger(d.tests.scope.max_records) &&
-                      d.tests.scope.max_records >= 0
-                    ? `recent memory up to ${d.tests.scope.max_records}`
-                    : "scope unknown"
-              })`}
-              v={`${d.tests.runs} · ${d.tests.passed} succeeded · ${d.tests.failed} failed`}
-            />
-          )}
         </dl>
       </div>
+
+      {d.tests && d.tests.runs > 0 && <TestCommands tests={d.tests} />}
 
       {(d.active_builds > 0 || d.active_records.length > 0 || d.queued_records.length > 0) && (
         <div className="kv-group">

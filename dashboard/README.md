@@ -491,6 +491,22 @@ completion times. `first_completion_ms` and `last_completion_ms` are their
 UTC bounds in Unix milliseconds. Check `locations_complete` alongside
 `remote_builds`, `local_builds` and `unknown_location`.
 
+The dev machine drawer shows test command outcomes for each dispatcher.
+In the agent API, look under `detail.tests` in a dev machine diagnosis or
+`dev_detail[].tests` in the full view. Check `scope` before comparing machines.
+Stored history and a daemon's recent in-memory sample can cover different periods.
+The counts cover confirmed command exits. A later artifact delivery error
+can leave a successful command in the totals, and an admission refusal
+before dispatch can leave no test record at all.
+
+`failures_by_reason` divides failed commands by cause. For example, a worker
+can refuse a command before any tests run. `worker_refusals_by_code` divides
+only those refusals, so its counts are already included in `failed`. The
+drawer shows the three most frequent codes first. Expand the list to see
+the rest. An `unknown` count records missing or unrecognized evidence.
+A missing breakdown means the daemon supplied no complete breakdown for
+that window. Older snapshots still show the command totals.
+
 The fleet summary adds retained counts from reachable dispatchers.
 `history_dispatchers` counts reporting machines and
 `history_dispatchers_complete` counts those whose locations reconcile

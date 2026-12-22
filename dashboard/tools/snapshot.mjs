@@ -503,6 +503,73 @@ function num(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
+function validCount(n) {
+  return Number.isSafeInteger(n) && n >= 0;
+}
+
+// Match TestRunReason and worker_refusal_label in rch-telemetry/src/protocol.rs.
+// Never expose arbitrary diagnostics or paths as keys in the agent response.
+const failureReasons = new Set([
+  "tests_failed", "build_failed", "worker_refused", "timed_out", "killed", "failed",
+]);
+const sourceRefusals = new Set([
+  "RCH_SOURCE_ACTIVITY_LIVENESS_UNAVAILABLE",
+  "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE",
+  "RCH_SOURCE_CLAIM_LINK_FAILED",
+  "RCH_SOURCE_CLAIM_ROOTS_UNAVAILABLE",
+  "RCH_SOURCE_CLAIM_WRITE_FAILED",
+  "RCH_SOURCE_CONTENT_ERROR",
+  "RCH_SOURCE_FRESHNESS_UNAVAILABLE",
+  "RCH_SOURCE_LOCK_LIVENESS_UNAVAILABLE",
+  "RCH_SOURCE_LOCK_PROTOCOL_ERROR",
+  "RCH_SOURCE_LOCK_UNAVAILABLE",
+  "RCH_SOURCE_NAMESPACE_INVALID",
+  "RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY",
+  "RCH_SOURCE_NAMESPACE_METADATA_LOCK_INVALID",
+  "RCH_SOURCE_NAMESPACE_OBSERVER_UNAVAILABLE",
+  "RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED",
+  "RCH_SOURCE_REGISTRY_PRESSURE",
+  "RCH_SOURCE_RETENTION_REFUSED",
+  "RCH_SOURCE_SETTLEMENT_LOCK_BUSY",
+]);
+
+function completeBreakdown(raw, expected, known) {
+  if (!expected || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const counts = {};
+  let remaining = expected;
+  for (const [label, n] of Object.entries(raw)) {
+    if (!validCount(n) || n > remaining) return null;
+    if (n === 0) continue;
+    remaining -= n;
+    const key = known(label) ? label : "unknown";
+    counts[key] = (counts[key] ?? 0) + n;
+  }
+  return remaining === 0 ? counts : null;
+}
+
+function testCommandStats(raw) {
+  if (!raw) return null;
+  const { total_runs: runs, passed_runs: passed, failed_runs: failed, scope } = raw;
+  if (![runs, passed, failed].every(validCount) || passed + failed !== runs) return null;
+  const tests = { runs, passed, failed, scope: { source: "unknown" } };
+  if (scope?.source === "stored_history") {
+    tests.scope = { source: "stored_history" };
+  } else if (scope?.source === "recent_memory" && validCount(scope.max_records) && scope.max_records >= runs) {
+    tests.scope = { source: "recent_memory", max_records: scope.max_records };
+  }
+
+  const reasons = completeBreakdown(raw.failures_by_reason, failed, (key) => failureReasons.has(key));
+  if (reasons) {
+    tests.failures_by_reason = reasons;
+    // Codes subdivide worker refusals only. Neither dimension can be inferred
+    // from the exit status or from the other counters on an older daemon.
+    const codes = completeBreakdown(raw.worker_refusals_by_code, reasons.worker_refused,
+      (key) => /^RCH-E3[0-9]{2}$/.test(key) || sourceRefusals.has(key));
+    if (codes) tests.worker_refusals_by_code = codes;
+  }
+  return tests;
+}
+
 // A worker ID can point to a different endpoint after a reload. Only fall
 // back to the ID-keyed metrics gauge when the daemon predates probe_times.
 function lastSuccessfulProbe(worker, metrics) {
@@ -1218,7 +1285,6 @@ export function dispatcherFromProbe(host, probe) {
   });
 
   const stats = status?.daemon?.stats ?? null;
-  const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
   const str = (v, max = 240) => (typeof v === "string" ? v.slice(0, max) : null);
   // Only real records: an older daemon (and one test fixture) puts bare
   // numbers in these arrays, and a row of fourteen nulls is not an alert.
@@ -1387,25 +1453,6 @@ export function dispatcherFromProbe(host, probe) {
       }
     : null;
 
-  const ts = status?.daemon?.test_stats ?? null;
-  const reportedTestScope = ts?.scope;
-  let testScope = { source: "unknown" };
-  if (
-    reportedTestScope &&
-    typeof reportedTestScope === "object" &&
-    !Array.isArray(reportedTestScope)
-  ) {
-    if (reportedTestScope.source === "stored_history") {
-      testScope = { source: "stored_history" };
-    } else if (
-      reportedTestScope.source === "recent_memory" &&
-      Number.isSafeInteger(reportedTestScope.max_records) &&
-      reportedTestScope.max_records >= 0
-    ) {
-      testScope = { source: "recent_memory", max_records: reportedTestScope.max_records };
-    }
-  }
-
   const full = status?.daemon;
   const [posture, description] = full?.daemon?.workers_total != null || full?.admission || full?.readiness
     ? postureFromDaemonStatus(full)
@@ -1495,14 +1542,7 @@ export function dispatcherFromProbe(host, probe) {
     doctor,
     shim,
     hook,
-    tests: ts
-      ? {
-          runs: num(ts.total_runs) ?? 0,
-          passed: num(ts.passed_runs) ?? 0,
-          failed: num(ts.failed_runs) ?? 0,
-          scope: testScope,
-        }
-      : null,
+    tests: testCommandStats(full?.test_stats),
     workers,
   };
 }

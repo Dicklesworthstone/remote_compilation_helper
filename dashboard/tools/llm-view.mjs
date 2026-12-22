@@ -367,6 +367,8 @@ export function helpView() {
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
     build_history:
       "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record, so offload_pct stays null without command identities.",
+    test_commands:
+      "Dev detail tests.scope identifies the reporting window. failures_by_reason splits failed commands. worker_refusals_by_code splits only worker_refused. Missing breakdowns are unavailable. A failed command does not always mean a test failed.",
     start_here:
       "GET ?view=problems — up to 40 problems with severity, target, since, action and WHERE to run it (`on`). Check problems_total and problems_omitted even if problems[] is empty. Inspect rch queue --json for missing build details.",
     auth: "Authorization: Bearer <passphrase> (or X-Fleet-Key header, or ?key=). The passphrase is the AES key; a wrong one is a 401.",

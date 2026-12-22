@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { snapshotPlaintext } from "../tools/scaling.mjs";
-import { encrypt } from "../tools/snapshot.mjs";
+import { dispatcherFromProbe, encrypt, sectionsFromApi } from "../tools/snapshot.mjs";
 
 const tmpRoots = [];
 const activeServers = [];
@@ -115,6 +115,7 @@ try {
   let PW = process.env.RCH_DASH_PASSPHRASE;
   let activeBundlePath = builtBundlePath;
   let activeEnvelopePath = defaultSnapshotPath;
+  let testDispatcher;
 
   if (!hasExplicitBundleAndPassphrase) {
     // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
@@ -123,8 +124,18 @@ try {
     PW = "synthetic-clean-checkout-test-passphrase-256bit";
     const synthDir = await mkdtemp(join(tmpdir(), "rch-endpoint-synth-"));
     tmpRoots.push(synthDir);
-    const json = snapshotPlaintext(10);
-    const synthEnvelope = await encrypt(json, PW);
+    const snapshot = JSON.parse(snapshotPlaintext(10));
+    const dev = snapshot.dispatchers.find((d) => d.reachable);
+    testDispatcher = dev.id;
+    const test_stats = {
+      scope: { source: "stored_history" },
+      total_runs: 12, passed_runs: 7, failed_runs: 5,
+      failures_by_reason: { worker_refused: 3, tests_failed: 2 },
+      worker_refusals_by_code: { "RCH-E330": 2, unknown: 1 },
+    };
+    const status = { ok: true, text: JSON.stringify({ daemon: dev.daemon, test_stats }) };
+    dev.tests = dispatcherFromProbe(dev.id, sectionsFromApi({ status }, null)).tests;
+    const synthEnvelope = await encrypt(JSON.stringify(snapshot), PW);
     activeEnvelopePath = join(synthDir, "fleet.enc.json");
     await writeFile(activeEnvelopePath, JSON.stringify(synthEnvelope));
     activeBundlePath = join(synthDir, "index.mjs");
@@ -276,6 +287,22 @@ chk(
   r.status === 200 && r.body.includes("worker_detail"),
   `${r.body.length}B`,
 );
+
+if (testDispatcher) {
+  const result = await call(
+    `/api/fleet?view=diagnose&target=${encodeURIComponent("dev:" + testDispatcher)}&format=json`,
+    { authorization: `Bearer ${PW}` },
+  );
+  const tests = JSON.parse(result.body).detail?.tests;
+  chk(
+    "encrypted snapshot preserves reported test failures and the worker refusal subtotal",
+    result.status === 200 && tests?.scope?.source === "stored_history" &&
+      tests.failed === 5 && tests.failures_by_reason?.tests_failed === 2 &&
+      tests.failures_by_reason?.worker_refused === 3 &&
+      tests.worker_refusals_by_code?.["RCH-E330"] === 2 &&
+      tests.worker_refusals_by_code?.unknown === 1,
+  );
+}
 
 r = await call("/api/fleet?view=problems&format=json", { authorization: `Bearer ${PW}` });
 {

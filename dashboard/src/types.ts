@@ -426,6 +426,10 @@ export interface Dispatcher {
     runs: number;
     passed: number;
     failed: number;
+    /** Complete partition of failed commands, when the daemon can provide one. */
+    failures_by_reason?: Record<string, number>;
+    /** Subtotals of failures_by_reason.worker_refused, already counted in failed. */
+    worker_refusals_by_code?: Record<string, number>;
     scope?:
       | { source: "stored_history" }
       | { source: "recent_memory"; max_records: number }

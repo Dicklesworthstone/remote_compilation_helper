@@ -931,6 +931,74 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "every test command contributes to exactly one terminal outcome",
     rich.tests.runs === rich.tests.passed + rich.tests.failed,
   );
+  const outcomes = {
+    total_runs: 18,
+    passed_runs: 7,
+    failed_runs: 11,
+    scope: { source: "stored_history" },
+    failures_by_reason: { tests_failed: 2, build_failed: 1, worker_refused: 7, unknown: 1 },
+    worker_refusals_by_code: { "RCH-E330": 5, RCH_SOURCE_CLAIM_LINK_FAILED: 1, unknown: 1 },
+  };
+  const collectTests = (patch, api = false) => {
+    const daemon = { test_stats: { ...outcomes, ...patch } };
+    const sample = api
+      ? sectionsFromApi({ status: { ok: true, text: JSON.stringify(daemon) } }, null)
+      : probe([["s", JSON.stringify({ success: true, data: { daemon } })]]);
+    return dispatcherFromProbe("dev-a", sample).tests;
+  };
+  const counts = collectTests({});
+  chk(
+    "CLI and API preserve failure causes and worker refusal subtotals in the same scope",
+    JSON.stringify(counts) === JSON.stringify(collectTests({}, true)) &&
+      counts.scope.source === "stored_history" &&
+      counts.failed === 11 && counts.failures_by_reason?.tests_failed === 2 &&
+      counts.failures_by_reason?.build_failed === 1 && counts.failures_by_reason?.unknown === 1 &&
+      counts.failures_by_reason?.worker_refused === 7 &&
+      counts.worker_refusals_by_code?.["RCH-E330"] === 5 &&
+      counts.worker_refusals_by_code?.RCH_SOURCE_CLAIM_LINK_FAILED === 1 &&
+      counts.worker_refusals_by_code?.unknown === 1,
+    JSON.stringify(counts),
+  );
+  // Use raw wire JSON so even special object names are ordinary data keys.
+  const bounded = dispatcherFromProbe("dev-a", probe([["s", `{
+    "success": true, "data": { "daemon": { "test_stats": {
+      "total_runs": 18, "passed_runs": 7, "failed_runs": 11,
+      "failures_by_reason": {"worker_refused":7, "unknown":1, "private diagnostic":2, "constructor":1},
+      "worker_refusals_by_code": {
+        "RCH-E330":1, "RCH-E330 suffix":1, "RCH-E100":1, "RCH_SOURCE_PRIVATE":1,
+        "__proto__":1, "unknown":2
+      }
+    } } }
+  }`]])).tests;
+  chk(
+    "unexpected labels become unknown counts without exporting arbitrary strings",
+    bounded.failures_by_reason?.unknown === 4 && bounded.worker_refusals_by_code?.unknown === 6 &&
+      !/private|suffix|E100|constructor|__proto__/i.test(JSON.stringify(bounded)),
+  );
+  for (const bad of [null, [], { failed: "11" }, { failed: 10 }, { failed: 12 },
+    { failed: -1, killed: 12 }, { failed: 0.5, killed: 10.5 }]) {
+    const result = collectTests({ failures_by_reason: bad });
+    chk(
+      `invalid reason totals leave command totals intact and withhold codes: ${JSON.stringify(bad)}`,
+      result.failed === 11 && !result.failures_by_reason && !result.worker_refusals_by_code,
+    );
+  }
+  for (const bad of [undefined, { "RCH-E330": 6 }, { unknown: 11 }, { unknown: "7" }]) {
+    const result = collectTests({ worker_refusals_by_code: bad });
+    chk(
+      `worker codes require a complete subtotal: ${JSON.stringify(bad)}`,
+      result.failures_by_reason?.worker_refused === 7 && !result.worker_refusals_by_code,
+    );
+  }
+  const passed = collectTests({ passed_runs: 18, failed_runs: 0 });
+  chk(
+    "a successful window never inherits stale failure counts",
+    passed.passed === 18 && !passed.failures_by_reason && !passed.worker_refusals_by_code,
+  );
+  for (const bad of [{ total_runs: 19 }, { failed_runs: undefined }, { passed_runs: "7" },
+    { total_runs: 2 ** 53, passed_runs: 2 ** 53, failed_runs: 0 }, { passed_runs: -1, failed_runs: 19 }]) {
+    chk(`inconsistent test counters are unavailable: ${JSON.stringify(bad)}`, collectTests(bad) === null);
+  }
   for (const [label, scope, expected] of [
     ["stored history", { source: "stored_history" }, { source: "stored_history" }],
     [
@@ -951,6 +1019,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     ["missing capacity", { source: "recent_memory" }, { source: "unknown" }],
     ["string capacity", { source: "recent_memory", max_records: "200" }, { source: "unknown" }],
     ["negative capacity", { source: "recent_memory", max_records: -1 }, { source: "unknown" }],
+    ["smaller than the sample", { source: "recent_memory", max_records: 9 }, { source: "unknown" }],
     ["fractional capacity", { source: "recent_memory", max_records: 1.5 }, { source: "unknown" }],
     [
       "unsafe capacity",
