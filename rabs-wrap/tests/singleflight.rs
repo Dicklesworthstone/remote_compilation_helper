@@ -222,10 +222,9 @@ fn disabled_waiting_falls_back_without_acceptance_or_breaker_failure() {
     let output = fixture.run(0);
     daemon.join().unwrap();
     fixture.assert_local_once(&output);
-    let state = std::fs::read(fixture.root.path().join("breaker")).unwrap();
-    assert_eq!(
-        rabs_protocol::wrapper_breaker::decode_state(&state).unwrap(),
-        rabs_protocol::wrapper_breaker::BreakerState::fresh(),
+    // A failed consult is recorded; a healthy one leaves a fresh breaker alone.
+    assert!(
+        !fixture.root.path().join("breaker").exists(),
         "healthy contention is not a failed daemon consult",
     );
 }
