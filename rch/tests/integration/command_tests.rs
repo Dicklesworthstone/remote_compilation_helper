@@ -6595,6 +6595,10 @@ fn exec_allow_local_fallback_false_refuses_every_remote_failure_exit() {
         let envelope = run.envelope();
         assert_eq!(envelope["outcome"], "refused", "{context}");
         assert_eq!(envelope["location"], "local", "{context}");
+        assert_eq!(
+            envelope["refusal"]["command_started"], false,
+            "neither case reached a daemon: {envelope}"
+        );
         let refusal = run
             .incident("RCH-I012")
             .unwrap_or_else(|| panic!("no RCH-I012 refusal incident: {:?}", run.incidents));

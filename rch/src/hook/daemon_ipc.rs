@@ -401,6 +401,12 @@ where
     }
 }
 
+/// The one selection error that this client produces itself, before it opens a
+/// socket. Compare the whole text: a daemon's answer never equals it.
+pub(super) const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
+     resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
+     project pin (`rustup show`) before retrying; a worker default is not a substitute.";
+
 /// An optional field must not turn a failed client-side Rustup resolution into
 /// permission to use the worker's default compiler. Apply the same preflight to
 /// actual admission and dry-run diagnostics, before any socket or queue owner
@@ -419,12 +425,7 @@ fn unresolved_toolchain_refusal(
     }
     Some(SelectionResponse {
         worker: None,
-        reason: SelectionReason::SelectionError(
-            "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
-             resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
-             project pin (`rustup show`) before retrying; a worker default is not a substitute."
-                .to_owned(),
-        ),
+        reason: SelectionReason::SelectionError(CLIENT_TOOLCHAIN_UNRESOLVED.to_owned()),
         build_id: None,
         diagnostics: None,
     })
