@@ -4498,7 +4498,9 @@ async fn handle_select_worker_request_inner(
             return Ok((response, None));
         }
 
-        if request.job_mode && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER {
+        if wait.may_hold_worker(request.job_mode)
+            && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER
+        {
             let current = ctx.history.queue_hold_of(queued.id);
             match response.diagnostics.as_ref().and_then(|diagnostics| {
                 queue_hold_candidate(diagnostics, &queue_candidates, current.as_deref())
@@ -4515,7 +4517,7 @@ async fn handle_select_worker_request_inner(
                             worker = %worker_id,
                             slots = queued.slots_needed,
                             waited_secs = queued.queued_at_mono.elapsed().as_secs(),
-                            "Queue hold: draining worker resources for a starving job"
+                            "Queue hold: draining worker resources for a starving build"
                         );
                     }
                 }
@@ -4547,6 +4549,15 @@ impl From<Option<u64>> for QueueWait {
     }
 }
 
+impl QueueWait {
+    /// Newer, smaller builds can overtake a build for as long as it waits, so
+    /// the ones that may wait for hours can hold a worker: jobs, and builds
+    /// that asked for a long wait (bd-vk03b).
+    fn may_hold_worker(self, job_mode: bool) -> bool {
+        job_mode || matches!(self, Self::Batch { .. })
+    }
+}
+
 fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64) -> u64 {
     let client_secs = match wait.into() {
         QueueWait::Batch { batch_wait_secs } => {
@@ -4564,7 +4575,7 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
         .filter(|secs| *secs > 0)
         .map_or(daemon_secs, |secs| secs.min(cap))
 }
-/// How long a job waits before it may hold CPU or disk capacity (bd-decdd).
+/// How long a build waits before it may hold CPU or disk capacity (bd-decdd).
 const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
 
 struct QueueHoldRelease<'a> {
@@ -9809,9 +9820,21 @@ mod tests {
 
     #[tokio::test]
     async fn aged_single_slot_disk_waiter_drains_reservations_before_younger_jobs() {
+        aged_disk_waiter_drains_reservations(true, QueueWait::Standard(Some(3600))).await;
+    }
+
+    #[tokio::test]
+    async fn aged_batch_disk_waiter_drains_reservations_before_younger_builds() {
+        let wait = QueueWait::Batch {
+            batch_wait_secs: 3600,
+        };
+        aged_disk_waiter_drains_reservations(false, wait).await;
+    }
+
+    async fn aged_disk_waiter_drains_reservations(job_mode: bool, wait: QueueWait) {
         let _guard = test_guard!();
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
-        request.job_mode = true;
+        request.job_mode = job_mode;
         let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
         let mut younger = request.clone();
         younger.project = "younger-small-job".into();
@@ -9848,8 +9871,6 @@ mod tests {
         // or a production timeout override. The normal resume handler must
         // acquire the disk hold despite this request needing only one slot.
         let wrapper = format!("rchw-{}", Uuid::new_v4());
-        let timeout_secs = 3600;
-        let wait_secs = Some(timeout_secs);
         let (queued, _) = ctx
             .history
             .enqueue_selection_build(
@@ -9859,8 +9880,8 @@ mod tests {
                 1,
                 Some(wrapper.clone()),
                 QueueSelectionContract {
-                    digest: queue_selection_digest(&request, wait_secs).unwrap(),
-                    timeout_secs,
+                    digest: queue_selection_digest(&request, wait).unwrap(),
+                    timeout_secs: 3600,
                 },
             )
             .unwrap();
@@ -9874,8 +9895,7 @@ mod tests {
         replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 100).unwrap());
         let waiting_ctx = ctx.clone();
         let waiter = tokio::spawn(async move {
-            handle_select_worker_mode(&waiting_ctx, request, true, wait_secs, Some(wrapper), true)
-                .await
+            handle_select_worker_mode(&waiting_ctx, request, true, wait, Some(wrapper), true).await
         });
         tokio::time::timeout(Duration::from_secs(3), async {
             while ctx.history.queue_hold_of(queued.id).is_none() {
@@ -15469,6 +15489,9 @@ mod tests {
         );
         assert_eq!(queue_wait_secs(true, None, 300), 300);
         assert_eq!(queue_wait_secs(true, Some(0), 0), 1);
+        // A capped wait ends in minutes, so it never keeps newer builds away.
+        assert!(!QueueWait::Standard(Some(21_599)).may_hold_worker(false));
+        assert!(QueueWait::Standard(None).may_hold_worker(true));
     }
 
     #[tokio::test]

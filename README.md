@@ -3717,6 +3717,9 @@ For example, `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=1500 rch exec -- cargo test`
 gives the client 1,500 seconds to receive a selection response. With queueing
 enabled, it asks the daemon to keep the same queue entry for up to 1,499
 seconds. This wait ends at admission. Source sync and compilation follow.
+After two minutes, the oldest build with such a wait, or the oldest `--job`,
+can hold one worker that is only short of free slots or disk space. Newer
+builds are kept off that worker until it fits.
 A valid `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` overrides the wait-specific
 setting, including for queued requests, and does not opt a compilation into
 the extended wait. Both the client and daemon must support batch queue waits.
