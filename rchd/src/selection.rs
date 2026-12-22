@@ -3339,23 +3339,29 @@ impl WorkerSelector {
                 // or reliability checks, nor enter any fail-open candidate
                 // list. Structural slot insufficiency remains terminal for
                 // explicit pins, just as it is without a disk reservation.
-                if total_slots == 0 || (total_slots < request.estimated_cores && has_preferred) {
+                //
+                // The hard checks ended this round above, so a preflight that
+                // still fails here is soft, such as high load. It never refuses
+                // a worker with free disk, and a worker running builds often
+                // has a high load and a reservation at once. The request waits,
+                // as it does for slots, but places no hold on the worker.
+                let undersized = total_slots < request.estimated_cores;
+                if total_slots == 0 || (undersized && (has_preferred || !passes_preflight)) {
                     filtered_by_capacity += 1;
-                } else if !passes_preflight {
-                    filtered_by_disk_headroom += 1;
-                    filtered_by_hard_preflight += 1;
                 } else if self.health_score(&worker).await < self.config.min_success_rate {
                     filtered_by_health += 1;
                 } else {
-                    if total_slots < request.estimated_cores {
+                    if undersized {
                         capacity_degraded_waiters += 1;
                     } else {
                         filtered_by_disk_contention += 1;
                     }
-                    self.queue_candidates
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .insert(worker_id.as_str().to_owned());
+                    if passes_preflight {
+                        self.queue_candidates
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(worker_id.as_str().to_owned());
+                    }
                 }
                 continue;
             }
@@ -10139,6 +10145,72 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             }
             assert_eq!(history.reserved_disk_headroom_gib("active-project"), 64);
             assert_eq!(history.active_builds().len(), 1);
+        }
+    }
+
+    /// High load alone never refuses a build. Together with another build's
+    /// disk reservation it used to refuse at once instead of waiting.
+    #[tokio::test]
+    async fn disk_contention_on_a_loaded_worker_waits_like_a_busy_slot() {
+        for pinned in [true, false] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            request.estimated_cores = 1;
+            request.disk_headroom_gib = 64;
+            if pinned {
+                request.preferred_workers = vec![WorkerId::new("active-project")];
+            }
+            let exclusions = HashSet::from(["free-small".to_string()]);
+            let worker = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            let mut caps = worker.capabilities().await;
+            caps.load_avg_1 = Some(80.0);
+            caps.num_cpus = Some(8);
+            worker.set_capabilities(caps).await;
+
+            let free = selector
+                .preview_with_exclusions(&pool, &request, &exclusions)
+                .await;
+            assert!(free.worker.is_some(), "pinned={pinned}: {:?}", free.reason);
+
+            history
+                .try_start_active_build_with_waiter(
+                    "other-owner".into(),
+                    "active-project".into(),
+                    "cargo check".into(),
+                    0,
+                    Some("loaded-disk-owner".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 64,
+                        floor_gib: 10,
+                        capacity: worker.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let (waiting, queue_candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &exclusions, true)
+                .await;
+            let preview = selector
+                .preview_with_exclusions(&pool, &request, &exclusions)
+                .await;
+            for result in [waiting, preview] {
+                assert!(result.worker.is_none(), "pinned={pinned}");
+                assert_eq!(
+                    result.reason,
+                    SelectionReason::AllWorkersBusy,
+                    "pinned={pinned}"
+                );
+            }
+            assert!(
+                queue_candidates.is_empty(),
+                "a loaded worker is not held for the waiter, as with slots"
+            );
         }
     }
 
