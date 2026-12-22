@@ -1403,7 +1403,7 @@ enum DaemonAction {
     Start,
     /// Stop the daemon (refuses while builds are in flight unless --drain or --force)
     Stop {
-        /// Skip confirmation prompt (does NOT authorise interrupting builds; see --force)
+        /// Skip confirmation prompt (does NOT authorise stopping under running builds; see --force)
         #[arg(short = 'y', long)]
         yes: bool,
         /// Close admission and wait for in-flight builds to finish before stopping
@@ -1416,13 +1416,15 @@ enum DaemonAction {
         /// queued or leased build; admission stays open while waiting (0 = do not wait)
         #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
         wait_idle: u64,
-        /// Interrupt in-flight builds (after the drain window, if --drain is set)
+        /// Stop although builds are in flight (after the drain window, if --drain is set).
+        /// The builds go on, but their slots and results wait for the next daemon
         #[arg(long)]
         force: bool,
     },
-    /// Restart the daemon (refuses while builds are in flight unless --drain or --force)
+    /// Restart the daemon (refuses while builds are in flight unless --handoff, --drain
+    /// or --force)
     Restart {
-        /// Skip confirmation prompt (does NOT authorise interrupting builds; see --force)
+        /// Skip confirmation prompt (does NOT authorise stopping under running builds; see --force)
         #[arg(short = 'y', long)]
         yes: bool,
         /// Close admission and wait for in-flight builds to finish before restarting
@@ -1435,9 +1437,17 @@ enum DaemonAction {
         /// queued or leased build; admission stays open while waiting (0 = do not wait)
         #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
         wait_idle: u64,
-        /// Interrupt in-flight builds (after the drain window, if --drain is set)
+        /// Restart although builds are in flight (after the drain window, if --drain is
+        /// set), without the checks and the report of --handoff
         #[arg(long)]
         force: bool,
+        /// Restart now and leave the builds in flight to the new daemon: running builds
+        /// go on, waiting ones ask again. Checks first that the new program runs and that
+        /// no build uses an SSH connection of this daemon, puts the old program back if the
+        /// new one does not start, and reports what became of each running build (exit 1
+        /// if one was not heard from again)
+        #[arg(long, conflicts_with_all = ["drain", "force"])]
+        handoff: bool,
     },
     /// Show daemon status (exits 1 when the daemon is not running)
     Status,
@@ -5181,6 +5191,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     drain_timeout_secs: drain_timeout,
                     wait_idle_secs: wait_idle,
                     force,
+                    handoff: false,
                 },
                 ctx,
             )
@@ -5192,6 +5203,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             drain_timeout,
             wait_idle,
             force,
+            handoff,
         } => {
             commands::daemon_restart(
                 commands::StopOptions {
@@ -5200,6 +5212,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     drain_timeout_secs: drain_timeout,
                     wait_idle_secs: wait_idle,
                     force,
+                    handoff,
                 },
                 ctx,
             )

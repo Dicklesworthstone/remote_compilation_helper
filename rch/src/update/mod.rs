@@ -16,6 +16,8 @@ pub(crate) mod verify;
 
 pub use check::{check_for_updates, spawn_update_check_if_needed};
 use download::{SelectedRelease, download_release, select_release};
+#[cfg(not(target_os = "linux"))]
+pub(crate) use install::list_backups;
 pub use install::{install_update, rollback};
 pub(crate) use types::Version;
 pub use types::{Channel, UpdateCheck};

@@ -321,6 +321,14 @@ fn revoked(reason: String) -> SshTransportLeaseResponse {
     }
 }
 
+/// Record that `build_id` uses a daemon-owned connection, or refuse because a
+/// restart has closed admission. The loan is recorded before the barrier is
+/// read, so such a restart either sees it or the build opens its own connection.
+async fn lend(ctx: &DaemonContext, build_id: u64) -> Option<crate::history::ConnectionLoan<'_>> {
+    let loan = ctx.history.lend_connection(build_id);
+    (!ctx.admission_barrier.read().await.is_closed()).then_some(loan)
+}
+
 pub(super) async fn handle<R, W>(
     line: &str,
     ctx: &DaemonContext,
@@ -366,6 +374,16 @@ where
             .await;
         }
         Acquisition::Rejected(reason) => return write_frame(writer, &rejected(reason)).await,
+    };
+    let Some(_loan) = lend(ctx, request.build_id).await else {
+        return write_frame(
+            writer,
+            &SshTransportLeaseResponse::Unavailable {
+                version: SSH_TRANSPORT_LEASE_VERSION,
+                reason: "the daemon is about to restart".into(),
+            },
+        )
+        .await;
     };
     let arguments = transport
         .arguments()?
@@ -726,6 +744,23 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_transport_loans_are_reported_until_returned_and_refused_before_a_restart() {
+        let (ctx, _, request) = admitted_build().await;
+        let loan = lend(&ctx, request.build_id)
+            .await
+            .expect("admission is open");
+        assert_eq!(
+            ctx.history.builds_on_lent_connections(),
+            vec![request.build_id]
+        );
+        drop(loan);
+        assert!(ctx.history.builds_on_lent_connections().is_empty());
+        ctx.admission_barrier.write().await.begin_shutdown();
+        assert!(lend(&ctx, request.build_id).await.is_none());
+        assert!(ctx.history.builds_on_lent_connections().is_empty());
     }
 
     async fn exchange(ctx: DaemonContext, line: String) -> SshTransportLeaseResponse {
