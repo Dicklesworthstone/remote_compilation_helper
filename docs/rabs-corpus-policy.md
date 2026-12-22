@@ -30,7 +30,8 @@ pulls toward keeping nothing. This policy fixes the line.
   numeric status alone as `shell_status`. Record artifact delivery, deadline
   enforcement and the wrapper decision separately. A spool entry cannot
   prove receipt by the caller.
-- Retain ambiguous version 1 outcomes, unobserved waits, failed collection
+- Retain ambiguous version 1 outcomes, exits 129 to 192 (a shell reports them
+  for a killed tool as well), unobserved waits, failed collection
   and deadlines for timing and coverage. Exclude them from replay comparisons.
   Timings and resource observations identify machines only via opaque peer IDs.
 
