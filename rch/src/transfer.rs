@@ -1729,12 +1729,8 @@ fn check_archive_upload_result(
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let disk_full = output.status.code().is_some_and(|code| code != 0)
         && stderr.lines().any(rsync_receiver_disk_full);
-    let error = if is_retryable_transport_error_text(&stderr) {
-        anyhow::anyhow!(
-            "rsync transport error (exit {:?}): {}",
-            output.status.code(),
-            stderr.trim()
-        )
+    let error: anyhow::Error = if is_retryable_transport_error_text(&stderr) {
+        TransferClientFailed::new("rsync transport error", output).into()
     } else {
         TransferError::SyncFailed {
             reason: "clean-overlay base rsync failed".to_string(),
@@ -3420,19 +3416,55 @@ impl From<&RetryConfig> for TransferRetry {
     }
 }
 
+/// One rsync or ssh client of a transfer failed. The retry classifier and the
+/// user read the text; `stderr` keeps the client's own lines for the rules that
+/// need them.
+#[derive(Debug, thiserror::Error)]
+#[error("{step} (exit {exit}): {stderr}")]
+struct TransferClientFailed {
+    step: &'static str,
+    exit: String,
+    stderr: String,
+}
+
+impl TransferClientFailed {
+    fn new(step: &'static str, output: &std::process::Output) -> Self {
+        Self {
+            step,
+            exit: output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |code| code.to_string()),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        }
+    }
+}
+
+/// The output of a script that a transfer ran on the worker over ssh.
+fn remote_script_output(output: std::process::Output) -> Result<std::process::Output> {
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(TransferClientFailed::new("remote sh script failed", &output).into())
+    }
+}
+
 /// The transfer's own ssh client never logged in, so it cannot have started a
 /// remote command. A refused shared session ("mux_client_request_session") does
 /// not show that: ssh then opens its own connection and may run the command.
 fn ssh_failed_before_login(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<TransferError>(),
-            Some(TransferError::SyncFailed { stderr, .. })
-                if stderr.lines().any(|line| {
-                    line.starts_with("kex_exchange_identification: ")
-                        || line.starts_with("ssh: connect to host ")
-                })
-        )
+        let stderr = if let Some(TransferError::SyncFailed { stderr, .. }) = cause.downcast_ref() {
+            stderr
+        } else if let Some(TransferClientFailed { stderr, .. }) = cause.downcast_ref() {
+            stderr
+        } else {
+            return false;
+        };
+        stderr.lines().any(|line| {
+            line.starts_with("kex_exchange_identification: ")
+                || line.starts_with("ssh: connect to host ")
+        })
     })
 }
 
@@ -3646,18 +3678,10 @@ async fn execute_rsync_attempt(mut cmd: Command) -> Result<std::process::Output>
     // A process that RAN but exited non-zero on a transient transport error
     // must surface as Err so the retry layer can classify it. Non-transport
     // exits stay as Output for the caller's structured rsync failure handling.
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if is_retryable_transport_error_text(&stderr) {
-            return Err(anyhow::anyhow!(
-                "rsync transport error (exit {}): {}",
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string()),
-                stderr
-            ));
-        }
+    if !output.status.success()
+        && is_retryable_transport_error_text(&String::from_utf8_lossy(&output.stderr))
+    {
+        return Err(TransferClientFailed::new("rsync transport error", &output).into());
     }
     Ok(output)
 }
@@ -9244,14 +9268,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         };
         let collect = async move { child.wait_with_output().await.context("ssh sh -s wait") };
         let (_, out) = tokio::try_join!(upload, collect)?;
-        if !out.status.success() {
-            return Err(anyhow::anyhow!(
-                "remote sh script failed (exit {:?}): {}",
-                out.status.code(),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-        }
-        Ok(out)
+        remote_script_output(out)
     }
 
     /// OpenSSH joins remote argv before cmd.exe parses it. A POSIX single quote
@@ -19828,7 +19845,7 @@ Number of files transferred: 42
                 false,
             ),
         ] {
-            for streaming in [true, false] {
+            for step in ["streaming", "plain", "clean-overlay rsync", "remote script"] {
                 let directory = tempfile::tempdir().unwrap();
                 let calls = directory.path().join("calls");
                 let mut pipeline = source_upload_disk_fixture(
@@ -19843,22 +19860,51 @@ Number of files transferred: 42
                 );
                 pipeline.transfer_config.retry.max_attempts = 3;
                 pipeline.transfer_config.retry.base_delay_ms = 1;
-                let result = if streaming {
-                    pipeline.sync_to_remote_streaming(&worker, |_| {}).await
-                } else {
-                    pipeline.sync_to_remote(&worker).await
+                let result = match step {
+                    "streaming" => pipeline
+                        .sync_to_remote_streaming(&worker, |_| {})
+                        .await
+                        .map(drop),
+                    "plain" => pipeline.sync_to_remote(&worker).await.map(drop),
+                    // A whole clean-overlay upload also needs a worker's shell,
+                    // so run its two kinds of step through the same retry loop.
+                    _ => run_source_transfer_attempts(
+                        pipeline.source_retry(pipeline.transfer_config.retry.clone()),
+                        std::time::Duration::from_secs(30),
+                        "clean_overlay_base_sync",
+                        |_attempt| {
+                            let client = directory.path().join("controlled-rsync");
+                            let worker = &worker;
+                            async move {
+                                let output = Command::new("sh").arg(client).output().await?;
+                                if step == "clean-overlay rsync" {
+                                    return check_archive_upload_result(
+                                        &output,
+                                        worker,
+                                        "/worker-source-volume/project",
+                                    );
+                                }
+                                remote_script_output(output)
+                                    .map(drop)
+                                    .context("restore verified clean-overlay Git archive")
+                            }
+                        },
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(anyhow::Error::new),
                 };
                 assert_eq!(
                     std::fs::read_to_string(&calls).unwrap().lines().count(),
                     sent,
-                    "{stderr}, streaming={streaming}: {result:?}"
+                    "{stderr}, {step}: {result:?}"
                 );
                 match result {
-                    Ok(_) => assert_eq!(sent, 3, "{stderr}, streaming={streaming}"),
+                    Ok(()) => assert_eq!(sent, 3, "{stderr}, {step}"),
                     Err(error) => assert_eq!(
                         source_upload_lost_transport(&error),
                         lost_transport,
-                        "{stderr}, streaming={streaming}: {error:#}"
+                        "{stderr}, {step}: {error:#}"
                     ),
                 }
             }
