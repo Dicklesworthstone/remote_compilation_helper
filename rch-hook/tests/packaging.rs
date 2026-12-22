@@ -279,6 +279,123 @@ build_windows_worker
     assert_eq!(cargo_calls(&root), calls);
 }
 
+/// Run the actual pre-tag script without a network or release build. The
+/// partial gate always refuses a tag, so check the Linux verdicts themselves.
+fn linux_gate_report(root: &Path, scenario: &str) -> String {
+    let gate = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("scripts/release_target_gate.sh");
+    let output = Command::new("bash")
+        .arg(gate)
+        .args([
+            "HEAD",
+            "--skip-darwin",
+            "--linux-builder",
+            "fixture.invalid",
+        ])
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", format!("{}/bin:/usr/bin:/bin", root.display()))
+        .env("SCENARIO", scenario)
+        .env("RCH_CARGO_WRAPPER_ORIGIN", "caller")
+        .env("RCH_CARGO_WRAPPER_BYPASS", "0")
+        .env("RCH_GATE_DARWIN_ROOT", "/dev/null")
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{scenario}: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("NO-GO"), "{scenario}: {stdout}");
+    stdout
+        .lines()
+        .filter(|line| line.starts_with("linux/") || line.starts_with("linux "))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn release_gate_checks_cargo_children_and_both_linux_results() {
+    let root = fixture();
+    executable(
+        &root.join("bin/git"),
+        r#"#!/bin/sh
+case "$*" in
+    *--show-toplevel) pwd ;;
+    *--verify*) echo 0123456789abcdef ;;
+    *:Cargo.toml) printf '[workspace.package]\nversion = "1.0.0"\n' ;;
+    *:rust-toolchain.toml) echo 'channel = "fixture"' ;;
+    *" archive "*) echo archive; [ "$SCENARIO" != archive_failure ] ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+    executable(
+        &root.join("bin/ssh"),
+        r#"#!/bin/sh
+case "$*" in
+    *"bash -s -- "*) ;;
+    *) cat >/dev/null; exit 0 ;;
+esac
+if [ "$SCENARIO" = cargo ] || [ "$SCENARIO" = mismatch ]; then
+    exec bash -s -- 0123456789abcdef 0123456789ab fixture 1.0.0 0
+fi
+cat >/dev/null
+echo 'linux/amd64 PASS core'
+case "$SCENARIO" in
+    duplicate) echo 'linux/amd64 PASS core' ;;
+    missing) ;;
+    other) echo 'linux/mips PASS core' ;;
+    truncated) printf 'linux/arm64 PASS' ;;
+    failed) echo 'linux/arm64 FAIL no binary' ;;
+    disconnect) echo 'linux/arm64 PASS core'; exit 255 ;;
+    *) echo 'linux/arm64 PASS core' ;;
+esac
+"#,
+    );
+    assert_eq!(
+        linux_gate_report(&root, "normal"),
+        "linux/amd64 PASS core\nlinux/arm64 PASS core"
+    );
+    for (scenario, reason) in [
+        ("duplicate", "expected one result per target"),
+        ("missing", "expected one result per target"),
+        ("other", "unexpected target"),
+        ("truncated", "incomplete verdict"),
+        ("failed", "no binary"),
+        ("disconnect", "build session failed"),
+        ("archive_failure", "cannot stage source"),
+    ] {
+        let report = linux_gate_report(&root, scenario);
+        assert!(
+            report.contains(&format!("FAIL {reason}")),
+            "{scenario}: {report}"
+        );
+    }
+
+    // Execute the builder payload. Only --version can succeed. An attempted
+    // zigbuild is evidence of passing the preflight, never a successful build.
+    std::fs::create_dir_all(root.join("rch-release-gate/src-0123456789ab")).unwrap();
+    let bin = root.join(".rustup/toolchains/fixture-x86_64-unknown-linux-gnu/bin");
+    executable(
+        &bin.join("cargo-rch-real"),
+        "#!/bin/sh\n[ \"$1\" = --version ] || exit 70\necho 'cargo pinned'\n",
+    );
+    executable(
+        &bin.join("cargo"),
+        r#"#!/bin/sh
+[ "$1" = --version ] && [ "$RCH_CARGO_WRAPPER_BYPASS" = 1 ] &&
+    [ "$RCH_CARGO_WRAPPER_ORIGIN" = rch ] || exit 71
+if [ "$SCENARIO" = mismatch ]; then echo 'cargo other'; else echo 'cargo pinned'; fi
+"#,
+    );
+    let paired = linux_gate_report(&root, "cargo");
+    assert_eq!(paired.matches("FAIL build failed").count(), 2, "{paired}");
+    let mismatch = linux_gate_report(&root, "mismatch");
+    assert_eq!(mismatch.matches("FAIL PATH Cargo").count(), 2, "{mismatch}");
+}
+
 #[test]
 fn dsr_recipe_packages_four_current_binaries_and_rejects_invalid_frontends() {
     use std::io::Read;

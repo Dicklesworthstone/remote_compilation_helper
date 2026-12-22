@@ -126,7 +126,8 @@ gate_darwin() {
     [ -x "$cargo" ] || cargo="$tc/bin/cargo"
     [ -x "$tc/bin/rustc" ] || { record darwin/arm64 FAIL "toolchain $channel not installed"; return; }
     mkdir -p "$src" || { record darwin/arm64 FAIL "cannot create $src"; return; }
-    git -C "$repo" archive "$sha" | tar -x -C "$src" || { record darwin/arm64 FAIL "git archive failed"; return; }
+    (set -o pipefail; git -C "$repo" archive "$sha" | tar -x -C "$src") ||
+        { record darwin/arm64 FAIL "git archive failed"; return; }
     echo "darwin/arm64: building $short in $src (log $log)"
     if ! (
         cd "$src" &&
@@ -161,9 +162,9 @@ gate_darwin() {
 gate_linux() {
     local host=$linux_builder
     echo "linux: building $short on $host (logs ~/rch-release-gate/*-$short-*.log there)"
-    if ! git -C "$repo" archive "$sha" |
+    if ! (set -o pipefail; git -C "$repo" archive "$sha" |
         ssh -o ConnectTimeout=15 -o ServerAliveInterval=15 "$host" \
-            "mkdir -p ~/rch-release-gate/src-$short && tar -x -C ~/rch-release-gate/src-$short"; then
+            "mkdir -p ~/rch-release-gate/src-$short && tar -x -C ~/rch-release-gate/src-$short"); then
         record linux/amd64 FAIL "cannot stage source on $host"
         record linux/arm64 FAIL "cannot stage source on $host"
         return
@@ -178,9 +179,18 @@ tc=$HOME/.rustup/toolchains/$channel-x86_64-unknown-linux-gnu
 cargo=$tc/bin/cargo-rch-real
 [ -x "$cargo" ] || cargo=$tc/bin/cargo
 cd "$root/src-$short" || { echo "linux/amd64 FAIL no source"; echo "linux/arm64 FAIL no source"; exit 0; }
+# Only the remote builder owns these builds. A Cargo subcommand may launch
+# the pinned toolchain's shim via PATH even when we invoke cargo-rch-real.
 export PATH="$tc/bin:/usr/local/bin:/usr/bin:/bin" RUSTC="$tc/bin/rustc" \
     RUSTUP_TOOLCHAIN="$channel-x86_64-unknown-linux-gnu" CARGO_TARGET_DIR="$root/target" \
-    RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 RCH_CARGO_WRAPPER_BYPASS=1
+    RCH_BUILD_SOURCE="$sha" CARGO_INCREMENTAL=0 \
+    RCH_CARGO_WRAPPER_BYPASS=1 RCH_CARGO_WRAPPER_ORIGIN=rch
+if ! pinned=$("$cargo" --version) || ! child=$(cargo --version) ||
+    [[ "$pinned" != "cargo "* || "$child" != "$pinned" ]]; then
+    echo "linux/amd64 FAIL PATH Cargo cannot run the pinned toolchain ($channel)"
+    echo "linux/arm64 FAIL PATH Cargo cannot run the pinned toolchain ($channel)"
+    exit 0
+fi
 for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-linux-gnu; do
     name=${pair%%:*} triple=${pair#*:} log="$root/build-$short-$triple.log"
     if ! {
@@ -207,7 +217,8 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
             bad="rch-hook must be smaller than 1500000 bytes"; break
         fi
         if [ "$triple" = x86_64-unknown-linux-gnu ]; then
-            case "$("$out/$bin" --version 2>&1)" in
+            binary_version=$("$out/$bin" --version 2>&1) || { bad="$bin --version failed"; break; }
+            case "$binary_version" in
                 *"$version"*"$short"*) ;;
                 *) bad="$bin --version lacks $version/$short"; break ;;
             esac
@@ -216,9 +227,12 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
         fi
     done
     if [ -z "$bad" ] && [ "$triple" = x86_64-unknown-linux-gnu ]; then
-        floor=$(objdump -T "$root/target/$triple/wrapper-release/rch" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
-        [ "$(printf '%s\n' "$floor" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28 ] ||
+        if ! floor=$(set -o pipefail; objdump -T "$root/target/$triple/wrapper-release/rch" |
+            grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1) || [ -z "$floor" ]; then
+            bad="cannot inspect rch GLIBC version requirements"
+        elif [ "$(printf '%s\n' "$floor" GLIBC_2.28 | sort -V | tail -1)" != GLIBC_2.28 ]; then
             bad="rch needs $floor (> GLIBC_2.28)"
+        fi
     fi
     detail="4 binaries, split profiles ok"
     if [ -z "$bad" ] && [ "$with_rabs" = 1 ]; then
@@ -268,12 +282,24 @@ for pair in linux/amd64:x86_64-unknown-linux-gnu linux/arm64:aarch64-unknown-lin
     if [ -n "$bad" ]; then echo "$name FAIL $bad"; else echo "$name PASS $detail"; fi
 done
 REMOTE
-    ) || true
-    local name verdict detail seen=0
+    ) || { record linux FAIL "build session failed on $host"; return; }
+    local name verdict detail amd64=0 arm64=0
     while read -r name verdict detail; do
-        case "$name" in linux/*) record "$name" "$verdict" "$detail"; seen=$((seen + 1)) ;; esac
+        case "$name" in
+            linux/amd64) amd64=$((amd64 + 1)) ;;
+            linux/arm64) arm64=$((arm64 + 1)) ;;
+            linux/*) record linux FAIL "unexpected target $name from $host"; continue ;;
+            *) continue ;;
+        esac
+        if [[ -z "$detail" || ( "$verdict" != PASS && "$verdict" != FAIL ) ]]; then
+            record "$name" FAIL "incomplete verdict from $host"
+        else
+            record "$name" "$verdict" "$detail"
+        fi
     done <<<"$report"
-    [ "$seen" -eq 2 ] || record linux "FAIL" "no complete report from $host"
+    if [ "$amd64" -ne 1 ] || [ "$arm64" -ne 1 ]; then
+        record linux FAIL "expected one result per target from $host (amd64=$amd64 arm64=$arm64)"
+    fi
 }
 
 echo "release target gate: v$version at $sha (toolchain $channel)"
