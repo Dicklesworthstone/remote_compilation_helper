@@ -30522,7 +30522,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
 
         assert_eq!(
             pipeline.source_sync_attempt_timeout(&[]),
-            std::time::Duration::from_secs(30 + 512)
+            std::time::Duration::from_secs(30 + 4 * 512)
         );
     }
 

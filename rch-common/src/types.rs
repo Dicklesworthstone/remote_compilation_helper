@@ -4316,7 +4316,8 @@ pub struct TransferConfig {
     ///
     /// This is deliberately separate from remote compilation and artifact-return
     /// timeouts. When unset, RCH derives a conservative timeout from the source
-    /// payload size (30 seconds plus one second per MiB, capped at one hour).
+    /// payload size (30 seconds plus four seconds per MiB, more with a slower
+    /// `bwlimit_kbps`, capped at one hour).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_timeout_ms: Option<u64>,
     /// Silence-based stall timeout for source synchronization, in seconds
@@ -4497,7 +4498,7 @@ impl TransferConfig {
     pub const MAX_SYNC_TIMEOUT_MS: u64 = 3_600_000;
     /// Fixed floor used by the payload-aware default policy.
     pub const DEFAULT_SYNC_TIMEOUT_FLOOR_MS: u64 = 30_000;
-    const DEFAULT_SYNC_BYTES_PER_SECOND: u64 = 1024 * 1024;
+    const DEFAULT_SYNC_BYTES_PER_SECOND: u64 = 256 * 1024;
 
     /// Whether an explicit source-sync timeout is within the supported range.
     #[must_use]
@@ -4508,10 +4509,12 @@ impl TransferConfig {
     /// Resolve the per-attempt source-sync timeout for an exact payload size.
     ///
     /// Explicit configuration wins. Otherwise the default grants 30 seconds of
-    /// setup time plus one second per MiB at a conservative 1 MiB/s floor. This
+    /// setup time plus four seconds per MiB, a floor of 256 KiB/s. This
     /// prevents a cold, large pinned tree from inheriting the old fixed 30-second
     /// ceiling while still bounding every individual attempt.
-    /// A slower configured `bwlimit_kbps` replaces the 1 MiB/s floor.
+    /// A dead connection ends much sooner, through the silence timeout. This
+    /// limit only ends uploads that still move, and their build is lost.
+    /// A slower configured `bwlimit_kbps` replaces the 256 KiB/s floor.
     #[must_use]
     pub fn sync_timeout_for_payload(&self, payload_bytes: u64) -> std::time::Duration {
         let timeout_ms = self
@@ -8686,14 +8689,14 @@ retry_max = 2
         );
         assert_eq!(
             default.sync_timeout_for_payload(10 * 1024 * 1024),
-            std::time::Duration::from_millis(40_000)
+            std::time::Duration::from_millis(70_000)
         );
         assert_eq!(
             default.sync_timeout_for_payload(u64::MAX),
             std::time::Duration::from_millis(3_600_000)
         );
 
-        for (limit, seconds) in [(0, 40), (256, 70), (u64::MAX, 40)] {
+        for (limit, seconds) in [(0, 70), (128, 110), (u64::MAX, 70)] {
             let limited = TransferConfig {
                 bwlimit_kbps: Some(limit),
                 ..TransferConfig::default()
