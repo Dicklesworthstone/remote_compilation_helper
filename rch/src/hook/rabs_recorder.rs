@@ -28,6 +28,7 @@
 //!   AGENT after the hook allows them — the hook never observes their
 //!   outcome, so they cannot be recorded here.
 
+use std::io::Seek as _;
 use std::path::{Path, PathBuf};
 
 use rabs_protocol::invocation_record::{
@@ -278,9 +279,20 @@ pub(super) fn append_line(path: &Path, line: &str, max_bytes: u64) -> std::io::R
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)?;
-    let mut record = Vec::with_capacity(line.len() + 1);
+    let mut record = Vec::with_capacity(line.len() + 2);
+    // A crash or a full disk can cut a line short. End it first, or this
+    // record would continue it and both would be unreadable.
+    if file.metadata()?.len() > 0 {
+        let mut last = [0];
+        file.seek(std::io::SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            record.push(b'\n');
+        }
+    }
     record.extend_from_slice(line.as_bytes());
     record.push(b'\n');
     file.write_all(&record)
@@ -645,6 +657,29 @@ mod tests {
         append_line(&path, "{\"d\":4}", 1).unwrap();
         assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "{\"c\":3}\n");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"d\":4}\n");
+    }
+
+    #[test]
+    fn an_interrupted_line_never_swallows_the_next_record() {
+        let dir = tempfile::tempdir().unwrap().keep();
+        // The second case is cut inside a character.
+        for (name, cut) in [
+            ("json", b"{\"b\":".as_slice()),
+            ("utf8", b"{\"b\":\"\xe2\x82"),
+        ] {
+            let path = dir.join(format!("{name}.ndjsonl"));
+            append_line(&path, "{\"a\":1}", 1024).unwrap();
+            let mut damaged = std::fs::read(&path).unwrap();
+            damaged.extend_from_slice(cut);
+            std::fs::write(&path, &damaged).unwrap();
+            append_line(&path, "{\"c\":3}", 1024).unwrap();
+            append_line(&path, "{\"d\":4}", 1024).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                [b"{\"a\":1}\n", cut, b"\n{\"c\":3}\n{\"d\":4}\n"].concat(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
