@@ -1,13 +1,13 @@
 import { useId, useState } from "react";
 
 interface Props {
-  values: number[];
+  /** A missing observation occupies its time slot and breaks the line. */
+  values: (number | null)[];
   /** Snapshot timestamps (ISO) matching `values` — enables the "when" in the hover tip. */
   times?: string[];
   /** Shared reader clock (epoch ms) from App so hover ages agree with the rest of the page. */
   now?: number;
-  /** Format the hovered value (e.g. fmtGb for disk-free series). */
-  format?: (n: number) => string;
+  format?: (n: number, index: number) => string;
   /** Draw the area under the line as well as the stroke. */
   filled?: boolean;
   stroke?: string;
@@ -42,27 +42,49 @@ export function Sparkline({
   }
   const w = 100;
   const h = 30;
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  const known = values.filter((v): v is number => v != null && Number.isFinite(v));
+  if (!known.length) return <div className="empty" style={{ padding: 16 }}>no readings</div>;
+  const min = Math.min(...known);
+  const max = Math.max(...known);
   const span = max - min || 1;
   const pts = values.map((v, i) => {
+    if (v == null || !Number.isFinite(v)) return null;
     const x = (i / (values.length - 1)) * w;
     const y = h - ((v - min) / span) * (h - 4) - 2;
     return [x, y] as const;
   });
-  const line = pts
-    .map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`)
-    .join(" ");
-  const area = `${line} L${w},${h} L0,${h} Z`;
+  // Close the fill at each gap too, or the area implies continuous data.
+  const lines: string[] = [];
+  const areas: string[] = [];
+  const singletons: { i: number; x: number; y: number }[] = [];
+  let segment: string[] = [];
+  let firstX = "";
+  pts.forEach((point, i) => {
+    if (!point) return;
+    const [x, y] = point;
+    if (!segment.length && !pts[i + 1]) {
+      singletons.push({ i, x, y });
+      return;
+    }
+    if (!segment.length) firstX = x.toFixed(2);
+    segment.push(`${segment.length ? "L" : "M"}${x.toFixed(2)},${y.toFixed(2)}`);
+    if (!pts[i + 1]) {
+      const line = segment.join(" ");
+      lines.push(line);
+      areas.push(`${line} L${x.toFixed(2)},${h} L${firstX},${h} Z`);
+      segment = [];
+    }
+  });
+  const selected = hover == null ? null : pts[hover];
 
   const hoverTip = (() => {
-    if (hover == null) return null;
+    if (hover == null || hover >= values.length) return null;
     const v = values[hover];
-    if (v == null) return null;
     const when = times?.[hover] ? Date.parse(times[hover]) : NaN;
     const clock = now ?? Date.now();
     const ago = Number.isFinite(when) ? ` · ${fmtAgo(clock - when)}` : "";
-    return `${format ? format(v) : String(v)}${ago}`;
+    const reading = v == null || !Number.isFinite(v) ? "no reading" : format ? format(v, hover) : String(v);
+    return `${reading}${ago}`;
   })();
 
   return (
@@ -88,9 +110,9 @@ export function Sparkline({
             <stop offset="100%" stopColor={stroke} stopOpacity="0" />
           </linearGradient>
         </defs>
-        {filled && <path d={area} fill={`url(#${id})`} />}
+        {filled && areas.length > 0 && <path d={areas.join(" ")} fill={`url(#${id})`} />}
         <path
-          d={line}
+          d={lines.join(" ")}
           fill="none"
           stroke={stroke}
           strokeWidth="1.5"
@@ -98,10 +120,13 @@ export function Sparkline({
           strokeLinejoin="round"
           strokeLinecap="round"
         />
-        {hover != null && pts[hover] && (
+        {singletons.map(({ i, x, y }) => (
+          <circle key={i} cx={x} cy={y} r="1" fill={stroke} />
+        ))}
+        {selected && (
           <circle
-            cx={pts[hover][0]}
-            cy={pts[hover][1]}
+            cx={selected[0]}
+            cy={selected[1]}
             r="2"
             fill={stroke}
             vectorEffect="non-scaling-stroke"

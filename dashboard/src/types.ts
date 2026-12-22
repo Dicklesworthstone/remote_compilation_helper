@@ -517,6 +517,8 @@ export interface HistoryPoint {
   slots_used: number;
   workers: number;
   disk_free_gb: number;
+  /** Absent on older, whole-GiB samples where zero is ambiguous. */
+  disk_reporting_workers?: number;
   builds_remote: number;
   builds_local: number;
   dispatchers_remote_ready: number;

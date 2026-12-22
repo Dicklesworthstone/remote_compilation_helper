@@ -1,5 +1,5 @@
-import { fmtGb } from "../derive";
-import { compilerTotals, retainedCoverage } from "../problems";
+import { fmtGiB } from "../derive";
+import { compilerTotals, diskUsagePct, historyDiskFree, retainedCoverage } from "../problems";
 import type { HealthLevel, Snapshot } from "../types";
 import { Sparkline } from "./Sparkline";
 
@@ -21,10 +21,10 @@ export function Overview({ snap, counts, hardProblems, now }: Props) {
   const survey = compilerTotals(snap.dispatchers, now);
   const attention = (counts.critical ?? 0) + (counts.warn ?? 0) + (counts.offline ?? 0);
   const { reporting, complete, remote, local, unknown } = retainedCoverage(snap.dispatchers);
-  const diskUsedPct =
-    t.disk_total_gb > 0 ? ((t.disk_total_gb - t.disk_free_gb) / t.disk_total_gb) * 100 : null;
+  const diskUsedPct = diskUsagePct(t);
   const last = snap.history.length > 0 ? snap.history[snap.history.length - 1] : null;
   const times = snap.history.map((h) => h.t);
+  const diskHistory = snap.history.map((h) => historyDiskFree(h, snap));
 
   return (
     <>
@@ -111,10 +111,10 @@ export function Overview({ snap, counts, hardProblems, now }: Props) {
           }}
         >
           <div className="kpi-label">Disk free</div>
-          <div className="kpi-value">{t.disk_total_gb > 0 ? fmtGb(t.disk_free_gb) : "—"}</div>
+          <div className="kpi-value">{diskUsedPct == null ? "—" : fmtGiB(t.disk_free_gb)}</div>
           <div className="kpi-sub">
             {diskUsedPct != null
-              ? `${diskUsedPct.toFixed(0)}% of ${fmtGb(t.disk_total_gb)} used${
+              ? `${diskUsedPct.toFixed(0)}% of ${fmtGiB(t.disk_total_gb)} used${
                   t.disk_reporting_workers != null && t.disk_reporting_workers < t.workers
                     ? ` (${t.disk_reporting_workers}/${t.workers} reporting)`
                     : ""
@@ -144,12 +144,17 @@ export function Overview({ snap, counts, hardProblems, now }: Props) {
             </div>
             <div className="kpi" style={{ ["--kpi-accent" as string]: "var(--ok)" }}>
               <div className="kpi-label">Disk free</div>
-              <div className="kpi-value">{fmtGb(last.disk_free_gb)}</div>
+              <div className="kpi-value">{fmtGiB(diskHistory.at(-1))}</div>
               <Sparkline
-                values={snap.history.map((h) => h.disk_free_gb)}
+                values={diskHistory}
                 times={times}
                 now={now}
-                format={(n) => fmtGb(n)}
+                format={(n, i) => {
+                  const { disk_reporting_workers: count, workers } = snap.history[i];
+                  return count != null && count < workers
+                    ? `${fmtGiB(n)} · ${count}/${workers} reporting`
+                    : fmtGiB(n);
+                }}
                 stroke="var(--ok)"
                 label="fleet disk free over time"
               />

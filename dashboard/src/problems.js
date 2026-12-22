@@ -158,6 +158,28 @@ export function mountLabel(mount) {
   return mount.fs_type ? `${mount.mount_point} (${mount.fs_type})` : mount.mount_point;
 }
 
+/** Only complete, physically consistent pairs contribute to fleet capacity. */
+export function diskUsagePct(sample) {
+  const free = sample?.disk_free_gb;
+  const total = sample?.disk_total_gb;
+  if (!Number.isFinite(free) || !Number.isFinite(total) || total <= 0 || free < 0 || free > total) return null;
+  return ((total - free) / total) * 100;
+}
+
+// Old collectors rounded free space to whole GiB and stored zero even if
+// nobody reported. Only a matching snapshot can disambiguate its last point.
+export function historyDiskFree(point, snap) {
+  const free = point?.disk_free_gb;
+  if (!Number.isFinite(free) || free < 0) return null;
+  if (Object.hasOwn(point, "disk_reporting_workers")) {
+    const n = point.disk_reporting_workers;
+    return Number.isSafeInteger(n) && n > 0 && Number.isSafeInteger(point.workers) && n <= point.workers ? free : null;
+  }
+  if (free > 0) return free;
+  return point.t && point.t === snap.generated_at && diskUsagePct(snap.totals) != null
+    ? snap.totals.disk_free_gb : null;
+}
+
 // Only the legacy percentage-based classifier knows the capacity disk
 // caused the verdict. The daemon can also flag /tmp, memory or disk IO.
 export function pressureReason(pressure, diskUsedPct, fallback) {

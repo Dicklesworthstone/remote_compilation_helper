@@ -17,7 +17,7 @@ import { build } from "esbuild";
 import { decode as decodeToon } from "@toon-format/toon";
 import { dispatcherFromProbe, mergeWorkers, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
-import { buildProblems, compilerSurvey, compilerTotals, PROBLEM_KINDS } from "../src/problems.js";
+import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
 import {
   buildLlmView,
@@ -1319,6 +1319,62 @@ chk(
       result.workers.find((r) => r.id === "legacy-0").disk_free_gb === null &&
       result.workers.find((r) => r.id === "legacy-1").disk_free_gb === 0 &&
       result.worker_detail.every((r) => r.disk_total_gb === null && r.pressure_trigger_mount === ""));
+  }
+}
+
+// A stale or missing probe used to plot the same zero as a genuinely full
+// filesystem. Old samples also rounded away the last fraction of a GiB.
+{
+  const free = 1 / 64;
+  const history = [
+    { disk_free_gb: 0 },
+    { disk_free_gb: 8 },
+    { disk_free_gb: 0, disk_reporting_workers: 0 },
+    { disk_free_gb: 0, disk_reporting_workers: 1 },
+    { disk_free_gb: free, disk_reporting_workers: 1 },
+    { disk_free_gb: 7, disk_reporting_workers: 3 },
+    { disk_free_gb: 0 },
+  ].map((point, i) => ({ t: new Date(SNAP_MS - (6 - i) * 300_000).toISOString(), workers: 2, ...point }));
+  const input = {
+    ...snap, history,
+    totals: { workers: 2, disk_reporting_workers: 1, disk_free_gb: free, disk_total_gb: 20 },
+    workers: [w({
+      pressure: { ...w().pressure, disk_free_gb: free, disk_total_gb: 20, tightest_disk_free_gb: free },
+      caps: { ...w().caps, tmp_disk_free_gb: free },
+    })],
+  };
+  const expected = [null, 8, null, 0, free, null, free];
+  chk("browser preserves gaps and recovers a matching legacy point from the same snapshot",
+    isDeepStrictEqual(history.map((h) => historyDiskFree(h, input)), expected));
+  const view = buildLlmView(input, { view: "full", now: SNAP_MS });
+  for (const format of ["json", "toon"]) {
+    let result;
+    try {
+      const encoded = encodeView(view, format);
+      result = format === "json" ? JSON.parse(encoded) : decodeToon(encoded);
+    } catch (error) {
+      chk(`decode mixed legacy and current disk history in ${format}`, false, String(error));
+      continue;
+    }
+    chk(`disk history preserves gaps, zero and small positive values in ${format}`,
+      isDeepStrictEqual(result.history.map((h) => h.disk_free_gb), expected) &&
+      result.history[4].disk_reporting_workers === 1 && result.summary.disk_free_gb === free &&
+      result.workers[0].disk_free_gb === free && result.workers[0].tmp_disk_free_gb === free &&
+      result.worker_detail[0].tightest_disk_free_gb === free);
+  }
+  chk("reading old history leaves the original samples untouched", history[6].disk_free_gb === 0);
+  for (const [name, disk_free_gb, disk_total_gb] of [
+    ["negative free", -1, 100], ["over capacity", 101, 100], ["missing free", null, 100], ["empty volume", 0, 0],
+  ]) {
+    const pair = { disk_free_gb, disk_total_gb };
+    const worker = w({ pressure: { ...w().pressure, ...pair } });
+    const summary = buildLlmView({ ...snap, totals: pair }, { view: "summary", now: SNAP_MS }).summary;
+    chk(`invalid disk pair cannot produce a usage percentage (${name})`,
+      derive.classify(worker, SNAP_MS).diskUsedPct === null && classifyWorker(worker, SNAP_MS).diskUsedPct === null &&
+      summary.disk_used_pct === null && summary.disk_free_gb === null);
+  }
+  for (const [value, display] of [[null, "—"], [0, "0 GiB"], [1 / 2048, "<1 MiB"], [free, "16 MiB"], [10, "10 GiB"], [1024, "1.0 TiB"]]) {
+    chk(`binary disk units for ${value} GiB`, derive.fmtGiB(value) === display);
   }
 }
 
