@@ -624,6 +624,14 @@ pub fn cold_build_footprint_gib(command: &str) -> Option<f64> {
     rch_common::BuildDiskBudget::cold_growth_gib(command).map(f64::from)
 }
 
+/// An explicit job can run a script outside the compilation classifier.
+/// A generic worker preview has no such implicit reservation.
+pub(crate) const JOB_COLD_FOOTPRINT_GIB: f64 = 16.0;
+
+pub(crate) fn cold_job_footprint_gib(command: &str) -> f64 {
+    cold_build_footprint_gib(command).unwrap_or(JOB_COLD_FOOTPRINT_GIB)
+}
+
 /// Only recognized schemas may be inspected or removed by operator selection.
 /// Unknown versions and malformed keys remain available for newer readers.
 struct ParsedFootprintKey {
@@ -913,6 +921,23 @@ impl FootprintSample {
     }
 }
 
+/// A tie cannot prove the command grew past a previous stop. Keep the
+/// newest stop at the maximum independently of the newest measurement,
+/// so either can expire without changing the timestamp of the other.
+fn high_water_stop(samples: &VecDeque<FootprintSample>, now_unix: i64) -> Option<usize> {
+    samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| sample.valid_at(now_unix))
+        .max_by(|(_, a), (_, b)| {
+            a.growth_gib
+                .total_cmp(&b.growth_gib)
+                .then(a.budget_stopped.cmp(&b.budget_stopped))
+        })
+        .filter(|(_, sample)| sample.budget_stopped)
+        .map(|(index, _)| index)
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PoolFootprint {
@@ -948,12 +973,14 @@ fn record_footprint_sample(samples: &mut VecDeque<FootprintSample>, sample: Foot
             .filter(|(_, sample)| sample.complete)
             .max_by(|(_, a), (_, b)| a.growth_gib.total_cmp(&b.growth_gib))
             .map(|(index, _)| index);
+        let stopped_high_water = high_water_stop(samples, sample.observed_unix);
         let excess = samples.len() - FOOTPRINT_SAMPLES;
         let mut removed = 0;
         let mut index = 0;
         samples.retain(|_| {
             let keep = Some(index) == high_water
                 || Some(index) == complete_high_water
+                || Some(index) == stopped_high_water
                 || removed == excess;
             index += 1;
             if !keep {
@@ -1115,41 +1142,48 @@ impl FootprintBook {
         // command added to the shared high-water and keep every other
         // command's (bd-14klg). Older family versions were written next to
         // older exact keys by older daemons; they keep their samples.
-        let mut own_samples: HashMap<(i64, u64), usize> = HashMap::new();
+        let mut own_samples = Vec::new();
         self.entries.retain(|key, samples| {
-            let selected = ParsedFootprintKey::parse(key, false)
-                .is_some_and(|parsed| parsed.matches_forget(project, command));
-            if selected {
-                reset.removed_entries += 1;
-                reset.removed_samples += samples.len();
-                if command.is_some() {
-                    for sample in samples.iter() {
-                        *own_samples
-                            .entry((sample.observed_unix, sample.growth_gib.to_bits()))
-                            .or_default() += 1;
-                    }
-                }
+            let Some(selected) = ParsedFootprintKey::parse(key, false)
+                .filter(|parsed| parsed.matches_forget(project, command))
+            else {
+                return true;
+            };
+            reset.removed_entries += 1;
+            reset.removed_samples += samples.len();
+            // Retired v2 exact totals were never copied to current families.
+            if command.is_some() && selected.version == 3 {
+                own_samples.extend(samples.iter().copied());
             }
-            !selected
+            false
         });
-        // Version 6 package families are written beside version 5 families,
-        // so the same samples are taken back from each.
+        // Only v6 mirrors the exact stop flag. Two commands can tie in both
+        // time and growth while only one exhausted its budget.
         if let Some(command) = command.filter(|_| !own_samples.is_empty()) {
-            let families = std::iter::once(family_footprint_key(project, command.trim()))
-                .chain(package_family_footprint_key(project, command.trim()));
-            for family in families {
-                let mut own = own_samples.clone();
+            let project_family = family_footprint_key(project, command.trim());
+            let package_family = package_family_footprint_key(project, command.trim());
+            for (family, tracks_stops) in std::iter::once((project_family, false))
+                .chain(package_family.map(|key| (key, true)))
+            {
                 if let Some(samples) = self.entries.get_mut(&family) {
-                    samples.retain(|sample| {
-                        let slot = (sample.observed_unix, sample.growth_gib.to_bits());
-                        match own.get_mut(&slot) {
-                            Some(remaining) if *remaining > 0 => {
-                                *remaining -= 1;
-                                reset.removed_samples += 1;
-                                false
-                            }
-                            _ => true,
+                    let identity = |sample: &FootprintSample| {
+                        (
+                            sample.observed_unix,
+                            sample.growth_gib.to_bits(),
+                            tracks_stops && sample.budget_stopped,
+                        )
+                    };
+                    let mut own = HashMap::new();
+                    for sample in &own_samples {
+                        *own.entry(identity(sample)).or_insert(0_usize) += 1;
+                    }
+                    samples.retain(|sample| match own.get_mut(&identity(sample)) {
+                        Some(remaining) if *remaining > 0 => {
+                            *remaining -= 1;
+                            reset.removed_samples += 1;
+                            false
                         }
+                        _ => true,
                     });
                     if samples.is_empty() {
                         self.entries.remove(&family);
@@ -1349,13 +1383,7 @@ impl FootprintBook {
     pub fn high_water_budget_stopped(&self, key: &str, now_unix: i64) -> bool {
         self.entries
             .get(key)
-            .and_then(|samples| {
-                samples
-                    .iter()
-                    .filter(|sample| sample.valid_at(now_unix))
-                    .max_by(|a, b| a.growth_gib.total_cmp(&b.growth_gib))
-            })
-            .is_some_and(|sample| sample.budget_stopped)
+            .is_some_and(|samples| high_water_stop(samples, now_unix).is_some())
     }
 
     pub fn admission_estimate_gib(&self, key: &str, now_unix: i64, cold_gib: f64) -> Option<f64> {
@@ -2216,6 +2244,25 @@ mod tests {
     }
 
     #[test]
+    fn footprint_tied_budget_stop_survives_churn_but_expires_on_its_own_clock() {
+        let mut book = FootprintBook::default();
+        let now = 1_800_000_000;
+        book.record_budget_stop("k", 17.0, now);
+        book.record("k", 17.0, now + 1, false);
+        book.record("k", 8.0, now + 2, true);
+        for offset in 3..(3 * FOOTPRINT_SAMPLES) {
+            book.record("k", 2.0, now + offset as i64, false);
+        }
+        let last = now + FOOTPRINT_MAX_AGE_SECS;
+        assert_eq!(book.entries["k"].len(), FOOTPRINT_SAMPLES);
+        assert!(book.high_water_budget_stopped("k", last));
+        assert!(book.has_complete_observation("k", last));
+        assert!(!book.high_water_budget_stopped("k", last + 1));
+        assert_eq!(book.estimate_gib("k", last + 1), Some(17.0));
+        assert_eq!(book.estimate_gib("k", last + 2), Some(8.0));
+    }
+
+    #[test]
     fn incomplete_expired_future_and_invalid_samples_cannot_lower_cold_estimates() {
         let now = 1_800_000_000;
         let mut book = FootprintBook::default();
@@ -2550,6 +2597,38 @@ mod tests {
         let reset = book.forget_selection("rch", Some(other));
         assert_eq!((reset.removed_entries, reset.removed_samples), (2, 4));
         assert!(!book.entries.contains_key(&family));
+    }
+
+    #[test]
+    fn footprint_forget_preserves_a_siblings_stop_flag_at_the_same_time_and_size() {
+        let now = 1_800_000_000;
+        let stopped = "cargo test -p core --lib";
+        let finished = "cargo test -p core --test integration";
+        let project = family_footprint_key("p", stopped);
+        let package = package_family_footprint_key("p", stopped).unwrap();
+        for (forget, keep_stop) in [(finished, true), (stopped, false)] {
+            let mut book = FootprintBook::default();
+            // Write the sibling first so a time-and-size-only match picks it.
+            for command in [if keep_stop { stopped } else { finished }, forget] {
+                let exact = footprint_key("p", command);
+                if command == stopped {
+                    book.record_budget_stop(&exact, 5.0, now);
+                    book.record_budget_stop(&package, 5.0, now);
+                } else {
+                    book.record(&exact, 5.0, now, true);
+                    book.record(&package, 5.0, now, false);
+                }
+                book.record(&project, 5.0, now, false);
+            }
+            // An obsolete whole-pool total is not a second current observation.
+            let retired = serde_json::to_string(&(2_u8, "p", forget)).unwrap();
+            book.record(&retired, 5.0, now, false);
+            let reset = book.forget_selection("p", Some(forget));
+            assert_eq!((reset.removed_entries, reset.removed_samples), (2, 4));
+            assert_eq!(book.entries[&project].len(), 1);
+            assert_eq!(book.entries[&package].len(), 1);
+            assert_eq!(book.high_water_budget_stopped(&package, now), keep_stop);
+        }
     }
 
     #[test]

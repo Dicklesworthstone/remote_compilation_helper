@@ -39,7 +39,21 @@ growth budget = ceil(estimated footprint + max(25% of that footprint, 2 GiB))
 ```
 
 A request's explicit `disk_headroom_gib` can raise this minimum. It cannot lower
-the budget below the estimate. The worker's free-space floor is added separately.
+the budget below the estimate. A worker cap can reduce it. The worker's
+free-space floor is added separately.
+
+For a script, compare the uncapped estimate with an admission preview.
+Replace the example ID with the project ID from `rch queue --json` and run
+the preview in that project.
+
+```bash
+rch footprints show engine-5d919732 --command './run.sh'
+rch admit --job -- ./run.sh
+```
+
+The estimate assumes `--job` for commands outside the compilation classifier.
+With no usable history, the 16 GiB prior plus a 4 GiB margin yields 20 GiB.
+The preview also accounts for explicit headroom, worker limits and the floor.
 
 ### Reading a worker's budget
 
@@ -82,24 +96,30 @@ within a bounded window of eight samples per key and a 30-day age limit. The
 footprint book is stored beside the history log as `history.footprints.json`.
 A missing, expired, or unreadable book falls back to the conservative defaults.
 
-Cold history continues to use **total peak allocated output**. A successful,
-attributed measurement for the exact project and command can establish a cold
-estimate below its default. Failed builds, broader command-family evidence,
-and legacy changes in filesystem free space can raise estimates but cannot
-independently establish a smaller complete build. Cancelled builds do not teach
-a complete footprint. Legacy totals are never reinterpreted as incremental
-measurements, and a small warm rebuild cannot erase a larger cold requirement.
+Cold history learns attributed growth. A verified retained target pool is
+excluded from the starting output charged to the command. Only a successful
+measurement from an empty baseline on an unshared disk can establish a cold
+estimate below the default. Failed builds, measurements with a nonempty
+baseline, broader family samples and unshared free-space deltas can raise
+the estimate. A total output size alone cannot establish growth.
 
 Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`
 or `--package` also has a family for exactly that package set, in any order.
-Once that package family has a sample, it replaces the project's narrow family
-for the command, so `cargo test -p small` is no longer charged the largest
-`-p` test the project ran. Until then, and whenever the command's own or the
-package family's largest sample is a build the worker stopped at its budget,
-the project's narrow family applies. The cold estimate remains a minimum.
+When the command needs family evidence, its package family takes precedence
+over the project's narrow family. The project family applies if the package
+has no fresh sample or its largest sample hit the growth limit.
 `rch footprints show --command` lists the package family as a version 6 family
 row whose command column shows its `-p` arguments.
+
+If a command hits its budget at the largest observed growth, its next cold
+estimate includes the project family and the default prior, even after an
+earlier success. For example, a 2 GiB cold success gets a 4 GiB allowance.
+If the next run stops at 5 GiB and the project family measured 32 GiB,
+the next allowance is 40 GiB before worker limits. A tie at 5 GiB retains
+the stop. The fallback ends when a larger measurement supersedes the stop
+or the stop expires. Hitting a growth limit does not trigger an automatic
+retry.
 
 ### Retained Cargo pools and incremental admission
 

@@ -3198,6 +3198,11 @@ visible with an explicit label. Historical family rows from older scope rules
 are considered only for wide commands. A displayed warm measurement alone does not
 authorize a smaller allocation on another worker or a changed pool.
 
+For an unclassified command, `footprints show --command` assumes an explicit
+`rch exec --job` request. An unseen script with no family history starts at
+16 GiB and gets a 20 GiB growth budget. Use `rch admit --job -- ./run.sh` to
+see how worker limits and the protected floor affect placement.
+
 If retained evidence is no longer representative, clear a deliberate selection
 without restarting the daemon:
 
@@ -3206,10 +3211,11 @@ rch footprints forget franken_engine-5d919732 --command 'cargo test -p engine'
 rch footprints forget franken_engine-5d919732
 ```
 
-With `--command`, the reset removes that exact command's measurements and warm
-pool evidence, retaining shared family and legacy observations. Without it,
-the reset removes recognized evidence for that project. Project IDs are literal,
-not patterns; unknown future schemas are preserved. The daemon persists a reset
+With `--command`, the reset removes that command's exact measurements, warm
+pool evidence and matching copies in the current project and package families.
+It preserves legacy observations and unrelated family samples. Without
+`--command`, the reset removes recognized evidence for that project. Project
+IDs are literal and unknown schemas are preserved. The daemon persists a reset
 before publishing it in memory. Active reservations and queued requests are
 preserved, and future admissions use remaining evidence and conservative
 defaults. Worker growth enforcement and reserve floors remain in force.
