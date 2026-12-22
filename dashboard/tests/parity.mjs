@@ -1049,6 +1049,69 @@ chk(
     !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
 }
 
+// Growth caps come from a dispatcher's inventory. A fleet merge used to
+// advertise whichever reserved tag arrived first as a property of the host.
+{
+  const identity = { id: "nitro", host: "h", user: "dev" };
+  const daemon = {
+    daemon: { workers_total: 1, workers_healthy: 1, slots_total: 4, slots_available: 4 },
+    workers: [{ ...identity, total_slots: 4, used_slots: 0, status: "healthy" }],
+    active_builds: [],
+  };
+  const config = (cap) => ({ workers: [{
+    ...identity, tags: ["small", `max_build_growth_gib:${cap}`], max_build_growth_gib: cap,
+  }] });
+  const ok = (body) => ({ ok: true, text: JSON.stringify(body) });
+  const section = (data) => ({ rc: 0, text: JSON.stringify({ success: true, data }) });
+  const east = dispatcherFromProbe("east", sectionsFromApi({ status: ok(daemon), config: ok(config(12)) }, null));
+  const west = dispatcherFromProbe("west", { sections: new Map([
+    ["s", section({ daemon })], ["l", section(config(24))],
+  ]) });
+  for (const raw of [[east, west], [west, east]]) {
+    const workers = mergeWorkers(raw);
+    const dispatchers = projectDispatchers(raw, workers);
+    const input = { ...snap, workers, dispatchers };
+    const diagnose = (target) => buildLlmView(input, { view: "diagnose", target, now: SNAP_MS });
+    const worker = diagnose("worker:nitro");
+    const slots = derive.classifyAll(input)[0].slots_by_dispatcher;
+    chk("growth caps follow each dispatcher through browser slot expansion in either order",
+      isDeepStrictEqual(slots.east.growth_cap, { max_build_growth_gib: 12, source: "daemon" }) &&
+      isDeepStrictEqual(slots.west.growth_cap, { max_build_growth_gib: 24, source: "workers.toml" }) &&
+      slots.east.total === 4 && slots.west.total === 4);
+    chk("worker diagnosis never promotes one growth cap to fleet health or tags",
+      worker.worker.health === "healthy" && worker.worker.tags === "small" &&
+      worker.growth_caps?.length === 2 &&
+      worker.growth_caps.some((r) => r.dev === "west" && r.max_build_growth_gib === 24 && r.source === "workers.toml") &&
+      worker.growth_caps.some((r) => r.dev === "east" && r.max_build_growth_gib === 12 && r.source === "daemon") &&
+      isDeepStrictEqual(decodeToon(encodeView(worker)).growth_caps, worker.growth_caps));
+    const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+    for (const [id, cap, source] of [["east", 12, "daemon"], ["west", 24, "workers.toml"]]) {
+      const dev = diagnose(id);
+      const browser = derive.classifyDispatcher(dispatchers.find((d) => d.id === id));
+      const pool = decodeToon(encodeView(dev)).pool_as_seen_here[0];
+      chk(`dev ${id} retains its own growth cap and source in browser and agent views`,
+        pool.max_build_growth_gib === cap && pool.growth_cap_source === source &&
+        browser.growth_caps?.[0]?.worker === "nitro" && browser.growth_caps[0].max_build_growth_gib === cap &&
+        isDeepStrictEqual(browser.growth_caps, full.dev_detail.find((d) => d.id === id).growth_caps));
+    }
+  }
+  const workers = mergeWorkers([east]);
+  const [projected] = projectDispatchers([east], workers);
+  for (const patch of [{ host: "different" }, { user: "other" }, { source: "tag" }, { max_build_growth_gib: -1 }]) {
+    const changed = { ...east.pool_growth_caps_v1.nitro, ...patch };
+    const dispatchers = [{ ...projected, pool_growth_caps_v1: { nitro: changed } }];
+    const input = { ...snap, workers, dispatchers };
+    const worker = buildLlmView(input, { view: "diagnose", target: "worker:nitro", now: SNAP_MS });
+    chk(`worker diagnosis rejects unrelated or malformed cap evidence (${Object.keys(patch)[0]})`,
+      !worker.growth_caps.length && !derive.classifyAll(input)[0].slots_by_dispatcher.east.growth_cap);
+  }
+  const legacy = { ...snap, workers: [{ ...w({ id: "nitro" }), tags: ["rust", "max_build_growth_gib:24"] }] };
+  const old = buildLlmView(legacy, { view: "diagnose", target: "worker:nitro", now: SNAP_MS });
+  chk("merged tags in an old snapshot cannot identify a growth cap",
+    old.worker.tags === "rust" && !old.growth_caps?.length &&
+    derive.classifyAll(legacy)[0].tags.join() === "rust");
+}
+
 // The same two workers have identical slot readings on each dispatcher.
 // Only the local pin identifies which worker accepts ordinary jobs there.
 {

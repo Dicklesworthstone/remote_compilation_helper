@@ -185,7 +185,13 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
           <dl style={{ margin: 0 }}>
             {Object.entries(w.slots_by_dispatcher).map(([id, s]) => (
               <button key={id} className="kv kv-link" onClick={() => onOpenDev(id)}>
-                <span className="kv-k">{id}{s.hold && ` · ${s.hold.replace("_", " ")}`}</span>
+                <span className="kv-k">
+                  {id}{s.hold && ` · ${s.hold.replace("_", " ")}`}
+                  {s.growth_cap && <>
+                    <br />
+                    {s.growth_cap.max_build_growth_gib} GiB growth cap per build ({s.growth_cap.source})
+                  </>}
+                </span>
                 <span className="kv-v">
                   {s.used ?? "—"} / {s.total ?? "—"} ›
                 </span>

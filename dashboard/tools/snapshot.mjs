@@ -44,7 +44,10 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
+import {
+  canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild,
+  placementHold, validGrowthCap, workerTags,
+} from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1000,7 +1003,7 @@ export function sectionsFromApi(r, selfChecks) {
     const sec = selfChecks?.sections?.[key];
     if (sec && typeof sec.text === "string") sections.set(key, { text: sec.text, rc: sec.rc ?? 0 });
   }
-  return { sections, error: null, errors, selfChecks };
+  return { sections, error: null, errors, selfChecks, configSource: "daemon" };
 }
 
 function parsedShim(section) {
@@ -1237,7 +1240,12 @@ export function dispatcherFromProbe(host, probe) {
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
   const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
-  const cfgById = new Map((list?.workers ?? []).map((w) => [w.id, w]));
+  const cfgById = new Map();
+  for (const cfg of Array.isArray(list?.workers) ? list.workers : []) {
+    if (cfg?.id) cfgById.set(cfg.id, cfgById.has(cfg.id) ? null : cfg);
+  }
+  const growthCaps = Object.create(null);
+  const seenIds = new Set();
 
   const workers = statusWorkers.map((w) => {
     // Status and capabilities are separate requests. A config reload can
@@ -1247,7 +1255,21 @@ export function dispatcherFromProbe(host, probe) {
       (observation.host == null || observation.host === w.host) &&
       (observation.user == null || observation.user === w.user);
     const c = sameEndpoint ? observation.capabilities ?? {} : {};
-    const cfg = cfgById.get(w.id) ?? {};
+    const inventory = cfgById.get(w.id);
+    const cfg = inventory && (inventory.host == null || inventory.host === w.host) &&
+      (inventory.user == null || inventory.user === w.user) ? inventory : {};
+    // Old inventory responses can provide ID-only display tags. A limit
+    // needs a typed value and two complete, matching endpoint identities.
+    if (seenIds.has(w.id)) {
+      delete growthCaps[w.id];
+    } else if (typeof w.id === "string" && w.id && typeof cfg.host === "string" && cfg.host &&
+        typeof cfg.user === "string" && cfg.user && validGrowthCap(cfg.max_build_growth_gib)) {
+      growthCaps[w.id] = {
+        host: cfg.host, user: cfg.user, max_build_growth_gib: cfg.max_build_growth_gib,
+        source: probe.configSource ?? "workers.toml",
+      };
+    }
+    seenIds.add(w.id);
     // Match rchd's capacity_disk(): use the build sample as one pair, never
     // pair its free space with a different filesystem's total. Legacy pressure
     // telemetry names the tightest mount, which is not necessarily /tmp.
@@ -1318,7 +1340,7 @@ export function dispatcherFromProbe(host, probe) {
         tmp_disk_total_gb: num(c.tmp_disk_total_gb),
         tmp_disk_mount: diskMount(c.disk_mounts_v1?.tmp) ?? undefined,
       },
-      tags: Array.isArray(cfg.tags) ? cfg.tags : [],
+      tags: workerTags(cfg.tags),
       priority: num(cfg.priority),
     };
   });
@@ -1508,6 +1530,7 @@ export function dispatcherFromProbe(host, probe) {
     collection_errors: collectionErrors,
     /** True when `workers list` failed, so tags/priority are missing rather than genuinely unset. */
     config_degraded: configDegraded,
+    ...(Object.keys(growthCaps).length ? { pool_growth_caps_v1: growthCaps } : {}),
     compiler_survey: survey,
     readiness: poolObservation(full, posture),
     // The headline dev-machine question: can this box offload at all?

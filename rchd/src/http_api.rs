@@ -357,14 +357,14 @@ async fn api_capabilities_handler(
         .into_response()
 }
 
-/// `GET /workers/config` — the static half of the worker view (tags, priority,
-/// configured slots), which the socket only exposes through `rch workers list`.
+/// `GET /workers/config` reports the inventory loaded by this daemon.
+/// The corresponding `rch workers list` reads the file, which can be newer.
 async fn api_workers_config_handler(State(state): State<Arc<ApiState>>) -> Response {
     let mut rows = Vec::new();
     for worker in state.ctx.pool.all_workers().await {
         let status = worker.status().await;
         let config = worker.config.read().await;
-        rows.push(json!({
+        let mut row = json!({
             "id": config.id.to_string(),
             "host": config.host,
             "user": config.user,
@@ -372,7 +372,13 @@ async fn api_workers_config_handler(State(state): State<Arc<ApiState>>) -> Respo
             "priority": config.priority,
             "tags": config.tags,
             "status": status,
-        }));
+        });
+        // Keep wire tags for existing readers. New clients need the typed
+        // limit from the same endpoint snapshot used for placement.
+        if let Some(cap) = rch_common::types::worker_growth_cap(&config.tags) {
+            row["max_build_growth_gib"] = json!(cap);
+        }
+        rows.push(row);
     }
     Json(json!({ "workers": rows })).into_response()
 }
@@ -1487,6 +1493,7 @@ mod tests {
         assert_eq!(cfg["workers"][0]["id"], "w1");
         assert_eq!(cfg["workers"][0]["tags"][0], "rust");
         assert_eq!(cfg["workers"][0]["priority"], 100);
+        assert!(cfg["workers"][0].get("max_build_growth_gib").is_none());
 
         let caps = body_json(
             router
@@ -1539,6 +1546,41 @@ mod tests {
         assert_eq!(one["workers"][0]["worker_id"], "w1");
         assert_eq!(one["workers"][0]["drift_state"], "stale");
         assert_eq!(one["summary"]["stale"], 1);
+    }
+
+    #[tokio::test]
+    async fn api_worker_growth_cap_comes_from_the_loaded_inventory() {
+        let entry: crate::config::WorkerEntry = toml::from_str(
+            r#"
+                id = "small"
+                host = "worker.example"
+                user = "build"
+                tags = ["rust", "max_build_growth_gib:99"]
+                max_build_growth_gib = 12
+            "#,
+        )
+        .unwrap();
+        let pool = WorkerPool::new();
+        pool.add_worker(entry.into()).await;
+        let router = create_api_router(ApiState {
+            ctx: crate::test_daemon_context(pool),
+            token: None,
+        });
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/workers/config")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let cfg = body_json(response).await;
+        let worker = &cfg["workers"][0];
+        assert_eq!(worker["id"], "small");
+        assert_eq!(worker["max_build_growth_gib"], 12);
+        assert_eq!(worker["tags"], json!(["rust", "max_build_growth_gib:12"]));
     }
 
     #[tokio::test]

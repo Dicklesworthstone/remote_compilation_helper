@@ -1564,6 +1564,41 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     return dispatcherFromProbe(ssh ? "ssh-dev" : "api-dev", sample);
   };
   const mounted = diskObserver({});
+  {
+    const config = {
+      id: "worker-a", host: "h", user: "u", priority: 125,
+      tags: ["small", "max_build_growth_gib:99"], max_build_growth_gib: 12,
+    };
+    const read = (rows, status = FULL) => dispatcherFromProbe("dev",
+      sectionsFromApi({ status: ok(status), config: ok({ workers: rows }) }, null));
+    const good = read([config]);
+    const cap = good.pool_growth_caps_v1?.["worker-a"];
+    chk("typed growth cap stays with its dispatcher and reserved tags stay out of fleet metadata",
+      cap?.max_build_growth_gib === 12 && cap.source === "daemon" &&
+      good.workers[0].tags.join() === "small" && good.workers[0].priority === 125);
+    for (const [label, rows] of [
+      ["different host", [{ ...config, host: "other" }]],
+      ["different login", [{ ...config, user: "other" }]],
+      ["duplicate worker", [config, { ...config, max_build_growth_gib: 24 }]],
+    ]) {
+      const observed = read(rows);
+      chk(`ignore config from a ${label} without losing slot observations`,
+        !observed.pool_growth_caps_v1 && !observed.workers[0].tags.length &&
+        observed.workers[0].priority === null && observed.workers[0].total_slots === 8);
+    }
+    for (const value of [undefined, null, 0, -1, 3.5, 4294967296, "12", { value: 12 }]) {
+      const observed = read([{ ...config, max_build_growth_gib: value }]);
+      chk(`no inferred growth cap for ${JSON.stringify(value)} or an internal tag`,
+        !observed.pool_growth_caps_v1 && observed.workers[0].tags.join() === "small");
+    }
+    chk("a cap needs an identified endpoint in both responses",
+      !read([{ ...config, host: undefined }]).pool_growth_caps_v1 &&
+      !read([config], { ...FULL, workers: [{ ...FULL.workers[0], user: undefined }] }).pool_growth_caps_v1);
+    chk("duplicate status IDs cannot identify a capped endpoint",
+      !read([config], { ...FULL, workers: [...FULL.workers, ...FULL.workers] }).pool_growth_caps_v1);
+    chk("maximum u32 growth cap survives collection",
+      read([{ ...config, max_build_growth_gib: 4294967295 }]).pool_growth_caps_v1?.["worker-a"]?.max_build_growth_gib === 4294967295);
+  }
   const unseenDisk = diskObserver({
     pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
     pressure_disk_free_gb: null, pressure_disk_total_gb: null,
