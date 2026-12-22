@@ -2606,8 +2606,61 @@ impl WorkerSelector {
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> Result<Vec<(Arc<WorkerState>, CircuitState)>, SelectionReason> {
-        self.get_eligible_workers_with_refresh(pool, request, excluded_worker_ids, true)
-            .await
+        let verdict = self
+            .get_eligible_workers_with_refresh(pool, request, excluded_worker_ids, true)
+            .await;
+        // A restarted daemon knows nothing about its workers until their first
+        // heartbeat and capability report. Every request that asked meanwhile
+        // was refused for good ("all workers unreachable", "no workers with
+        // runtime"), and a restart sends the whole build queue back to ask in
+        // that moment: 8 of 8 waiting builds were lost that way. Report busy,
+        // so they queue; each poll reruns full admission.
+        if let Err(
+            reason @ (SelectionReason::AllWorkersUnreachable
+            | SelectionReason::NoMatchingWorkers
+            | SelectionReason::NoWorkersWithRuntime(_)
+            | SelectionReason::NoAdmissibleWorkers(_)),
+        ) = &verdict
+            && self
+                .awaits_first_report(pool, request, excluded_worker_ids)
+                .await
+        {
+            debug!(
+                "Not refusing yet ({reason}): a candidate worker has not reported since it joined"
+            );
+            return Err(SelectionReason::AllWorkersBusy);
+        }
+        verdict
+    }
+
+    /// Whether a worker this request may use has yet to report for the first
+    /// time. Checks only what configuration already settles: the requested
+    /// set, pinned-only drains, exclusions and the OS gate.
+    async fn awaits_first_report(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+        excluded_worker_ids: &HashSet<String>,
+    ) -> bool {
+        let required_os = required_os_for_request(request);
+        let requirements = ExecutionRequirements::new(request);
+        for worker in pool.all_workers().await {
+            if !worker.awaiting_first_report().await {
+                continue;
+            }
+            let (id, declared_os) = {
+                let config = worker.config.read().await;
+                (config.id.clone(), rch_common::declared_os(&config.tags))
+            };
+            if !outside_requested_set(request, id.as_str())
+                && !excluded_worker_ids.contains(id.as_str())
+                && (!worker.pinned_only() || requirements.pins(&id))
+                && os_gate_admits(declared_os.as_deref(), required_os.as_deref())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Refresh stale disk capacity or missing rustup-component inventory once
@@ -14266,6 +14319,113 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
             .diagnostics
             .expect("a queued pinned request keeps its diagnostics");
         assert_eq!(diagnostics.active_project_exclusion_count, 1);
+    }
+
+    /// Restarting a dispatcher's daemon on 2026-12-22 cost all 8 builds that
+    /// came back from the old queue: they asked before any worker had
+    /// answered, and ignorance was reported as a final refusal.
+    #[tokio::test]
+    async fn a_request_waits_only_while_a_usable_worker_has_never_reported() {
+        async fn ask(pool: &WorkerPool, pins: &[&str]) -> SelectionReason {
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "restarted",
+                "estimated_cores": 2,
+                "required_runtime": RequiredRuntime::Rust,
+                "preferred_workers": pins,
+            }))
+            .unwrap();
+            let result = WorkerSelector::default().select(pool, &request).await;
+            assert!(result.worker.is_none(), "{pins:?}");
+            result.reason
+        }
+        async fn started(hold: Duration, workers: &[(&str, Option<&str>)]) -> WorkerPool {
+            let pool = WorkerPool::new()
+                .with_connection_monitoring()
+                .with_unmeasured_capacity_hold(hold);
+            for (id, os) in workers {
+                let config = make_worker_with_os(id, 4, 80.0, *os)
+                    .config
+                    .read()
+                    .await
+                    .clone();
+                pool.add_worker(config).await;
+            }
+            pool
+        }
+        let circuit = CircuitBreakerConfig::default();
+        let interval = Duration::from_secs(30);
+        let hold = Duration::from_secs(120);
+
+        let pool = started(hold, &[("first", None), ("second", None)]).await;
+        let first = pool.get(&WorkerId::new("first")).await.unwrap();
+        let second = pool.get(&WorkerId::new("second")).await.unwrap();
+        assert_eq!(ask(&pool, &[]).await, SelectionReason::AllWorkersBusy);
+        assert_eq!(
+            ask(&pool, &["second"]).await,
+            SelectionReason::AllWorkersBusy
+        );
+        // No first report can ever admit a worker that is not in the pool.
+        assert_eq!(
+            ask(&pool, &["elsewhere"]).await,
+            SelectionReason::AllWorkersUnreachable
+        );
+
+        // Connected, but its tools and disk are still unknown.
+        first
+            .record_transport_result(true, interval, &circuit)
+            .await;
+        assert_eq!(
+            ask(&pool, &["first"]).await,
+            SelectionReason::AllWorkersBusy
+        );
+
+        // It reports, and has no Rust: that is an answer. An unpinned request
+        // still waits for the other worker.
+        first
+            .set_capabilities(WorkerCapabilities {
+                build_disk_free_gb: Some(100.0),
+                build_disk_total_gb: Some(200.0),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(
+            ask(&pool, &["first"]).await,
+            SelectionReason::NoWorkersWithRuntime(_)
+        ));
+        assert_eq!(ask(&pool, &[]).await, SelectionReason::AllWorkersBusy);
+
+        // One missed heartbeat is not yet an outage; a declared one is.
+        second
+            .record_transport_result(false, interval, &circuit)
+            .await;
+        assert_eq!(ask(&pool, &[]).await, SelectionReason::AllWorkersBusy);
+        for _ in 1..circuit.failure_threshold {
+            second
+                .record_transport_result(false, interval, &circuit)
+                .await;
+        }
+        assert!(second.transport_is_down().await);
+        assert!(matches!(
+            ask(&pool, &[]).await,
+            SelectionReason::NoWorkersWithRuntime(_)
+        ));
+        assert_eq!(
+            ask(&pool, &["second"]).await,
+            SelectionReason::NoMatchingWorkers
+        );
+
+        // A worker that never reports is waited for only as long as its hold.
+        let silent = started(Duration::ZERO, &[("silent", None)]).await;
+        assert_eq!(
+            ask(&silent, &[]).await,
+            SelectionReason::AllWorkersUnreachable
+        );
+        // Nor is one whose declared OS already rules it out.
+        let windows = started(hold, &[("windows", Some("windows"))]).await;
+        assert_eq!(
+            ask(&windows, &[]).await,
+            SelectionReason::AllWorkersUnreachable
+        );
     }
 
     #[tokio::test]

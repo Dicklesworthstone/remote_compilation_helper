@@ -12228,6 +12228,39 @@ mod tests {
         assert_eq!(selected.id.as_str(), "requested");
     }
 
+    #[tokio::test]
+    async fn a_build_that_asks_a_just_started_daemon_waits_for_the_first_report() {
+        let pool = WorkerPool::new()
+            .with_connection_monitoring()
+            .with_unmeasured_capacity_hold(Duration::from_secs(120));
+        pool.add_worker(make_test_worker("fresh", 4)).await;
+        let ctx = make_test_context(pool.clone());
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "restarted",
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+        let report = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_depth() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the request must queue, not be refused");
+            let worker = pool.get(&WorkerId::new("fresh")).await.unwrap();
+            worker
+                .record_transport_result(true, Duration::from_secs(30), &Default::default())
+                .await;
+            set_test_build_disk(&pool, "fresh", 100.0).await;
+        };
+        let (response, ()) =
+            tokio::join!(handle_select_worker(&ctx, request, true, Some(30)), report);
+        let selected = response.unwrap().worker.expect("placed after the report");
+        assert_eq!(selected.id.as_str(), "fresh");
+        assert_eq!(ctx.history.queue_depth(), 0);
+    }
+
     /// bd-7lyue: exercise the socket, durable queue and real reservation path.
     /// A fleet smaller than the estimate must wait while full, then reserve
     /// just the capacity that actually becomes free without changing owners

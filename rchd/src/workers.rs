@@ -2002,16 +2002,31 @@ impl WorkerState {
         let measured = pressure
             .capacity_free_gb()
             .is_some_and(|free| free.is_finite());
-        let held = !measured
-            && self
-                .unmeasured_capacity_hold_until
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_some_and(|until| std::time::Instant::now() < until);
-        if held {
+        if !measured && self.startup_hold_active() {
             return 0;
         }
         self.disk_slot_policy.effective_slots(configured, pressure)
+    }
+
+    fn startup_hold_active(&self) -> bool {
+        self.unmeasured_capacity_hold_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    /// Whether this worker joined the pool too recently to refuse a request on
+    /// its account: its startup hold is active, no capability report has
+    /// arrived, and its connection has not been declared down. Until then its
+    /// tools and disk read as absent, which is ignorance and not an answer.
+    pub(crate) async fn awaiting_first_report(&self) -> bool {
+        self.startup_hold_active()
+            && matches!(
+                self.status().await,
+                WorkerStatus::Healthy | WorkerStatus::Degraded
+            )
+            && self.disk_capacity_observation.read().await.is_none()
+            && !self.transport_is_down().await
     }
 
     /// Available slots after disk derating and existing reservations.
