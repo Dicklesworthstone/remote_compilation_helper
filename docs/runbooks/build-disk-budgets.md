@@ -136,11 +136,24 @@ high-water policy as cold history.
 A successful observation first establishes a pool anchor. A subsequent
 successful observation must begin at that exact anchor before its additional
 space can qualify a smaller reservation. The worker binds a pool to its physical
-target path, boot, device, inode, and a fingerprint of the tree's names and
-allocation metadata. Equal directory sizes do not prove equal retained state.
-Reading files does not invalidate the fingerprint; changing or replacing them
-does. Metadata collection is capped at 100,000 entries. Incomplete, changing,
-oversized, or expired evidence cannot authorize a smaller reservation.
+target path, boot, device, inode, and a fingerprint of the tree's names, inodes,
+modes, sizes, and modification and change times. Equal directory sizes do not
+prove equal retained state. Reading files does not invalidate the fingerprint;
+changing or replacing them does. Metadata collection is capped at 100,000
+entries. Incomplete, changing, oversized, or expired evidence cannot authorize a
+smaller reservation.
+
+Block counts are not part of the fingerprint, because they change without a
+write. The kernel allocates a file's last blocks when it flushes the file, up to
+half a minute after the build that wrote it. After one 2.0 GiB build on ext4, 55
+untouched files that hold 968 MiB gained 240 KiB of blocks this way. A pool that
+holds more than its proof is therefore still admitted, and the difference counts
+as unproven baseline. A pool that holds less gets a cold reservation; that is
+the usual case on btrfs with compression, where flushing shrinks new files.
+
+Several commands usually build in one target folder. When a build changes the
+folder, rchd withdraws the proofs that other commands hold for it. Those commands
+get a cold reservation at once instead of a warm one that the worker would refuse.
 
 Incremental observations conservatively charge:
 
@@ -154,10 +167,11 @@ Only the verified target pool receives retained allocation credit. Source trees
 and other cache/output roots remain charged. New or modified inodes are counted
 without subtracting old artifacts that disappeared concurrently. Rewriting an
 existing inode can charge its entire current allocation, even when its final
-size is unchanged. Other writers can inflate the free-space decline; RCH never
-divides shared usage into unsupported per-job estimates. The minimum measured
-footprint remains 1 GiB, followed by the ordinary growth margin and protected
-floor.
+size is unchanged. An inode whose mode, size, and times are unchanged is charged
+only for the blocks it gained. Other writers can inflate the free-space decline;
+RCH never divides shared usage into unsupported per-job estimates. The minimum
+measured footprint remains 1 GiB, followed by the ordinary growth margin and
+protected floor.
 
 The proof covers the selected target, not every directory with a cache-like
 name. Large sibling target pools inside the scanned source tree remain part of
@@ -195,9 +209,12 @@ Warm execution is currently limited to durable `rch exec` with ordinary,
 single-root Cargo source synchronization. Its rsync receiver runs under the
 same disk supervisor, using the selected reservation throughout upload; compiler
 execution then verifies the exact target pool and takes a fresh capacity sample.
-Canonical repository convergence is skipped on this path. Clean overlays,
-source-content receipts, and multiple-root materializers request cold admission
-before uploading. Legacy hook clients keep cold admission. A started command or
+Canonical repository convergence is skipped on this path. Clean overlays and
+source-content receipts ask for a cold reservation from the start. A build with
+several source roots learns that only after its worker is selected: it returns a
+warm reservation before uploading, asks that worker once for a cold one without
+waiting, then queues for any worker the caller allows. Its later retries ask for
+cold budgets too. Legacy hook clients keep cold admission. A started command or
 uncertain source cancellation never authorizes replay.
 If the source receiver cannot establish its bounded initial allocation map, it
 refuses before rsync rather than proceeding with only a net-size measurement.

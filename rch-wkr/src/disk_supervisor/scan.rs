@@ -59,6 +59,31 @@ impl Signature {
             changed_ns: (info.st_ctime as i64 as i128) * 1_000_000_000 + info.st_ctime_nsec as i128,
         })
     }
+
+    /// Whether nothing wrote to this file since `earlier`. The block count is
+    /// no evidence of a write: the kernel allocates blocks when it flushes a
+    /// file, up to half a minute after the build that wrote it, and ext4 then
+    /// adds an index block to a file in many pieces.
+    fn untouched_since(&self, earlier: &Self) -> bool {
+        (self.mode, self.size, self.modified_ns, self.changed_ns)
+            == (
+                earlier.mode,
+                earlier.size,
+                earlier.modified_ns,
+                earlier.changed_ns,
+            )
+    }
+
+    /// Bytes to charge a build for this file: all of it when it is new or
+    /// was written, and only additional blocks when it was not.
+    fn added_since(&self, baseline: Option<&Self>) -> u64 {
+        match baseline {
+            Some(earlier) if self.untouched_since(earlier) => {
+                self.allocated.saturating_sub(earlier.allocated)
+            }
+            _ => self.allocated,
+        }
+    }
 }
 
 #[allow(clippy::unnecessary_cast)]
@@ -581,10 +606,12 @@ struct PoolEntry {
     signature: Signature,
 }
 
+/// Which files a pool holds and when each was last written. Block counts are
+/// left out, see [`Signature::untouched_since`].
 fn pool_fingerprint(mut entries: Vec<PoolEntry>) -> [u8; 32] {
     entries.sort_unstable_by(|left, right| left.relative.cmp(&right.relative));
     let mut digest = Sha256::new();
-    digest.update(b"rch-pool-state-v1\0");
+    digest.update(b"rch-pool-state-v2\0");
     let mut encoded = String::new();
     for entry in entries {
         encoded.clear();
@@ -592,10 +619,9 @@ fn pool_fingerprint(mut entries: Vec<PoolEntry>) -> [u8; 32] {
         ascii_json_string(&entry.relative, &mut encoded);
         writeln!(
             encoded,
-            ",{},{},{},{},{},{},{}]",
+            ",{},{},{},{},{},{}]",
             entry.identity.0,
             entry.identity.1,
-            entry.signature.allocated,
             entry.signature.mode,
             entry.signature.size,
             entry.signature.modified_ns,
@@ -701,11 +727,9 @@ impl Walker<'_> {
             .total
             .checked_add(signature.allocated)
             .ok_or_else(|| Failure::unavailable("output allocation counter overflow"))?;
-        if let (Some(added), Some(baseline)) = (&mut self.added, self.baseline)
-            && baseline.get(&identity) != Some(&signature)
-        {
+        if let (Some(added), Some(baseline)) = (&mut self.added, self.baseline) {
             *added = added
-                .checked_add(signature.allocated)
+                .checked_add(signature.added_since(baseline.get(&identity)))
                 .ok_or_else(|| Failure::unavailable("output growth counter overflow"))?;
         }
         if relative.is_some() {
@@ -1072,13 +1096,24 @@ impl Accounting {
         let Some(policy) = policy.filter(|policy| !policy.is_null()) else {
             return Ok(());
         };
-        let pool = self.baseline_pool.as_ref();
-        if pool.is_none()
-            || !policy["pools"]
-                .as_array()
-                .expect("validated pools")
-                .contains(&json!(pool))
-        {
+        // An untouched pool can hold more blocks than its proof, which was taken
+        // before the kernel flushed its files. The difference is charged below
+        // as unproven baseline. Clients accept only the proof they sent, so
+        // that is what the receipt names.
+        let proof = self.baseline_pool.as_ref().and_then(|pool| {
+            let proofs = policy["pools"].as_array().expect("validated pools");
+            proofs.iter().find_map(|proof| {
+                let retained_bytes = proof["retained_bytes"].as_u64()?;
+                (retained_bytes <= pool.retained_bytes
+                    && proof["identity"] == json!(pool.identity)
+                    && proof["state"] == json!(pool.state))
+                .then(|| Pool {
+                    retained_bytes,
+                    ..pool.clone()
+                })
+            })
+        });
+        let Some(proof) = proof else {
             let mut failure = Failure::new(
                 "cold_required",
                 0,
@@ -1087,10 +1122,8 @@ impl Accounting {
             );
             failure.required_growth_bytes = policy["cold_growth_bytes"].as_u64();
             return Err(failure);
-        }
-        let unproven = self
-            .baseline
-            .saturating_sub(pool.expect("matched pool").retained_bytes);
+        };
+        let unproven = self.baseline.saturating_sub(proof.retained_bytes);
         if unproven.saturating_add(growth_buffer(self.budget)) >= self.budget {
             let mut failure = Failure::new(
                 "cold_required",
@@ -1106,7 +1139,8 @@ impl Accounting {
         self.unproven_baseline = unproven;
         self.strict_tracking = true;
         self.peak_growth = self.peak_growth.max(unproven);
-        self.admitted_pool = self.baseline_pool.clone();
+        self.baseline_pool = Some(proof.clone());
+        self.admitted_pool = Some(proof);
         Ok(())
     }
 
@@ -1232,9 +1266,8 @@ impl Accounting {
             added = Some(
                 records
                     .iter()
-                    .filter(|(identity, signature)| baseline.get(*identity) != Some(*signature))
-                    .try_fold(0u64, |sum, (_, signature)| {
-                        sum.checked_add(signature.allocated)
+                    .try_fold(0u64, |sum, (identity, signature)| {
+                        sum.checked_add(signature.added_since(baseline.get(identity)))
                     })
                     .ok_or_else(|| Failure::unavailable("output growth counter overflow"))?,
             );
@@ -1508,7 +1541,7 @@ mod tests {
                 signature,
             },
         ];
-        let expected = Sha256::digest(b"rch-pool-state-v1\0[\"./\\u00e9\\ud83e\\udd80\",7,21,4096,33188,17,-1,1234567890123456789]\n[\"./\\udcff\",7,22,4096,33188,17,-1,1234567890123456789]\n");
+        let expected = Sha256::digest(b"rch-pool-state-v2\0[\"./\\u00e9\\ud83e\\udd80\",7,21,33188,17,-1,1234567890123456789]\n[\"./\\udcff\",7,22,33188,17,-1,1234567890123456789]\n");
         assert_eq!(pool_fingerprint(entries), <[u8; 32]>::from(expected));
         let target = Path::new("/tmp/a/../é🦀");
         let expected = Sha256::digest(
@@ -1668,6 +1701,93 @@ mod tests {
         assert_eq!(usage["incremental"], Value::Null);
         assert_eq!(usage["complete"], true);
         assert!(accounting.peak_growth >= added);
+    }
+
+    /// Like [`write_output`], with every block already allocated.
+    fn write_flushed(path: &Path, bytes: usize) -> u64 {
+        write_output(path, bytes);
+        File::open(path).unwrap().sync_all().unwrap();
+        fs::metadata(path).unwrap().blocks() * 512
+    }
+
+    /// `earlier` as it was before the kernel gave `path` its last `late` bytes
+    /// of blocks, which changes nothing else about the file.
+    fn before_flush(earlier: &OutputScan, path: &Path, late: u64) -> OutputScan {
+        let metadata = fs::metadata(path).unwrap();
+        let mut records = earlier.records.as_deref().unwrap().clone();
+        records
+            .get_mut(&(metadata.dev(), metadata.ino()))
+            .unwrap()
+            .allocated -= late;
+        OutputScan {
+            total: earlier.total - late,
+            pool_bytes: earlier.pool_bytes - late,
+            records: Some(Arc::new(records)),
+            ..earlier.clone()
+        }
+    }
+
+    #[test]
+    fn blocks_allocated_after_a_build_charge_the_next_one_only_for_themselves() {
+        const LATE: u64 = 4096;
+        let (_root, target) = tree();
+        let retained = target.join("retained");
+        let bytes = write_flushed(&retained, 128 * 1024);
+        write_flushed(&target.join("other"), 64 * 1024);
+        let mut value = scanner(&target, &[]);
+        let flushed = value.initial.clone();
+        value.initial = before_flush(&flushed, &retained, LATE);
+        let growth = |scan: OutputScan| {
+            let mut accounting = Accounting::new(MIB, 0, &value, None, false).unwrap();
+            accounting.observe_output(scan).unwrap();
+            accounting.peak_growth
+        };
+
+        // Streamed by the walk, and compared afterwards when it was not.
+        let streamed = value.scan().unwrap();
+        assert_eq!(streamed.added, Some(LATE));
+        assert_eq!(growth(streamed), LATE);
+        assert_eq!(flushed.added, None);
+        assert_eq!(growth(flushed), LATE);
+
+        // A write of the same size charges the whole file again.
+        File::open(&retained)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        assert_eq!(growth(value.scan().unwrap()), bytes);
+    }
+
+    #[test]
+    fn a_pool_that_gained_blocks_keeps_its_warm_proof_and_pays_for_them() {
+        const LATE: u64 = 4096;
+        let (_root, target) = tree();
+        let retained = target.join("retained");
+        write_flushed(&retained, 128 * 1024);
+        let mut value = scanner(&target, &[]);
+        let flushed = value.initial.clone();
+        let at_exit = before_flush(&flushed, &retained, LATE);
+
+        value.initial = at_exit.clone();
+        let unflushed = Accounting::new(MIB, 0, &value, None, false).unwrap();
+        let proof = policy(&unflushed);
+        value.initial = flushed.clone();
+        let accounting = Accounting::new(MIB, 0, &value, Some(&proof), false).unwrap();
+        assert_eq!(accounting.unproven_baseline, LATE);
+        assert_eq!(accounting.peak_growth, LATE);
+        let usage = accounting.usage(true, Some(0));
+        // Clients compare both with the proof they sent.
+        assert_eq!(usage["admitted_pool"], proof["pools"][0]);
+        assert_eq!(usage["incremental"]["baseline_pool"], proof["pools"][0]);
+        assert_eq!(usage["incremental"]["baseline_output_bytes"], flushed.total);
+
+        // A pool that holds less than its proof needs a cold reservation.
+        let larger = policy(&Accounting::new(MIB, 0, &value, None, false).unwrap());
+        value.initial = at_exit;
+        cold_failure(
+            Accounting::new(MIB, 0, &value, Some(&larger), false).map(drop),
+            2 * MIB,
+        );
     }
 
     #[test]
