@@ -11703,6 +11703,109 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
     );
 }
 
+/// bd-fg9nb: the worker of a refused warm offer may have no room for the full
+/// budget. Waiting there alone ended builds that other workers could take.
+#[tokio::test]
+async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
+    let _guard = test_guard!();
+    let pool = [WorkerId::new("warm"), WorkerId::new("roomy")];
+    let warm = &pool[..1];
+    let answer = |reason, placed: bool| SelectionResponse {
+        worker: placed.then(|| rch_common::SelectedWorker {
+            id: WorkerId::new("granted"),
+            host: "worker.invalid".into(),
+            user: "test".into(),
+            identity_file: "/unused/key".into(),
+            remote_base: None,
+            slots_available: 8,
+            reserved_slots: Some(2),
+            selection_us: None,
+            speed_score: 50.0,
+            declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
+        }),
+        build_id: placed.then_some(1003),
+        reason,
+        diagnostics: None,
+    };
+    let granted = || Some(answer(SelectionReason::Success, true));
+    let busy = || Some(answer(SelectionReason::AllWorkersBusy, false));
+    let cancelled = || {
+        let reason = SelectionReason::SelectionError("job_cancelled_before_start".into());
+        Some(answer(reason, false))
+    };
+    // Allowed workers, queueing, the answers, the requests and the worker set
+    // of the response that is used.
+    for (name, allowed, queue, answers, asked, used) in [
+        (
+            "room where the sources are",
+            &[][..],
+            true,
+            vec![granted()],
+            vec![("warm", false)],
+            Some(warm),
+        ),
+        (
+            "any worker",
+            &[][..],
+            true,
+            vec![busy(), granted()],
+            vec![("warm", false), ("", true)],
+            Some(&[][..]),
+        ),
+        (
+            "the caller's workers",
+            &pool[..],
+            true,
+            vec![busy(), granted()],
+            vec![("warm", false), ("warm,roomy", true)],
+            Some(&pool[..]),
+        ),
+        (
+            "bound to one worker",
+            warm,
+            true,
+            vec![None, granted()],
+            vec![("warm", false), ("warm", true)],
+            Some(warm),
+        ),
+        (
+            "queueing disabled",
+            &[][..],
+            false,
+            vec![busy(), busy()],
+            vec![("warm", false), ("", false)],
+            None,
+        ),
+        (
+            "cancelled",
+            &[][..],
+            true,
+            vec![cancelled()],
+            vec![("warm", false)],
+            Some(warm),
+        ),
+    ] {
+        let answers = std::cell::RefCell::new(answers.into_iter());
+        let requests = std::cell::RefCell::new(Vec::new());
+        let admitted =
+            readmit_with_full_disk_budget(warm, allowed, queue, async |workers, wait| {
+                let ids: Vec<_> = workers.iter().map(WorkerId::as_str).collect();
+                requests.borrow_mut().push((ids.join(","), wait));
+                Ok(answers.borrow_mut().next().expect("an unexpected request"))
+            })
+            .await
+            .unwrap();
+        let asked: Vec<_> = asked
+            .into_iter()
+            .map(|(ids, wait)| (ids.to_string(), wait))
+            .collect();
+        assert_eq!(requests.into_inner(), asked, "{name}");
+        assert_eq!(admitted.map(|(_, workers)| workers), used, "{name}");
+    }
+}
+
 #[test]
 fn test_remote_failure_is_worker_fault_separates_worker_breakage_from_project_errors() {
     let _guard = test_guard!();
