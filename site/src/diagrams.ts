@@ -9,14 +9,14 @@ import { initSync as initRabs } from "../engine/pkg/rabs.js";
 import { initSync as initStorm, storm } from "../engine/pkg/storm.js";
 import { DOCS } from "./docs";
 import * as F from "./facts";
-import { escape } from "./layout";
+import { blob, escape } from "./layout";
 import * as EC from "./figures/catalog";
 import { rewrite, type Answer } from "./figures/classifier";
 import * as XH from "./figures/exchange";
 import { render as renderPlan } from "./figures/rabs-plan";
 import { PLAN, PLAN_FIRST, plan, planDisagrees, WHY, WHY_FIRST, whyDisagrees, whyMiss, type PlanPreset, type WhyPreset } from "./figures/rabs-sample";
 import { COMPONENT, render as renderWhy, timingLine as whyTiming } from "./figures/rabs-why";
-import { warmth } from "./figures/selection";
+import { budgetPanel, warmth } from "./figures/selection";
 import * as SR from "./figures/storm-run";
 import { copy, icon, range, seg, toggle, type Icon } from "./parts";
 
@@ -200,10 +200,11 @@ export function diskSlots() {
   const usable = Math.min(configured, Math.floor((free - floorGb) / perSlotGb));
   const used = total - free;
   const seg = (cls: string, gb: number, label = "") => `<span class="${cls}" style="flex:${gb}">${label}</span>`;
-  return `<div class="disk" role="img" aria-label="A worker with ${free} GB free of ${total} GB keeps a ${floorGb} GB floor and fits ${usable} slots of ${perSlotGb} GB, so ${usable} of its ${configured} configured slots are usable.">
+  return `<div class="disk" role="img" aria-label="A worker with ${free} GiB free of ${total} GiB keeps a ${floorGb} GiB floor and fits ${usable} slots of ${perSlotGb} GiB, so ${usable} of its ${configured} configured slots are usable.">
 <div class="d-bar">${seg("used", used, "in use")}${seg("floor", floorGb)}${Array.from({ length: usable }, () => seg("slot", perSlotGb)).join("")}</div>
-<p class="d-legend"><span class="floor">${floorGb} GB floor</span><span class="slot">${perSlotGb} GB per build</span></p>
-<p class="d-math"><code>min(${configured}, ⌊(${free} − ${floorGb}) ÷ ${perSlotGb}⌋) = ${usable}</code> usable slots</p></div>`;
+<p class="d-legend"><span class="floor">${floorGb} GiB floor</span><span class="slot">${perSlotGb} GiB per slot</span></p>
+<p class="d-math"><code>min(${configured}, ⌊(${free} − ${floorGb}) ÷ ${perSlotGb}⌋) = ${usable}</code> usable slots</p></div>
+${budgetPanel(F.disk)}`;
 }
 
 export function instruments() {
@@ -214,7 +215,7 @@ export function instruments() {
 ${card("Cache warmth", "Recent builds win ties", [`${warmth(0).toFixed(1)}→${warmth(24).toFixed(1)}`, "first hour to a day"], warmthChart(), "A worker that built this project within the hour has a warm target directory, so cargo reuses what it compiled.")}
 ${card("Circuit breaker", "Flaky workers sit out", [`${C.failures}`, "failures in a row"], circuitDiagram(), `A worker that keeps failing is skipped, then earns its way back with ${word(C.successes)} ${C.successes === 1 ? "success" : "successes in a row"} while half-open.`)}
 ${card("Queue", `Wait up to ${duration(F.queue.timeout)}`, [`${F.queue.timeout} s`, "longest wait for a slot"], queueTimeline(), "With every slot taken, a build waits for the fleet instead of landing on your cores.")}
-${card("Disk", "Slots shrink as disks fill", [`${F.disk.perSlotGb} GB`, `per build, over a ${F.disk.floorGb} GB floor`], diskSlots(), "A worker with 60 GB free. One with critically low disk takes nothing new.")}
+${card("Disk", "Slots shrink as disks fill", [`${F.disk.perSlotGb} GiB`, `per slot, over a ${F.disk.floorGb} GiB floor`], diskSlots(), `Here the worker has 60 GiB free. \`disk_gb_per_slot\` limits usable slots. RCH checks [each build’s growth budget](${blob("docs/runbooks/build-disk-budgets.md")}) separately.`)}
 </div>`;
 }
 

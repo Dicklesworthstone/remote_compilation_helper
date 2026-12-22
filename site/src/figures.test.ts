@@ -8,7 +8,7 @@ import { highlight } from "./parts";
 import * as F from "./facts";
 import type { Answer } from "./figures/classifier";
 import * as T from "./figures/trace";
-import { fleet, pick, score, usable, warmth, type Weights } from "./figures/selection";
+import { budgetPanel, diskBudget, fleet, pick, score, usable, warmth, type Weights } from "./figures/selection";
 import { layout, TALL } from "./figures/scene";
 import mountStorm, { MODEL, World } from "./figures/storm";
 import { fate, patternList, tally, tree } from "./figures/transfer";
@@ -36,15 +36,15 @@ describe("selection: rchd's balanced score", () => {
   test("the score is rchd's formula, worked by hand for three workers", () => {
     expect(W).toMatchObject({ speed: 0.5, slots: 0.4, health: 0.3, cache: 0.2, network: 0.1, priority: 0.5, disk: 0.2, preV3: 0.5, testBoost: 1.5, testFromBuild: 0.4, latencyHalfLife: 200 });
     const total = (name: string, test: boolean) => score(fleet().find((w) => w.name === name)!, test, W).total;
-    // bolt, a build: speed 74; 4 of 32 slots used; no failures; built 0.3 h ago (warmth 1); 14 ms; 400 of 500 GB free
+    // bolt, a build: speed 74; 4 of 32 slots used; no failures; built 0.3 h ago (warmth 1); 14 ms; 400 of 500 GiB free
     // (past the comfort line of a quarter of the disk, so headroom 1).
     expect(total("bolt", false)).toBeCloseTo(0.5 * 0.74 + 0.4 * (28 / 32) * (1 - 0.5 * (4 / 32)) + 0.3 * 1 + 0.2 * 1 + 0.1 / (1 + 14 / 200) + 0.5 + 0.2 * 1, 12);
     // cinder, a test: speed 81; 36 of 48 used; 2% failures; built 3 h ago and never tested, so warmth 0.8, × 0.4 for
-    // a build's warmth on a test, × 1.5 for a test, capped at 1; 22 ms; 600 of 1,000 GB free.
+    // a build's warmth on a test, × 1.5 for a test, capped at 1; 22 ms; 600 of 1,000 GiB free.
     expect(total("cinder", true)).toBeCloseTo(0.5 * 0.81 + 0.4 * (12 / 48) * (1 - 0.5 * (36 / 48)) + 0.3 * 0.98 + 0.2 * Math.min(1, 0.8 * 0.4 * 1.5) + 0.1 / (1 + 22 / 200) + 0.5 + 0.2 * 1, 12);
-    // drift, a build on an x86 CPU without AVX2: 60 of 250 GB free leaves ⌊(60 − 10) ÷ 10⌋ = 5 usable slots, none used;
+    // drift, a build on an x86 CPU without AVX2: 60 of 250 GiB free leaves ⌊(60 − 10) ÷ 10⌋ = 5 usable slots, none used;
     // speed 58; 8% failures; never built here; 160 ms. The penalty halves the score before the disk credit is added,
-    // with headroom (60 − 10) ÷ (62.5 − 10), 62.5 GB being a quarter of the disk.
+    // with headroom (60 − 10) ÷ (62.5 − 10), 62.5 GiB being a quarter of the disk.
     expect(total("drift", false)).toBeCloseTo((0.5 * 0.58 + 0.4 * 1 * 1 + 0.3 * 0.92 + 0.2 * 0 + 0.1 / (1 + 160 / 200) + 0.5) * 0.5 + 0.2 * (50 / 52.5), 12);
   });
 
@@ -62,6 +62,30 @@ describe("selection: rchd's balanced score", () => {
     expect(score(bolt, false, W).excluded).toBe("available slots 2 < 4");
     const drift = workers.find((w) => w.name === "drift")!;
     expect(usable(drift)).toBe(Math.floor((drift.freeGb - F.disk.floorGb) / F.disk.perSlotGb));
+  });
+
+  test("the job growth margin, requested minimum and worker cap leave the floor intact", () => {
+    // #154: a 16 GiB estimate accounts for a 20 GiB allowance, regardless of slot count.
+    expect(diskBudget(F.disk, 16, 10, 0, null)).toEqual({
+      guarded: 20, uncapped: 20, growth: 20, reserve: 10, required: 30,
+    });
+    expect(diskBudget(F.disk, 16, 10, 24, 12)).toEqual({
+      guarded: 20, uncapped: 24, growth: 12, reserve: 10, required: 22,
+    });
+    expect(diskBudget(F.disk, 2.25, 10.1, 0, 20)).toEqual({
+      guarded: 5, uncapped: 5, growth: 5, reserve: 11, required: 16,
+    });
+    expect(diskBudget(F.disk, 0, 0, 0, null).required).toBe(2);
+    expect(diskBudget(F.disk, 8, 0, 0, null).growth).toBe(10);
+    expect(diskBudget(F.disk, 8.01, 0, 0, null).growth).toBe(11);
+    expect(diskBudget(F.disk, 0xffffffff, 0, 0, null).growth).toBe(0xffffffff);
+  });
+
+  test("the static disk example gives both binary and decimal amounts before hydration", () => {
+    const panel = budgetPanel({ ...F.disk, jobGib: 16, floorGb: 10 });
+    expect(panel).toContain("20 GiB growth + 10 GiB floor (10.7 GB) = 30 GiB free (32.2 GB)");
+    expect(panel).toContain("max_build_growth_gib");
+    expect(panel).toContain("RCH-E330");
   });
 
   test("a half-open circuit halves the base score", () => {
