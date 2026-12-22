@@ -2225,20 +2225,11 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     "worker already has an active build for this project".to_string(),
                 )
-            } else if let Some(failure) = disk_availability.rejection() {
-                let (reason_code, detail) = match disk_availability {
-                    DiskHeadroomAvailability::Reserved(_) => (
-                        "disk_headroom_reserved",
-                        format!("{failure}; request fits after competing disk reservations retire"),
-                    ),
-                    DiskHeadroomAvailability::AwaitingProbe(_) if self.queued_disk_wait => (
-                        "disk_headroom_awaiting_probe",
-                        format!("{failure}; queued request is waiting for a fresh capacity probe"),
-                    ),
-                    _ => (failure.reason_code(), failure.to_string()),
-                };
-                push_reason_code(&mut reason_codes, reason_code);
-                (WorkerSelectionDiagnosticDecision::Deny, detail)
+            } else if !disk_availability.can_wait(self.queued_disk_wait)
+                && let Some(failure) = disk_availability.rejection()
+            {
+                push_reason_code(&mut reason_codes, failure.reason_code());
+                (WorkerSelectionDiagnosticDecision::Deny, failure.to_string())
             } else if !os_gate_admits(declared_os.as_deref(), required_os.as_deref()) {
                 // Must mirror the gate in `get_eligible_workers`, and sit at
                 // the same point in the ladder (before runtime). Without it
@@ -2314,6 +2305,31 @@ impl WorkerSelector {
                         request.estimated_cores
                     ),
                 )
+            } else if let Some(false) = topology_healthy {
+                push_reason_code(&mut reason_codes, "topology.preflight_failed");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    capabilities.topology_preflight_detail(worker_id.as_str()),
+                )
+            // Reserved disk and busy slots pass with time, so they come after
+            // the gates above. Selection refuses for good at those, and the
+            // caller must not be told to wait instead.
+            } else if let Some(failure) = disk_availability.rejection() {
+                let (reason_code, wait) = match disk_availability {
+                    DiskHeadroomAvailability::AwaitingProbe(_) => (
+                        "disk_headroom_awaiting_probe",
+                        "queued request is waiting for a fresh capacity probe",
+                    ),
+                    _ => (
+                        "disk_headroom_reserved",
+                        "request fits after competing disk reservations retire",
+                    ),
+                };
+                push_reason_code(&mut reason_codes, reason_code);
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!("{failure}; {wait}"),
+                )
             } else if available_slots < request.estimated_cores {
                 push_reason_code(&mut reason_codes, "slots.insufficient");
                 (
@@ -2322,12 +2338,6 @@ impl WorkerSelector {
                         "available slots {available_slots} < {}",
                         request.estimated_cores
                     ),
-                )
-            } else if let Some(false) = topology_healthy {
-                push_reason_code(&mut reason_codes, "topology.preflight_failed");
-                (
-                    WorkerSelectionDiagnosticDecision::Deny,
-                    capabilities.topology_preflight_detail(worker_id.as_str()),
                 )
             } else {
                 let mut hard_decision = None;
@@ -10274,6 +10284,87 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
                 queue_candidates.is_empty(),
                 "a loaded worker is not held for the waiter, as with slots"
             );
+        }
+    }
+
+    /// A pinned build on a worker that has both a reservation and a final
+    /// obstacle is refused for good. The caller must hear the final one, not
+    /// that the build fits later and should queue.
+    #[tokio::test]
+    async fn a_final_refusal_is_not_reported_as_a_disk_or_slot_wait() {
+        for full in ["disk", "slots"] {
+            for blocker in ["none", "critical", "topology"] {
+                let case = format!("full={full}, blocker={blocker}");
+                let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+                let history = Arc::new(crate::history::BuildHistory::new(10));
+                selector.set_build_history(Arc::clone(&history));
+                request.estimated_cores = 1;
+                request.preferred_workers = vec![WorkerId::new("free-small")];
+                let worker = pool.get(&WorkerId::new("free-small")).await.unwrap();
+                if full == "disk" {
+                    request.disk_headroom_gib = 64;
+                    history
+                        .try_start_active_build_with_waiter(
+                            "other-owner".into(),
+                            "free-small".into(),
+                            "cargo check".into(),
+                            0,
+                            Some("reserving-owner".into()),
+                            1,
+                            rch_common::BuildLocation::Remote,
+                            None,
+                            DiskHeadroomAdmission {
+                                requested_gib: 64,
+                                floor_gib: 10,
+                                capacity: worker.disk_capacity_observation().await,
+                                warm_policy: None,
+                            },
+                            None,
+                        )
+                        .unwrap()
+                        .unwrap();
+                } else {
+                    assert!(worker.reserve_slots(3).await, "{case}");
+                }
+                match blocker {
+                    "critical" => {
+                        let mut pressure = worker.pressure_assessment().await;
+                        pressure.state = PressureState::Critical;
+                        pressure.reason_code = "io_stall_critical".into();
+                        worker.set_pressure_assessment(pressure).await;
+                    }
+                    "topology" => {
+                        let mut capabilities = worker.capabilities().await;
+                        capabilities.projects_root_ok = Some(false);
+                        worker.set_capabilities(capabilities).await;
+                    }
+                    _ => {}
+                }
+
+                let result = selector
+                    .select_with_exclusions(&pool, &request, &HashSet::new())
+                    .await;
+                assert!(result.worker.is_none(), "{case}");
+                assert_eq!(
+                    result.reason == SelectionReason::AllWorkersBusy,
+                    blocker == "none",
+                    "{case}: {:?}",
+                    result.reason
+                );
+                let diagnostics = result.diagnostics.unwrap();
+                let told = diagnostics
+                    .workers
+                    .iter()
+                    .find(|entry| entry.worker_id.as_str() == "free-small")
+                    .unwrap();
+                let expected = match (blocker, full) {
+                    ("critical", _) => "pressure.critical",
+                    ("topology", _) => "topology.preflight_failed",
+                    (_, "disk") => "disk_headroom_reserved",
+                    _ => "slots.insufficient",
+                };
+                assert_eq!(told.reason_codes, [expected], "{case}");
+            }
         }
     }
 
