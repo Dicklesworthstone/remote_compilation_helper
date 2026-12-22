@@ -1680,10 +1680,14 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
                     strict,
                 )));
     if refused {
+        // As in the exec receipt, RCH-E301 means the command form was refused.
         let reason = local_policy
             .filter(|_| details.classification.is_compilation)
-            .map_or_else(|| details.classification.reason.to_string(), |p| p.reason());
-        decision.reason = format!("Would refuse before admission: {reason} [RCH-E301]");
+            .map_or_else(
+                || format!("{} [RCH-E301]", details.classification.reason),
+                |policy| policy.reason(),
+            );
+        decision.reason = format!("Would refuse before admission: {reason}");
     }
     // Source topology is checked before any worker selection. Configured jobs
     // take the exec job rail, which refuses local execution under strict policy.
@@ -1700,7 +1704,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             detail
         } else if strict || inline_strict {
             refused = true;
-            format!("Would refuse before admission: {reason} [RCH-E301]")
+            format!("Would refuse before admission: {reason}")
         } else {
             format!("Would run locally: {reason}")
         };
@@ -2766,7 +2770,8 @@ fn apply_admit_policy(
     use rch_common::admit_preflight::AdmitRecommendation;
 
     pf.proof_policy = crate::hook::local_fallback_forbidden(policy, pf.proof_policy, inherited);
-    let reason = if !pf.job_mode && !pf.is_compilation {
+    let unrecognized = !pf.job_mode && !pf.is_compilation;
+    let reason = if unrecognized {
         "non-compilation command".to_owned()
     } else if let Some(policy) = policy {
         policy.reason()
@@ -2776,9 +2781,10 @@ fn apply_admit_policy(
         return pf.base_recommendation;
     };
     if pf.proof_policy {
-        pf.detail = format!(
-            "Would refuse before admission: {reason}; local fallback is forbidden [RCH-E301]"
-        );
+        // The exec receipt has this code only for a command form it refuses.
+        let code = if unrecognized { " [RCH-E301]" } else { "" };
+        pf.detail =
+            format!("Would refuse before admission: {reason}; local fallback is forbidden{code}");
         AdmitRecommendation::Defer
     } else {
         pf.detail = format!("Would run locally: {reason}");
@@ -7294,7 +7300,10 @@ output_flag = "--output"
             assert_eq!(effective, verdict, "{gate:?}");
             assert_eq!(pf.base_recommendation, Offload);
             assert!(pf.is_compilation);
-            assert_eq!(pf.detail.contains("E301"), verdict == Defer);
+            // The command is a build. Its form is not why it is refused, and
+            // the exec receipt of a policy refusal has no such code either.
+            assert_eq!(pf.detail.contains("Would refuse"), verdict == Defer);
+            assert!(!pf.detail.contains("E301"), "{}", pf.detail);
             assert_eq!(
                 pf.proof_policy,
                 verdict == Defer || (gate.is_none() && inherited)
@@ -7306,6 +7315,13 @@ output_flag = "--output"
             assert_eq!(effective, if strict { Defer } else { Local });
             assert_eq!(pf.base_recommendation, Offload);
             assert!(pf.detail.contains("outside root"));
+            assert!(!pf.detail.contains("E301"), "{}", pf.detail);
+        }
+        // A command that is no build is refused for its form, whatever the policy.
+        for gate in [None, Some(Disabled), Some(ForceLocal)] {
+            let mut pf = preflight("printf ordinary", true);
+            assert_eq!(apply_admit_policy(&mut pf, gate, false, None), Defer);
+            assert!(pf.detail.contains("[RCH-E301]"), "{gate:?}: {}", pf.detail);
         }
     }
 
