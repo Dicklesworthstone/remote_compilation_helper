@@ -217,8 +217,9 @@ impl TelemetryStorage {
         // SQLite AVG uses floating point and SUM can overflow an INTEGER even
         // when every individual duration and the final mean fit that type.
         let mut stats = TestRunStatsAccumulator::default();
-        let mut stmt =
-            conn.prepare_cached("SELECT kind, exit_code, duration_ms, reason FROM test_runs")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT kind, exit_code, duration_ms, reason, rch_code FROM test_runs",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let kind = row.get_ref(0)?.as_str()?;
@@ -228,7 +229,8 @@ impl TelemetryStorage {
                 .context("Stored test run duration must not be negative")?;
             // NULL (v1), malformed and future labels all have unknown causes.
             let reason = row.get_ref(3)?.as_str().ok();
-            stats.record_outcome(kind, exit_code, duration_ms, reason);
+            let code = row.get_ref(4)?.as_str().ok();
+            stats.record_outcome(kind, exit_code, duration_ms, reason, code);
         }
 
         let mut stats = stats.finish();
@@ -630,6 +632,8 @@ mod tests {
             let stats = reopened.test_run_stats().unwrap();
             assert_eq!(stats.failures_by_reason["unknown"], 1);
             assert_eq!(stats.failures_by_reason["worker_refused"], 1);
+            assert_eq!(stats.worker_refusals_by_code["RCH-E330"], 1);
+            assert_eq!(stats.worker_refusals_by_code.len(), 1);
             assert_eq!(
                 (stats.total_runs, stats.failed_runs, stats.avg_duration_ms),
                 (2, 2, 34)
@@ -1059,6 +1063,33 @@ mod tests {
         assert_eq!(stats.failed_runs, 0);
         assert_eq!(stats.avg_duration_ms, 0);
         assert!(stats.runs_by_kind.is_empty());
+    }
+
+    #[test]
+    fn test_run_refusal_codes_tolerate_malformed_storage() {
+        let storage = TelemetryStorage::new_in_memory().expect("storage");
+        storage
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO test_runs (
+                    project_id, worker_id, command, kind, exit_code, duration_ms, completed_at,
+                    reason, rch_code
+                 ) VALUES
+                    ('p','w','cargo test','cargo_test',120,5,1,'worker_refused','RCH-E330'),
+                    ('p','w','cargo test','cargo_test',120,5,2,'worker_refused',NULL),
+                    ('p','w','cargo test','cargo_test',120,5,3,'worker_refused',X'FF'),
+                    ('p','w','cargo test','cargo_test',0,5,4,'worker_refused','RCH-E330'),
+                    ('p','w','cargo test','cargo_test',1,5,5,NULL,'RCH-E330');",
+            )
+            .unwrap();
+        let stats = storage.test_run_stats().unwrap();
+        assert_eq!((stats.total_runs, stats.failed_runs), (5, 4));
+        assert_eq!(stats.failures_by_reason["worker_refused"], 3);
+        assert_eq!(stats.failures_by_reason["unknown"], 1);
+        assert_eq!(stats.worker_refusals_by_code["RCH-E330"], 1);
+        assert_eq!(stats.worker_refusals_by_code["unknown"], 2);
     }
 
     #[test]

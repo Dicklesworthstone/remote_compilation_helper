@@ -346,6 +346,28 @@ fn render_full_status_to<W: Write>(
         if !reasons.is_empty() {
             writeln!(out, "    {}", reasons.join(", "))?;
         }
+        // Keep the summary short even with years of stored history. Check
+        // labels again before printing data from a different daemon version.
+        let mut codes = test_stats
+            .worker_refusals_by_code
+            .iter()
+            .filter_map(|(code, &count)| {
+                let label = rch_telemetry::protocol::worker_refusal_label(code);
+                (count > 0 && label == code.as_str()).then_some((label, count))
+            })
+            .collect::<Vec<_>>();
+        codes.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        if !codes.is_empty() {
+            let mut entries = codes
+                .iter()
+                .take(3)
+                .map(|(code, count)| format!("{code} {count}"))
+                .collect::<Vec<_>>();
+            if codes.len() > 3 {
+                entries.push(format!("+{} more", codes.len() - 3));
+            }
+            writeln!(out, "    Worker refusal codes  {}", entries.join(", "))?;
+        }
     }
 
     // Hook status (check locally)
@@ -1596,6 +1618,7 @@ mod tests {
                 avg_duration_ms: 1200,
                 runs_by_kind: std::collections::HashMap::from([("cargo_test".to_string(), 3)]),
                 failures_by_reason: Default::default(),
+                worker_refusals_by_code: Default::default(),
             }),
             saved_time: None,
             remediation: None,
@@ -1625,12 +1648,13 @@ mod tests {
 
         let mut expected = sample_status();
         expected.daemon.version = "configured-socket-test".to_string();
-        expected
-            .test_stats
-            .as_mut()
-            .unwrap()
-            .failures_by_reason
-            .insert("tests_failed".into(), 1);
+        let stats = expected.test_stats.as_mut().unwrap();
+        stats.total_runs = 4;
+        stats.failed_runs = 2;
+        stats.runs_by_kind.insert("cargo_test".into(), 4);
+        stats.failures_by_reason.insert("tests_failed".into(), 1);
+        stats.failures_by_reason.insert("worker_refused".into(), 1);
+        stats.worker_refusals_by_code.insert("RCH-E330".into(), 1);
         let response_body = serde_json::to_string(&expected).expect("serialize status");
         let rejected = format!("HTTP/1.1 503 Unavailable\r\n\r\n{response_body}");
         assert!(parse_daemon_full_status(&rejected).is_err());
@@ -1660,10 +1684,10 @@ mod tests {
 
         server.await.expect("server task");
         assert_eq!(status.daemon.version, "configured-socket-test");
-        assert_eq!(
-            status.test_stats.unwrap().failures_by_reason["tests_failed"],
-            1
-        );
+        let stats = status.test_stats.unwrap();
+        assert_eq!(stats.failures_by_reason["tests_failed"], 1);
+        assert_eq!(stats.failures_by_reason["worker_refused"], 1);
+        assert_eq!(stats.worker_refusals_by_code["RCH-E330"], 1);
     }
 
     #[test]
@@ -1774,9 +1798,47 @@ mod tests {
             assert!(output.contains(&format!("Test commands ({expected})")));
             assert!(output.contains("3 total, 67% command success rate"));
             assert_eq!(output.contains("build failures 1"), has_reasons);
+            assert!(!output.contains("Worker refusal codes"));
             assert!(!output.contains("test failures"));
             assert!(!output.contains("lifetime"));
         }
+    }
+
+    #[test]
+    fn test_render_test_command_refusals_prioritizes_common_codes() {
+        let _guard = test_guard!();
+        let mut status = sample_status();
+        let stats = status.test_stats.as_mut().unwrap();
+        stats.total_runs = 12;
+        stats.failed_runs = 10;
+        stats.runs_by_kind.insert("cargo_test".into(), 12);
+        stats.failures_by_reason.insert("worker_refused".into(), 10);
+        stats.worker_refusals_by_code = [
+            ("RCH_SOURCE_LOCK_UNAVAILABLE".into(), 3),
+            ("RCH-E330".into(), 4),
+            ("unknown".into(), 2),
+            ("RCH-E301".into(), 1),
+            ("unexpected\nmessage".into(), 20),
+        ]
+        .into();
+        let mut buf = Vec::new();
+        render_full_status_to(
+            &mut buf,
+            &status,
+            false,
+            false,
+            None,
+            &[],
+            &crate::status_types::SystemPosture::RemoteReady,
+            &Theme::new(false, true, false),
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.contains("worker refusals 10"));
+        assert!(text.contains(
+            "Worker refusal codes  RCH-E330 4, RCH_SOURCE_LOCK_UNAVAILABLE 3, unknown 2, +1 more"
+        ));
+        assert!(!text.contains("unexpected\nmessage"));
     }
 
     #[test]

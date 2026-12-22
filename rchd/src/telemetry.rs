@@ -1513,16 +1513,23 @@ mod tests {
         // Populate memory before attaching storage to avoid an asynchronous
         // persistence race. An empty database still has a known stored scope.
         store.record_test_run(record.clone());
+        let mut refused = record.clone();
+        refused.exit_code = 120;
+        refused.reason = Some(rch_telemetry::protocol::TestRunReason::WorkerRefused);
+        refused.rch_code = Some("RCH-E330".into());
+        store.record_test_run(refused.clone());
         store.storage = Some(Arc::clone(&storage));
         let empty = store.test_run_stats().await;
         assert_eq!(empty.total_runs, 0);
         assert_eq!(empty.scope, TestRunStatsScope::StoredHistory);
 
         storage.insert_test_run(&record).unwrap();
+        storage.insert_test_run(&refused).unwrap();
         let stored = store.test_run_stats().await;
-        assert_eq!(stored.total_runs, 1);
+        assert_eq!(stored.total_runs, 2);
         assert_eq!(stored.scope, TestRunStatsScope::StoredHistory);
         assert_eq!(stored.failures_by_reason["failed"], 1);
+        assert_eq!(stored.worker_refusals_by_code["RCH-E330"], 1);
 
         // Corrupt an actual row through a separate SQLite connection. The
         // production storage reader rejects its negative duration.
@@ -1532,9 +1539,13 @@ mod tests {
             .unwrap();
         assert!(storage.test_run_stats().is_err());
         let fallback = store.test_run_stats().await;
-        assert_eq!(fallback.total_runs, 1);
-        assert_eq!(fallback.failed_runs, 1);
+        assert_eq!(fallback.total_runs, 2);
+        assert_eq!(fallback.failed_runs, 2);
         assert_eq!(fallback.failures_by_reason, stored.failures_by_reason);
+        assert_eq!(
+            fallback.worker_refusals_by_code,
+            stored.worker_refusals_by_code
+        );
         assert_eq!(fallback.avg_duration_ms, 5);
         assert_eq!(
             fallback.scope,

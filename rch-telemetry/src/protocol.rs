@@ -278,6 +278,42 @@ pub struct TestRunStats {
     /// rows without trustworthy phase evidence contribute to "unknown".
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub failures_by_reason: BTreeMap<String, u64>,
+    /// Subtotals of worker_refused only. Older daemons omit this map.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub worker_refusals_by_code: BTreeMap<String, u64>,
+}
+
+/// Bound the set of status labels, even for hand-written database rows or
+/// diagnostics containing arbitrary source names. Preserve the original
+/// code on the individual record for newer readers.
+pub fn worker_refusal_label(code: &str) -> &str {
+    if code
+        .strip_prefix("RCH-E3")
+        .is_some_and(|suffix| suffix.len() == 2 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return code;
+    }
+    match code {
+        "RCH_SOURCE_ACTIVITY_LIVENESS_UNAVAILABLE"
+        | "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE"
+        | "RCH_SOURCE_CLAIM_LINK_FAILED"
+        | "RCH_SOURCE_CLAIM_ROOTS_UNAVAILABLE"
+        | "RCH_SOURCE_CLAIM_WRITE_FAILED"
+        | "RCH_SOURCE_CONTENT_ERROR"
+        | "RCH_SOURCE_FRESHNESS_UNAVAILABLE"
+        | "RCH_SOURCE_LOCK_LIVENESS_UNAVAILABLE"
+        | "RCH_SOURCE_LOCK_PROTOCOL_ERROR"
+        | "RCH_SOURCE_LOCK_UNAVAILABLE"
+        | "RCH_SOURCE_NAMESPACE_INVALID"
+        | "RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY"
+        | "RCH_SOURCE_NAMESPACE_METADATA_LOCK_INVALID"
+        | "RCH_SOURCE_NAMESPACE_OBSERVER_UNAVAILABLE"
+        | "RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED"
+        | "RCH_SOURCE_REGISTRY_PRESSURE"
+        | "RCH_SOURCE_RETENTION_REFUSED"
+        | "RCH_SOURCE_SETTLEMENT_LOCK_BUSY" => code,
+        _ => "unknown",
+    }
 }
 
 /// Exact working state kept separately from the serialized statistics snapshot.
@@ -295,6 +331,7 @@ impl TestRunStatsAccumulator {
             record.exit_code,
             record.duration_ms,
             record.reason.map(TestRunReason::as_str),
+            record.rch_code.as_deref(),
         );
     }
 
@@ -304,6 +341,7 @@ impl TestRunStatsAccumulator {
         exit_code: i32,
         duration_ms: u64,
         reason: Option<&str>,
+        rch_code: Option<&str>,
     ) {
         self.stats.total_runs += 1;
         self.total_duration_ms += u128::from(duration_ms);
@@ -315,14 +353,22 @@ impl TestRunStatsAccumulator {
             let label = reason
                 .filter(|s| TestRunReason::FAILURES.iter().any(|r| r.as_str() == *s))
                 .unwrap_or("unknown");
-            let counts = &mut self.stats.failures_by_reason;
-            if let Some(count) = counts.get_mut(label) {
-                *count += 1;
-            } else {
-                counts.insert(label.to_owned(), 1);
+            Self::increment(&mut self.stats.failures_by_reason, label);
+            if label == TestRunReason::WorkerRefused.as_str() {
+                let code = worker_refusal_label(rch_code.unwrap_or_default());
+                Self::increment(&mut self.stats.worker_refusals_by_code, code);
             }
         }
         *self.stats.runs_by_kind.entry(kind.to_string()).or_insert(0) += 1;
+    }
+
+    // Allocate each label only once during the full history scan.
+    fn increment(counts: &mut BTreeMap<String, u64>, label: &str) {
+        if let Some(count) = counts.get_mut(label) {
+            *count += 1;
+        } else {
+            counts.insert(label.to_owned(), 1);
+        }
     }
 
     /// Produce a snapshot, rounding the exact mean to the nearest millisecond.
@@ -957,7 +1003,7 @@ mod tests {
         ] {
             let mut accumulator = TestRunStatsAccumulator::default();
             for duration in &durations {
-                accumulator.record_outcome("cargo_test", 0, *duration, None);
+                accumulator.record_outcome("cargo_test", 0, *duration, None, None);
             }
             assert_eq!(
                 accumulator.finish().avg_duration_ms,
@@ -971,22 +1017,61 @@ mod tests {
     fn test_run_stats_account_for_every_nonzero_exit_without_guessing() {
         let mut stats = TestRunStatsAccumulator::default();
         for reason in TestRunReason::FAILURES {
-            stats.record_outcome("go_test", 1, 1, Some(reason.as_str()));
+            stats.record_outcome("go_test", 1, 1, Some(reason.as_str()), None);
         }
         for reason in [None, Some("passed"), Some("arbitrary diagnostic")] {
-            stats.record_outcome("cargo_test", 101, 2, reason);
+            stats.record_outcome("cargo_test", 101, 2, reason, None);
         }
-        stats.record_outcome("bun_test", 0, 3, Some("tests_failed"));
+        stats.record_outcome("bun_test", 0, 3, Some("tests_failed"), None);
         let snapshot = stats.finish();
         assert_eq!((snapshot.passed_runs, snapshot.failed_runs), (1, 9));
         assert_eq!(snapshot.failures_by_reason.values().sum::<u64>(), 9);
         assert_eq!(snapshot.failures_by_reason["unknown"], 3);
         assert_eq!(snapshot.failures_by_reason["tests_failed"], 1);
         assert_eq!(snapshot.failures_by_reason["failed"], 1);
+        assert_eq!(snapshot.worker_refusals_by_code["unknown"], 1);
         let json = serde_json::to_string(&snapshot).unwrap();
         assert!(!json.contains("arbitrary diagnostic"));
         let parsed: TestRunStats = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.failures_by_reason, snapshot.failures_by_reason);
+        assert_eq!(
+            parsed.worker_refusals_by_code,
+            snapshot.worker_refusals_by_code
+        );
+    }
+
+    #[test]
+    fn test_run_refusal_codes_are_bounded_subtotals_of_worker_refusals() {
+        let mut stats = TestRunStatsAccumulator::default();
+        for code in [
+            Some("RCH-E330"),
+            Some("RCH-E330"),
+            Some("RCH_SOURCE_LOCK_UNAVAILABLE"),
+            None,
+            Some("RCH-E330: private diagnostic"),
+            Some("RCH-E3x1"),
+            Some("RCH_SOURCE_PRIVATE_PATH_FAILED"),
+        ] {
+            stats.record_outcome("cargo_test", 120, 42, Some("worker_refused"), code);
+        }
+        for (exit, reason) in [
+            (0, Some("worker_refused")),
+            (101, Some("tests_failed")),
+            (1, None),
+        ] {
+            stats.record_outcome("cargo_test", exit, 42, reason, Some("RCH-E330"));
+        }
+        let stats = stats.finish();
+        assert_eq!((stats.total_runs, stats.failed_runs), (10, 9));
+        assert_eq!(stats.failures_by_reason["worker_refused"], 7);
+        assert_eq!(
+            stats.worker_refusals_by_code,
+            BTreeMap::from([
+                ("RCH-E330".into(), 2),
+                ("RCH_SOURCE_LOCK_UNAVAILABLE".into(), 1),
+                ("unknown".into(), 4),
+            ])
+        );
     }
 
     #[test]
@@ -1002,7 +1087,9 @@ mod tests {
         stats.runs_by_kind.insert("cargo_nextest".to_string(), 2);
 
         let json = serde_json::to_string(&stats).unwrap();
+        assert!(!json.contains("worker_refusals_by_code"));
         let parsed: TestRunStats = serde_json::from_str(&json).unwrap();
+        assert!(parsed.worker_refusals_by_code.is_empty());
 
         assert_eq!(parsed.total_runs, 10);
         assert_eq!(parsed.passed_runs, 7);

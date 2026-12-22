@@ -818,7 +818,19 @@ Check `scope` for the reporting window. When failures are present, new daemons
 group nonzero exits in `failures_by_reason` using evidence from the worker or
 test harness. The counts sum to `failed_runs`. A generic failure is `failed`,
 while a row with missing or inconsistent evidence is `unknown`. Older daemons
-omit the breakdown. RCH reports the confirmed command exit before collecting
+omit the breakdown.
+
+For test commands that returned a worker refusal, `worker_refusals_by_code`
+breaks down the `worker_refused` count by RCH code. Missing or unrecognized
+codes count as `unknown`. Older daemons and reports without worker refusals
+omit this field. `rch status` shows up to three of the most common codes.
+To see all counts, run
+
+```bash
+rch status --json | jq '.data.daemon.test_stats.worker_refusals_by_code'
+```
+
+RCH reports the confirmed command exit before collecting
 artifacts. A successful test command can therefore have a passing row even
 when `rch exec` later exits 102 because delivery failed. A telemetry error
 produces a warning and leaves the command result intact. Admission refusals
