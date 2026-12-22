@@ -900,7 +900,15 @@ fn inspect_operation_object(
         &object_key,
         |row| {
             let key = text(row, 0, "object child key")?;
-            if !operation_digest(&key, crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN) {
+            // A published manifest also links the root of its output map,
+            // an object that is stored under a domain of its own.
+            if ![
+                crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN,
+                rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT,
+            ]
+            .iter()
+            .any(|domain| operation_digest(&key, domain))
+            {
                 return Err(invalid("linked child key is not a canonical object digest"));
             }
             Ok(key)
@@ -1873,8 +1881,17 @@ mod tests {
         store
             .record_object_location(&artifact, 17, "blobs/artifact", Some(1), "raw-v1", true)
             .unwrap();
+        // Every live publication links these two kinds of children.
+        let bundle_root = rabs_key::typed_digest::compute(
+            rabs_key::logical_output_map::DOMAIN_ARTIFACT_BUNDLE_ROOT,
+            b"output map",
+        );
         store
-            .add_object_edges(&manifest, std::slice::from_ref(&artifact), "result-output")
+            .add_object_edges(
+                &manifest,
+                &[artifact.clone(), bundle_root.clone()],
+                "result-output",
+            )
             .unwrap();
         let operation_id = "coord:0001:0002:19";
         let admitted = OperationEventRecord::new(operation_id, OperationPhase::Admitted);
@@ -1922,10 +1939,13 @@ mod tests {
         assert_eq!(object.locations.total, 1);
         assert_eq!(object.locations.items[0].store_path, "blobs/manifest");
         assert!(object.locations.items[0].durable);
-        assert_eq!(object.children.total, 1);
+        assert_eq!(object.children.total, 2);
         assert_eq!(
             object.children.items,
-            vec![crate::metadata_store::digest_key(&artifact)]
+            vec![
+                crate::metadata_store::digest_key(&bundle_root),
+                crate::metadata_store::digest_key(&artifact)
+            ]
         );
         assert_eq!(before, std::fs::read(&path).unwrap());
 
