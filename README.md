@@ -859,6 +859,10 @@ cannot measure how the scheduler distributes work across the fleet. Use
 `pinned only` (`pinned_only` in worker status JSON). In `rch queue --json`,
 `workers_pinned_only` counts the reserved workers included in
 `workers_blocked`. Their idle slots are unavailable for automatic placement.
+An entirely reserved fleet shows `local_only` in `rch status`. To check a
+specific command, run `RCH_WORKER=<id> rch diagnose --dry-run "cargo test"`.
+A successful preview for that single worker can show `remote_ready` even
+when the automatic pool has no slots.
 The restriction survives daemon restarts. Run `rch workers enable <id>`
 to restore automatic placement. Clear all pinned-only drains before
 downgrading the daemon. While any are active the administrative state uses

@@ -714,7 +714,7 @@ export function postureFromDaemonStatus(full, now = Date.now()) {
     ));
   }
   if (total === 0 || !available) {
-    return ["local_only", "No admissible remote workers available; builds cannot run remotely"];
+    return ["local_only", "No workers available for automatic remote placement"];
   }
   if (healthy < total || critical > 0) {
     return ["degraded", "Some workers unavailable or pressure-blocked, partial remote capability"];

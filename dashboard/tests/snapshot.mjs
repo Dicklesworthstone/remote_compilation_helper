@@ -1096,6 +1096,15 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     chk(`legacy capacity honors ${label}`, postureFromDaemonStatus(full)[0] === expected);
   }
 
+  const [reservedPosture, reservedDescription] = postureFromDaemonStatus(
+    status({ workers_healthy: 0, slots_available: 0 }, [w("pinned_only")]),
+  );
+  chk(
+    "a reserved pool has no automatic capacity but can still accept a pin",
+    reservedPosture === "local_only" &&
+      reservedDescription === "No workers available for automatic remote placement",
+  );
+
   // Hints from issues.
   const hints = hintsFromIssues([
     {
