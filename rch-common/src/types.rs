@@ -1936,6 +1936,33 @@ impl WorkerCapabilities {
         self.load_per_core().map(|lpc| lpc > max_load_per_core)
     }
 
+    /// Bind a worker reply to the staging root requested by the dispatcher.
+    /// An older worker can omit the sample. Keep the requested root in that
+    /// case so capacity and hold reviews cannot fall back to the project disk.
+    pub fn bind_staging_disk(&mut self, requested: Option<&str>) {
+        let Some(root) = requested else {
+            self.staging_disk = None;
+            self.disk_mounts_v1.staging = None;
+            return;
+        };
+        let root = validate_worker_remote_base(root, None).unwrap_or_else(|_| root.to_owned());
+        if self
+            .staging_disk
+            .as_ref()
+            .is_some_and(|probe| probe.root == root)
+        {
+            return;
+        }
+        self.disk_mounts_v1.staging = None;
+        self.probe_warnings.push(format!(
+            "staging disk probe did not acknowledge configured root {root}"
+        ));
+        self.staging_disk = Some(StagingDiskProbe {
+            root,
+            ..Default::default()
+        });
+    }
+
     /// `(free_gb, total_gb)` of the filesystem that holds build trees.
     ///
     /// Capacity questions (how many builds fit, is the free-space floor met)

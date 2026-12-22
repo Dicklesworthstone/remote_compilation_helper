@@ -3426,7 +3426,10 @@ Worker capacity is capped at the configured `total_slots` and reduced to
 `floor((free_disk_gb - min_free_gb) / disk_gb_per_slot)` as disk fills, with a
 minimum of zero. Unknown disk telemetry keeps the configured ceiling. Existing
 builds retain their reservations when capacity drops; new work waits for space.
-`rch workers list` reports the effective total when the daemon is reachable.
+`rch workers list` reports the effective total, including zero, when the
+daemon reports the same worker ID, host and SSH user. Without a match, it
+shows the configured slot ceiling and omits live readings and SpeedScores.
+This keeps a replacement worker from inheriting the old endpoint's status.
 Change the budget with `rch config set selection.disk_gb_per_slot 10` and restart
 the daemon to apply it.
 
@@ -3545,6 +3548,12 @@ checks write and search access without creating directories. If the base is
 missing, the worker checks its nearest existing parent. An inaccessible base
 leaves staging capacity unknown and blocks admission. Check the mount and
 permissions as the worker's SSH user.
+
+`rch workers probe <id>` requests the same staging measurement as the daemon.
+For a disabled worker, `rch workers probe <id> --verify-disabled disk --min-free-gib 16`
+checks that the staging volume also has at least 16 GiB free. A missing, invalid
+or wrong-path reading leaves the review inconclusive unless another filesystem
+already falls below the requested minimum. The probe never enables the worker.
 
 Selection, source preflight, and durable admission use the same resolved root.
 A live reload affects new admissions; a running or recoverable job keeps its

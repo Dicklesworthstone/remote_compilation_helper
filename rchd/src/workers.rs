@@ -2656,32 +2656,7 @@ impl WorkerState {
             {
                 return false;
             }
-            let expected_root = Self::unmeasured_capabilities(&config)
-                .staging_disk
-                .map(|probe| probe.root);
-            match expected_root.as_deref() {
-                Some(root)
-                    if capabilities
-                        .staging_disk
-                        .as_ref()
-                        .map(|probe| probe.root.as_str())
-                        != Some(root) =>
-                {
-                    capabilities.disk_mounts_v1.staging = None;
-                    capabilities.staging_disk = Some(rch_common::types::StagingDiskProbe {
-                        root: root.to_owned(),
-                        ..Default::default()
-                    });
-                    capabilities.probe_warnings.push(format!(
-                        "staging disk probe did not acknowledge configured root {root}"
-                    ));
-                }
-                None => {
-                    capabilities.staging_disk = None;
-                    capabilities.disk_mounts_v1.staging = None;
-                }
-                _ => {}
-            }
+            capabilities.bind_staging_disk(config.remote_base.as_deref());
             let pressure_config = DiskPressurePolicyConfig::configured();
             let next_pressure = refresh_pressure_policy(&capabilities, &pressure, &pressure_config);
             let generation = context.generation.wrapping_add(1);
