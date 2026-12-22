@@ -3632,6 +3632,24 @@ mod tests {
             .expect("spawn native tool")
     }
 
+    /// Run the program a link just wrote. A child that another test forks at
+    /// that moment holds the program's write descriptor until it execs, and
+    /// starting the program then fails with "Text file busy". Retry only that.
+    fn run_linked_app(worktree: &Path) -> std::process::Output {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match Command::new(worktree.join("app")).output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                output => return output.expect("run the linked program"),
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn prepare_control_link(
         worktree: &Path,
@@ -6372,7 +6390,7 @@ mod tests {
         assert_eq!(stderr4, stock_out.stderr);
 
         // Run the CAS-materialized ELF executable directly to verify mode + execution!
-        let run_app = Command::new(wt4.path().join("app")).output().unwrap();
+        let run_app = run_linked_app(wt4.path());
         assert!(run_app.status.success());
         assert_eq!(String::from_utf8_lossy(&run_app.stdout).trim(), "ans=42");
 
@@ -6421,7 +6439,7 @@ mod tests {
 
         let (d_hdr, _, _, _) = execute_or_serve_link(&lane, wt_hdr.path(), &link_argv);
         assert_eq!(d_hdr, "execute", "transitive header edit must miss cache");
-        let run_hdr = Command::new(wt_hdr.path().join("app")).output().unwrap();
+        let run_hdr = run_linked_app(wt_hdr.path());
         assert_eq!(String::from_utf8_lossy(&run_hdr.stdout).trim(), "ans=52");
 
         // 3. Macro `-D` define edit (MACRO_OFFSET 2 -> 9) -> immediate cache MISS!
@@ -6429,7 +6447,7 @@ mod tests {
         build_sys_c_worktree(wt_macro.path(), 40, 9, "script-v1", "", None);
         let (d_macro, _, _, _) = execute_or_serve_link(&lane, wt_macro.path(), &link_argv);
         assert_eq!(d_macro, "execute", "macro define edit must miss cache");
-        let run_macro = Command::new(wt_macro.path().join("app")).output().unwrap();
+        let run_macro = run_linked_app(wt_macro.path());
         assert_eq!(String::from_utf8_lossy(&run_macro.stdout).trim(), "ans=49");
 
         // 4. Linker script (`extra.ld`) edit -> immediate cache MISS!
@@ -6454,7 +6472,7 @@ mod tests {
             d_shadow, "execute",
             "shadowing library in earlier -L dir must invalidate negative dep"
         );
-        let run_shadow = Command::new(wt_shadow.path().join("app")).output().unwrap();
+        let run_shadow = run_linked_app(wt_shadow.path());
         assert_eq!(
             String::from_utf8_lossy(&run_shadow.stdout).trim(),
             "ans=999"
@@ -7052,7 +7070,7 @@ mod tests {
             "incremental rebuild with pre-existing -o app must earn verified CAS hit"
         );
         assert_ne!(bytes, b"stale-previous-binary");
-        let run = Command::new(wt_inc.path().join("app")).output().unwrap();
+        let run = run_linked_app(wt_inc.path());
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ans=42");
     }
@@ -7173,7 +7191,7 @@ mod tests {
             output_sha256, stock_sha256,
             "cached binary must match stock linker byte-for-byte"
         );
-        let run = Command::new(wt_hit.path().join("app")).output().unwrap();
+        let run = run_linked_app(wt_hit.path());
         assert!(run.status.success());
         assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "sd=77");
 
