@@ -876,7 +876,9 @@ pub struct BuildHistory {
     /// When each active build's heartbeat was last submitted for persistence.
     heartbeat_persisted: Mutex<HashMap<u64, Instant>>,
     /// Learned per-project build-disk growth (bd-wv746). Advisory only.
-    footprints: Mutex<FootprintBook>,
+    /// Every queued build looks its budget up for every worker once a second,
+    /// so lookups share the lock (bd-27vpy).
+    footprints: RwLock<FootprintBook>,
     /// A duplicate release may resume a fault, but never race the first
     /// completion's slot release or its quarantine acknowledgment.
     release_lock: tokio::sync::Mutex<()>,
@@ -923,7 +925,7 @@ impl BuildHistory {
             terminal: RwLock::new(HashMap::new()),
             cancelled_wrappers: RwLock::new(HashSet::new()),
             heartbeat_persisted: Mutex::new(HashMap::new()),
-            footprints: Mutex::new(FootprintBook::default()),
+            footprints: RwLock::new(FootprintBook::default()),
             release_lock: tokio::sync::Mutex::new(()),
             journal: OwnershipJournal::default(),
             #[cfg(test)]
@@ -1510,7 +1512,7 @@ impl BuildHistory {
         }
 
         let now = Utc::now().timestamp();
-        let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
+        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
         active_rows
             .into_iter()
             .filter_map(
@@ -1556,7 +1558,7 @@ impl BuildHistory {
     /// it is funded like any partial observation, from its family as well.
     pub(crate) fn learned_footprint_gib(&self, project_id: &str, command: &str) -> Option<f64> {
         let now = Utc::now().timestamp();
-        let book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
+        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
         Self::learned_footprint_from_book(&book, project_id, command, now)
     }
 
@@ -1646,7 +1648,7 @@ impl BuildHistory {
         let (observed_unix, records, learned_gib) = {
             let book = self
                 .footprints
-                .lock()
+                .read()
                 .unwrap_or_else(|error| error.into_inner());
             let now = Utc::now().timestamp();
             (
@@ -1683,7 +1685,7 @@ impl BuildHistory {
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         let mut book = self
             .footprints
-            .lock()
+            .write()
             .unwrap_or_else(|error| error.into_inner());
         let mut candidate = book.clone();
         let mut reset = candidate.forget_selection(project, command);
@@ -1707,13 +1709,11 @@ impl BuildHistory {
         command: &str,
         endpoint: &WorkerEndpointIdentity,
     ) -> Option<(f64, [Option<rch_common::BuildDiskPool>; 8])> {
+        let key = warm_footprint_key(project_id, command, endpoint);
         self.footprints
-            .lock()
+            .read()
             .unwrap_or_else(|error| error.into_inner())
-            .warm_estimate(
-                &warm_footprint_key(project_id, command, endpoint),
-                Utc::now().timestamp(),
-            )
+            .warm_estimate(&key, Utc::now().timestamp())
     }
 
     /// Footprint learning ignores builds whose remote command never started
@@ -1783,7 +1783,7 @@ impl BuildHistory {
             return;
         }
         let now = Utc::now().timestamp();
-        let mut book = self.footprints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = self.footprints.write().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
         let observation = disk_observation.filter(|observation| {
             !cancelled
@@ -3878,7 +3878,7 @@ impl BuildHistory {
             terminal: RwLock::new(terminal),
             cancelled_wrappers: RwLock::new(cancelled_wrappers),
             heartbeat_persisted: Mutex::new(HashMap::new()),
-            footprints: Mutex::new(FootprintBook::load(&footprint_path(path))),
+            footprints: RwLock::new(FootprintBook::load(&footprint_path(path))),
             release_lock: tokio::sync::Mutex::new(()),
             journal: OwnershipJournal::default(),
             #[cfg(test)]
@@ -6053,7 +6053,7 @@ mod tests {
 
         // A small warmed exact observation does not prove that a wide job
         // fits cold, so the applicable historical wide bound must survive.
-        history.footprints.lock().unwrap().record(
+        history.footprints.write().unwrap().record(
             &footprint_key(project, wide.command.as_deref().unwrap()),
             2.0,
             now,
@@ -6063,7 +6063,7 @@ mod tests {
 
         // Exact successful cold evidence still overrides broad family data;
         // migration must not introduce starvation for an already known job.
-        history.footprints.lock().unwrap().record(
+        history.footprints.write().unwrap().record(
             &footprint_key(project, wide.command.as_deref().unwrap()),
             2.0,
             now,
@@ -6131,7 +6131,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(20));
         let now = Utc::now().timestamp();
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             for growth in [5.2, 14.0, 57.0, 20.3] {
                 book.record(&family, growth, now - 3600, false);
             }
@@ -6215,7 +6215,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(20));
         let now = Utc::now().timestamp();
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             book.record(&family, 57.0, now - 3600, false);
             for growth in [3.2, 15.0] {
                 book.record(&footprint_key(project, &measured), growth, now - 600, false);
@@ -6276,7 +6276,7 @@ mod tests {
         let history = Arc::new(BuildHistory::new(20));
         let now = Utc::now().timestamp();
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             let family = family_footprint_key(project, &row(early, "cargo_test_13"));
             book.record(&family, 57.0, now - 7200, false);
             for name in ["cargo_test_13", "cargo_test_15"] {
@@ -6499,7 +6499,7 @@ mod tests {
         assert_eq!(
             history
                 .footprints
-                .lock()
+                .read()
                 .unwrap()
                 .estimate_gib(&family, now),
             Some(2.0)
@@ -6584,7 +6584,7 @@ mod tests {
         assert_eq!(
             history
                 .footprints
-                .lock()
+                .read()
                 .unwrap()
                 .estimate_gib(&family, Utc::now().timestamp()),
             Some(42.0)
@@ -6911,7 +6911,7 @@ mod tests {
         assert_eq!(
             history
                 .footprints
-                .lock()
+                .read()
                 .unwrap()
                 .estimate_gib(&family, Utc::now().timestamp()),
             Some(2.0),
@@ -6944,7 +6944,7 @@ mod tests {
             assert_eq!(
                 history
                     .footprints
-                    .lock()
+                    .read()
                     .unwrap()
                     .estimate_gib(&family, Utc::now().timestamp()),
                 Some(2.0),
@@ -7174,7 +7174,7 @@ mod tests {
             "a failed invocation teaches its observed allocation, not retained pool totals"
         );
         assert!(
-            !history.footprints.lock().unwrap().has_complete_observation(
+            !history.footprints.read().unwrap().has_complete_observation(
                 &footprint_key("failed-growth", request.command.as_deref().unwrap()),
                 Utc::now().timestamp(),
             ),
@@ -7917,6 +7917,64 @@ mod tests {
         );
     }
 
+    /// Every queued build looks its budget up for every worker once a second.
+    /// A lookup in progress must not hold up the others (bd-27vpy).
+    #[tokio::test]
+    async fn disk_budget_lookups_do_not_wait_for_each_other() {
+        let history = Arc::new(BuildHistory::new(10));
+        let command = "cargo test --test busy";
+        let endpoint = warm_test_endpoint().await;
+        let identity = WorkerEndpointIdentity::from_config(&endpoint.config);
+        let request = warm_test_request("engine", command);
+        let budget = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        )
+        .build_disk_budget_for_endpoint(&request, &endpoint)
+        .unwrap();
+        let active =
+            warm_test_admit(&history, &endpoint, &request, budget, "running", 220.0).unwrap();
+        let now = Utc::now().timestamp();
+        {
+            let mut book = history.footprints.write().unwrap();
+            book.record(&footprint_key("engine", command), 40.0, now, true);
+            let key = warm_footprint_key("engine", command, &identity);
+            let observation = warm_test_observation(1, 40);
+            book.record_pool(&key, &observation, now, true);
+            book.record_pool(&key, &observation, now, true);
+        }
+
+        let in_progress = history.footprints.read().unwrap();
+        let (sender, answers) = mpsc::channel();
+        let other = Arc::clone(&history);
+        let worker = active.worker_id.clone();
+        std::thread::spawn(move || {
+            let cold = other.learned_footprint_gib("engine", command);
+            let _ = sender.send(("cold budget", cold == Some(40.0)));
+            let warm = other.learned_warm_footprint("engine", command, &identity);
+            let _ = sender.send(("warm budget", warm.is_some()));
+            let report = other.footprint_snapshot("engine", Some(command));
+            let _ = sender.send(("footprint report", report.learned_gib == Some(40.0)));
+            let reserved = other.active_disk_reservations_for_worker(&worker);
+            let _ = sender.send(("active reservations", reserved.len() == 1));
+        });
+        for expected in [
+            "cold budget",
+            "warm budget",
+            "footprint report",
+            "active reservations",
+        ] {
+            let answer = answers.recv_timeout(Duration::from_secs(10));
+            assert_eq!(
+                answer,
+                Ok((expected, true)),
+                "{expected} waited or was wrong"
+            );
+        }
+        drop(in_progress);
+    }
+
     #[tokio::test]
     async fn footprint_forget_persists_scoped_reset_without_releasing_live_reservations() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
@@ -7926,7 +7984,7 @@ mod tests {
         let command = "cargo test --test stale";
         let now = Utc::now().timestamp();
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             book.record(&footprint_key("engine", command), 81.0, now, false);
             book.record(&family_footprint_key("engine", command), 17.6, now, false);
             book.record(
@@ -7982,7 +8040,7 @@ mod tests {
         let ownership_path = path.with_extension("ownership.json");
         let ownership = std::fs::read(&ownership_path).unwrap();
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             let key = warm_footprint_key(
                 "engine",
                 command,
@@ -8091,7 +8149,7 @@ mod tests {
         let book_path = footprint_path(&path);
         let history = BuildHistory::new(10).with_persistence(path);
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             book.record(
                 &footprint_key("engine", "cargo test"),
                 81.0,
@@ -8134,7 +8192,7 @@ mod tests {
             b"unreadable retained evidence"
         );
         let memory = BuildHistory::new(10);
-        memory.footprints.lock().unwrap().record(
+        memory.footprints.write().unwrap().record(
             &footprint_key("engine", "cargo test"),
             81.0,
             Utc::now().timestamp(),
@@ -8161,7 +8219,7 @@ mod tests {
         let now = Utc::now().timestamp();
         let old = legacy_scoped_family_footprint_keys("engine", "cargo test");
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             // Raw whitespace could misclassify a quoted workspace flag as
             // narrow. Its genuine attributed high-water must survive for wide
             // work, while unrelated narrow commands return to their prior.
@@ -8208,7 +8266,7 @@ mod tests {
             102 * GIB
         );
         {
-            let mut book = history.footprints.lock().unwrap();
+            let mut book = history.footprints.write().unwrap();
             book.record(&old[1], 96.0, now, false);
             book.record(
                 &footprint_key("engine", wide.command.as_deref().unwrap()),
@@ -8234,7 +8292,7 @@ mod tests {
             restored.learned_footprint_gib("engine", wide.command.as_deref().unwrap()),
             Some(96.0)
         );
-        let book = restored.footprints.lock().unwrap();
+        let book = restored.footprints.read().unwrap();
         assert_eq!(book.estimate_gib(&old[0], now), Some(81.0));
         assert_eq!(book.estimate_gib(&old[1], now), Some(96.0));
     }
@@ -8449,7 +8507,7 @@ mod tests {
                 "{project} must fall back to the cold prior"
             );
             assert_eq!(
-                history.footprints.lock().unwrap().estimate_gib(
+                history.footprints.write().unwrap().estimate_gib(
                     &family_footprint_key(project, "cargo test"),
                     Utc::now().timestamp()
                 ),
@@ -8530,7 +8588,7 @@ mod tests {
         assert_eq!(
             history
                 .footprints
-                .lock()
+                .read()
                 .unwrap()
                 .estimate_gib(&small_exact, Utc::now().timestamp()),
             Some(2.0)
@@ -8553,7 +8611,7 @@ mod tests {
         measured(&zero, 0, 0);
         assert_eq!(history.learned_footprint_gib("zero", "cargo test"), None);
 
-        history.footprints.lock().unwrap().record(
+        history.footprints.write().unwrap().record(
             &legacy_footprint_key("legacy", "cargo test"),
             2.0,
             Utc::now().timestamp(),
