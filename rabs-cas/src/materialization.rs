@@ -1361,7 +1361,7 @@ pub(crate) fn verified_repair_bytes(path: &str, encoding: &str, key: &str) -> bo
 
 /// Verify one recorded location (`raw-v1`, `pack-v1`, or an encoded H030
 /// representation such as `deflate-v1`/`zstd-3`) against its expected digest.
-fn verify_location_matches_object_key(
+pub(crate) fn verify_location_matches_object_key(
     path: &str,
     encoding: &str,
     expected_object_key: &str,
