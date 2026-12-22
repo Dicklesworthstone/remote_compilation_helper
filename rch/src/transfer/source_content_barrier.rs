@@ -63,49 +63,60 @@ fn directory_metadata_only(line: &str) -> bool {
         })
 }
 
+/// Only a completed comparison may supply a delta preview to the exec
+/// receipt. Transport errors and arbitrary stderr stay out of that channel.
+#[derive(Debug, thiserror::Error)]
+#[error("source-content rsync barrier detected {count} remote delta(s): {preview}")]
+pub(crate) struct SourceContentDeltas {
+    count: usize,
+    preview: String,
+}
+
 /// Interpret the bounded, completed rsync capture. No stderr is whitelisted,
 /// including text that resembles SSH's known-host notice: a remote process
 /// can print that same text. Only the SSH client's log level is adjusted.
 /// Per-file type/mode/length/hash proofs and before/after receipt validation
 /// remain separate requirements enforced by the caller's receipt pipeline.
-pub(super) fn verify_output(output: &Output) -> Result<(), String> {
+pub(crate) fn verify_output(output: &Output) -> anyhow::Result<()> {
     if !output.status.success() {
-        return Err(format!(
+        anyhow::bail!(
             "source-content rsync barrier failed (exit {:?}): {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        );
     }
     if !output.stderr.is_empty() {
-        return Err(format!(
+        anyhow::bail!(
             "source-content rsync barrier produced stderr: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        );
     }
     let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|_| "source-content rsync barrier output was not UTF-8".to_owned())?;
+        .map_err(|_| anyhow::anyhow!("source-content rsync barrier output was not UTF-8"))?;
     if !stdout.is_empty() && !stdout.ends_with('\n') {
-        return Err("source-content rsync barrier output ended in an incomplete record".to_owned());
+        anyhow::bail!("source-content rsync barrier output ended in an incomplete record");
     }
     // Only recognized directory metadata can be ignored. Every file change,
     // deletion, creation or unexpected output is a delta, never a no-op proof.
-    let changed = stdout
+    let mut count = 0;
+    let mut preview = Vec::new();
+    for line in stdout
         .split_terminator('\n')
         .filter(|line| !line.is_empty())
         .filter(|line| !directory_metadata_only(line))
-        .collect::<Vec<_>>();
-    if !changed.is_empty() {
-        let preview = changed
-            .iter()
-            .take(8)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        return Err(format!(
-            "source-content rsync barrier detected {} remote delta(s): {}",
-            changed.len(),
-            preview
-        ));
+    {
+        count += 1;
+        if preview.len() < 8 {
+            let record = line.chars().take(256).collect::<String>();
+            preview.push(record.replace(char::is_control, " "));
+        }
+    }
+    if count > 0 {
+        return Err(SourceContentDeltas {
+            count,
+            preview: preview.join(" | "),
+        }
+        .into());
     }
     Ok(())
 }
@@ -232,7 +243,7 @@ mod tests {
         ] {
             let stdout = format!(".d..t......\t./\n{line}");
             let error = verify_output(&output(0, stdout.as_bytes(), b"")).unwrap_err();
-            assert!(error.contains("1 remote delta(s)"), "{error}");
+            assert!(error.to_string().contains("1 remote delta(s)"), "{error}");
         }
     }
 
@@ -275,6 +286,7 @@ mod tests {
             .map(|index| format!(">fc........\tsrc/file-{index}.rs\n"))
             .collect::<String>();
         let error = verify_output(&output(0, stdout.as_bytes(), b"")).unwrap_err();
+        let error = error.to_string();
         assert!(error.contains("20 remote delta(s)"));
         assert!(error.contains("src/file-7.rs"));
         assert!(!error.contains("src/file-8.rs"));

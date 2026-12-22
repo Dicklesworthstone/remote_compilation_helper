@@ -4060,6 +4060,16 @@ overlap those exclusions refuse before upload. Missing selected paths also
 refuse. Commands that leave source changes or outputs outside the owned runtime
 paths therefore cannot produce a successful source-content receipt.
 
+If the worker confirms the exit but the final source check fails,
+`rch --json exec` reports `outcome: "source_receipt_error"` and the command's
+`remote_exit_code`. RCH withholds the source receipt and exits with the
+command's nonzero status, or 1 if the command succeeded. Check `fallback_reason`
+for a count and sample of any rsync differences. In clean-overlay mode,
+even a test log under a checkout-relative `target/` can change the source
+tree. Write test output under the worker's `$CARGO_TARGET_DIR` instead.
+Inspect the original wrapper with `rch jobs show <wrapper-id>` for pending
+delivery or cleanup. Recovery cannot retroactively certify the source tree.
+
 On Linux with target reuse enabled, supported Cargo commands use an owned
 source/target pair. The source layout preserves sibling dependencies, selected
 manifests, and enclosing workspace metadata under a stable

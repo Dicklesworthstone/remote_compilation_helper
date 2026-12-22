@@ -19193,6 +19193,114 @@ fn exhausted_retry_incident_leads_with_every_tried_worker() {
     assert_eq!(super::exhausted_retry_error(&[], None), None);
 }
 
+#[cfg(unix)]
+#[test]
+fn confirmed_source_receipt_failure_keeps_exit_and_withholds_publication() {
+    use std::process::Command;
+
+    let _guard = test_guard!();
+    let dir = create_test_state_dir();
+    let writer = queued_selection_test_lease(dir.path().join("lease.json"));
+    let worker = WorkerId::new("selected");
+    let build = 30162926291650367;
+    writer.admit(build, &worker).unwrap();
+    let before = std::fs::read(&writer.path).unwrap();
+    let local = dir.path().join("original");
+    let remote = dir.path().join("worker");
+    for root in [&local, &remote] {
+        std::fs::create_dir_all(root.join("target/e2e-logs")).unwrap();
+    }
+    let status = Command::new("sh")
+        .current_dir(&remote)
+        .args(["-c", "touch 'target/e2e-logs/test output.log' && exit 101"])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(101));
+    let comparison = Command::new("rsync")
+        .env("LC_ALL", "C")
+        .args([
+            "--dry-run",
+            "--archive",
+            "--no-times",
+            "--delete",
+            "--itemize-changes",
+            "--out-format=%i\t%n",
+        ])
+        .arg(format!("{}/", local.display()))
+        .arg(format!("{}/", remote.display()))
+        .output()
+        .unwrap();
+    let barrier = crate::transfer::source_content_barrier::verify_output(&comparison).unwrap_err();
+    let error = SourceReceiptFailure::after_completion(barrier, status.code().unwrap());
+    let failure = SourceReceiptFailure::confirmed(&error).unwrap();
+    let admission = writer
+        .admission_reference(&writer.wrapper_id(), build, &worker)
+        .unwrap();
+    let receipt = serde_json::to_value(failure.envelope(
+        "cargo test",
+        worker.as_str(),
+        ExecMeasurements::default(),
+        Some(admission),
+    ))
+    .unwrap();
+    assert_eq!(receipt["outcome"], "source_receipt_error");
+    let validator = jsonschema::validator_for(&crate::exec_response_schema()).unwrap();
+    assert!(validator.is_valid(&receipt), "{receipt}");
+    let mut missing_exit = receipt.clone();
+    missing_exit
+        .as_object_mut()
+        .unwrap()
+        .remove("remote_exit_code");
+    assert!(!validator.is_valid(&missing_exit));
+    assert_eq!(receipt["remote_exit_code"], 101);
+    assert_eq!(receipt["admission"]["terminal_acknowledged"], false);
+    assert!(receipt.get("source_content_receipt").is_none());
+    assert!(receipt.get("refusal").is_none());
+    let reason = receipt["fallback_reason"].as_str().unwrap();
+    assert!(reason.contains("No source-content receipt was issued"));
+    assert!(reason.contains("1 remote delta(s)"), "{reason}");
+    assert!(
+        reason.contains("target/e2e-logs/test output.log"),
+        "{reason}"
+    );
+    assert!(reason.contains("$CARGO_TARGET_DIR"));
+    assert_eq!(remote_failure_exit_code(&error), 101);
+    assert!(requires_recovery_before_release(&error));
+    assert!(!is_remote_process_observation_failure(&error));
+    assert_eq!(
+        classify_remote_pipeline_failure(&error),
+        RemotePipelineFailurePolicy::FailClosedNoLocalFallback
+    );
+    assert!(
+        unconfirmed_attempt_incident(&writer, "demo", "execute", Some(&error), false, 1).is_none()
+    );
+    assert_eq!(std::fs::read(&writer.path).unwrap(), before);
+    assert!(remote.join("target/e2e-logs/test output.log").is_file());
+}
+
+#[test]
+fn source_receipt_failure_never_infers_completion_from_diagnostics() {
+    let _guard = test_guard!();
+    let dir = create_test_state_dir();
+    let writer = queued_selection_test_lease(dir.path().join("lease.json"));
+    writer.admit(42, &WorkerId::new("selected")).unwrap();
+    let diagnostic =
+        anyhow::anyhow!("source-content rsync barrier detected 1 remote delta(s): private-marker");
+    let rejected = SourceReceiptFailure::after_completion(diagnostic, 0);
+    let failure = SourceReceiptFailure::confirmed(&rejected).unwrap();
+    assert_eq!(failure.exit_code, 0);
+    assert_eq!(remote_failure_exit_code(&rejected), EXIT_BUILD_ERROR);
+    assert!(!failure.message.contains("private-marker"));
+    let unknown = rejected.context(crate::transfer::RemoteExecutionUnconfirmed);
+    assert!(SourceReceiptFailure::confirmed(&unknown).is_none());
+    assert!(requires_recovery_before_release(&unknown));
+    assert!(is_remote_process_observation_failure(&unknown));
+    let event =
+        unconfirmed_attempt_incident(&writer, "demo", "execute", Some(&unknown), false, 2).unwrap();
+    assert_eq!(event.reason_code, IncidentReasonCode::QueueAmbiguity);
+    assert_eq!(event.details["reason"], "remote_completion_unconfirmed");
+}
+
 #[test]
 fn unconfirmed_attempts_keep_only_correlated_evidence_without_authorizing_replay() {
     let _guard = test_guard!();

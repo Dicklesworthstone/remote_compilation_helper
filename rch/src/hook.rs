@@ -584,8 +584,64 @@ fn is_remote_execution_unconfirmed(error: &anyhow::Error) -> bool {
         .is_some()
 }
 
+/// Exact worker completion is durable, but post-execution source verification
+/// failed. Delivery and source retirement still belong to the original owner.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct SourceReceiptFailure {
+    exit_code: i32,
+    message: String,
+}
+
+impl SourceReceiptFailure {
+    fn after_completion(error: anyhow::Error, exit_code: i32) -> anyhow::Error {
+        let mut message = format!(
+            "remote command exited {exit_code}. Source-content verification failed. No source-content receipt was issued."
+        );
+        if let Some(changes) =
+            error.downcast_ref::<crate::transfer::source_content_barrier::SourceContentDeltas>()
+        {
+            message.push_str(&format!(
+                " Put test output under $CARGO_TARGET_DIR outside the source tree. {changes}"
+            ));
+        }
+        error.context(Self { exit_code, message })
+    }
+
+    fn confirmed(error: &anyhow::Error) -> Option<&Self> {
+        if is_remote_execution_unconfirmed(error) {
+            return None;
+        }
+        error.downcast_ref()
+    }
+
+    fn envelope<'a>(
+        &'a self,
+        command: &'a str,
+        worker_id: &'a str,
+        measurements: ExecMeasurements,
+        admission: Option<ExecAdmissionReference>,
+    ) -> ExecResultEnvelope<'a> {
+        ExecResultEnvelope {
+            api_version: "1.0",
+            command,
+            outcome: "source_receipt_error",
+            location: "remote",
+            fallback_reason: Some(&self.message),
+            worker_id: Some(worker_id),
+            remote_exit_code: Some(self.exit_code),
+            measurements,
+            result_dirs: None,
+            error_code: Some("RCH_SOURCE_CONTENT_RECEIPT_REJECTED"),
+            admission,
+            refusal: None,
+        }
+    }
+}
+
 fn requires_recovery_before_release(error: &anyhow::Error) -> bool {
     is_remote_execution_unconfirmed(error)
+        || error.is::<SourceReceiptFailure>()
         || error.is::<transfer_orchestration::recovery::LocalRetirementPending>()
 }
 
@@ -600,6 +656,13 @@ fn is_remote_process_observation_failure(error: &anyhow::Error) -> bool {
 fn remote_failure_exit_code(error: &anyhow::Error) -> i32 {
     if is_remote_execution_unconfirmed(error) {
         return EXIT_BUILD_ERROR;
+    }
+    if let Some(failure) = error.downcast_ref::<SourceReceiptFailure>() {
+        return if failure.exit_code == 0 {
+            EXIT_BUILD_ERROR
+        } else {
+            failure.exit_code
+        };
     }
     if let Some(cancelled) = error.downcast_ref::<crate::transfer::RemoteBuildCancelled>() {
         return cancelled.exit_code;
@@ -3693,7 +3756,8 @@ fn unconfirmed_attempt_incident(
     }
     let reason = match error {
         Some(error) if is_remote_execution_unconfirmed(error) => "remote_completion_unconfirmed",
-        // Local retirement alone does not imply a missing remote completion.
+        // A failed receipt or pending local retirement does not imply a
+        // missing remote completion.
         Some(error) if requires_recovery_before_release(error) => return None,
         _ => "daemon_release_unconfirmed",
     };
@@ -7245,6 +7309,23 @@ pub async fn run_exec(
                 }
             }
             Err(e) => {
+                if let Some(failure) = SourceReceiptFailure::confirmed(&e) {
+                    reporter.summary_critical(&format!(
+                        "[RCH] remote {}: {failure} Ownership retained. Inspect with `rch jobs show {wrapper_id}` before recovery. Do not replay.",
+                        worker.id
+                    ));
+                    emit_exec_envelope(&failure.envelope(
+                        &remote_command,
+                        worker.id.as_str(),
+                        measurements.finish(exec_start.elapsed()),
+                        durable_lease.machine_admission_reference(
+                            &wrapper_id,
+                            remote_build_id,
+                            &worker.id,
+                        )?,
+                    ));
+                    std::process::exit(remote_failure_exit_code(&e));
+                }
                 if classify_remote_pipeline_failure(&e)
                     == RemotePipelineFailurePolicy::AllowLocalFallback
                     && (e.is::<DependencyPreflightFailure>()

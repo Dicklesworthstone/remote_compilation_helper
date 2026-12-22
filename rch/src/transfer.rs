@@ -6860,7 +6860,7 @@ mkdir -p {source}
             None,
         )
         .await?;
-        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+        source_content_barrier::verify_output(&output)
     }
 
     /// Prove that a checksum-aware rsync would transfer no selected file and
@@ -6888,7 +6888,7 @@ mkdir -p {source}
             None,
         )
         .await?;
-        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+        source_content_barrier::verify_output(&output)
     }
 
     /// Verify a freshly owned source tree without creating receiver paths.
@@ -6917,7 +6917,7 @@ mkdir -p {source}
             None,
         )
         .await?;
-        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+        source_content_barrier::verify_output(&output)
     }
 
     /// Check selected overlay bytes after the clean source/target pair has
@@ -6949,7 +6949,7 @@ mkdir -p {source}
             None,
         )
         .await?;
-        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+        source_content_barrier::verify_output(&output)
     }
 
     fn clean_overlay_namespace_excludes() -> Vec<String> {
@@ -6987,7 +6987,7 @@ mkdir -p {source}
             None,
         )
         .await?;
-        source_content_barrier::verify_output(&output).map_err(anyhow::Error::msg)
+        source_content_barrier::verify_output(&output)
     }
 
     /// Belt-and-suspenders source-integrity guard for retrieval (RCH bug
