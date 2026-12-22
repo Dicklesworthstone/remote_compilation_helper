@@ -6394,8 +6394,11 @@ async fn handle_release_worker_from(
         let admitted_disk = state.disk_free_start_gib.map(|free_gib| {
             (
                 free_gib,
-                u64::from(state.disk_headroom_gib),
-                state.disk_floor_gib,
+                crate::workers::RefusedDiskPlacement {
+                    growth_gib: state.disk_headroom_gib,
+                    floor_gib: state.disk_floor_gib,
+                    placed_at: state.started_at_mono,
+                },
             )
         });
         (
@@ -6580,19 +6583,20 @@ async fn handle_release_worker_from(
             // reservations funded. Another dispatcher may have reserved space
             // since the probe, or the worker may predate reservation reporting.
             // Hold the inferred difference to avoid another full source sync
-            // followed by the same refusal on a raw capacity sample. Only
-            // the client's confirmation that the command never started makes
-            // this a ledger refusal. The worker's reason is not reported, so a
-            // rare pre-launch monitor failure is held the same way.
-            if prelaunch_refused && let Some((free_gib, growth_gib, floor_gib)) = admitted_disk {
+            // followed by the same refusal on a raw capacity sample. The next
+            // report that reads the ledger replaces the guess. Only the
+            // client's confirmation that the command never started makes this
+            // a ledger refusal. The worker's reason is not reported, so a
+            // pre-launch monitor failure is held the same way.
+            if prelaunch_refused && let Some((free_gib, refused)) = admitted_disk {
                 let withheld_gib = ctx.history.unseen_disk_reservation_gib(
                     release_worker_id.as_str(),
                     free_gib,
-                    growth_gib,
-                    floor_gib,
+                    u64::from(refused.growth_gib),
+                    refused.floor_gib,
                 );
                 if worker
-                    .hold_foreign_disk_reservations(endpoint, withheld_gib)
+                    .hold_foreign_disk_reservations(endpoint, withheld_gib, refused)
                     .await
                 {
                     info!(
@@ -6600,8 +6604,8 @@ async fn handle_release_worker_from(
                         worker_id = %release_worker_id,
                         withheld_gib,
                         sampled_free_gib = free_gib,
-                        growth_gib,
-                        floor_gib,
+                        growth_gib = refused.growth_gib,
+                        floor_gib = refused.floor_gib,
                         hold_secs = crate::workers::FOREIGN_DISK_HOLD_TTL.as_secs(),
                         "Holding worker disk space other dispatchers reserve after its prelaunch RCH-E330 refusal"
                     );
@@ -12468,13 +12472,17 @@ mod tests {
         }
     }
 
-    /// bd-skhca: a client whose only worker refused the build as full asks for
-    /// that worker again. While other dispatchers hold its CPU slots or its
-    /// disk, the request must queue and not be refused.
+    /// bd-skhca, bd-zuqsa: other dispatchers fill a worker between selection
+    /// and launch, so it refuses the build. A client that may use no other
+    /// worker asks for it again. The request must queue while the worker
+    /// reports others' CPU slots or disk, and start as soon as a report shows
+    /// room, without waiting out the hold that a disk refusal leaves.
     #[tokio::test]
     async fn a_build_pinned_to_a_worker_other_dispatchers_fill_queues_for_it() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
-        for (shortage, held_slots, held_gib) in [("cpu", 7, 0), ("disk", 0, 180)] {
+        for (shortage, held_slots, held_gib, worker_fault) in
+            [("cpu", 7, 0, false), ("disk", 0, 180, true)]
+        {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("shared", 4)).await;
             let worker = pool.get(&WorkerId::new("shared")).await.unwrap();
@@ -12492,7 +12500,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            worker.set_capabilities(report(held_slots, held_gib)).await;
+            worker.set_capabilities(report(0, 0)).await;
             let ctx = make_test_context(pool.clone());
             pool.set_build_history(Arc::clone(&ctx.history));
             let request: SelectionRequest = serde_json::from_value(serde_json::json!({
@@ -12502,6 +12510,31 @@ mod tests {
                 "preferred_workers": ["shared"],
             }))
             .unwrap();
+            let select = |wait, limit| {
+                handle_select_worker_with_wrapper(
+                    &ctx,
+                    request.clone(),
+                    wait,
+                    limit,
+                    Some("wrap-pinned".into()),
+                )
+            };
+
+            let refused = select(false, None).await.unwrap();
+            assert!(refused.worker.is_some(), "{shortage}: room at selection");
+            let release: ReleaseRequest = serde_json::from_value(serde_json::json!({
+                "worker_id": "shared",
+                "slots": 2,
+                "build_id": refused.build_id.unwrap(),
+                "local_wrapper_id": "wrap-pinned",
+                "exit_code": 120,
+                "worker_fault": worker_fault,
+            }))
+            .unwrap();
+            handle_release_worker_from(&ctx, release, None, true)
+                .await
+                .unwrap();
+            worker.set_capabilities(report(held_slots, held_gib)).await;
 
             let room = async {
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -12514,8 +12547,7 @@ mod tests {
                 assert_eq!(worker.used_slots(), 0, "{shortage}");
                 worker.set_capabilities(report(0, 0)).await;
             };
-            let (response, ()) =
-                tokio::join!(handle_select_worker(&ctx, request, true, Some(30)), room);
+            let (response, ()) = tokio::join!(select(true, Some(10)), room);
             let selected = response
                 .unwrap()
                 .worker
@@ -25881,6 +25913,181 @@ mod tests {
             queued.worker.map(|selected| selected.id),
             Some(WorkerId::new("w-held")),
             "an expired hold lets one placement test the worker again"
+        );
+    }
+
+    /// bd-zuqsa: a prelaunch disk refusal makes rchd guess what others hold on
+    /// the worker. The next report that read the worker's ledger shows it, and
+    /// the guess ends. If the reports show room after two refusals in a row,
+    /// they miss the cause, and the hold lasts its full time.
+    #[tokio::test]
+    async fn a_ledger_report_ends_the_disk_hold_of_a_prelaunch_refusal() {
+        use crate::disk_pressure::DiskHeadroomAdmission;
+        use crate::workers::{FOREIGN_DISK_HOLD_TTL, RefusedDiskPlacement};
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w-held", 4)).await;
+        let worker = pool.get(&WorkerId::new("w-held")).await.unwrap();
+        let ctx = make_test_context(pool.clone());
+        pool.set_build_history(Arc::clone(&ctx.history));
+        let without_ledger = rch_common::WorkerCapabilities {
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            ..Default::default()
+        };
+        // An idle ledger has no disk rows, only the CPU count.
+        let ledger = |reserved_gib: u64| rch_common::WorkerCapabilities {
+            build_disk_reservations_v1: (reserved_gib > 0)
+                .then(|| rch_common::types::BuildDiskReservation {
+                    free_bytes: 75 * GIB,
+                    reserved_bytes: reserved_gib * GIB,
+                    floor_bytes: 10 * GIB,
+                })
+                .into_iter()
+                .collect(),
+            build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
+                capacity_slots: 8,
+                reserved_slots: 0,
+            }),
+            ..without_ledger.clone()
+        };
+        // Every build asks for 20 GiB above the selector's 10 GiB floor.
+        let request = |project: &str| -> SelectionRequest {
+            serde_json::from_value(serde_json::json!({
+                "project": project,
+                "estimated_cores": 1,
+                "disk_headroom_gib": 20,
+                "preferred_workers": ["w-held"],
+            }))
+            .unwrap()
+        };
+        let place = async |name: &str| {
+            let placed = handle_select_worker_with_wrapper(
+                &ctx,
+                request(name),
+                false,
+                None,
+                Some(name.to_string()),
+            )
+            .await
+            .unwrap();
+            assert!(placed.worker.is_some(), "{name}: {:?}", placed.reason);
+            placed.build_id.unwrap()
+        };
+        let refuse = async |build_id: u64, name: &str| {
+            let release: ReleaseRequest = serde_json::from_value(serde_json::json!({
+                "worker_id": "w-held",
+                "slots": 1,
+                "build_id": build_id,
+                "local_wrapper_id": name,
+                "exit_code": 120,
+                "worker_fault": true,
+            }))
+            .unwrap();
+            handle_release_worker_from(&ctx, release, None, true)
+                .await
+                .unwrap();
+        };
+        let fits = async |capabilities: rch_common::WorkerCapabilities| {
+            worker.set_capabilities(capabilities).await;
+            ctx.worker_selector
+                .disk_headroom_failure(&worker, "w-held", &request("next"))
+                .await
+                .is_none()
+        };
+
+        assert!(fits(ledger(0)).await);
+        let first = place("first").await;
+        let second = place("second").await;
+
+        // Held: 75 + 1 - (second's 20 + first's 20 + the floor) = 26 GiB.
+        refuse(first, "first").await;
+        let before_refusal = DiskHeadroomAdmission {
+            requested_gib: 20,
+            floor_gib: 10,
+            capacity: worker.admission_disk_capacity().await,
+            warm_policy: None,
+        };
+        assert!(
+            before_refusal.charges_held_reservations(),
+            "the report from before the refusal does not end the hold"
+        );
+        assert!(
+            !fits(without_ledger.clone()).await,
+            "a report without a ledger does not end the hold"
+        );
+        assert!(fits(ledger(0)).await, "a ledger report ends the hold");
+
+        // The second build was placed before that report, so its refusal says
+        // nothing about reports. The third was placed on it.
+        let third = place("third").await;
+        refuse(second, "second").await;
+        assert!(!fits(without_ledger.clone()).await);
+        assert!(fits(ledger(0)).await);
+        refuse(third, "third").await;
+        for _ in 0..2 {
+            assert!(
+                !fits(ledger(0)).await,
+                "reports that explain neither refusal do not end the hold"
+            );
+        }
+        worker.age_foreign_disk_hold(FOREIGN_DISK_HOLD_TTL);
+        assert!(fits(ledger(0)).await, "the hold still expires");
+
+        // Others may take the space during every upload. The ledger shows that,
+        // so those refusals do not count against the reports.
+        let refused_then_fits = async |name: &str, report: rch_common::WorkerCapabilities| {
+            refuse(place(name).await, name).await;
+            fits(report).await
+        };
+        assert!(refused_then_fits("fourth", ledger(0)).await);
+        for name in ["fifth", "sixth"] {
+            assert!(
+                !refused_then_fits(name, ledger(46)).await,
+                "{name}: what the ledger reports is held"
+            );
+            assert!(
+                fits(ledger(45)).await,
+                "{name}: nothing else is held once the ledger explains the refusal"
+            );
+            assert!(fits(ledger(0)).await);
+        }
+        assert!(
+            refused_then_fits("seventh", ledger(0)).await,
+            "an explained refusal in between starts the count again"
+        );
+
+        // An upload can outlast the hold: this build was placed 6 minutes after
+        // the seventh's report and refused 5 minutes later.
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        let endpoint = worker.endpoint_snapshot().await;
+        let refuse_placed = async |placed_at: Instant| {
+            let refused = RefusedDiskPlacement {
+                growth_gib: 20,
+                floor_gib: 10,
+                placed_at,
+            };
+            assert!(
+                worker
+                    .hold_foreign_disk_reservations(&endpoint, 46, refused)
+                    .await
+            );
+        };
+        worker.age_foreign_disk_hold(minutes(11));
+        refuse_placed(Instant::now() - minutes(5)).await;
+        assert!(
+            !fits(ledger(0)).await,
+            "a build placed on an unexplained report counts however late it is refused"
+        );
+        // A smaller build can still be placed there. Its refusal renews the hold.
+        worker.age_foreign_disk_hold(minutes(6));
+        refuse_placed(Instant::now()).await;
+        assert!(!fits(ledger(0)).await);
+        worker.age_foreign_disk_hold(minutes(6));
+        assert!(
+            !fits(ledger(0)).await,
+            "the renewed hold lasts its full time"
         );
     }
 

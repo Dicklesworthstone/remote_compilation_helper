@@ -382,13 +382,27 @@ With older workers or an unavailable snapshot, the daemon still uses raw
 capacity and its own accounting. After a confirmed refusal before launch,
 the daemon holds the least space the ledger must have held beyond its own
 reservations: the sampled free space plus 1 GiB, less its remaining
-reservations on that worker, the refused growth and the largest floor. For 10
-minutes admission charges that hold like an active reservation. A build of the
+reservations on that worker, the refused growth and the largest floor. Admission
+charges that hold like an active reservation. A build of the
 refused size goes to another worker or waits, a smaller one can still use the
 worker, and pressure and cleanup keep the measured free space. The daemon logs
 each hold as `Holding worker disk space other dispatchers reserve`. The
-refusal's reason is not reported to the daemon, so a rare pre-launch
+refusal's reason is not reported to the daemon, so a pre-launch
 `monitor_unavailable` refusal is held the same way.
+
+The hold ends when a probe that started after the refusal reads the worker's
+ledger, because its rows then show what others really hold. A row, or
+`build_cpu_reservation_v1`, shows that the ledger was read. Otherwise the hold
+ends after 10 minutes.
+
+There is one exception. A report can show room for the build that was just
+refused, because another build left in the meantime or because reports miss the
+cause: a launch also checks filesystems that they do not cover, for example a
+Cargo cache on its own drive. The first such report still ends the hold. If a
+build placed there in the 10 minutes after it is refused too, and the report
+after that refusal again shows room, later reports no longer end the hold: it
+lasts 10 minutes from the last refusal. A refusal that the ledger explains ends
+the hold and starts this count again.
 
 ## Runtime enforcement and failure handling
 
@@ -499,7 +513,7 @@ Typed failures use **`RCH-E330`** (`BuildDiskBudgetExceeded`):
 | Evidence | Recovery behavior |
 | --- | --- |
 | Exact `cold_required` refusal before compiler launch | After acknowledged release, `rch exec` permits one fresh cold selection. Unsupported source modes make this decision before any source-content receipt or upload. |
-| Confirmed refusal before command launch (`started: false`) | After the daemon acknowledges release, RCH may select another eligible worker while excluding the refusing worker. If the others are only busy, it waits for one after `admission`, or after `monitor_unavailable` when the disk check or the reservation lock ran out of time. If no other worker can take the build, it waits for the refusing worker again after `admission`, for as long as `RCH_QUEUE_WHEN_BUSY` and the queue limit allow. Exhausting alternatives reports E330. |
+| Confirmed refusal before command launch (`started: false`) | After the daemon acknowledges release, RCH may select another eligible worker while excluding the refusing worker. If the others are only busy, it waits for one after `admission`, or after `monitor_unavailable` when the disk check or the reservation lock ran out of time. If no other worker can take the build, it waits again for the workers that refused it with `admission`. Each wait uses one retry and has the full queue limit; `RCH_QUEUE_WHEN_BUSY=0` turns waiting off. Exhausting alternatives reports E330. |
 | Command started, or spawning it may have started it (`started: true`) | Stop the owned group and report the failure. Do not automatically replay the command locally or on another worker. |
 | Missing or invalid receipt, unknown execution state, or unacknowledged release | Retain uncertain ownership and use the existing no-replay recovery path. A transport error does not prove a safe pre-start refusal. |
 

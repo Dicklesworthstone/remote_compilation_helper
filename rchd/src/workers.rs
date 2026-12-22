@@ -1151,27 +1151,100 @@ pub(crate) struct WorkerSlotAdmission {
     pub disk_capacity: Option<DiskCapacityObservation>,
 }
 
-/// How long admission charges space inferred to belong to other dispatchers.
-/// Each placement that ends in a worker's prelaunch disk refusal costs a full
-/// source sync first (53-342 s observed on css, 2026-12-16); after this window
-/// one placement may test the worker again.
+/// How long admission charges space inferred to belong to other dispatchers,
+/// unless the worker reports its reservations sooner. Each placement that ends
+/// in a worker's prelaunch disk refusal costs a full source sync first
+/// (53-342 s observed on css, 2026-12-16); after this window placements may test
+/// the worker again.
 pub(crate) const FOREIGN_DISK_HOLD_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// A worker refused a build at prelaunch although this daemon's capacity
 /// sample and reservations said it fit. The probe may predate a competing
 /// launch or lack a ledger snapshot. Retain the inferred shortfall as an
-/// independent admission constraint until it expires.
+/// independent admission constraint until a newer report shows what the
+/// worker's ledger really holds, or until it expires.
 #[derive(Debug, Clone, Copy)]
 struct ForeignDiskHold {
     withheld_gib: u64,
     recorded_at: Instant,
     endpoint_generation: u64,
+    /// The refused build, to check the next report against.
+    refused: RefusedDiskPlacement,
+    /// Start of a report that showed room for a build refused just before.
+    /// Another build may have left since, or reports miss the cause: a launch
+    /// also checks filesystems that they do not cover.
+    unexplained_at: Option<Instant>,
+    /// A build placed on such a report was refused too.
+    refused_again: bool,
+    report: HoldReport,
+}
+
+/// What the first ledger report after a refusal made of the hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldReport {
+    Awaited,
+    /// The ledger rows are charged instead of the guess.
+    Replaced,
+    /// It showed room although a build placed on such a report had just been
+    /// refused. Later reports do not end the hold, or every build would upload
+    /// its source to the same refusal.
+    Disbelieved,
+}
+
+/// A build that the worker's ledger refused, as this daemon admitted it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefusedDiskPlacement {
+    pub growth_gib: u32,
+    pub floor_gib: u64,
+    pub placed_at: Instant,
 }
 
 impl ForeignDiskHold {
-    fn live(&self, now: Instant, endpoint_generation: u64) -> bool {
-        self.endpoint_generation == endpoint_generation
+    /// Whether admission still charges the guess.
+    fn charged(&self, now: Instant, endpoint_generation: u64) -> bool {
+        self.report != HoldReport::Replaced
+            && self.endpoint_generation == endpoint_generation
             && now.saturating_duration_since(self.recorded_at) < FOREIGN_DISK_HOLD_TTL
+    }
+
+    /// Whether a build was placed on a report that had not explained an earlier
+    /// refusal. When it was placed counts, not when it was refused: the upload
+    /// in between can outlast the hold.
+    fn misled(&self, placed_at: Instant) -> bool {
+        self.unexplained_at.is_some_and(|reported_at| {
+            placed_at
+                .checked_duration_since(reported_at)
+                .is_some_and(|since| since < FOREIGN_DISK_HOLD_TTL)
+        })
+    }
+
+    /// Weigh the first report that read the worker's ledger after the refusal
+    /// (bd-zuqsa).
+    fn weigh(&mut self, report: &DiskCapacityObservation) {
+        if self.report != HoldReport::Awaited {
+            return;
+        }
+        let Some(has_room) = report.ledger_has_room_since(
+            self.recorded_at,
+            self.refused.growth_gib,
+            self.refused.floor_gib,
+        ) else {
+            return;
+        };
+        self.report = if !has_room {
+            self.unexplained_at = None;
+            HoldReport::Replaced
+        } else if self.refused_again {
+            HoldReport::Disbelieved
+        } else {
+            // Builds placed on a recent unexplained report may still be
+            // uploading, so their refusals must count against that one.
+            let recent = self.unexplained_at.filter(|earlier| {
+                report.observed_at().saturating_duration_since(*earlier) < FOREIGN_DISK_HOLD_TTL
+            });
+            self.unexplained_at = recent.or(Some(report.observed_at()));
+            HoldReport::Replaced
+        };
     }
 }
 
@@ -2161,7 +2234,7 @@ impl WorkerState {
             .read()
             .await
             .clone()
-            .map(|sample| sample.withholding(self.foreign_disk_withheld_gib(Instant::now())));
+            .map(|sample| self.charge_foreign_disk_hold(sample));
 
         let endpoint_current = !self.endpoint_incarnation.retired.load(Ordering::Acquire)
             && endpoint
@@ -2735,6 +2808,9 @@ impl WorkerState {
                     !same_toolchain_inventory(&cached, &capabilities)
                 }
             };
+            if let Some(report) = &observation {
+                self.weigh_foreign_disk_hold(report);
+            }
             // No await follows the commit. Readers cannot observe a cancelled
             // publication's new disk generation paired with old capabilities.
             *disk = observation;
@@ -2767,26 +2843,30 @@ impl WorkerState {
     /// cleanup and footprint learning keep the measured sample.
     pub(crate) async fn admission_disk_capacity(&self) -> Option<DiskCapacityObservation> {
         let sample = self.disk_capacity_observation.read().await.clone()?;
-        Some(sample.withholding(self.foreign_disk_withheld_gib(Instant::now())))
+        Some(self.charge_foreign_disk_hold(sample))
     }
 
-    fn foreign_disk_withheld_gib(&self, now: Instant) -> u64 {
+    fn charge_foreign_disk_hold(&self, sample: DiskCapacityObservation) -> DiskCapacityObservation {
         let endpoint_generation = self.endpoint_incarnation.generation.load(Ordering::Acquire);
         let held = *self
             .foreign_disk_hold
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        held.filter(|held| held.live(now, endpoint_generation))
-            .map_or(0, |held| held.withheld_gib)
+        let withheld_gib = held
+            .filter(|held| held.charged(Instant::now(), endpoint_generation))
+            .map_or(0, |held| held.withheld_gib);
+        sample.withholding(withheld_gib)
     }
 
     /// Charge admission with space other dispatchers hold on this endpoint,
-    /// inferred from its prelaunch refusal of a build this daemon admitted.
-    /// Both a live hold and a new one are lower bounds, so the larger stays.
+    /// inferred from its prelaunch refusal of a build this daemon placed
+    /// there. Both a charged hold and a new one are lower bounds, so the
+    /// larger stays.
     pub(crate) async fn hold_foreign_disk_reservations(
         &self,
         endpoint: &WorkerEndpointSnapshot,
         withheld_gib: u64,
+        refused: RefusedDiskPlacement,
     ) -> bool {
         if withheld_gib == 0 {
             return false;
@@ -2800,17 +2880,37 @@ impl WorkerState {
             .foreign_disk_hold
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if hold
-            .filter(|held| held.live(now, endpoint_generation))
-            .is_none_or(|held| withheld_gib >= held.withheld_gib)
-        {
+        let previous = hold.filter(|held| held.endpoint_generation == endpoint_generation);
+        let charged = previous.filter(|held| held.charged(now, endpoint_generation));
+        let charged_gib = charged.map_or(0, |held| held.withheld_gib);
+        let misled = previous.is_some_and(|held| held.misled(refused.placed_at));
+        if withheld_gib >= charged_gib || misled {
             *hold = Some(ForeignDiskHold {
-                withheld_gib,
+                withheld_gib: withheld_gib.max(charged_gib),
                 recorded_at: now,
                 endpoint_generation,
+                refused,
+                unexplained_at: previous.and_then(|held| held.unexplained_at),
+                refused_again: misled || charged.is_some_and(|held| held.refused_again),
+                report: HoldReport::Awaited,
             });
         }
         true
+    }
+
+    /// The caller has just published `report` for the current endpoint.
+    fn weigh_foreign_disk_hold(&self, report: &DiskCapacityObservation) {
+        let endpoint_generation = self.endpoint_incarnation.generation.load(Ordering::Acquire);
+        let mut hold = self
+            .foreign_disk_hold
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(held) = hold
+            .as_mut()
+            .filter(|held| held.endpoint_generation == endpoint_generation)
+        {
+            held.weigh(report);
+        }
     }
 
     #[cfg(test)]
@@ -2820,10 +2920,11 @@ impl WorkerState {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let held = hold.as_mut().expect("no foreign disk hold to age");
-        held.recorded_at = held
-            .recorded_at
-            .checked_sub(by)
-            .expect("the monotonic clock cannot go back that far");
+        for at in std::iter::once(&mut held.recorded_at).chain(held.unexplained_at.as_mut()) {
+            *at = at
+                .checked_sub(by)
+                .expect("the monotonic clock cannot go back that far");
+        }
     }
 
     /// Invalidate cached disk capacity for the active endpoint after a
@@ -9606,6 +9707,111 @@ mod tests {
                 .await
         );
         assert_eq!(slots().await, (8, 8));
+    }
+
+    /// bd-zuqsa: orders of refusals and reports that the selection test in
+    /// api.rs does not cover.
+    #[tokio::test]
+    async fn a_disk_hold_weighs_each_refusal_against_the_next_ledger_report() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let minutes = |count: u64| Duration::from_secs(count * 60);
+        // Every refused build asked for 20 GiB above a 10 GiB floor, so 75 GiB
+        // free has room beside 1 reserved GiB, but not beside 46.
+        let ledger = |reserved_gib: u64| WorkerCapabilities {
+            build_disk_free_gb: Some(75.0),
+            build_disk_total_gb: Some(900.0),
+            build_disk_reservations_v1: vec![rch_common::types::BuildDiskReservation {
+                free_bytes: 75 * GIB,
+                reserved_bytes: reserved_gib * GIB,
+                floor_bytes: 10 * GIB,
+            }],
+            ..Default::default()
+        };
+        let held_gib = |worker: &WorkerState| {
+            let generation = worker
+                .endpoint_incarnation
+                .generation
+                .load(Ordering::Acquire);
+            worker
+                .foreign_disk_hold
+                .lock()
+                .unwrap()
+                .filter(|held| held.charged(Instant::now(), generation))
+                .map_or(0, |held| held.withheld_gib)
+        };
+        let refused = async |worker: &WorkerState, withheld_gib: u64, placed_at: Instant| {
+            let endpoint = worker.endpoint_snapshot().await;
+            let placement = RefusedDiskPlacement {
+                growth_gib: 20,
+                floor_gib: 10,
+                placed_at,
+            };
+            assert!(
+                worker
+                    .hold_foreign_disk_reservations(&endpoint, withheld_gib, placement)
+                    .await
+            );
+            held_gib(worker)
+        };
+        let reported = async |worker: &WorkerState, reserved_gib: u64| {
+            worker.set_capabilities(ledger(reserved_gib)).await;
+            held_gib(worker)
+        };
+        let refused_once = async || {
+            let worker = WorkerState::new(recovered_worker_config("held-worker", 8));
+            assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+            assert_eq!(reported(&worker, 1).await, 0);
+            worker
+        };
+        let refused_twice = async || {
+            let worker = refused_once().await;
+            assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+            assert_eq!(reported(&worker, 1).await, 46);
+            worker
+        };
+
+        // A probe that was already running says nothing about the refusal.
+        let worker = WorkerState::new(recovered_worker_config("held-worker", 8));
+        let running = worker.capability_probe_context().await;
+        assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+        assert!(worker.publish_capabilities(running, ledger(1)).await);
+        assert_eq!(held_gib(&worker), 46);
+        assert_eq!(reported(&worker, 1).await, 0);
+
+        // A hold that outlasts reports still ends once the ledger explains a
+        // later refusal.
+        let worker = refused_twice().await;
+        assert_eq!(refused(&worker, 50, Instant::now()).await, 50);
+        assert_eq!(reported(&worker, 46).await, 0);
+
+        // Such a hold is renewed by a smaller shortfall too, at its own size.
+        let worker = refused_twice().await;
+        worker.age_foreign_disk_hold(minutes(6));
+        assert_eq!(refused(&worker, 30, Instant::now()).await, 46);
+        worker.age_foreign_disk_hold(minutes(6));
+        assert_eq!(reported(&worker, 1).await, 46);
+
+        // The second refusal counts even if a build placed before the first
+        // report is refused right after it, whichever shortfall is larger.
+        for (shortfall_gib, held_after) in [(30, 46), (60, 60)] {
+            let before_report = Instant::now();
+            let worker = refused_once().await;
+            assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+            assert_eq!(
+                refused(&worker, shortfall_gib, before_report).await,
+                held_after
+            );
+            assert_eq!(reported(&worker, 1).await, held_after);
+        }
+
+        // Unexplained refusals more than 10 minutes apart do not add up, and
+        // the later one starts a new count.
+        let worker = refused_once().await;
+        worker.age_foreign_disk_hold(minutes(11));
+        assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+        assert_eq!(reported(&worker, 1).await, 0);
+        assert_eq!(refused(&worker, 46, Instant::now()).await, 46);
+        assert_eq!(reported(&worker, 1).await, 46);
     }
 
     #[tokio::test]

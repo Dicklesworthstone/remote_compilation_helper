@@ -298,6 +298,34 @@ impl DiskCapacityObservation {
         self
     }
 
+    /// Whether the worker's ledger, which lists every dispatcher's live builds,
+    /// leaves room for one more of this size. The worker's own disk admission
+    /// does the same sums. `None` if this report cannot tell: its probe did not
+    /// start after `instant`, it is no longer current, or it has neither a CPU
+    /// count nor a reservation. An idle ledger without a CPU count looks like a
+    /// worker that reports none.
+    pub(crate) fn ledger_has_room_since(
+        &self,
+        instant: Instant,
+        growth_gib: u32,
+        floor_gib: u64,
+    ) -> Option<bool> {
+        if self.cpu.is_none() && self.ledger.is_empty() {
+            return None;
+        }
+        let build = DiskHeadroomAdmission {
+            requested_gib: growth_gib,
+            floor_gib,
+            capacity: Some(self.clone()),
+            warm_policy: None,
+        };
+        match build.check_after_completion(&self.worker_id, 0, 0, Some(instant)) {
+            Ok(()) => Some(true),
+            Err(DiskHeadroomRejection::Insufficient { .. }) => Some(false),
+            Err(DiskHeadroomRejection::Unknown | DiskHeadroomRejection::Stale) => None,
+        }
+    }
+
     fn generations_are_current(&self) -> bool {
         self.current_generation.load(Ordering::Acquire) == self.generation
             && self.current_transport_generation.load(Ordering::Acquire)
