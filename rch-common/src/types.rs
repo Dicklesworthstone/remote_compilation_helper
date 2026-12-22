@@ -4511,15 +4511,20 @@ impl TransferConfig {
     /// setup time plus one second per MiB at a conservative 1 MiB/s floor. This
     /// prevents a cold, large pinned tree from inheriting the old fixed 30-second
     /// ceiling while still bounding every individual attempt.
+    /// A slower configured `bwlimit_kbps` replaces the 1 MiB/s floor.
     #[must_use]
     pub fn sync_timeout_for_payload(&self, payload_bytes: u64) -> std::time::Duration {
         let timeout_ms = self
             .sync_timeout_ms
             .filter(|value| Self::valid_sync_timeout_ms(*value))
             .unwrap_or_else(|| {
-                let transfer_seconds = payload_bytes
-                    .saturating_add(Self::DEFAULT_SYNC_BYTES_PER_SECOND - 1)
-                    / Self::DEFAULT_SYNC_BYTES_PER_SECOND;
+                let bytes_per_second = self
+                    .bwlimit_kbps
+                    .filter(|limit| *limit > 0)
+                    .map_or(Self::DEFAULT_SYNC_BYTES_PER_SECOND, |limit| {
+                        (limit.saturating_mul(1024)).min(Self::DEFAULT_SYNC_BYTES_PER_SECOND)
+                    });
+                let transfer_seconds = payload_bytes.div_ceil(bytes_per_second);
                 Self::DEFAULT_SYNC_TIMEOUT_FLOOR_MS
                     .saturating_add(transfer_seconds.saturating_mul(1_000))
                     .min(Self::MAX_SYNC_TIMEOUT_MS)
@@ -8687,6 +8692,18 @@ retry_max = 2
             default.sync_timeout_for_payload(u64::MAX),
             std::time::Duration::from_millis(3_600_000)
         );
+
+        for (limit, seconds) in [(0, 40), (256, 70), (u64::MAX, 40)] {
+            let limited = TransferConfig {
+                bwlimit_kbps: Some(limit),
+                ..TransferConfig::default()
+            };
+            assert_eq!(
+                limited.sync_timeout_for_payload(10 * 1024 * 1024),
+                std::time::Duration::from_secs(seconds),
+                "limit {limit}"
+            );
+        }
 
         let explicit = TransferConfig {
             sync_timeout_ms: Some(120_000),

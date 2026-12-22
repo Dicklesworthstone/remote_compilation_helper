@@ -9028,6 +9028,18 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         } else {
             resolved_rsync.capabilities().resume_args()
         };
+        // The archive itself is uncompressed, and so is the SSH connection.
+        // Its size is known here, unlike the estimate for the overlay upload.
+        let level = self
+            .transfer_config
+            .select_compression_level(Some(payload_bytes));
+        let mut wire_args = resolved_rsync.capabilities().compression_args(level);
+        if level > 0 {
+            wire_args.push("-z".into());
+        }
+        if let Some(limit) = self.transfer_config.bwlimit_kbps.filter(|&kbps| kbps > 0) {
+            wire_args.push(format!("--bwlimit={limit}"));
+        }
         // A retry may hit a slot published before an SSH acknowledgment was
         // lost. Do not report zero upload bytes when an earlier attempt sent
         // this payload; retain the ordinary payload-size accounting then.
@@ -9049,6 +9061,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                     let rsync_path = rsync_path.clone();
                     let cache_scripts = cache_scripts.as_ref();
                     let upload_attempted = &upload_attempted;
+                    let wire_args = &wire_args;
                     async move {
                         if let Some((restore, _)) = cache_scripts {
                             let output = self
@@ -9081,6 +9094,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                             .arg("--no-owner")
                             .arg("--no-group")
                             .args(resume_args)
+                            .args(wire_args)
                             .arg("-e")
                             .arg(ssh_command)
                             .arg("--rsync-path")
@@ -20592,6 +20606,74 @@ Number of files transferred: 42
                 .is_some()
         );
         assert!(find_remote_upload_disk_full(&unconfirmed).is_some());
+    }
+
+    /// The archive is the largest upload of a clean-overlay build and nothing
+    /// else on the way compresses it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn archive_upload_obeys_the_compression_and_bandwidth_settings() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let directory = tempfile::tempdir().unwrap();
+        let base = archive_upload_disk_git_fixture(directory.path()).await;
+        let sent = directory.path().join("sent-arguments");
+        let modern = RsyncFlavor::Rsync {
+            major: 3,
+            minor: 2,
+            patch: 7,
+        };
+        for (flavor, compression_level, adaptive_compression, bwlimit_kbps, expected) in [
+            (
+                modern,
+                3,
+                false,
+                None,
+                "--compress-choice=zstd --compress-level=3 -z",
+            ),
+            // The archive of the fixture is far below 10 MB.
+            (
+                modern,
+                3,
+                true,
+                Some(500),
+                "--compress-choice=zstd --compress-level=1 -z --bwlimit=500",
+            ),
+            (
+                RsyncFlavor::OpenRsync { protocol: Some(29) },
+                19,
+                false,
+                Some(0),
+                "--compress-level=9 -z",
+            ),
+            (modern, 0, false, None, ""),
+        ] {
+            let mut pipeline = source_upload_disk_fixture(
+                directory.path(),
+                &format!(
+                    "printf '%s\\n' \"$@\" > {}\nexit 11",
+                    escape(sent.to_string_lossy())
+                ),
+            );
+            pipeline.transfer_config.compression_level = compression_level;
+            pipeline.transfer_config.adaptive_compression = adaptive_compression;
+            pipeline.transfer_config.bwlimit_kbps = bwlimit_kbps;
+            let mut rsync = pipeline.resolved_rsync();
+            rsync.flavor = flavor;
+            pipeline = pipeline.with_rsync(rsync);
+            pipeline
+                .materialize_git_archive(&estimate_test_worker(), directory.path(), &base, &[], &[])
+                .await
+                .unwrap_err();
+            let sent = std::fs::read_to_string(&sent).unwrap();
+            let wire = sent
+                .lines()
+                .filter(|arg| {
+                    *arg == "-z" || arg.starts_with("--compress") || arg.starts_with("--bwlimit")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(wire.join(" "), expected, "{sent}");
+        }
     }
 
     #[cfg(unix)]
