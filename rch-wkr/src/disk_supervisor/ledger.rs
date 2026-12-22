@@ -6,7 +6,7 @@
 //! different verified boot can retire a record; age never grants authority.
 
 use super::{Failure, Result};
-use rch_common::types::{BuildDiskBudget, BuildDiskReservation};
+use rch_common::types::{BuildCpuReservation, BuildDiskBudget, BuildDiskReservation};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -575,14 +575,24 @@ impl Registry {
     }
 }
 
+/// What every dispatcher's live builds hold in one ledger snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct BuildReservations {
+    pub disk: Vec<BuildDiskReservation>,
+    /// Absent only when this worker cannot read its own CPU count.
+    pub cpu: Option<BuildCpuReservation>,
+}
+
 /// Advisory only. Never create a registry, contend with an admission lock,
 /// or publish the census. The supervisor still admits under its own lock.
-pub(crate) fn probe_build_disk_reservations(
-    paths: &[PathBuf],
-) -> Result<Vec<BuildDiskReservation>> {
+pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReservations> {
     probe_at(
         Registry::root_path(),
         paths,
+        // The same count CPU admission uses. Without it, report disk alone.
+        std::thread::available_parallelism()
+            .ok()
+            .and_then(|count| u32::try_from(count.get()).ok()),
         Instant::now() + Duration::from_millis(250),
     )
 }
@@ -590,14 +600,28 @@ pub(crate) fn probe_build_disk_reservations(
 fn probe_at(
     root: PathBuf,
     paths: &[PathBuf],
+    cpu_capacity: Option<u32>,
     deadline: Instant,
-) -> Result<Vec<BuildDiskReservation>> {
+) -> Result<BuildReservations> {
+    let cpu = |entries: &[Entry]| {
+        cpu_capacity.map(|capacity| {
+            let (capacity_slots, reserved_slots) = cpu_charges(entries, capacity);
+            BuildCpuReservation {
+                capacity_slots,
+                reserved_slots,
+            }
+        })
+    };
+    let idle = || BuildReservations {
+        disk: Vec::new(),
+        cpu: cpu(&[]),
+    };
     let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
-        return Ok(Vec::new());
+        return Ok(idle());
     };
     let (mut entries, previous) = registry.read()?;
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(idle());
     }
     let mut heartbeat = || {
         if Instant::now() >= deadline {
@@ -614,7 +638,10 @@ fn probe_at(
     // raced a writer rather than combining two different snapshots.
     registry.check_ledger(previous.as_ref())?;
     heartbeat()?;
-    Ok(reservation_rows(&entries, free))
+    Ok(BuildReservations {
+        cpu: cpu(&entries),
+        disk: reservation_rows(&entries, free),
+    })
 }
 
 fn reservation_rows(entries: &[Entry], free: Samples) -> Vec<BuildDiskReservation> {
@@ -703,12 +730,24 @@ const LEGACY_CPU_SLOTS: u32 = 8;
 
 fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefusal> {
     let cpu = reservation.cpu?;
+    let (capacity_slots, reserved_slots) = cpu_charges(records, cpu.capacity);
+    Some(CpuRefusal {
+        requested_slots: cpu.slots,
+        capacity_slots,
+        reserved_slots,
+    })
+}
+
+/// The slot capacity live entries leave binding on a worker that now observes
+/// `capacity`, and the slots charged to them. Admission and the capability
+/// report share this, so a dispatcher sees the numbers it would be refused by.
+fn cpu_charges(records: &[Entry], capacity: u32) -> (u32, u64) {
     // A lower worker observation remains binding while its owners live. Disk
     // devices are deliberately irrelevant: different staging volumes share CPUs.
     let capacity = records
         .iter()
         .filter_map(|entry| entry.cpu_capacity)
-        .fold(cpu.capacity, u32::min);
+        .fold(capacity, u32::min);
     // Legacy owners have unknown concurrency, not zero concurrency: charge the
     // old default ceiling, never more than the pool. Only the existing complete
     // process census may prove they no longer count.
@@ -717,11 +756,7 @@ fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefu
         .iter()
         .map(|entry| u64::from(entry.cpu_slots.unwrap_or(legacy)))
         .sum();
-    Some(CpuRefusal {
-        requested_slots: cpu.slots,
-        capacity_slots: capacity,
-        reserved_slots: reserved,
-    })
+    (capacity, reserved)
 }
 
 pub(super) fn boot_identity() -> Result<String> {
@@ -1312,19 +1347,61 @@ mod tests {
         let fixture = Fixture::new();
         let missing = fixture.root.join("absent");
         let deadline = Instant::now() + Duration::from_secs(5);
-        assert!(probe_at(missing.clone(), &[], deadline).unwrap().is_empty());
+        let idle = |root: PathBuf| {
+            let report = probe_at(root, &[], Some(6), deadline).unwrap();
+            assert!(report.disk.is_empty());
+            assert_eq!(
+                report.cpu,
+                Some(BuildCpuReservation {
+                    capacity_slots: 6,
+                    reserved_slots: 0,
+                })
+            );
+        };
+        idle(missing.clone());
         assert!(!missing.exists());
         let root = &fixture.registry.root;
-        assert!(probe_at(root.clone(), &[], deadline).unwrap().is_empty());
+        idle(root.clone());
         assert_eq!(fs::read_dir(root).unwrap().count(), 0);
         fixture.write_bytes(b"corrupt");
-        assert!(probe_at(root.clone(), &[], deadline).is_err());
+        assert!(probe_at(root.clone(), &[], Some(6), deadline).is_err());
         assert_eq!(fixture.bytes(), b"corrupt");
         let before = fixture.write_entries(vec![Entry::from(&request(GIB, 0, &[7]))]);
-        let error = probe_at(root.clone(), &[], Instant::now()).unwrap_err();
+        let error = probe_at(root.clone(), &[], Some(6), Instant::now()).unwrap_err();
         assert!(error.detail.contains("deadline"));
         assert_eq!(fixture.bytes(), before);
         assert!(!root.join("lock").exists());
+        // An unreadable CPU count leaves the disk report intact.
+        let report = probe_at(root.clone(), &[], None, deadline).unwrap();
+        assert!(report.disk.is_empty());
+        assert_eq!(report.cpu, None);
+        // A build from another boot holds no slots.
+        fixture.write_entries(vec![Entry::from(&cpu_request(3, 6, &[7]))]);
+        idle(root.clone());
+    }
+
+    #[test]
+    fn reported_cpu_slots_are_the_ones_admission_would_refuse_by() {
+        let mut builds = Vec::new();
+        for (group, reservation) in [
+            (600, cpu_request(3, 12, &[1])),
+            // CPUs are shared across filesystems, and a lower capacity binds.
+            (601, cpu_request(2, 10, &[2])),
+            // No CPU fields: charged the old default ceiling.
+            (602, request(GIB, 0, &[1])),
+        ] {
+            let mut entry = Entry::from(&reservation);
+            entry.group = group;
+            builds.push(entry);
+        }
+        assert_eq!(cpu_charges(&builds, 16), (10, 13));
+        let refusal = cpu_admission(&builds, &cpu_request(1, 16, &[3])).unwrap();
+        assert_eq!(
+            (refusal.capacity_slots, refusal.reserved_slots),
+            cpu_charges(&builds, 16)
+        );
+        assert!(!refusal.fits());
+        assert_eq!(cpu_charges(&[], 16), (16, 0));
     }
 
     #[test]

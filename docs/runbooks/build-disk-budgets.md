@@ -357,6 +357,21 @@ since the probe began count toward that limit too. For example, 42 GiB free
 with 15 GiB reserved and a 10 GiB floor leaves 17 GiB for growth. A 20 GiB
 request can wait or use another worker.
 
+The same snapshot reports CPU slots as `build_cpu_reservation_v1`: the capacity
+the worker admits builds against and the slots its live builds hold, for every
+dispatcher. The daemon subtracts its own builds that ran there when the probe
+started and treats the rest as others'. A request that does not fit beside them
+and this daemon's builds waits or goes elsewhere. For example, a worker with a
+capacity of 10 reports 9 slots held. This daemon runs a 4-slot build there, so
+others hold 5 and 1 slot is free. If that build were still uploading, others
+would hold all 9 and the worker would be full. A worker filled by others shows
+free slots of 0 even when this daemon has nothing there. A build of this
+daemon's that launches during the probe can count twice until the next one. A
+build that is just about to launch can hide the same number of others' slots
+until a later probe; the worker's own check at launch still refuses what does
+not fit. A report older than 90 seconds, or from before a reconnect, is not
+used.
+
 The daemon also enforces its own reservations and any refusal hold independently.
 Older running jobs and the hold can overlap the ledger, which has no dispatcher
 identifiers. The probe cannot guarantee a slot during a concurrent launch.

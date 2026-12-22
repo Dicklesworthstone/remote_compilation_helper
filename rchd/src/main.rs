@@ -1634,6 +1634,7 @@ async fn async_main() -> Result<()> {
         load_history_quarantining_invalid_ownership(&history_path, cli.history_capacity)?
             .with_max_queue_depth(daemon_config.queue.max_depth),
     );
+    worker_pool.set_build_history(Arc::clone(&history));
     for build in history.active_builds() {
         // A durable build can outlive its worker's workers.toml entry (host
         // decommissioned, drained and removed, lapsed). Refusing to START over
@@ -2620,8 +2621,7 @@ mod tests {
         std::fs::write(&snapshot, original).unwrap();
         assert!(BuildHistory::load_from_file(path, 10).is_err());
         let error = load_history_quarantining_invalid_ownership(path, 10)
-            .err()
-            .expect("invalid storage ownership must stop startup");
+            .expect_err("invalid storage ownership must stop startup");
         assert!(
             format!("{error:#}").contains("Original snapshot retained"),
             "{error:#}"
@@ -2884,8 +2884,7 @@ mod tests {
             let snapshot = path.with_extension("ownership.json");
             std::fs::write(&snapshot, &body).unwrap();
             let error = load_history_quarantining_invalid_ownership(&path, 10)
-                .err()
-                .expect("ambiguous topology obligations must not be erased");
+                .expect_err("ambiguous topology obligations must not be erased");
             assert!(format!("{error:#}").contains("Original snapshot retained"));
             assert_eq!(std::fs::read(&snapshot).unwrap(), body.as_bytes());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);

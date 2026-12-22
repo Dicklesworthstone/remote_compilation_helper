@@ -563,7 +563,7 @@ mod tests {
 
     mod json_roundtrip {
         use super::*;
-        use crate::types::BuildDiskReservation;
+        use crate::types::{BuildCpuReservation, BuildDiskReservation};
         use crate::{
             CircuitState, CommandPriority, RequiredRuntime, WorkerCapabilities, WorkerConfig,
             WorkerId, WorkerStatus,
@@ -640,6 +640,7 @@ mod tests {
                     proptest::option::of(1i64..4_102_444_800_000i64),
                 ),
                 proptest::collection::vec(any::<[u64; 3]>(), 0..4),
+                proptest::option::of(any::<(u32, u64)>()),
             )
                 .prop_map(
                     |(
@@ -657,6 +658,7 @@ mod tests {
                         ),
                         (projects_root_ok, projects_root_issue, projects_root_checked_at_unix_ms),
                         reservations,
+                        cpu,
                     )| {
                         WorkerCapabilities {
                             rustc_version,
@@ -693,6 +695,12 @@ mod tests {
                                     }
                                 })
                                 .collect(),
+                            build_cpu_reservation_v1: cpu.map(
+                                |(capacity_slots, reserved_slots)| BuildCpuReservation {
+                                    capacity_slots,
+                                    reserved_slots,
+                                },
+                            ),
                             staging_disk: None,
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
@@ -812,6 +820,7 @@ mod tests {
                 info!(target: "proptest::json", "Testing WorkerCapabilities roundtrip");
                 let decoded = assert_json_roundtrip_no_eq(&caps)?;
                 prop_assert_eq!(decoded.build_disk_reservations_v1, caps.build_disk_reservations_v1);
+                prop_assert_eq!(decoded.build_cpu_reservation_v1, caps.build_cpu_reservation_v1);
             }
 
             /// WorkerConfig JSON roundtrip.

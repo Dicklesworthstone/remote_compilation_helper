@@ -994,6 +994,8 @@ pub struct WorkerState {
     ssh_pools: RwLock<Vec<Arc<rch_common::SshPool>>>,
     /// Number of slots currently in use.
     used_slots: Arc<AtomicU32>,
+    /// Says which of those builds are running (see `WorkerPool`).
+    build_history: SharedBuildHistory,
     /// Speed score from benchmarking (0-100).
     ///
     /// **Why atomic:** Read on every worker selection decision (hot path). RwLock's
@@ -1099,6 +1101,8 @@ pub(crate) enum ToolchainVerdictRevocation {
 pub(crate) struct CapabilityProbeContext {
     pub config: WorkerConfig,
     started_at: Instant,
+    /// Slots of this daemon's builds that ran there when the probe started.
+    running_slots: u32,
     generation: u64,
     network_revision: u64,
     transport_generation: u64,
@@ -1246,6 +1250,7 @@ impl WorkerState {
             config,
             disk_slot_policy,
             Arc::new(EndpointTransports::default()),
+            SharedBuildHistory::default(),
         )
     }
 
@@ -1253,6 +1258,7 @@ impl WorkerState {
         config: WorkerConfig,
         disk_slot_policy: DiskSlotPolicy,
         endpoint_transports: Arc<EndpointTransports>,
+        build_history: SharedBuildHistory,
     ) -> Self {
         let transport = endpoint_transports.get(&config);
         let capabilities = Self::unmeasured_capabilities(&config);
@@ -1281,6 +1287,7 @@ impl WorkerState {
             network_transition: Mutex::new(()),
             ssh_pools: RwLock::new(Vec::new()),
             used_slots: Arc::new(AtomicU32::new(0)),
+            build_history,
             speed_score: AtomicU64::new(50.0_f64.to_bits()), // Default mid-range score
             last_latency_ms: AtomicU64::new(0),
             probe_times: std::sync::Mutex::default(),
@@ -1975,11 +1982,36 @@ impl WorkerState {
         self.lifecycle.read().await.is_canary_pending()
     }
 
-    /// Configured ceiling reduced by current disk headroom.
+    /// Configured ceiling reduced by current disk headroom and by the CPU
+    /// capacity the worker admits builds against.
     pub async fn effective_total_slots(&self) -> u32 {
         let config = self.config.read().await;
         let pressure = self.pressure_assessment.read().await;
-        self.slots_for(config.total_slots, &pressure)
+        let disk = self.disk_capacity_observation.read().await;
+        let slots = self.slots_for(config.total_slots, &pressure);
+        disk.as_ref()
+            .and_then(|sample| sample.ledger_cpu(config.id.as_str()))
+            .map_or(slots, |cpu| slots.min(cpu.capacity))
+    }
+
+    /// The most slots this daemon's builds may hold right now: the ceiling
+    /// above, less what other dispatchers' builds hold in the worker's ledger.
+    ///
+    /// Beyond that the worker refuses a build (`capacity_busy`), but only
+    /// after its whole source sync (bd-cub1a). Those builds finish like this
+    /// daemon's own, so they make a worker busy, which a request may wait
+    /// out, and leave its total alone.
+    fn reservable_slots(
+        &self,
+        config: &WorkerConfig,
+        pressure: &PressureAssessment,
+        disk: Option<&DiskCapacityObservation>,
+    ) -> u32 {
+        let slots = self.slots_for(config.total_slots, pressure);
+        disk.and_then(|sample| sample.ledger_cpu(config.id.as_str()))
+            .map_or(slots, |cpu| {
+                slots.min(cpu.capacity.saturating_sub(cpu.others))
+            })
     }
 
     /// Hold this worker at zero slots until its first disk capacity sample,
@@ -2029,11 +2061,14 @@ impl WorkerState {
             && !self.transport_is_down().await
     }
 
-    /// Available slots after disk derating and existing reservations.
+    /// Available slots after disk derating, existing reservations, and the
+    /// slots other dispatchers' builds hold on the worker.
     pub async fn available_slots(&self) -> u32 {
-        let total = self.effective_total_slots().await;
-        let used = self.used_slots.load(Ordering::Relaxed);
-        total.saturating_sub(used)
+        let config = self.config.read().await;
+        let pressure = self.pressure_assessment.read().await;
+        let disk = self.disk_capacity_observation.read().await;
+        self.reservable_slots(&config, &pressure, disk.as_ref())
+            .saturating_sub(self.used_slots.load(Ordering::Relaxed))
     }
 
     /// Free GiB below which this worker refuses an unmeasured `cargo test`,
@@ -2062,14 +2097,15 @@ impl WorkerState {
         let config = self.config.read().await;
         let pressure = self.pressure_assessment.read().await;
         let lifecycle = self.lifecycle.read().await;
+        let disk = self.disk_capacity_observation.read().await;
         if self.pinned_only()
             || !lifecycle.is_schedulable()
             || pressure.state == PressureState::Critical
         {
             return false;
         }
-        let total_slots = self.slots_for(config.total_slots, &pressure);
-        self.reserve_slots_accounting(count, total_slots, None)
+        let ceiling = self.reservable_slots(&config, &pressure, disk.as_ref());
+        self.reserve_slots_accounting(count, ceiling, None)
     }
 
     /// Reserve slots against the exact endpoint selected for a build and carry
@@ -2152,7 +2188,7 @@ impl WorkerState {
         {
             return None;
         }
-        let total_slots = self.slots_for(config.total_slots, &pressure);
+        let ceiling = self.reservable_slots(&config, &pressure, disk_capacity.as_ref());
         let preflight_provenance = match requirements.preflight_cache_key() {
             Some(cache_key) => {
                 let evidence = toolchain_preflight.as_ref()?.verdicts.get(cache_key)?;
@@ -2164,7 +2200,7 @@ impl WorkerState {
             None => None,
         };
 
-        self.reserve_slots_accounting(count, total_slots, preflight_provenance)
+        self.reserve_slots_accounting(count, ceiling, preflight_provenance)
             .then_some(WorkerSlotAdmission { disk_capacity })
     }
 
@@ -2599,12 +2635,20 @@ impl WorkerState {
     }
 
     pub(crate) async fn capability_probe_context(&self) -> CapabilityProbeContext {
+        // Before `running_slots`: a build counted there that ends right after
+        // must make this sample stale, not leave its slots subtracted from it.
+        let started_at = Instant::now();
+        let running_slots = match self.build_history.get() {
+            Some(history) => history.running_slots(self.id.as_str()),
+            None => self.used_slots.load(Ordering::Acquire),
+        };
         let config = self.config.read().await;
         let transport = self.transport();
         let preflight_epoch = Arc::clone(&self.toolchain_preflight.read().await.epoch);
         CapabilityProbeContext {
             config: config.clone(),
-            started_at: Instant::now(),
+            started_at,
+            running_slots,
             generation: self.disk_capacity_generation.load(Ordering::Acquire),
             network_revision: *self.network_changes.borrow(),
             transport_generation: transport.disk_capacity_generation.load(Ordering::Acquire),
@@ -2668,7 +2712,8 @@ impl WorkerState {
                 context.transport_generation,
                 context.current_transport_generation,
                 context.started_at,
-            );
+            )
+            .map(|sample| sample.beside_own_slots(context.running_slots));
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 return false;
             }
@@ -3484,6 +3529,8 @@ pub(crate) fn is_definitive_failure(reason: &str) -> bool {
 /// Upper bound on per-worker project lanes: each lane is a full extra mirror.
 pub const MAX_PROJECT_LANES: u32 = 8;
 
+type SharedBuildHistory = Arc<std::sync::OnceLock<Arc<crate::history::BuildHistory>>>;
+
 /// Pool of all workers.
 #[derive(Clone)]
 pub struct WorkerPool {
@@ -3496,6 +3543,10 @@ pub struct WorkerPool {
     /// Track worker count atomically for sync access.
     worker_count: Arc<AtomicUsize>,
     disk_slot_policy: DiskSlotPolicy,
+    /// Shared with every worker, including those added before the daemon
+    /// loads its history. Without one, all of a worker's used slots count as
+    /// running builds.
+    build_history: SharedBuildHistory,
     /// Zero-slot hold for each newly added worker until its first disk sample.
     unmeasured_capacity_hold: Option<std::time::Duration>,
     /// Per-worker project lanes from daemon.toml `[project_lanes]` (bd-sgvod).
@@ -3526,6 +3577,7 @@ impl WorkerPool {
             recovered_absent_slots: Arc::new(RwLock::new(HashMap::new())),
             worker_count: Arc::new(AtomicUsize::new(0)),
             disk_slot_policy: DiskSlotPolicy::from(config),
+            build_history: SharedBuildHistory::default(),
             unmeasured_capacity_hold: None,
             project_lanes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             endpoint_changes: watch::channel(0).0,
@@ -3772,6 +3824,12 @@ impl WorkerPool {
         pools.push(pool);
     }
 
+    /// Tell capability probes where to find this daemon's running builds. Set
+    /// once at startup; a later call changes nothing.
+    pub(crate) fn set_build_history(&self, history: Arc<crate::history::BuildHistory>) {
+        let _ = self.build_history.set(history);
+    }
+
     /// Replace the per-worker project lane counts (`[project_lanes]` in
     /// daemon.toml, bd-sgvod). Unlisted workers keep one lane.
     pub fn set_project_lanes(&self, lanes: HashMap<String, u32>) {
@@ -3829,6 +3887,7 @@ impl WorkerPool {
             config,
             self.disk_slot_policy,
             self.endpoint_transports.clone(),
+            Arc::clone(&self.build_history),
         ));
         // Keep the durable intent lock through registry publication. Otherwise
         // an enable racing a remove/re-add could publish a stale disable (or
@@ -9459,6 +9518,94 @@ mod tests {
         plain.add_worker(recovered_worker_config("plain", 3)).await;
         let plain = plain.get(&WorkerId::new("plain")).await.unwrap();
         assert_eq!(plain.effective_total_slots().await, 3);
+    }
+
+    #[tokio::test]
+    async fn other_dispatchers_cpu_slots_make_a_worker_busy_until_they_finish() {
+        let worker = WorkerState::new(recovered_worker_config("shared", 8));
+        // Disk alone allows all eight slots.
+        let report = |cpu: Option<(u32, u64)>| WorkerCapabilities {
+            build_disk_free_gb: Some(200.0),
+            build_disk_total_gb: Some(400.0),
+            build_cpu_reservation_v1: cpu.map(|(capacity_slots, reserved_slots)| {
+                rch_common::types::BuildCpuReservation {
+                    capacity_slots,
+                    reserved_slots,
+                }
+            }),
+            ..Default::default()
+        };
+        let slots = async || {
+            (
+                worker.effective_total_slots().await,
+                worker.available_slots().await,
+            )
+        };
+
+        // Ten CPU slots, five held by others: three of this daemon's eight
+        // would be refused after their upload.
+        worker.set_capabilities(report(Some((10, 5)))).await;
+        assert_eq!(slots().await, (8, 5));
+        let endpoint = worker.endpoint_snapshot().await;
+        let request = execution_request(RequiredRuntime::None);
+        let requirements = ExecutionRequirements::new(&request);
+        let admit = async |count| {
+            worker
+                .reserve_slots_for_endpoint(count, &endpoint, &requirements)
+                .await
+                .is_some()
+        };
+        assert!(!worker.reserve_slots(6).await);
+        assert!(!admit(6).await);
+        assert!(admit(4).await);
+        assert_eq!(slots().await, (8, 1));
+
+        // Once this daemon's four slots appear in the report they are not
+        // charged twice.
+        worker.set_capabilities(report(Some((10, 9)))).await;
+        assert_eq!(slots().await, (8, 1));
+        // A build that ends during the probe was still in its report.
+        let context = worker.capability_probe_context().await;
+        worker.release_slots(4).await;
+        assert!(
+            worker
+                .publish_capabilities(context, report(Some((10, 9))))
+                .await
+        );
+        assert_eq!(slots().await, (8, 5));
+
+        // Others can fill the worker, even past its capacity. It is busy, not
+        // too small, so a request may wait for it.
+        worker.set_capabilities(report(Some((10, 12)))).await;
+        assert_eq!(slots().await, (8, 0));
+        assert!(!worker.reserve_slots(1).await);
+        worker.set_capabilities(report(Some((10, 0)))).await;
+        assert_eq!(slots().await, (8, 8));
+
+        // The worker's capacity itself is a lasting limit.
+        worker.set_capabilities(report(Some((6, 0)))).await;
+        assert_eq!(slots().await, (6, 6));
+
+        // No report, an expired one, or one a later event superseded: the
+        // daemon's own view.
+        worker.set_capabilities(report(None)).await;
+        assert_eq!(slots().await, (8, 8));
+        let mut expired = worker.capability_probe_context().await;
+        expired.started_at = Instant::now() - Duration::from_secs(91);
+        assert!(
+            worker
+                .publish_capabilities(expired, report(Some((10, 10))))
+                .await
+        );
+        assert_eq!(slots().await, (8, 8));
+        worker.set_capabilities(report(Some((10, 10)))).await;
+        assert_eq!(slots().await, (8, 0));
+        assert!(
+            worker
+                .invalidate_disk_capacity_for_endpoint(&endpoint)
+                .await
+        );
+        assert_eq!(slots().await, (8, 8));
     }
 
     #[tokio::test]

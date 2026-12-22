@@ -213,6 +213,21 @@ pub struct DiskCapacityObservation {
     /// Advisory per-filesystem limits from the same probe and endpoint.
     /// Includes this daemon's running jobs as well as other dispatchers'.
     ledger: Vec<rch_common::types::BuildDiskReservation>,
+    /// CPU slots from the same report, for every dispatcher's live builds.
+    cpu: Option<rch_common::types::BuildCpuReservation>,
+    /// Slots of this daemon's builds that ran there when the probe started.
+    /// The report does not say whose builds it counts; the rest are others'.
+    own_slots: u32,
+}
+
+/// What a worker's ledger leaves of its CPUs (see
+/// [`DiskCapacityObservation::ledger_cpu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LedgerCpu {
+    /// Slots the worker admits builds against, whoever launched them.
+    pub capacity: u32,
+    /// Slots other dispatchers' live builds hold.
+    pub others: u32,
 }
 
 impl DiskCapacityObservation {
@@ -241,6 +256,38 @@ impl DiskCapacityObservation {
             current_transport_generation,
             withheld_gib: 0,
             ledger: capabilities.build_disk_reservations_v1.clone(),
+            cpu: capabilities
+                .build_cpu_reservation_v1
+                .filter(|cpu| cpu.capacity_slots > 0),
+            own_slots: 0,
+        })
+    }
+
+    /// Record the slots of this daemon's builds that the report counts.
+    pub(crate) fn beside_own_slots(mut self, own_slots: u32) -> Self {
+        self.own_slots = own_slots;
+        self
+    }
+
+    /// The worker's CPU limit, only while this sample is its current,
+    /// unexpired probe. Without one the daemon knows its own builds alone.
+    ///
+    /// A build of this daemon's that launched during the probe can be in the
+    /// report but not in `own_slots`. It then counts twice until the next
+    /// probe, as its disk budget does: a request may wait that long, but does
+    /// not upload its source to a full worker.
+    ///
+    /// The other way round, a client reports `Execute` just before its last
+    /// checks and the worker's own admission. A probe in between finds the
+    /// build in `own_slots` but not in the report, so up to that many slots of
+    /// other dispatchers' builds look free until a later probe. The worker
+    /// then still refuses the launch, after the upload.
+    pub(crate) fn ledger_cpu(&self, worker_id: &str) -> Option<LedgerCpu> {
+        let cpu = self.cpu.filter(|_| self.is_current(worker_id))?;
+        let others = cpu.reserved_slots.saturating_sub(self.own_slots.into());
+        Some(LedgerCpu {
+            capacity: cpu.capacity_slots,
+            others: u32::try_from(others).unwrap_or(u32::MAX),
         })
     }
 
@@ -257,14 +304,18 @@ impl DiskCapacityObservation {
                 == self.transport_generation
     }
 
+    /// Whether this sample is `worker_id`'s current, unexpired probe.
+    fn is_current(&self, worker_id: &str) -> bool {
+        self.worker_id == worker_id
+            && self.observed_at.elapsed()
+                <= DiskPressurePolicyConfig::default().telemetry_stale_after
+            && self.generations_are_current()
+    }
+
     /// Free build-disk GiB, only while this sample is the worker's current,
     /// unexpired probe. Footprint learning must not start from stale space.
     pub(crate) fn current_free_gib(&self, worker_id: &str) -> Option<u64> {
-        (self.worker_id == worker_id
-            && self.observed_at.elapsed()
-                <= DiskPressurePolicyConfig::default().telemetry_stale_after
-            && self.generations_are_current())
-        .then_some(self.free_gib)
+        self.is_current(worker_id).then_some(self.free_gib)
     }
 
     pub(crate) fn observed_at(&self) -> Instant {

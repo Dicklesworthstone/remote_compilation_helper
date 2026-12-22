@@ -6971,18 +6971,23 @@ impl PoolCapacity {
         };
         let total_slots = worker.effective_total_slots().await;
         let used_slots = worker.used_slots();
+        // Other dispatchers' builds can hold some of the rest.
+        let free_slots = worker
+            .available_slots()
+            .await
+            .min(total_slots.saturating_sub(used_slots));
         let circuit_stats = worker.circuit_stats().await;
         let pressure = worker.pressure_assessment().await;
         let network_allowed = worker.background_network_allowed().await;
         if network_allowed
             && !worker.pinned_only()
-            && total_slots > used_slots
+            && free_slots > 0
             && matches!(status, WorkerStatus::Healthy | WorkerStatus::Degraded)
             && pressure.state != crate::disk_pressure::PressureState::Critical
             && ctx.worker_selector.health_allows_selection(&circuit_stats)
         {
             self.workers += 1;
-            self.slots = self.slots.saturating_add(total_slots - used_slots);
+            self.slots = self.slots.saturating_add(free_slots);
         }
         WorkerCapacity {
             admin_disable,
@@ -12374,6 +12379,88 @@ mod tests {
         let selected = response.unwrap().worker.expect("placed after the report");
         assert_eq!(selected.id.as_str(), "fresh");
         assert_eq!(ctx.history.queue_depth(), 0);
+    }
+
+    /// bd-cub1a: a worker whose CPU slots other dispatchers hold refuses a
+    /// build only after its source upload. The request must wait instead, and
+    /// start once a report shows room.
+    #[tokio::test]
+    async fn a_build_waits_for_a_worker_other_dispatchers_fill() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("shared", 4)).await;
+        let worker = pool.get(&WorkerId::new("shared")).await.unwrap();
+        let report = |reserved_slots| rch_common::WorkerCapabilities {
+            build_disk_free_gb: Some(200.0),
+            build_disk_total_gb: Some(400.0),
+            build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
+                capacity_slots: 8,
+                reserved_slots,
+            }),
+            ..Default::default()
+        };
+        worker.set_capabilities(report(7)).await;
+        let ctx = make_test_context(pool.clone());
+        pool.set_build_history(Arc::clone(&ctx.history));
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "crowded",
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+
+        let refused = handle_select_worker(&ctx, request.clone(), false, None)
+            .await
+            .unwrap();
+        assert!(refused.worker.is_none());
+        assert_eq!(refused.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(worker.used_slots(), 0);
+        // The pool summary shows the one slot that is really free.
+        assert_eq!(handle_ready(&ctx).await.total_available_slots, 1);
+
+        let finish = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_depth() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the request must queue");
+            worker.set_capabilities(report(6)).await;
+        };
+        let (response, ()) =
+            tokio::join!(handle_select_worker(&ctx, request, true, Some(30)), finish);
+        let response = response.unwrap();
+        let build_id = response.build_id.unwrap();
+        let selected = response.worker.expect("placed after the report");
+        assert_eq!(selected.id.as_str(), "shared");
+        assert_eq!(worker.used_slots(), 2);
+        assert_eq!(ctx.history.queue_depth(), 0);
+
+        // Six slots stay held there. They are all others' while this build
+        // uploads its source. Two are its own while it runs, which frees two
+        // for the next build. They are all others' again once it copies its
+        // results back.
+        for (phase, free) in [
+            (rch_common::BuildHeartbeatPhase::SyncUp, 0),
+            (rch_common::BuildHeartbeatPhase::Execute, 2),
+            (rch_common::BuildHeartbeatPhase::SyncDown, 0),
+        ] {
+            ctx.history
+                .record_build_heartbeat(BuildHeartbeatRequest {
+                    build_id,
+                    worker_id: WorkerId::new("shared"),
+                    hook_pid: None,
+                    local_wrapper_id: None,
+                    remote_pgid_file: None,
+                    phase: phase.clone(),
+                    detail: None,
+                    progress_counter: None,
+                    progress_percent: None,
+                })
+                .unwrap();
+            worker.set_capabilities(report(6)).await;
+            assert_eq!(worker.available_slots().await, free, "{phase:?}");
+            assert_eq!(handle_ready(&ctx).await.total_available_slots, free);
+        }
     }
 
     /// bd-7lyue: exercise the socket, durable queue and real reservation path.

@@ -808,6 +808,16 @@ impl OwnershipJournal {
 
 type ActiveWrite<'a> = RwLockWriteGuard<'a, HashMap<u64, ActiveBuildState>>;
 
+/// Opaque, so that printing a worker neither takes these locks nor lists every
+/// build.
+impl std::fmt::Debug for BuildHistory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BuildHistory")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Build history manager.
 ///
 /// Thread-safe ring buffer of recent builds with optional persistence.
@@ -1899,6 +1909,22 @@ impl BuildHistory {
         {
             warn!(path = %path.display(), %error, "could not persist build footprints");
         }
+    }
+
+    /// Slots of this daemon's builds whose command runs on `worker_id`, which
+    /// is when the worker's ledger counts them (from a moment later, see
+    /// `DiskCapacityObservation::ledger_cpu`). A build still uploading is not
+    /// in the ledger yet, and one copying its results back no longer is.
+    pub(crate) fn running_slots(&self, worker_id: &str) -> u32 {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .filter(|state| {
+                state.location == BuildLocation::Remote
+                    && state.worker_id == worker_id
+                    && matches!(state.heartbeat_phase, BuildHeartbeatPhase::Execute)
+            })
+            .fold(0, |slots, state| slots.saturating_add(state.slots))
     }
 
     /// Advisory selection uses the same budget and completion boundary checked

@@ -1581,6 +1581,17 @@ pub struct BuildDiskReservation {
     pub floor_bytes: u64,
 }
 
+/// CPU slots in the same worker ledger snapshot as [`BuildDiskReservation`].
+/// Every dispatcher's live builds count, without saying whose they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct BuildCpuReservation {
+    /// Slots the worker admits builds against.
+    pub capacity_slots: u32,
+    /// Slots charged to live builds. Can exceed the capacity.
+    pub reserved_slots: u64,
+}
+
 /// Mount reported by the same filesystem probe as a capacity reading.
 /// Diagnostic only. Neither location nor filesystem type authorizes placement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1790,6 +1801,10 @@ pub struct WorkerCapabilities {
     /// Older workers and unavailable snapshots omit this advisory constraint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_disk_reservations_v1: Vec<BuildDiskReservation>,
+    /// CPU slots the worker's build ledger has given out, for all dispatchers.
+    /// Older workers and unavailable snapshots omit this advisory constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_cpu_reservation_v1: Option<BuildCpuReservation>,
     /// Exact staging-root evidence when the dispatcher configures a worker
     /// override. Canonical projects and temporary storage retain their own
     /// measurements; they may live on different filesystems.
@@ -6044,6 +6059,18 @@ retry_max = 2
         assert_eq!(
             current.build_disk_reservations_v1[0].reserved_bytes,
             15 * BuildDiskBudget::GIB
+        );
+        assert_eq!(current.build_cpu_reservation_v1, None);
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        wire["build_cpu_reservation_v1"] =
+            serde_json::json!({ "capacity_slots": 10, "reserved_slots": 12 });
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            current.build_cpu_reservation_v1,
+            Some(BuildCpuReservation {
+                capacity_slots: 10,
+                reserved_slots: 12,
+            })
         );
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }

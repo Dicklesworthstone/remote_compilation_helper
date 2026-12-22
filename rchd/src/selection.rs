@@ -1886,12 +1886,12 @@ impl WorkerSelector {
 
         for (worker, circuit_state) in workers {
             let total_slots = worker.effective_total_slots().await;
+            let available_slots = worker.available_slots().await.min(total_slots);
             let config = worker.config.read().await;
             let worker_id = config.id.as_str().to_string();
             let speed_score = worker.get_speed_score();
-            let used_slots = worker.used_slots();
             let slot_availability = if total_slots > 0 {
-                total_slots.saturating_sub(used_slots) as f64 / total_slots as f64
+                available_slots as f64 / total_slots as f64
             } else {
                 0.0
             };
@@ -1921,7 +1921,7 @@ impl WorkerSelector {
             // Check if this worker can actually take the job
             let skip_reason = if *circuit_state == CircuitState::Open {
                 Some("circuit open".to_string())
-            } else if used_slots >= total_slots {
+            } else if available_slots == 0 {
                 Some("no slots available".to_string())
             } else {
                 None
@@ -4102,14 +4102,14 @@ impl WorkerSelector {
         let speed_score = (worker.get_speed_score() / 100.0).clamp(0.0, 1.0);
 
         let total_slots = worker.effective_total_slots().await;
-        let total_slots = if total_slots == 0 {
+        if total_slots == 0 {
             return 0.0; // Workers with 0 slots should never be selected
-        } else {
-            total_slots as f64
-        };
+        }
+        // Whoever holds them: this daemon's builds or another dispatcher's.
+        let busy_slots = total_slots.saturating_sub(worker.available_slots().await);
 
         // Load factor: penalize heavily loaded workers (0.5-1.0)
-        let utilization = (worker.used_slots() as f64 / total_slots).min(1.0);
+        let utilization = busy_slots as f64 / total_slots as f64;
         let load_factor = 1.0 - (utilization * 0.5);
 
         // Slot availability (0-1)
@@ -8721,6 +8721,56 @@ printf '%s\0' path-cargo "$RUSTUP_TOOLCHAIN" >> "$RCH_TEST_PROBE_LOG"
         // Should return a worker (either one is fine for this test)
         assert!(result.worker.is_some());
         assert_eq!(result.reason, SelectionReason::Success);
+    }
+
+    /// A worker other dispatchers nearly fill is as loaded as one this daemon
+    /// nearly fills, so a slightly faster one loses to an idle one (bd-cub1a).
+    #[tokio::test]
+    async fn balanced_selection_counts_other_dispatchers_load() {
+        let pool = WorkerPool::new();
+        for (id, speed, reserved_slots) in [("crowded", 81.0, 6), ("idle", 80.0, 0)] {
+            let worker = make_worker(id, 8, speed);
+            worker
+                .set_capabilities(rch_common::WorkerCapabilities {
+                    build_disk_free_gb: Some(200.0),
+                    build_disk_total_gb: Some(400.0),
+                    build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
+                        capacity_slots: 8,
+                        reserved_slots,
+                    }),
+                    ..Default::default()
+                })
+                .await;
+            pool.add_worker_state(worker).await;
+        }
+        let selector = WorkerSelector::with_config(
+            SelectionConfig {
+                strategy: SelectionStrategy::Balanced,
+                ..Default::default()
+            },
+            CircuitBreakerConfig::default(),
+        );
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "shared-fleet",
+            "estimated_cores": 1,
+        }))
+        .unwrap();
+
+        let selected = selector.select(&pool, &request).await.worker.unwrap();
+        assert_eq!(selected.config.read().await.id.as_str(), "idle");
+        let candidates: Vec<_> = pool
+            .all_workers()
+            .await
+            .into_iter()
+            .map(|worker| (worker, CircuitState::Closed))
+            .collect();
+        let audit = selector
+            .build_score_breakdowns(&candidates, &request, CacheUse::Build, Some("idle"))
+            .await;
+        for entry in &audit {
+            let free = if entry.selected { 1.0 } else { 0.25 };
+            assert!((entry.slot_availability - free).abs() < f64::EPSILON);
+        }
     }
 
     #[tokio::test]

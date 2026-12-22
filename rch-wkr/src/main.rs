@@ -1738,8 +1738,11 @@ async fn probe_capabilities(
         {
             roots.push(directory);
         }
-        match disk_supervisor::probe_build_disk_reservations(&roots) {
-            Ok(rows) => capabilities.build_disk_reservations_v1 = rows,
+        match disk_supervisor::probe_build_reservations(&roots) {
+            Ok(held) => {
+                capabilities.build_disk_reservations_v1 = held.disk;
+                capabilities.build_cpu_reservation_v1 = held.cpu;
+            }
             Err(error) => capabilities
                 .probe_warnings
                 .push(format!("build disk reservations unavailable: {error}")),

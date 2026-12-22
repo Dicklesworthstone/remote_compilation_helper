@@ -3463,6 +3463,10 @@ worker. Dead reservations become
 reusable only after a complete process census; live descendants keep their
 slots even after their original leader exits.
 
+`rch-wkr capabilities` reports these slots, so rchd counts the ones other
+dispatchers hold as busy before it picks a worker. A build that starts elsewhere
+between two reports can still fill a worker first.
+
 A full worker returns an attempt-specific prelaunch CPU refusal. `rch exec`
 tries another eligible worker within its existing retry limit only after exact
 completion, source ownership retirement, and acknowledged daemon release. This

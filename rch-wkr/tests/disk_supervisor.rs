@@ -301,7 +301,7 @@ fn stale_fixture_left_by_a_killed_run_is_made_readable_again() {
 // worker's real account-wide registry for the assertions below.
 #[cfg(debug_assertions)]
 #[test]
-fn capabilities_report_live_disk_reservations_once_without_pruning_the_ledger() {
+fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     let fixture = Fixture::new();
     let probe = || {
         let output = Command::new(WORKER)
@@ -322,17 +322,24 @@ fn capabilities_report_live_disk_reservations_once_without_pruning_the_ledger() 
                 .any(|w| w.contains("disk reservations unavailable")),
             "{caps:?}"
         );
-        caps.build_disk_reservations_v1
+        let cpu = caps.build_cpu_reservation_v1.expect("CPU report");
+        assert!(cpu.capacity_slots > 0);
+        (caps.build_disk_reservations_v1, cpu.reserved_slots)
     };
-    let (_, owner) = fixture.shell(
-        8 * MIB,
-        3 * MIB,
+    let (_, mut plan, mut command) = fixture.invocation(8 * MIB, 3 * MIB);
+    plan["cpu_slots"] = json!(1);
+    command.arg(plan.to_string()).args([
+        "tracked",
+        "/bin/sh",
+        "-c",
         "echo ready >ready; while [ ! -f done ]; do sleep 0.1; done",
-    );
+    ]);
+    let owner = OwnedGroup::spawn(command, None);
     owner.ready(&fixture.target.join("ready"));
     let ledger = fixture.registry.join("ledger.json");
     let before = fs::read(&ledger).unwrap();
-    let rows = probe();
+    let (rows, cpu_slots) = probe();
+    assert_eq!(cpu_slots, 1);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].reserved_bytes, 8 * MIB);
     assert_eq!(rows[0].floor_bytes, 3 * MIB);
@@ -341,7 +348,9 @@ fn capabilities_report_live_disk_reservations_once_without_pruning_the_ledger() 
     fs::write(fixture.target.join("done"), b"done").unwrap();
     let result = owner.finish();
     assert!(result.status.success(), "{result:?}");
-    assert!(probe().is_empty());
+    let (rows, cpu_slots) = probe();
+    assert!(rows.is_empty());
+    assert_eq!(cpu_slots, 0);
     assert_eq!(fs::read(&ledger).unwrap(), before);
 }
 
