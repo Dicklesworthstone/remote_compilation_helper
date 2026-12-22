@@ -366,6 +366,190 @@ fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
     assert_eq!(diagnosis["dry_run"]["pipeline_steps"][0]["skipped"], true);
 }
 
+/// `rch diagnose "<line>"` and `rch admit "<line>"` answer for the line the hook
+/// receives, and `rch exec` never passes a shell operator to a program
+/// (bd-0uh10). Every answer here comes from the real binary.
+#[cfg(unix)]
+#[test]
+fn previews_of_a_quoted_shell_line_agree_with_the_hook() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-line-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "bin", "config", "projects/app/sub"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    std::os::unix::fs::symlink(base.join("projects"), base.join("alias")).unwrap();
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {:?}\n[self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
+            base.join("absent.sock").to_str().unwrap(),
+            base.join("projects").to_str().unwrap(),
+            base.join("alias").to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+    // `diagnose` asks which bun version is here. Any other start is recorded.
+    for program in ["cargo", "bun", "xargs", "tee"] {
+        rch_common::testing::write_program(
+            &base.join("bin").join(program),
+            "#!/bin/sh\n[ \"$*\" = --version ] || echo \"$0 $*\" >> \"$HOME/program-ran\"\nexit 99\n",
+            0o700,
+        );
+    }
+    let run = |args: &[&str], input: &str, require: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", base.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", base.join("bin").display()),
+            )
+            .env("RCH_CONFIG_DIR", base.join("config"))
+            .env("RCH_STATE_HOME", base.join("home"))
+            .env("RCH_REQUIRE_REMOTE", require)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_NO_SELF_HEALING", "1")
+            .current_dir(base.join("projects/app"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A subcommand may exit without reading its empty input.
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    };
+    let hook = |line: &str, require: &str| {
+        let request = serde_json::json!({
+            "tool_name": "Bash", "tool_input": {"command": line}
+        });
+        let output = run(&[], &request.to_string(), require);
+        assert!(output.status.success(), "{line}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let preview = |command: &str, parts: &[&str], require: &str| {
+        let args = [&["--json", command, "--"], parts].concat();
+        let output = run(&args, "", require);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        doc["data"].clone()
+    };
+
+    let check = |line: &str, offloads: bool| {
+        // The ambient policy is about `rch exec`: a line the hook declines
+        // goes to the shell with or without it.
+        for require in ["0", "1"] {
+            let answer = hook(line, require);
+            assert_eq!(
+                answer.contains("rch exec -- "),
+                offloads,
+                "hook on {line:?} with RCH_REQUIRE_REMOTE={require}: {answer}"
+            );
+            assert!(!answer.contains("deny"), "{line:?}: {answer}");
+            let diagnosis = preview("diagnose", &[line], require);
+            assert_eq!(
+                diagnosis["decision"]["would_intercept"], offloads,
+                "diagnose on {line:?} with RCH_REQUIRE_REMOTE={require}: {diagnosis}"
+            );
+            assert!(
+                offloads
+                    || !diagnosis["decision"]["reason"]
+                        .to_string()
+                        .contains("refuse"),
+                "{diagnosis}"
+            );
+            // No daemon answers here, so an offload it would allow stays open.
+            let admission = preview("admit", &[line], require);
+            assert_eq!(
+                admission["recommendation"].as_str(),
+                (!offloads).then_some("local"),
+                "admit on {line:?} with RCH_REQUIRE_REMOTE={require}: {admission}"
+            );
+            assert_eq!(admission["is_compilation"], offloads, "{admission}");
+        }
+        if let Some(operator) = rch_common::first_shell_operator(line) {
+            for mode in [&["exec"][..], &["exec", "--job"]] {
+                let args = [mode, &["--", line]].concat();
+                let output = run(&args, "", "0");
+                let message = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{args:?}: {message}");
+                assert!(
+                    message.contains("[RCH-E301]") && message.contains(&format!("`{operator}`")),
+                    "{args:?}: {message}"
+                );
+                // A line the hook rewrites is answered with that rewrite.
+                assert_eq!(
+                    offloads,
+                    message.contains("use `") && message.contains("rch exec -- cargo"),
+                    "{args:?}: {message}"
+                );
+            }
+        }
+    };
+    let lines = [
+        ("cargo build --release", true),
+        ("cargo test -- 'a|b'", true),
+        ("cargo check --lib 2>&1 | head -n 20", true),
+        ("cargo build 2>&1", true),
+        ("cargo build | tee log.txt", true),
+        ("cargo build > log.txt", true),
+        ("cargo build &", true),
+        ("cd sub && cargo build", true),
+        ("cat input | cargo test", false),
+        ("cargo build | xargs rm", false),
+        ("cargo build || echo failed", false),
+        ("cargo build; echo done", false),
+        ("cargo build && echo done", false),
+        ("bun test && echo done", false),
+        ("cargo build < input", false),
+        ("cargo build $(cat flags)", false),
+        ("echo a | cat", false),
+    ];
+    // Each line starts the binary eight times or so; the lines are independent.
+    std::thread::scope(|scope| {
+        for lines in lines.chunks(5) {
+            scope.spawn(|| {
+                lines
+                    .iter()
+                    .for_each(|(line, offloads)| check(line, *offloads))
+            });
+        }
+    });
+
+    // An assignment in the line itself is a demand the hook enforces.
+    let line = "RCH_REQUIRE_REMOTE=1 cargo build && echo done";
+    assert!(hook(line, "0").contains("deny"));
+    let diagnosis = preview("diagnose", &[line], "0");
+    assert_eq!(diagnosis["decision"]["would_intercept"], false);
+    assert!(
+        diagnosis["decision"]["reason"]
+            .to_string()
+            .contains("Would refuse"),
+        "{diagnosis}"
+    );
+    assert_eq!(preview("admit", &[line], "0")["recommendation"], "defer");
+
+    // Separate arguments were already unquoted by the caller's shell, so an
+    // operator among them is text for the program.
+    let literal = ["cargo", "test", "--", "|", "xargs"];
+    let diagnosis = preview("diagnose", &literal, "0");
+    assert_eq!(diagnosis["command"], "cargo test -- '|' xargs");
+    assert_eq!(diagnosis["decision"]["would_intercept"], true);
+
+    let started = std::fs::read_to_string(base.join("home/program-ran")).unwrap_or_default();
+    assert_eq!(started, "", "a preview or a refusal started a program");
+}
+
 /// Exercise the real CLI and Unix-socket requests against a refusing protocol
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]
@@ -8319,6 +8503,148 @@ fn cli_envelope_contract_test_json_and_toon_parity() {
         diags.contains("DOC-E030") && diags.contains("transfer.remote_base"),
         "expected DOC-E030 for transfer.remote_base, got: {diags}"
     );
+}
+
+/// `rch daemon logs` once printed lines from a daemon that had stopped eight
+/// days earlier, with nothing to tell them from the running daemon's (bd-60n1u).
+#[cfg(unix)]
+#[test]
+fn daemon_logs_warn_before_lines_the_running_daemon_did_not_write() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+
+    let root = rch_common::testing::short_socket_dir();
+    let home = root.path().canonicalize().unwrap();
+    let socket = home.join("d.sock");
+    let status = json!({
+        "daemon": {"pid": 4242, "uptime_secs": 1, "version": "fixture", "socket_path": socket,
+            "started_at": "2026-12-22T05:42:17+00:00", "workers_total": 0, "workers_healthy": 0,
+            "slots_total": 0, "slots_available": 0},
+        "workers": [], "active_builds": [], "recent_builds": [], "issues": [],
+        "stats": {"total_builds": 0, "success_count": 0, "failure_count": 0,
+            "remote_count": 0, "local_count": 0, "avg_duration_ms": 0}
+    });
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    // Ends with the test process.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(request, "GET /status\n");
+            write!(stream, "HTTP/1.1 200 OK\r\n\r\n{status}").unwrap();
+        }
+    });
+    rch_common::testing::write_program(
+        &home.join("journalctl"),
+        "#!/bin/sh\ncat \"$HOME/journal.err\" >&2\ncat \"$HOME/journal\"\nexit \"$(cat \"$HOME/journal.exit\")\"\n",
+        0o700,
+    );
+    let path = std::env::join_paths([home.as_path(), "/usr/bin".as_ref(), "/bin".as_ref()]);
+    let path = path.unwrap();
+    let hint = "Hint: You are currently not seeing messages from the system.\n";
+    let journal = |lines: &str, stderr: &str, exit: &str| {
+        std::fs::write(home.join("journal"), lines).unwrap();
+        std::fs::write(home.join("journal.err"), stderr).unwrap();
+        std::fs::write(home.join("journal.exit"), exit).unwrap();
+    };
+    let command = |json: bool, socket: &std::path::Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        command
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", &path)
+            .env("RCH_CONFIG_DIR", home.join("config"))
+            .env("RCH_SOCKET_PATH", socket)
+            .current_dir(&home)
+            .arg("--no-self-healing")
+            .args(json.then_some("--json"))
+            .args(["daemon", "logs", "-n", "20"]);
+        command
+    };
+    let read_json = |socket: &std::path::Path| -> Value {
+        let output = command(true, socket).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        body["data"].clone()
+    };
+    // Both streams in the order they were written, as a terminal shows them.
+    let read_terminal = || {
+        let file = home.join("terminal");
+        let out = std::fs::File::create(&file).unwrap();
+        let err = out.try_clone().unwrap();
+        let status = command(false, &socket).stdout(out).stderr(err).status();
+        assert!(status.unwrap().success());
+        std::fs::read_to_string(file).unwrap()
+    };
+    let warning = "not from the running daemon (pid 4242, started 2026-12-22T05:42:17Z)";
+    let old = "2026-12-14T03:35:52-05:00 host rchd[99]: old line\n";
+    let new = "2026-12-22T00:42:18-05:00 host rchd[4242]: new line\n";
+
+    journal(old, hint, "0");
+    let logs = read_json(&socket);
+    assert_eq!(logs["current"], false);
+    assert_eq!(logs["newest_line_at"], "2026-12-14T08:35:52Z");
+    assert_eq!(logs["daemon_started_at"], "2026-12-22T05:42:17Z");
+    assert_eq!(logs["daemon_pid"], 4242);
+    assert!(logs["warning"].as_str().unwrap().contains(warning));
+    let shown = read_terminal();
+    let warned = shown.find(warning).unwrap_or_else(|| panic!("{shown}"));
+    assert!(warned < shown.find("old line").unwrap(), "{shown}");
+    assert_contains(&shown, "sudo journalctl _PID=4242");
+
+    journal(&format!("{old}{new}"), hint, "0");
+    let logs = read_json(&socket);
+    assert_eq!(logs["current"], true);
+    assert!(logs.get("warning").is_none(), "{logs}");
+    let shown = read_terminal();
+    assert_contains(&shown, "new line");
+    assert!(!shown.contains("not from the running daemon"), "{shown}");
+
+    // No lines, then a journal this user may not open.
+    for (lines, stderr, exit) in [
+        ("-- No entries --\n", hint, "0"),
+        (
+            "",
+            "No journal files were opened due to insufficient permissions.\n",
+            "1",
+        ),
+    ] {
+        journal(lines, stderr, exit);
+        let logs = read_json(&socket);
+        assert_eq!(logs["current"], false, "{logs}");
+        assert_contains(
+            logs["warning"].as_str().unwrap(),
+            "sudo journalctl _PID=4242",
+        );
+    }
+
+    // The same with a log file: stale until the running daemon writes to it.
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    let log = home.join("config/daemon.log");
+    std::fs::write(
+        &log,
+        "2026-12-20T00:00:00.000000Z  INFO rchd: old file line\n",
+    )
+    .unwrap();
+    let shown = read_terminal();
+    let warned = shown.find(warning).unwrap_or_else(|| panic!("{shown}"));
+    assert!(warned < shown.find("old file line").unwrap(), "{shown}");
+    // An old file does not hide the journal the daemon writes to.
+    journal(new, "", "0");
+    assert_eq!(read_json(&socket)["log_file"], "journalctl --user -u rchd");
+    journal("-- No entries --\n", "", "0");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    writeln!(file, "2026-12-22T05:42:18.000000Z  INFO rchd: ready").unwrap();
+    let logs = read_json(&socket);
+    assert_eq!(logs["log_file"], log.display().to_string());
+    assert_eq!(logs["current"], true, "{logs}");
+
+    // With no daemon to compare with, `current` is null and nothing is claimed.
+    let logs = read_json(&home.join("absent.sock"));
+    assert_eq!(logs.get("current"), Some(&Value::Null), "{logs}");
+    assert_eq!(logs["found"], true);
+    assert!(logs.get("warning").is_none(), "{logs}");
 }
 
 /// Real-CLI verification for `bd-session-history-remediation-ocv9i.4.3`:

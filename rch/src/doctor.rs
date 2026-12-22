@@ -6051,7 +6051,39 @@ async fn check_admission_health(
     };
     print_check_result(&check, ctx);
     checks.push(check);
+    if admission.is_some() {
+        let check = daemon_log_check(crate::commands::observe_daemon_logs(1).await);
+        print_check_result(&check, ctx);
+        checks.push(check);
+    }
     admission
+}
+
+/// A running daemon whose lines cannot be read hides its errors, and
+/// `rch daemon logs` then has only an earlier daemon's lines to show.
+fn daemon_log_check(logs: crate::commands::types::DaemonLogsResponse) -> CheckResult {
+    let (status, message) = match logs.current {
+        Some(true) => (CheckStatus::Pass, "The running daemon's log is readable"),
+        Some(false) => (
+            CheckStatus::Warning,
+            "The running daemon's log cannot be read",
+        ),
+        None => (
+            CheckStatus::Skipped,
+            "Daemon status is unavailable; its log was not checked",
+        ),
+    };
+    CheckResult {
+        category: "daemon".into(),
+        name: "daemon_log".into(),
+        status,
+        message: message.into(),
+        details: logs.warning.or(logs.log_file),
+        suggestion: (logs.current == Some(false)).then(|| "rch daemon logs".into()),
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
+    }
 }
 
 async fn check_cancellation_health(checks: &mut Vec<CheckResult>, ctx: &OutputContext) {

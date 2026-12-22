@@ -7,6 +7,7 @@ use crate::status_types::extract_json_body;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use rch_common::process_identity::{
     OwnerPresence, ProcessIdentity, ProcessObservation, observe_process, owner_presence,
 };
@@ -2233,134 +2234,272 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
     Ok(())
 }
 
-/// Show daemon logs.
-pub fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
-    let style = ctx.theme();
+/// The daemon answering on the configured socket.
+struct RunningDaemon {
+    pid: u32,
+    started_at: DateTime<Utc>,
+}
 
-    // Try common log file locations first
-    let log_paths = vec![
-        PathBuf::from("/tmp/rchd.log"),
-        config_dir()
-            .map(|d| d.join("daemon.log"))
-            .unwrap_or_default(),
-        config_dir()
-            .map(|d| d.join("logs").join("daemon.log"))
-            .unwrap_or_default(),
-        dirs::cache_dir()
-            .map(|d| d.join("rch").join("daemon.log"))
-            .unwrap_or_default(),
-    ];
+/// One place daemon lines can be read from, with its last lines.
+struct LogSource {
+    name: String,
+    lines: Vec<String>,
+    newest_line_at: Option<DateTime<Utc>>,
+    /// The process the newest line names. Only the journal records it.
+    newest_line_pid: Option<u32>,
+}
 
-    for path in &log_paths {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            let all_lines: Vec<&str> = content.lines().collect();
-            let start = all_lines.len().saturating_sub(lines);
-            let log_lines: Vec<String> = all_lines[start..].iter().map(|s| s.to_string()).collect();
-
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some(path.display().to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log file"),
-                    style.muted(":"),
-                    style.value(&path.display().to_string())
-                );
-
-                for line in &all_lines[start..] {
-                    println!("{}", line);
-                }
-            }
-
-            return Ok(());
-        }
+impl LogSource {
+    fn is_current(&self, daemon: &RunningDaemon) -> bool {
+        // The daemon reports its start in whole seconds, up to one second late.
+        self.newest_line_at
+            .is_some_and(|at| at >= daemon.started_at - chrono::Duration::seconds(1))
+            && self.newest_line_pid.is_none_or(|pid| pid == daemon.pid)
     }
+}
 
-    // No log files found - try journald (for systemd service)
-    if let Ok(output) = std::process::Command::new("journalctl")
-        .args([
-            "--user",
-            "-u",
-            "rchd",
-            "-n",
-            &lines.to_string(),
-            "--no-pager",
-        ])
+fn daemon_log_paths() -> Vec<PathBuf> {
+    let config = config_dir();
+    [
+        Some(PathBuf::from("/tmp/rchd.log")),
+        config.as_ref().map(|d| d.join("daemon.log")),
+        config.as_ref().map(|d| d.join("logs").join("daemon.log")),
+        dirs::cache_dir().map(|d| d.join("rch").join("daemon.log")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The time at the start of a log line, in `rchd`'s text or JSON format or in
+/// journalctl's `short-iso` format. Continuation lines have none.
+fn log_line_time(line: &str) -> Option<DateTime<Utc>> {
+    let plain = ::console::strip_ansi_codes(line);
+    let text = plain.trim_start();
+    let stamp = match text.split_once("\"timestamp\":\"") {
+        Some((_, rest)) if text.starts_with('{') => rest.split('"').next()?,
+        _ => text.split_whitespace().next()?,
+    };
+    DateTime::parse_from_rfc3339(stamp)
+        // Older systemd prints the offset without a colon.
+        .or_else(|_| DateTime::parse_from_str(stamp, "%Y-%m-%dT%H:%M:%S%.f%z"))
+        .ok()
+        .map(|time| time.with_timezone(&Utc))
+}
+
+/// The process in a journal line such as `2026-12-22T10:31:03-05:00 host rchd[42]: …`.
+fn journal_line_pid(line: &str) -> Option<u32> {
+    let tag = line.split_whitespace().nth(2)?;
+    tag.strip_prefix("rchd[")?.strip_suffix("]:")?.parse().ok()
+}
+
+fn read_log_file(path: &Path, lines: usize) -> std::io::Result<LogSource> {
+    let content = std::fs::read(path)?;
+    let content = String::from_utf8_lossy(&content);
+    let all: Vec<&str> = content.lines().collect();
+    let written = || {
+        let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+        (!all.is_empty()).then(|| DateTime::<Utc>::from(modified))
+    };
+    Ok(LogSource {
+        name: path.display().to_string(),
+        newest_line_at: all
+            .iter()
+            .rev()
+            .find_map(|l| log_line_time(l))
+            .or_else(written),
+        newest_line_pid: None,
+        lines: all[all.len().saturating_sub(lines)..]
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    })
+}
+
+/// Read the service's journal. The flag is true when journalctl says this user
+/// cannot see every message.
+fn read_journal(lines: usize) -> (Option<LogSource>, bool) {
+    let Ok(output) = std::process::Command::new("journalctl")
+        .args(["--user", "-u", "rchd", "-o", "short-iso", "-n"])
+        .arg(lines.to_string())
+        .arg("--no-pager")
         .output()
-        && output.status.success()
+    else {
+        return (None, false);
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    let restricted = stderr.contains("not seeing messages") || stderr.contains("permission");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<String> = stdout.lines().map(ToString::to_string).collect();
+    if !output.status.success()
+        || lines.is_empty()
+        || stdout.contains("-- No entries --")
+        || stdout.contains("No journal files were found")
     {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let log_lines: Vec<String> = stdout.lines().map(|s| s.to_string()).collect();
+        return (None, restricted);
+    }
+    let newest = lines
+        .iter()
+        .rev()
+        .find_map(|line| Some((log_line_time(line)?, journal_line_pid(line))));
+    let source = LogSource {
+        name: "journalctl --user -u rchd".to_string(),
+        newest_line_at: newest.map(|(at, _)| at),
+        newest_line_pid: newest.and_then(|(_, pid)| pid),
+        lines,
+    };
+    (Some(source), restricted)
+}
 
-        // Check if we got actual log output (not just "No entries")
-        if !log_lines.is_empty()
-            && !stdout.contains("-- No entries --")
-            && !stdout.contains("No journal files were found")
-        {
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some("journalctl --user -u rchd".to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log source"),
-                    style.muted(":"),
-                    style.value("journalctl --user -u rchd")
-                );
+/// Prefer a source the running daemon writes to; otherwise the newest one.
+/// Without a daemon to compare with, the first source is as good as any.
+fn choose_log_source(
+    mut sources: Vec<LogSource>,
+    daemon: Option<&RunningDaemon>,
+) -> Option<LogSource> {
+    let index = match daemon {
+        None => 0,
+        Some(daemon) => sources
+            .iter()
+            .position(|source| source.is_current(daemon))
+            .or_else(|| {
+                let newest = sources.iter().map(|source| source.newest_line_at).max()?;
+                sources
+                    .iter()
+                    .position(|source| source.newest_line_at == newest)
+            })?,
+    };
+    (index < sources.len()).then(|| sources.swap_remove(index))
+}
 
-                for line in &log_lines {
-                    println!("{}", line);
-                }
-            }
+fn log_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
 
-            return Ok(());
+fn log_age(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let seconds = (now - at).num_seconds().max(0);
+    match seconds {
+        0..60 => format!("{seconds} s ago"),
+        60..3_600 => format!("{} min ago", seconds / 60),
+        3_600..86_400 => format!("{} h ago", seconds / 3_600),
+        _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+fn daemon_logs_response(
+    sources: Vec<LogSource>,
+    journal_restricted: bool,
+    daemon: Option<&RunningDaemon>,
+    now: DateTime<Utc>,
+) -> DaemonLogsResponse {
+    let source = choose_log_source(sources, daemon);
+    let current = daemon.map(|daemon| source.as_ref().is_some_and(|s| s.is_current(daemon)));
+    let warning = daemon.filter(|_| current == Some(false)).map(|daemon| {
+        let process = format!("pid {}, started {}", daemon.pid, log_time(daemon.started_at));
+        let found = match source.as_ref().map(|source| source.newest_line_at) {
+            None => format!("No log lines from the running daemon ({process}) could be read."),
+            Some(None) => format!("These lines may not be from the running daemon ({process})."),
+            Some(Some(at)) => format!(
+                "These lines are not from the running daemon ({process}). The newest is from {} ({}).",
+                log_time(at),
+                log_age(at, now)
+            ),
+        };
+        let place = if journal_restricted {
+            format!(
+                "This user cannot read the whole journal. Try: sudo journalctl _PID={} -n 100",
+                daemon.pid
+            )
+        } else {
+            "The log may have been rotated or be somewhere else. A daemon started by \
+             `rch daemon start` without a service manager keeps no log."
+                .to_string()
+        };
+        format!("{found} {place}")
+    });
+    DaemonLogsResponse {
+        found: source.is_some(),
+        newest_line_at: source.as_ref().and_then(|s| s.newest_line_at).map(log_time),
+        daemon_pid: daemon.map(|daemon| daemon.pid),
+        daemon_started_at: daemon.map(|daemon| log_time(daemon.started_at)),
+        current,
+        warning,
+        log_file: source.as_ref().map(|source| source.name.clone()),
+        lines: source.map(|source| source.lines).unwrap_or_default(),
+    }
+}
+
+/// Read the last daemon log lines and say whether the running daemon wrote them.
+pub(crate) async fn observe_daemon_logs(lines: usize) -> DaemonLogsResponse {
+    let daemon = crate::status_display::query_daemon_full_status()
+        .await
+        .ok()
+        .and_then(|status| {
+            let started = DateTime::parse_from_rfc3339(&status.daemon.started_at).ok()?;
+            Some(RunningDaemon {
+                pid: status.daemon.pid,
+                started_at: started.with_timezone(&Utc),
+            })
+        });
+    let mut sources = Vec::new();
+    for path in daemon_log_paths() {
+        match read_log_file(&path, lines) {
+            Ok(source) if source.lines.is_empty() => {}
+            Ok(source) => sources.push(source),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => eprintln!("Cannot read {}: {error}", path.display()),
         }
     }
+    let (journal, journal_restricted) = read_journal(lines);
+    sources.extend(journal);
+    daemon_logs_response(sources, journal_restricted, daemon.as_ref(), Utc::now())
+}
 
-    // No logs found anywhere
+/// Show daemon logs.
+pub async fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
+    let style = ctx.theme();
+    let logs = observe_daemon_logs(lines).await;
+
+    // On stderr, so it is still seen when the lines go to a filter.
+    if let Some(warning) = &logs.warning {
+        eprintln!("{} {warning}", StatusIndicator::Warning.display(style));
+    }
     if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
-            "daemon logs",
-            DaemonLogsResponse {
-                log_file: None,
-                lines: vec![],
-                found: false,
-            },
-        ));
-    } else {
-        println!(
-            "{} No log file found.",
-            StatusIndicator::Warning.display(style)
-        );
-        println!("\n{}", style.key("Checked locations:"));
-        for path in &log_paths {
-            if !path.as_os_str().is_empty() {
-                println!("  {}", style.muted(&format!("• {}", path.display())));
-            }
-        }
-        println!("  {}", style.muted("• journalctl --user -u rchd"));
-        println!();
-        println!(
-            "{} If running via systemd, use: {}",
-            StatusIndicator::Info.display(style),
-            style.highlight("journalctl --user -u rchd -f")
-        );
+        let _ = ctx.json(&ApiResponse::ok("daemon logs", logs));
+        return Ok(());
     }
 
+    if let Some(name) = &logs.log_file {
+        println!(
+            "{} {} {}",
+            style.key("Log source"),
+            style.muted(":"),
+            style.value(name)
+        );
+        if let Some(at) = &logs.newest_line_at {
+            println!(
+                "{} {} {}",
+                style.key("Newest line"),
+                style.muted(":"),
+                style.value(at)
+            );
+        }
+        println!();
+        for line in &logs.lines {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+
+    println!(
+        "{} No log file found.",
+        StatusIndicator::Warning.display(style)
+    );
+    println!("\n{}", style.key("Checked locations:"));
+    for path in daemon_log_paths() {
+        println!("  {}", style.muted(&format!("• {}", path.display())));
+    }
+    println!("  {}", style.muted("• journalctl --user -u rchd"));
     Ok(())
 }
 
@@ -2368,6 +2507,123 @@ pub fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[test]
+    fn log_line_time_reads_each_format_and_skips_continuation_lines() {
+        let expected = "2026-12-22T15:31:03Z";
+        for line in [
+            "\u{1b}[2m2026-12-22T15:31:03.065690Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m rchd: x",
+            "  2026-12-22T15:31:03.065690Z  WARN rchd::health: until 2027-01-01T00:00:00Z",
+            r#"{"timestamp":"2026-12-22T15:31:03.065690Z","level":"WARN"}"#,
+            "2026-12-22T10:31:03-05:00 host rchd[42]: ready",
+            "2026-12-22T10:31:03-0500 host rchd[42]: ready",
+        ] {
+            assert_eq!(
+                log_line_time(line).map(log_time).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
+        for line in [
+            "",
+            "    at rchd/src/health.rs:853 on ThreadId(2682)",
+            "lease until 2027-01-01T00:00:00Z",
+            r#"message "timestamp":"2026-12-22T15:31:03Z""#,
+        ] {
+            assert_eq!(log_line_time(line), None, "{line}");
+        }
+        for (line, pid) in [
+            ("2026-12-22T10:31:03-05:00 host rchd[42]: ready", Some(42)),
+            ("2026-12-22T10:31:03-05:00 host systemd[7]: Started", None),
+            ("-- Boot 1 --", None),
+        ] {
+            assert_eq!(journal_line_pid(line), pid, "{line}");
+        }
+    }
+
+    #[test]
+    fn daemon_logs_say_whether_the_running_daemon_wrote_them() {
+        let time = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let daemon = RunningDaemon {
+            pid: 42,
+            started_at: time("2026-12-22T05:42:17Z"),
+        };
+        let now = time("2026-12-22T14:05:00Z");
+        let source = |name: &str, at: &str, pid| LogSource {
+            name: name.into(),
+            lines: vec![format!("line from {name}")],
+            newest_line_at: Some(time(at)),
+            newest_line_pid: pid,
+        };
+        let old_file = || source("old.log", "2026-12-01T00:00:00Z", None);
+
+        for (sources, chosen, current) in [
+            // A line logged during startup can precede the reported start.
+            (
+                vec![source("j", "2026-12-22T05:42:16Z", Some(42))],
+                "j",
+                true,
+            ),
+            (vec![source("f", "2026-12-22T05:42:17Z", None)], "f", true),
+            (vec![source("f", "2026-12-22T05:42:15Z", None)], "f", false),
+            // Another process, even after the start; and a reused pid before it.
+            (
+                vec![source("j", "2026-12-22T06:00:00Z", Some(41))],
+                "j",
+                false,
+            ),
+            (
+                vec![source("j", "2026-12-14T08:35:52Z", Some(42))],
+                "j",
+                false,
+            ),
+            // An old file must not hide a current journal, or a newer stale one.
+            (
+                vec![old_file(), source("j", "2026-12-22T06:00:00Z", Some(42))],
+                "j",
+                true,
+            ),
+            (
+                vec![old_file(), source("j", "2026-12-14T08:35:52Z", Some(9))],
+                "j",
+                false,
+            ),
+        ] {
+            let logs = daemon_logs_response(sources, false, Some(&daemon), now);
+            assert_eq!(logs.log_file.as_deref(), Some(chosen));
+            assert_eq!(logs.lines, [format!("line from {chosen}")]);
+            assert_eq!(logs.current, Some(current), "{chosen}");
+            assert_eq!(logs.warning.is_none(), current, "{:?}", logs.warning);
+        }
+
+        let stale = source("j", "2026-12-14T08:35:52Z", Some(9));
+        let warning = daemon_logs_response(vec![stale], true, Some(&daemon), now)
+            .warning
+            .unwrap();
+        for part in [
+            "not from the running daemon (pid 42, started 2026-12-22T05:42:17Z)",
+            "2026-12-14T08:35:52Z (8 d ago)",
+            "sudo journalctl _PID=42",
+        ] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+
+        let nothing = daemon_logs_response(vec![], false, Some(&daemon), now);
+        assert_eq!((nothing.found, nothing.current), (false, Some(false)));
+        assert!(nothing.warning.unwrap().contains("keeps no log"));
+
+        let stopped = daemon_logs_response(vec![old_file()], true, None, now);
+        assert_eq!((stopped.found, stopped.current), (true, None));
+        assert!(stopped.warning.is_none());
+        assert_eq!(
+            stopped.newest_line_at.as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+    }
 
     #[cfg(unix)]
     #[test]

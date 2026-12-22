@@ -33,7 +33,7 @@ pub mod ui;
 mod update;
 mod worker_toolchains;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::CompleteEnv;
 use rch_common::{ApiError, ApiResponse, ErrorCode, LogConfig};
@@ -5213,7 +5213,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             DaemonAdmissionAction::Recover => commands::daemon_admission_recover(ctx).await?,
         },
         DaemonAction::Logs { lines } => {
-            commands::daemon_logs(lines, ctx)?;
+            commands::daemon_logs(lines, ctx).await?;
         }
         DaemonAction::Reload => {
             commands::daemon_reload(ctx).await?;
@@ -5379,9 +5379,20 @@ async fn handle_config(action: ConfigAction, ctx: &OutputContext) -> Result<()> 
 }
 
 async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::diagnose(&joined, dry_run, ctx).await?;
+    let line = previewed_command(&command)?;
+    commands::diagnose(&line, dry_run, ctx).await?;
     Ok(())
+}
+
+/// The command line a preview judges, seen from the directory its build runs
+/// in: config, toolchain and placement of `cd app && cargo build` are `app`'s.
+fn previewed_command(command: &[String]) -> Result<String> {
+    let line = hook::preview_command(command);
+    if let Some(directory) = hook::rewrite_directory(&line, &std::env::current_dir()?) {
+        std::env::set_current_dir(&directory)
+            .with_context(|| format!("cannot enter {}", directory.display()))?;
+    }
+    Ok(line)
 }
 
 async fn handle_admit(
@@ -5392,8 +5403,8 @@ async fn handle_admit(
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::admit(&joined, job, require_tool, worker, require_remote, ctx).await
+    let line = previewed_command(&command)?;
+    commands::admit(&line, job, require_tool, worker, require_remote, ctx).await
 }
 
 /// `rch cache warm` per-worker result (br-4zm6u). Emitted in the JSON

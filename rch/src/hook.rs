@@ -5655,11 +5655,21 @@ pub async fn run_exec(
                 && !no_overlay),
         "--sync-only requires ordinary working-tree sources and conflicts with jobs, result collection, clean overlays, and source-content receipts"
     );
-    if shell_wrapped_cargo_command(&command_parts) {
+    let refused_form = shell_line_refusal(&command_parts)
+        .map(|message| ("quoted shell command line", message))
+        .or_else(|| {
+            shell_wrapped_cargo_command(&command_parts).then(|| {
+                (
+                    "shell-wrapped cargo command",
+                    "refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly".to_owned(),
+                )
+            })
+        });
+    if let Some((reason, message)) = refused_form {
         let reporter = HookReporter::new(OutputVisibility::Summary);
         let refusal = ExecRefusal::new(RefusalSource::Classification);
         reporter.summary_critical(&format!(
-            "[{}] refusing shell-wrapped cargo command: RCH cannot safely synchronize its artifacts; invoke `rch exec -- cargo ...` directly",
+            "[{}] {message}",
             ErrorCode::BuildUnknownCommand.code_string()
         ));
         emit_exec_envelope(&ExecResultEnvelope {
@@ -5667,7 +5677,7 @@ pub async fn run_exec(
             command: &command,
             outcome: "refused",
             location: "local",
-            fallback_reason: Some("shell-wrapped cargo command"),
+            fallback_reason: Some(reason),
             worker_id: None,
             remote_exit_code: None,
             measurements: ExecMeasurements::default().finish(exec_start.elapsed()),
@@ -8395,8 +8405,8 @@ pub(crate) use command_parsing::{
     cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
     exec_requires_remote, extract_project_name, extract_project_name_with_policy,
     job_estimate_is_default, join_exec_command, lease_command_fingerprint,
-    local_fallback_forbidden, preferred_workers, project_topology_local_reason,
-    role_requires_remote,
+    local_fallback_forbidden, preferred_workers, preview_command, project_topology_local_reason,
+    rewrite_directory, role_requires_remote, shell_line_refusal,
 };
 use command_parsing::{exec_argv, is_shell_assignment, normalize_exec_command_parts};
 
