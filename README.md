@@ -3474,7 +3474,11 @@ between two reports can still fill a worker first.
 
 A full worker returns an attempt-specific prelaunch CPU refusal. `rch exec`
 tries another eligible worker within its existing retry limit only after exact
-completion, source ownership retirement, and acknowledged daemon release. This
+completion, source ownership retirement, and acknowledged daemon release. If no
+other worker can take the build, for example because `RCH_WORKER` names only this
+one, it queues for the full worker again. Each such wait uses one retry and can
+last as long as the first one (`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`). A
+command with a source-content receipt never retries, so it does not wait. This
 normal contention does not mark the worker unhealthy or report disk pressure.
 Deploy `rch-wkr` with `disk-supervise probe-cpu` support before using this path;
 an older binary refuses before execution. Automatic Cargo parallelism is capped

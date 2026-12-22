@@ -12468,6 +12468,63 @@ mod tests {
         }
     }
 
+    /// bd-skhca: a client whose only worker refused the build as full asks for
+    /// that worker again. While other dispatchers hold its CPU slots or its
+    /// disk, the request must queue and not be refused.
+    #[tokio::test]
+    async fn a_build_pinned_to_a_worker_other_dispatchers_fill_queues_for_it() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        for (shortage, held_slots, held_gib) in [("cpu", 7, 0), ("disk", 0, 180)] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("shared", 4)).await;
+            let worker = pool.get(&WorkerId::new("shared")).await.unwrap();
+            let report = |reserved_slots, reserved_gib| rch_common::WorkerCapabilities {
+                build_disk_free_gb: Some(200.0),
+                build_disk_total_gb: Some(400.0),
+                build_disk_reservations_v1: vec![rch_common::types::BuildDiskReservation {
+                    free_bytes: 200 * GIB,
+                    reserved_bytes: reserved_gib * GIB,
+                    floor_bytes: 10 * GIB,
+                }],
+                build_cpu_reservation_v1: Some(rch_common::types::BuildCpuReservation {
+                    capacity_slots: 8,
+                    reserved_slots,
+                }),
+                ..Default::default()
+            };
+            worker.set_capabilities(report(held_slots, held_gib)).await;
+            let ctx = make_test_context(pool.clone());
+            pool.set_build_history(Arc::clone(&ctx.history));
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "crowded",
+                "estimated_cores": 2,
+                "disk_headroom_gib": 20,
+                "preferred_workers": ["shared"],
+            }))
+            .unwrap();
+
+            let room = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while ctx.history.queue_depth() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{shortage}: the request must queue"));
+                assert_eq!(worker.used_slots(), 0, "{shortage}");
+                worker.set_capabilities(report(0, 0)).await;
+            };
+            let (response, ()) =
+                tokio::join!(handle_select_worker(&ctx, request, true, Some(30)), room);
+            let selected = response
+                .unwrap()
+                .worker
+                .unwrap_or_else(|| panic!("{shortage}: placed after the report"));
+            assert_eq!(selected.id.as_str(), "shared", "{shortage}");
+            assert_eq!(ctx.history.queue_depth(), 0, "{shortage}");
+        }
+    }
+
     /// bd-7lyue: exercise the socket, durable queue and real reservation path.
     /// A fleet smaller than the estimate must wait while full, then reserve
     /// just the capacity that actually becomes free without changing owners

@@ -2028,6 +2028,8 @@ struct PlacementRefusal {
     /// retry attempt.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
+    /// The worker measured its CPU slots and had too few free.
+    cpu_busy: bool,
 }
 
 impl PlacementRefusal {
@@ -2049,6 +2051,7 @@ impl PlacementRefusal {
         .then_some(Self {
             preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
             allow_queue_on_busy,
+            cpu_busy,
         })
     }
 }
@@ -2158,6 +2161,17 @@ impl RetryableRemoteFault {
                 .placement_refusal
                 .is_some_and(|refusal| refusal.allow_queue_on_busy)
     }
+
+    /// The worker measured that it had no room for the build. It is busy like
+    /// any other full worker, so the build may queue for it again. A worker too
+    /// slow to measure may be broken, and is left alone.
+    fn worker_was_full(&self) -> bool {
+        self.disk_refusal
+            .is_some_and(|refusal| refusal.is_admission_contention)
+            || self
+                .placement_refusal
+                .is_some_and(|refusal| refusal.cpu_busy)
+    }
 }
 
 /// Topology preflight can reject a worker without granting source ownership or
@@ -2167,6 +2181,8 @@ struct RemoteRetryBudget {
     attempt: u32,
     max_attempts: u32,
     source_content_receipt: bool,
+    /// Tried workers whose latest refusal was a lack of CPU slots or disk.
+    full_workers: Vec<WorkerId>,
 }
 
 impl RemoteRetryBudget {
@@ -2262,6 +2278,12 @@ async fn try_retry_on_bigger_worker(
     let Some(next_attempt) = budget.next_attempt(fault) else {
         return Ok(RetryWorkerSelection::Exhausted);
     };
+    budget
+        .full_workers
+        .retain(|worker| *worker != fault.failed_worker);
+    if fault.worker_was_full() {
+        budget.full_workers.push(fault.failed_worker.clone());
+    }
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
         dispatch_retry_selection(durable_lease, released_build, async || {
@@ -2307,6 +2329,14 @@ async fn try_retry_on_bigger_worker(
     };
     let snapshots = build_capacity_snapshots(&status);
     let strategy = fault.retry_strategy();
+    // Cores to queue with for a worker, once its current builds finish.
+    let queued_cores = |worker: &fallback_selection::WorkerCapacitySnapshot| {
+        if worker_pin.is_empty() {
+            worker.total_slots.min(estimated_cores.cores)
+        } else {
+            estimated_cores.cores
+        }
+    };
     // The best candidate may be full right now. Walk down the ranked order
     // rather than ending retries while eligible workers sit idle.
     let mut passed_over = tried_workers.to_vec();
@@ -2319,14 +2349,10 @@ async fn try_retry_on_bigger_worker(
         // rchd never shrinks a build to fit a worker the request names. That
         // protects a caller's pin, but these names are our own choice, and on
         // most dispatchers nearly every worker is smaller than the estimate.
-        let requested = estimated_cores.cores;
-        let (cores, queued_cores) = if worker_pin.is_empty() {
-            (
-                candidate.fitted_cores(requested),
-                candidate.total_slots.min(requested),
-            )
+        let cores = if worker_pin.is_empty() {
+            candidate.fitted_cores(estimated_cores.cores)
         } else {
-            (requested, requested)
+            estimated_cores.cores
         };
         // Do not block waiting on one specific worker during a retry.
         match ask(std::slice::from_ref(&chosen), cores, false).await? {
@@ -2343,7 +2369,7 @@ async fn try_retry_on_bigger_worker(
                 if response.reason == SelectionReason::AllWorkersBusy {
                     busy_workers.push(chosen.clone());
                     // As for a pinned job (bd-8csrs), wait for the largest.
-                    busy_cores = busy_cores.max(queued_cores);
+                    busy_cores = busy_cores.max(queued_cores(candidate));
                 }
                 reporter.verbose(&format!(
                     "[RCH] retry: worker {chosen} is not currently admissible; trying the next"
@@ -2362,16 +2388,43 @@ async fn try_retry_on_bigger_worker(
     // the refusal concerned just the failed worker (its disk, CPU or source
     // tree) and the caller permits queueing, wait once for those rather than
     // failing at once with exit 120.
-    if !busy_workers.is_empty()
-        && fault.allows_queued_retry_on_busy()
-        && let Some(response) = ask(&busy_workers, busy_cores, true).await?
+    //
+    // With none of those left, a build pinned to one worker has nowhere else to
+    // go, and that worker may only have been full (bd-skhca). Queue for the
+    // full workers again, as the first request would have, had rchd known. The
+    // release of a build with a disk budget makes rchd measure them anew.
+    let may_queue = fault.allows_queued_retry_on_busy();
+    let mut queue_for = busy_workers.clone();
+    let mut queue_cores = busy_cores;
+    if queue_for.is_empty() && may_queue {
+        for full in snapshots
+            .iter()
+            .filter(|worker| budget.full_workers.contains(&worker.id))
+        {
+            queue_for.push(full.id.clone());
+            queue_cores = queue_cores.max(queued_cores(full));
+        }
+        if !queue_for.is_empty() {
+            reporter.summary(&format!(
+                "[RCH] no other worker can take this build; waiting for room on {}",
+                queue_for
+                    .iter()
+                    .map(WorkerId::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if !queue_for.is_empty()
+        && may_queue
+        && let Some(response) = ask(&queue_for, queue_cores, true).await?
         && (response.worker.is_some() || selection_cancelled_before_start(&response))
     {
         let worker_id = response
             .worker
             .as_ref()
             .map(|w| w.id.clone())
-            .unwrap_or_else(|| busy_workers[0].clone());
+            .unwrap_or_else(|| queue_for[0].clone());
         budget.attempt = next_attempt;
         return Ok(RetryWorkerSelection::Selected {
             response: Box::new(response),
@@ -6300,6 +6353,7 @@ pub async fn run_exec(
             max_remote_attempts()
         },
         source_content_receipt,
+        full_workers: Vec::new(),
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
     let mut attempts = Vec::new();

@@ -7016,6 +7016,7 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
         attempt: 1,
         max_attempts: 3,
         source_content_receipt: false,
+        full_workers: Vec::new(),
     };
     let fault = retry_budget_test_fault("previous-worker", false);
     let client = async {
@@ -7084,6 +7085,7 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
         attempt: 1,
         max_attempts: 3,
         source_content_receipt: false,
+        full_workers: Vec::new(),
     };
     for (topology, expected) in [
         (true, Some(1)),
@@ -7199,6 +7201,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
             attempt: 1,
             max_attempts: 1,
             source_content_receipt: false,
+            full_workers: Vec::new(),
         };
         let mut tried = vec![WorkerId::new("previous-worker")];
         for expected in worker_ids {
@@ -7303,6 +7306,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
             attempt: 1,
             max_attempts: 1,
             source_content_receipt: receipt,
+            full_workers: Vec::new(),
         };
         let fault = retry_budget_test_fault("previous-worker", topology_refusal);
         let previous = writer.snapshot();
@@ -11040,6 +11044,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             attempt: 1,
             max_attempts: 3,
             source_content_receipt: false,
+            full_workers: Vec::new(),
         };
         let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
             worker_id: "refused-a".into(),
@@ -11183,6 +11188,10 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 /// bd-08me2: a source upload that lost its connection or timed out waits; one
 /// that ended on any other error does not. A worker too slow to prepare the
 /// source folder waits as well.
+///
+/// bd-skhca: with no other worker left to ask or wait for, a worker that
+/// measured a shortage of CPU slots or disk is waited for itself. One that could
+/// not measure, or whose source was refused, is not.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -11192,6 +11201,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         queue_when_busy: bool,
         attempt: u32,
         pin: &'static [&'static str],
+        /// Workers that refused earlier attempts as full.
+        full: &'static [&'static str],
         /// Id, used and total slots.
         others: &'static [(&'static str, u32, u32)],
         /// Request, then answer: "busy", "refused" or the placed worker.
@@ -11258,13 +11269,102 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         queue_when_busy: true,
         attempt: 1,
         pin: &[],
+        full: &[],
         others: &[("b", 8, 8)],
         exchanges: &[("b cores=4", "busy"), ("b cores=4 wait", "b")],
         placed: Some(("b", 1)),
     };
+    let no_room = || disk_refused("admission", "free space cannot cover the reservations");
+    // The caller allows only the worker that refused the build.
+    let only_worker = |name, error| Case {
+        name,
+        error,
+        queue_when_busy: true,
+        attempt: 1,
+        pin: &["refused-a"],
+        full: &[],
+        others: &[("unrequested", 0, 8)],
+        exchanges: &[],
+        placed: None,
+    };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
     for case in [
+        Case {
+            exchanges: &[("refused-a cores=4 wait", "refused-a")],
+            placed: Some(("refused-a", 2)),
+            ..only_worker("only worker has no free CPU", cpu_refused("capacity_busy"))
+        },
+        Case {
+            attempt: 2,
+            exchanges: &[("refused-a cores=4 wait", "refused-a")],
+            placed: Some(("refused-a", 3)),
+            ..only_worker("only worker has no disk room", no_room())
+        },
+        Case {
+            exchanges: &[("refused-a cores=4 wait", "refused")],
+            ..only_worker("only worker stays full", no_room())
+        },
+        Case {
+            queue_when_busy: false,
+            ..only_worker("only worker full without queueing", no_room())
+        },
+        Case {
+            queue_when_busy: false,
+            ..only_worker(
+                "only worker has no free CPU, without queueing",
+                cpu_refused("capacity_busy"),
+            )
+        },
+        only_worker(
+            "only worker could not measure its CPU",
+            cpu_refused("monitor_unavailable"),
+        ),
+        only_worker(
+            "only worker was too slow to check its disk",
+            disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+        ),
+        Case {
+            attempt: 2,
+            full: &["refused-a"],
+            ..only_worker(
+                "only worker was full, then too slow to check its disk",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
+        only_worker("only worker has the source in use", source_busy()),
+        only_worker("only worker has a live checkout", live_checkout()),
+        Case {
+            pin: &[],
+            others: &[("b", 0, 3)],
+            exchanges: &[
+                ("b cores=3", "refused"),
+                ("refused-a cores=4 wait", "refused-a"),
+            ],
+            placed: Some(("refused-a", 2)),
+            ..only_worker("the others cannot take the build", no_room())
+        },
+        Case {
+            attempt: 2,
+            pin: &["full-b", "refused-a"],
+            full: &["full-b"],
+            others: &[("full-b", 0, 8)],
+            exchanges: &[("refused-a,full-b cores=4 wait", "full-b")],
+            placed: Some(("full-b", 3)),
+            ..only_worker("both allowed workers are full", no_room())
+        },
+        Case {
+            attempt: 2,
+            pin: &["full-b", "refused-a"],
+            full: &["full-b"],
+            others: &[("full-b", 0, 8)],
+            exchanges: &[("full-b cores=4 wait", "full-b")],
+            placed: Some(("full-b", 3)),
+            ..only_worker(
+                "one is full and the other was too slow to check its disk",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
         Case {
             attempt: 3,
             placed: Some(("b", 3)),
@@ -11311,10 +11411,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         },
         Case {
             placed: Some(("b", 2)),
-            ..full_worker(
-                "disk without room",
-                disk_refused("admission", "free space cannot cover the reservations"),
-            )
+            ..full_worker("disk without room", no_room())
         },
         // The next two spell out what workers already in use send. The second
         // carries the note that the client adds under a growth cap.
@@ -11536,7 +11633,10 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             attempt: case.attempt,
             max_attempts: 3,
             source_content_receipt: false,
+            full_workers: case.full.iter().copied().map(WorkerId::new).collect(),
         };
+        let mut tried = budget.full_workers.clone();
+        tried.push(WorkerId::new("refused-a"));
         let refused = WorkerId::new("refused-a");
         let fault = if let Some(refusal) = case
             .error
@@ -11585,7 +11685,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             Some(&toolchain),
             RequiredRuntime::Rust,
             CommandPriority::Normal,
-            std::slice::from_ref(&fault.failed_worker),
+            &tried,
             &pin,
             false,
             &[],
@@ -11618,7 +11718,11 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             (RetryWorkerSelection::Exhausted, None) => {
-                assert_eq!(case.exchanges.last().unwrap().1, "refused", "{name}");
+                assert!(
+                    case.exchanges.last().is_none_or(|last| last.1 == "refused"),
+                    "{name}"
+                );
+                assert_eq!(budget.attempt, case.attempt, "{name}");
             }
             _ => panic!("{name}: unexpected retry outcome"),
         }
@@ -11640,6 +11744,7 @@ fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence
         attempt: 3,
         max_attempts: 3,
         source_content_receipt: true,
+        full_workers: Vec::new(),
     };
     assert_eq!(budget.next_attempt(&fault), None);
     let result = Err(error);
