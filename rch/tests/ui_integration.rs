@@ -334,6 +334,33 @@ mod performance_tests {
     use super::*;
     use support::*;
 
+    /// Times `iterations` runs of `work` and requires the fastest of up to ten
+    /// such batches to stay under the limit. This debug build runs on shared
+    /// workers, where other jobs can stretch any one batch's wall time but
+    /// never shorten it. A real slowdown makes every batch miss the limit.
+    fn fastest_batch_under(
+        what: &str,
+        limit_ms: u128,
+        iterations: u32,
+        mut work: impl FnMut(),
+    ) -> std::time::Duration {
+        let mut batches = Vec::new();
+        for _ in 0..10 {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                work();
+            }
+            let batch = start.elapsed();
+            if batch.as_millis() < limit_ms {
+                return batch;
+            }
+            batches.push(batch);
+        }
+        panic!(
+            "{what} too slow: every batch of {iterations} iterations took >= {limit_ms}ms: {batches:?}"
+        );
+    }
+
     #[test]
     fn test_error_panel_creation_performance() {
         let logger = TestLogger::for_test("test_error_panel_creation_performance");
@@ -345,16 +372,14 @@ mod performance_tests {
             format!("Benchmarking {} ErrorPanel creations", iterations),
         );
 
-        let start = Instant::now();
-        for _ in 0..iterations {
+        let duration = fastest_batch_under("ErrorPanel creation", threshold_ms, iterations, || {
             let _ = ErrorPanel::error("RCH-E001", "Test Error")
                 .message("Test message")
                 .context("Key1", "Value1")
                 .context("Key2", "Value2")
                 .suggestion("Suggestion 1")
                 .suggestion("Suggestion 2");
-        }
-        let duration = start.elapsed();
+        });
 
         logger.log_with_data(
             TestPhase::Verify,
@@ -362,57 +387,39 @@ mod performance_tests {
             serde_json::json!({
                 "iterations": iterations,
                 "duration_ms": duration.as_millis() as u64,
-                "threshold_ms": threshold_ms,
-                "ops_per_sec": (iterations as f64 / duration.as_secs_f64()) as u64
+                "threshold_ms": threshold_ms as u64,
+                "ops_per_sec": (f64::from(iterations) / duration.as_secs_f64()) as u64
             }),
-        );
-
-        // 1000 panel creations should take < 100ms
-        assert!(
-            duration.as_millis() < threshold_ms,
-            "ErrorPanel creation too slow: {:?} for {} iterations",
-            duration,
-            iterations
         );
         logger.pass();
     }
 
     #[test]
+    #[should_panic(expected = "always slow too slow: every batch of 1 iterations took >= 1ms")]
+    fn a_slowdown_in_every_batch_still_fails() {
+        fastest_batch_under("always slow", 1, 1, || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+    }
+
+    #[test]
     fn test_mock_terminal_performance() {
-        let start = Instant::now();
-        for _ in 0..1000 {
+        fastest_batch_under("MockTerminal operations", 100, 1000, || {
             let mut term = MockTerminal::new(80, 24);
             term.write("Test output line 1\n").unwrap();
             term.write("Test output line 2\n").unwrap();
             let _ = term.output();
             let _ = term.plain_output();
             let _ = term.line_count();
-        }
-        let duration = start.elapsed();
-
-        // 1000 terminal operations should take < 100ms
-        assert!(
-            duration.as_millis() < 100,
-            "MockTerminal operations too slow: {:?} for 1000 iterations",
-            duration
-        );
+        });
     }
 
     #[test]
     fn test_ansi_stripping_performance() {
         let ansi_text = "\x1b[31mRed\x1b[0m \x1b[32mGreen\x1b[0m \x1b[34mBlue\x1b[0m";
-        let start = Instant::now();
-        for _ in 0..10000 {
+        fastest_batch_under("ANSI stripping", 50, 10000, || {
             let _ = strip_ansi_codes(ansi_text);
-        }
-        let duration = start.elapsed();
-
-        // 10000 strip operations should take < 50ms
-        assert!(
-            duration.as_millis() < 50,
-            "ANSI stripping too slow: {:?} for 10000 iterations",
-            duration
-        );
+        });
     }
 
     #[test]
@@ -424,25 +431,9 @@ mod performance_tests {
             .suggestion("Check connectivity")
             .suggestion("Verify credentials");
 
-        // 1000 JSON serializations should take < 100ms. This debug build runs
-        // on shared workers, where other jobs can stretch any one batch's wall
-        // time but never shorten it. Judge the fastest of several batches: a
-        // real slowdown makes every batch miss the same bound.
-        let mut batches = Vec::new();
-        for _ in 0..10 {
-            let start = Instant::now();
-            for _ in 0..1000 {
-                let _ = panel.to_json();
-            }
-            batches.push(start.elapsed());
-            if batches.last().is_some_and(|batch| batch.as_millis() < 100) {
-                break;
-            }
-        }
-        assert!(
-            batches.iter().any(|batch| batch.as_millis() < 100),
-            "JSON serialization too slow: every batch of 1000 iterations took >= 100ms: {batches:?}"
-        );
+        fastest_batch_under("JSON serialization", 100, 1000, || {
+            let _ = panel.to_json();
+        });
     }
 }
 
