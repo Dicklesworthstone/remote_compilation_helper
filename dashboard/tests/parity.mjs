@@ -986,6 +986,69 @@ chk(
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
 
+// One dispatcher can report two invocations of the very same command. Only
+// the journal on the individual row identifies the build or the waiter.
+{
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const busy = "rchw-66666666-7777-4888-8999-aaaaaaaaaaaa";
+  const active = ["42", "p", "w", "cargo test", null, 220, 310, "execute",
+    false, true, true, 0.9, 3, 500, owner, 3];
+  const live = ["44", "p", "w", "cargo test", null, 3, 1900, "execute",
+    true, false, true, 0.9, 3, 2000, busy, 3];
+  const queued = ["9223372036854775809", "p", "cargo test", 1, 3, "2m", waiter];
+  const source = d({ id: "dev-a", active_builds: 2, active: [active, live], queued: [queued], queued_builds: 1 });
+  const input = { ...snap, dispatchers: [source] };
+  const browser = derive.classifyDispatcher(source);
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w", now: SNAP_MS });
+  const inspect = `rch jobs show ${owner}`;
+  const recover = `rch jobs recover ${owner}`;
+  chk("browser preserves the active journal separately from the waiter",
+    browser.active_records[0].local_wrapper_id === owner && browser.queued_records[0].local_wrapper_id === waiter &&
+    browser.active_records[0].detector_slots_owned === 3);
+  for (const [format, result] of [["JSON", dev], ["TOON", decodeToon(encodeView(dev))]]) {
+    const [first, second] = result.detail.active_builds;
+    const [pending] = result.detail.queued_builds;
+    chk(`${format} keeps exact job and wait identities in diagnosis`,
+      first.local_wrapper_id === owner && second.local_wrapper_id === busy &&
+      pending.local_wrapper_id === waiter && pending.id === queued[0] &&
+      pending.inspect === `rch jobs show ${waiter}` && !pending.recovery_hint);
+    chk(`${format} makes inspection the action and limits recovery to a conditional hint`,
+      first.inspect === inspect && first.recovery_hint?.includes(recover) && !second.recovery_hint &&
+      result.next_actions.some((a) => a.on === "dev-a" && a.run === inspect) &&
+      !result.next_actions.some((a) => /rch (cancel|jobs recover)/.test(a.run)));
+  }
+  const hook = dev.problems.find((p) => p.kind === "build.hook_dead");
+  const stalled = dev.problems.find((p) => p.kind === "build.stalled");
+  chk("a quiet live job and a dead hook lead to separate inspections",
+    hook?.action === inspect && hook.detail.includes(recover) &&
+    stalled?.action === `rch jobs show ${busy}` && !/cancel|recover/.test(stalled.detail));
+  chk("worker diagnosis identifies the dispatcher and owner without borrowing the waiter",
+    worker.builds_running_here.some((b) => b.from === "dev-a" && b.local_wrapper_id === owner &&
+      b.inspect === inspect) && !JSON.stringify(worker).includes(waiter));
+  for (const [index, value] of [[9, false], [10, false], [8, true], [8, null], [12, null], [15, null], [15, 2]]) {
+    const changed = active.with(index, value);
+    const row = { ...source, active_builds: 1, active: [changed] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    const [detail] = full.dev_detail[0].active_builds;
+    chk(`no recovery suggestion with incomplete or conflicting ownership (${index}=${value})`,
+      detail.inspect === inspect && !detail.recovery_hint && !JSON.stringify(full).includes(recover));
+  }
+  for (const slots of [0, -1, 3.5, 4294967296, "3"]) {
+    const row = { ...source, active_builds: 1, active: [active.with(12, slots).with(15, slots)] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    chk(`matching invalid slot counts never authorize recovery (${slots})`,
+      full.dev_detail[0].active_builds[0].inspect === inspect && !JSON.stringify(full).includes(recover));
+  }
+  const invalid = active.with(14, owner + " extra");
+  const bad = { ...source, active: [invalid], queued: [queued.with(6, waiter.toUpperCase())] };
+  const rejected = buildLlmView({ ...snap, dispatchers: [bad] }, { view: "full", now: SNAP_MS });
+  chk("readers reject noncanonical journals even on already collected rows",
+    !derive.classifyDispatcher(bad).active_records[0].local_wrapper_id &&
+    !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
+}
+
 // The same two workers have identical slot readings on each dispatcher.
 // Only the local pin identifies which worker accepts ordinary jobs there.
 {
@@ -1896,6 +1959,15 @@ chk(
       forward.problems[0].action === `rch cancel ${rows[n - 1].id_text}` &&
       JSON.stringify(forward.problems) === JSON.stringify(reverse.problems));
   }
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const tail = buildRow(40, { local_wrapper_id: owner, detector_hook_alive: false });
+  const healthyRows = Array.from({ length: 40 }, (_, i) => buildRow(i));
+  const retained = inspect(snapshot([...healthyRows, tail]));
+  chk("a stopped owner beyond the detail cap retains its own inspection command",
+    retained.dev_detail[0].active_builds.length === 40 &&
+    retained.dev_detail[0].active_builds[0].id === tail.id_text &&
+    retained.next_actions[0].run === `rch jobs show ${owner}` &&
+    JSON.stringify(retained) === JSON.stringify(inspect(snapshot([tail, ...healthyRows]))));
   const many = Array.from({ length: 4096 }, (_, i) => buildRow(i, {
     detector_hook_alive: i >= 60,
     detector_progress_stale: i >= 60 && i < 80,

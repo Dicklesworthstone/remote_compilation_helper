@@ -732,7 +732,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   );
 
   // ---- the daemon facts that used to be thrown away ----------------------
-  const RICH = JSON.stringify({
+  const richStatus = {
     success: true,
     data: {
       posture: "degraded",
@@ -836,7 +836,8 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         test_stats: { total_runs: 10, passed_runs: 7, failed_runs: 3 },
       },
     },
-  });
+  };
+  const RICH = JSON.stringify(richStatus);
   const rich = dispatcherFromProbe(
     "dev-a",
     probe([
@@ -878,6 +879,43 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "queued builds survive as [id, project, command, position, slots_needed, wait_time]",
     JSON.stringify(rich.queued) === JSON.stringify([["43", "q", "cargo build", 1, 4, "2m"]]),
   );
+  {
+    const owner = "rchw-11111111-2222-4333-8444-555555555555";
+    const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const status = structuredClone(richStatus);
+    const daemon = status.data.daemon;
+    const [active] = daemon.active_builds;
+    const [waiting] = daemon.queued_builds;
+    active.local_wrapper_id = owner;
+    active.detector_slots_owned = 8;
+    waiting.project_id = active.project_id;
+    waiting.command = active.command;
+    waiting.local_wrapper_id = waiter;
+    const viaCli = () => dispatcherFromProbe("dev-a", probe([["s", JSON.stringify(status)]]));
+    const viaApi = () => dispatcherFromProbe("dev-a", sectionsFromApi(
+      { status: { ok: true, text: JSON.stringify(daemon) } }, null,
+    ));
+    for (const [source, observation] of [["CLI", viaCli()], ["API", viaApi()]]) {
+      chk(`${source} keeps the active owner and same-command waiter on their own rows`,
+        JSON.stringify(observation.active[0].slice(14)) === JSON.stringify([owner, 8]) &&
+        JSON.stringify(observation.queued[0].slice(6)) === JSON.stringify([waiter]));
+    }
+    active.slots = null;
+    chk("the detector cannot corroborate its own count when reported slots are missing",
+      viaApi().active[0][12] === null && viaCli().active[0][15] === 8);
+    active.slots = 8;
+    for (const invalid of [
+      waiter.toUpperCase(), waiter.replaceAll("-", ""), waiter.slice(5), owner + "\n",
+      owner + " extra", owner.slice(0, -1), "", null, { id: owner }, 42,
+    ]) {
+      active.local_wrapper_id = invalid;
+      waiting.local_wrapper_id = invalid;
+      const sample = viaCli();
+      chk("invalid wrapper metadata preserves the original active and waiting rows",
+        JSON.stringify(sample.active) === JSON.stringify(rich.active) &&
+        JSON.stringify(sample.queued[0]) === JSON.stringify(["43", "p", "cargo test", 1, 4, "2m"]));
+    }
+  }
   {
     // These adjacent real u64 IDs collapse to one JavaScript number during
     // JSON parsing. The string companion must survive collector projection.
