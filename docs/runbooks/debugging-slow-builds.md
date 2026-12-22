@@ -90,7 +90,7 @@ RCH_LOG_LEVEL=debug cargo build 2>&1 | grep -i transfer
 ssh worker "dd if=/dev/zero bs=1M count=100" | dd of=/dev/null
 
 # Inspect the resolved transfer/offload plan (no side effects)
-rch diagnose "cargo build --release" --dry-run --json
+rch --json diagnose --dry-run "cargo build --release"
 
 # Verify excludes are working
 cat .rch/config.toml  # Check exclude patterns

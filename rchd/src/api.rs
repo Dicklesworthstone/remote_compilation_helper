@@ -416,13 +416,16 @@ pub struct WorkerStatusInfo {
     pub admin_disable: Option<rch_common::bypass_record::AdminDisableRecord>,
 }
 
-/// Active build information (placeholder).
+/// Active build information.
 #[derive(Debug, Serialize)]
 pub struct ActiveBuild {
     /// Build ID.
     pub id: u64,
     /// Exact decimal ID for clients whose JSON numbers cannot represent u64.
     pub id_text: String,
+    /// Dispatcher journal ID when the owner supplied a canonical identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_wrapper_id: Option<String>,
     /// Project identifier.
     pub project_id: String,
     /// Worker executing the build.
@@ -474,6 +477,9 @@ pub struct QueuedBuild {
     pub id: u64,
     /// Exact decimal ID for clients whose JSON numbers cannot represent u64.
     pub id_text: String,
+    /// The waiter's own dispatcher journal ID, distinct from any active owner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_wrapper_id: Option<String>,
     /// Project identifier.
     pub project_id: String,
     /// Command to execute.
@@ -3378,12 +3384,7 @@ async fn handle_select_worker_dry_run_with_options(
     // project would not be handed a second build of it. Diagnostic previews
     // may additionally pass client-discovered exclusions (e.g., live-checkout
     // refusal probes in `rch diagnose`, `bd-1tash`).
-    let mut exclusions = project_exclusions(ctx, &request.project);
-    for worker_id in extra_excluded_workers {
-        exclusions
-            .entry(worker_id.as_str().to_owned())
-            .or_insert(ProjectExclusion::PreviewExcluded);
-    }
+    let exclusions = preview_project_exclusions(ctx, &request.project, extra_excluded_workers);
     let excluded_worker_ids: std::collections::HashSet<String> =
         exclusions.keys().cloned().collect();
     // A preview is what `rch diagnose` shows, so it reports every worker's
@@ -5994,9 +5995,9 @@ fn project_excluded_workers(
 /// Why selection skips a worker for one project. Selection only needs the
 /// set; `rch diagnose` names the cause (GH #125).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ProjectExclusion {
+pub(crate) enum ProjectExclusion {
     /// Every project lane on the worker holds an active build of it.
-    LanesFull,
+    LanesFull(crate::history::ProjectLaneOccupancy),
     /// A failed build's client lease still owns the project's source there.
     SourceFenced(String),
     /// The worker's live checkout of the project refused a source sync.
@@ -6011,7 +6012,7 @@ enum ProjectExclusion {
 impl ProjectExclusion {
     fn reason_code(&self) -> &'static str {
         match self {
-            Self::LanesFull => "project.lanes_full",
+            Self::LanesFull(_) => "project.lanes_full",
             Self::SourceFenced(_) => "project.source_fenced",
             Self::LiveCheckout => "project.live_checkout_fenced",
             Self::SourceBusy => "project.source_busy_fenced",
@@ -6021,7 +6022,16 @@ impl ProjectExclusion {
 
     fn reason(&self) -> String {
         match self {
-            Self::LanesFull => "every project lane on this worker holds an active build".into(),
+            Self::LanesFull(owner) => {
+                let mut reason = format!(
+                    "every project lane on this worker holds an active build (including #{})",
+                    owner.build_id
+                );
+                if let Some(wrapper) = &owner.local_wrapper_id {
+                    reason.push_str(&format!(". Inspect with `rch jobs show {wrapper}`"));
+                }
+                reason
+            }
             Self::SourceFenced(wrapper) => format!(
                 "a failed build's client lease has unresolved source on this worker; run `rch jobs recover {wrapper}`"
             ),
@@ -6043,10 +6053,10 @@ fn project_exclusions(
     // holds an active build (bd-sgvod; one lane unless daemon.toml says more).
     let mut excluded: std::collections::HashMap<String, ProjectExclusion> = ctx
         .history
-        .active_build_counts_for_project(project)
+        .project_lane_occupancy(project)
         .into_iter()
-        .filter(|(worker, count)| *count >= ctx.pool.project_lanes(worker) as usize)
-        .map(|(worker, _)| (worker, ProjectExclusion::LanesFull))
+        .filter(|(worker, lanes)| lanes.count >= ctx.pool.project_lanes(worker) as usize)
+        .map(|(worker, lanes)| (worker, ProjectExclusion::LanesFull(lanes)))
         .collect();
     let owners = ctx.history.source_fence_owners(project, |wrapper| {
         crate::cancellation::client_lease_owns_source(&ctx.client_lease_dir, wrapper)
@@ -6074,10 +6084,26 @@ fn project_exclusions(
     excluded
 }
 
+/// Both preview protocols must explain the same refusal as admission. A
+/// client-side exclusion never obscures an owner already known to the daemon.
+pub(crate) fn preview_project_exclusions(
+    ctx: &DaemonContext,
+    project: &str,
+    extra_excluded_workers: &[WorkerId],
+) -> std::collections::HashMap<String, ProjectExclusion> {
+    let mut exclusions = project_exclusions(ctx, project);
+    for worker_id in extra_excluded_workers {
+        exclusions
+            .entry(worker_id.as_str().to_owned())
+            .or_insert(ProjectExclusion::PreviewExcluded);
+    }
+    exclusions
+}
+
 /// Name each project exclusion's actual cause in the per-worker diagnostics.
 /// The selector reports them all as `active_project_exclusion` because it
 /// sees only the excluded set; that code stays for existing consumers.
-fn describe_project_exclusions(
+pub(crate) fn describe_project_exclusions(
     diagnostics: &mut rch_common::SelectionDiagnostics,
     exclusions: &std::collections::HashMap<String, ProjectExclusion>,
 ) {
@@ -7661,6 +7687,9 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
                 ActiveBuild {
                     id: b.id,
                     id_text: b.id.to_string(),
+                    local_wrapper_id: b
+                        .local_wrapper_id
+                        .filter(|id| rch_common::job_identity::canonical_wrapper(id)),
                     project_id: b.project_id,
                     worker_id: b.worker_id,
                     command: b.command,
@@ -7694,6 +7723,9 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
                 QueuedBuild {
                     id: b.id,
                     id_text: b.id.to_string(),
+                    local_wrapper_id: b
+                        .local_wrapper_id
+                        .filter(|id| rch_common::job_identity::canonical_wrapper(id)),
                     project_id: b.project_id,
                     command: b.command,
                     queued_at: b.queued_at,
@@ -15937,6 +15969,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn status_and_project_lanes_distinguish_owner_from_waiter() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
+        let ctx = make_test_context(pool);
+        let ApiRequest::SelectWorker { mut request, .. } =
+            parse_request("GET /select-worker?project=shared&cores=2&runtime=none").unwrap()
+        else {
+            panic!("expected selection request");
+        };
+        let pid = crate::history::observable_test_process_id();
+        request.hook_pid = Some(pid);
+        request.command = Some("cargo test".into());
+        let owner = rch_common::job_identity::new_local_wrapper_id();
+        let waiter = rch_common::job_identity::new_local_wrapper_id();
+        let admitted = handle_select_worker_with_wrapper(
+            &ctx,
+            request.clone(),
+            false,
+            None,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+        let build_id = admitted.build_id.expect("first job admitted");
+        let queued = ctx
+            .history
+            .enqueue_build(
+                "shared".into(),
+                "cargo test".into(),
+                pid,
+                2,
+                Some(waiter.clone()),
+            )
+            .unwrap();
+
+        let status = handle_status(&ctx).await.unwrap();
+        assert_eq!(status.active_builds[0].id, build_id);
+        assert_eq!(
+            status.active_builds[0].local_wrapper_id.as_deref(),
+            Some(owner.as_str())
+        );
+        assert_eq!(status.queued_builds[0].id, queued.id);
+        assert_eq!(
+            status.queued_builds[0].local_wrapper_id.as_deref(),
+            Some(waiter.as_str())
+        );
+
+        let preview = handle_select_worker_dry_run(&ctx, &request).await;
+        assert!(preview.worker.is_none());
+        let diagnostics = preview.diagnostics.unwrap();
+        let worker = &diagnostics.workers[0];
+        assert!(
+            worker
+                .reason_codes
+                .iter()
+                .any(|code| code == "project.lanes_full")
+        );
+        assert!(worker.final_reason.contains(&format!("#{build_id}")));
+        assert!(
+            worker
+                .final_reason
+                .contains(&format!("rch jobs show {owner}"))
+        );
+        assert!(!worker.final_reason.contains(&waiter));
+        assert!(!worker.final_reason.contains("recover"));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     struct LeaseWrapper(std::process::Child);
 
@@ -16256,6 +16358,56 @@ mod tests {
                 // A fresh post-completion probe funds the next build, but
                 // cannot release the interrupted wrapper's source fence.
                 set_test_build_disk(&ctx.pool, "worker1", 100.0).await;
+                // GH #134: diagnose must name the same owner as a real refusal
+                // even with an empty queue and all slots free.
+                let request =
+                    source_fence_test_request(crate::history::observable_test_process_id());
+                let preview = handle_select_worker_dry_run(&ctx, &request).await;
+                assert!(preview.worker.is_none());
+                let preview_detail = preview
+                    .diagnostics
+                    .unwrap()
+                    .workers
+                    .into_iter()
+                    .find(|worker| worker.worker_id.as_str() == "worker1")
+                    .unwrap();
+                // Configured jobs and rch admit use the typed preview route.
+                // Even an extra preview exclusion cannot hide this owner.
+                let job = rch_common::admission_preview::PreviewRequest {
+                    protocol_version: rch_common::admission_preview::PROTOCOL_VERSION,
+                    project: request.project,
+                    command: request.command.unwrap(),
+                    estimated_cores: request.estimated_cores,
+                    disk_headroom_gib: request.disk_headroom_gib,
+                    preferred_workers: request.preferred_workers,
+                    toolchain: request.toolchain,
+                    required_runtime: request.required_runtime,
+                    job_mode: true,
+                    default_job_cores: false,
+                    required_tools: request.required_tools,
+                    source_topology: request.source_topology,
+                    isolated_source: request.isolated_source,
+                    excluded_workers: vec![WorkerId::new("worker1")],
+                };
+                let (result, response) =
+                    serve_socket_request(&ctx, &job.request_line().unwrap()).await;
+                result.unwrap();
+                let (_, body) = response.split_once("\r\n\r\n").unwrap();
+                let typed: rch_common::admission_preview::PreviewResponse =
+                    serde_json::from_str(body).unwrap();
+                assert!(typed.selection.worker.is_none());
+                let job_detail = typed
+                    .selection
+                    .diagnostics
+                    .unwrap()
+                    .workers
+                    .into_iter()
+                    .find(|worker| worker.worker_id.as_str() == "worker1")
+                    .unwrap();
+                assert_eq!(job_detail.final_reason, preview_detail.final_reason);
+                assert_eq!(job_detail.reason_codes, preview_detail.reason_codes);
+                assert!(ctx.history.queued_builds().is_empty());
+                assert_eq!(worker.available_slots().await, 8);
                 for _attempt in 0..2 {
                     let denied = handle_select_worker(
                         &ctx,
@@ -16287,6 +16439,7 @@ mod tests {
                         "rch jobs recover {}",
                         lease.identity.local_wrapper_id
                     )));
+                    assert_eq!(preview_detail.final_reason, detail.final_reason);
                     // Ordinary cancellation reports the exact existing daemon
                     // receipt; it cannot settle the worker's source obligation.
                     let (result, response) = serve_socket_request(
@@ -16942,9 +17095,11 @@ mod tests {
     #[test]
     fn test_active_build_serialization() {
         let _guard = test_guard!();
+        let wrapper = rch_common::job_identity::new_local_wrapper_id();
         let build = ActiveBuild {
             id: 30_071_436_022_382_747,
             id_text: "30071436022382747".to_string(),
+            local_wrapper_id: Some(wrapper.clone()),
             project_id: "my-project".to_string(),
             worker_id: "worker1".to_string(),
             command: "cargo build".to_string(),
@@ -16971,6 +17126,10 @@ mod tests {
         // Preserve the numeric contract and an exact actionable identifier.
         assert!(json.contains("\"id\":30071436022382747"));
         assert!(json.contains("\"id_text\":\"30071436022382747\""));
+        assert_eq!(
+            serde_json::to_value(&build).unwrap()["local_wrapper_id"],
+            wrapper
+        );
         assert!(json.contains("\"project_id\":\"my-project\""));
         assert!(json.contains("\"command\":\"cargo build\""));
         assert!(json.contains("\"heartbeat_phase\":\"execute\""));
@@ -16984,6 +17143,7 @@ mod tests {
         let build = QueuedBuild {
             id: (1_u64 << 63) + 1,
             id_text: "9223372036854775809".to_string(),
+            local_wrapper_id: None,
             project_id: "test".to_string(),
             command: "cargo test".to_string(),
             queued_at: "2025-01-01T00:00:00Z".to_string(),
@@ -16995,6 +17155,7 @@ mod tests {
         let json = serde_json::to_string(&build).unwrap();
         assert!(json.contains("\"id\":9223372036854775809"));
         assert!(json.contains("\"id_text\":\"9223372036854775809\""));
+        assert!(!json.contains("local_wrapper_id"));
         assert!(json.contains("\"position\":1"));
         assert!(json.contains("\"slots_needed\":4"));
         assert!(json.contains("\"wait_time\":\"1m 30s\""));

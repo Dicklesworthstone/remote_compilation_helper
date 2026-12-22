@@ -235,34 +235,16 @@ async fn observe(
     // fences may inspect lease files: do not perform those reads on the async
     // runtime. Keep the permit in that task until it finishes even if the HTTP
     // caller leaves, so cancelled reads cannot evade the concurrency budget.
-    let history = Arc::clone(&ctx.history);
-    let pool = ctx.pool.clone();
+    let preview_ctx = ctx.clone();
     let project = request.project.clone();
-    let lease_dir = ctx.client_lease_dir.clone();
-    let (mut excluded, _permit) = tokio::task::spawn_blocking(move || {
-        // Match actual admission: an active build consumes one project lane,
-        // not necessarily the entire worker. Source fences below still apply
-        // to the worker regardless of how many unused lanes it has.
-        let mut excluded: std::collections::HashSet<String> = history
-            .active_build_counts_for_project(&project)
-            .into_iter()
-            .filter(|(worker, count)| *count >= pool.project_lanes(worker) as usize)
-            .map(|(worker, _)| worker)
-            .collect();
-        excluded.extend(history.source_fenced_workers(&project, |wrapper| {
-            crate::cancellation::client_lease_owns_source(&lease_dir, wrapper)
-        }));
-        excluded.extend(history.live_checkout_fenced_workers(&project));
-        excluded.extend(history.source_busy_fenced_workers(&project));
-        excluded.extend(
-            excluded_workers
-                .into_iter()
-                .map(|worker| worker.as_str().to_owned()),
-        );
-        (excluded, permit)
+    let (causes, _permit) = tokio::task::spawn_blocking(move || {
+        let causes =
+            crate::api::preview_project_exclusions(&preview_ctx, &project, &excluded_workers);
+        (causes, permit)
     })
     .await
     .map_err(|_| "admission-preview could not inspect source ownership")?;
+    let mut excluded = causes.keys().cloned().collect();
 
     // A starving queued job's hold also prevents a real, non-owning newcomer
     // from taking that worker. Match the execution path's steer-then-busy rule
@@ -277,7 +259,7 @@ async fn observe(
         // source/lane exclusion makes the preview choose again.
         let request =
             &*crate::api::fit_default_job_cores(&ctx.pool, &request, default_job_cores).await;
-        let result = ctx
+        let mut result = ctx
             .worker_selector
             .preview_with_exclusions(&ctx.pool, request, &excluded)
             .await;
@@ -336,6 +318,9 @@ async fn observe(
         } else {
             result.reason
         };
+        if let Some(diagnostics) = &mut result.diagnostics {
+            crate::api::describe_project_exclusions(diagnostics, &causes);
+        }
         let response = PreviewResponse {
             protocol_version: PROTOCOL_VERSION,
             selection: SelectionResponse {
@@ -774,7 +759,8 @@ mod tests {
             assert_eq!(worker.available_slots().await, 3);
             assert_eq!(ctx.history.queue_depth(), 0);
         }
-        let second = start_lane_owner(&ctx, &request.project, "requested", "lane-second").await;
+        let wrapper = rch_common::job_identity::new_local_wrapper_id();
+        let second = start_lane_owner(&ctx, &request.project, "requested", &wrapper).await;
         assert_eq!(second.project_lane, 1);
         assert_eq!(second.id, first.id + 1, "previews must not mint build IDs");
         let full = decoded(
@@ -789,6 +775,24 @@ mod tests {
             full.selection.worker.is_none(),
             "spare slots are not spare project lanes"
         );
+        let diagnostics = full.selection.diagnostics.unwrap();
+        let blocked = diagnostics
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id.as_str() == "requested")
+            .unwrap();
+        assert!(
+            blocked
+                .reason_codes
+                .iter()
+                .any(|code| code == "project.lanes_full")
+        );
+        assert!(
+            blocked
+                .final_reason
+                .contains(&format!("rch jobs show {wrapper}"))
+        );
+        assert!(!blocked.final_reason.contains("recover"));
         assert_eq!(ctx.history.active_builds().len(), 2);
         assert_eq!(worker.available_slots().await, 2);
 

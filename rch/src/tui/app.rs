@@ -1654,6 +1654,7 @@ mod tests {
         ActiveBuildFromApi {
             id,
             id_text: None,
+            local_wrapper_id: None,
             project_id: "proj".to_string(),
             worker_id: worker_id.to_string(),
             command: command.to_string(),
@@ -2233,6 +2234,7 @@ mod tests {
         let active = vec![ActiveBuildFromApi {
             id: 1,
             id_text: None,
+            local_wrapper_id: None,
             project_id: "proj".to_string(),
             worker_id: "worker-1".to_string(),
             command: "cargo build".to_string(),

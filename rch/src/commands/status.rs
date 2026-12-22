@@ -2819,6 +2819,33 @@ fn format_preview_disk_budget(budget: &rch_common::BuildDiskBudget) -> String {
     )
 }
 
+fn format_admit_denial(
+    worker: &rch_common::WorkerSelectionDiagnostic,
+    style: &Theme,
+) -> Option<String> {
+    if worker.final_decision != rch_common::WorkerSelectionDiagnosticDecision::Deny {
+        return None;
+    }
+    let (label, code) = worker.reason_codes.iter().find_map(|code| {
+        let label = match code.as_str() {
+            "disk_headroom_insufficient"
+            | "disk_headroom_reserved"
+            | "disk_headroom_awaiting_probe"
+            | "disk_headroom_stale"
+            | "disk_headroom_unknown" => "Disk:",
+            "project.source_fenced" | "project.lanes_full" => "Project:",
+            _ => return None,
+        };
+        Some((label, code))
+    })?;
+    Some(format!(
+        "{} {} [{code}] {}",
+        style.key(label),
+        worker.worker_id.as_str().escape_debug(),
+        worker.final_reason.escape_debug()
+    ))
+}
+
 pub async fn admit(
     command: &str,
     job: bool,
@@ -3026,25 +3053,8 @@ pub async fn admit(
             }
         } else if let Some(diagnostics) = &selection.diagnostics {
             for worker in &diagnostics.workers {
-                if worker.final_decision == rch_common::WorkerSelectionDiagnosticDecision::Deny
-                    && let Some(code) = worker.reason_codes.iter().find(|code| {
-                        matches!(
-                            code.as_str(),
-                            "disk_headroom_insufficient"
-                                | "disk_headroom_reserved"
-                                | "disk_headroom_awaiting_probe"
-                                | "disk_headroom_stale"
-                                | "disk_headroom_unknown"
-                        )
-                    })
-                {
-                    println!(
-                        "{} {} [{}] {}",
-                        style.key("Disk:"),
-                        worker.worker_id.as_str().escape_debug(),
-                        code,
-                        worker.final_reason.escape_debug()
-                    );
+                if let Some(line) = format_admit_denial(worker, style) {
+                    println!("{line}");
                 }
             }
         }
@@ -7475,6 +7485,34 @@ output_flag = "--output"
                 Vec::new()
             },
         }
+    }
+
+    #[test]
+    fn admit_human_denials_show_the_project_owner_and_keep_disk_evidence() {
+        let _guard = rch_common::test_guard!();
+        let style = Theme::new(false, true, false);
+        let mut worker = make_diagnose_worker_diag("w", true);
+        assert!(format_admit_denial(&worker, &style).is_none());
+        let owner = rch_common::job_identity::new_local_wrapper_id();
+        for (code, command) in [
+            ("project.source_fenced", "recover"),
+            ("project.lanes_full", "show"),
+        ] {
+            worker.reason_codes = vec!["active_project_exclusion".into(), code.into()];
+            worker.final_reason = format!("rch jobs {command} {owner}");
+            assert_eq!(
+                format_admit_denial(&worker, &style).unwrap(),
+                format!("Project: w [{code}] rch jobs {command} {owner}")
+            );
+        }
+        worker.reason_codes = vec!["disk_headroom_unknown".into()];
+        worker.final_reason = "no sample".into();
+        assert_eq!(
+            format_admit_denial(&worker, &style).unwrap(),
+            "Disk: w [disk_headroom_unknown] no sample"
+        );
+        worker.final_decision = rch_common::WorkerSelectionDiagnosticDecision::Allow;
+        assert!(format_admit_denial(&worker, &style).is_none());
     }
 
     fn make_diagnose_selection_diagnostics(
