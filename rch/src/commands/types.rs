@@ -297,6 +297,9 @@ pub struct DaemonActionResponse {
     pub socket_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Set by `rch daemon restart --handoff`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<super::daemon::handoff::HandoffReport>,
 }
 
 /// Daemon reload response for JSON output.

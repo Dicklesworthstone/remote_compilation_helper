@@ -1605,9 +1605,7 @@ fn main() {
         // disk-pressure subsystem). Quota arrives via RABS_QUOTA_BYTES.
         janitor_work: Some(rabsd::janitor::store::janitor_work_with_gc(
             mounted,
-            std::env::var("RABS_QUOTA_BYTES")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok()),
+            rabsd::janitor::store::quota_from_environment(),
             std::sync::Arc::clone(&coord),
         )),
         obligation_tracker: Some(obligation_tracker),

@@ -2128,7 +2128,7 @@ mod maintenance_integration {
                 std::fs::create_dir_all(&bin).unwrap();
                 std::fs::write(
                     &systemctl,
-                    "#!/bin/sh\ncase \" $* \" in\n*\" is-enabled rchd \"*) echo not-found; exit 1;;\n*\" show rchd \"*) exit 0;;\nesac\necho \"unexpected systemctl $*\" >&2\nexit 99\n",
+                    "#!/bin/sh\ncase \" $* \" in\n*\" is-enabled rchd \"*) echo not-found; exit 1;;\n*\" show rchd \"*) echo LoadState=not-found; exit 0;;\nesac\necho \"unexpected systemctl $*\" >&2\nexit 99\n",
                 )
                 .unwrap();
                 std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700))
@@ -2728,7 +2728,14 @@ mod maintenance_integration {
                 .open(root.join("daemon.log"))
                 .unwrap();
             let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
-            let child = Fixture::daemon_command(root, socket, &path)
+            let mut command = Fixture::daemon_command(root, socket, &path);
+            // In the runtime directory the daemon chooses its own storage.
+            if !socket.starts_with(root.join("run")) {
+                command
+                    .arg("--history-file")
+                    .arg(root.join("history.jsonl"));
+            }
+            let child = command
                 // This supplies health/capacity only. No live remote worker is
                 // part of this test; worker settlement is injected below.
                 .env("RCH_MOCK_SSH", "1")
@@ -2737,8 +2744,6 @@ mod maintenance_integration {
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
                 .arg(socket)
-                .arg("--history-file")
-                .arg(root.join("history.jsonl"))
                 .arg("--workers-config")
                 .arg(root.join("config/workers.toml"))
                 .stdout(log.try_clone().unwrap())
@@ -2775,6 +2780,10 @@ mod maintenance_integration {
         }
 
         fn fixture() -> (Fixture, WorkerConfig) {
+            fixture_at("rch.sock")
+        }
+
+        fn fixture_at(socket: &str) -> (Fixture, WorkerConfig) {
             // Automatic recovery resolves the CLI beside the actual daemon,
             // so a helper built in a separate target directory is insufficient.
             let sibling_cli = rchd_binary_path().with_file_name("rch");
@@ -2787,9 +2796,10 @@ mod maintenance_integration {
                 .prefix("rch-automatic-recovery-")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let socket = root.path().join("rch.sock");
+            let socket = root.path().join(socket);
             for directory in [
                 "config",
+                "run",
                 "state/job-leases",
                 "transport-bin",
                 "project/build",
@@ -3123,6 +3133,322 @@ mod maintenance_integration {
                 );
                 assert_eq!(std::fs::read(protected_path).unwrap(), *bytes, "{case}");
             }
+        }
+
+        /// A reboot empties the runtime directory, where the daemon keeps its
+        /// state by default. The remote process of a running build may still
+        /// be there, so its slots must stay taken after the next start.
+        #[test]
+        fn builds_and_history_survive_a_reboot_that_empties_the_runtime_directory() {
+            let (mut fixture, _worker) = fixture_at("run/rch.sock");
+            let pid = std::process::id();
+            let finished = JobIdentity::new_local().local_wrapper_id;
+            let admitted = selection(&fixture, "finished-project", &finished, pid);
+            let finished_build = admitted.build_id.expect("first build is admitted");
+            release(&fixture, finished_build, &finished, 0);
+            let running = JobIdentity::new_local().local_wrapper_id;
+            let admitted = selection(&fixture, PROJECT, &running, pid);
+            let running_build = admitted.build_id.expect("second build is admitted");
+            assert_fenced(&fixture, 6);
+
+            // What systemd does before a reboot.
+            fixture.daemon.signal(Signal::SIGTERM);
+            let stopped = fixture.daemon.0.take().unwrap().wait().unwrap();
+            let log = || std::fs::read_to_string(fixture.root.path().join("daemon.log")).unwrap();
+            assert!(stopped.success(), "{stopped}\n{}", log());
+            let runtime = fixture.root.path().join("run");
+            let lost: Vec<_> = std::fs::read_dir(&runtime)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .collect();
+            assert!(
+                lost.contains(&runtime.join("rch.history.ownership.json")),
+                "the daemon keeps its live state beside the socket: {lost:?}"
+            );
+            for path in lost {
+                std::fs::remove_file(path).unwrap();
+            }
+
+            fixture.daemon = spawn_mock_worker_daemon(fixture.root.path(), &fixture.socket);
+            fixture.wait_ready();
+            wait_mock_worker_ready(&fixture);
+            assert_eq!(
+                admission_snapshot(&fixture.socket).active_build_ids,
+                [running_build]
+            );
+            assert_fenced(&fixture, 6);
+            let build: Value = serde_json::from_str(
+                &send_request(
+                    &fixture.socket,
+                    &format!("GET /builds/{finished_build}?local_wrapper_id={finished}"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(build["status"], "completed", "{build}");
+            assert_eq!(build["record"]["exit_code"], 0, "{build}");
+            // The build ends the ordinary way and gives its slots back.
+            release(&fixture, running_build, &running, 0);
+            assert!(
+                admission_snapshot(&fixture.socket)
+                    .active_build_ids
+                    .is_empty()
+            );
+        }
+
+        /// `rch` and `rchd` installed side by side, with a test-owned daemon
+        /// and two builds in flight. The CLI starts the installed `rchd`.
+        struct Handoff {
+            fixture: Fixture,
+            bin: PathBuf,
+            incarnation: String,
+            running: (u64, String),
+            finishing: (u64, String),
+        }
+
+        impl Handoff {
+            fn new() -> Self {
+                let (fixture, _worker) = fixture_at("run/rch.sock");
+                let bin = fixture.root.path().join("bin");
+                std::fs::create_dir(&bin).unwrap();
+                Self::install(&rchd_binary_path().with_file_name("rch"), &bin.join("rch"));
+                let admit = |project| {
+                    let wrapper = JobIdentity::new_local().local_wrapper_id;
+                    let admitted = selection(&fixture, project, &wrapper, std::process::id());
+                    (admitted.build_id.expect("build is admitted"), wrapper)
+                };
+                let running = admit(PROJECT);
+                let finishing = admit("finishing-project");
+                let incarnation = admission_snapshot(&fixture.socket).daemon_incarnation;
+                Self {
+                    fixture,
+                    bin,
+                    incarnation,
+                    running,
+                    finishing,
+                }
+            }
+
+            /// A child does the copying: this process must not hold a program
+            /// open for writing while a sibling test forks.
+            fn install(from: &Path, to: &Path) {
+                let copied = Command::new("cp").arg(from).arg(to).status().unwrap();
+                assert!(copied.success(), "{copied}");
+            }
+
+            /// Run the restart while both clients do what real ones do: report
+            /// every few moments, and end one build once a new daemon is there.
+            /// With `kill_old`, SIGKILL ends the old daemon once admission is closed.
+            fn restart(&mut self, kill_old: bool) -> (Option<i32>, Value) {
+                let root = self.fixture.root.path();
+                let path = format!(
+                    "{}:{}:/usr/bin:/bin",
+                    root.join("no-rchd-unit-bin").display(),
+                    root.join("transport-bin").display()
+                );
+                let mut cli = OwnedChild(Some(
+                    Fixture::command(root, &self.fixture.socket, &self.bin.join("rch"))
+                        .args(["--json", "--no-self-healing"])
+                        .args(["daemon", "restart", "--handoff", "-y"])
+                        .env("PATH", path)
+                        // The daemon that the CLI starts inherits these.
+                        .env("RCH_MOCK_SSH", "1")
+                        .env("RCH_MOCK_SSH_STDOUT", "health_check")
+                        .env("RCH_EXIT_WITH_PARENT_PID", std::process::id().to_string())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap(),
+                ));
+                let mut old = self.fixture.daemon.0.take().unwrap();
+                let old_pid = nix::unistd::Pid::from_raw(i32::try_from(old.id()).unwrap());
+                let reaper = std::thread::spawn(move || old.wait());
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let mut finished = false;
+                let mut killed = false;
+                while cli.0.as_mut().unwrap().try_wait().unwrap().is_none() {
+                    assert!(Instant::now() < deadline, "the restart did not end");
+                    let beat = json!({
+                        "build_id": self.running.0, "worker_id": WORKER, "phase": "execute",
+                        "local_wrapper_id": self.running.1, "hook_pid": std::process::id(),
+                    });
+                    // No daemon answers for a moment; a client then tries again.
+                    let _ = send_request(
+                        &self.fixture.socket,
+                        &format!("POST /build-heartbeat\n{beat}"),
+                    );
+                    let now = send_request(&self.fixture.socket, "GET /restart-admission")
+                        .ok()
+                        .and_then(|body| {
+                            serde_json::from_str::<rch_common::RestartAdmissionResponse>(&body).ok()
+                        });
+                    let replaced = (now.as_ref())
+                        .is_some_and(|now| now.daemon_incarnation != self.incarnation);
+                    if kill_old
+                        && !killed
+                        && !replaced
+                        && now.is_some_and(|now| now.admission_closed)
+                    {
+                        nix::sys::signal::kill(old_pid, Signal::SIGKILL).unwrap();
+                        killed = true;
+                    }
+                    if replaced && !finished {
+                        release(&self.fixture, self.finishing.0, &self.finishing.1, 101);
+                        finished = true;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let output = cli.finish();
+                while !reaper.is_finished() {
+                    assert!(Instant::now() < deadline, "not stopped: {output:?}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                let ended = reaper.join().unwrap().unwrap();
+                assert_eq!(ended.success(), !kill_old, "{ended}: {output:?}");
+                assert_eq!(killed, kill_old, "{output:?}");
+                let answer = serde_json::from_slice(&output.stdout)
+                    .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+                (output.status.code(), answer)
+            }
+
+            fn daemon(&self) -> Value {
+                let status = send_request(&self.fixture.socket, "GET /status").unwrap();
+                serde_json::from_str::<Value>(&status).unwrap()["daemon"].clone()
+            }
+
+            /// Nothing this test started stays behind. The daemon also watches
+            /// this process (RCH_EXIT_WITH_PARENT_PID) in case a check fails.
+            /// By force: it keeps a waiting request while its client lives,
+            /// and that is this process.
+            fn stop(self) {
+                release(&self.fixture, self.running.0, &self.running.1, 0);
+                let fence = acquire_maintenance(&self.fixture.socket);
+                let request = format!("POST /shutdown?{fence}&force=true");
+                let answer = self.fixture.request(&request);
+                assert!(answer.shutdown_committed, "{answer:?}");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while self.fixture.socket.exists() {
+                    assert!(Instant::now() < deadline, "the new daemon did not stop");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            fn leftovers(&self) -> Vec<String> {
+                std::fs::read_dir(&self.bin)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| !["rch", "rchd"].contains(&name.as_str()))
+                    .collect()
+            }
+        }
+
+        #[test]
+        fn handoff_leaves_running_builds_to_the_new_daemon_and_reports_each() {
+            let mut handoff = Handoff::new();
+            Handoff::install(&rchd_binary_path(), &handoff.bin.join("rchd"));
+            let (code, answer) = handoff.restart(false);
+            assert_eq!(code, Some(0), "{answer}");
+            let report = &answer["data"]["handoff"];
+            assert_eq!(report["to_version"], env!("CARGO_PKG_VERSION"), "{answer}");
+            assert!(report["admission_closed_ms"].as_u64().unwrap() > 0);
+            let build = |id: u64| {
+                let id = id.to_string();
+                report["builds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|build| build["id"] == id)
+                    .unwrap_or_else(|| panic!("no build {id}: {answer}"))
+            };
+            assert_eq!(build(handoff.running.0)["result"], "reconnected");
+            assert_eq!(build(handoff.running.0)["phase_before"], "execute");
+            assert_eq!(build(handoff.finishing.0)["result"], "finished");
+            assert_eq!(build(handoff.finishing.0)["exit_code"], 101);
+            assert_eq!(
+                admission_snapshot(&handoff.fixture.socket).active_build_ids,
+                [handoff.running.0]
+            );
+            assert_eq!(handoff.leftovers(), Vec::<String>::new());
+            handoff.stop();
+        }
+
+        /// A request that waits for a worker keeps the handoff busy for a
+        /// second after closing admission. The old daemon dies in that time.
+        #[test]
+        fn handoff_starts_the_new_daemon_when_the_old_one_is_killed() {
+            let mut handoff = Handoff::new();
+            Handoff::install(&rchd_binary_path(), &handoff.bin.join("rchd"));
+            let wrapper = JobIdentity::new_local().local_wrapper_id;
+            let mut waiting = UnixStream::connect(&handoff.fixture.socket).unwrap();
+            writeln!(
+                waiting,
+                "GET /select-worker?project=waiting-project&command=make&runtime=none&cores=8\
+                 &wait=1&hook_pid={}&local_wrapper_id={wrapper}",
+                std::process::id()
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while admission_snapshot(&handoff.fixture.socket)
+                .queued_build_ids
+                .is_empty()
+            {
+                assert!(Instant::now() < deadline, "the request does not wait");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (code, answer) = handoff.restart(true);
+            assert_eq!(code, Some(0), "{answer}");
+            assert!(
+                answer["data"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("had ended by itself")),
+                "{answer}"
+            );
+            let report = &answer["data"]["handoff"];
+            assert_eq!(report["waiting_builds"], 1, "{answer}");
+            assert!(
+                (report["builds"].as_array().unwrap().iter()).any(|build| {
+                    build["id"] == handoff.running.0.to_string().as_str()
+                        && build["result"] == "reconnected"
+                }),
+                "{answer}"
+            );
+            assert_eq!(
+                admission_snapshot(&handoff.fixture.socket).active_build_ids,
+                [handoff.running.0]
+            );
+            assert_eq!(handoff.leftovers(), Vec::<String>::new());
+            handoff.stop();
+        }
+
+        #[test]
+        fn handoff_puts_the_old_daemon_back_when_the_new_one_does_not_start() {
+            let mut handoff = Handoff::new();
+            let broken =
+                "#!/bin/sh\n[ \"$1\" = --version ] && echo 'rchd 9.9.9' && exit 0\nexit 3\n";
+            rch_common::testing::write_program(&handoff.bin.join("rchd"), broken, 0o755);
+            let (code, answer) = handoff.restart(false);
+            assert_eq!(code, Some(1), "{answer}");
+            let error = answer["error"].to_string();
+            assert!(error.contains("rchd 9.9.9 did not come up"), "{error}");
+            assert!(error.contains("exit status: 3"), "{error}");
+            assert!(error.contains("is running again"), "{error}");
+            assert_eq!(handoff.leftovers(), ["rchd.failed-9.9.9"]);
+            assert_eq!(
+                std::fs::read_to_string(handoff.bin.join("rchd.failed-9.9.9")).unwrap(),
+                broken
+            );
+            // The program that ran before runs again, and still knows the build.
+            let daemon = handoff.daemon();
+            assert_eq!(daemon["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(
+                std::fs::read_link(format!("/proc/{}/exe", daemon["pid"])).unwrap(),
+                std::fs::canonicalize(handoff.bin.join("rchd")).unwrap()
+            );
+            let now = admission_snapshot(&handoff.fixture.socket);
+            assert_ne!(now.daemon_incarnation, handoff.incarnation);
+            assert_eq!(now.active_build_ids, [handoff.running.0]);
+            handoff.stop();
         }
 
         /// Real daemon, CLI, admission, durable history and kernel process

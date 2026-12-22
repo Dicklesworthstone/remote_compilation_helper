@@ -21990,6 +21990,7 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         Duration::from_secs(10),
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &lease,
             &HookReporter::new(OutputVisibility::None),
         ),
@@ -22005,6 +22006,62 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         snapshot.heartbeat_unix_ms > 0,
         "the hand-back is a heartbeat"
     );
+}
+
+#[tokio::test]
+async fn a_refused_build_waits_while_the_restarting_daemon_has_no_socket() {
+    // The old daemon refuses a waiting build and removes its socket; the new
+    // one needs about 0.1 s to create its own. A build that looked in between
+    // took the missing socket for "no restart" and ended with exit 1.
+    let retained = tempfile::tempdir().unwrap().keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
+    let lease = queued_selection_test_lease(retained.join("lease.json"));
+    let waiting_lease = lease.clone();
+    let waiting_socket = socket.to_str().unwrap().to_owned();
+    let waiting = tokio::spawn(async move {
+        await_restart_admission(
+            &waiting_socket,
+            true,
+            &waiting_lease,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+    });
+    // The first probe, right after this phase is published, finds nothing.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lease.snapshot().phase != "restart_admission_wait" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the wait must be published");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "a missing socket is the restart");
+
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut request = String::new();
+        TokioBufReader::new(reader)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /restart-admission"), "{request}");
+        writer
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"admission_closed\":false}")
+            .await
+            .unwrap();
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("the new daemon answers the next probe")
+        .unwrap()
+        .expect("wait ownership must be durable");
+    server.await.unwrap();
+    assert_eq!(outcome, RestartAdmissionWait::Open);
+    assert_eq!(lease.snapshot().phase, "admission");
 }
 
 #[tokio::test]
@@ -22026,6 +22083,7 @@ async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
     assert!(
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &lease,
             &HookReporter::new(OutputVisibility::None),
         )
@@ -22071,6 +22129,7 @@ async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_hando
     });
     let result = await_restart_admission(
         socket.to_str().unwrap(),
+        false,
         &lease,
         &HookReporter::new(OutputVisibility::None),
     )
@@ -22098,6 +22157,7 @@ async fn an_interrupted_restart_admission_probe_keeps_only_preadmission_wait_own
     let waiting = tokio::spawn(async move {
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &waiting_lease,
             &HookReporter::new(OutputVisibility::None),
         )

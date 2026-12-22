@@ -1207,8 +1207,10 @@ fn is_restart_barrier_refusal(response: &SelectionResponse) -> bool {
 
 /// Wait (bounded) while a daemon restart holds admission closed, keeping the
 /// durable lease's heartbeat fresh and telling the caller once why it waits.
+/// `refused`: the daemon has just refused this build because of the barrier.
 async fn await_restart_admission(
     socket_path: &str,
+    refused: bool,
     durable_lease: &DurableLeaseWriter,
     reporter: &HookReporter,
 ) -> anyhow::Result<RestartAdmissionWait> {
@@ -1219,6 +1221,7 @@ async fn await_restart_admission(
     let mut polls: u32 = 0;
     let outcome = wait_for_restart_admission(
         || restart_admission_is_closed(socket_path),
+        refused,
         restart_admission_wait_bound(),
         std::time::Duration::from_secs(1),
         || {
@@ -6114,7 +6117,13 @@ pub async fn run_exec(
     let mut admission_start = Instant::now();
     // A daemon restart closes admission for its drain window. Wait for it
     // (bounded) instead of failing every build that arrives meanwhile.
-    if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
+    if await_restart_admission(
+        &config.general.socket_path,
+        false,
+        &durable_lease,
+        &reporter,
+    )
+    .await?
         == RestartAdmissionWait::StillClosed
     {
         durable_lease.confirm_failed_before_admission()?;
@@ -6183,8 +6192,13 @@ pub async fn run_exec(
                 config.general.socket_path = durable_lease.bind_daemon_socket(&recovered_socket)?;
                 // The original endpoint's restart gate says nothing about
                 // a daemon discovered in another runtime-directory context.
-                if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter)
-                    .await?
+                if await_restart_admission(
+                    &config.general.socket_path,
+                    false,
+                    &durable_lease,
+                    &reporter,
+                )
+                .await?
                     == RestartAdmissionWait::StillClosed
                 {
                     durable_lease.confirm_failed_before_admission()?;
@@ -6338,7 +6352,8 @@ pub async fn run_exec(
         if !is_restart_barrier_refusal(&response) {
             break;
         }
-        if await_restart_admission(&config.general.socket_path, &durable_lease, &reporter).await?
+        if await_restart_admission(&config.general.socket_path, true, &durable_lease, &reporter)
+            .await?
             == RestartAdmissionWait::StillClosed
         {
             break;

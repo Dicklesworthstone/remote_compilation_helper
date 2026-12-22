@@ -5133,7 +5133,8 @@ struct WorkersCheckInfo {
     total: usize,
     healthy: usize,
     unhealthy: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    // `default` makes it optional in the published schema too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_only: Vec<String>,
 }
 

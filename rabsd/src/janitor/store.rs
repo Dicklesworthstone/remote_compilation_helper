@@ -242,6 +242,14 @@ impl LiveCas {
     }
 }
 
+/// The advisory store quota from `RABS_QUOTA_BYTES`, if it holds a number.
+#[must_use]
+pub fn quota_from_environment() -> Option<u64> {
+    std::env::var("RABS_QUOTA_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+}
+
 /// Janitor quota/GC ownership. Quota remains advisory; uncertainty must not
 /// silently authorize deletion of an active build's state.
 pub fn janitor_work_with_gc(

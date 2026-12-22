@@ -68,6 +68,10 @@ pub struct RestartAdmissionResponse {
     pub orphaned_build_ids: Vec<u64>,
     pub queued_build_ids: Vec<u64>,
     pub client_lease_ids: Vec<String>,
+    /// Active builds that run over an SSH connection this daemon owns, which
+    /// stopping the daemon cuts. `None` from daemons that don't report it.
+    #[serde(default)]
+    pub borrowed_connection_build_ids: Option<Vec<u64>>,
     /// Any failure to inspect durable leases prevents proof of quiescence.
     #[serde(deserialize_with = "required_nullable")]
     pub client_lease_scan_error: Option<String>,

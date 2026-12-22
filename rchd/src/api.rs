@@ -4930,6 +4930,7 @@ async fn admission_response(
         .partition(|build| crate::cancellation::is_orphaned_build(build, now));
     response.active_build_ids = active.into_iter().map(|build| build.id).collect();
     response.orphaned_build_ids = orphaned.into_iter().map(|build| build.id).collect();
+    response.borrowed_connection_build_ids = Some(ctx.history.builds_on_lent_connections());
     response.queued_build_ids = ctx
         .history
         .queued_builds()

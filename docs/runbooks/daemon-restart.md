@@ -51,11 +51,54 @@ rch status --workers
 
 ### Restart a Busy Dispatcher
 
-A drain closes admission and then waits for the builds already in flight. On a
-dispatcher whose builds routinely run longer than the drain timeout (40-minute
-test suites, for example), the drain times out, admission reopens, and the
-daemon is never restarted, while new builds were turned away for the whole
-window. Wait for an idle moment first instead:
+```bash
+# Restart now and leave the builds in flight to the new daemon
+rch daemon restart --handoff -y
+```
+
+A build runs on its worker under its own client, and its ownership is on disk,
+so it does not need the daemon to keep running. With `--handoff`, running
+builds go on and report to the new daemon, and waiting builds ask it for a
+worker again. New builds wait until it accepts them.
+
+Before it closes admission, the command checks that the program which is about
+to start (the one named by `rchd.service` or the launchd job, otherwise the
+`rchd` beside `rch`) answers `--version`. If that is another program than the
+running one, it also makes sure that the running one can be put back: on Linux
+it copies the program of the running process, on macOS it needs a backup made
+by `rch update` or a copy named `rchd.prev-<version>` beside the new one.
+
+It refuses, and opens admission again, when a build uses an SSH connection of
+the daemon. That happens only with a positive `[transfer]
+ssh_control_persist_secs`; restart with `--drain` then. A daemon older than
+this option cannot say which builds do, so with that setting it is refused
+whenever builds are running.
+
+Afterwards the command follows each build that was running, for up to
+60 seconds, and prints its ID, the phase it was in, the time and the result:
+`reconnected`, `finished` with the exit code, or not heard from. In the last
+case it exits 1; look at `rch status` and `rch jobs`. `--json` has the same
+report in `data.handoff`.
+
+If the new program does not come up, the command puts the old one back, starts
+it, and exits 1. The program that failed is kept beside it as
+`rchd.failed-<version>`.
+
+If the old daemon dies during the restart (killed, or out of memory), the
+command still starts the new one. This holds for every kind of restart. Running
+builds go on; a build that was waiting ends with exit 1, "selection remains
+unconfirmed", and has not started.
+
+Clients up to 2.1.49 can lose a build that is waiting for a worker when the
+daemon restarts at once: the build ends with "Daemon socket not found" and has
+not started. If builds are waiting, `--handoff` keeps admission closed for a
+second first, so that these clients notice the restart.
+
+To wait for the builds instead, use a drain. It closes admission and then waits
+for the builds already in flight. On a dispatcher whose builds routinely run
+longer than the drain timeout (40-minute test suites, for example), the drain
+times out, admission reopens, and the daemon is never restarted, while new
+builds were turned away for the whole window. Wait for an idle moment first:
 
 ```bash
 # Wait up to an hour for nothing to be active, queued or leased, with admission
@@ -92,11 +135,12 @@ rch daemon status
 rch daemon admission status --json
 ```
 
-`-y` only skips an interactive prompt; it does not authorize interrupting builds.
-The maintenance `--force` flag explicitly authorizes interruption, but still
-requires verified daemon identity, maintenance ownership, and an acknowledged
-shutdown. It cannot bypass another owner or a durable ownership fault. A failed
-or unconfirmed shutdown returns a nonzero status and does not proceed to a
+`-y` only skips an interactive prompt; it does not authorize a stop while builds
+are in flight. The maintenance `--force` flag does. It kills no build, but
+unlike `--handoff` it checks and reports nothing about them. It still requires
+verified daemon identity, maintenance ownership, and an acknowledged shutdown.
+It cannot bypass another owner or a durable ownership fault. A failed or
+unconfirmed shutdown returns a nonzero status and does not proceed to a
 replacement daemon blindly.
 For a daemon that cannot complete the protocol, follow the supervisor recovery
 procedure below. Removing its socket or signaling processes by name cannot
@@ -413,6 +457,31 @@ and client leases. Changing the history path during an incident can strand
 outstanding reservations. Follow the supervisor procedure below, then confirm
 that `rch daemon admission status --json` reports open admission.
 
+### Daemon state after a reboot
+
+Without `--history-file`, four files sit beside the socket: `rch.history.jsonl`
+(finished builds), `rch.history.ownership.json` (builds this host still owns on
+workers), `rch.history.footprints.json` (measured disk growth) and
+`rch.history.live_checkouts.json`. `$XDG_RUNTIME_DIR` is usually a RAM disk, so
+a reboot removes them.
+
+For a socket in that directory or under `/run`, `rchd` copies them to
+`<state>/daemon/<socket path with - for />/`, for example
+`~/.local/state/rch/daemon/run-user-1000-rch.sock/`. `<state>` is
+`RCH_STATE_HOME`, else `$XDG_STATE_HOME/rch`, else `~/.local/state/rch`. A start
+puts back every file that is missing beside the socket and logs it. Builds that
+were running at the reboot keep their slots until recovery settles them.
+
+- Changed files are copied every 30 seconds, the footprints every 10 minutes,
+  and all of them when the daemon stops. A power loss can cost the changes
+  since the last copy.
+- Requests never wait for the copies. If the state directory cannot be written,
+  the daemon logs `Cannot copy daemon state to disk` once and keeps working.
+- The files beside the socket win whenever they exist. An older `rchd` ignores
+  the copies, so a downgrade needs no extra step while the host stays up.
+- To move a file aside on purpose, stop the daemon and move both the file and
+  its copy. Otherwise the next start restores it.
+
 ### Recover Through the Matching Supervisor
 
 Use this after repairing a durable ownership storage fault, or when the daemon
@@ -599,5 +668,6 @@ On restart:
 - Worker health states reset to "unknown" (re-probed on first use)
 - Circuit breakers reset to "closed"
 - Build history is preserved (if persisted)
-- Graceful maintenance waits for active work to finish; `--force` explicitly allows interruption.
+- Builds in flight. `--drain` waits for them, `--handoff` restarts under them and reports what became
+  of each, `--force` restarts without looking.
 - Durable ownership and client job leases remain evidence for outstanding work and recovery. Inspect `rch jobs` after an interrupted operation; do not delete that evidence to make a restart pass.

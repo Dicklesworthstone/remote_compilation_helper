@@ -851,6 +851,9 @@ pub struct BuildHistory {
     /// What stopped each waiting build in its latest selection round, by queue ID.
     /// Kept out of `queued`, whose rows are journaled. Never held while taking `queued`.
     queue_blockers: Mutex<HashMap<u64, Vec<SelectionBlocker>>>,
+    /// Builds that run over an SSH connection of this daemon's pool right now
+    /// (bd-xpan4.4). Transient: such a connection ends with the daemon.
+    lent_connections: Mutex<HashSet<u64>>,
     /// Maximum capacity for history.
     capacity: usize,
     /// Maximum queue depth (0 = unlimited).
@@ -890,6 +893,18 @@ pub struct BuildHistory {
     fail_after_ownership_rename: std::sync::atomic::AtomicBool,
 }
 
+/// One build's use of a daemon-owned SSH connection, from grant to return.
+pub(crate) struct ConnectionLoan<'a> {
+    history: &'a BuildHistory,
+    build_id: u64,
+}
+
+impl Drop for ConnectionLoan<'_> {
+    fn drop(&mut self) {
+        self.history.lock_lent_connections().remove(&self.build_id);
+    }
+}
+
 /// Default maximum queue depth.
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 100;
 
@@ -915,6 +930,7 @@ impl BuildHistory {
             queued: RwLock::new(VecDeque::new()),
             queue_hold: Mutex::new(None),
             queue_blockers: Mutex::new(HashMap::new()),
+            lent_connections: Mutex::new(HashSet::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             next_id: AtomicU64::new(initial_id),
@@ -3229,6 +3245,28 @@ impl BuildHistory {
             .remove(&queue_id);
     }
 
+    /// Count `build_id` among the builds on a daemon-owned SSH connection
+    /// until the returned loan is dropped.
+    pub(crate) fn lend_connection(&self, build_id: u64) -> ConnectionLoan<'_> {
+        self.lock_lent_connections().insert(build_id);
+        ConnectionLoan {
+            history: self,
+            build_id,
+        }
+    }
+
+    pub(crate) fn builds_on_lent_connections(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self.lock_lent_connections().iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    fn lock_lent_connections(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.lent_connections
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Dequeue the next build (FIFO).
     ///
     /// Called when a worker becomes available.
@@ -3900,6 +3938,7 @@ impl BuildHistory {
             queued: RwLock::new(queued),
             queue_hold: Mutex::new(None),
             queue_blockers: Mutex::new(HashMap::new()),
+            lent_connections: Mutex::new(HashSet::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             next_id: AtomicU64::new(initial_id),
