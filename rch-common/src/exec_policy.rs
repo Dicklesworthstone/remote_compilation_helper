@@ -38,6 +38,58 @@ pub fn managed_cargo_shell_exports() -> String {
         .collect()
 }
 
+/// Recognize a single Cargo banner. Keep distribution metadata and nightly
+/// suffixes intact. Older worker facts may omit the patch number.
+#[must_use]
+pub fn cargo_version_line(output: &str) -> Option<&str> {
+    let line = output.strip_suffix('\n').unwrap_or(output);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let core = line.strip_prefix("cargo ")?.split([' ', '-', '+']).next()?;
+    let mut parts = core.split('.');
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (numeric(parts.next()?)
+        && numeric(parts.next()?)
+        && parts.next().is_none_or(numeric)
+        && parts.next().is_none())
+    .then_some(line)
+}
+
+/// Shell counterpart of [`cargo_version_line`] for workers probed over SSH.
+/// Bound the capture even for a noisy shim. Append the child's status before
+/// piping to head so a failed Cargo with plausible stdout still fails with its
+/// original status. Use the system utility path even on a minimal service PATH.
+pub const CARGO_VERSION_PROBE_SHELL: &str = r#"
+rch_cargo_version() (
+    rch_cv=$({ "$@" --version; printf '\n%s' "$?"; } | command -p head -c 16385) || exit $?
+    LC_ALL=C
+    rch_lf='
+'
+    rch_cr=$(printf '\r')
+    if [ "${#rch_cv}" -le 16384 ]; then
+        rch_status=${rch_cv##*"$rch_lf"}
+        [ "$rch_status" = 0 ] || exit "$rch_status"
+        rch_cv=${rch_cv%"$rch_lf"*}
+        rch_cv=${rch_cv%"$rch_lf"}
+        rch_cv=${rch_cv%"$rch_cr"}
+        case "$rch_cv" in
+            *[[:cntrl:]]*) ;;
+            'cargo '*)
+                rch_core=${rch_cv#cargo }
+                rch_core=${rch_core%%[ +\-]*}
+                case "$rch_core" in
+                    *[!0-9.]*|.*|*.|*..*|*.*.*.*) ;;
+                    *.*) printf '%s\n' "$rch_cv"; exit 0 ;;
+                esac ;;
+        esac
+    fi
+    printf '%s\n' 'invalid Cargo version output' >&2
+    exit 1
+)
+"#;
+
 /// Default test harness concurrency to the current attempt's admitted CPU slots.
 ///
 /// The caller must only use this POSIX-shell fragment for non-Windows workers.
