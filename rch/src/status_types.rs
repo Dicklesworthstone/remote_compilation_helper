@@ -225,6 +225,20 @@ pub struct WorkerCapabilitiesResponseFromApi {
     pub workers: Vec<WorkerCapabilitiesFromApi>,
 }
 
+// Queue hints include this value in copyable commands. Ignore invalid optional
+// metadata without losing the build or the rest of an older daemon's status.
+fn deserialize_wrapper_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(id) if rch_common::job_identity::canonical_wrapper(&id) => {
+            Some(id)
+        }
+        _ => None,
+    })
+}
+
 /// Active build information from API.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveBuildFromApi {
@@ -232,6 +246,12 @@ pub struct ActiveBuildFromApi {
     /// Preserve the daemon's exact identifier through `rch status --json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_wrapper_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_wrapper_id: Option<String>,
     pub project_id: String,
     pub worker_id: String,
     pub command: String,
@@ -277,6 +297,12 @@ pub struct QueuedBuildFromApi {
     /// Preserve the daemon's exact identifier through `rch status --json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id_text: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_wrapper_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub local_wrapper_id: Option<String>,
     pub project_id: String,
     pub command: String,
     pub queued_at: String,

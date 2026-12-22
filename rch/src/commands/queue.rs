@@ -193,8 +193,8 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                     style.muted("project:"),
                     style.value(&project_display)
                 );
-                if let Some(warning) = stale_slot_warning(build) {
-                    println!("      {}", style.warning(&warning));
+                if let Some(hint) = active_job_hint(build, ctx.is_verbose(), style) {
+                    println!("      {hint}");
                 }
 
                 if ctx.is_verbose() {
@@ -321,7 +321,7 @@ fn render_active_build_verbose_lines(build: &ActiveBuildFromApi, style: &Theme) 
 }
 
 fn render_queued_build_verbose_lines(build: &QueuedBuildFromApi, style: &Theme) -> Vec<String> {
-    vec![
+    let mut lines = vec![
         format!(
             "      {} {}",
             style.muted("command:"),
@@ -334,7 +334,14 @@ fn render_queued_build_verbose_lines(build: &QueuedBuildFromApi, style: &Theme) 
             style.muted("queued:"),
             style.value(&build.queued_at)
         ),
-    ]
+    ];
+    if let Some(wrapper) = &build.local_wrapper_id {
+        lines.push(format!(
+            "      {}",
+            style.info(&format!("rch jobs show {wrapper}"))
+        ));
+    }
+    lines
 }
 
 fn render_worker_availability_verbose_line(worker: &WorkerStatusFromApi, style: &Theme) -> String {
@@ -363,6 +370,21 @@ fn render_worker_availability_verbose_line(worker: &WorkerStatusFromApi, style: 
         style.muted("circuit:"),
         circuit_display
     )
+}
+
+fn active_job_hint(build: &ActiveBuildFromApi, verbose: bool, style: &Theme) -> Option<String> {
+    if let Some(warning) = stale_slot_warning(build) {
+        let warning = style.warning(&warning);
+        if let Some(wrapper) = &build.local_wrapper_id {
+            let advice = format!(
+                "Inspect with `rch jobs show {wrapper}`. If the wrapper has stopped and delivery is pending, run `rch jobs recover {wrapper}`."
+            );
+            return Some(format!("{warning}\n      {}", style.info(&advice)));
+        }
+        return Some(warning.to_string());
+    }
+    let wrapper = build.local_wrapper_id.as_deref()?;
+    verbose.then(|| style.info(&format!("rch jobs show {wrapper}")).to_string())
 }
 
 fn stale_slot_warning(build: &ActiveBuildFromApi) -> Option<String> {
@@ -920,6 +942,7 @@ mod tests {
     #[test]
     fn queue_stale_warning_needs_explicit_detector_and_slot_evidence() {
         let _guard = test_guard!();
+        let style = crate::ui::theme::Style::new(false, true, false);
         let mut build: ActiveBuildFromApi = serde_json::from_value(serde_json::json!({
             "id": 42, "project_id": "p", "worker_id": "w", "command": "cargo build",
             "started_at": "2026-01-01T00:00:00Z", "heartbeat_age_secs": 3600
@@ -935,11 +958,75 @@ mod tests {
         build.detector_hook_alive = Some(false);
         let report = stale_slot_warning(&build).unwrap();
         assert!(report.contains("1h 0m ago") && report.contains("1 slot still reserved"));
+        assert_eq!(active_job_hint(&build, true, &style).unwrap(), report);
+        let owner = rch_common::job_identity::new_local_wrapper_id();
+        build.local_wrapper_id = Some(owner.clone());
+        let hint = active_job_hint(&build, false, &style).unwrap();
+        assert!(hint.contains(&format!("rch jobs show {owner}")));
+        assert!(hint.contains(&format!("rch jobs recover {owner}")));
         build.detector_progress_stale = Some(false);
         assert!(stale_slot_warning(&build).is_none());
+        assert!(active_job_hint(&build, false, &style).is_none());
+        assert_eq!(
+            active_job_hint(&build, true, &style).unwrap(),
+            format!("rch jobs show {owner}")
+        );
         build.detector_progress_stale = Some(true);
         build.detector_slots_owned = Some(0);
         assert!(stale_slot_warning(&build).is_none());
+        assert!(active_job_hint(&build, false, &style).is_none());
+    }
+
+    #[test]
+    fn queue_wrapper_ids_survive_json_and_invalid_metadata_never_becomes_a_hint() {
+        let _guard = test_guard!();
+        let style = crate::ui::theme::Style::new(false, true, false);
+        let owner = rch_common::job_identity::new_local_wrapper_id();
+        let waiter = rch_common::job_identity::new_local_wrapper_id();
+        let mut row = serde_json::json!({
+            "id": u64::MAX, "id_text": u64::MAX.to_string(), "local_wrapper_id": owner,
+            "project_id": "p", "worker_id": "w", "command": "cargo test",
+            "started_at": "2026-01-01T00:00:00Z", "detector_hook_alive": false,
+            "detector_progress_stale": true, "detector_heartbeat_stale": true,
+            "detector_slots_owned": 2
+        });
+        let active: ActiveBuildFromApi = serde_json::from_value(row.clone()).unwrap();
+        let waiting: QueuedBuildFromApi = serde_json::from_value(serde_json::json!({
+            "id": 43, "local_wrapper_id": waiter, "project_id": "p", "command": "cargo test",
+            "queued_at": "2026-01-01T00:00:01Z", "position": 1, "slots_needed": 2,
+            "wait_time": "12s"
+        }))
+        .unwrap();
+        let active_json = serde_json::to_value(&active).unwrap();
+        assert_eq!(active_json["id"], u64::MAX);
+        assert_eq!(active_json["id_text"], u64::MAX.to_string());
+        assert_eq!(active_json["local_wrapper_id"], owner);
+        assert_eq!(
+            serde_json::to_value(&waiting).unwrap()["local_wrapper_id"],
+            waiter
+        );
+        let hint = render_queued_build_verbose_lines(&waiting, &style).join("\n");
+        assert!(hint.contains(&format!("rch jobs show {waiter}")));
+        assert!(!hint.contains("recover") && !hint.contains(&owner));
+
+        for invalid in [
+            serde_json::Value::Null,
+            9.into(),
+            owner.to_uppercase().into(),
+            format!("{owner} --help").into(),
+        ] {
+            row["local_wrapper_id"] = invalid;
+            let active: ActiveBuildFromApi = serde_json::from_value(row.clone()).unwrap();
+            let hint = active_job_hint(&active, true, &style).unwrap();
+            assert!(hint.contains("2 slots still reserved"));
+            assert!(!hint.contains("rch jobs"));
+            assert!(
+                serde_json::to_value(active)
+                    .unwrap()
+                    .get("local_wrapper_id")
+                    .is_none()
+            );
+        }
     }
 
     // -------------------------------------------------------------------------

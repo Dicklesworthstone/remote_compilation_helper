@@ -2395,7 +2395,7 @@ without reserving or running a job:
 
 ```bash
 rch admit -- cargo mutants --output reports/current
-rch diagnose "cargo mutants --output reports/current" --dry-run
+rch diagnose --dry-run "cargo mutants --output reports/current"
 ```
 
 Explicit `rch exec --job` and `rch admit --job` keep their explicit
@@ -2421,6 +2421,20 @@ missing history cannot settle it. `rch jobs --json` exposes the address as
 maintenance leave other daemons' leases alone.
 
 #### Inspecting one job without waiting
+
+`rch -v queue` shows the `rch jobs show` command for each active or waiting
+job whose wrapper ID the daemon knows. In `rch queue --json` and
+`rch status --json`, look for `local_wrapper_id` on the corresponding build
+row. Older daemons can omit it. Two identical commands can have different
+owners, so use the ID on the row you intend to inspect.
+
+If the queue is empty but admission still refuses your project, run
+`rch diagnose --dry-run "cargo test"` from the project with your original
+command in place of `cargo test`. A `project.source_fenced` diagnostic names
+the lease that still holds the checkout and gives its recovery command.
+`project.lanes_full` identifies an active build on that worker. Inspect it
+before retrying. A busy lane alone is no reason to recover a job. A live
+`rch admit` preview reports the same project details on refusal.
 
 When you already have the wrapper ID, `rch jobs show` reads that dispatcher's
 local journal directly. It opens one file even if the directory holds thousands

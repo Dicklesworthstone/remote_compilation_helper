@@ -13,6 +13,7 @@ use crate::headroom::{
 use crate::workers::{WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rch_common::footprints::{FootprintReset, FootprintSnapshot, validate_selection};
+use rch_common::job_identity::canonical_wrapper;
 use rch_common::{
     BuildCancellationMetadata, BuildHeartbeatPhase, BuildHeartbeatRequest, BuildLocation,
     BuildRecord, BuildStats, CommandTimingBreakdown, SavedTimeStats,
@@ -189,7 +190,7 @@ impl SourceFence {
             build_id: record.id,
             project_id: record.project_id.clone(),
             worker_id: record.worker_id.clone()?,
-            wrapper: wrapper.filter(|id| canonical_local_wrapper(id))?.to_owned(),
+            wrapper: wrapper.filter(|id| canonical_wrapper(id))?.to_owned(),
             created,
         })
     }
@@ -225,17 +226,6 @@ pub(crate) const LIVE_CHECKOUT_FENCE_MAX_AGE: Duration = Duration::from_secs(6 *
 /// The fence is short because most holders finish: a worker still held when
 /// it lapses costs one more probe, whose refusal fences it again.
 pub(crate) const SOURCE_BUSY_FENCE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
-
-fn canonical_local_wrapper(wrapper: &str) -> bool {
-    wrapper
-        .strip_prefix(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX)
-        .and_then(|suffix| {
-            uuid::Uuid::parse_str(suffix)
-                .ok()
-                .map(|id| id.to_string() == suffix)
-        })
-        .unwrap_or(false)
-}
 
 pub struct BuildCompletion {
     pub exit_code: i32,
@@ -303,6 +293,15 @@ fn build_record_succeeded(record: &BuildRecord) -> bool {
 
 fn is_lane_zero(lane: &u32) -> bool {
     *lane == 0
+}
+
+/// A project's occupancy on one worker, including one owner from the same
+/// snapshot so diagnostics never point to a later occupant of a reused lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectLaneOccupancy {
+    pub count: usize,
+    pub build_id: u64,
+    pub local_wrapper_id: Option<String>,
 }
 
 /// In-flight build state tracked for active build visibility.
@@ -2337,8 +2336,11 @@ impl BuildHistory {
     }
 
     /// Active builds of `project_id` per worker (bd-sgvod lane occupancy).
-    pub fn active_build_counts_for_project(&self, project_id: &str) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
+    pub(crate) fn project_lane_occupancy(
+        &self,
+        project_id: &str,
+    ) -> HashMap<String, ProjectLaneOccupancy> {
+        let mut occupancy = HashMap::new();
         for state in self
             .active
             .read()
@@ -2346,9 +2348,27 @@ impl BuildHistory {
             .values()
             .filter(|state| state.project_id == project_id)
         {
-            *counts.entry(state.worker_id.clone()).or_insert(0) += 1;
+            let wrapper = state
+                .local_wrapper_id
+                .as_deref()
+                .filter(|id| canonical_wrapper(id));
+            let entry =
+                occupancy
+                    .entry(state.worker_id.clone())
+                    .or_insert_with(|| ProjectLaneOccupancy {
+                        count: 0,
+                        build_id: state.id,
+                        local_wrapper_id: wrapper.map(str::to_owned),
+                    });
+            entry.count += 1;
+            // Prefer a journal the operator can inspect. Use a stable tie
+            // breaker independent of hash iteration order.
+            if (wrapper.is_none(), state.id) < (entry.local_wrapper_id.is_none(), entry.build_id) {
+                entry.build_id = state.id;
+                entry.local_wrapper_id = wrapper.map(str::to_owned);
+            }
         }
-        counts
+        occupancy
     }
 
     /// Return worker IDs currently running an active build for the given project.
@@ -2365,6 +2385,7 @@ impl BuildHistory {
     /// Workers fenced for `project_id` by a failed build whose client lease
     /// still owns worker source. `owns_source(wrapper)` reads that lease; a
     /// fence ends when it answers no, or after [`SOURCE_FENCE_MAX_AGE`].
+    #[cfg(test)]
     pub fn source_fenced_workers(
         &self,
         project_id: &str,
@@ -5713,7 +5734,8 @@ mod tests {
             }
         };
         let a = start("hz3", "w-a", 3).expect("lane 0");
-        let b = start("hz3", "w-b", 3).expect("lane 1");
+        let wrapper = rch_common::job_identity::new_local_wrapper_id();
+        let b = start("hz3", &wrapper, 3).expect("lane 1");
         let c = start("hz3", "w-c", 3).expect("lane 2");
         assert_eq!((a.project_lane, b.project_lane, c.project_lane), (0, 1, 2));
         assert!(start("hz3", "w-d", 3).is_none(), "every lane is busy");
@@ -5721,10 +5743,23 @@ mod tests {
         assert_eq!(start("hz4", "w-e", 3).unwrap().project_lane, 0);
         // A worker with one lane keeps the historical one-build rule.
         assert!(start("hz4", "w-f", 1).is_none());
-        assert_eq!(history.active_build_counts_for_project("mtdt")["hz3"], 3);
+        let owners = history.project_lane_occupancy("mtdt");
+        assert_eq!(owners["hz3"].count, 3);
+        assert_eq!(owners["hz3"].build_id, b.id);
+        assert_eq!(
+            owners["hz3"].local_wrapper_id.as_deref(),
+            Some(wrapper.as_str())
+        );
+        assert_eq!(owners["hz4"].count, 1);
+        assert_eq!(owners["hz4"].local_wrapper_id, None);
+        assert!(history.project_lane_occupancy("other").is_empty());
 
         // The lowest freed lane is reused.
         history.finish_active_build(b.id, 0, None, None, None);
+        let owners = history.project_lane_occupancy("mtdt");
+        assert_eq!(owners["hz3"].count, 2);
+        assert_eq!(owners["hz3"].build_id, a.id.min(c.id));
+        assert_eq!(owners["hz3"].local_wrapper_id, None);
         assert_eq!(start("hz3", "w-g", 3).unwrap().project_lane, 1);
 
         // The lane survives the durable ownership snapshot.
