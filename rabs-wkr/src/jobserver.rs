@@ -530,7 +530,22 @@ mod tests {
             let path = bridge.host_path.clone();
             drop(bridge);
             assert!(!path.exists());
-            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+            // A child that another test has just forked holds a copy of the
+            // write end until its exec closes it, so EOF may come a little
+            // later. A write end that really leaks never lets it come.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let end = loop {
+                match reader.read(&mut [0]) {
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    end => break end,
+                }
+            };
+            assert_eq!(end.unwrap(), 0, "closed FIFO reaches EOF");
             assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 0);
         }
     }
