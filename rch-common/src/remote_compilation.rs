@@ -12,7 +12,9 @@
 use crate::binary_hash::{
     BinaryHashResult, CanaryVerdict, classify_returned_canary, compute_binary_hash,
 };
-use crate::gc_roots::{remote_cargo_home_base_prelude, remote_cargo_home_expr};
+use crate::gc_roots::{
+    RCH_CARGO_HOME_BASE_VAR, remote_cargo_home_base_prelude, remote_cargo_home_expr,
+};
 use crate::mock::{self, MockConfig, MockRsync, MockRsyncConfig, MockSshClient};
 use crate::rsync_flavor::{RsyncFlavor, configure_rsync_remote_args, resolve_rsync_cached};
 use crate::ssh::{OwnedProcessGroup, SshClient, SshOptions};
@@ -651,17 +653,23 @@ impl RemoteCompilationTest {
         Ok(())
     }
 
-    /// Build the project on the remote worker.
-    async fn build_remote(&self) -> Result<()> {
+    /// The shell command that builds the project on the worker, with a cargo
+    /// home of its own to prevent cache lock contention.
+    ///
+    /// That cargo home is a new entry in the worker's temp base. Ordinary
+    /// builds only need their durable cache inside the base to be writable, so
+    /// a base that belongs to another user suits them but not this command. It
+    /// then uses the remote project directory, which must be writable anyway
+    /// for the target directory. The choice belongs here and not in the shared
+    /// prelude: ordinary builds and GC locate the durable cache through that.
+    fn remote_build_command(&self, session_id: &str) -> String {
         let remote_path = self.remote_project_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
 
-        // Generate a unique cargo home per build attempt to prevent cache lock contention.
-        let session_id = Uuid::new_v4().simple().to_string();
         // `cargo_home` is a shell *expression* (`${RCH_CH_BASE}/rch-cargo-home-…`)
         // resolved on the worker by the prelude below — double-quote it (not
         // shell-escape) so `$RCH_CH_BASE` expands; its suffix is charset-safe.
-        let cargo_home = self.remote_cargo_home_path(&session_id);
+        let cargo_home = self.remote_cargo_home_path(session_id);
         let quoted_cargo_home = format!("\"{cargo_home}\"");
         let cargo_target_dir = format!("{}/target", remote_path);
         let escaped_cargo_target_dir = escape(Cow::from(&cargo_target_dir));
@@ -673,16 +681,23 @@ impl RemoteCompilationTest {
             "cargo build"
         };
         // Preserve the cargo status after removing the isolated cache.
-        let build_cmd = format!(
-            "{cargo_home_base_prelude}; mkdir -p -- {} {} && cd {} && CARGO_HOME={} CARGO_TARGET_DIR={} CARGO_INCREMENTAL=0 {}; status=$?; rm -rf -- {}; exit $status",
+        format!(
+            "{cargo_home_base_prelude}; [ -w \"${{{base}}}\" ] && [ -x \"${{{base}}}\" ] || {base}={}; mkdir -p -- {} {} && cd {} && CARGO_HOME={} CARGO_TARGET_DIR={} CARGO_INCREMENTAL=0 {}; status=$?; rm -rf -- {}; exit $status",
+            escaped_remote_path,
             quoted_cargo_home,
             escaped_cargo_target_dir,
             escaped_remote_path,
             quoted_cargo_home,
             escaped_cargo_target_dir,
             cargo_args,
-            quoted_cargo_home
-        );
+            quoted_cargo_home,
+            base = RCH_CARGO_HOME_BASE_VAR
+        )
+    }
+
+    /// Build the project on the remote worker.
+    async fn build_remote(&self) -> Result<()> {
+        let build_cmd = self.remote_build_command(&Uuid::new_v4().simple().to_string());
 
         debug!(
             "Running remote build with isolated cargo cache: {}",
@@ -806,7 +821,6 @@ impl RemoteCompilationTest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
     use crate::mock::{
         MockConfig, MockRsyncConfig, clear_global_invocations, clear_mock_overrides,
         global_rsync_invocations_snapshot, global_ssh_invocations_snapshot, is_mock_enabled,
@@ -1835,6 +1849,53 @@ wait
             bogus == "/data/tmp" || bogus == "/tmp",
             "a non-directory $TMPDIR must be rejected, got {bogus:?}"
         );
+    }
+
+    /// Issue #182: a worker whose temp base belongs to another user runs
+    /// ordinary builds, so the self-test build must work there too.
+    #[cfg(unix)]
+    #[test]
+    fn self_test_build_works_where_the_temp_base_is_not_writable() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        // A stand-in for cargo: it prints its cargo home and fails with 7.
+        let cargo =
+            r#"cargo() { [ -w "$CARGO_HOME" ] || return 9; printf %s "$CARGO_HOME"; return 7; }"#;
+        let mut test = RemoteCompilationTest::new(
+            WorkerConfig {
+                id: WorkerId::new("worker"),
+                ..Default::default()
+            },
+            PathBuf::from("/home/user/project"),
+        );
+        test.remote_base = temp.path().join("remote").to_str().unwrap().to_string();
+        let project = PathBuf::from(test.remote_project_path());
+
+        for (name, mode) in [("own", 0o755), ("foreign", 0o555)] {
+            let base = temp.path().join(name);
+            fs::create_dir(&base).expect("create base");
+            fs::set_permissions(&base, fs::Permissions::from_mode(mode)).expect("set mode");
+            // Root may write anywhere, so for root the base is never foreign.
+            let writable = fs::create_dir(base.join("probe")).is_ok();
+            assert!(writable || mode == 0o555, "{name}");
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!("{cargo}; {}", test.remote_build_command(name)))
+                .env("TMPDIR", &base)
+                .output()
+                .expect("run the build command");
+            assert_eq!(output.status.code(), Some(7), "{name}: {output:?}");
+            let cargo_home = PathBuf::from(String::from_utf8(output.stdout).unwrap());
+            let parent = if writable { &base } else { &project };
+            assert_eq!(
+                cargo_home,
+                parent.join(format!("rch-cargo-home-worker-{name}"))
+            );
+            assert!(!cargo_home.exists(), "{name}: the cargo home is removed");
+        }
     }
 
     #[test]
