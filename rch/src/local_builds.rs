@@ -217,6 +217,10 @@ pub const MANAGED_BYPASS_ORIGIN_RCH: &str = "rch";
 #[cfg(target_os = "linux")]
 const MAX_ANCESTRY_DEPTH: usize = 16;
 
+/// Reads of an empty environ before it counts as really empty, 2 ms apart.
+#[cfg(any(target_os = "linux", test))]
+const EMPTY_ENVIRON_RETRIES: usize = 25;
+
 /// Scan the live process table for unmanaged compiler processes.
 /// Errors on unavailable process tables, including non-Linux platforms.
 pub fn scan_local_builds() -> io::Result<Vec<LocalBuild>> {
@@ -329,7 +333,26 @@ fn is_rch_managed(proc_root: &Path, pid: i32) -> bool {
 #[cfg(any(target_os = "linux", test))]
 #[must_use]
 fn environ_has_bypass(environ_path: &Path) -> bool {
-    std::fs::read(environ_path)
+    environ_has_bypass_after(environ_path, || {
+        std::thread::sleep(Duration::from_millis(2));
+    })
+}
+
+/// During `execve` the kernel gives a process its new name first and its new
+/// environment a moment later. In between, environ reads as empty without an
+/// error, and a build that rch started itself would look unmanaged. So an
+/// empty environ is read again, up to `EMPTY_ENVIRON_RETRIES` times.
+#[cfg(any(target_os = "linux", test))]
+fn environ_has_bypass_after(environ_path: &Path, mut pause: impl FnMut()) -> bool {
+    let mut environ = std::fs::read(environ_path);
+    for _ in 0..EMPTY_ENVIRON_RETRIES {
+        if !environ.as_ref().is_ok_and(Vec::is_empty) {
+            break;
+        }
+        pause();
+        environ = std::fs::read(environ_path);
+    }
+    environ
         .map(|env| {
             let mut has_bypass = false;
             let mut has_origin = false;
@@ -713,6 +736,32 @@ mod tests {
                 "disabled bypass value {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_environ_that_is_empty_during_exec_is_read_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("environ");
+        std::fs::write(&path, b"").expect("empty");
+        let mut pauses = 0;
+        assert!(environ_has_bypass_after(&path, || {
+            pauses += 1;
+            if pauses == 3 {
+                std::fs::write(
+                    &path,
+                    b"RCH_CARGO_WRAPPER_BYPASS=1\0RCH_CARGO_WRAPPER_ORIGIN=rch\0",
+                )
+                .expect("environment arrives");
+            }
+        }));
+        assert_eq!(pauses, 3);
+
+        // `env -i cargo build` really has none. It stays unmanaged, and the
+        // scan does not hang on it.
+        std::fs::write(&path, b"").expect("empty again");
+        let mut pauses = 0;
+        assert!(!environ_has_bypass_after(&path, || pauses += 1));
+        assert_eq!(pauses, EMPTY_ENVIRON_RETRIES);
     }
 
     #[test]
