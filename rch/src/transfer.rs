@@ -14749,8 +14749,10 @@ esac
             std::thread::sleep(Duration::from_millis(100));
         };
         assert_eq!(status.code(), Some(3));
+        // The follower's killed `head` may still be exiting. One that was left
+        // behind stays blocked for as long as `_unread` is open.
         let free = std::process::Command::new("flock")
-            .args(["-n", "-x"])
+            .args(["-w", "10", "-x"])
             .arg(&lock)
             .arg("true")
             .status()
