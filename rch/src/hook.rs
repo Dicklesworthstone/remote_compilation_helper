@@ -1285,6 +1285,17 @@ fn build_requested_worker_refusal_incident(
     })
 }
 
+/// Adds why a pin was refused: the selection reason and what blocked each
+/// worker. Without it the ledger cannot tell a full queue from a disk, CPU or
+/// toolchain refusal (bd-yyacx).
+fn with_refusal_cause(event: IncidentEvent, response: &SelectionResponse) -> IncidentEvent {
+    let event = event.with_detail("reason", response.reason.to_string());
+    match selection_blockers(response, false) {
+        Some(blockers) => event.with_detail("blockers", blockers),
+        None => event,
+    }
+}
+
 fn selected_worker_is_requested(worker: &WorkerId, requested_workers: &[WorkerId]) -> bool {
     requested_workers.is_empty() || requested_workers.contains(worker)
 }
@@ -6254,7 +6265,7 @@ pub async fn run_exec(
             // exists for; record a durable incident row so postmortems have a trace
             // even when the summary line is suppressed at stock visibility (rch#35).
             if let Some(refusal) = requested_refusal.as_ref() {
-                record_hook_incident(&build_requested_worker_refusal_incident(
+                let incident = build_requested_worker_refusal_incident(
                     refusal.reason_code,
                     &preferred_workers,
                     &project,
@@ -6266,7 +6277,8 @@ pub async fn run_exec(
                         allow_local_fallback,
                     ) == RemoteFailureLocalPolicy::RunLocal,
                     now_unix_ms(),
-                ));
+                );
+                record_hook_incident(&with_refusal_cause(incident, &response));
             }
             let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
                 .with_history(&wrapper_id, &attempts);
@@ -9337,6 +9349,50 @@ mod requested_worker_retry_tests {
                  slots.insufficient (w0, w1, w2, w3, w4, w5, w6, w7 and 2 more)"
             )
         );
+    }
+
+    /// The row used to hold only the requested set, so 1,242 refusals in 28
+    /// hours had no cause (bd-yyacx).
+    #[test]
+    fn the_incident_of_a_refused_pin_says_why() {
+        let pins = [WorkerId::new("disk"), WorkerId::new("ram")];
+        let row = |reply: &SelectionResponse| {
+            let refusal = requested_worker_refusal(&pins, reply).unwrap();
+            let incident = build_requested_worker_refusal_incident(
+                refusal.reason_code,
+                &pins,
+                "project",
+                "cargo test",
+                true,
+                false,
+                1,
+            );
+            with_refusal_cause(incident, reply).details
+        };
+
+        let timeout = SelectionReason::SelectionError("queue_timeout".to_owned());
+        let details = row(&response(
+            timeout,
+            vec![
+                diagnostic("disk", Some(4), 4, 0, "disk_headroom_reserved"),
+                diagnostic("ram", Some(4), 4, 0, "pressure.critical"),
+            ],
+        ));
+        assert_eq!(details["requested_worker_set"], "disk,ram");
+        assert_eq!(details["reason"], "selection error: queue_timeout");
+        assert_eq!(
+            details["blockers"],
+            "blocked when the queue wait ended: \
+             disk_headroom_reserved (disk), pressure.critical (ram)"
+        );
+
+        // Other reasons explain themselves.
+        let details = row(&response(SelectionReason::AllWorkersUnreachable, vec![]));
+        assert_eq!(
+            details["reason"],
+            SelectionReason::AllWorkersUnreachable.to_string()
+        );
+        assert!(!details.contains_key("blockers"));
     }
 
     /// Fifteen workers lacked one Rust target, and the refusal only counted
