@@ -456,8 +456,22 @@ fix, are served by `?view=help`:
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
 | `worker.offline` / `worker.critical` / `worker.warn` | critical / critical / warn | as before, now with `since`, circuit recovery countdown, bypass code, pressure confidence, and rch's own suggested action |
 | `worker.convergence_drift` | warn | worker missing repos a dev machine's builds need |
-| `build.hook_dead` / `build.stalled` | critical / warn | an active build whose dispatching hook is gone (slots leak until `rch cancel <id>`), or that has stopped heartbeating and progressing |
+| `build.hook_dead` / `build.stalled` | critical / warn | the daemon reported a stopped hook for an active build, or detected a possible stall |
 | `snapshot.stale` / `snapshot.timestamp_unreadable` | critical | this feed itself |
+
+**Build ownership.** In the dev machine drawer or the `diagnose` and `full`
+views, use the row's `inspect` command (`rch jobs show <local_wrapper_id>`)
+on the reporting dev machine. Worker diagnosis names that machine in `from`.
+The queued row identifies the waiter, which has its own journal even when
+its command matches an active build. Older snapshots can lack these IDs.
+
+An active row can include a conditional `recovery_hint` when the hook has
+stopped, heartbeat and progress are stale, and both slot counts agree on
+a positive reservation. Check the journal for pending delivery before
+recovery. If admission refuses the project with an empty queue, run
+`rch diagnose --dry-run "cargo test"` in the project on that dev machine,
+substituting the original command. Look for the excluding lease under
+`project.source_fenced`.
 
 Worker **last seen** is the most recent successful health probe for that
 endpoint. A failed probe leaves this time unchanged. The daemon clears it

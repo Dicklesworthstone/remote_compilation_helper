@@ -127,6 +127,28 @@ export function exactBuildId(value, exactText = false) {
   return value;
 }
 
+// Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
+// truncate or case-fold an identifier used to select a local journal.
+export function canonicalWrapper(value) {
+  return typeof value === "string" && value.length === 41 &&
+    /^rchw-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) ? value : null;
+}
+
+export function jobInspection(row) {
+  const id = canonicalWrapper(row?.local_wrapper_id);
+  return id ? `rch jobs show ${id}` : null;
+}
+
+// Follow rch queue's stale_slot_warning. A snapshot can suggest checking
+// delivery, but only the local journal can establish that it is pending.
+export function jobRecoveryHint(b) {
+  const id = canonicalWrapper(b?.local_wrapper_id);
+  const slots = b?.detector_slots_owned;
+  if (!id || !isHookDead(b) || b.heartbeat_stale !== true || b.progress_stale !== true ||
+      !Number.isInteger(slots) || slots < 1 || slots > 0xffffffff || b.slots !== slots) return null;
+  return `If the wrapper has stopped and delivery is still pending, run rch jobs recover ${id}.`;
+}
+
 /**
  * Catalogue of every `kind` this module can emit, with what it means and what
  * fixes it. Served verbatim by `/api/fleet?view=help` so an agent can learn the
@@ -249,14 +271,14 @@ export const PROBLEM_KINDS = {
   "build.hook_dead": {
     severity: "critical",
     meaning:
-      "An active build's dispatching hook process is gone. The build cannot complete and its slots stay reserved until cancelled.",
-    fix: "`rch cancel <build id>` on the dev machine that owns it.",
+      "The daemon reported a stopped hook for a build it still listed as active.",
+    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch -v queue` for current slot ownership.",
   },
   "build.stalled": {
     severity: "warn",
     meaning:
       "An active build has stopped heartbeating and progressing, or has made no progress for 30+ minutes with the daemon's stall detector fairly confident.",
-    fix: "`rch queue --json` on the owning dev machine to confirm; `rch cancel <build id>` if it is genuinely hung.",
+    fix: "Inspect the journal and `rch -v queue` on the reporting dev machine. A quiet build with a fresh heartbeat may still be working.",
   },
 };
 
@@ -787,18 +809,21 @@ export function buildProblems({
     for (const b of d.active_records ?? []) {
       if (worker != null && b.worker_id !== worker) continue;
       const id = exactBuildId(b.id, true);
+      const inspect = jobInspection(b);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
-      const held = b.slots != null ? `${b.slots} slots held` : "slots held";
       if (isHookDead(b)) {
+        const recovery = jobRecoveryHint(b);
+        const held = b.slots != null ? ` (${b.slots} ${b.slots === 1 ? "slot" : "slots"} reported)` : "";
         problems.push(
           row(
             "critical",
             "build.hook_dead",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: dispatching hook process is gone after ${fmtSecs(b.build_age_secs)}; ${held} until cancelled`,
+            `${who} had a stopped hook at build age ${fmtSecs(b.build_age_secs)}${held}.` +
+              (recovery ? ` ${recovery}` : ""),
             {
               since: b.started_at,
-              action: id ? `rch cancel ${id}` : "rch queue --json",
+              action: inspect ?? (id ? `rch cancel ${id}` : "rch queue --json"),
               on: d.id,
             },
           ),
@@ -809,10 +834,10 @@ export function buildProblems({
             "warn",
             "build.stalled",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: no heartbeat for ${fmtSecs(b.heartbeat_age_secs)}, no progress for ${fmtSecs(b.progress_age_secs)}` +
-              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}); ` +
-              (id ? `cancel with: rch cancel ${id}` : "inspect rch queue --json for its exact ID"),
-            { since: b.started_at, action: "rch queue --json", on: d.id },
+            `${who} last reported a heartbeat ${fmtSecs(b.heartbeat_age_secs)} ago and progress ${fmtSecs(b.progress_age_secs)} ago` +
+              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}).` +
+              (!inspect && id && b.heartbeat_stale === true ? ` If confirmed hung, run rch cancel ${id}.` : ""),
+            { since: b.started_at, action: inspect ?? "rch queue --json", on: d.id },
           ),
         );
       }

@@ -211,7 +211,8 @@ export interface Issue {
  * Wire form of an active build with rchd's stall detectors:
  * `[id, project, worker, command, started_at, heartbeat_age_secs,
  *   progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
- *   confidence, slots, build_age_secs]`.
+ *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?]`.
+ * Collectors append the last two fields together for a known journal.
  */
 export type ActiveBuildTuple = [
   id: string | null,
@@ -228,6 +229,8 @@ export type ActiveBuildTuple = [
   confidence: number | null,
   slots: number | null,
   build_age_secs: number | null,
+  local_wrapper_id?: string,
+  detector_slots_owned?: number | null,
 ];
 
 export interface ActiveBuild {
@@ -245,9 +248,11 @@ export interface ActiveBuild {
   confidence: number | null;
   slots: number | null;
   build_age_secs: number | null;
+  local_wrapper_id: string | null;
+  detector_slots_owned: number | null;
 }
 
-/** Wire form of a queued build: `[id, project, command, position, slots_needed, wait_time]`. */
+/** Queued build with an optional journal belonging to this waiter. */
 export type QueuedBuildTuple = [
   id: string | null,
   project: string | null,
@@ -255,6 +260,7 @@ export type QueuedBuildTuple = [
   position: number | null,
   slots_needed: number | null,
   wait_time: string | null,
+  local_wrapper_id?: string,
 ];
 
 export interface QueuedBuild {
@@ -264,6 +270,7 @@ export interface QueuedBuild {
   position: number | null;
   slots_needed: number | null;
   wait_time: string | null;
+  local_wrapper_id: string | null;
 }
 
 /**

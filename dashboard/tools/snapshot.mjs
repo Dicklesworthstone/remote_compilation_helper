@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
+import { canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1154,13 +1154,17 @@ function activeBuilds(daemon, workers) {
     }
 
     // ActiveBuildTuple. Only the displayed sample carries command text.
+    const wrapper = canonicalWrapper(b.local_wrapper_id);
+    const owned = num(b.detector_slots_owned);
     const tuple = [
       b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
       text(b.project_id, 240), worker, text(b.command, 120), text(b.started_at, 64),
       num(b.heartbeat_age_secs), num(b.progress_age_secs), text(b.heartbeat_phase, 64),
       detector.hook_alive, detector.heartbeat_stale, detector.progress_stale,
-      detector.confidence, num(b.slots) ?? num(b.detector_slots_owned), detector.build_age_secs,
+      // Keep the two counts independent when checking journal ownership.
+      detector.confidence, num(b.slots) ?? (wrapper ? null : owned), detector.build_age_secs,
     ];
+    if (wrapper) tuple.push(wrapper, owned);
     const item = { rank, key: JSON.stringify(tuple), tuple };
     if (details.length < limit) {
       details.push(item);
@@ -1392,17 +1396,22 @@ export function dispatcherFromProbe(host, probe) {
     issueWorkerId(i),
   ]);
 
-  // Queued builds: [id, project, command, position, slots_needed, wait_time]
-  const queued = objs(status?.daemon?.queued_builds, 40).map((q) => [
-    // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
-    // string; an older server's rounded JSON number is not a usable cancel ID.
-    q.id_text != null ? exactBuildId(q.id_text, true) : exactBuildId(q.id),
-    q.project_id ?? null,
-    str(q.command, 120),
-    num(q.position),
-    num(q.slots_needed),
-    str(q.wait_time, 40),
-  ]);
+  // QueuedBuildTuple. Only the waiter's own row can identify its journal.
+  const queued = objs(status?.daemon?.queued_builds, 40).map((q) => {
+    const tuple = [
+      // Queue IDs use the upper u64 namespace. Preserve the daemon's decimal
+      // string; an older server's rounded JSON number is not a usable cancel ID.
+      q.id_text != null ? exactBuildId(q.id_text, true) : exactBuildId(q.id),
+      q.project_id ?? null,
+      str(q.command, 120),
+      num(q.position),
+      num(q.slots_needed),
+      str(q.wait_time, 40),
+    ];
+    const wrapper = canonicalWrapper(q.local_wrapper_id);
+    if (wrapper) tuple.push(wrapper);
+    return tuple;
+  });
 
   // Repo convergence: which workers are missing repos this box's builds need.
   const conv = status?.convergence ?? null;

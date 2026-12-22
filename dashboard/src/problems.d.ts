@@ -67,6 +67,9 @@ export interface ProblemKindInfo {
 export const SEVERITY_RANK: Record<ProblemSeverity, number>;
 export const PROBLEM_KINDS: Record<string, ProblemKindInfo>;
 export function exactBuildId(value: unknown, exactText?: boolean): string | null;
+export function canonicalWrapper(value: unknown): string | null;
+export function jobInspection(row: { local_wrapper_id?: string | null }): string | null;
+export function jobRecoveryHint(b: ActiveBuild): string | null;
 
 export type ProblemWorker = Worker & { health: string; reason?: string; healthReason?: string };
 export type ProblemDev = Dispatcher & {

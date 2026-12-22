@@ -23,7 +23,7 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
-import { buildWindow, exactBuildId, holdsByWorker, pinReason, poolPolicy, pressureReason } from "./problems";
+import { buildWindow, canonicalWrapper, exactBuildId, holdsByWorker, pinReason, poolPolicy, pressureReason } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -467,6 +467,8 @@ export function expandActive(rows: ActiveBuildTuple[] | undefined, exactIds = fa
     confidence: Array.isArray(b) ? (b[11] ?? null) : null,
     slots: Array.isArray(b) ? (b[12] ?? null) : null,
     build_age_secs: Array.isArray(b) ? (b[13] ?? null) : null,
+    local_wrapper_id: Array.isArray(b) ? canonicalWrapper(b[14]) : null,
+    detector_slots_owned: Array.isArray(b) ? (b[15] ?? null) : null,
   }));
 }
 
@@ -479,6 +481,7 @@ export function expandQueued(rows: QueuedBuildTuple[] | undefined): QueuedBuild[
     position: Array.isArray(q) ? (q[3] ?? null) : null,
     slots_needed: Array.isArray(q) ? (q[4] ?? null) : null,
     wait_time: Array.isArray(q) ? (q[5] ?? null) : null,
+    local_wrapper_id: Array.isArray(q) ? canonicalWrapper(q[6]) : null,
   }));
 }
 
