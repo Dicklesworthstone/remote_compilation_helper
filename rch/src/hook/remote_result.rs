@@ -1303,6 +1303,7 @@ mod source_sync_output_tests {
         assert_eq!(output["timing"]["total"], 125);
         assert_eq!(output["timing"]["sync_up"], 43);
         assert!(output["timing"]["exec"].is_null());
+        assert!(output["timing"].get("confirm").is_none());
         assert_eq!(output["transfer"]["upload_bytes"], 411);
         assert_eq!(output["transfer"]["download_bytes"], 0);
         assert!(output.get("remote_exit_code").is_none());

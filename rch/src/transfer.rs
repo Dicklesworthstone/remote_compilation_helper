@@ -10013,6 +10013,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             // This probe is a fallback for a stuck streaming channel, not the
             // completion clock. Keep it inside the select so an SSH round trip
             // cannot stop output draining or delay an ordinary channel close.
+            // The local SSH process can outlive both pipes. Keep probing and
+            // enforcing the drain deadline until it exits, even after EOF.
             // The first tick follows the upload by a full interval; probing at
             // interval()'s immediate tick adds a needless connection to every
             // no-op build. Dropping this future on channel close stops its owned
@@ -10035,10 +10037,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             let mut uploaded = false;
             let mut stdout_open = true;
             let mut stderr_open = true;
-            loop {
-                if uploaded && !stdout_open && !stderr_open {
-                    break;
-                }
+            let status = loop {
                 let drain_expired = async move {
                     match drain_deadline {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -10046,6 +10045,11 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                     }
                 };
                 let event = tokio::select! {
+                    // Reaping earlier would lose the process group identity
+                    // while a descendant might still own an output pipe.
+                    result = child.wait(), if uploaded && !stdout_open && !stderr_open => {
+                        break result;
+                    }
                     result = upload.as_mut(), if !uploaded => {
                         result?;
                         uploaded = true;
@@ -10074,7 +10078,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                     }
                     () = drain_expired => {
                         let _ = child.start_kill();
-                        break;
+                        break child.wait().await;
                     }
                 };
                 if let Some(cap) = drain_cap {
@@ -10090,10 +10094,8 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                         stderr_acc.push(&line);
                     }
                 }
-            }
-
-            drop(completion_probe);
-            child.wait().await.context("Failed to wait for ssh command")
+            };
+            status.context("Failed to wait for ssh command")
         })
         .await
         {
@@ -10163,7 +10165,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
 
         let duration = start.elapsed();
         Ok(CommandResult {
-            exit_code: durable_status.unwrap_or_else(|| status.code().unwrap_or(-1)),
+            // Preserve a real SSH exit for the caller's independent receipt
+            // check. A probe that wins the race must not mask a disagreement.
+            // A transport killed at the drain deadline has no numeric exit.
+            exit_code: status.code().or(durable_status).unwrap_or(-1),
             stdout: stdout_acc.into_string(),
             stderr: stderr_acc.into_string(),
             duration_ms: duration.as_millis() as u64,
@@ -13885,11 +13890,9 @@ esac
         }
     }
 
-    /// These are transport-scheduler regressions with a scripted SSH peer, not
-    /// real-worker latency measurements. The peer blocks its completion probe
-    /// until a stdout callback acknowledges progress, then separately leaves a
-    /// probe blocked after the execution channel closes. An inline probe await
-    /// deadlocks both cases; neither test depends on a tight wall-time race.
+    /// Exercise the orderings of pipe EOF, transport exit and a durable
+    /// receipt with a scripted SSH peer. File handshakes keep an inline probe
+    /// or an unconditional wait from passing by winning a scheduling race.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn completion_probe_never_blocks_stream_progress_or_channel_close() {
@@ -13905,7 +13908,26 @@ set -eu
 root=$RCH_TEST_CONCURRENT_COMPLETION_PROBE
 case "$*" in
   *' sh -s')
+    read -r pid rest </proc/self/stat
+    printf '%s\n' "$pid" > "$root/transport.pid"
     cat >/dev/null
+    case "$RCH_TEST_COMPLETION_SCENARIO" in
+      eof-close|eof-conflict|eof-stalled)
+        printf 'unblock-probe\n'
+        printf 'final diagnostic\n' >&2
+        exec 1>&- 2>&-
+        if [ "$RCH_TEST_COMPLETION_SCENARIO" = eof-stalled ]; then
+          exec sleep 90
+        fi
+        while [ ! -f "$root/probe-started" ]; do sleep 0.01; done
+        if [ "$RCH_TEST_COMPLETION_SCENARIO" = eof-conflict ]; then
+          # Return the conflicting status only after the probe was reaped.
+          read -r probe < "$root/probe.pid"
+          while [ -d "/proc/$probe" ]; do sleep 0.01; done
+        fi
+        exit 9
+        ;;
+    esac
     while [ ! -f "$root/probe-started" ]; do sleep 0.01; done
     printf 'unblock-probe\n'
     if [ "$RCH_TEST_COMPLETION_SCENARIO" = progress ]; then
@@ -13918,7 +13940,11 @@ case "$*" in
     read -r pid rest </proc/self/stat
     printf '%s\n' "$pid" > "$root/probe.pid"
     : > "$root/probe-started"
-    while [ ! -f "$root/release-probe" ]; do sleep 0.01; done
+    case "$RCH_TEST_COMPLETION_SCENARIO" in
+      progress|close|eof-close)
+        while [ ! -f "$root/release-probe" ]; do sleep 0.01; done
+        ;;
+    esac
     printf 'completion-test 7\n'
     ;;
 esac
@@ -13926,7 +13952,13 @@ esac
             )
             .unwrap();
             std::fs::set_permissions(&peer, std::fs::Permissions::from_mode(0o755)).unwrap();
-            for scenario in ["progress", "close"] {
+            for scenario in [
+                "progress",
+                "close",
+                "eof-close",
+                "eof-conflict",
+                "eof-stalled",
+            ] {
                 let root = directory.join(scenario);
                 std::fs::create_dir(&root).unwrap();
                 let path = std::env::join_paths(std::iter::once(directory.clone()).chain(
@@ -13953,6 +13985,10 @@ esac
         }
         let root = PathBuf::from(std::env::var_os(CHILD).unwrap());
         let scenario = std::env::var("RCH_TEST_COMPLETION_SCENARIO").unwrap();
+        // Only the stuck peer needs the real 3s probe plus 15s idle grace.
+        // Its 90s sleep outlasts the command timeout, so only a verified
+        // receipt and local transport teardown can produce the expected 7.
+        let timeout_secs = if scenario == "eof-stalled" { 35 } else { 8 };
         let pipeline = TransferPipeline::new(
             root.clone(),
             "completion".into(),
@@ -13963,7 +13999,7 @@ esac
             root.join("completion").to_str().unwrap().into(),
             "completion-test".into(),
         )
-        .with_command_timeout(Duration::from_secs(8));
+        .with_command_timeout(Duration::from_secs(timeout_secs));
         let mut stdout = String::new();
         let mut stderr = String::new();
         let result = pipeline
@@ -13980,9 +14016,18 @@ esac
             )
             .await
             .expect("a blocked receipt read must not block execution-channel progress");
-        assert_eq!(result.exit_code, 7);
+        let expected = match scenario.as_str() {
+            "eof-close" | "eof-conflict" => 9,
+            _ => 7,
+        };
+        assert_eq!(result.exit_code, expected, "{scenario}");
         assert_eq!(stdout, "unblock-probe\n");
         assert_eq!(stderr, "final diagnostic\n");
+        let transport = std::fs::read_to_string(root.join("transport.pid")).unwrap();
+        assert!(
+            !PathBuf::from(format!("/proc/{}", transport.trim())).exists(),
+            "SSH transport was not reaped in {scenario}"
+        );
         let pid = std::fs::read_to_string(root.join("probe.pid")).unwrap();
         let process = PathBuf::from(format!("/proc/{}", pid.trim()));
         tokio::time::timeout(Duration::from_secs(2), async {

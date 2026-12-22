@@ -5183,9 +5183,16 @@ pub struct CommandTimingBreakdown {
         skip_serializing_if = "Option::is_none"
     )]
     pub pre_exec: Option<Duration>,
-    /// Time spent executing the remote command.
+    /// Remote command execution through output drain and transport exit.
     #[serde(with = "option_duration_millis")]
     pub exec: Option<Duration>,
+    /// Post-transport completion, source ownership and supervisor checks.
+    #[serde(
+        default,
+        with = "option_duration_millis",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm: Option<Duration>,
     /// Time spent syncing artifacts back.
     #[serde(with = "option_duration_millis")]
     pub sync_down: Option<Duration>,
@@ -7895,9 +7902,10 @@ retry_max = 2
             sync_up: Some(Duration::from_millis(120)),
             pre_exec: Some(Duration::ZERO),
             exec: Some(Duration::from_millis(900)),
+            confirm: Some(Duration::from_millis(17)),
             sync_down: None,
             cleanup: Some(Duration::from_millis(5)),
-            total: Some(Duration::from_millis(1058)),
+            total: Some(Duration::from_millis(1075)),
         };
 
         let json = serde_json::to_string(&timing).unwrap();
@@ -7905,9 +7913,10 @@ retry_max = 2
         assert!(json.contains("\"select\":null"));
         assert!(json.contains("\"sync_up\":120"));
         assert!(json.contains("\"exec\":900"));
+        assert!(json.contains("\"confirm\":17"));
         assert!(json.contains("\"sync_down\":null"));
         assert!(json.contains("\"cleanup\":5"));
-        assert!(json.contains("\"total\":1058"));
+        assert!(json.contains("\"total\":1075"));
         assert!(json.contains("\"pre_sync\":31"));
         assert!(json.contains("\"pre_exec\":0"));
 
@@ -7918,6 +7927,7 @@ retry_max = 2
         assert_eq!(parsed.sync_up, timing.sync_up);
         assert_eq!(parsed.pre_exec, timing.pre_exec);
         assert_eq!(parsed.exec, timing.exec);
+        assert_eq!(parsed.confirm, timing.confirm);
         assert_eq!(parsed.sync_down, timing.sync_down);
         assert_eq!(parsed.cleanup, timing.cleanup);
         assert_eq!(parsed.total, timing.total);
@@ -7932,6 +7942,7 @@ retry_max = 2
         let parsed: CommandTimingBreakdown = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(parsed.pre_sync, None);
         assert_eq!(parsed.pre_exec, None);
+        assert_eq!(parsed.confirm, None);
         assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
     }
 

@@ -4336,6 +4336,9 @@ async fn execute_remote_compilation_inner(
     .await
     .context(crate::transfer::RemoteExecutionUnconfirmed)?;
 
+    // The transport clock has stopped. A receipt retry can still take
+    // seconds, even when the command itself completed immediately.
+    let confirmation_start = Instant::now();
     // The execution SSH session is separate from the holder. A healthy holder
     // cannot prove Cargo stopped after that transport was lost.
     confirm_source_pair_execution(source_pair_lock.as_mut(), result.exit_code)?;
@@ -4529,6 +4532,8 @@ async fn execute_remote_compilation_inner(
         return Err(error);
     }
 
+    let confirm = confirmation_start.elapsed();
+
     // The remote command and its setup are confirmed. Count its actual exit
     // once, before source verification or artifact collection can fail or
     // delay the completion timestamp. Recovery only resumes delivery.
@@ -4574,8 +4579,8 @@ async fn execute_remote_compilation_inner(
     }
 
     info!(
-        "Remote command finished: exit={} in {}ms",
-        result.exit_code, result.duration_ms
+        confirmation_ms = confirm.as_millis() as u64,
+        "Remote command finished: exit={} in {}ms", result.exit_code, result.duration_ms
     );
     reporter.verbose(&format!(
         "[RCH] exec done: exit={} in {}ms",
@@ -5242,6 +5247,7 @@ async fn execute_remote_compilation_inner(
         sync_up: Some(Duration::from_millis(sync_result.duration_ms)),
         pre_exec: Some(pre_exec),
         exec: Some(Duration::from_millis(result.duration_ms)),
+        confirm: Some(confirm),
         sync_down: artifacts_result
             .as_ref()
             .map(|ar| Duration::from_millis(ar.duration_ms)),
