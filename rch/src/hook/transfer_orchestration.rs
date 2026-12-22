@@ -4190,6 +4190,7 @@ async fn execute_remote_compilation_inner(
                 &pipeline,
                 Path::new(&primary_remote_source_root),
                 &normalized_project_root,
+                super::artifact_patterns::cargo_bins::caller_packages(kind, caller_command)?,
             )?;
     }
     pipeline.ensure_prepared_execution_time()?;

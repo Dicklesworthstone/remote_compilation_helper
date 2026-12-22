@@ -1090,6 +1090,7 @@ async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected
                 "--offline".into(),
                 "--bin".into(),
                 "nested".into(),
+                "--package=selected_nested_app".into(),
                 "--message-format=json".into(),
             ]
         } else {
@@ -1176,9 +1177,20 @@ async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected
                 &command,
             )
             .unwrap();
+            let packages = artifact_patterns::cargo_bins::caller_packages(
+                Some(CompilationKind::CargoBuild),
+                &command,
+            )
+            .unwrap();
             assert!(
                 capture
-                    .validate_caller_metadata(&output.stdout, &[&target], &[&selected_root], &root,)
+                    .validate_caller_metadata(
+                        &output.stdout,
+                        &[&target],
+                        &[&selected_root],
+                        &root,
+                        Some(&packages),
+                    )
                     .is_ok()
             );
             assert!(
@@ -1188,6 +1200,7 @@ async fn clean_overlay_subdirectory_real_git_archive_and_cargo_preserve_selected
                         &[&target],
                         &[&remote_cwd],
                         &spec.invocation_root(),
+                        Some(&packages),
                     )
                     .is_err(),
                 "cwd alone cannot map the actual ancestor manifest"

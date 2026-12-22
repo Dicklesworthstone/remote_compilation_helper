@@ -5646,6 +5646,7 @@ pub async fn run_exec(
                 .is_some_and(|capture| capture.caller_json_supported()),
             "RCH_CARGO_JSON_STDOUT requires cargo build --bin/--example, cargo test --no-run --test, or cargo bench --no-run --bench with literal named targets and an explicit JSON message format"
         );
+        artifact_patterns::cargo_bins::caller_packages(classified.kind, &command)?;
     }
     let exact_worker_requested = exact_worker.is_some();
     // `--require-remote` (#123) is the per-call RCH_REQUIRE_REMOTE=1. Being

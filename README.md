@@ -2028,8 +2028,20 @@ and examples through the canonical Cargo shim.
 
 ```bash
 RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1 cargo build --locked --release \
-  --bin my-tool --bin my-alias --message-format=json,json-render-diagnostics
+  -p my-cli --bin my-tool --bin my-alias --message-format=json,json-render-diagnostics
 ```
+
+Use `-p` or `--package` to bind selected outputs to a package, especially when
+workspace members have targets with the same name. Before publication, RCH
+checks the worker's Cargo package ID against the translated manifest's name,
+version and source directory. Inherited versions must resolve within the
+caller source tree. Recovery retains the same package selection. Older clients
+that cannot read this policy will refuse recovery of these jobs.
+
+This mode accepts repeated literal package names made of ASCII letters,
+digits, underscores and hyphens. It rejects package globs, version-qualified
+selectors and combining `-p` with `--workspace` or `--all`. Without `-p` or
+`--package`, the target selection can span workspace members.
 
 This opt-in requires the durable POSIX worker route and refuses local fallback,
 arbitrary jobs, machine envelopes, and unsupported target selections. Selected

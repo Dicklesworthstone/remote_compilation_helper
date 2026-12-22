@@ -21,6 +21,8 @@ pub(in crate::hook) struct NamedCargoSelection {
     pub(in crate::hook) benches: BTreeSet<String>,
     pub(in crate::hook) message_formats: Vec<String>,
     pub(in crate::hook) broad_targets: bool,
+    packages: BTreeSet<String>,
+    workspace: bool,
     targets: BTreeSet<String>,
     profile: String,
 }
@@ -30,6 +32,26 @@ pub(in crate::hook) fn selection(
     command: &str,
 ) -> Option<NamedCargoSelection> {
     parse_selection(kind, command, true)
+}
+
+/// Only caller-visible JSON needs to bind package selectors. Ordinary Cargo
+/// and glob retrieval still accept Cargo's full opaque package syntax.
+pub(in crate::hook) fn caller_packages(
+    kind: Option<CompilationKind>,
+    command: &str,
+) -> anyhow::Result<BTreeSet<String>> {
+    let parsed = selection(kind, command)
+        .ok_or_else(|| anyhow::anyhow!("cannot establish caller Cargo package selection"))?;
+    anyhow::ensure!(
+        parsed.packages.is_empty()
+            || (!parsed.workspace && literal_package_names(&parsed.packages)),
+        "RCH_CARGO_JSON_STDOUT requires literal package names for -p/--package without --workspace or --all"
+    );
+    Ok(parsed.packages)
+}
+
+pub(in crate::hook) fn literal_package_names(names: &BTreeSet<String>) -> bool {
+    !names.is_empty() && names.iter().all(|name| component(name))
 }
 
 /// The same literal Cargo grammar, with complete build selections permitted.
@@ -62,6 +84,8 @@ fn parse_selection(
     let mut message_formats = Vec::new();
     let mut profile = None;
     let mut broad_targets = false;
+    let mut packages = BTreeSet::new();
+    let mut workspace = false;
     let mut iter = args.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         let (flag, inline) = arg
@@ -142,15 +166,17 @@ fn parse_selection(
             }
             "--package" | "-p" | "--exclude" | "--jobs" | "-j" | "--features" | "-F"
             | "--color" | "--manifest-path" | "--target-dir" => {
-                // Consume opaque option values exactly once, never as selectors.
+                // Consume option values exactly once, never as target flags.
                 let value = inline.or_else(|| iter.next())?;
                 if value.is_empty() || value.starts_with('-') {
                     return None;
                 }
+                if matches!(flag, "--package" | "-p") {
+                    packages.insert(value.to_owned());
+                }
             }
-            "--workspace"
-            | "--all"
-            | "--all-features"
+            "--workspace" | "--all" if inline.is_none() => workspace = true,
+            "--all-features"
             | "--no-default-features"
             | "--locked"
             | "--frozen"
@@ -165,7 +191,12 @@ fn parse_selection(
             _ if inline.is_none()
                 && ["-p", "-j", "-F"]
                     .iter()
-                    .any(|prefix| arg.starts_with(*prefix) && arg.len() > prefix.len()) => {}
+                    .any(|prefix| arg.starts_with(*prefix) && arg.len() > prefix.len()) =>
+            {
+                if let Some(package) = arg.strip_prefix("-p") {
+                    packages.insert(package.to_owned());
+                }
+            }
             // Includes --bins/--examples/--lib/--all-targets and test selectors,
             // --timings, --config, -Z, output-dir overrides and `--` passthrough.
             _ => return None,
@@ -196,6 +227,8 @@ fn parse_selection(
         benches: benches.into_iter().map(str::to_string).collect(),
         message_formats: message_formats.into_iter().map(str::to_string).collect(),
         broad_targets,
+        packages,
+        workspace,
         targets: targets.into_iter().map(str::to_string).collect(),
         profile: profile.unwrap_or("debug").to_owned(),
     })
@@ -422,6 +455,39 @@ mod tests {
 
     fn select(command: &str) -> Option<Vec<String>> {
         patterns(Some(CompilationKind::CargoBuild), Some(command))
+    }
+
+    #[test]
+    fn caller_packages_share_the_literal_argument_boundaries() {
+        let kind = Some(CompilationKind::CargoBuild);
+        for flag in [
+            "-p cli",
+            "-pcli",
+            "-p=cli",
+            "--package 'cli'",
+            "--package=cli",
+        ] {
+            let command = format!(
+                "cargo build --bin app --features 'one -p fake' {flag} --message-format=json -ptool-kit -p cli"
+            );
+            assert_eq!(
+                caller_packages(kind, &command).unwrap(),
+                BTreeSet::from(["cli".to_owned(), "tool-kit".to_owned()]),
+                "{command}"
+            );
+        }
+        let all = "cargo build --workspace --bin app --message-format=json";
+        assert!(caller_packages(kind, all).unwrap().is_empty());
+        for args in [
+            "--package 'cli*'",
+            "-p cli@1",
+            "--workspace -p cli",
+            "--all -pcli",
+        ] {
+            let command = format!("cargo build --bin app {args} --message-format=json");
+            assert!(caller_packages(kind, &command).is_err(), "{command}");
+            assert!(select(&command).is_some(), "{command}");
+        }
     }
 
     #[test]
