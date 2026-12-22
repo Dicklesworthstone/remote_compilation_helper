@@ -1288,7 +1288,9 @@ mod tests {
                 .tempdir()
                 .unwrap()
                 .keep();
-            let registry = Registry::at(root.join("registry"), Duration::from_millis(100)).unwrap();
+            // Creating the lock file counts too, and so does another thread's
+            // sync: on a stalled disk that took more than 30 seconds.
+            let registry = Registry::at(root.join("registry"), Duration::from_secs(300)).unwrap();
             Self { root, registry }
         }
 
@@ -1867,9 +1869,10 @@ mod tests {
             .into_iter()
             .map(|group| {
                 let root = fixture.registry.root.clone();
+                let lock_timeout = fixture.registry.lock_timeout;
                 let ready = Arc::clone(&ready);
                 std::thread::spawn(move || {
-                    let registry = Registry::at(root, Duration::from_secs(2)).unwrap();
+                    let registry = Registry::at(root, lock_timeout).unwrap();
                     let mut request = cpu_request(3, 4, &[u64::from(group)]);
                     request.group = group;
                     ready.wait();
@@ -2248,9 +2251,9 @@ mod tests {
     #[test]
     fn lock_contention_obeys_deadline_without_sampling_or_replacing_the_ledger() {
         let mut fixture = Fixture::new();
-        fixture.registry.lock_timeout = Duration::from_millis(30);
         let before = fixture.write_entries(vec![]);
         let held = fixture.registry.locked(&mut || Ok(())).unwrap();
+        fixture.registry.lock_timeout = Duration::from_millis(30);
         let failure = fixture
             .registry
             .admit_with(
