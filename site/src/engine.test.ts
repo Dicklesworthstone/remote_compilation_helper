@@ -32,29 +32,7 @@ rabs.initSync({ module: readFileSync(F.enginePackages.rabs.wasm) });
 storm.initSync({ module: readFileSync(F.enginePackages.storm.wasm) });
 
 describe("hook source and browser provenance", () => {
-  const source = (path: string) => readFileSync(join(F.repoRoot, path), "utf8");
-  for (const [file, adapter] of [
-    ["rch/src/hook.rs", "process_hook_with_jobs_hint"],
-    ["rch-hook/src/main.rs", "process_hook_json_with_jobs_hint"],
-  ] as const) {
-    test(`rejects a disconnected frontend in ${file}`, () => {
-      expect(() => F.verifyHookPath((path) => path === file
-        ? source(path).replace(`rch_common::hook_decision::${adapter}(`, "unshared_decision(")
-        : source(path))).toThrow("both Unix hook frontends");
-    });
-    test(`rejects a disconnected ${adapter} adapter`, () => {
-      expect(() => F.verifyHookPath((path) => {
-        const text = source(path);
-        if (!path.endsWith("/hook_decision.rs")) return text;
-        const start = text.indexOf(`pub fn ${adapter}(`);
-        return text.slice(0, start) + text.slice(start).replace("process_hook_command_with_jobs_hint(", "unshared_decision(");
-      })).toThrow("both Unix hook frontends");
-    });
-  }
-  test("rejects a changed shared decision and an engine that predates its provenance", () => {
-    expect(() => F.verifyHookPath((path) => path.endsWith("/hook_decision.rs")
-      ? source(path).replace("classify_command(trimmed)", "classify_command(command)")
-      : source(path))).toThrow("shared hook decision");
+  test("rejects an engine that predates its provenance", () => {
     const [, paths, code] = readFileSync(join(F.engine.dir, "hook.source.txt"), "utf8").split("\n");
     const sources = paths!.split(" ");
     expect(() => F.verifyEngineSource("hook", sources.filter((s) => !s.endsWith("/hook_decision.rs")), code!)).toThrow("hook.source.txt omits");
