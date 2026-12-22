@@ -6714,7 +6714,7 @@ impl RetryObserver {
                     writer = None;
                     "closed".into()
                 }
-                other => panic!("unknown step {other}"),
+                other => format!("unknown step {other}"),
             };
             Self::say(&mut control, &answer);
         }
