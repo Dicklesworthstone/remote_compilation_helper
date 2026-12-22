@@ -5226,7 +5226,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             DaemonAdmissionAction::Recover => commands::daemon_admission_recover(ctx).await?,
         },
         DaemonAction::Logs { lines } => {
-            commands::daemon_logs(lines, ctx)?;
+            commands::daemon_logs(lines, ctx).await?;
         }
         DaemonAction::Reload => {
             commands::daemon_reload(ctx).await?;

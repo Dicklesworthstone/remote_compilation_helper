@@ -159,11 +159,24 @@ rch daemon logs
 rch daemon logs -n 500
 ```
 
-`rch daemon logs` prints the end of the first log file it finds
-(`/tmp/rchd.log`, then `daemon.log` or `logs/daemon.log` in the config
-directory, then `daemon.log` in the `rch` cache directory) and falls back to
-`journalctl --user -u rchd`. It has no level or time filter and does not
-follow; pipe it through `grep`, or `tail -f` the file it names.
+`rch daemon logs` prints the end of the log that the running daemon writes to.
+It looks in `/tmp/rchd.log`, in `daemon.log` and `logs/daemon.log` in the config
+directory, in `daemon.log` in the `rch` cache directory, and then in the user
+and system journals. If none of them has a line of the running daemon, it prints
+the newest log it found and first says, on stderr, how old it is. The usual
+reason is a journal that your account can't read; the warning then names the
+`sudo journalctl` command that can. `rch doctor` reports the same as
+`daemon_log`.
+
+With `--json`, `current` is `true` or `false`, or `null` when no daemon answers.
+`newest_line_at`, `daemon_pid` and `daemon_started_at` show what it compared:
+
+```bash
+rch --json daemon logs | jq '.data | {current, newest_line_at, daemon_started_at, warning}'
+```
+
+The command has no level or time filter and does not follow; pipe it through
+`grep`, or `tail -f` the file it names.
 
 
 ### Doctor: RUSTC_WRAPPER and one-time rebuilds

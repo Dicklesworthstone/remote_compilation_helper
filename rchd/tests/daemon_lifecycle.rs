@@ -2249,6 +2249,136 @@ mod maintenance_integration {
         }
     }
 
+    /// bd-60n1u: a real daemon and the real CLI. Only `journalctl` is replaced,
+    /// by a program that repeats what the test wrote down for it.
+    #[test]
+    fn daemon_logs_say_whether_the_running_daemon_wrote_them() {
+        let mut fixture = Fixture::new();
+        let root = fixture.root.path().to_path_buf();
+        let bin = root.join("journal-bin");
+        std::fs::create_dir(&bin).unwrap();
+        let journalctl = "#!/bin/sh\n/bin/cat \"$HOME/journal.err\" >&2\n/bin/cat \"$HOME/journal.out\"\nexit \"$(/bin/cat \"$HOME/journal.exit\")\"\n";
+        rch_common::testing::write_program(&bin.join("journalctl"), journalctl, 0o755);
+        let journal = |out: &str, err: &str, exit: &str| {
+            std::fs::write(root.join("journal.out"), out).unwrap();
+            std::fs::write(root.join("journal.err"), err).unwrap();
+            std::fs::write(root.join("journal.exit"), exit).unwrap();
+        };
+        let run = |socket: &Path, args: &[&str]| {
+            let child = Fixture::command(&root, socket, ensure_rch_cli())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .arg("--no-self-healing")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            OwnedChild(Some(child)).finish()
+        };
+        let logs = |case: &str, socket: &Path| -> Value {
+            let output = run(socket, &["--json", "daemon", "logs", "-n", "5"]);
+            assert!(output.status.success(), "{case}: {output:?}");
+            let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let data = answer["data"].clone();
+            println!(
+                "{case}: pid {} started {} newest {} current {} source {}",
+                data["daemon_pid"],
+                data["daemon_started_at"],
+                data["newest_line_at"],
+                data["current"],
+                data["log_file"]
+            );
+            data
+        };
+        let doctor = || -> Value {
+            let output = run(&fixture.socket, &["--json", "doctor"]);
+            let answer: Value = serde_json::from_slice(&output.stdout)
+                .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+            let checks = answer["data"]["checks"].as_array().unwrap().iter();
+            let named = |check: &&Value| check["name"] == "daemon_log";
+            checks.clone().find(named).cloned().unwrap_or(Value::Null)
+        };
+        let pid = fixture.daemon.0.as_ref().unwrap().id();
+        // Newer than any log a host can have in /tmp, older than the daemon.
+        let earlier = (chrono::Utc::now() - chrono::TimeDelta::hours(3))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        let old_pid = format!("{earlier} host rchd[1]: ERROR from an earlier daemon\n");
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S+00:00");
+        let this_pid = format!("{now} host rchd[{pid}]: INFO here\n");
+        let hint = "Hint: You are currently not seeing messages from other users and the system.\n";
+
+        journal(&old_pid, hint, "0");
+        let stale = logs("journal of an earlier daemon", &fixture.socket);
+        assert_eq!(stale["current"], false, "{stale}");
+        assert_eq!(stale["daemon_pid"], pid, "{stale}");
+        assert_eq!(stale["lines"][0], old_pid.trim_end(), "{stale}");
+        let warning = stale["warning"].as_str().unwrap();
+        assert!(
+            warning.contains(&format!("(pid {pid}, started ")),
+            "{warning}"
+        );
+        assert!(warning.contains("3 hours old"), "{warning}");
+        assert!(
+            warning.contains(&format!("sudo journalctl _PID={pid}")),
+            "{warning}"
+        );
+        let check = doctor();
+        assert_eq!(check["status"], "warning", "{check}");
+        assert_eq!(check["details"], warning, "{check}");
+
+        // A reader sees the warning before the lines, and `| grep` keeps it.
+        let human = run(&fixture.socket, &["daemon", "logs"]);
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(stderr.contains("not from the running daemon"), "{stderr}");
+        let stdout = String::from_utf8(human.stdout).unwrap();
+        assert!(stdout.contains("ERROR from an earlier daemon"), "{stdout}");
+
+        // The journal has this daemon's lines: an old file does not hide them.
+        let file = root.join("config/daemon.log");
+        std::fs::write(&file, format!("{earlier} INFO rchd: old file\n")).unwrap();
+        journal(&format!("{old_pid}{this_pid}"), "", "0");
+        let current = logs("journal of the running daemon", &fixture.socket);
+        assert_eq!(current["current"], true, "{current}");
+        assert_eq!(current["lines"][1], this_pid.trim_end(), "{current}");
+        assert_eq!(current["warning"], Value::Null, "{current}");
+        let human = run(&fixture.socket, &["daemon", "logs"]);
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(!stderr.contains("running daemon"), "{stderr}");
+
+        // Neither place has a line of the running daemon.
+        journal("-- No entries --\n", "", "1");
+        let old_file = logs("old file, unreadable journal", &fixture.socket);
+        assert_eq!(old_file["current"], false, "{old_file}");
+        assert_eq!(old_file["log_file"], file.to_str().unwrap(), "{old_file}");
+
+        // What the daemon itself writes, in the place it is looked for.
+        std::fs::create_dir(root.join("config/logs")).unwrap();
+        std::os::unix::fs::symlink(root.join("daemon.log"), root.join("config/logs/daemon.log"))
+            .unwrap();
+        let real = logs("the daemon's own file", &fixture.socket);
+        assert_eq!(real["current"], true, "{real}");
+        assert_eq!(doctor()["status"], "pass");
+
+        // Without a daemon there is nothing to compare with.
+        let nobody = root.join("nobody.sock");
+        let stopped = logs("no daemon", &nobody);
+        assert_eq!(stopped["found"], true, "{stopped}");
+        assert_eq!(stopped["current"], Value::Null, "{stopped}");
+        assert_eq!(stopped["warning"], Value::Null, "{stopped}");
+
+        let fence = acquire_maintenance(&fixture.socket);
+        let answer = fixture.request(&format!("POST /shutdown?{fence}"));
+        assert!(answer.shutdown_committed, "{answer:?}");
+        assert!(
+            fixture
+                .daemon
+                .0
+                .take()
+                .is_some_and(|daemon| OwnedChild(Some(daemon)).finish().status.success())
+        );
+    }
+
     #[test]
     #[ignore = "invoked in an isolated child process by linux_protocol_operator_signals_recover_admission_and_fence_successors"]
     fn linux_protocol_operator_child() {

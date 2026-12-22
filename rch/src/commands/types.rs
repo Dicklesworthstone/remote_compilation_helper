@@ -319,6 +319,15 @@ pub struct DaemonReloadResponse {
 /// Daemon logs response for JSON output.
 #[derive(Debug, Clone, Serialize)]
 pub struct DaemonLogsResponse {
+    pub newest_line_at: Option<String>,
+    pub daemon_pid: Option<u32>,
+    pub daemon_started_at: Option<String>,
+    /// Whether the daemon that runs now wrote the newest lines. `null` when no
+    /// daemon answers.
+    pub current: Option<bool>,
+    /// Why the lines are not current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
     pub lines: Vec<String>,
