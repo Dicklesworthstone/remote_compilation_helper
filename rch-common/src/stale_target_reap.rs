@@ -562,6 +562,39 @@ __gc_source_realpath() {
     case "$__gc_resolved" in /*) ;; *) return 1;; esac;
     case "$__gc_resolved" in *"$__gc_cr"*) return 1;; esac;
 };
+__gc_source_roots_free() {
+    # Compare every root one valid record names with the candidate. A record
+    # can name dozens, and every admission on the worker waits while this lock
+    # is held, so resolve them together instead of starting processes for each.
+    set --;
+    while IFS= read -r __gc_root || [ -n "$__gc_root" ]; do
+        case "$__gc_root" in /*) ;; *) return 2;; esac;
+        case "$__gc_root" in *//*|*/./*|*/../*|*/.|*/..) return 2;; esac;
+        [ "$__gc_root" = / ] || [ "${__gc_root%/}" = "$__gc_root" ] || return 2;
+        set -- "$@" "$__gc_root";
+        if [ "$#" -ge 128 ]; then __gc_source_resolved_free "$@" || return $?; set --; fi;
+    done < "$__gc_record";
+    [ "$#" -eq 0 ] || __gc_source_resolved_free "$@";
+};
+__gc_source_resolved_free() {
+    __gc_resolved=$(rch_realpath_m "$@" && printf '.') || return 2;
+    __gc_resolved=${__gc_resolved%.}; __gc_cr=$(printf '\r');
+    __gc_lf='
+';
+    case "$__gc_resolved" in *"$__gc_cr"*) return 2;; *"$__gc_lf") ;; *) return 2;; esac;
+    # One line per root. A resolved path containing a line feed adds a line.
+    __gc_unread=$#;
+    while [ -n "$__gc_resolved" ]; do
+        __gc_root=${__gc_resolved%%"$__gc_lf"*};
+        __gc_resolved=${__gc_resolved#*"$__gc_lf"};
+        __gc_unread=$((__gc_unread - 1));
+        case "$__gc_root" in /*) ;; *) return 2;; esac;
+        [ "$__gc_root" != / ] && [ "$__gc_candidate" != / ] || return 2;
+        case "$__gc_candidate" in "$__gc_root"|"$__gc_root"/*) return 3;; esac;
+        case "$__gc_root" in "$__gc_candidate"/*) return 3;; esac;
+    done;
+    [ "$__gc_unread" -eq 0 ] || return 2;
+};
 __gc_source_records_free() {
     __gc_source_realpath "$1" || return 2; __gc_candidate=$__gc_resolved;
     for __gc_record in "$__gc_source_registry"/*.claim "$__gc_source_registry"/*.pending; do
@@ -571,15 +604,7 @@ __gc_source_records_free() {
             rch_claim_quarantine_pending "$__gc_source_registry" "$__gc_record" || return 2;
             continue;
         fi;
-        while IFS= read -r __gc_root || [ -n "$__gc_root" ]; do
-            case "$__gc_root" in /*) ;; *) return 2;; esac;
-            case "$__gc_root" in *//*|*/./*|*/../*|*/.|*/..) return 2;; esac;
-            [ "$__gc_root" = / ] || [ "${__gc_root%/}" = "$__gc_root" ] || return 2;
-            __gc_source_realpath "$__gc_root" || return 2; __gc_root=$__gc_resolved;
-            [ "$__gc_root" != / ] && [ "$__gc_candidate" != / ] || return 2;
-            case "$__gc_candidate" in "$__gc_root"|"$__gc_root"/*) return 3;; esac;
-            case "$__gc_root" in "$__gc_candidate"/*) return 3;; esac;
-        done < "$__gc_record";
+        __gc_source_roots_free || return $?;
     done;
     __gc_legacy_registry=${RCH_LEGACY_SOURCE_CLAIM_REGISTRY-};
     if [ -z "$__gc_legacy_registry" ] && [ "$__gc_source_registry" = "/var/tmp/rch-source-authority-locks/claims-v1" ]; then
@@ -601,15 +626,7 @@ __gc_source_records_free() {
                     *) continue;;
                 esac;
             fi;
-            while IFS= read -r __gc_root || [ -n "$__gc_root" ]; do
-                case "$__gc_root" in /*) ;; *) return 2;; esac;
-                case "$__gc_root" in *//*|*/./*|*/../*|*/.|*/..) return 2;; esac;
-                [ "$__gc_root" = / ] || [ "${__gc_root%/}" = "$__gc_root" ] || return 2;
-                __gc_source_realpath "$__gc_root" || return 2; __gc_root=$__gc_resolved;
-                [ "$__gc_root" != / ] && [ "$__gc_candidate" != / ] || return 2;
-                case "$__gc_candidate" in "$__gc_root"|"$__gc_root"/*) return 3;; esac;
-                case "$__gc_root" in "$__gc_candidate"/*) return 3;; esac;
-            done < "$__gc_record";
+            __gc_source_roots_free || return $?;
         done;
     fi;
 };
@@ -1008,27 +1025,53 @@ fn ttl_collect_gate(idle_minutes: u64, trigger: &str) -> String {
 /// in the sweep's one discovery list (`$__all`) whose basename matches one of
 /// the globs. The globs are the same `find -name` patterns the passes used to
 /// walk the tree with, matched by `case`, so selection cannot drift from
-/// discovery. With an empty destination, return success on the first path
-/// in scope, before filtering by class. This includes the shared temp base
-/// for every root, just like both eviction passes.
-const SELECT_CANDIDATES: &str = "__gc_select() { \
+/// discovery. `__gc_in_scope <path>` is the scope of one root's cap and
+/// pressure passes: the root's own tree plus the worker's temp base, which
+/// every root shares. Without a selected root everything is in scope.
+const SELECT_CANDIDATES: &str = "__gc_in_scope() { \
+    [ -n \"${__gc_select_root:-}\" ] || return 0; \
+    case \"$1\" in \"$__gc_select_root\"|\"$__gc_select_root\"/*) return 0;; esac; \
+    [ -n \"$__tmpscan\" ] || return 1; \
+    case \"$1\" in \"$__tmpscan\"|\"$__tmpscan\"/*) return 0;; esac; \
+    return 1; \
+  }; \
+  __gc_select() { \
     __sel_out=$1; shift; \
     while IFS= read -r __sel_d; do \
-      if [ -n \"${__gc_select_root:-}\" ]; then \
-        case \"$__sel_d\" in \"$__gc_select_root\"|\"$__gc_select_root\"/*) ;; \
-          *) if [ -z \"$__tmpscan\" ]; then continue; fi; \
-             case \"$__sel_d\" in \"$__tmpscan\"|\"$__tmpscan\"/*) ;; *) continue;; esac;; \
-        esac; \
-      fi; \
-      if [ -z \"$__sel_out\" ]; then return 0; fi; \
+      __gc_in_scope \"$__sel_d\" || continue; \
       __sel_b=${__sel_d##*/}; \
       for __sel_p in \"$@\"; do \
         case \"$__sel_b\" in $__sel_p) \
           printf '%s\\n' \"$__sel_d\" >> \"$__sel_out\" || __gc_discovery_failed; break;; esac; \
       done; \
     done < \"$__all\" || __gc_discovery_failed; \
-    [ -n \"$__sel_out\" ]; \
   }; ";
+
+/// The roots whose cap and pressure passes have anything to look at, written
+/// to `$__gc_scopes`: `own <root>` when a candidate outside the temp base
+/// lies in its tree, `temp <root>` when it only shares the temp base. One
+/// process reads both lists, because a worker's sweep can name 1,400 roots.
+const SELECT_SCOPES: &str = r#"RCH_GC_TMPSCAN=$__tmpscan LC_ALL=C awk '
+  function within(path, root) { return path == root || substr(path, 1, length(root) + 1) == root "/" }
+  BEGIN { temp = ENVIRON["RCH_GC_TMPSCAN"] }
+  NR == FNR { if (temp != "" && within($0, temp)) shared = 1; else own[++owned] = $0; next }
+  {
+    for (i = 1; i <= owned; i++) if (within(own[i], $0)) { print "own " $0; next }
+    if (shared) print "temp " $0
+  }' "$__all" "$__gc_roots" > "$__gc_scopes" || __gc_discovery_failed; "#;
+
+/// Every root without candidates of its own sees the same ones, those in the
+/// temp base, so visiting each of them repeats one pass. Visit one that is on
+/// the temp base's filesystem, where the pressure pass can act on them, and
+/// at most one other before it for the byte cap, which is the same for all.
+const VISIT_SHARED_SCOPE_ONCE: &str = "__gc_scope=${__rt%% *}; __rt=${__rt#* }; \
+    if [ \"$__gc_scope\" = temp ]; then \
+      [ \"$__gc_temp_visited\" != all ] || continue; \
+      __rt_mnt=$(__gc_df_field \"$__rt\" mount) || __rt_mnt=\"\"; \
+      if [ -n \"$__rt_mnt\" ] && [ \"$__rt_mnt\" = \"$__gc_temp_mnt\" ]; then __gc_temp_visited=all; \
+      elif [ \"$__gc_temp_visited\" = none ]; then __gc_temp_visited=cap; \
+      else continue; fi; \
+    fi; ";
 
 /// `-name` alternatives for one `find`, in the order given.
 fn find_name_alternatives(names: &[&str]) -> String {
@@ -1509,24 +1552,39 @@ fn worker_sweep_script(
     // dir's own mtime via `date -r` (portable across GNU/BSD, and cargo
     // touches the target root constantly during builds, so it is a good
     // recency proxy — the `-mmin` tree walk remains the safety authority);
-    // sizes come from `du -sk`. The candidate list is re-discovered because
-    // the TTL passes just removed entries; `sort -n` orders oldest-mtime
-    // first; the eviction loop reads from a FILE so the counter mutations
-    // survive (no pipe subshell).
+    // sizes come from `du -sk`. Every candidate is measured once, after the
+    // TTL passes removed theirs, and each root's pass adds up those in its own
+    // scope which still exist: measuring them again for every root ran `du`
+    // over the shared temp base's caches up to 1,400 times in one sweep.
+    // `sort -n` orders oldest-mtime first; the eviction loop reads from a FILE
+    // so the counter mutations survive (no pipe subshell).
+    let measure_pass = match max_cache_kb {
+        Some(cap_kb) => format!(
+            "if [ {cap_kb} -gt 0 ] && __tmpf3=$(rch_gc_mktemp); then \
+               __gc_select \"$__tmpf3\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"rch_target_*\"; \
+               while IFS= read -r d; do \
+                 [ -d \"$d\" ] || continue; \
+                 __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
+                 __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
+                 printf '%s %s %s\\n' \"$__n\" \"$__k\" \"$d\" >> \"$__gc_sizes\"; \
+               done < \"$__tmpf3\"; \
+               rm -f \"$__tmpf3\"; \
+             fi; "
+        ),
+        None => String::new(),
+    };
     let cap_pass = match max_cache_kb {
         Some(cap_kb) => format!(
             "if [ {cap_kb} -gt 0 ] \
                && __lst=$(rch_gc_mktemp) \
                && __tmpf3=$(rch_gc_mktemp); then \
-               __gc_select \"$__tmpf3\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"rch_target_*\"; \
                : > \"$__lst\"; total_kb=0; \
-               while IFS= read -r d; do \
-                 [ -d \"$d\" ] || continue; \
-                 __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
-                 __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
+               while IFS= read -r __row; do \
+                 d=${{__row#* }}; __k=${{d%% *}}; d=${{d#* }}; \
+                 __gc_in_scope \"$d\" && [ -d \"$d\" ] || continue; \
                  total_kb=$((total_kb + __k)); \
-                 printf '%s %s %s\\n' \"$__n\" \"$__k\" \"$d\" >> \"$__lst\"; \
-               done < \"$__tmpf3\"; \
+                 printf '%s\\n' \"$__row\" >> \"$__lst\"; \
+               done < \"$__gc_sizes\"; \
                if [ \"$total_kb\" -gt {cap_kb} ]; then \
                  printf 'RCH_REAP_CAP initial_kb=%s cap_kb={cap_kb}\\n' \"$total_kb\"; \
                  TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__lst\" > \"$__tmpf3\"; \
@@ -1567,16 +1625,30 @@ fn worker_sweep_script(
     // Read exact records without a pipeline subshell so spaces and shell glob
     // characters remain literal and the removal counters survive each root.
     // Most registered mirrors have no candidates (bd-yirm8). Check scope
-    // before allocating scratch or running df, du and sort for each root.
+    // before allocating scratch or running df and sort for each root.
     // Never use the absence of a *particular class* to skip another pass.
     let scoped_passes = if cap_pass.is_empty() && pressure_pass.is_empty() {
         String::new()
     } else {
         format!(
-            "while IFS= read -r __rt; do \
-               __gc_select_root=$__rt; __gc_select '' || continue; \
-               {cap_pass}{pressure_pass}\
-             done < \"$__gc_roots\"; __gc_select_root=\"\"; "
+            "if __gc_scopes=$(rch_gc_mktemp); then \
+               if __gc_sizes=$(rch_gc_mktemp); then \
+                 {SELECT_SCOPES}\
+                 {GC_FILESYSTEM_SNAPSHOT}\
+                 __gc_temp_visited=none; __gc_temp_mnt=\"\"; \
+                 if [ -s \"$__gc_scopes\" ]; then \
+                   [ -z \"$__tmpscan\" ] || __gc_temp_mnt=$(__gc_df_field \"$__tmpscan\" mount) || __gc_temp_mnt=\"\"; \
+                   {measure_pass}\
+                 fi; \
+                 while IFS= read -r __rt; do \
+                   {VISIT_SHARED_SCOPE_ONCE}\
+                   __gc_select_root=$__rt; \
+                   {cap_pass}{pressure_pass}\
+                 done < \"$__gc_scopes\"; __gc_select_root=\"\"; \
+                 rm -f \"$__gc_sizes\"; \
+               fi; \
+               rm -f \"$__gc_scopes\"; \
+             fi; "
         )
     };
     format!(
@@ -3612,9 +3684,11 @@ exit "$TEST_CYGPATH_STATUS"
         // A byte prefix of "second " is not a parent directory.
         let empty = root.join("second");
         fs::create_dir_all(&empty).unwrap();
+        let another_empty = root.join("third");
+        fs::create_dir_all(&another_empty).unwrap();
         let scan_bases: Vec<&str> = bases
             .iter()
-            .chain([&alias, &empty])
+            .chain([&alias, &empty, &another_empty])
             .map(|path| path.to_str().unwrap())
             .collect();
         let preamble = candidate_discovery_preamble(
@@ -3630,21 +3704,17 @@ exit "$TEST_CYGPATH_STATUS"
             Some(1000),
             "/unused/registry",
         );
-        let root_loop = generated
+        let (setup, visits) = generated
+            .split_once("if __gc_scopes=")
+            .unwrap()
+            .1
             .split_once("while IFS= read -r __rt; do ")
-            .unwrap()
-            .1
-            .split_once("if [ 1 -gt 0 ]")
-            .unwrap()
-            .0;
-        let cap_start = generated
-            .split_once("if [ 1 -gt 0 ]")
-            .unwrap()
-            .1
+            .unwrap();
+        let (root_loop, cap_pass) = visits.split_once("if [ 1 -gt 0 ]").unwrap();
+        let (cap_start, cap_eviction) = cap_pass
             .split_once("if [ \"$total_kb\" -gt 1 ]; then")
-            .unwrap()
-            .0;
-        let cap_reader = generated
+            .unwrap();
+        let cap_reader = cap_eviction
             .split_once("while IFS= read -r __row; do ")
             .unwrap()
             .1
@@ -3667,7 +3737,7 @@ exit "$TEST_CYGPATH_STATUS"
             .unwrap()
             .0;
         let script = format!(
-            "{preamble}\
+            "{preamble}if __gc_scopes={setup}\
              while IFS= read -r __rt; do {root_loop}\
                printf 'VISIT %s\\n' \"$__rt\"; \
                if [ 1 -gt 0 ]{cap_start}\
@@ -3680,7 +3750,7 @@ exit "$TEST_CYGPATH_STATUS"
                while IFS= read -r __row; do {pressure_reader}\
                  printf 'SELECTION pressure %s\\t%s\\n' \"$__rt\" \"$d\"; \
                done < \"$__tmpf4\"; \
-             done < \"$__gc_roots\";"
+             done < \"$__gc_scopes\"; fi; fi;"
         );
         assert!(!script.contains("rm -rf"));
         assert!(!script.contains("__gc_source_begin"));
@@ -3716,8 +3786,9 @@ exit "$TEST_CYGPATH_STATUS"
             }
         }
         assert_eq!(actual, expected, "{stdout}");
-        // Even a root with no targets of its own shares the worker temp
-        // inventory. Both passes must still see that candidate for every root.
+        // Every root shares the worker temp inventory. Both passes must see
+        // that candidate for each root with targets of its own, and once for
+        // all the roots without any, which would only repeat the same pass.
         let shared = temp.join(".rch-target-worker-pool-shared");
         fs::create_dir_all(&shared).unwrap();
         let shared = fs::canonicalize(shared).unwrap();
@@ -3743,11 +3814,14 @@ exit "$TEST_CYGPATH_STATUS"
         // An unavailable discovery file is not evidence of an empty scope.
         // The failure helper in this isolated selection check exits before
         // any ownership operation or collection can run.
-        let broken = format!(
-            "__gc_discovery_failed() {{ exit 74; }}; __all=missing; \
-             {SELECT_CANDIDATES} __gc_select '' || exit 3"
-        );
-        assert_eq!(run(&broken).status.code(), Some(74));
+        for missing in ["__all", "__gc_roots"] {
+            let broken = format!(
+                "__gc_discovery_failed() {{ exit 74; }}; __tmpscan=; \
+                 __all=/dev/null; __gc_roots=/dev/null; __gc_scopes=/dev/null; \
+                 {missing}=missing; {SELECT_SCOPES} exit 3"
+            );
+            assert_eq!(run(&broken).status.code(), Some(74), "{missing}");
+        }
         assert!(!root.join("injected").exists());
         for path in candidates.iter().chain([&outside]) {
             assert_eq!(fs::read(path.join("artifact")).unwrap(), b"preserved");
@@ -6146,6 +6220,50 @@ flock -n "$__gc_source_registry/metadata.lock" true || exit 14;
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_long_source_claim_is_compared_to_its_last_root_in_a_few_processes() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let candidate = base.join("project /.rch-target-w-job-x");
+        std::fs::create_dir_all(candidate.join("inner")).unwrap();
+        let alias = base.join("alias");
+        symlink(candidate.parent().unwrap(), &alias).unwrap();
+        let line_feed = base.join("line-feed");
+        symlink("/absent\n/elsewhere", &line_feed).unwrap();
+        let admission = |case: &str, last: &Path| {
+            let registry = base.join(format!("claims-{case}"));
+            let log = base.join(format!("resolved-{case}"));
+            let mut roots: Vec<_> = (0..300)
+                .map(|n| base.join(format!("other {n}")).display().to_string())
+                .collect();
+            roots.push(last.display().to_string());
+            source_gc_fixture_claim(&registry, Path::new(&roots.join("\n")), "aa", "claim");
+            let script = format!(
+                "{}\nrealpath() {{ echo call >> '{}'; command realpath \"$@\"; }}; {}",
+                source_claim_gc_guard_fragment_with_registry(registry.to_str().unwrap()),
+                log.display(),
+                "__gc_source_begin \"$1\"; status=$?; __gc_source_end || exit 9; exit $status",
+            );
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script, "source-gc-roots"])
+                .arg(&candidate)
+                .output()
+                .unwrap();
+            let calls = std::fs::read_to_string(&log).unwrap_or_default();
+            (output.status.code(), calls.lines().count())
+        };
+        // One call for the candidate, then 128 + 128 + 45 roots.
+        assert_eq!(admission("free", &base.join("free")), (Some(0), 4));
+        assert_eq!(admission("alias", &alias).0, Some(1));
+        assert_eq!(admission("inner", &candidate.join("inner")).0, Some(1));
+        assert_eq!(admission("everything", Path::new("/")).0, Some(2));
+        assert_eq!(admission("line-feed", &line_feed).0, Some(2));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_sweep_removes_its_candidate_under_its_claim_without_holding_the_registry_lock() {
         let directory = tempfile::Builder::new()
             .prefix("source-gc-yield-")
@@ -7566,6 +7684,118 @@ esac
         for target in targets {
             assert!(target.join("artifact.o").is_file());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_measures_a_shared_cache_once_and_still_applies_each_budget() {
+        use std::process::Command;
+
+        let fixture = posix_inventory_fixture();
+        let base = fixture.path().canonicalize().unwrap();
+        let temporary = base.join("worker temp");
+        let log = base.join("measured");
+        let roots: Vec<_> = (0..12).map(|n| base.join(format!("root-{n}"))).collect();
+        for root in &roots {
+            std::fs::create_dir(root).unwrap();
+        }
+        let shared: Vec<_> = (0..3)
+            .map(|n| temporary.join(format!("offroot/{n}/.rch-target-w-pool-{n}")))
+            .collect();
+        let own = roots[5].join("project/.rch-target-w-pool-own");
+        let caches: Vec<_> = shared.iter().chain([&own]).collect();
+        let mut kilobytes = 0;
+        for (index, cache) in caches.iter().enumerate() {
+            std::fs::create_dir_all(cache).unwrap();
+            std::fs::write(cache.join("artifact.o"), vec![b'x'; 80 * 1024]).unwrap();
+            let aged = Command::new("find")
+                .arg(cache)
+                .args(["-exec", "touch", "-t", &format!("201{index}01010000")])
+                .args(["{}", "+"])
+                .status()
+                .unwrap();
+            assert!(aged.success());
+            let output = Command::new("du").arg("-sk").arg(cache).output().unwrap();
+            let output = String::from_utf8(output.stdout).unwrap();
+            kilobytes += output
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+        }
+        let sweep = |roots: &[&str], cap, permille| {
+            let command = worker_sweep_script(
+                DiscoveryRoots::Inline(roots),
+                60,
+                None,
+                cap,
+                permille,
+                base.join("claims-v1").to_str().unwrap(),
+            );
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "du() {{ printf '%s\\n' \"$2\" >> '{}'; command du \"$@\"; }}; {command}",
+                    log.display()
+                ))
+                .env("TMPDIR", &temporary)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let all: Vec<_> = roots.iter().map(|root| root.to_str().unwrap()).collect();
+
+        // The shared caches fit the budget. Together with its own cache, only
+        // root-5 exceeds it, by less than the oldest shared one.
+        let stdout = sweep(&all, Some(kilobytes - 1), None);
+        let mut measured: Vec<_> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(std::path::PathBuf::from)
+            .collect();
+        measured.sort();
+        let mut expected: Vec<_> = caches.iter().map(|path| path.to_path_buf()).collect();
+        expected.sort();
+        assert_eq!(measured, expected, "{stdout}");
+        assert_eq!(
+            stdout.matches("RCH_REAP_CAP initial").count(),
+            1,
+            "{stdout}"
+        );
+        if !(stdout.contains("RCH_GC_GATES handles=1") && stdout.contains(" procs=1")) {
+            return; // no usable liveness gates here; nothing may be removed
+        }
+        let removed = |stdout: &str| -> Vec<(String, std::path::PathBuf)> {
+            parse_reap_events(stdout)
+                .into_iter()
+                .map(|event| (event.trigger, event.path.into()))
+                .collect()
+        };
+        assert_eq!(
+            removed(&stdout),
+            [("cap".to_owned(), shared[0].clone())],
+            "{stdout}"
+        );
+
+        // Roots that only share the temp base still collect it under pressure,
+        // in one visit instead of one per root.
+        let stdout = sweep(&all[..5], None, Some(1000));
+        assert_eq!(
+            stdout.matches("RCH_REAP_PRESSURE start").count(),
+            1,
+            "{stdout}"
+        );
+        assert_eq!(
+            removed(&stdout),
+            [
+                ("pressure".to_owned(), shared[1].clone()),
+                ("pressure".to_owned(), shared[2].clone())
+            ],
+            "{stdout}"
+        );
+        assert!(own.join("artifact.o").is_file());
     }
 
     #[cfg(unix)]
