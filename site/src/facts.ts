@@ -151,10 +151,18 @@ export const circuit = {
   window: Number(types.match(/const CIRCUIT_HISTORY_SIZE: usize = (\d+);/)?.[1] ?? fail("CIRCUIT_HISTORY_SIZE")),
 };
 
-/* ---------- Disk slots: types.rs ---------- */
+/* ---------- Disk slots and the independent growth allowance ---------- */
+const growth = block(types, "pub fn growth_budget_gib(").match(
+  /\(footprint_gib \+ \(footprint_gib \* ([0-9.]+)\)\.max\(([0-9.]+)\)\)\.ceil\(\) as u32/,
+) ?? fail("BuildDiskBudget::growth_budget_gib");
+const jobFootprint = read("rchd/src/headroom.rs").match(/const JOB_COLD_FOOTPRINT_GIB: f64 = ([0-9.]+);/)
+  ?? fail("JOB_COLD_FOOTPRINT_GIB");
 export const disk = {
   floorGb: Number(types.match(/fn default_min_free_gb\(\) -> Option<f64> \{\s*Some\(([0-9.]+)\)/)?.[1] ?? fail("default_min_free_gb")),
   perSlotGb: Number(types.match(/fn default_disk_gb_per_slot\(\) -> f64 \{\s*([0-9.]+)/)?.[1] ?? fail("default_disk_gb_per_slot")),
+  jobGib: Number(jobFootprint[1]),
+  marginRatio: Number(growth[1]),
+  minMarginGib: Number(growth[2]),
 };
 
 /* ---------- `rch init`: rch/src/commands/init.rs ---------- */

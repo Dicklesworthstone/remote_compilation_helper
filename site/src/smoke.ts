@@ -85,6 +85,22 @@ try {
   await page.getByRole("slider", { name: "bolt’s busy slots" }).fill("30");
   assert.match(await page.locator('#fig-selection [data-worker="bolt"]').innerText(), /available slots 2 < 4/);
 
+  /* Disk admission uses a per-build growth estimate independently of slot capacity. */
+  const budget = page.locator("#fig-disk-budget");
+  await budget.locator("summary").click();
+  await budget.locator('[name="estimate"]').fill("16");
+  await budget.locator('[name="floor"]').fill("10");
+  assert.match(await budget.locator("output").innerText(), /20 GiB growth .* 30 GiB free/);
+  await budget.locator('[name="minimum"]').fill("24");
+  await budget.locator('[name="cap"]').fill("12");
+  assert.match(await budget.locator("output").innerText(), /24 GiB requested .* 12 GiB capped.* 22 GiB free/);
+  await budget.locator('[name="cap"]').fill("0");
+  assert.equal(await budget.locator("input:invalid").count(), 1);
+  assert.doesNotMatch(await budget.locator("output").innerText(), /GiB free/);
+  await budget.locator('[name="cap"]').fill("");
+  assert.match(await budget.locator("output").innerText(), /34 GiB free/);
+  await budget.locator("summary").click();
+
   /* The round trip steps forward to the exit code. */
   await into(page, "#fig-trip");
   assert(await page.locator("#fig-trip [data-prev]").isDisabled(), "Back is disabled on the first step");
@@ -142,6 +158,15 @@ try {
   assert(!(await phone.locator('#fig-failopen [data-case="busy"] .side.strict').isVisible()), "a phone starts on the default mode");
   await phone.locator("#fig-failopen").getByRole("button", { name: "Strict", exact: true }).click();
   assert.match(await phone.locator('#fig-failopen [data-case="busy"] .side.strict').innerText(), /queue_timeout[\s\S]*103/);
+  await phone.setViewportSize({ width: 320, height: 640 });
+  await into(phone, "#fig-disk-budget");
+  const narrow = phone.locator("#fig-disk-budget[data-ready]");
+  await narrow.locator("summary").click();
+  const cap = narrow.locator('[name="cap"]');
+  await cap.fill("4294967295");
+  assert(await cap.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), "the maximum worker cap fits on a narrow phone");
+  assert(await narrow.evaluate((el) => el.scrollWidth <= el.clientWidth), "the disk calculator fits on a narrow phone");
+  await phone.setViewportSize({ width: 390, height: 844 });
   for (const path of ["/", "/docs/", "/docs/config/", "/docs/reference/"]) {
     await phone.goto(path);
     const spill = await phone.evaluate(() => document.documentElement.scrollWidth - innerWidth);

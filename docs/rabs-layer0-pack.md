@@ -137,11 +137,17 @@ Cargo, and a rendered flag can quietly never reach the compiler. The end-to-end
 proof closes that gap on whatever host it runs on:
 
 ```bash
-rch exec --job --result-dir l0-proof -- ./scripts/e2e_l0_pack.sh
+rch exec --require-remote --job --result-dir l0-proof -- ./scripts/e2e_l0_pack.sh
 ```
 
-It renders the pack twice (bare and opted-in), asserts the bare render is
-inert, builds a real subject with `cargo build --config`, and then reads the
+The script checks `cargo --version` and records it in `l0-proof/host.txt`.
+The renderer and both timed builds inherit the worker’s Cargo routing. If
+the shim refuses a caller-set bypass, check the deployed `rch-wkr` version
+and [worker setup](guides/workers.md#cargo-on-dual-role-workers) before retrying.
+
+It renders the pack twice (bare and opted-in), checks that only an available
+linker can be enabled by default, builds a real subject with
+`cargo build --config`, and then reads the
 **verbose rustc invocations** back to confirm each rendered flag actually
 reached the compiler and is absent from the stock variant. Cold-build samples
 are appended in the B015 `layer0-baseline v1` NDJSON shape
