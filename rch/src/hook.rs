@@ -1363,17 +1363,24 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
     ))
 }
 
-/// What stopped each worker in the last round before the queue wait ran out,
-/// grouped by reason code. Without it the caller cannot tell a full fleet from
-/// one short of disk or memory (bd-ysq58). Workers this request could never
-/// use are left out. An older daemon sends no diagnostics with a timeout.
-fn queue_timeout_blockers(response: &SelectionResponse) -> Option<String> {
+/// What stopped each worker, grouped by reason code: in the last round before
+/// the queue wait ran out (bd-ysq58), or when no worker was admissible at all
+/// (bd-lxo65). Without it the caller cannot tell a full fleet from one short
+/// of disk, memory or a Rust target. Workers this request could never use are
+/// left out. The refusal of a `pinned` request already names its cause, except
+/// after a timeout. An older daemon sends no diagnostics with a timeout.
+fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<String> {
     use rch_common::WorkerSelectionDiagnosticDecision;
     const WORKERS_NAMED: usize = 8;
-    if !matches!(&response.reason, SelectionReason::SelectionError(tag) if tag == "queue_timeout") {
-        return None;
-    }
-    let mut groups = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    let lead = match &response.reason {
+        SelectionReason::SelectionError(tag) if tag == "queue_timeout" => {
+            "blocked when the queue wait ended"
+        }
+        SelectionReason::NoAdmissibleWorkers(_) if !pinned => "blocked",
+        _ => return None,
+    };
+    let mut groups = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    let mut target_missing = false;
     for worker in &response.diagnostics.as_ref()?.workers {
         let Some(code) = worker.reason_codes.first() else {
             continue;
@@ -1384,8 +1391,18 @@ fn queue_timeout_blockers(response: &SelectionResponse) -> Option<String> {
                 "selection.not_requested" | "worker.pinned_only"
             );
         if worker.final_decision == WorkerSelectionDiagnosticDecision::Deny && !never_eligible {
+            // rchd's preflight reports "...missing_rustup_target:<toolchain>:<target>".
+            let missing_target = worker
+                .final_reason
+                .split_once("missing_rustup_target:")
+                .and_then(|(_, detail)| detail.split_whitespace().next()?.split_once(':'));
+            target_missing |= missing_target.is_some();
+            let cause = missing_target.map_or_else(
+                || code.clone(),
+                |(toolchain, target)| format!("Rust target {target} missing for {toolchain}"),
+            );
             groups
-                .entry(code)
+                .entry(cause)
                 .or_default()
                 .push(worker.worker_id.as_str());
         }
@@ -1403,8 +1420,12 @@ fn queue_timeout_blockers(response: &SelectionResponse) -> Option<String> {
             }
         })
         .collect::<Vec<_>>();
-    (!groups.is_empty())
-        .then(|| format!("blocked when the queue wait ended: {}", groups.join(", ")))
+    let advice = if target_missing {
+        "; to install the target, list it in rust-toolchain.toml and run `rch workers sync-toolchain --all`"
+    } else {
+        ""
+    };
+    (!groups.is_empty()).then(|| format!("{lead}: {}{advice}", groups.join(", ")))
 }
 
 fn exit_with_local_fallback(
@@ -6188,10 +6209,11 @@ pub async fn run_exec(
             }
             let refusal = ExecRefusal::selection(&response, requested_refusal.as_ref())
                 .with_history(&wrapper_id, &attempts);
+            let blockers = selection_blockers(&response, requested_refusal.is_some());
             let mut reason = requested_refusal
                 .map(|refusal| refusal.summary)
                 .unwrap_or_else(|| response.reason.to_string());
-            if let Some(blockers) = queue_timeout_blockers(&response) {
+            if let Some(blockers) = blockers {
                 reason = format!("{reason}; {blockers}");
             }
             // Issue #63(c): an explicit --job admission with no admissible
@@ -9212,35 +9234,69 @@ mod requested_worker_retry_tests {
                 usable,
             ],
         );
-        assert_eq!(
-            queue_timeout_blockers(&reply).as_deref(),
-            Some(
-                "blocked when the queue wait ended: \
-                 disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)"
-            )
-        );
+        for pinned in [true, false] {
+            assert_eq!(
+                selection_blockers(&reply, pinned).as_deref(),
+                Some(
+                    "blocked when the queue wait ended: \
+                     disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)"
+                )
+            );
+        }
 
         // Any other reason already carries its own explanation.
         reply.reason = SelectionReason::AllWorkersBusy;
-        assert_eq!(queue_timeout_blockers(&reply), None);
+        assert_eq!(selection_blockers(&reply, false), None);
         // An older daemon sends the timeout alone.
         reply.reason = timeout();
         reply.diagnostics = None;
-        assert_eq!(queue_timeout_blockers(&reply), None);
+        assert_eq!(selection_blockers(&reply, false), None);
         // Nothing to add when no worker the request could use was denied.
         let idle = response(timeout(), vec![blocked("x", "selection.not_requested")]);
-        assert_eq!(queue_timeout_blockers(&idle), None);
+        assert_eq!(selection_blockers(&idle, false), None);
 
         let many = (0..10)
             .map(|n| blocked(&format!("w{n}"), "slots.insufficient"))
             .collect();
         assert_eq!(
-            queue_timeout_blockers(&response(timeout(), many)).as_deref(),
+            selection_blockers(&response(timeout(), many), false).as_deref(),
             Some(
                 "blocked when the queue wait ended: \
                  slots.insufficient (w0, w1, w2, w3, w4, w5, w6, w7 and 2 more)"
             )
         );
+    }
+
+    /// Fifteen workers lacked one Rust target, and the refusal only counted
+    /// them as `hard_preflight=15` (bd-lxo65).
+    #[test]
+    fn a_refusal_names_the_rust_target_that_workers_lack() {
+        let without_target = |id: &str| {
+            let mut worker = diagnostic(id, Some(4), 4, 4, "toolchain.preflight_failed");
+            worker.final_reason = "toolchain_preflight_command_failed:3:\
+                                   missing_rustup_target:nightly-2026-08-31:wasm32-wasip1\n"
+                .to_owned();
+            worker
+        };
+        let reply = response(
+            SelectionReason::NoAdmissibleWorkers("critical_pressure=1,hard_preflight=3".into()),
+            vec![
+                without_target("a"),
+                diagnostic("full", Some(4), 4, 4, "pressure.critical"),
+                without_target("b"),
+                diagnostic("odd", Some(4), 4, 4, "toolchain.preflight_failed"),
+            ],
+        );
+        assert_eq!(
+            selection_blockers(&reply, false).as_deref(),
+            Some(
+                "blocked: Rust target wasm32-wasip1 missing for nightly-2026-08-31 (a, b), \
+                 pressure.critical (full), toolchain.preflight_failed (odd); to install the \
+                 target, list it in rust-toolchain.toml and run `rch workers sync-toolchain --all`"
+            )
+        );
+        // The refusal of a pinned worker names its cause already.
+        assert_eq!(selection_blockers(&reply, true), None);
     }
 
     #[test]
