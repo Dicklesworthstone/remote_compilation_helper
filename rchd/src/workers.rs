@@ -5721,7 +5721,29 @@ mod tests {
             .await;
         assert!(worker.reserve_slots(1).await);
         assert_eq!(worker.used_slots(), 2);
+
+        // The root can lose write/search access without a config reload.
+        // Revoke the old measurement while preserving both outstanding grants.
+        let prior = worker.disk_capacity_observation().await.unwrap();
+        let mut denied = capabilities(Some("/mnt/replacement/rch"));
+        let staging = denied.staging_disk.as_mut().unwrap();
+        staging.free_gb = None;
+        staging.total_gb = None;
+        worker.set_capabilities(denied).await;
+        assert_eq!(prior.current_free_gib("staging-capacity"), None);
+        assert!(worker.disk_capacity_observation().await.is_none());
+        assert_eq!(
+            worker.pressure_assessment().await.reason_code,
+            "staging_disk_unavailable"
+        );
+        assert!(!worker.reserve_slots(1).await);
+        assert_eq!(worker.used_slots(), 2);
         worker.release_slots(2).await;
+        worker
+            .set_capabilities(capabilities(Some("/mnt/replacement/rch")))
+            .await;
+        assert!(worker.reserve_slots(1).await);
+        worker.release_slots(1).await;
     }
 
     #[tokio::test]

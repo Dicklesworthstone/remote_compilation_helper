@@ -3525,8 +3525,19 @@ jobs use writable host storage without requiring the dispatcher's Linux paths.
 The path must be literal and absolute with at least two components; `~`, relative
 paths, traversal, and Windows-worker overrides are rejected. Spaces are allowed,
 and the dispatcher's environment is never used to expand the value. Omit it to
-retain the global staging base. An explicit pooled Cargo `store_base` still
-takes precedence for target storage.
+retain the global staging base.
+
+Go jobs that use a managed external runtime place their caches, scratch space
+and private build output under the worker's `remote_base` even when the source
+stays in the canonical mirror. An explicit `[remediation.pooled_target] store_base`
+takes precedence for both Go runtimes and pooled Cargo targets. Ordinary Cargo
+pools stay in the mirror when `store_base` is unset.
+
+For a configured worker base, `rch-wkr capabilities --staging-root <path>`
+checks write and search access without creating directories. If the base is
+missing, the worker checks its nearest existing parent. An inaccessible base
+leaves staging capacity unknown and blocks admission. Check the mount and
+permissions as the worker's SSH user.
 
 Selection, source preflight, and durable admission use the same resolved root.
 A live reload affects new admissions; a running or recoverable job keeps its

@@ -940,45 +940,27 @@ pub(super) fn clean_overlay_freshness_identity(spec: &CleanOverlaySpec) -> Strin
     hash.finalize().to_hex().to_string()
 }
 
-/// The STABLE absolute location of a pooled Cargo target store under an
-/// explicit base: `<base>/<project_id>/<pooled dir name>`.
-///
-/// Used for two things. Issue #60: a clean-overlay run's remote root
-/// is retired at teardown, so its pooled store must
-/// live in a sibling path that survives. Issue #64:
-/// `[remediation.pooled_target] store_base` relocates every build's pooled
-/// store off the filesystem holding the project mirror. Either way the
-/// `.rch-target-…-pool-…` basename is preserved so the pool-janitor / sbh GC
-/// conventions (and Cargo's own CACHEDIR.TAG) still apply, and Cargo's
-/// target-dir flock serializes overlapping jobs sharing the pool.
-/// Where a build's pooled Cargo target store is PLACED on the worker, or
-/// `None` to keep it inside the synced project mirror (the default: under the
-/// worker's canonical project root, on whatever filesystem holds it).
-///
-/// Issue #64: `[remediation.pooled_target] store_base`, when configured, moves
-/// every build's pooled store to `<store_base>/<project_id>/<name>` — how a
-/// worker whose canonical root sits on a small disk keeps multi-GB warm pools
-/// on a larger volume. Windows workers keep their drive-letter build base: a
-/// Unix store base is not a valid path there.
-///
-/// Issue #60: a clean-overlay run hashes a per-command job nonce into its
-/// remote root (a deliberate overlap-safety invariant) and reaps that root
-/// wholesale at teardown, so a pooled store placed UNDER it could never be
-/// reused. Absent a `store_base`, those runs relocate the pool under
-/// `[transfer] remote_base`, where their roots already live.
+/// An explicit Unix store moves all pools off the mirror (#64). Otherwise
+/// ordinary Cargo pools stay in the mirror. Disposable sources need a pool
+/// that survives teardown (#60), and Go needs caches outside the source tree
+/// even for in-place builds. Both use the selected worker's staging volume.
 fn pooled_store_base_for<'a>(
-    worker_is_windows: bool,
+    worker: &'a WorkerConfig,
     store_base: Option<&'a str>,
-    clean_overlay: bool,
+    external_required: bool,
     transfer_remote_base: &'a str,
 ) -> Option<&'a str> {
-    if worker_is_windows {
-        return clean_overlay.then_some(crate::transfer::WINDOWS_DEFAULT_REMOTE_BASE);
+    if WorkerPlatform::from_worker(worker).is_windows() {
+        return external_required.then_some(crate::transfer::WINDOWS_DEFAULT_REMOTE_BASE);
     }
+    let staging = worker
+        .remote_base
+        .as_deref()
+        .unwrap_or(transfer_remote_base);
     store_base
         .map(|base| base.trim_end_matches('/'))
         .filter(|base| !base.is_empty())
-        .or_else(|| clean_overlay.then(|| transfer_remote_base.trim_end_matches('/')))
+        .or_else(|| external_required.then(|| staging.trim_end_matches('/')))
 }
 
 /// The worker mirror of `root` for project lane `lane` (bd-sgvod): a sibling
@@ -2462,20 +2444,16 @@ async fn execute_remote_compilation_inner(
             name
         }
     });
+    let go_runtime = go_build_environment.is_some() || go_source_plan.is_some();
     let pooled_store_base = pooled_store_base_for(
-        worker_is_windows,
+        &worker_config,
         pooled_target_store_base,
-        clean_overlay.is_some() || owned_source_content_pair,
+        go_runtime || clean_overlay.is_some() || owned_source_content_pair,
         &transfer_config.remote_base,
     );
-    let pooled_target_dir_override = if go_build_environment.is_some() || go_source_plan.is_some() {
-        let base = pooled_store_base_for(
-            false,
-            pooled_target_store_base,
-            true,
-            &transfer_config.remote_base,
-        )
-        .context("Go output delivery requires an external managed runtime base")?;
+    let pooled_target_dir_override = if go_runtime {
+        let base = pooled_store_base
+            .context("Go output delivery requires an external managed runtime base")?;
         let target = go_runtime_target_dir(
             base,
             &project_id,
@@ -6065,13 +6043,14 @@ mod tests {
                 "every dependency must share the selected worker's staging root"
             );
         }
+        let endpoint = selected_worker_to_config(&mac);
         assert_eq!(
-            pooled_store_base_for(false, None, true, &mac_attempt.remote_base),
+            pooled_store_base_for(&endpoint, None, true, &mac_attempt.remote_base),
             Some("/Users/builder/.cache/rch")
         );
         assert_eq!(
             pooled_store_base_for(
-                false,
+                &endpoint,
                 Some("/Volumes/build/rch-pools"),
                 true,
                 &mac_attempt.remote_base
@@ -8296,6 +8275,74 @@ exec sh -c "$cmd"
     }
 
     #[test]
+    fn in_place_go_runtime_uses_the_worker_volume_without_moving_the_mirror() {
+        use super::*;
+        use rch_common::gc_roots::{GcRootSource, derive_gc_roots};
+        use rch_common::remediation_config::PooledTargetConfig;
+        use rch_common::stale_target_reap::GcClass;
+
+        let selected = staging_worker(Some("/Volumes/build disk/builder's rch/"));
+        let worker = selected_worker_to_config(&selected);
+        let transfer = selected_transfer_config(
+            &selected,
+            TransferConfig::default(),
+            &PathTopologyPolicy::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(transfer.remote_base, "/data/tmp/rch");
+        let base = pooled_store_base_for(&worker, None, true, &transfer.remote_base).unwrap();
+        assert_eq!(base, "/Volumes/build disk/builder's rch");
+        let source = Path::new("/data/projects/service");
+        let target = go_runtime_target_dir(base, "service", source, worker.id.as_str(), 0, None);
+        assert!(
+            target.starts_with("/Volumes/build disk/builder's rch/service/.rch-target-go-pool-")
+        );
+
+        let roots =
+            derive_gc_roots(&PooledTargetConfig::default(), &[]).with_worker_remote_base(&worker);
+        assert_eq!(
+            roots.attribute(&target).unwrap().source,
+            GcRootSource::WorkerRemoteBase
+        );
+        assert_eq!(GcClass::from_path(&target), GcClass::Pooled);
+
+        let mirror = "/data/projects/service";
+        let pipeline = TransferPipeline::new(
+            source.into(),
+            "service".into(),
+            "source-hash".into(),
+            transfer,
+        )
+        .with_remote_path_override(mirror)
+        .with_remote_cargo_target_dir_override(&target);
+        for kind in [
+            CompilationKind::GoBuild,
+            CompilationKind::GoTest,
+            CompilationKind::GoVet,
+        ] {
+            let execution = invocation_execution_pipeline(
+                pipeline
+                    .clone()
+                    .with_compilation_kind(Some(kind))
+                    .with_go_source_closure(true),
+                &source.join("cmd"),
+                "/data/projects/service/cmd",
+            );
+            assert_eq!(execution.remote_path(), "/data/projects/service/cmd");
+            assert_eq!(execution.remote_cargo_target_dir(), target);
+            let runtime = execution.managed_go_runtime_environment().unwrap();
+            assert_eq!(runtime["GOCACHE"], format!("{target}/.rch-go/cache"));
+            assert_eq!(runtime["GOTMPDIR"], format!("{target}/.rch-tmp"));
+            assert!(
+                runtime
+                    .values()
+                    .all(|dir| Path::new(dir).starts_with(&target))
+            );
+        }
+    }
+
+    #[test]
     fn go_runtime_targets_reuse_only_the_same_source_worker_and_lane() {
         use super::go_runtime_target_dir;
         use std::path::Path;
@@ -8365,10 +8412,13 @@ exec sh -c "$cmd"
     fn pooled_store_stays_in_the_mirror_without_a_store_base() {
         use super::pooled_store_base_for;
 
-        assert_eq!(
-            pooled_store_base_for(false, None, false, "/data/tmp/rch"),
-            None
-        );
+        for base in [None, Some("/worker/staging")] {
+            let worker = super::selected_worker_to_config(&staging_worker(base));
+            assert_eq!(
+                pooled_store_base_for(&worker, None, false, "/data/tmp/rch"),
+                None
+            );
+        }
     }
 
     /// Issue #64: a configured `store_base` governs EVERY build, not just
@@ -8377,21 +8427,22 @@ exec sh -c "$cmd"
     fn store_base_governs_ordinary_and_clean_overlay_builds() {
         use super::pooled_store_base_for;
 
+        let worker = super::selected_worker_to_config(&staging_worker(Some("/worker/staging")));
         assert_eq!(
-            pooled_store_base_for(false, Some("/bigdisk/rch-pools"), false, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some("/bigdisk/rch-pools"), false, "/data/tmp/rch"),
             Some("/bigdisk/rch-pools")
         );
         assert_eq!(
-            pooled_store_base_for(false, Some("/bigdisk/rch-pools"), true, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some("/bigdisk/rch-pools"), true, "/data/tmp/rch"),
             Some("/bigdisk/rch-pools")
         );
         // Trailing slashes normalize, and an empty value is treated as unset.
         assert_eq!(
-            pooled_store_base_for(false, Some("/bigdisk/rch-pools/"), false, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some("/bigdisk/rch-pools/"), false, "/data/tmp/rch"),
             Some("/bigdisk/rch-pools")
         );
         assert_eq!(
-            pooled_store_base_for(false, Some(""), false, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some(""), false, "/data/tmp/rch"),
             None
         );
     }
@@ -8402,8 +8453,9 @@ exec sh -c "$cmd"
     fn clean_overlay_without_store_base_uses_transfer_remote_base() {
         use super::pooled_store_base_for;
 
+        let worker = super::selected_worker_to_config(&staging_worker(None));
         assert_eq!(
-            pooled_store_base_for(false, None, true, "/data/tmp/rch/"),
+            pooled_store_base_for(&worker, None, true, "/data/tmp/rch/"),
             Some("/data/tmp/rch")
         );
     }
@@ -8414,12 +8466,15 @@ exec sh -c "$cmd"
     fn windows_workers_ignore_the_unix_store_base() {
         use super::pooled_store_base_for;
 
+        let mut selected = staging_worker(None);
+        selected.declared_os = Some("windows".into());
+        let worker = super::selected_worker_to_config(&selected);
         assert_eq!(
-            pooled_store_base_for(true, Some("/bigdisk/rch-pools"), false, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some("/bigdisk/rch-pools"), false, "/data/tmp/rch"),
             None
         );
         assert_eq!(
-            pooled_store_base_for(true, Some("/bigdisk/rch-pools"), true, "/data/tmp/rch"),
+            pooled_store_base_for(&worker, Some("/bigdisk/rch-pools"), true, "/data/tmp/rch"),
             Some(crate::transfer::WINDOWS_DEFAULT_REMOTE_BASE)
         );
     }

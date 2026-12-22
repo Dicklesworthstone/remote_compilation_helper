@@ -335,7 +335,8 @@ enum Commands {
         /// running an older binary is unaffected.
         #[arg(long, value_name = "JSON")]
         tool_probe: Option<String>,
-        /// Worker-local staging root whose disk capacity must also be measured.
+        /// Measure staging capacity only if the worker has write and search
+        /// access to the root or its nearest existing directory. Creates nothing.
         /// Omitted for legacy workers without a configured root override.
         #[arg(long, value_name = "PATH", value_parser = parse_staging_probe_root)]
         staging_root: Option<String>,
@@ -1719,7 +1720,7 @@ async fn probe_capabilities(
         capabilities.disk_mounts_v1.staging = mount;
         if staging.measured_gb().is_none() {
             capabilities.probe_warnings.push(format!(
-                "staging disk capacity unavailable for {root}; check the directory, mounts and permissions"
+                "staging disk capacity unavailable for {root}; check the mount and the worker's write and search permissions on the nearest existing directory"
             ));
         }
         capabilities.staging_disk = Some(staging);
@@ -3980,6 +3981,8 @@ fn parse_staging_probe_root(root: &str) -> Result<String, String> {
 /// links, including Darwin's `/tmp` and `/var`, before measuring descendants.
 /// Only a genuinely missing descendant permits using its nearest existing
 /// directory. Failed links and non-directories never fall back above the link.
+/// The worker needs write and search access there to create the next component
+/// or a job under an existing root. Probing must not create either one.
 fn staging_probe_directory(root: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut current = std::path::PathBuf::new();
     let mut existing = None;
@@ -3996,11 +3999,24 @@ fn staging_probe_directory(root: &std::path::Path) -> Option<std::path::PathBuf>
             Ok(metadata) if metadata.is_dir() => {
                 existing = Some(current.clone());
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
             _ => return None,
         }
     }
-    existing
+    let directory = existing?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Access, AtFlags, CWD, accessat};
+
+        accessat(
+            CWD,
+            &directory,
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .ok()?;
+    }
+    Some(directory)
 }
 
 fn probe_staging_disk(root: &str) -> (rch_common::types::StagingDiskProbe, Option<Box<DiskMount>>) {
@@ -4451,6 +4467,40 @@ mod tests {
         let (probe, _) = probe_staging_disk(requested.to_str().unwrap());
         assert_eq!(probe.root, requested.to_str().unwrap());
         assert!(probe.measured_gb().is_some(), "{probe:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn staging_probe_requires_write_and_search_on_the_actual_creation_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A privileged account can create entries despite the mode bits.
+        if rustix::process::geteuid().as_raw() == 0 {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().join("volume");
+        std::fs::create_dir(&parent).unwrap();
+        let alias = fixture.path().join("volume-link");
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        let future = parent.join("future/rch");
+        let linked = alias.join("future/rch");
+        for mode in [0o500, 0o600] {
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+            for path in [&parent, &future, &alias, &linked] {
+                let root = path.to_str().unwrap();
+                let (probe, mount) = probe_staging_disk(root);
+                assert_eq!(probe.root, root);
+                assert!(probe.measured_gb().is_none(), "{root} mode {mode:o}");
+                assert!(mount.is_none(), "{root} mode {mode:o}");
+            }
+        }
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [&parent, &future, &alias, &linked] {
+            let (probe, _) = probe_staging_disk(path.to_str().unwrap());
+            assert!(probe.measured_gb().is_some(), "{probe:?}");
+        }
+        assert!(!future.exists(), "probing created a staging directory");
     }
 
     #[test]
