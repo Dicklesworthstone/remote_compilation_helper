@@ -2,7 +2,7 @@
 //!
 //! This test module validates that the `with_build_rs` fixture is well-formed:
 //! - `cargo build` succeeds (build.rs runs and generates OUT_DIR code)
-//! - the generated file exists under target/debug/build/*/out/generated.rs
+//! - the generated file exists in the OUT_DIR that Cargo reports
 //! - `cargo run` output confirms the generated symbols are linked
 //! - `cargo test` passes within the fixture itself
 
@@ -91,7 +91,7 @@ fn test_build_rs_generates_code() {
     );
 
     let output = match Command::new("cargo")
-        .args(["build"])
+        .args(["build", "--message-format=json"])
         .current_dir(&fixture_path)
         .output()
     {
@@ -111,40 +111,18 @@ fn test_build_rs_generates_code() {
         panic!("Fixture build failed.\nstdout:\n{stdout}\nstderr:\n{stderr}");
     }
 
-    let build_dir = fixture_path.join("target/debug/build");
-    if !build_dir.exists() {
-        logger.error(format!(
-            "Build directory should exist after build: {}",
-            build_dir.display()
-        ));
-        panic!(
-            "Build directory should exist after build: {}",
-            build_dir.display()
-        );
-    }
+    // Cargo names OUT_DIR itself: its place depends on CARGO_TARGET_DIR and on
+    // the Cargo version's build folder layout.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let out_dir = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|message| message["reason"] == "build-script-executed")
+        .and_then(|message| message["out_dir"].as_str().map(PathBuf::from))
+        .unwrap_or_else(|| panic!("Cargo reported no build script run:\n{stdout}"));
 
-    let mut found = None;
-    for entry in std::fs::read_dir(&build_dir).expect("read_dir on target/debug/build failed") {
-        let Ok(entry) = entry else { continue };
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let candidate = path.join("out/generated.rs");
-        if candidate.exists() {
-            found = Some(candidate);
-            break;
-        }
-    }
-
-    let Some(generated) = found else {
-        panic!(
-            "generated.rs should exist under OUT_DIR (target/debug/build/*/out/generated.rs) for fixture {}",
-            fixture_path.display()
-        );
-    };
-
-    let contents = std::fs::read_to_string(&generated).expect("Failed to read generated.rs");
+    let contents =
+        std::fs::read_to_string(out_dir.join("generated.rs")).expect("Failed to read generated.rs");
     assert!(
         contents.contains("BUILD_RS_RAN"),
         "generated.rs should contain BUILD_RS_RAN marker"

@@ -171,27 +171,25 @@ async fn cleanup_remote(client: &mut SshClient, remote_path: &str) -> Result<(),
 }
 
 fn find_bench_binary(root: &Path) -> Option<PathBuf> {
-    let candidates = [
-        root.join("target/release/deps"),
-        root.join("target/debug/deps"),
-    ];
-
-    for dir in &candidates {
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && (name.starts_with("bench-") || name.starts_with("bench_project-"))
-                {
-                    return Some(path);
-                }
+    // Cargo keeps bench programs in `deps/`, newer versions in
+    // `build/<package>/<hash>/out/`.
+    let mut pending = vec![root.join("target/debug"), root.join("target/release")];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_none()
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && (name.starts_with("bench-") || name.starts_with("bench_project-"))
+            {
+                return Some(path);
             }
         }
     }
-
     None
 }
 

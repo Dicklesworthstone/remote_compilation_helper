@@ -20,6 +20,10 @@ fn main() -> std::io::Result<ExitCode> {
         // A second execution in this checkout must fail before it can
         // overwrite the first report. NUL separates even empty arguments.
         println!("rch-probe {nonce}");
+        println!(
+            "rch-argv {:?}",
+            std::env::args().skip(1).collect::<Vec<_>>()
+        );
         let dir = format!("report-{nonce}");
         std::fs::create_dir(&dir)?;
         let mut file = std::fs::File::create_new(format!("{dir}/argv"))?;

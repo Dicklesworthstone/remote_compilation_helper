@@ -797,12 +797,15 @@ async fn test_library_artifact_retrieval() {
     logger.log_with_data(
         TestPhase::Execute,
         "Building library crate",
-        serde_json::json!({"crate": "core"}),
+        serde_json::json!({"crate": "workspace_core"}),
     );
 
-    let build_cmd = format!("cd {} && cargo build -p core", remote_path);
-    match client.execute(&build_cmd).await {
-        Ok(res) if res.success() => {}
+    let build_cmd = format!(
+        "cd {} && cargo build -p workspace_core --message-format=json",
+        remote_path
+    );
+    let built = match client.execute(&build_cmd).await {
+        Ok(res) if res.success() => res,
         Ok(res) => {
             logger.fail(format!(
                 "Library build failed with exit code {}: {}",
@@ -821,60 +824,49 @@ async fn test_library_artifact_retrieval() {
             client.disconnect().await.ok();
             panic!("Library build failed: {e}");
         }
-    }
+    };
+    // Since Cargo 1.102 a library stays in the build folder, and only Cargo's
+    // own records say where.
+    let rlib = built
+        .stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["target"]["name"] == "workspace_core")
+        .find_map(|record| {
+            record["filenames"]
+                .as_array()?
+                .iter()
+                .filter_map(|name| name.as_str())
+                .find(|name| name.ends_with(".rlib"))
+                .map(str::to_owned)
+        });
 
     // Transfer artifacts
-    if let Err(e) = sync_artifacts_from_remote(&worker_config, &remote_path, &fixture_dir).await {
-        logger.fail(format!("Failed to transfer artifacts: {e}"));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        panic!("Failed to transfer artifacts: {e}");
-    }
-
-    // Check for .rlib files
-    let deps_dir = fixture_dir.join("target/debug/deps");
-
-    if deps_dir.exists() {
-        let rlib_count = fs::read_dir(&deps_dir)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        e.path()
-                            .extension()
-                            .map(|ext| ext == "rlib")
-                            .unwrap_or(false)
-                    })
-                    .count()
-            })
-            .unwrap_or(0);
-
-        logger.log_with_data(
-            TestPhase::Verify,
-            "Library artifacts found",
-            serde_json::json!({
-                "rlib_count": rlib_count,
-                "deps_dir": deps_dir.display().to_string()
-            }),
-        );
-
-        assert!(rlib_count > 0, "Should have at least one .rlib file");
-    } else {
-        logger.fail(format!(
-            "deps directory not found at {} - build may have failed",
-            deps_dir.display()
-        ));
-        let _ = cleanup_remote(&mut client, &remote_path).await;
-        client.disconnect().await.ok();
-        panic!(
-            "deps directory not found at {} - build may have failed",
-            deps_dir.display()
-        );
-    }
+    // An empty folder: an rlib from an earlier run must not pass for this one.
+    let artifacts = tempfile::tempdir().expect("temp folder for artifacts");
+    let transferred =
+        sync_artifacts_from_remote(&worker_config, &remote_path, artifacts.path()).await;
 
     // Cleanup
     let _ = cleanup_remote(&mut client, &remote_path).await;
     client.disconnect().await.ok();
+    if let Err(e) = transferred {
+        logger.fail(format!("Failed to transfer artifacts: {e}"));
+        panic!("Failed to transfer artifacts: {e}");
+    }
+
+    let rlib = rlib.expect("Cargo names the library it built");
+    let relative = Path::new(&rlib)
+        .strip_prefix(&remote_path)
+        .expect("the library is in the project");
+    let rlib = artifacts.path().join(relative);
+    let size = fs::metadata(&rlib).map_or(0, |metadata| metadata.len());
+    logger.log_with_data(
+        TestPhase::Verify,
+        "Library artifact",
+        serde_json::json!({"rlib": rlib.display().to_string(), "size": size}),
+    );
+    assert!(size > 0, "{} should have come back", rlib.display());
 
     logger.log(TestPhase::Verify, "Test completed");
     logger.pass();
