@@ -116,13 +116,13 @@ fn handshake_consult_roundtrip_and_socket_permissions() {
     let mut daemon = spawn_daemon(&socket, &marker);
     wait_for_socket(&socket);
 
-    // Socket 0600.
+    let mut stream = connect(&socket);
+    let reply = handshake(&mut stream);
+    // The path appears at bind, just before the daemon sets its mode. Anything
+    // it serves comes after that.
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600, "socket must be 0600, got {mode:o}");
-
-    let mut stream = connect(&socket);
-    let reply = handshake(&mut stream);
     assert!(reply.contains("hello-ok"), "{reply}");
     assert!(reply.contains("\"transport\":1"), "{reply}");
 
@@ -542,7 +542,22 @@ fn compat_info_is_read_only_and_matches_cli_flag() {
         entries.sort();
         entries
     };
-    let before = snapshot_dir(&state_dir);
+    // The edge listens before the coordinator has opened its store, so wait
+    // until startup has stopped writing there.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut before = snapshot_dir(&state_dir);
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = snapshot_dir(&state_dir);
+        if now == before {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon state never settled: {now:?}"
+        );
+        before = now;
+    }
 
     let mut stream = connect(&socket);
     assert!(handshake(&mut stream).contains("\"kind\":\"hello-ok\""));

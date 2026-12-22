@@ -83,12 +83,9 @@ fn stage_sysroot_rustc() -> tempfile::TempDir {
     let root = staged.path();
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("lib")).unwrap();
-    let link_or_copy = |src: &std::path::Path, dst: &std::path::Path| {
-        if std::fs::hard_link(src, dst).is_err() {
-            std::fs::copy(src, dst).unwrap();
-        }
-    };
-    link_or_copy(&host_tc.join("bin/rustc"), &root.join("bin/rustc"));
+    // Copies: a hard link changes the ctime of the host's own toolchain, and
+    // a capture of it running elsewhere would see it change.
+    std::fs::copy(host_tc.join("bin/rustc"), root.join("bin/rustc")).unwrap();
     for entry in std::fs::read_dir(host_tc.join("lib")).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
@@ -96,7 +93,7 @@ fn stage_sysroot_rustc() -> tempfile::TempDir {
         if (name_str.starts_with("librustc_driver-") || name_str.starts_with("libLLVM"))
             && entry.file_type().unwrap().is_file()
         {
-            link_or_copy(&entry.path(), &root.join("lib").join(&name));
+            std::fs::copy(entry.path(), root.join("lib").join(&name)).unwrap();
         }
     }
     staged

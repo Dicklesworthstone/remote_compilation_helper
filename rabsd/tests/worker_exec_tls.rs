@@ -9,7 +9,9 @@
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::runtime::RuntimeBuilder;
 use rabs_asupersync::worker_transport::{SecureWorkerStream, TlsFiles, connect_peer};
-use rabs_sandbox::source_transfer::{MAX_SOURCE_CHUNK, SOURCE_TRANSFER, SourceReceiver};
+use rabs_sandbox::source_transfer::{
+    MAX_SOURCE_CHUNK, SOURCE_PREFIX_REUSE_VERSION, SOURCE_TRANSFER, SourceReceiver,
+};
 #[cfg(target_os = "linux")]
 use rabs_sandbox::toolchain_dataset::{PreparedToolchain, ToolchainLimits};
 #[cfg(target_os = "linux")]
@@ -1839,8 +1841,9 @@ async fn receive_prepared_source(
         receive(stream).await.unwrap(),
         json!({"kind":"source-begin",
         "request_id":request["request_id"], "manifest":request["source_manifest"],
-        "allow_cached_files":true})
+        "allow_cached_files":true, "source_prefix_reuse":SOURCE_PREFIX_REUSE_VERSION})
     );
+    // This worker does not echo the prefix extension, so it gets every byte.
     let mut receiver = SourceReceiver::create(destination, manifest.clone()).unwrap();
     send(
         stream,
