@@ -5126,7 +5126,7 @@ impl Default for ClientLeaseMaintenance {
 /// the next one resumes from them.
 ///
 /// Only verdicts that stay non-blocking for fixed bytes are kept: a terminal,
-/// acknowledged journal, which no writer moves out of that state, and an
+/// acknowledged journal (regardless of which daemon owns it), and an
 /// unfinished journal whose heartbeat is stale and whose recorded process
 /// identity is provably absent (that process cannot come back, and only it
 /// writes fresh heartbeats). Blocking, unknown-owner, waiting, unreadable,
@@ -5149,8 +5149,28 @@ struct SettledClientLeases {
 #[derive(Clone, Copy)]
 struct SettledClientLease {
     inode: u64,
-    /// Age alone can make it a reap candidate, so maintenance still reads it.
-    reclaimable: bool,
+    /// Scheduling only. Maintenance rechecks ownership and eligibility on disk.
+    recheck_for_maintenance: bool,
+}
+
+impl SettledClientLease {
+    /// An acknowledged terminal journal cannot block a restart even if a
+    /// socket alias changes. Never cache the ownership decision itself.
+    fn foreign_terminal(lease: &DurableJobLease, inode: u64, read_inode: u64) -> Option<Self> {
+        if inode == 0
+            || read_inode != inode
+            || !lease.state.is_terminal()
+            || !lease.terminal_acknowledged
+        {
+            return None;
+        }
+        Some(Self {
+            inode,
+            // A retained recipe without a release cannot become eligible
+            // with age. For everything else let maintenance check again.
+            recheck_for_maintenance: lease.recovery.is_none() || lease.custody_release.is_some(),
+        })
+    }
 }
 
 impl ClientLeaseCensus {
@@ -5206,7 +5226,7 @@ impl ClientLeaseCensus {
                     .journals
                     .get(name.as_os_str())
                     .is_some_and(|verdict| {
-                        verdict.inode == inode && !(maintenance && verdict.reclaimable)
+                        verdict.inode == inode && !(maintenance && verdict.recheck_for_maintenance)
                     })
             {
                 reused += 1;
@@ -5309,7 +5329,13 @@ fn inspect_one_admission_journal(
     })?;
     match lease.is_owned_by_daemon_socket(scan.socket) {
         Ok(true) => {}
-        Ok(false) => return Ok(AdmissionJournalVerdict::Forget),
+        Ok(false) => {
+            let verdict = SettledClientLease::foreign_terminal(&lease, inode, read_inode);
+            return Ok(verdict.map_or(
+                AdmissionJournalVerdict::Forget,
+                AdmissionJournalVerdict::Settled,
+            ));
+        }
         Err(error) => {
             return Err(anyhow!(
                 "cannot verify daemon ownership for {}: {error}",
@@ -5342,7 +5368,7 @@ fn inspect_one_admission_journal(
     if settled && read_inode == inode {
         Ok(AdmissionJournalVerdict::Settled(SettledClientLease {
             inode,
-            reclaimable,
+            recheck_for_maintenance: reclaimable,
         }))
     } else {
         Ok(AdmissionJournalVerdict::Forget)
@@ -5699,7 +5725,13 @@ fn inspect_client_leases(
                 // This user's other daemons share the journal directory.
                 // Their live jobs neither fence our restart nor authorize
                 // us to retire their terminal evidence.
-                census.forget(&name);
+                if let Some(verdict) =
+                    SettledClientLease::foreign_terminal(&lease, inode, read_inode)
+                {
+                    census.remember(census_directory, &name, verdict);
+                } else {
+                    census.forget(&name);
+                }
                 continue;
             }
             Err(error) if maintenance.is_some() => {
@@ -5739,7 +5771,10 @@ fn inspect_client_leases(
             census.remember(
                 census_directory,
                 &name,
-                SettledClientLease { inode, reclaimable },
+                SettledClientLease {
+                    inode,
+                    recheck_for_maintenance: reclaimable,
+                },
             );
         } else {
             census.forget(&name);
@@ -12719,6 +12754,86 @@ mod tests {
             terminal_paths[1].1,
             "maintenance must leave another daemon's terminal evidence untouched"
         );
+    }
+
+    #[test]
+    fn shared_lease_directory_reuses_only_acknowledged_foreign_history() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
+        let runtime = root.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let socket = runtime.join("daemon.sock");
+        let alias = root.join("other");
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let stale = now - LEASE_REAP_RETENTION_MS - 1;
+        let foreign = || {
+            let mut lease = make_test_lease(now, std::process::id());
+            lease.schema_version = rch_common::job_identity::DURABLE_JOB_LEASE_SCHEMA_VERSION;
+            lease.daemon_socket_path = Some(alias.join("daemon.sock"));
+            lease
+        };
+        let write = |lease: &DurableJobLease| {
+            let path = root.join(format!("{}.json", lease.identity.local_wrapper_id));
+            write_private_test_journal(&path, &serde_json::to_vec(lease).unwrap());
+            path
+        };
+        let live = foreign();
+        write(&live);
+        let mut unconfirmed = foreign();
+        unconfirmed.acknowledge_terminal(now);
+        unconfirmed.terminal_acknowledged = false;
+        write(&unconfirmed);
+        let mut expired = foreign();
+        expired.acknowledge_terminal(stale);
+        let expired_path = write(&expired);
+        let mut retained = foreign();
+        let running = retained.clone();
+        retained.acknowledge_terminal(stale);
+        retained.recovery = Some(serde_json::json!({"retired": true}));
+        let retained_path = write(&retained);
+
+        let census = ClientLeaseCensus::default();
+        let scan = |mode| {
+            let progress = ClientLeaseScanProgress::default();
+            let blocked = inspect_client_leases(root, &socket, mode, &census, &progress, |_| {
+                panic!("another daemon owns the expired journal")
+            })
+            .unwrap();
+            assert_eq!(progress.inspected.load(Ordering::Relaxed), 4);
+            (blocked, progress.reused.load(Ordering::Relaxed))
+        };
+        let admission = ClientLeaseScanMode::Admission;
+        let maintenance = ClientLeaseScanMode::Maintenance(Arc::default());
+        assert_eq!(scan(admission.clone()), (vec![], 0));
+        assert_eq!(scan(admission.clone()), (vec![], 2));
+        // Maintenance must recheck the potentially reclaimable journal,
+        // leave it untouched, and preserve its admission verdict.
+        assert_eq!(scan(maintenance.clone()), (vec![], 1));
+        assert_eq!(
+            std::fs::read(expired_path).unwrap(),
+            serde_json::to_vec(&expired).unwrap()
+        );
+        assert_eq!(scan(admission.clone()), (vec![], 2));
+        publish_test_journal(&retained_path, &serde_json::to_vec(&retained).unwrap());
+        assert_eq!(scan(maintenance), (vec![], 0));
+        assert_eq!(scan(admission.clone()), (vec![], 2));
+
+        // The socket alias now points here. The two unsettled records must
+        // immediately fence restart even though their inodes never changed.
+        std::os::unix::fs::symlink(&runtime, &alias).unwrap();
+        let mut expected = vec![
+            live.identity.local_wrapper_id,
+            unconfirmed.identity.local_wrapper_id,
+        ];
+        expected.sort();
+        assert_eq!(scan(admission.clone()), (expected.clone(), 2));
+        publish_test_journal(&retained_path, &serde_json::to_vec(&running).unwrap());
+        expected.push(running.identity.local_wrapper_id);
+        expected.sort();
+        assert_eq!(scan(admission), (expected, 1));
     }
 
     #[tokio::test]
