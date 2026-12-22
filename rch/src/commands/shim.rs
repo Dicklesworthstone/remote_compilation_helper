@@ -4265,15 +4265,15 @@ esac
     }
 
     fn write_path_candidate(path: &Path, contents: &[u8], executable: bool) {
-        std::fs::write(path, contents).unwrap();
+        // A shell skips a program that is still open for writing and reports
+        // the next, non-executable candidate instead: no retry can see that.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = if executable { 0o755 } else { 0o644 };
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
+        rch_common::testing::write_program(path, contents, if executable { 0o755 } else { 0o644 });
         #[cfg(not(unix))]
-        let _ = executable;
+        {
+            let _ = executable;
+            std::fs::write(path, contents).unwrap();
+        }
     }
 
     #[cfg(unix)]
