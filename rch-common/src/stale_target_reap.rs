@@ -443,6 +443,11 @@ pub fn source_claim_gc_guard_fragment() -> String {
 /// newer marker, one at the mirror root or above it, a symlink, every
 /// `.rch-retention-v1`, a mirror where no job ran, and a worker whose `stat`
 /// cannot report birth times.
+///
+/// The retained-source pass (bd-psywj) sets `rch_retiring_identity` to the
+/// identity in the candidate's own name. Only the seal `rch-wkr source-retain`
+/// wrote for that identity stops holding, and only at the candidate's root. A
+/// Git repository inside starts to hold: it can carry unpushed commits.
 pub const RETAINED_SOURCE_GC_GUARD: &str = concat!(
     "rch_job_results_pattern='",
     crate::job_results::retention_exclude_pattern!(),
@@ -461,14 +466,29 @@ rch_marker_came_with_source() {
     done
     [ "$rch_first_job" -gt 0 ] 2>/dev/null && [ "$rch_marker_arrived" -lt "$rch_first_job" ]
 }
+rch_find_hold_markers() {
+    rch_marker_root=$1
+    shift
+    find "$rch_marker_root" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \
+        -o -name 'rabs-state' -o -name '.mount.lock' -o -name '.operations.lock' \) "$@"
+}
 rch_inner_hold_marker() {
-    if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
-        find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \
-            -o -name 'rabs-state' -o -name '.mount.lock' -o -name '.operations.lock' \) -print -quit
+    if [ -n "${rch_retiring_identity:-}" ]; then
+        rch_own_seal=$(readlink "$1/.rch-retention-v1") || rch_own_seal=
+        rch_seal_hash=${rch_own_seal#"rch-retention-v1:$rch_retiring_identity:"}
+        case "$rch_seal_hash" in
+            "$rch_own_seal"|''|*[!0-9a-f]*) printf '%s\n' "$1/.rch-retention-v1"; return;;
+        esac
+        rch_inner_marker=$(rch_find_hold_markers "$1" ! -path "$1/.rch-retention-v1" -print -quit) || return 1
+        if [ -n "$rch_inner_marker" ]; then printf '%s\n' "$rch_inner_marker"; return; fi
+        find "$1" -name .git -print -quit
         return
     fi
-    rch_inner_markers=$(find "$1" \( -name '.rch-retention-v1' -o -name '.sbh-protect' -o -name "$rch_job_results_pattern" \
-        -o -name 'rabs-state' -o -name '.mount.lock' -o -name '.operations.lock' \) -print) ||
+    if [ "${rch_ignore_synced_markers:-0}" != 1 ]; then
+        rch_find_hold_markers "$1" -print -quit
+        return
+    fi
+    rch_inner_markers=$(rch_find_hold_markers "$1" -print) ||
         return 1
     [ -n "$rch_inner_markers" ] || return 0
     while IFS= read -r rch_inner_marker; do
@@ -2847,16 +2867,220 @@ pub fn parse_gc_claim_reports(stdout: &str) -> (Option<String>, Vec<GcClaimRepor
     (status, claims)
 }
 
+/// Least age, by both root mtime and ctime, before a retained source copy may be
+/// removed automatically. The owner approved "over 3 days" (bd-psywj,
+/// 2026-12-21), so this is a constant and not a setting.
+pub const RETAINED_SOURCE_MIN_AGE_MINUTES: u64 = 3 * 24 * 60;
+
+/// No copy is started once a pass has run this long. The daemon visits workers
+/// one at a time, so a backlog on a slow disk must not hold up the others; the
+/// next pass continues it.
+const RETAINED_SOURCE_PASS_SECONDS: u32 = 300;
+
+/// End a pass while the worker's IO is stalled at least this much (percent,
+/// `full avg10`). The copies can wait an hour; the builds cannot.
+const RETAINED_SOURCE_MAX_IO_STALL: u32 = 50;
+
+/// Remove retained source copies past [`RETAINED_SOURCE_MIN_AGE_MINUTES`] from
+/// a Linux worker's staging base (bd-psywj).
+///
+/// `rch-wkr source-retain` renames each finished job's private source to
+/// `<name>.retained-<identity>` and seals it with a `.rch-retention-v1` link
+/// naming that identity. Nothing used to remove them: on 2026-12-21 they held
+/// 727 GB across 14 workers.
+///
+/// A copy is removed only when all of these hold. Every one is checked while
+/// this pass publishes its own claim on the copy, or after that:
+/// - its name and its own seal agree on the identity;
+/// - no `.claim` or `.pending` covers it, a parent or a child, in either
+///   registry. A claimed copy stays at any age: `source-retain` still needs it
+///   until the dispatcher has recorded the retirement;
+/// - no keep marker is in or above it, and no Git repository is in it;
+/// - its root's mtime and ctime are both past the age limit;
+/// - nothing is mounted at or under it;
+/// - no process has it open, as its cwd or root, or in its arguments;
+/// - no process whose maps this login can read has a file in it mapped.
+///
+/// A check that cannot be completed keeps the copy. The seal is removed last,
+/// so a later pass still recognizes a copy whose removal was interrupted.
+///
+/// # Errors
+/// Refuses a base that is not a safe GC scan root.
+pub fn retained_source_retirement_command(staging_base: &str) -> Result<String, String> {
+    retained_source_retirement_command_with_registry(
+        staging_base,
+        SOURCE_CLAIM_REGISTRY,
+        RETAINED_SOURCE_MIN_AGE_MINUTES,
+    )
+}
+
+/// [`retained_source_retirement_command`] against an explicit claim registry
+/// and age, for tests: nothing can backdate a real ctime. Production always
+/// uses the approved age.
+///
+/// # Errors
+/// Refuses a base that is not a safe GC scan root.
+pub fn retained_source_retirement_command_with_registry(
+    staging_base: &str,
+    registry: &str,
+    min_age_minutes: u64,
+) -> Result<String, String> {
+    if !is_safe_gc_path(staging_base) {
+        return Err(format!("unsafe retained source root {staging_base:?}"));
+    }
+    let script = format!(
+        r#"set -u; {source_gate}
+__rs_snapshot() {{ {gate_cleanup}{gates} }};
+__rs_old() {{
+  # 0: both root times are past the limit; 1: too young; 2: unknown.
+  __rs_times=$(stat -c '%Y %Z' -- "$1" 2>/dev/null) && __rs_now=$(date +%s) || return 2;
+  for __rs_time in $__rs_times; do
+    [ "$((__rs_now - __rs_time))" -gt {min_age_seconds} ] || return 1;
+  done;
+}};
+__rs_unmounted() {{
+  RCH_GC_MATCH_PATH=$1 awk 'BEGIN {{p=ENVIRON["RCH_GC_MATCH_PATH"]}}
+    $5==p || index($5, p "/")==1 {{f=1; exit}} END {{exit f}}' /proc/self/mountinfo;
+}};
+__rs_unmapped() {{
+  # Processes come and go, and another login's maps are unreadable, so only a
+  # match proves anything here. The snapshot is the check that fails closed.
+  ! cat /proc/[0-9]*/maps 2>/dev/null | grep -qF -- " $1/";
+}};
+__rs_skip() {{ printf 'RCH_GC_SKIP retained-source %s %s\n' "$1" "$d"; }};
+__held=""; __proc=""; __rs_start=$(date +%s) || exit 1;
+seen=0; removed=0; freed_kb=0; young=0; held=0; claimed=0; busy=0; unknown=0; failed=0; stopped=no;
+base=$(cd {base} 2>/dev/null && pwd -P) || base="";
+case "$base" in /*/*) ;; *) base=""; stopped=no-base;; esac;
+if [ -n "$base" ]; then
+for d in "$base"/source-content-pair-*.retained-* "$base"/*/*.retained-* "$base"/offroot/*/*.retained-*; do
+  [ -d "$d" ] && [ ! -L "$d" ] || continue;
+  __rs_id=${{d##*.retained-}}; __rs_key=${{d##*/}}; __rs_key=${{__rs_key%.retained-*}};
+  __rs_key=${{__rs_key#source-content-pair-}}; __rs_key=${{__rs_key#paired-}};
+  case "$__rs_id$__rs_key" in *[!0-9a-f]*) continue;; esac;
+  case "${{#__rs_id}}:${{#__rs_key}}" in 32:16|32:32) ;; *) continue;; esac;
+  seen=$((seen + 1));
+  if __rs_old "$d"; then :; else
+    if [ "$?" -eq 1 ]; then young=$((young + 1)); else unknown=$((unknown + 1)); __rs_skip age-unknown; fi;
+    continue;
+  fi;
+  if [ "$((__rs_now - __rs_start))" -ge {pass_seconds} ]; then stopped=time; break; fi;
+  __rs_stall=$(awk '$1=="full" {{sub(/^avg10=/, "", $2); print int($2)}}' "${{RCH_GC_IO_PRESSURE:-/proc/pressure/io}}" 2>/dev/null);
+  if [ "${{__rs_stall:-0}}" -ge {max_io_stall} ]; then stopped=io-pressure; break; fi;
+  # Exact text matching below needs a plain path that is also the physical one.
+  case "$d" in *[!A-Za-z0-9._/+@=,:-]*) unknown=$((unknown + 1)); __rs_skip unusual-path; continue;; esac;
+  if [ "$(cd "$d" 2>/dev/null && pwd -P)" != "$d" ]; then unknown=$((unknown + 1)); __rs_skip aliased; continue; fi;
+  rch_retiring_identity=$__rs_id;
+  if rch_retained_source_gc_hold "$d"; then held=$((held + 1)); __rs_skip marker; continue;
+  elif [ "$?" -ne 1 ]; then unknown=$((unknown + 1)); __rs_skip marker-unknown; continue; fi;
+  if __gc_source_begin "$d"; then __gc_source_yield; else
+    case "$?" in
+      1) claimed=$((claimed + 1)); __rs_skip source-ownership; continue;;
+      3) held=$((held + 1)); __rs_skip marker; continue;;
+      4) continue;;
+      *) printf 'RCH_GC_ADMISSION_UNKNOWN %s\n' "$d" >&2; exit 1;;
+    esac;
+  fi;
+  __rs_why="";
+  __rs_old "$d" || __rs_why=active;
+  if [ -z "$__rs_why" ]; then __rs_unmounted "$d" || __rs_why=mounted; fi;
+  if [ -z "$__rs_why" ]; then __rs_snapshot; __gc_gates_ok "$d" || __rs_why=gate; fi;
+  if [ -z "$__rs_why" ]; then __rs_unmapped "$d" || __rs_why=mapped; fi;
+  if [ -n "$__rs_why" ]; then
+    {source_end}busy=$((busy + 1)); __rs_skip "$__rs_why";
+    if [ "$__rs_why" = gate ] && [ "$((__held_ok + __proc_ok))" -ne 2 ]; then stopped=no-snapshot; break; fi;
+    continue;
+  fi;
+  sz=$(du -sk -- "$d" 2>/dev/null | awk '{{print $1}}'); [ -n "$sz" ] || sz=0;
+  if __rmerr=$(find "$d" -mindepth 1 -maxdepth 1 ! -name .rch-retention-v1 -exec rm -rf --one-file-system -- {{}} + 2>&1 \
+      && rm -rf --one-file-system -- "$d" 2>&1); then
+    removed=$((removed + 1)); freed_kb=$((freed_kb + sz));
+    printf 'RCH_REAP_RM %s retained-source %s\n' "$sz" "$d";
+  else
+    failed=$((failed + 1)); {error_event}
+  fi;
+  {source_end}
+done;
+fi;
+{gate_cleanup}
+printf 'RCH_RETAINED_SOURCES seen=%s removed=%s freed_kb=%s young=%s held=%s claimed=%s busy=%s unknown=%s failed=%s stopped=%s\n' \
+  "$seen" "$removed" "$freed_kb" "$young" "$held" "$claimed" "$busy" "$unknown" "$failed" "$stopped"
+"#,
+        source_gate = source_claim_gate_fragment(registry),
+        gates = gate_snapshot_fragment(),
+        gate_cleanup = gate_snapshot_cleanup(),
+        min_age_seconds = min_age_minutes.saturating_mul(60),
+        pass_seconds = RETAINED_SOURCE_PASS_SECONDS,
+        max_io_stall = RETAINED_SOURCE_MAX_IO_STALL,
+        base = shell_escape::unix::escape(staging_base.into()),
+        source_end = SOURCE_GC_CHECKED_RETIREMENT,
+        error_event = reap_error_event("retained-source"),
+    );
+    Ok(with_gc_recovery_reserve(registry, &script))
+}
+
+/// Totals of one [`retained_source_retirement_command`] pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetainedSourceSweep {
+    /// Copies looked at, whatever their age.
+    pub seen: u64,
+    pub removed: u64,
+    pub freed_kb: u64,
+    /// Kept: not yet past the age limit.
+    pub young: u64,
+    /// Kept: a keep marker, a Git repository, or a seal that is not its own.
+    pub held: u64,
+    /// Kept: a live source claim covers it.
+    pub claimed: u64,
+    /// Kept: in use, mounted or changed when checked under the claim.
+    pub busy: u64,
+    /// Kept: a check could not be completed.
+    pub unknown: u64,
+    /// Removals that reported an error.
+    pub failed: u64,
+    /// `no`, or why the pass ended early: `time`, `io-pressure`,
+    /// `no-snapshot` or `no-base`.
+    pub stopped: String,
+}
+
+/// Parse the closing `RCH_RETAINED_SOURCES` line. `None` means the pass never
+/// finished, whatever individual removals it reported before that.
+#[must_use]
+pub fn parse_retained_source_sweep(stdout: &str) -> Option<RetainedSourceSweep> {
+    let line = stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim_start().strip_prefix("RCH_RETAINED_SOURCES "))?;
+    let field = |name: &str| {
+        line.split(' ')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    };
+    let count = |name: &str| field(name)?.parse().ok();
+    Some(RetainedSourceSweep {
+        seen: count("seen")?,
+        removed: count("removed")?,
+        freed_kb: count("freed_kb")?,
+        young: count("young")?,
+        held: count("held")?,
+        claimed: count("claimed")?,
+        busy: count("busy")?,
+        unknown: count("unknown")?,
+        failed: count("failed")?,
+        stopped: field("stopped")?.to_string(),
+    })
+}
+
 /// One `RCH_GC_RETAINED` line from [`retained_source_trees_census_command`].
 ///
-/// Retained `source-content-pair-<key>.retained-<identity>` trees are NEVER
-/// deleted automatically (bd-psywj); this census reports their size, age,
-/// marker status, and whether any active/pending source claim still references
-/// them so operators can inspect them in `rch gc --retained`.
+/// This census only reports; [`retained_source_retirement_command`] is what
+/// removes unclaimed copies past the age limit. It shows size, age, marker
+/// status, and whether any active/pending source claim still references a
+/// `source-content-pair-<key>.retained-<identity>` tree, so operators can
+/// inspect them in `rch gc --retained`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedSourceReport {
     /// `keep` (when an active/pending claim references the tree) or
-    /// `unclaimed-preview` (read-only operator preview; never auto-deleted).
+    /// `unclaimed-preview` (read-only operator preview; `--apply` keeps it).
     pub verdict: String,
     /// `active-claim`, `retention-v1`, or `missing-marker`.
     pub reason: String,
@@ -7626,6 +7850,33 @@ esac
         let out = "noise\nRCH_WORKER_REAP_METRICS removed=3 freed_kb=204800\n";
         assert_eq!(parse_worker_reap_metrics(out), Some((3, 204_800)));
         assert!(parse_worker_reap_metrics("no metrics here").is_none());
+    }
+
+    #[test]
+    fn retained_source_sweep_needs_a_safe_base_and_complete_totals() {
+        for base in ["", "/", "/data", "relative/rch", "/data/../rch"] {
+            assert!(retained_source_retirement_command(base).is_err(), "{base}");
+        }
+        let line = "RCH_RETAINED_SOURCES seen=9 removed=2 freed_kb=4096 young=3 held=1 \
+                    claimed=1 busy=1 unknown=1 failed=0 stopped=time";
+        assert_eq!(
+            parse_retained_source_sweep(&format!("RCH_REAP_RM 1 retained-source /a\n{line}\n")),
+            Some(RetainedSourceSweep {
+                seen: 9,
+                removed: 2,
+                freed_kb: 4096,
+                young: 3,
+                held: 1,
+                claimed: 1,
+                busy: 1,
+                unknown: 1,
+                failed: 0,
+                stopped: "time".into(),
+            })
+        );
+        for cut in ["", "RCH_REAP_RM 1 retained-source /a", &line[..60]] {
+            assert_eq!(parse_retained_source_sweep(cut), None, "{cut:?}");
+        }
     }
 
     #[test]

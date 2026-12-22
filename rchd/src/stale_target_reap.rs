@@ -40,9 +40,9 @@
 //!   worker; ordinary network failures and administrative exclusions do not.
 
 use crate::config::StaleTargetReapConfig;
-use crate::workers::{WorkerPool, WorkerState, ensure_posix_gc_worker};
+use crate::workers::{WorkerPool, WorkerState, ensure_posix_gc_worker, staging_gc_base};
 use rch_common::gc_roots::{self, GcRootSet};
-use rch_common::stale_target_reap;
+use rch_common::stale_target_reap::{self, RetainedSourceSweep};
 use rch_common::{CommandResult, SshClient, SshOptions, WorkerId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -217,6 +217,42 @@ pub(crate) fn audit_sweep_result(
     )
 }
 
+/// Log every removal, even from a pass that then failed, and say why old copies
+/// were kept: one that is always kept would otherwise go unnoticed.
+fn audit_retained_source_sweep(
+    worker_id: &WorkerId,
+    result: &CommandResult,
+) -> anyhow::Result<RetainedSourceSweep> {
+    log_reap_audit(worker_id, &result.stdout);
+    anyhow::ensure!(
+        result.success(),
+        "retained source sweep exited with code {}: {}",
+        result.exit_code,
+        result.stderr.trim()
+    );
+    let sweep = stale_target_reap::parse_retained_source_sweep(&result.stdout)
+        .ok_or_else(|| anyhow::anyhow!("retained source sweep did not report its totals"))?;
+    for skip in stale_target_reap::parse_gc_skips(&result.stdout) {
+        debug!(worker = %worker_id, reason = %skip.reason, path = %skip.path, "Kept retained source copy");
+    }
+    if sweep.seen > sweep.young || !matches!(sweep.stopped.as_str(), "no" | "no-base") {
+        info!(
+            worker = %worker_id,
+            removed = sweep.removed,
+            freed_mb = sweep.freed_kb / 1024,
+            young = sweep.young,
+            held = sweep.held,
+            claimed = sweep.claimed,
+            busy = sweep.busy,
+            unknown = sweep.unknown,
+            failed = sweep.failed,
+            stopped = %sweep.stopped,
+            "Swept retained source copies"
+        );
+    }
+    Ok(sweep)
+}
+
 /// Extend a configured root set only after the complete successful worker
 /// reply has passed the shared wire and path validation. A failed command's
 /// stdout cannot grant supplemental scan scope, even if it contains valid JSON.
@@ -242,6 +278,9 @@ fn merge_source_inventory_roots(
 pub struct StaleTargetReaper {
     pool: WorkerPool,
     config: StaleTargetReapConfig,
+    /// Fallback staging root whose retained source copies expire (bd-psywj).
+    /// `None` leaves them alone.
+    staging_base: Option<String>,
     ssh_options: SshOptions,
     ssh_pool: Option<Arc<rch_common::SshPool>>,
 }
@@ -251,9 +290,19 @@ impl StaleTargetReaper {
         Self {
             pool,
             config,
+            staging_base: None,
             ssh_options: SshOptions::default(),
             ssh_pool: None,
         }
+    }
+
+    /// Also remove retained source copies past the owner's age limit from each
+    /// worker's staging root: its own `remote_base`, or else this one. They
+    /// live under the transfer base, which the target scan roots can miss.
+    #[must_use]
+    pub fn with_staging_base(mut self, base: String) -> Self {
+        self.staging_base = Some(base);
+        self
     }
 
     /// Attach a shared SSH connection pool for warm ControlMaster reuse.
@@ -360,9 +409,46 @@ impl StaleTargetReaper {
                     stats.errors += 1;
                 }
             }
+
+            if let Some(base) = &self.staging_base {
+                match self.retire_retained_sources(&worker_state, base).await {
+                    Ok(sweep) => {
+                        stats.total_removed += sweep.removed;
+                        stats.total_bytes_freed += sweep.freed_kb.saturating_mul(1024);
+                    }
+                    Err(e) => {
+                        warn!(worker = %worker_id, error = %e, "Retained source sweep failed");
+                        stats.errors += 1;
+                    }
+                }
+            }
         }
 
         stats
+    }
+
+    /// Remove one worker's retained source copies past the age limit. Only
+    /// Linux workers create them; elsewhere the pass finds none.
+    async fn retire_retained_sources(
+        &self,
+        worker_state: &WorkerState,
+        fallback_base: &str,
+    ) -> anyhow::Result<RetainedSourceSweep> {
+        let mut admission = worker_state
+            .background_probe()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
+        let config = worker_state.config.read().await.clone();
+        let base = staging_gc_base(&config, fallback_base)?;
+        let command = stale_target_reap::retained_source_retirement_command(&base)
+            .map_err(anyhow::Error::msg)?;
+        let result = admission
+            .run(self.run_remote(&config, &deprioritized(&command)))
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("retained source sweep cancelled by worker state change")
+            })??;
+        audit_retained_source_sweep(&config.id, &result)
     }
 
     /// Whether a worker is in a state where SSH-based sweeping is sensible.
@@ -1183,6 +1269,29 @@ mod tests {
 
         assert!(error.to_string().contains("exited with code 2"));
         assert!(error.to_string().contains("find failed"));
+    }
+
+    #[test]
+    fn retained_source_sweep_counts_only_a_completed_pass() {
+        let totals = "RCH_RETAINED_SOURCES seen=3 removed=1 freed_kb=2048 young=1 held=1 \
+                      claimed=0 busy=0 unknown=0 failed=0 stopped=no\n";
+        let audit = |exit_code, stdout: &str| {
+            audit_retained_source_sweep(
+                &WorkerId::new("test"),
+                &CommandResult {
+                    exit_code,
+                    stdout: stdout.to_string(),
+                    stderr: "registry unavailable".to_string(),
+                    duration_ms: 10,
+                },
+            )
+        };
+        let sweep = audit(0, totals).unwrap();
+        assert_eq!((sweep.removed, sweep.freed_kb), (1, 2048));
+        let failed = audit(1, totals).unwrap_err().to_string();
+        assert!(failed.contains("code 1: registry unavailable"), "{failed}");
+        let partial = audit(0, "RCH_REAP_RM 8 retained-source /a\n").unwrap_err();
+        assert!(partial.to_string().contains("totals"), "{partial}");
     }
 
     #[test]
