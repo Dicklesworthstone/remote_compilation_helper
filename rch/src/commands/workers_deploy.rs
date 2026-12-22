@@ -740,7 +740,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_version_probes_the_runtime_locator_even_with_empty_path() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("worker with spaces");
         let probe = || {
@@ -753,14 +752,13 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(probe().status.code(), Some(127));
-        std::fs::write(
+        rch_common::testing::write_program(
             &binary,
             "#!/bin/sh\n[ \"$1\" = --version ] || exit 10\necho 'rch-wkr 2.1.44'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            0o700,
+        );
         let result = probe();
-        assert!(result.status.success());
+        assert!(result.status.success(), "{result:?}");
         assert_eq!(
             remote_worker_version(&result.stdout).unwrap().as_deref(),
             Some("2.1.44")
