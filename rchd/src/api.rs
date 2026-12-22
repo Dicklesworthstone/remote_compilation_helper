@@ -3327,6 +3327,26 @@ fn cancelled_selection() -> SelectionResponse {
     }
 }
 
+/// Log why a build that asked to wait was refused instead. The caller's error
+/// names one worker, so without this the reason the others gave is lost.
+fn log_ended_wait(request: &SelectionRequest, refusal: &SelectionResponse, waited: Duration) {
+    let requested = &request.preferred_workers;
+    let verdicts: Vec<String> = refusal
+        .diagnostics
+        .iter()
+        .flat_map(|diagnostics| &diagnostics.workers)
+        .filter(|worker| requested.is_empty() || requested.contains(&worker.worker_id))
+        .map(|worker| format!("{}: {}", worker.worker_id, worker.reason_codes.join(",")))
+        .collect();
+    warn!(
+        project = %request.project,
+        waited_secs = waited.as_secs(),
+        reason = %refusal.reason,
+        workers = %verdicts.join("; "),
+        "build asked to wait but no worker can take it later"
+    );
+}
+
 /// Answer "which worker would this build get?" without admitting it.
 ///
 /// `rch diagnose` used to run a real selection, which reserves slots and opens
@@ -4176,10 +4196,11 @@ async fn handle_select_worker_request_inner(
         )
         .await?
     };
-    if initial.worker.is_some()
-        || !wait_for_worker
-        || initial.reason != SelectionReason::AllWorkersBusy
-    {
+    if initial.worker.is_some() || !wait_for_worker {
+        return Ok((initial, None));
+    }
+    if initial.reason != SelectionReason::AllWorkersBusy {
+        log_ended_wait(&request, &initial, Duration::ZERO);
         return Ok((initial, None));
     }
 
@@ -4469,6 +4490,7 @@ async fn handle_select_worker_request_inner(
                     reason: response.reason.to_string(),
                 },
             );
+            log_ended_wait(&request, &response, queued.queued_at_mono.elapsed());
             ctx.events.emit(
                 "build_queue_removed",
                 &serde_json::json!({
