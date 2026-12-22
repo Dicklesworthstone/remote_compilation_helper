@@ -7,8 +7,8 @@
 
 use super::super::ssh::{
     RemoteSourceAuthorityLock, acquire_remote_source_authority_lock,
-    canonical_source_authority_root, run_offload_ssh_command_with_stdin,
-    source_namespace_control_script, validate_source_authority_intent,
+    canonical_source_authority_root, run_offload_preflight_script, source_namespace_control_script,
+    validate_source_authority_intent,
 };
 use super::{PathTopologyPolicy, SyncClosurePlanEntry, WorkerConfig};
 use anyhow::Context as _;
@@ -317,10 +317,9 @@ pub(super) async fn initialize_worker_namespace(
     // process can leave a queued initializer or a pipe-holding descendant on
     // the worker, retaining the registry mutex after this future has failed.
     // Both controllers own only pre-intent setup, never a source/build grant.
-    let output = run_offload_ssh_command_with_stdin(
+    let output = run_offload_preflight_script(
         worker,
-        "sh -s",
-        script.as_bytes(),
+        &script,
         rch_common::timing::scale_duration(Duration::from_secs(50)),
     )
     .await?;
