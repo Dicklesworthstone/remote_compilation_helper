@@ -2066,6 +2066,8 @@ mod maintenance_integration {
             .as_path()
     }
 
+    const RCHD: &str = env!("CARGO_BIN_EXE_rchd");
+
     struct Fixture {
         daemon: OwnedChild,
         root: tempfile::TempDir,
@@ -2074,6 +2076,11 @@ mod maintenance_integration {
 
     impl Fixture {
         fn new() -> Self {
+            Self::start(|_| RCHD.into())
+        }
+
+        /// `prepare` may write into the daemon's private root. It names the program to start.
+        fn start(prepare: impl FnOnce(&Path) -> PathBuf) -> Self {
             // Short root: the daemon binds `root/rch.sock` (sun_path limit).
             let root = tempfile::Builder::new()
                 .prefix("rch-admission-")
@@ -2083,7 +2090,8 @@ mod maintenance_integration {
             std::fs::create_dir_all(root.path().join("config")).unwrap();
             std::fs::create_dir_all(root.path().join("state/job-leases")).unwrap();
             std::fs::write(root.path().join("config/workers.toml"), "workers = []\n").unwrap();
-            let daemon = Self::spawn_daemon(root.path(), &socket);
+            let program = prepare(root.path());
+            let daemon = Self::spawn_daemon(&program, root.path(), &socket);
             let mut fixture = Self {
                 daemon,
                 root,
@@ -2120,7 +2128,12 @@ mod maintenance_integration {
         /// fixture. Every root worker has that unit (vmi1227854, 2026-12-13).
         /// The daemon's PATH therefore starts with a `systemctl` that reports
         /// no rchd unit, as on a host without one; any other call fails.
-        fn daemon_command(root: &Path, socket: &Path, path: &str) -> Command {
+        fn daemon_command(
+            program: impl AsRef<Path>,
+            root: &Path,
+            socket: &Path,
+            path: &str,
+        ) -> Command {
             use std::os::unix::fs::PermissionsExt;
             let bin = root.join("no-rchd-unit-bin");
             let systemctl = bin.join("systemctl");
@@ -2134,18 +2147,18 @@ mod maintenance_integration {
                 std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o700))
                     .unwrap();
             }
-            let mut command = Self::command(root, socket, Path::new(env!("CARGO_BIN_EXE_rchd")));
+            let mut command = Self::command(root, socket, program.as_ref());
             command.env("PATH", format!("{}:{path}", bin.display()));
             command
         }
 
-        fn spawn_daemon(root: &Path, socket: &Path) -> OwnedChild {
+        fn spawn_daemon(program: impl AsRef<Path>, root: &Path, socket: &Path) -> OwnedChild {
             let log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(root.join("daemon.log"))
                 .unwrap();
-            let child = Self::daemon_command(root, socket, "/usr/bin:/bin")
+            let child = Self::daemon_command(program, root, socket, "/usr/bin:/bin")
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
                 .arg(socket)
@@ -2246,6 +2259,85 @@ mod maintenance_integration {
 
         fn request(&self, request: &str) -> rch_common::RestartAdmissionResponse {
             serde_json::from_str(&send_request(&self.socket, request).unwrap()).unwrap()
+        }
+    }
+
+    /// bd-eh0nw.33: the daemon's own setup of the Claude Code hook, by an installed copy of the real program. A
+    /// daemon that runs from a Cargo build folder leaves the settings alone, so the other tests never reach it.
+    #[test]
+    fn automatic_hook_setup_follows_its_switch_and_keeps_the_users_settings() {
+        use std::os::unix::fs::PermissionsExt;
+        // The keys aren't in alphabetical order, and both other hooks have a name close to RCH's.
+        const SETTINGS: &str = r#"{"model":"opus","env":{"Z":"1","A":"2"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"rch"}]}],"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"rch-hook-helper 'two words'","timeout":4}]}],"AfterAll":[]},"alpha":[2,1]}"#;
+        let cut = &SETTINGS[..SETTINGS.len() - 1];
+        for (case, enabled, before) in [
+            ("on", true, Some(SETTINGS)),
+            ("on, file cut short", true, Some(cut)),
+            ("on, no Claude Code", true, None),
+            ("off", false, Some(SETTINGS)),
+        ] {
+            let mut program = PathBuf::new();
+            let mut fixture = Fixture::start(|root| {
+                let config = format!("[self_healing]\ndaemon_installs_hooks = {enabled}\n");
+                std::fs::write(root.join("config/config.toml"), config).unwrap();
+                if let Some(before) = before {
+                    std::fs::create_dir(root.join(".claude")).unwrap();
+                    let settings = root.join(".claude/settings.json");
+                    std::fs::write(&settings, before).unwrap();
+                    let mode = std::fs::Permissions::from_mode(0o640);
+                    std::fs::set_permissions(settings, mode).unwrap();
+                }
+                std::fs::create_dir(root.join("my tools")).unwrap();
+                program = root.join("my tools/rchd");
+                // Another filesystem needs a copy, made by a child process: a sibling test's fork could keep a
+                // descriptor that this process writes through, and the copy would then be "Text file busy".
+                if std::fs::hard_link(RCHD, &program).is_err() {
+                    let copied = Command::new("cp").arg(RCHD).arg(&program).status();
+                    assert!(copied.unwrap().success());
+                }
+                let frontend = root.join("my tools/rch-hook");
+                rch_common::testing::write_program(&frontend, "#!/bin/sh\nexit 75\n", 0o755);
+                program.clone()
+            });
+            let root = fixture.root.path().to_path_buf();
+            let settings = root.join(".claude/settings.json");
+            let log = std::fs::read_to_string(root.join("daemon.log")).unwrap();
+            let Some(before) = before else {
+                assert!(!root.join(".claude").exists(), "{case}: made a folder");
+                continue;
+            };
+            let after = std::fs::read_to_string(&settings).unwrap();
+            let files = || std::fs::read_dir(root.join(".claude")).unwrap().count();
+            if case != "on" {
+                assert_eq!(after, before, "{case}");
+                assert_eq!(files(), 1, "{case}");
+                let warned = log.contains("Failed to verify/install Claude Code hook");
+                assert_eq!(warned, enabled, "{case}: {log}");
+                continue;
+            }
+            let hook = format!(
+                r#","timeout":4}},{{"type":"command","command":"'{}'"}}]"#,
+                root.join("my tools/rch-hook").display()
+            );
+            let document: Value = serde_json::from_str(&after).unwrap();
+            assert_eq!(
+                document.to_string(),
+                before.replace(r#","timeout":4}]"#, &hook),
+                "{case}"
+            );
+            assert_eq!(
+                settings.metadata().unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            assert_eq!(files(), 2, "{case}: the settings and their backup");
+
+            // The next start finds its hook and writes nothing.
+            fixture.daemon.0.as_mut().unwrap().kill().unwrap();
+            fixture.daemon.0.as_mut().unwrap().wait().unwrap();
+            fixture.daemon = Fixture::spawn_daemon(&program, &root, &fixture.socket);
+            fixture.wait_ready();
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), after);
+            assert_eq!(files(), 2, "{case}: a second start wrote");
         }
     }
 
@@ -2714,7 +2806,7 @@ mod maintenance_integration {
         let old_incarnation = admission_snapshot(&fixture.socket).daemon_incarnation;
         fixture.daemon.0.as_mut().unwrap().kill().unwrap();
         fixture.daemon.0.as_mut().unwrap().wait().unwrap();
-        fixture.daemon = Fixture::spawn_daemon(fixture.root.path(), &fixture.socket);
+        fixture.daemon = Fixture::spawn_daemon(RCHD, fixture.root.path(), &fixture.socket);
         fixture.wait_ready();
         let restarted = admission_snapshot(&fixture.socket);
         assert!(!restarted.admission_closed, "{restarted:?}");
@@ -2858,7 +2950,7 @@ mod maintenance_integration {
                 .open(root.join("daemon.log"))
                 .unwrap();
             let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
-            let mut command = Fixture::daemon_command(root, socket, &path);
+            let mut command = Fixture::daemon_command(RCHD, root, socket, &path);
             // In the runtime directory the daemon chooses its own storage.
             if !socket.starts_with(root.join("run")) {
                 command
@@ -3056,7 +3148,7 @@ mod maintenance_integration {
                 .open(root.join("daemon.log"))
                 .unwrap();
             let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
-            let child = Fixture::daemon_command(root, socket, &path)
+            let child = Fixture::daemon_command(RCHD, root, socket, &path)
                 .env("RCH_EXIT_WITH_PARENT_PID", std::process::id().to_string())
                 .env("RUST_LOG", "rchd::lease_recovery=debug")
                 .env(

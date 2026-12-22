@@ -666,7 +666,7 @@ fn normalize_standalone_rch_hooks(entries: &mut Vec<Value>) -> Result<bool> {
             let mut hook = entry;
             let object = hook.as_object_mut().context("Hook must be an object")?;
             let matcher = object
-                .remove("matcher")
+                .shift_remove("matcher")
                 .unwrap_or_else(|| serde_json::json!("Bash"));
             object
                 .entry("type")
@@ -810,7 +810,8 @@ pub fn uninstall_rch_hook_from_settings(settings: &mut Value) -> bool {
         false
     };
     if remove_pre_tool_use {
-        hooks_obj.remove("PreToolUse");
+        // Plain `remove` would move the user's last event into the gap.
+        hooks_obj.shift_remove("PreToolUse");
     }
     removed
 }

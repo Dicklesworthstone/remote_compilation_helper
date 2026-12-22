@@ -536,7 +536,7 @@ fn edit_gemini_hook(
                 .context("Missing legacy Gemini hooks")?;
             handler = entries.remove(i);
             if entries.is_empty() {
-                hooks.remove("pre_tool_use");
+                hooks.shift_remove("pre_tool_use");
             }
         }
         if let Some(next) = command {
@@ -1023,7 +1023,7 @@ fn edit_continue_hook(
         config["experimental"]
             .as_object_mut()
             .context("Invalid experimental settings")?
-            .remove("preCompileCommand");
+            .shift_remove("preCompileCommand");
     }
     file.publish(&serde_json::to_vec_pretty(&config)?, dry_run)?;
     Ok(edit_result(true, dry_run, desired.is_some()))
@@ -2352,6 +2352,575 @@ mod tests {
                 assert!(edit_continue_hook(&path, Some("rch-hook"), dry_run).is_err());
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
                 assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            }
+        }
+    }
+
+    /// Generated settings through every editor. What must survive is worked out from the generated parts: these tests
+    /// never ask the editors' own recognition which command belongs to RCH.
+    mod generated_settings {
+        use super::*;
+        use proptest::prelude::*;
+        use serde_json::json;
+        use std::path::Path;
+
+        const LEAN: &str = "'/opt/My RCH/rch-hook'";
+        const EDITORS: [Editor; 4] = [
+            Editor::Claude,
+            Editor::CodexToml,
+            Editor::CodexJson,
+            Editor::Gemini,
+        ];
+        /// Commands of other tools, chosen to look like RCH's.
+        const PEERS: [&str; 12] = [
+            "search",
+            "rch-wkr",
+            "rchd --check",
+            "rch-hook-helper",
+            "rch.sh",
+            "RCH",
+            "/opt/rch/search",
+            "'/opt/rch hook/run' rch",
+            "env RCH=1 rch",
+            "sh -c 'rch --json \"$1\"' sh rch-hook",
+            "notify --after rch-hook",
+            "search 'unfinished rch",
+        ];
+        const OWNED: [(&str, Owned); 7] = [
+            ("rch", Owned::Legacy),
+            ("'/old tools/rch'", Owned::Legacy),
+            ("rch-hook", Owned::Pinned),
+            ("'/pinned tools/rch-hook'", Owned::Pinned),
+            ("rch --verbose", Owned::Custom),
+            ("'/old tools/rch-hook' 'my argument'", Owned::Custom),
+            ("rch # reviewed", Owned::Custom),
+        ];
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Editor {
+            Claude,
+            CodexToml,
+            CodexJson,
+            Gemini,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Owned {
+            Legacy,
+            Pinned,
+            Custom,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Handler {
+            Peer(&'static str),
+            Rch(&'static str, Owned),
+        }
+
+        impl Handler {
+            fn command(self) -> &'static str {
+                match self {
+                    Self::Peer(command) | Self::Rch(command, _) => command,
+                }
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct Group {
+            shell: bool,
+            handlers: Vec<Handler>,
+        }
+
+        #[derive(Clone, Debug)]
+        enum File {
+            Valid,
+            Absent,
+            Cut(prop::sample::Index),
+            KeyTwice,
+            Shape(usize),
+        }
+
+        #[derive(Clone, Debug)]
+        struct Settings {
+            /// Hook groups in the form that the agent reads today.
+            groups: Vec<Group>,
+            /// Hooks in the older form that RCH once wrote.
+            old: Vec<Handler>,
+            policy: Vec<String>,
+            file: File,
+        }
+
+        #[derive(Debug)]
+        enum Expected {
+            Refused,
+            Unchanged,
+            /// The RCH commands afterwards.
+            Changed(Vec<&'static str>),
+        }
+
+        fn handler() -> impl Strategy<Value = Handler> {
+            prop_oneof![
+                4 => prop::sample::select(&PEERS[..]).prop_map(Handler::Peer),
+                1 => prop::sample::select(&OWNED[..]).prop_map(|(command, owned)| Handler::Rch(command, owned)),
+            ]
+        }
+
+        fn settings() -> impl Strategy<Value = Settings> {
+            let group = (
+                prop::bool::weighted(0.7),
+                prop::collection::vec(handler(), 0..4),
+            )
+                .prop_map(|(shell, handlers)| Group { shell, handlers });
+            let file = prop_oneof![
+                8 => Just(File::Valid),
+                1 => any::<prop::sample::Index>().prop_map(File::Cut),
+                1 => Just(File::KeyTwice),
+            ];
+            (
+                prop::collection::vec(group, 0..4),
+                prop_oneof![2 => Just(Vec::new()), 1 => prop::collection::vec(handler(), 1..3)],
+                prop::collection::vec("[ -~é]{0,12}", 0..3),
+                file,
+            )
+                .prop_map(|(groups, old, policy, file)| Settings {
+                    groups,
+                    old,
+                    policy,
+                    file,
+                })
+        }
+
+        impl Editor {
+            fn shell(self) -> &'static str {
+                match self {
+                    Self::Claude => "Bash",
+                    Self::CodexToml | Self::CodexJson => "^Bash$",
+                    Self::Gemini => "^run_shell_command$",
+                }
+            }
+
+            fn event(self) -> &'static str {
+                match self {
+                    Self::Gemini => "BeforeTool",
+                    _ => "PreToolUse",
+                }
+            }
+
+            /// The file under test, then the other one the agent merges with it.
+            fn files(self) -> [&'static str; 2] {
+                match self {
+                    Self::CodexToml => ["config.toml", "hooks.json"],
+                    Self::CodexJson => ["hooks.json", "config.toml"],
+                    Self::Claude | Self::Gemini => ["settings.json", "absent"],
+                }
+            }
+
+            fn edit(
+                self,
+                dir: &Path,
+                desired: Option<&str>,
+                dry_run: bool,
+            ) -> Result<IdempotentResult> {
+                match self {
+                    Self::Claude => HookSettings::read(&dir.join("settings.json"))?
+                        .edit_claude(desired, dry_run)
+                        .map(|changed| edit_result(changed, dry_run, desired.is_some())),
+                    Self::Gemini => edit_gemini_hook(&dir.join("settings.json"), desired, dry_run),
+                    Self::CodexToml | Self::CodexJson => {
+                        edit_codex_hook(&dir.join("config.toml"), desired, dry_run)
+                    }
+                }
+            }
+
+            /// Settings with one value of a wrong type.
+            fn misshapen(self, number: usize) -> Value {
+                let shell = self.shell();
+                let event = match number {
+                    0 => return json!({"hooks": 3}),
+                    1 => json!({}),
+                    2 => json!([{"matcher": 5, "hooks": []}]),
+                    3 => json!([{"matcher": shell, "hooks": {}}]),
+                    _ => {
+                        json!([{"matcher": shell, "hooks": [{"type": "command", "command": 7}]}])
+                    }
+                };
+                json!({"policy": "keep", "hooks": {self.event(): event}})
+            }
+        }
+
+        impl Settings {
+            fn json(&self, editor: Editor, old: bool) -> String {
+                let mut number = 1000;
+                let mut entry = |handler: &Handler| {
+                    number += 1;
+                    json!({"type": "command", "command": handler.command(), "timeout": number})
+                };
+                let mut groups = Vec::new();
+                for group in &self.groups {
+                    let matcher = if group.shell { editor.shell() } else { "Edit" };
+                    let handlers: Vec<_> = group.handlers.iter().map(&mut entry).collect();
+                    groups.push(json!({"matcher": matcher, "hooks": handlers}));
+                }
+                let mut hooks = json!({});
+                if old && editor == Editor::Claude {
+                    groups.extend(self.old.iter().enumerate().map(|(index, handler)| {
+                        if index == 0 {
+                            handler.command().into()
+                        } else {
+                            entry(handler)
+                        }
+                    }));
+                } else if old && !self.old.is_empty() {
+                    let old = self.old.iter();
+                    hooks["pre_tool_use"] = old
+                        .map(|h| json!({"command": h.command(), "description": "old"}))
+                        .collect();
+                }
+                hooks[editor.event()] = groups.into();
+                hooks["Stop"] = json!([{"hooks": [{"type": "command", "command": "rch"}]}]);
+                hooks["AfterAll"] = json!([]);
+                json!({"zebra": self.policy, "hooks": hooks, "alpha": {"z": 1, "a": [null, 2.5]}})
+                    .to_string()
+            }
+
+            fn toml(&self, groups: bool) -> String {
+                let quoted = |text: &str| Value::from(text).to_string();
+                let mut text = format!(
+                    "# my settings, keep\nzebra = {} # keep this too\n\n[hooks]\n",
+                    json!(self.policy)
+                );
+                let old: Vec<_> = self.old.iter().map(|h| quoted(h.command())).collect();
+                match old.as_slice() {
+                    [] => {}
+                    [one] => text += &format!("pre_tool_use = {one}\n"),
+                    many => text += &format!("pre_tool_use = [{}]\n", many.join(", ")),
+                }
+                text += "[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"rch\" # keep\n";
+                let mut number = 1000;
+                for group in self.groups.iter().filter(|_| groups) {
+                    let matcher = if group.shell { "^Bash$" } else { "Edit" };
+                    text += &format!("\n[[hooks.PreToolUse]]\nmatcher = \"{matcher}\"\n");
+                    if group.handlers.is_empty() {
+                        text += "hooks = []\n";
+                    }
+                    for handler in &group.handlers {
+                        number += 1;
+                        let note = match handler {
+                            Handler::Peer(_) => "keep",
+                            Handler::Rch(..) => "RCH",
+                        };
+                        text += &format!(
+                            "[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = {} # {note} {number}\ntimeout = {number}\n",
+                            quoted(handler.command())
+                        );
+                    }
+                }
+                text + "\n[last]\nz = 1\na = 2 # keep the end\n"
+            }
+
+            /// Contents of the two files, or `None` for one that doesn't exist. Damage goes into the first.
+            fn render(&self, editor: Editor) -> Option<[Option<String>; 2]> {
+                let text = match editor {
+                    Editor::CodexToml => self.toml(true),
+                    Editor::CodexJson => self.json(editor, false),
+                    Editor::Claude | Editor::Gemini => self.json(editor, true),
+                };
+                let text = match (&self.file, editor) {
+                    (File::Valid, _) => Some(text),
+                    (File::Absent, _) => None,
+                    (File::Cut(index), _) => {
+                        let mut end = index.index(text.len());
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        let cut = text[..end].to_owned();
+                        // Unlike JSON, TOML can still be complete after a cut.
+                        if editor == Editor::CodexToml
+                            && toml::from_str::<toml::Table>(&cut).is_ok()
+                        {
+                            return None;
+                        }
+                        Some(cut)
+                    }
+                    (File::KeyTwice, Editor::CodexToml) => Some(format!("zebra = 0\n{text}")),
+                    (File::KeyTwice, _) => Some(format!("{{\"zebra\":0,{}", &text[1..])),
+                    (File::Shape(number), Editor::CodexToml) => {
+                        Some(toml::to_string(&editor.misshapen(*number)).unwrap())
+                    }
+                    (File::Shape(number), _) => Some(editor.misshapen(*number).to_string()),
+                };
+                let other = match editor {
+                    Editor::CodexJson if !matches!(self.file, File::Absent) => {
+                        Some(self.toml(false))
+                    }
+                    _ => None,
+                };
+                Some([text, other])
+            }
+
+            fn expected(&self, editor: Editor, install: bool) -> Expected {
+                if matches!(self.file, File::Cut(_) | File::KeyTwice | File::Shape(_)) {
+                    return Expected::Refused;
+                }
+                let grouped = self.groups.iter();
+                let grouped = grouped.flat_map(|g| g.handlers.iter().map(|h| (*h, Some(g.shell))));
+                let all = grouped.chain(self.old.iter().map(|h| (*h, None)));
+                let owned: Vec<_> = all
+                    .filter_map(|(handler, shell)| match handler {
+                        Handler::Rch(command, kind) => Some((command, kind, shell)),
+                        Handler::Peer(_) => None,
+                    })
+                    .collect();
+                let (command, kind, shell) = match owned.as_slice() {
+                    [] if install => return Expected::Changed(vec![LEAN]),
+                    [] => return Expected::Unchanged,
+                    [one] => *one,
+                    _ => return Expected::Refused,
+                };
+                match (install, kind, shell) {
+                    // RCH in a group for other tools: someone changed its scope.
+                    (_, _, Some(false)) | (false, Owned::Custom, _) => Expected::Refused,
+                    (false, ..) => Expected::Changed(vec![]),
+                    (true, Owned::Legacy, _) => Expected::Changed(vec![LEAN]),
+                    (true, _, Some(true)) => Expected::Unchanged,
+                    (true, Owned::Pinned, None) => Expected::Changed(vec![command]),
+                    (true, Owned::Custom, None) if editor == Editor::Claude => {
+                        Expected::Changed(vec![command])
+                    }
+                    (true, Owned::Custom, None) => Expected::Refused,
+                }
+            }
+        }
+
+        /// Every file in the directory except the backups, with its mode.
+        fn listing(dir: &Path) -> Vec<(String, u32, String)> {
+            let mut found: Vec<_> = dir
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| {
+                    #[cfg(unix)]
+                    let mode = std::os::unix::fs::MetadataExt::mode(&path.metadata().unwrap());
+                    #[cfg(not(unix))]
+                    let mode = 0;
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, mode & 0o777, std::fs::read_to_string(path).unwrap())
+                })
+                .filter(|(name, ..)| !name.contains(".bak."))
+                .collect();
+            found.sort();
+            found
+        }
+
+        /// Take the RCH handlers out of the hook lists that RCH edits, with every list this leaves empty. The rest is
+        /// text, so that a changed key order counts as a difference.
+        fn split(editor: Editor, dir: &Path) -> (String, Vec<Value>) {
+            fn take(handler: &Value, found: &mut Vec<Value>) -> bool {
+                let command = handler.as_str().or_else(|| handler["command"].as_str());
+                let ours = command.is_some_and(|command| {
+                    command == LEAN || OWNED.iter().any(|(owned, _)| *owned == command)
+                });
+                if ours {
+                    found.push(handler.clone());
+                }
+                ours
+            }
+            let mut found = Vec::new();
+            let mut rest = String::new();
+            for name in editor.files() {
+                let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
+                    continue;
+                };
+                let mut document = if name.ends_with(".toml") {
+                    serde_json::to_value(toml::from_str::<toml::Table>(&text).unwrap()).unwrap()
+                } else {
+                    serde_json::from_str(&text).unwrap()
+                };
+                let root = document.as_object_mut().unwrap();
+                if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+                    for list in [editor.event(), "pre_tool_use"] {
+                        let empty = match hooks.get_mut(list) {
+                            Some(Value::Array(entries)) => {
+                                entries.retain_mut(|entry| match entry.get_mut("hooks") {
+                                    Some(inner) => {
+                                        let inner = inner.as_array_mut().unwrap();
+                                        inner.retain(|handler| !take(handler, &mut found));
+                                        !inner.is_empty()
+                                    }
+                                    None => !take(entry, &mut found),
+                                });
+                                entries.is_empty()
+                            }
+                            Some(one) => take(one, &mut found),
+                            None => false,
+                        };
+                        if empty {
+                            hooks.shift_remove(list);
+                        }
+                    }
+                    if hooks.is_empty() {
+                        root.shift_remove("hooks");
+                    }
+                }
+                rest += &format!("{name}: {document}\n");
+            }
+            (rest, found)
+        }
+
+        fn check(settings: &Settings, editor: Editor) -> Result<(), TestCaseError> {
+            let Some(files) = settings.render(editor) else {
+                return Ok(());
+            };
+            for desired in [Some(LEAN), None] {
+                let directory = tempfile::tempdir().unwrap();
+                let dir = directory.path();
+                for (name, text) in editor.files().into_iter().zip(&files) {
+                    if let Some(text) = text {
+                        std::fs::write(dir.join(name), text).unwrap();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = std::fs::Permissions::from_mode(0o640);
+                            std::fs::set_permissions(dir.join(name), mode).unwrap();
+                        }
+                    }
+                }
+                let action = if desired.is_some() {
+                    "install"
+                } else {
+                    "removal"
+                };
+                let before = listing(dir);
+                let expected = settings.expected(editor, desired.is_some());
+                let preview = editor.edit(dir, desired, true);
+                prop_assert_eq!(&before, &listing(dir), "{:?}: the preview wrote", editor);
+                prop_assert_eq!(dir.read_dir().unwrap().count(), before.len());
+                let split_before = match expected {
+                    Expected::Changed(_) => Some(split(editor, dir)),
+                    _ => None,
+                };
+                let edited = editor.edit(dir, desired, false);
+                let after = listing(dir);
+                let commands = match expected {
+                    Expected::Refused | Expected::Unchanged => {
+                        let refused = matches!(expected, Expected::Refused);
+                        for result in [preview, edited] {
+                            match result {
+                                Err(_) if refused => {}
+                                Ok(IdempotentResult::Unchanged) if !refused => {}
+                                other => prop_assert!(
+                                    false,
+                                    "{editor:?} {action}: {other:?}, expected {expected:?}"
+                                ),
+                            }
+                        }
+                        prop_assert_eq!(&before, &after, "{:?} {} wrote", editor, action);
+                        prop_assert_eq!(dir.read_dir().unwrap().count(), before.len());
+                        continue;
+                    }
+                    Expected::Changed(commands) => commands,
+                };
+                prop_assert!(
+                    matches!(&preview, Ok(IdempotentResult::WouldChange(_))),
+                    "{editor:?} {action} preview: {preview:?}"
+                );
+                prop_assert!(
+                    matches!(&edited, Ok(IdempotentResult::Changed)),
+                    "{editor:?} {action}: {edited:?}"
+                );
+                #[cfg(unix)]
+                for (name, mode, _) in &after {
+                    let known = before.iter().any(|(old, ..)| old == name);
+                    prop_assert_eq!(*mode, if known { 0o640 } else { 0o600 }, "{}", name);
+                }
+                let changed = before.iter().filter(|file| !after.contains(file)).count();
+                prop_assert!(changed <= 1, "{editor:?} {action} changed both files");
+
+                let found = |found: &[Value]| -> Vec<String> {
+                    let command = |h: &Value| h.as_str().or(h["command"].as_str()).unwrap().into();
+                    found.iter().map(command).collect()
+                };
+                let (rest, owned_before) = split_before.unwrap();
+                let (rest_after, owned) = split(editor, dir);
+                if before.is_empty() {
+                    prop_assert!(rest_after.ends_with(": {}\n"), "{rest_after}");
+                } else {
+                    prop_assert_eq!(&rest, &rest_after, "{:?} {}", editor, action);
+                }
+                prop_assert_eq!(&found(&owned), &commands, "{:?} {}", editor, action);
+                if let ([was], [now]) = (owned_before.as_slice(), owned.as_slice())
+                    && was.get("timeout").is_some()
+                {
+                    let mut was = was.clone();
+                    was["command"] = now["command"].clone();
+                    prop_assert_eq!(&was, now, "{:?}: the hook lost a setting", editor);
+                }
+                for (.., text) in before.iter().filter(|(name, ..)| name.ends_with(".toml")) {
+                    for line in text.lines().filter(|line| line.contains("# ")) {
+                        let kept = after
+                            .iter()
+                            .any(|(.., text)| text.lines().any(|l| l == line));
+                        prop_assert!(
+                            kept || !line.contains("keep"),
+                            "{editor:?} {action} lost: {line}"
+                        );
+                    }
+                }
+
+                prop_assert_eq!(
+                    editor.edit(dir, desired, false).unwrap(),
+                    IdempotentResult::Unchanged
+                );
+                prop_assert_eq!(
+                    &after,
+                    &listing(dir),
+                    "{:?}: a repeated {} wrote",
+                    editor,
+                    action
+                );
+                // An installed hook can be removed and put back.
+                let custom = commands
+                    .iter()
+                    .any(|c| OWNED.contains(&(*c, Owned::Custom)));
+                if desired.is_some() && !custom {
+                    editor.edit(dir, None, false).unwrap();
+                    let (rest_removed, owned) = split(editor, dir);
+                    prop_assert_eq!(&rest_after, &rest_removed, "{:?}: after removal", editor);
+                    prop_assert_eq!(found(&owned), Vec::<String>::new());
+                    editor.edit(dir, desired, false).unwrap();
+                    let (rest_again, owned) = split(editor, dir);
+                    prop_assert_eq!(&rest_after, &rest_again, "{:?}: installed again", editor);
+                    prop_assert_eq!(found(&owned), vec![LEAN]);
+                }
+            }
+            Ok(())
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(48))]
+            #[test]
+            fn edits_touch_only_the_rch_hook(settings in settings()) {
+                for editor in EDITORS {
+                    check(&settings, editor)?;
+                }
+            }
+        }
+
+        #[test]
+        fn absent_and_misshapen_settings() {
+            let shapes = (0..5).map(File::Shape);
+            for file in std::iter::once(File::Absent).chain(shapes) {
+                let settings = Settings {
+                    groups: vec![],
+                    old: vec![],
+                    policy: vec![],
+                    file,
+                };
+                for editor in EDITORS {
+                    if let Err(error) = check(&settings, editor) {
+                        panic!("{settings:?} {editor:?}: {error}");
+                    }
+                }
             }
         }
     }
