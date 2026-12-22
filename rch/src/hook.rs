@@ -5772,8 +5772,9 @@ pub async fn run_exec(
         info!("role=dispatcher: offloadable build defaults to fail-closed + queue");
     }
 
-    let reporter =
-        HookReporter::new(config.output.visibility).with_cargo_json_stdout(cargo_json_stdout);
+    let reporter = HookReporter::new(config.output.visibility)
+        .with_cargo_json_stdout(cargo_json_stdout)
+        .with_program_stdout(!machine_output() && !requests_cargo_json(&command));
 
     // Build path topology policy from loaded config so that any normalization
     // warnings reference the configured roots rather than compiled-in defaults.
@@ -7805,10 +7806,32 @@ pub async fn run_exec(
     }
 }
 
+/// Whether the command asks Cargo for JSON records. They name files under the
+/// worker's paths, so an ordinary job keeps them off the caller's stdout.
+/// RCH_CARGO_JSON_STDOUT delivers them with the caller's paths.
+fn requests_cargo_json(command: &str) -> bool {
+    let words = shell_words::split(command).unwrap_or_default();
+    let mut names_format = false;
+    words.iter().take_while(|word| *word != "--").any(|word| {
+        let format = match word.strip_prefix("--message-format") {
+            Some("") => {
+                names_format = true;
+                return false;
+            }
+            Some(value) => value.strip_prefix('='),
+            None if names_format => Some(word.as_str()),
+            None => None,
+        };
+        names_format = false;
+        format.is_some_and(|format| format.split(',').any(|part| part.starts_with("json")))
+    })
+}
+
 #[derive(Clone, Copy)]
 struct HookReporter {
     visibility: OutputVisibility,
     cargo_json_stdout: bool,
+    program_stdout: bool,
 }
 
 impl HookReporter {
@@ -7816,11 +7839,19 @@ impl HookReporter {
         Self {
             visibility,
             cargo_json_stdout: false,
+            program_stdout: false,
         }
     }
 
     fn with_cargo_json_stdout(mut self, enabled: bool) -> Self {
         self.cargo_json_stdout = enabled;
+        self
+    }
+
+    /// Deliver the remote program's stdout on this process's stdout, as a
+    /// local run would. Otherwise it goes to stderr.
+    fn with_program_stdout(mut self, enabled: bool) -> Self {
+        self.program_stdout = enabled;
         self
     }
 
@@ -7834,6 +7865,26 @@ impl HookReporter {
     /// display it must never interrupt receipt capture or worker release.
     fn stream_stderr(chunk: &str) {
         let _ = io::stderr().lock().write_all(chunk.as_bytes());
+    }
+
+    /// Pass on the remote program's stdout. Returns false once the caller's
+    /// stdout takes no more. Like a display failure, that must never interrupt
+    /// receipt capture or worker release, so later output is dropped.
+    fn stream_stdout(chunk: &str) -> bool {
+        let mut stdout = io::stdout().lock();
+        let written = stdout
+            .write_all(chunk.as_bytes())
+            .and_then(|()| stdout.flush());
+        if let Err(error) = &written
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            // `| head` closes the pipe on purpose. A full disk is news.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "[RCH] cannot write the program's output to stdout: {error}; the rest of it is lost"
+            );
+        }
+        written.is_ok()
     }
 
     /// Critical diagnostics must bypass the progress visibility setting.
@@ -8011,7 +8062,7 @@ use remote_result::{
     RefusalDisposition, RefusalSource, RuntimeSignal, SourceSyncReport, SourceSyncRoot,
     compiler_retry_allowed, detect_cargo_workspace_inheritance_failure,
     detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
-    is_runtime_fault_signal, is_toolchain_failure, remote_failure_is_disk_full,
+    is_runtime_fault_signal, is_toolchain_failure, machine_output, remote_failure_is_disk_full,
     remote_failure_is_worker_fault, retryable_runtime_signal, set_machine_output, signal_name,
 };
 

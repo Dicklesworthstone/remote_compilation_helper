@@ -4689,10 +4689,26 @@ enum FallbackDaemonFixture {
         fail_collection: bool,
         reject_test_report: bool,
         full_stderr: bool,
+        stdout: MockStdout,
         /// Before that job, build 41 is offered `warm-worker` with a warm disk
         /// budget, and the next request finds that worker full.
         warm_offer_first: bool,
     },
+}
+
+/// What the mock job prints on stdout, and where the caller sends it.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum MockStdout {
+    /// `rch --json exec`: the receipt owns stdout.
+    Receipt(&'static str),
+    /// `rch exec`, read to the end.
+    Read(&'static str),
+    /// `rch exec` into a pipe whose reader is gone.
+    Closed(&'static str),
+    /// `rch exec` onto a full disk.
+    #[cfg(target_os = "linux")]
+    Full(&'static str),
 }
 
 #[cfg(unix)]
@@ -5326,9 +5342,32 @@ fn run_isolated_exec_with_socket(
         .env("RCH_NO_UPDATE_CHECK", "1")
         .env("RCH_RESTART_ADMISSION_WAIT_SECS", "0")
         .current_dir(&project)
-        .stdin(std::process::Stdio::null())
-        .args(["--json", "exec"])
-        .args(exec_args);
+        .stdin(std::process::Stdio::null());
+    if let FallbackDaemonFixture::MockCompletedJob { stdout, .. } = daemon_fixture {
+        let text = match stdout {
+            MockStdout::Receipt(text) => {
+                command.arg("--json");
+                text
+            }
+            MockStdout::Read(text) => text,
+            MockStdout::Closed(text) => {
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                command.stdout(writer);
+                text
+            }
+            #[cfg(target_os = "linux")]
+            MockStdout::Full(text) => {
+                let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+                command.stdout(full.unwrap());
+                text
+            }
+        };
+        command.env("RCH_MOCK_SSH_STDOUT", text);
+    } else {
+        command.arg("--json");
+    }
+    command.arg("exec").args(exec_args);
     if resolved_toolchain {
         command.env("RUSTUP_TOOLCHAIN", "stable");
     }
@@ -5713,6 +5752,7 @@ fn exec_preserves_numeric_status_without_a_second_admission() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                stdout: MockStdout::Receipt(""),
                 warm_offer_first: false,
             },
         );
@@ -5779,6 +5819,7 @@ fn exec_refused_warm_offer_queues_for_the_full_budget_on_any_worker() {
             fail_collection: false,
             reject_test_report: false,
             full_stderr: false,
+            stdout: MockStdout::Receipt(""),
             warm_offer_first: true,
         },
     );
@@ -5870,6 +5911,7 @@ fn exec_cargo_child_fault_is_reported_under_the_live_owner_before_release() {
             fail_collection: false,
             reject_test_report: false,
             full_stderr: false,
+            stdout: MockStdout::Receipt(""),
             warm_offer_first: false,
         },
     );
@@ -5933,6 +5975,7 @@ fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                stdout: MockStdout::Receipt(""),
                 warm_offer_first: false,
             },
         );
@@ -5983,6 +6026,7 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                stdout: MockStdout::Receipt(""),
                 warm_offer_first: false,
             },
         );
@@ -6048,6 +6092,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             fail_collection: false,
             reject_test_report: false,
             full_stderr: false,
+            stdout: MockStdout::Receipt(""),
             warm_offer_first: false,
         },
     );
@@ -6793,6 +6838,96 @@ fn exec_require_remote_flag_outranks_force_local_config() {
     assert_eq!(run.envelope()["outcome"], "refused", "{context}");
 }
 
+/// The hook rewrites `cargo test > report` and `cargo test | tail`. The shell
+/// must get the streams of the remote program as it would from a local one.
+#[cfg(unix)]
+#[test]
+fn exec_delivers_the_remote_programs_stdout_on_stdout() {
+    const REPORT: &str = "running 1 test\ntest adds ... ok\n\nno final newline";
+    let run = |stdout, args: &[&str]| {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            true,
+            true,
+            args,
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code: 0,
+                stderr: "   Compiling app v0.1.0\n",
+                fail_collection: false,
+                reject_test_report: false,
+                full_stderr: false,
+                stdout,
+                warm_offer_first: false,
+            },
+        );
+        let context = format!("{stdout:?} {args:?}: {}{}", run.stdout, run.stderr);
+        assert_eq!(run.status.code(), Some(0), "{context}");
+        assert!(run.stderr.contains("Compiling app"), "{context}");
+        assert!(!run.stdout.contains("Compiling app"), "{context}");
+        assert_eq!(run.job_leases.len(), 1, "{context}");
+        assert!(run.job_leases[0].terminal_acknowledged, "{context}");
+        run
+    };
+
+    let test = ["--", "cargo", "test"];
+    for args in [
+        &test[..],
+        &["--", "cargo", "bench"],
+        &["--job", "--", "gate-fixture"],
+    ] {
+        let run = run(MockStdout::Read(REPORT), args);
+        assert_eq!(run.stdout, REPORT, "{args:?}");
+        assert!(!run.stderr.contains("test adds"), "{}", run.stderr);
+    }
+
+    // rch's telemetry follows the program's last byte on the same stream.
+    for (raw, delivered) in [
+        ("42---RCH-TELEMETRY---\n{\"cpu\":1}\n", "42"),
+        ("42\n---RCH-TELEMETRY---\n{\"cpu\":1}\n", "42\n"),
+        ("---RCH-TELEMETRY---\n{\"cpu\":1}\n", ""),
+    ] {
+        let run = run(MockStdout::Read(raw), &test);
+        assert_eq!(run.stdout, delivered, "{raw:?}");
+        assert!(!run.stderr.contains("\"cpu\":1"), "{}", run.stderr);
+    }
+
+    // A machine caller reads one receipt from stdout and nothing else.
+    let receipt = run(MockStdout::Receipt(REPORT), &test);
+    assert_eq!(receipt.envelope()["outcome"], "completed");
+    assert_eq!(receipt.stdout.trim_end().lines().count(), 1);
+    assert!(receipt.stderr.contains("test adds"), "{}", receipt.stderr);
+
+    // Cargo's records name the worker's files. A program's own option does not
+    // ask Cargo for them.
+    const RECORD: &str = "{\"reason\":\"compiler-message\",\"manifest_path\":\"/worker/app\"}\n";
+    for args in [
+        &["--", "cargo", "check", "--message-format=json"][..],
+        &["--", "cargo", "check", "--message-format", "short,json"],
+    ] {
+        let run = run(MockStdout::Read(RECORD), args);
+        assert_eq!(run.stdout, "", "{args:?}");
+        assert!(run.stderr.contains("compiler-message"), "{}", run.stderr);
+    }
+    for args in [
+        &["--", "cargo", "check", "--message-format=short"][..],
+        &["--", "cargo", "test", "--", "--message-format=json"],
+    ] {
+        assert_eq!(run(MockStdout::Read(RECORD), args).stdout, RECORD);
+    }
+
+    // A reader that stops early does not disturb the job. A full disk is
+    // reported once.
+    let closed = run(MockStdout::Closed(REPORT), &test);
+    assert!(!closed.stderr.contains("cannot write"), "{}", closed.stderr);
+    #[cfg(target_os = "linux")]
+    {
+        let full = run(MockStdout::Full(REPORT), &test);
+        let reports = full.stderr.matches("cannot write the program's output");
+        assert_eq!(reports.count(), 1, "{}", full.stderr);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
@@ -6824,6 +6959,7 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
                 fail_collection: true,
                 reject_test_report: args == test,
                 full_stderr,
+                stdout: MockStdout::Receipt(""),
                 warm_offer_first: false,
             },
         );
@@ -6955,6 +7091,7 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                stdout: MockStdout::Receipt(""),
                 warm_offer_first: false,
             },
         );

@@ -617,12 +617,13 @@ impl MockSshClient {
     {
         let result = self.execute(command).await?;
 
-        // Stream the output line by line
-        for line in result.stdout.lines() {
-            on_stdout(&format!("{}\n", line));
+        // Stream the output line by line. Like the SSH reader, pass on an
+        // unterminated last line without adding a newline.
+        for line in result.stdout.split_inclusive('\n') {
+            on_stdout(line);
         }
-        for line in result.stderr.lines() {
-            on_stderr(&format!("{}\n", line));
+        for line in result.stderr.split_inclusive('\n') {
+            on_stderr(line);
         }
 
         Ok(result)

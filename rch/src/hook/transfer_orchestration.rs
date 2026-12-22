@@ -4102,6 +4102,8 @@ async fn execute_remote_compilation_inner(
     let cpu_failure_conflict = Rc::new(Cell::new(false));
     let disk_usage = Rc::new(RefCell::new(DiskUsageCapture::default()));
 
+    // Only kinds without a report of their own: the display draws over the
+    // terminal that a test or benchmark report is printed on.
     let use_compile_progress = progress_enabled
         && matches!(
             kind,
@@ -4110,7 +4112,6 @@ async fn execute_remote_compilation_inner(
                     | CompilationKind::CargoCheck
                     | CompilationKind::CargoClippy
                     | CompilationKind::CargoDoc
-                    | CompilationKind::CargoBench
             )
         );
     let ui_state = Rc::new(RefCell::new(CompileUiState::new(if use_compile_progress {
@@ -4149,7 +4150,6 @@ async fn execute_remote_compilation_inner(
         pipeline.uses_managed_cargo_cache(),
     );
 
-    // Stream stdout/stderr to our stderr so the agent sees the output
     let command_with_telemetry = wrap_command_with_telemetry(&isolated_command, &worker_config.id);
     let ui_state_stdout = Rc::clone(&ui_state);
     let ui_state_stderr = Rc::clone(&ui_state);
@@ -4170,6 +4170,8 @@ async fn execute_remote_compilation_inner(
         .map(BuildHeartbeatLoop::shared_state);
     let mut suppress_telemetry = false;
     let defer_cargo_stdout = reporter.cargo_json_stdout;
+    let program_stdout = reporter.program_stdout;
+    let mut stdout_open = true;
     let go_coverage_stderr = go_build_environment
         .as_ref()
         .and_then(|environment| environment.coverage_capture());
@@ -4205,10 +4207,21 @@ async fn execute_remote_compilation_inner(
             if suppress_telemetry {
                 return;
             }
-            if line.trim() == PIGGYBACK_MARKER {
-                suppress_telemetry = true;
-                return;
-            }
+            // The marker shares a line with the end of the program's output
+            // when that has no final newline.
+            let line = match line
+                .trim_end_matches(['\r', '\n'])
+                .strip_suffix(PIGGYBACK_MARKER)
+            {
+                Some(output) => {
+                    suppress_telemetry = true;
+                    if output.is_empty() {
+                        return;
+                    }
+                    output
+                }
+                None => line,
+            };
             if let Some(evidence) = &test_stdout {
                 evidence.borrow_mut().observe(kind, line);
             }
@@ -4231,17 +4244,18 @@ async fn execute_remote_compilation_inner(
             let mut state = ui_state_stdout.borrow_mut();
             if let Some(progress) = state.progress.as_mut() {
                 progress.update_from_line(line);
-                if !state.output_truncated {
-                    const MAX_OUTPUT_BYTES: usize = 256 * 1024;
-                    if state.output.len() + line.len() <= MAX_OUTPUT_BYTES {
-                        state.output.push_str(line);
-                    } else {
-                        state.output_truncated = true;
-                    }
-                }
-            } else {
-                // Write stdout lines to stderr (hook stdout is for protocol)
+            }
+            if program_stdout {
+                stdout_open = stdout_open && HookReporter::stream_stdout(line);
+            } else if state.progress.is_none() {
                 HookReporter::stream_stderr(line);
+            } else if !state.output_truncated {
+                const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+                if state.output.len() + line.len() <= MAX_OUTPUT_BYTES {
+                    state.output.push_str(line);
+                } else {
+                    state.output_truncated = true;
+                }
             }
         },
         move |line| {

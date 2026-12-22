@@ -76,6 +76,13 @@ running, so `rch daemon status || rch daemon start` works in a script. With
 reload: no daemon, or a reload it rejected such as an unparseable
 `workers.toml`.
 
+`rch exec` passes on the program's stdout and stderr as separate streams, so
+`cargo test > report.txt` and `cargo test | tail` give the same result on a
+worker as on the local machine. RCH's own messages go to stderr. The one
+exception is `--message-format=json`. Its records name files on the worker, so
+RCH prints them on stderr, unless you ask for
+[caller-visible Cargo JSON](../../README.md#named-cargo-json-for-installer-consumers).
+
 With `--json` or `--format toon`, `rch exec` writes an execution receipt to
 stdout. Local and remote commands stream their output to stderr. In the
 following terminal transcript, `hi` arrives on stderr and the JSON receipt
