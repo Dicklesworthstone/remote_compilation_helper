@@ -1906,6 +1906,8 @@ fn default_sources_map() -> ConfigSourceMap {
         "selection.disk_critical_ratio_cap_gb",
         "selection.weights.disk",
         "transfer.compression_level",
+        "transfer.ssh_control_persist_secs",
+        "transfer.ssh_server_alive_interval_secs",
         "transfer.retrieval_staging_dir",
         "transfer.retrieval_min_free_bytes",
         "transfer.max_transfer_time_ms",

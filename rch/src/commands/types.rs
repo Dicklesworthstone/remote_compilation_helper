@@ -409,6 +409,10 @@ pub struct ConfigCompilationSection {
 /// Transfer configuration section.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct ConfigTransferSection {
+    /// None selects automatic per-dispatch sharing. Zero disables sharing.
+    pub ssh_control_persist_secs: Option<u64>,
+    /// None selects the build default. Zero inherits OpenSSH configuration.
+    pub ssh_server_alive_interval_secs: Option<u64>,
     pub retrieval_staging_dir: Option<std::path::PathBuf>,
     pub retrieval_min_free_bytes: u64,
     pub compression_level: u32,
