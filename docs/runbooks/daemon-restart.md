@@ -413,6 +413,31 @@ and client leases. Changing the history path during an incident can strand
 outstanding reservations. Follow the supervisor procedure below, then confirm
 that `rch daemon admission status --json` reports open admission.
 
+### Daemon state after a reboot
+
+Without `--history-file`, four files sit beside the socket: `rch.history.jsonl`
+(finished builds), `rch.history.ownership.json` (builds this host still owns on
+workers), `rch.history.footprints.json` (measured disk growth) and
+`rch.history.live_checkouts.json`. `$XDG_RUNTIME_DIR` is usually a RAM disk, so
+a reboot removes them.
+
+For a socket in that directory or under `/run`, `rchd` copies them to
+`<state>/daemon/<socket path with - for />/`, for example
+`~/.local/state/rch/daemon/run-user-1000-rch.sock/`. `<state>` is
+`RCH_STATE_HOME`, else `$XDG_STATE_HOME/rch`, else `~/.local/state/rch`. A start
+puts back every file that is missing beside the socket and logs it. Builds that
+were running at the reboot keep their slots until recovery settles them.
+
+- Changed files are copied every 30 seconds, the footprints every 10 minutes,
+  and all of them when the daemon stops. A power loss can cost the changes
+  since the last copy.
+- Requests never wait for the copies. If the state directory cannot be written,
+  the daemon logs `Cannot copy daemon state to disk` once and keeps working.
+- The files beside the socket win whenever they exist. An older `rchd` ignores
+  the copies, so a downgrade needs no extra step while the host stays up.
+- To move a file aside on purpose, stop the daemon and move both the file and
+  its copy. Otherwise the next start restores it.
+
 ### Recover Through the Matching Supervisor
 
 Use this after repairing a durable ownership storage fault, or when the daemon

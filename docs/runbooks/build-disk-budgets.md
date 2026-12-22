@@ -94,6 +94,7 @@ the cap reduced it. A missing budget from an older daemon gives no estimate.
 History uses the largest unexpired measurement, preserving high-water samples
 within a bounded window of eight samples per key and a 30-day age limit. The
 footprint book is stored beside the history log as `history.footprints.json`.
+The default location also gets a [copy that survives a reboot](daemon-restart.md#daemon-state-after-a-reboot).
 A missing, expired, or unreadable book falls back to the conservative defaults.
 
 Cold history learns attributed growth. A verified retained target pool is

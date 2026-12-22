@@ -2728,7 +2728,14 @@ mod maintenance_integration {
                 .open(root.join("daemon.log"))
                 .unwrap();
             let path = format!("{}:/usr/bin:/bin", root.join("transport-bin").display());
-            let child = Fixture::daemon_command(root, socket, &path)
+            let mut command = Fixture::daemon_command(root, socket, &path);
+            // In the runtime directory the daemon chooses its own storage.
+            if !socket.starts_with(root.join("run")) {
+                command
+                    .arg("--history-file")
+                    .arg(root.join("history.jsonl"));
+            }
+            let child = command
                 // This supplies health/capacity only. No live remote worker is
                 // part of this test; worker settlement is injected below.
                 .env("RCH_MOCK_SSH", "1")
@@ -2737,8 +2744,6 @@ mod maintenance_integration {
                 .args(["--foreground", "--metrics-port", "0", "--no-hot-reload"])
                 .arg("--socket")
                 .arg(socket)
-                .arg("--history-file")
-                .arg(root.join("history.jsonl"))
                 .arg("--workers-config")
                 .arg(root.join("config/workers.toml"))
                 .stdout(log.try_clone().unwrap())
@@ -2775,6 +2780,10 @@ mod maintenance_integration {
         }
 
         fn fixture() -> (Fixture, WorkerConfig) {
+            fixture_at("rch.sock")
+        }
+
+        fn fixture_at(socket: &str) -> (Fixture, WorkerConfig) {
             // Automatic recovery resolves the CLI beside the actual daemon,
             // so a helper built in a separate target directory is insufficient.
             let sibling_cli = rchd_binary_path().with_file_name("rch");
@@ -2787,9 +2796,10 @@ mod maintenance_integration {
                 .prefix("rch-automatic-recovery-")
                 .tempdir_in("/tmp")
                 .unwrap();
-            let socket = root.path().join("rch.sock");
+            let socket = root.path().join(socket);
             for directory in [
                 "config",
+                "run",
                 "state/job-leases",
                 "transport-bin",
                 "project/build",
@@ -3123,6 +3133,68 @@ mod maintenance_integration {
                 );
                 assert_eq!(std::fs::read(protected_path).unwrap(), *bytes, "{case}");
             }
+        }
+
+        /// A reboot empties the runtime directory, where the daemon keeps its
+        /// state by default. The remote process of a running build may still
+        /// be there, so its slots must stay taken after the next start.
+        #[test]
+        fn builds_and_history_survive_a_reboot_that_empties_the_runtime_directory() {
+            let (mut fixture, _worker) = fixture_at("run/rch.sock");
+            let pid = std::process::id();
+            let finished = JobIdentity::new_local().local_wrapper_id;
+            let admitted = selection(&fixture, "finished-project", &finished, pid);
+            let finished_build = admitted.build_id.expect("first build is admitted");
+            release(&fixture, finished_build, &finished, 0);
+            let running = JobIdentity::new_local().local_wrapper_id;
+            let admitted = selection(&fixture, PROJECT, &running, pid);
+            let running_build = admitted.build_id.expect("second build is admitted");
+            assert_fenced(&fixture, 6);
+
+            // What systemd does before a reboot.
+            fixture.daemon.signal(Signal::SIGTERM);
+            let stopped = fixture.daemon.0.take().unwrap().wait().unwrap();
+            let log = || std::fs::read_to_string(fixture.root.path().join("daemon.log")).unwrap();
+            assert!(stopped.success(), "{stopped}\n{}", log());
+            let runtime = fixture.root.path().join("run");
+            let lost: Vec<_> = std::fs::read_dir(&runtime)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file())
+                .collect();
+            assert!(
+                lost.contains(&runtime.join("rch.history.ownership.json")),
+                "the daemon keeps its live state beside the socket: {lost:?}"
+            );
+            for path in lost {
+                std::fs::remove_file(path).unwrap();
+            }
+
+            fixture.daemon = spawn_mock_worker_daemon(fixture.root.path(), &fixture.socket);
+            fixture.wait_ready();
+            wait_mock_worker_ready(&fixture);
+            assert_eq!(
+                admission_snapshot(&fixture.socket).active_build_ids,
+                [running_build]
+            );
+            assert_fenced(&fixture, 6);
+            let build: Value = serde_json::from_str(
+                &send_request(
+                    &fixture.socket,
+                    &format!("GET /builds/{finished_build}?local_wrapper_id={finished}"),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(build["status"], "completed", "{build}");
+            assert_eq!(build["record"]["exit_code"], 0, "{build}");
+            // The build ends the ordinary way and gives its slots back.
+            release(&fixture, running_build, &running, 0);
+            assert!(
+                admission_snapshot(&fixture.socket)
+                    .active_build_ids
+                    .is_empty()
+            );
         }
 
         /// Real daemon, CLI, admission, durable history and kernel process
