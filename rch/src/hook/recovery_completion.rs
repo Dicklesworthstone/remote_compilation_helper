@@ -6,6 +6,7 @@ use super::{
     recovery_owner::RecoveryOwnership,
 };
 use crate::hook::artifact_patterns::kind_produces_transferable_artifacts;
+use crate::hook::cargo_output_contract::CargoOutputContract;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
@@ -133,10 +134,10 @@ pub(super) fn validate_successful_delivery(recipe: &RecoveryRecipe) -> Result<()
                 phase.complete
                     && phase.missing_result.is_none()
                     && (!captured_output
-                        || phase.cargo_outputs.as_ref().is_some_and(|contract| {
-                            !contract.required_files.is_empty()
-                                || !contract.required_directories.is_empty()
-                        })),
+                        || phase
+                            .cargo_outputs
+                            .as_ref()
+                            .is_some_and(CargoOutputContract::is_proven)),
                 "successful recovery has incomplete required delivery in {}; ownership retained",
                 phase.name
             );
@@ -349,7 +350,7 @@ pub(super) async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hook::{DurableJobLease, JobIdentity};
+    use crate::hook::{DurableJobLease, JobIdentity, cargo_output_contract::CargoOutputCapture};
     use rch_common::{TransferConfig, WorkerConfig, WorkerId};
     use std::sync::{Arc, Mutex};
 
@@ -697,7 +698,6 @@ mod tests {
     #[tokio::test]
     async fn exact_output_contracts_need_their_published_fingerprints() {
         use crate::hook::artifact_patterns::direct_compiler::NativeOutputContract;
-        use crate::hook::cargo_output_contract::{CargoOutputCapture, CargoOutputContract};
         for cargo in [false, true] {
             let (_directory, writer) = fixture(0);
             let mut recipe = load_recipe(&writer).unwrap();
@@ -797,7 +797,6 @@ mod tests {
 
     #[test]
     fn captured_bundle_completion_requires_published_descendants() {
-        use crate::hook::cargo_output_contract::{CargoOutputCapture, CargoOutputContract};
         let (_directory, writer) = fixture(0);
         let mut recipe = load_recipe(&writer).unwrap();
         recipe.kind = Some(rch_common::CompilationKind::CargoBuild);
@@ -827,6 +826,35 @@ mod tests {
             "published-content-fingerprint".into(),
         );
         validate_successful_delivery(&recipe).unwrap();
+    }
+
+    /// bd-3i4z8: Cargo keeps a requested rlib in its own cache, so a library
+    /// build may publish nothing. Only its complete receipt proves that.
+    #[test]
+    fn a_library_build_completes_without_published_files_only_when_proven() {
+        let (_directory, writer) = fixture(0);
+        let mut recipe = load_recipe(&writer).unwrap();
+        recipe.kind = Some(rch_common::CompilationKind::CargoBuild);
+        recipe.prepared = true;
+        recipe.execution_started = true;
+        recipe.exit_code = Some(0);
+        recipe.returned = Some(0);
+        recipe.cargo_output_capture =
+            CargoOutputCapture::for_command(recipe.kind, "cargo build --bin app");
+        let mut phase = output_phase(&recipe, false, true);
+        phase.output_gate = true;
+        phase.complete = true;
+        phase.published.clear();
+        phase.cargo_outputs = Some(CargoOutputContract::default());
+        recipe.phases = vec![phase];
+        assert!(validate_successful_delivery(&recipe).is_err());
+        recipe.phases[0].cargo_outputs = Some(CargoOutputContract {
+            only_private_libraries: true,
+            ..Default::default()
+        });
+        validate_successful_delivery(&recipe).unwrap();
+        recipe.phases[0].complete = false;
+        assert!(validate_successful_delivery(&recipe).is_err());
     }
 
     /// bd-l6y0x: a successful `cargo run` whose executable stayed on the

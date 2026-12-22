@@ -591,6 +591,7 @@ mod tests {
             cargo_outputs: Some(CargoOutputContract {
                 required_files: [PathBuf::from("debug/app")].into(),
                 required_directories: [bundle.clone()].into(),
+                ..Default::default()
             }),
             native_outputs: None,
             baseline: BTreeMap::new(),
