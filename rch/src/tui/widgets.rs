@@ -1218,6 +1218,12 @@ fn render_detail_modal(
                                 fmt_opt_ms(timing.pre_exec),
                             )));
                         }
+                        if let Some(confirm) = timing.confirm {
+                            lines.push(Line::from(format!(
+                                "After execution   Confirm {}ms",
+                                confirm.as_millis()
+                            )));
+                        }
                         lines.push(Line::from(format!(
                             "Timing: sync_up={}  exec={}  sync_down={}  total={}",
                             fmt_opt_ms(timing.sync_up),
@@ -3284,12 +3290,14 @@ mod tests {
         assert!(build_view.contains("1.0 MiB"), "{build_view}");
         assert!(!build_view.contains("Before pipeline"), "{build_view}");
         assert!(!build_view.contains("Before sync"), "{build_view}");
+        assert!(!build_view.contains("After execution"), "{build_view}");
 
         let detail = state.build_details.get_mut("b-77").unwrap();
         detail.timing = Some(
             serde_json::from_value(serde_json::json!({
                 "classify": 0, "select": 12, "pre_sync": 530, "sync_up": 100,
-                "pre_exec": 40, "exec": 1800, "sync_down": 30, "cleanup": null, "total": 2500
+                "pre_exec": 40, "exec": 1800, "confirm": 27, "sync_down": 30,
+                "cleanup": null, "total": 2500
             }))
             .unwrap(),
         );
@@ -3299,6 +3307,7 @@ mod tests {
             "Select 12ms",
             "Before sync 530ms",
             "Before exec 40ms",
+            "Confirm 27ms",
             "total=2500ms",
         ] {
             assert!(measured.contains(field), "{field}: {measured}");

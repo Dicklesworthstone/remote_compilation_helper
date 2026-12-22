@@ -4983,12 +4983,14 @@ impl FallbackGateRun {
         for phase in ["classify", "select", "sync_up", "exec", "sync_down"] {
             assert_eq!(timing[phase], release[phase], "{phase}: {output}");
         }
-        for phase in ["pre_sync", "pre_exec"] {
+        for phase in ["pre_sync", "pre_exec", "confirm"] {
             assert!(timing[phase].is_u64(), "{phase}: {output}");
             assert_eq!(timing[phase], release[phase], "{phase}: {output}");
         }
         assert!(
-            timing["pre_sync"].as_u64().unwrap() + timing["pre_exec"].as_u64().unwrap()
+            timing["pre_sync"].as_u64().unwrap()
+                + timing["pre_exec"].as_u64().unwrap()
+                + timing["confirm"].as_u64().unwrap()
                 <= output["pipeline_ms"].as_u64().unwrap(),
             "{output}"
         );

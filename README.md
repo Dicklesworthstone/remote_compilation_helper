@@ -1608,7 +1608,9 @@ in. The wrapper uses a monotonic clock. The following intervals overlap.
 | `pipeline_ms` | The final call to the remote pipeline, including preparation, execution and retrieval where applicable. This is the total in the timing record sent on ordinary worker release. |
 | `timing.pre_sync` | Milliseconds from pipeline entry to the start of source sync, including connection setup, dependency planning and worker preflight. |
 | `timing.pre_exec` | Milliseconds from the end of the source upload loop to command launch, including source verification and any dependency preparation. Omitted on `--sync-only`. |
-| `timing.sync_up`, `timing.exec`, `timing.sync_down` | The source transfer, worker command and artifact retrieval within that pipeline, in milliseconds. Declared job directories have separate collection records in `result_dirs`. |
+| `timing.exec` | Milliseconds spent executing the remote command, including draining output and waiting for the SSH process to exit. |
+| `timing.confirm` | Milliseconds spent confirming completion, source ownership and supervisor status after the transport exits. Includes receipt retries. Ends before telemetry and artifact retrieval. Omitted on `--sync-only`. |
+| `timing.sync_up`, `timing.sync_down` | The source transfer and artifact retrieval within that pipeline, in milliseconds. Declared job directories have separate collection records in `result_dirs`. |
 | `timing.cleanup` | Bookkeeping immediately after the pipeline returns, including release handling and recording the observed exit. Check `admission.terminal_acknowledged` separately for confirmation. |
 
 `remote_attempts` counts entries into the pipeline, including a return to
@@ -1618,8 +1620,9 @@ final pipeline of 2,000 ms, the remaining 8,000 ms include the earlier
 attempt and work outside both pipelines. Calling all of that time queueing
 would send you looking in the wrong place.
 
-For ordinary remote commands, daemon history receives the same `pre_sync`
-and `pre_exec` measurements as the receipt. Older records omit them.
+For ordinary remote commands, daemon history receives the same `pre_sync`,
+`pre_exec` and `confirm` measurements as the receipt. Older records omit
+measurements that were unavailable.
 In `rch dashboard`, select a build in the history panel and press Enter
 to see these measurements alongside transfer and execution times.
 The `classify` and `select` measurements precede the pipeline, so neither counts
