@@ -355,11 +355,11 @@ rch workers enable worker1
 ### Cleaning Worker Cache
 
 ```bash
-# Clean old project caches
-rch worker clean worker1 --max-age-hours=24
+# Preview which idle build folders and caches would go
+rch gc --workers worker1
 
-# Clean all workers
-rch worker clean --all --max-age-hours=168
+# Remove what the preview lists
+rch gc --workers worker1 --apply
 ```
 
 ### Removing a Worker
@@ -476,8 +476,8 @@ rch workers compare worker1 worker2
 # Check status
 rch status --workers
 
-# If circuit is open
-rch worker reset worker1
+# If its circuit is open and the cause is fixed (this also ends a disable or a drain)
+rch workers enable worker1
 
 # If degraded, check latency
 rch workers probe worker1 --verbose
@@ -500,8 +500,8 @@ ssh -i ~/.ssh/rch_key user@worker "echo OK"
 # Check worker disk
 ssh worker "df -h"
 
-# Clean cache
-rch worker clean worker1 --max-age-hours=1
+# Preview what could be freed; add --apply to remove it
+rch gc --workers worker1
 ```
 
 See [Worker Recovery Runbook](../runbooks/worker-recovery.md) for detailed troubleshooting.

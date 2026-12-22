@@ -29,9 +29,9 @@ use crate::ui::theme::{StatusIndicator, Theme};
 use tracing::debug;
 
 use super::helpers::{
-    classify_ssh_error, configured_socket_path, format_ssh_report, indent_lines,
-    major_version_mismatch, runtime_label, rust_version_mismatch, send_daemon_command,
-    ssh_error_code, urlencoding_encode,
+    classify_ssh_error, configured_socket_path, confirm_or_explain_non_interactive,
+    format_ssh_report, indent_lines, major_version_mismatch, runtime_label, rust_version_mismatch,
+    send_daemon_command, ssh_error_code, urlencoding_encode,
 };
 use super::helpers::{config_dir, load_workers_from_config};
 #[cfg(any(unix, test))]
@@ -2481,30 +2481,6 @@ pub async fn workers_compare(worker_ids: &[String], ctx: &OutputContext) -> Resu
     }
 
     Ok(())
-}
-
-/// Confirm a destructive operator action, failing *legibly* when stdin is not a
-/// terminal.
-///
-/// `dialoguer::Confirm::interact()` surfaces a bare `IO error: not a terminal`
-/// when the command runs from an agent, CI job, or script — a cryptic failure for
-/// an operation whose entire remedy is one flag, and exactly the kind of
-/// illegible refusal that forces callers into folklore (same contract as the
-/// fail-closed exec refusals in rch#31/#35). Detect the non-interactive case up
-/// front and name the flag that fixes it.
-fn confirm_or_explain_non_interactive(prompt: &str) -> Result<bool> {
-    use std::io::IsTerminal;
-
-    if !std::io::stdin().is_terminal() {
-        anyhow::bail!(
-            "'{prompt}' needs an interactive confirmation but stdin is not a terminal; \
-             re-run with -y/--yes to confirm non-interactively (or --json for machine output)"
-        );
-    }
-    Ok(dialoguer::Confirm::new()
-        .with_prompt(prompt)
-        .default(false)
-        .interact()?)
 }
 
 /// Drain a worker (requires daemon).

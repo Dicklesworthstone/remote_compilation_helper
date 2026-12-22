@@ -139,7 +139,7 @@ impl ProofHandoff {
             failure_class: refusal_class(refusal.reason),
             reason_code: refusal.incident_reason,
             next_action,
-            replay_command: format!("rch exec --proof -- {command}"),
+            replay_command: format!("rch exec --require-remote -- {command}"),
             detail: refusal.detail.clone(),
         }
     }
@@ -150,7 +150,7 @@ impl ProofHandoff {
     pub fn for_queued(intent_id: impl Into<String>, command: &str) -> Self {
         let intent_id = intent_id.into();
         Self {
-            replay_command: format!("rch exec --proof -- {command}"),
+            replay_command: format!("rch exec --require-remote -- {command}"),
             detail: format!("proof queued; reattach with intent {intent_id}"),
             proof_intent_id: intent_id,
             failure_class: ProofFailureClass::AdmissionDenial,
@@ -190,7 +190,10 @@ mod tests {
         assert_eq!(handoff.failure_class, ProofFailureClass::AdmissionDenial);
         assert_eq!(handoff.reason_code, IncidentReasonCode::ProofRefusal);
         assert_eq!(handoff.next_action, NextAction::QueueProof);
-        assert_eq!(handoff.replay_command, "rch exec --proof -- cargo build");
+        assert_eq!(
+            handoff.replay_command,
+            "rch exec --require-remote -- cargo build"
+        );
         assert_eq!(handoff.proof_intent_id, "intent-1");
     }
 

@@ -18,14 +18,15 @@ use std::time::Duration;
 use tokio::process::Command;
 
 use super::helpers::configured_socket_path;
-use super::types::{
-    DaemonActionResponse, DaemonLogsResponse, DaemonReloadResponse, DaemonStatusResponse,
-};
-use super::{config_dir, send_daemon_command};
+use super::send_daemon_command;
+use super::types::{DaemonActionResponse, DaemonReloadResponse, DaemonStatusResponse};
 
 #[cfg(target_os = "linux")]
 mod force_stop;
 pub(super) mod handoff;
+mod logs;
+pub use logs::daemon_logs;
+pub(crate) use logs::running_daemon_log;
 
 #[derive(Debug, Deserialize)]
 struct ReloadApiResponse {
@@ -1977,8 +1978,6 @@ async fn daemon_maintenance(
     restarting: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
     let command_name = if restarting {
@@ -1992,10 +1991,7 @@ async fn daemon_maintenance(
         && !opts.yes
         && !ctx.is_json()
         && socket_path.exists()
-        && !Confirm::new()
-            .with_prompt("Stop even if builds are in flight?")
-            .default(false)
-            .interact()?
+        && !super::confirm_or_explain_non_interactive("Stop even if builds are in flight?")?
     {
         println!("{} Aborted.", StatusIndicator::Info.display(ctx.theme()));
         return Ok(());
@@ -2339,137 +2335,6 @@ pub async fn daemon_reload(ctx: &OutputContext) -> Result<()> {
             }
             return Err(crate::doctor::DoctorExit(1).into());
         }
-    }
-
-    Ok(())
-}
-
-/// Show daemon logs.
-pub fn daemon_logs(lines: usize, ctx: &OutputContext) -> Result<()> {
-    let style = ctx.theme();
-
-    // Try common log file locations first
-    let log_paths = vec![
-        PathBuf::from("/tmp/rchd.log"),
-        config_dir()
-            .map(|d| d.join("daemon.log"))
-            .unwrap_or_default(),
-        config_dir()
-            .map(|d| d.join("logs").join("daemon.log"))
-            .unwrap_or_default(),
-        dirs::cache_dir()
-            .map(|d| d.join("rch").join("daemon.log"))
-            .unwrap_or_default(),
-    ];
-
-    for path in &log_paths {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)?;
-            let all_lines: Vec<&str> = content.lines().collect();
-            let start = all_lines.len().saturating_sub(lines);
-            let log_lines: Vec<String> = all_lines[start..].iter().map(|s| s.to_string()).collect();
-
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some(path.display().to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log file"),
-                    style.muted(":"),
-                    style.value(&path.display().to_string())
-                );
-
-                for line in &all_lines[start..] {
-                    println!("{}", line);
-                }
-            }
-
-            return Ok(());
-        }
-    }
-
-    // No log files found - try journald (for systemd service)
-    if let Ok(output) = std::process::Command::new("journalctl")
-        .args([
-            "--user",
-            "-u",
-            "rchd",
-            "-n",
-            &lines.to_string(),
-            "--no-pager",
-        ])
-        .output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let log_lines: Vec<String> = stdout.lines().map(|s| s.to_string()).collect();
-
-        // Check if we got actual log output (not just "No entries")
-        if !log_lines.is_empty()
-            && !stdout.contains("-- No entries --")
-            && !stdout.contains("No journal files were found")
-        {
-            if ctx.is_json() {
-                let _ = ctx.json(&ApiResponse::ok(
-                    "daemon logs",
-                    DaemonLogsResponse {
-                        log_file: Some("journalctl --user -u rchd".to_string()),
-                        lines: log_lines,
-                        found: true,
-                    },
-                ));
-            } else {
-                println!(
-                    "{} {} {}\n",
-                    style.key("Log source"),
-                    style.muted(":"),
-                    style.value("journalctl --user -u rchd")
-                );
-
-                for line in &log_lines {
-                    println!("{}", line);
-                }
-            }
-
-            return Ok(());
-        }
-    }
-
-    // No logs found anywhere
-    if ctx.is_json() {
-        let _ = ctx.json(&ApiResponse::ok(
-            "daemon logs",
-            DaemonLogsResponse {
-                log_file: None,
-                lines: vec![],
-                found: false,
-            },
-        ));
-    } else {
-        println!(
-            "{} No log file found.",
-            StatusIndicator::Warning.display(style)
-        );
-        println!("\n{}", style.key("Checked locations:"));
-        for path in &log_paths {
-            if !path.as_os_str().is_empty() {
-                println!("  {}", style.muted(&format!("• {}", path.display())));
-            }
-        }
-        println!("  {}", style.muted("• journalctl --user -u rchd"));
-        println!();
-        println!(
-            "{} If running via systemd, use: {}",
-            StatusIndicator::Info.display(style),
-            style.highlight("journalctl --user -u rchd -f")
-        );
     }
 
     Ok(())

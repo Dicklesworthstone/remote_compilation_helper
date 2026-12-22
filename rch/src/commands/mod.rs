@@ -101,10 +101,10 @@ pub use init::init_wizard;
 pub use types::*;
 
 // Re-export config helpers from helpers module (single source of truth)
-pub(crate) use helpers::load_setup_workers;
 #[cfg(test)]
 pub(crate) use helpers::{TestConfigDirGuard, set_test_config_dir_override};
 pub use helpers::{config_dir, load_workers_from_config};
+pub(crate) use helpers::{confirm_or_explain_non_interactive, load_setup_workers};
 
 // Re-export commonly used helpers
 #[cfg(not(unix))]
@@ -937,6 +937,7 @@ mod tests {
             tiers: Vec::new(),
             command: "cargo build".to_string(),
             normalized_command: "cargo build".to_string(),
+            hook_runs: None,
             decision: DiagnoseDecision {
                 would_intercept: true,
                 reason: "meets confidence threshold".to_string(),
@@ -1434,6 +1435,7 @@ mod tests {
             command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture".to_string(),
             normalized_command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture"
                 .to_string(),
+            hook_runs: None,
             decision: DiagnoseDecision {
                 would_intercept: true,
                 reason: "Compilation command with confidence 0.95 >= threshold 0.85".to_string(),

@@ -530,7 +530,7 @@ describe("catalog: what the fail-open chapter's explorer claims", () => {
     }
     // A reliability code's description is its one step: the card says it once.
     const r101 = EC.card(EC.lookup("RCH-R101").explanation!, docs);
-    expect(text(r101).split("rch worker disk-cleanup").length).toBe(2);
+    expect(text(r101).split("rch gc --workers").length).toBe(2);
     expect(text(r101)).toContain("requires_restartfalse");
   });
   test("the terminal prints exactly what rch error explain prints, and the JSON is its --json envelope", () => {
