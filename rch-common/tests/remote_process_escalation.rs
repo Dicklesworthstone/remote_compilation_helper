@@ -283,15 +283,65 @@ fn subshells_observe_their_own_procfs_namespace() {
     run_case(SUBSHELL_OBSERVATION);
 }
 
+#[test]
+fn watchdog_reuses_only_the_platform_across_polls() {
+    run_case(
+        r#"
+test_probes=$1/platform-probes
+uname() {
+    printf x >> "$test_probes"
+    command uname "$@"
+}
+rch_pgid=$$
+rch_read_leader || exit 1
+rch_start=$rch_observed_start
+rch_boot=$rch_observed_boot
+(
+    for tick in 1 2 3; do
+        rch_scope_launch_process "$rch_pgid" || exit 2
+        [ "$rch_launch_birth" = "$rch_start" ] || exit 3
+        rch_scope_launch_clock || exit 4
+        rch_remote_leader_state || exit 5
+    done
+    # A cached platform cannot stand in for fresh namespace or birth proof.
+    rch_start=0
+    rch_remote_leader_state
+    [ "$?" = 1 ] || exit 6
+    read() { rch_status_line="NSpid: $$ 1"; }
+    rch_remote_leader_state
+    [ "$?" = 2 ] || exit 7
+) || exit $?
+[ "$(cat "$test_probes")" = x ] || exit 8
+"#,
+    );
+}
+
+#[test]
+fn platform_probe_rejects_inherited_failed_and_unknown_results() {
+    run_case(
+        r#"
+export rch_launch_platform=Darwin
+. "$1/protocol.sh"
+uname() { printf Linux; return 1; }
+rch_check_procfs_namespace && exit 1
+rch_scope_launch_clock && exit 2
+uname() { printf Unknown; }
+rch_scope_launch_process "$$"
+[ "$?" = 2 ] || exit 3
+uname() { command uname "$@"; }
+rch_check_procfs_namespace || exit 4
+[ "$rch_self_pid" = "$$" ] || exit 5
+"#,
+    );
+}
+
 const PROCESS_STATES: &str = r#"
 rch_test_dir=$1
 rch_pgid=300
 rch_check_procfs_namespace() { return 0; }
 cat() {
     case "$1" in
-        /proc/sys/kernel/random/boot_id)
-            printf '01234567-89ab-cdef-0123-456789abcdef\n';;
-        /proc/*)
+        /proc/*/stat)
             printf '301 (worker (test)) %s 1 300' "$test_state"
             field=0
             while [ "$field" -lt 16 ]; do printf ' 0'; field=$((field + 1)); done
