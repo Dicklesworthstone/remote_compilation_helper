@@ -3208,8 +3208,9 @@ mod bounded_ipc_tests {
             run(&[Some(true), Some(true), None, None, Some(false)], 60_000).await,
             (RestartAdmissionWait::Open, 5, 4)
         );
-        // Never reopens: bounded.
-        let (outcome, probes, _) = run(&[], 20).await;
+        // Never reopens: bounded. A busy host can stall longer than 20 ms
+        // between two of these polls.
+        let (outcome, probes, _) = run(&[], 500).await;
         assert_eq!(outcome, RestartAdmissionWait::StillClosed);
         assert!(probes >= 2, "{probes}");
         // A zero bound keeps the old fail-fast behaviour.
