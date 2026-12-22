@@ -411,6 +411,33 @@ fn complete_corruption_and_out_of_order_frames_are_not_torn_tail() {
     }
 }
 
+/// Models a reboot, which can give an unchanged filesystem another number.
+#[test]
+fn a_renumbered_filesystem_keeps_its_journal() {
+    let fixture = Fixture::new();
+    let published = BTreeMap::from([(PathBuf::from("out/app"), hash("app"))]);
+    let reference =
+        JournalRef::create(&fixture.directory, &fixture.binding, &published, None).unwrap();
+    for (directory, device, inode, accepted) in [
+        (1, 1, 0, true),
+        (1, 0, 0, false),
+        (0, 1, 0, false),
+        (1, 1, 1, false),
+    ] {
+        let mut recorded = reference.clone();
+        recorded.cursor = None;
+        recorded.directory_device += directory;
+        recorded.device += device;
+        recorded.inode += inode;
+        let replayed = recorded.replay(&fixture.directory, &fixture.binding);
+        assert_eq!(
+            replayed.ok().map(|replay| replay.published),
+            accepted.then(|| published.clone()),
+            "{directory} {device} {inode}"
+        );
+    }
+}
+
 #[test]
 fn identity_guards_refuse_symlinks_hardlinks_replacements_and_unsafe_permissions() {
     for mutation in ["symlink", "hardlink", "replace", "permissions"] {

@@ -194,13 +194,21 @@ fn encode(checkpoint: &Checkpoint, event: Event) -> Result<(Vec<u8>, Checkpoint)
     Ok((bytes, next))
 }
 
+/// Whether two live device numbers fit the two that were recorded. macOS
+/// numbers its volumes anew at every boot, and Linux does the same for btrfs
+/// and other anonymous devices, so a changed number alone proves nothing. Two
+/// objects that shared a filesystem must still share one. Callers compare
+/// inodes, owners, names and private contents as well.
+pub(super) fn devices_match(recorded: [u64; 2], live: [u64; 2]) -> bool {
+    recorded == live || (recorded[0] == recorded[1] && live[0] == live[1])
+}
+
 impl JournalRef {
     fn validate_directory(&self, directory: &File) -> Result<()> {
         let metadata = directory.metadata()?;
         ensure!(
             self.version == 1
                 && metadata.is_dir()
-                && metadata.dev() == self.directory_device
                 && metadata.ino() == self.directory_inode
                 && metadata.uid() == self.owner
                 && self.owner == rustix::process::geteuid().as_raw()
@@ -228,7 +236,6 @@ impl JournalRef {
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
-                && metadata.dev() == self.device
                 && metadata.ino() == self.inode
                 && metadata.uid() == self.owner
                 && metadata.nlink() == 1
@@ -256,6 +263,13 @@ impl JournalRef {
             flags,
             Mode::empty(),
         )?);
+        ensure!(
+            devices_match(
+                [self.directory_device, self.device],
+                [directory.metadata()?.dev(), file.metadata()?.dev()]
+            ),
+            "publication journal and its directory changed filesystems"
+        );
         self.verify_file(&file)?;
         Ok(file)
     }

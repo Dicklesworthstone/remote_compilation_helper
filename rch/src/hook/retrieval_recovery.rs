@@ -505,14 +505,16 @@ impl HeldRetrievalStage {
                 && named_base.is_dir()
                 && stage.is_dir()
                 && named_stage.is_dir()
-                && base.dev() == self.evidence.base_device
                 && base.ino() == self.evidence.base_inode
-                && named_base.dev() == self.evidence.base_device
+                && named_base.dev() == base.dev()
                 && named_base.ino() == self.evidence.base_inode
-                && stage.dev() == self.evidence.stage_device
                 && stage.ino() == self.evidence.stage_inode
-                && named_stage.dev() == self.evidence.stage_device
+                && named_stage.dev() == stage.dev()
                 && named_stage.ino() == self.evidence.stage_inode
+                && publication_journal::devices_match(
+                    [self.evidence.base_device, self.evidence.stage_device],
+                    [base.dev(), stage.dev()],
+                )
                 && base.uid() == uid
                 && named_base.uid() == uid
                 && stage.uid() == uid
@@ -18042,6 +18044,51 @@ func TestValue(t *testing.T) {{
         assert!(!stage.exists());
         assert!(stages.join(STAGING_OWNERSHIP_MARKER).is_file());
         assert!(directory.join("substituted-stage-link").is_symlink());
+    }
+
+    /// Models a reboot between the build and its recovery: the same folders,
+    /// on a filesystem that has another device number now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn retired_staging_cleanup_survives_a_renumbered_filesystem() {
+        let _guard = test_guard!();
+        for (fields, accepted) in [
+            (&["base_device", "stage_device"][..], true),
+            (&["stage_device"][..], false),
+        ] {
+            let (_directory, session) = retired_staging_crash_fixture().await;
+            let writer = session.writer.clone();
+            let stage = session.stage(0);
+            {
+                let mut lease = writer.lease.lock().unwrap();
+                let recipe = lease.recovery.as_mut().unwrap();
+                for field in fields {
+                    let device = &mut recipe["staging_ownership"][*field];
+                    *device = (device.as_u64().unwrap() + 1).into();
+                }
+            }
+            writer.persist().unwrap();
+            let outcome = Box::pin(recover_job_with_daemon(&writer, async |_: &str| {
+                let response = serde_json::json!({
+                    "status": "completed", "local_wrapper_id": writer.wrapper_id(),
+                    "record": {"id": 41, "worker_id": "source-recovery", "exit_code": 0}
+                });
+                Ok(format!("HTTP/1.1 200 OK\r\n\r\n{response}"))
+            }))
+            .await;
+            if accepted {
+                assert_eq!(outcome.unwrap(), 0);
+                assert!(!stage.exists());
+            } else {
+                let error = format!("{:#}", outcome.unwrap_err());
+                assert!(
+                    error.contains("retired retrieval stage is not its original directory"),
+                    "{error}"
+                );
+                assert!(stage.join("collector-source.c").is_file());
+            }
+            assert_eq!(writer.snapshot().terminal_acknowledged, accepted);
+        }
     }
 
     #[cfg(unix)]
