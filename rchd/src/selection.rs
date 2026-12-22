@@ -758,8 +758,11 @@ impl WorkerSelector {
         let cold = request
             .command
             .as_deref()
-            .and_then(crate::headroom::cold_build_footprint_gib);
-        if cold.is_none() && request.disk_headroom_gib == 0 && !request.job_mode {
+            .and_then(crate::headroom::cold_build_footprint_gib)
+            .or(request
+                .job_mode
+                .then_some(crate::headroom::JOB_COLD_FOOTPRINT_GIB));
+        if cold.is_none() && request.disk_headroom_gib == 0 {
             return None;
         }
         let estimate = request
@@ -770,8 +773,7 @@ impl WorkerSelector {
                     .as_ref()?
                     .learned_footprint_gib(&request.project, command)
             })
-            .or(cold)
-            .or_else(|| request.job_mode.then_some(16.0));
+            .or(cold);
         let growth_gib = estimate
             .map(rch_common::BuildDiskBudget::growth_budget_gib)
             .unwrap_or(0)

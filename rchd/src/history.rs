@@ -6,10 +6,9 @@ use crate::disk_pressure::{
     DiskHeadroomAdmission, DiskHeadroomAvailability, DiskHeadroomRejection,
 };
 use crate::headroom::{
-    FootprintBook, cold_build_footprint_gib, family_footprint_key, footprint_key,
-    footprint_project, legacy_footprint_key, legacy_scoped_family_footprint_keys,
-    package_family_footprint_key, unclassified_footprint_command, unscoped_family_footprint_key,
-    warm_footprint_key,
+    FootprintBook, cold_job_footprint_gib, family_footprint_key, footprint_key, footprint_project,
+    legacy_footprint_key, legacy_scoped_family_footprint_keys, package_family_footprint_key,
+    unclassified_footprint_command, unscoped_family_footprint_key, warm_footprint_key,
 };
 use crate::workers::{WorkerEndpointIdentity, WorkerEndpointSnapshot};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -1478,13 +1477,11 @@ impl BuildHistory {
         command: &str,
         now: i64,
     ) -> Option<f64> {
-        let cold = cold_build_footprint_gib(command).unwrap_or(16.0);
+        let cold = cold_job_footprint_gib(command);
         let exact_key = footprint_key(project_id, command);
         let exact = book.admission_estimate_gib(&exact_key, now, cold);
-        if exact.is_some()
-            && unclassified_footprint_command(command)
-            && !book.high_water_budget_stopped(&exact_key, now)
-        {
+        let exact_stopped = book.high_water_budget_stopped(&exact_key, now);
+        if exact.is_some() && !exact_stopped && unclassified_footprint_command(command) {
             // An unclassified job's family, like the legacy per-kind book,
             // pools every unclassified job of the project, so its high-water
             // is the largest of them, not this one. The job's own samples fund
@@ -1499,20 +1496,16 @@ impl BuildHistory {
         // raised to its family's, until a larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
-        // A narrow Cargo command whose `-p` set has its own evidence is funded
-        // from that package family, not from every package the project tested
-        // (bd-e4yxe). The project-wide narrow family still funds a package set
-        // with no samples yet, and any command whose own or package high-water
-        // is a budget stop, so one stopped run escapes to the broad bound.
-        let package_family = package_family_footprint_key(project_id, command)
-            .filter(|key| {
-                !book.high_water_budget_stopped(&exact_key, now)
-                    && !book.high_water_budget_stopped(key, now)
-            })
-            .and_then(|key| book.estimate_gib(&key, now));
+        // A smaller successful build cannot tell us how much the stopped
+        // run would have needed. Both exact shortcuts must respect the stop.
         let estimate = exact
-            .filter(|_| book.has_complete_observation(&exact_key, now))
+            .filter(|_| !exact_stopped && book.has_complete_observation(&exact_key, now))
             .or_else(|| {
+                // Narrow Cargo requests use their own package set (bd-e4yxe)
+                // unless it is unmeasured or either high-water is a stop.
+                let package_family = package_family_footprint_key(project_id, command)
+                    .filter(|key| !exact_stopped && !book.high_water_budget_stopped(key, now))
+                    .and_then(|key| book.estimate_gib(&key, now));
                 let mut family = package_family.or_else(|| book.estimate_gib(&family_key, now));
                 if rch_common::BuildDiskBudget::has_wide_scope(command) {
                     for key in std::iter::once(unscoped_family_footprint_key(project_id, command))
@@ -1543,7 +1536,9 @@ impl BuildHistory {
     /// Inspect learned evidence without touching active reservations or worker
     /// ownership. Command estimates use the same production admission policy.
     pub fn footprint_snapshot(&self, project: &str, command: Option<&str>) -> FootprintSnapshot {
-        let cold_prior_gib = command.and_then(cold_build_footprint_gib);
+        // An unclassified command can still be dispatched as an explicit
+        // job. Only a project-wide listing should omit the command prior.
+        let cold_prior_gib = command.map(cold_job_footprint_gib);
         let (observed_unix, records, learned_gib) = {
             let book = self
                 .footprints
@@ -4721,10 +4716,9 @@ fn active_disk_reservation_gib(state: &ActiveBuildState) -> u64 {
     }
     // A job restored from an older daemon still consumes capacity. Missing
     // historical budgets must not make live output free to the new scheduler.
-    let cold = rch_common::BuildDiskBudget::cold_growth_gib(&state.command).unwrap_or(16);
-    u64::from(rch_common::BuildDiskBudget::growth_budget_gib(f64::from(
-        cold,
-    )))
+    u64::from(rch_common::BuildDiskBudget::growth_budget_gib(
+        cold_job_footprint_gib(&state.command),
+    ))
 }
 
 impl ActiveBuildState {
@@ -4744,7 +4738,9 @@ impl Default for BuildHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::headroom::cold_footprint_observation as cold_test_observation;
+    use crate::headroom::{
+        cold_build_footprint_gib, cold_footprint_observation as cold_test_observation,
+    };
     use rch_common::{WorkerId, test_guard};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -5904,6 +5900,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn footprint_snapshot_prices_an_unseen_script_only_as_an_explicit_job() {
+        let history = Arc::new(BuildHistory::new(10));
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let script = "bash scripts/budget-example.sh";
+        let mut request = warm_test_request("engine", script);
+        assert!(selector.build_disk_budget(&request).is_none());
+        request.job_mode = true;
+        let budget = selector.build_disk_budget(&request).unwrap();
+        assert_eq!(
+            budget.max_growth_bytes,
+            20 * rch_common::BuildDiskBudget::GIB
+        );
+        let snapshot = history.footprint_snapshot("engine", Some(script));
+        assert_eq!(snapshot.cold_prior_gib, Some(16.0));
+        assert_eq!(snapshot.learned_gib, None);
+        assert_eq!(snapshot.growth_budget_gib, Some(20));
+        assert!(snapshot.records.is_empty());
+        let listing = history.footprint_snapshot("engine", None);
+        assert_eq!(listing.cold_prior_gib, None);
+        assert_eq!(listing.growth_budget_gib, None);
+    }
+
+    #[tokio::test]
     async fn unclassified_job_rows_are_funded_from_their_own_incomplete_history() {
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
         // Seeded from `rch footprints show mtdt-gate-of-record-2d110dc5`
@@ -5990,6 +6013,7 @@ mod tests {
         assert_eq!(ask(&cargo), 72);
         // `rch footprints show --command` reports what admission asks.
         let snapshot = history.footprint_snapshot(project, Some(&binary));
+        assert_eq!(snapshot.cold_prior_gib, Some(16.0));
         assert_eq!(snapshot.learned_gib, Some(16.0));
         assert_eq!(snapshot.growth_budget_gib, Some(20));
     }
@@ -6090,6 +6114,12 @@ mod tests {
                     false,
                 );
             }
+            book.record(
+                &footprint_key(project, &row(early, "cargo_test_16")),
+                2.0,
+                now - 7200,
+                true,
+            );
         }
         let endpoint = warm_test_endpoint().await;
         let selector = crate::daemon_worker_selector(
@@ -6167,6 +6197,26 @@ mod tests {
             budget(&request(next, "cargo_test_15")).max_growth_bytes,
             20 * GIB
         );
+
+        // Even a prior cold success cannot fund a retry on its own once
+        // a larger run exhausts its allowance. Worker caps still apply last.
+        let grew = request(tonight, "cargo_test_16");
+        assert_eq!(budget(&grew).max_growth_bytes, 4 * GIB);
+        stopped(&grew, "grew-after-success", 5);
+        let retry = request(next, "cargo_test_16");
+        assert_eq!(budget(&retry).max_growth_bytes, 72 * GIB);
+        let snapshot = history.footprint_snapshot(project, retry.command.as_deref());
+        assert_eq!(snapshot.growth_budget_gib, Some(72));
+        let mut capped = endpoint.clone();
+        rch_common::types::set_worker_growth_cap(
+            &mut capped.config.tags,
+            std::num::NonZeroU32::new(12),
+        );
+        let limited = selector
+            .build_disk_budget_for_endpoint(&retry, &capped)
+            .unwrap();
+        assert_eq!(limited.max_growth_bytes, 12 * GIB);
+        assert_eq!(limited.uncapped_growth_bytes, Some(72 * GIB));
     }
 
     #[tokio::test]
@@ -6386,6 +6436,31 @@ mod tests {
     }
 
     #[test]
+    fn footprint_stop_overrides_earlier_complete_evidence_until_growth_passes_it() {
+        let now = 1_800_000_000;
+        for command in ["cargo test -p core --lib", "bash scripts/gate.sh"] {
+            let mut book = FootprintBook::default();
+            let exact = footprint_key("p", command);
+            let family = family_footprint_key("p", command);
+            let learned = |book: &FootprintBook| {
+                BuildHistory::learned_footprint_from_book(book, "p", command, now)
+            };
+            book.record(&family, 32.0, now - 100, false);
+            book.record(&exact, 2.0, now - 90, true);
+            assert_eq!(learned(&book), Some(2.0), "{command}");
+
+            // The 4 GiB allowance from that success proved insufficient.
+            // Even a later tie cannot tell us how far the stopped run would go.
+            book.record_budget_stop(&exact, 5.0, now - 80);
+            assert_eq!(learned(&book), Some(32.0), "{command}");
+            book.record(&exact, 5.0, now - 60, true);
+            assert_eq!(learned(&book), Some(32.0), "{command}");
+            book.record(&exact, 7.0, now, true);
+            assert_eq!(learned(&book), Some(7.0), "{command}");
+        }
+    }
+
+    #[test]
     fn a_package_family_funds_its_own_narrow_tests_and_a_budget_stop_widens_again() {
         // bd-e4yxe: a one-crate unit-test filter was charged the heaviest
         // `-p X` test the project ever ran (30.45 GiB high-water).
@@ -6456,6 +6531,13 @@ mod tests {
         );
         assert_eq!(learned(&stopped, small), Some(30.45));
         assert_eq!(learned(&stopped, sibling), Some(30.45));
+        stopped.record(
+            &package_family_footprint_key(project, sibling).unwrap(),
+            15.6,
+            now - 75,
+            false,
+        );
+        assert_eq!(learned(&stopped, small), Some(30.45));
         stopped.record(
             &package_family_footprint_key(project, sibling).unwrap(),
             22.0,

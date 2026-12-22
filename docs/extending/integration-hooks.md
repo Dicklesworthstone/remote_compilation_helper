@@ -107,6 +107,12 @@ Argument and dispatch errors can instead return an API error with
 `success: false` and `error.code`. A refusal has no payload exit. A
 completed program can itself exit 103 or 120.
 
+Read the schema from the client that will run the command. A non-Unix
+client can report a completed local command or an invocation error.
+For example, `--require-remote` on that client returns an API error
+before launch. Check `client-remote-execution` in `rch capabilities --json`
+before offering a remote job.
+
 With `refusal.schema_version` 1, check `source`, `disposition` and the
 top-level `error_code` when available. `attempts` lists reservations in
 order for this invocation. Associate each `worker_id` and decimal string

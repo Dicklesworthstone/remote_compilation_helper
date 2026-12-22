@@ -20,7 +20,7 @@ pub enum FootprintAction {
     Show {
         /// Exact project ID from queue/history output
         project: String,
-        /// Inspect one exact command and its shared family contributors
+        /// Inspect a command and its families. Unclassified commands assume rch exec --job
         #[arg(long, value_name = "COMMAND")]
         command: Option<String>,
     },
@@ -28,7 +28,7 @@ pub enum FootprintAction {
     Forget {
         /// Exact project ID; no wildcard or implicit all-project reset
         project: String,
-        /// Forget only this exact command and its endpoint-specific warm proofs
+        /// Forget this command, its warm proofs and matching samples in current families
         #[arg(long, value_name = "COMMAND")]
         command: Option<String>,
     },
@@ -78,18 +78,26 @@ fn render_snapshot(snapshot: &FootprintSnapshot, out: &mut impl Write) -> io::Re
     )?;
     if let Some(command) = &snapshot.command {
         writeln!(out, "Command: {}", command.escape_debug())?;
-        if let (Some(cold), Some(budget)) = (snapshot.cold_prior_gib, snapshot.growth_budget_gib) {
+        if rch_common::classify_command(command).kind.is_none() {
             writeln!(
                 out,
-                "Cold prior: {cold:.2} GiB; cold admission growth budget: {budget} GiB"
+                "This estimate assumes an explicit rch exec --job request."
             )?;
-            if let Some(learned) = snapshot.learned_gib {
-                writeln!(out, "Applied learned footprint: {learned:.2} GiB")?;
-            }
+        }
+        if let Some(cold) = snapshot.cold_prior_gib {
+            writeln!(out, "Cold prior: {cold:.2} GiB")?;
+        }
+        if let Some(learned) = snapshot.learned_gib {
+            writeln!(out, "Applied learned footprint: {learned:.2} GiB")?;
+        }
+        if let Some(budget) = snapshot.growth_budget_gib {
+            writeln!(out, "Uncapped cold admission growth budget: {budget} GiB")?;
             writeln!(
                 out,
-                "The worker reserve floor is additional; qualified warm placement is separate."
+                "The worker reserve floor is additional. A qualified warm placement is separate."
             )?;
+        } else {
+            writeln!(out, "The daemon supplied no cold admission growth budget.")?;
         }
     }
     if snapshot.records.is_empty() {
@@ -114,7 +122,18 @@ fn render_snapshot(snapshot: &FootprintSnapshot, out: &mut impl Write) -> io::Re
             || "no fresh measurement".into(),
             |gib| format!("{gib:.2} GiB"),
         );
-        writeln!(out, "  {source}: {} — {high_water}", name.escape_debug())?;
+        if let (FootprintSource::Family, Some(kind), Some(packages)) =
+            (record.source, &record.kind, &record.command)
+        {
+            writeln!(
+                out,
+                "  package family: {} {} — {high_water}",
+                kind.escape_debug(),
+                packages.escape_debug()
+            )?;
+        } else {
+            writeln!(out, "  {source}: {} — {high_water}", name.escape_debug())?;
+        }
         writeln!(
             out,
             "    samples: {} fresh / {} retained, {} complete; schema v{}",
@@ -249,6 +268,72 @@ mod tests {
                 assert!(actual.is_err(), "{mutation}");
             }
         }
+    }
+
+    #[test]
+    fn footprint_job_display_keeps_older_daemon_estimates_without_inventing_a_prior() {
+        let mut snapshot = FootprintSnapshot {
+            project: "project".into(),
+            command: Some("bash scripts/budget-example.sh".into()),
+            observed_unix: 1_800_000_000,
+            persistence_enabled: true,
+            cold_prior_gib: None,
+            learned_gib: Some(32.0),
+            growth_budget_gib: Some(40),
+            records: vec![],
+        };
+        let display = |snapshot: &FootprintSnapshot| {
+            let mut out = Vec::new();
+            render_snapshot(snapshot, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let learned = display(&snapshot);
+        assert!(learned.contains("rch exec --job"));
+        assert!(learned.contains("Applied learned footprint: 32.00 GiB"));
+        assert!(learned.contains("cold admission growth budget: 40 GiB"));
+        assert!(!learned.contains("Cold prior:"));
+        snapshot.learned_gib = None;
+        snapshot.growth_budget_gib = None;
+        let missing = display(&snapshot);
+        assert!(missing.contains("no cold admission growth budget"));
+        assert!(!missing.contains("GiB"));
+        snapshot.cold_prior_gib = Some(16.0);
+        snapshot.growth_budget_gib = Some(20);
+        let cold = display(&snapshot);
+        assert!(cold.contains("Cold prior: 16.00 GiB"));
+        assert!(cold.contains("cold admission growth budget: 20 GiB"));
+    }
+
+    #[test]
+    fn footprint_project_listing_labels_the_kind_of_each_package_family() {
+        let snapshot: FootprintSnapshot = serde_json::from_value(serde_json::json!({
+            "project": "project",
+            "observed_unix": 1_800_000_000,
+            "persistence_enabled": true,
+            "records": [
+                {
+                    "source": "family", "version": 6, "retired": false,
+                    "kind": "CargoCheck", "scope": "narrow", "command": "-p core",
+                    "sample_count": 1, "valid_sample_count": 1, "complete_sample_count": 0,
+                    "high_water_gib": 2.0, "latest_observed_unix": 1_800_000_000,
+                    "pool_count": 0, "qualified_pool_count": 0
+                },
+                {
+                    "source": "family", "version": 6, "retired": false,
+                    "kind": "CargoTest", "scope": "narrow", "command": "-p core",
+                    "sample_count": 1, "valid_sample_count": 1, "complete_sample_count": 0,
+                    "high_water_gib": 18.0, "latest_observed_unix": 1_800_000_000,
+                    "pool_count": 0, "qualified_pool_count": 0
+                }
+            ]
+        }))
+        .unwrap();
+        let mut bytes = Vec::new();
+        render_snapshot(&snapshot, &mut bytes).unwrap();
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("package family: CargoCheck -p core — 2.00 GiB"));
+        assert!(rendered.contains("package family: CargoTest -p core — 18.00 GiB"));
+        assert!(!rendered.contains("cold admission growth budget"));
     }
 
     #[test]

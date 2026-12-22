@@ -4115,12 +4115,9 @@ async fn handle_select_worker_request_inner(
                                 // history, and replay must enforce the same charge.
                                 Some(rch_common::BuildDiskBudget {
                                     max_growth_bytes: u64::from(
-                                        rch_common::BuildDiskBudget::growth_budget_gib(f64::from(
-                                            rch_common::BuildDiskBudget::cold_growth_gib(
-                                                &state.command,
-                                            )
-                                            .unwrap_or(16),
-                                        )),
+                                        rch_common::BuildDiskBudget::growth_budget_gib(
+                                            crate::headroom::cold_job_footprint_gib(&state.command),
+                                        ),
                                     ) * rch_common::BuildDiskBudget::GIB,
                                     min_free_bytes: disk_budget
                                         .map_or(0, |budget| budget.min_free_bytes),
@@ -11384,6 +11381,16 @@ mod tests {
                 .and_then(|record| record.high_water_gib)
         };
         assert_eq!(package_family(&snapshot), Some(72.0));
+
+        let job = request(
+            &ctx,
+            "GET /footprints?project=engine%2B%26%CE%B1&command=bash+scripts%2Fbudget-example.sh\n",
+        )
+        .await;
+        assert_eq!(job["success"], true);
+        assert_eq!(job["data"]["cold_prior_gib"], 16.0);
+        assert_eq!(job["data"]["growth_budget_gib"], 20);
+        assert_eq!(job["data"]["records"], serde_json::json!([]));
 
         let forgotten = request(
             &ctx,

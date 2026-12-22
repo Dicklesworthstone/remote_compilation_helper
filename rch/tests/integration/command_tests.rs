@@ -4270,6 +4270,75 @@ fn assert_client_features(data: &serde_json::Value) {
     }
 }
 
+fn exec_profile_cli(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rch"));
+    cmd.env("RCH_CONFIG_DIR", home)
+        .env("RCH_STATE_HOME", home)
+        .env("RCH_REQUIRE_REMOTE", "0")
+        .env("RCH_NO_UPDATE_CHECK", "1")
+        .env_remove("RCH_CARGO_JSON_STDOUT")
+        .env_remove("RCH_FORCE_REMOTE")
+        .env_remove("RCH_OUTPUT_FORMAT")
+        .env_remove("TOON_DEFAULT_FORMAT")
+        .current_dir(home);
+    cmd
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn local_exec_receipts_match_the_installed_schema_and_preserve_exit_status() {
+    let home = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let cli = || exec_profile_cli(home.path());
+    let schema = cli().args(["--schema", "exec"]).output().unwrap();
+    assert!(schema.status.success(), "{schema:?}");
+    let schema = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    for format in ["--json", "--format=toon"] {
+        for (command, code) in [(["echo", "rch-local-marker"], 0), (["exit", "103"], 103)] {
+            let run = cli()
+                .args([format, "--quiet", "exec", "--"])
+                .args(command)
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(code), "{run:?}");
+            let receipt = if format == "--json" {
+                serde_json::from_slice(&run.stdout).unwrap()
+            } else {
+                decode_toon(std::str::from_utf8(&run.stdout).unwrap()).unwrap()
+            };
+            validator.validate(&receipt).unwrap();
+            assert_eq!(receipt["command"], command.join(" "));
+            assert_eq!(receipt["location"], "local");
+            assert_eq!(receipt["outcome"], "completed");
+            assert_eq!(receipt["remote_exit_code"], code);
+            assert!(receipt.get("worker_id").is_none());
+            if code == 0 {
+                assert!(
+                    String::from_utf8_lossy(&run.stderr)
+                        .lines()
+                        .any(|line| line.trim() == "rch-local-marker"),
+                    "{run:?}"
+                );
+            }
+            #[cfg(not(unix))]
+            {
+                for (field, value) in [
+                    ("location", "remote"),
+                    ("outcome", "synced"),
+                    ("worker_id", "unavailable"),
+                ] {
+                    let mut unsupported = receipt.clone();
+                    unsupported[field] = value.into();
+                    assert!(!validator.is_valid(&unsupported), "{unsupported}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(unix))]
 #[test]
 fn utility_client_refuses_remote_jobs_and_force_sync_without_a_worker() {
@@ -4277,10 +4346,9 @@ fn utility_client_refuses_remote_jobs_and_force_sync_without_a_worker() {
         .disable_cleanup(true)
         .tempdir()
         .unwrap();
+    let cli = || exec_profile_cli(home.path());
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_rch"))
-            .env("RCH_CONFIG_DIR", home.path())
-            .current_dir(home.path())
+        cli()
             .args(["--no-self-healing", "--json"])
             .args(args)
             .output()
@@ -4292,12 +4360,25 @@ fn utility_client_refuses_remote_jobs_and_force_sync_without_a_worker() {
     assert_eq!(report["data"]["recommendation"], "defer");
     assert_eq!(report["data"]["observation"], "not_needed");
     assert!(report["data"].get("selection").is_none());
+    let schema = cli().args(["--schema", "exec"]).output().unwrap();
+    assert!(schema.status.success(), "{schema:?}");
+    let schema = serde_json::from_slice(&schema.stdout).unwrap();
+    let validator = jsonschema::validator_for(&schema).unwrap();
     for args in [
         &["exec", "--job", "--", "echo", "test"][..],
+        &["exec", "--require-remote", "--", "echo", "test"],
+        &["exec", "--", "env", "RCH_REQUIRE_REMOTE=1", "echo", "test"],
+        &["exec", "--sync-only", "--", "cargo", "check"],
         &["sync", "--force", "--all"],
     ] {
         let output = run(args);
         assert!(!output.status.success(), "{args:?}: {output:?}");
+        if args[0] == "exec" {
+            let failure: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            validator.validate(&failure).unwrap();
+            assert_eq!(failure["success"], false);
+            assert!(failure.get("outcome").is_none());
+        }
         let error = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -4305,6 +4386,15 @@ fn utility_client_refuses_remote_jobs_and_force_sync_without_a_worker() {
         );
         assert!(error.contains("Unix"), "{error}");
     }
+    let cargo_stream = cli()
+        .env("RCH_CARGO_JSON_STDOUT", "1")
+        .args(["--json", "exec", "--", "echo", "test"])
+        .output()
+        .unwrap();
+    assert!(!cargo_stream.status.success());
+    let failure = serde_json::from_slice(&cargo_stream.stdout).unwrap();
+    validator.validate(&failure).unwrap();
+    assert!(failure.to_string().contains("RCH_CARGO_JSON_STDOUT"));
 }
 
 #[test]
@@ -4479,6 +4569,14 @@ fn test_robot_docs_guide_json_outputs_api_envelope() {
     );
 
     let guide = parsed["data"]["guide"].as_str().unwrap();
+    assert!(guide.contains("client-remote-execution"));
+    assert!(
+        parsed["data"]["output_contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|rule| rule.as_str().unwrap().contains("rch --schema exec"))
+    );
     for (group, actions) in [
         ("convergence", &["status", "dry-run", "repair"][..]),
         ("sync", &["--worker", "--dry-run", "--force"][..]),
@@ -4538,6 +4636,14 @@ fn test_robot_triage_json_outputs_quick_ref() {
             .and_then(|v| v.as_array())
             .is_some_and(|commands| !commands.is_empty())
     );
+    let guidance = parsed["data"]["safety_notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|note| note.contains("--require-remote"))
+        .expect("explain the remote-only policy before a job is offered");
+    assert_eq!(guidance.contains("no remote transport"), !cfg!(unix));
 
     crate::test_log!("TEST PASS: test_robot_triage_json_outputs_quick_ref");
 }

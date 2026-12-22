@@ -268,12 +268,12 @@ pub fn unavailable_remote_fallback(
     require_remote_env: Option<&str>,
     force_remote_env: Option<&str>,
 ) -> Result<&'static str, &'static str> {
-    let require_remote = require_remote_env.is_some_and(|value| {
-        matches!(
-            value.to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    });
+    // As in Unix exec and admit, an inline request belongs to this command.
+    // A configured local override can only supersede an inherited default.
+    if crate::hook_decision::inline_remote_program(command).is_some() {
+        return Err("inline RCH_REQUIRE_REMOTE");
+    }
+    let require_remote = require_remote_env.is_some_and(crate::hook_decision::env_flag_enabled);
     let classification = classify_command(command);
     // Like explicit Unix exec, ordinary non-compilation commands stay local,
     // but an explicit strict-remote request never silently runs them there.
@@ -624,6 +624,34 @@ sh -c 'printf \"%s:%s\\n\" \"$RCH_CARGO_WRAPPER_BYPASS\" \"$RCH_CARGO_WRAPPER_OR
                     "{command}: {flag}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unavailable_transport_honors_inline_strictness_before_local_overrides() {
+        let mut config = fallback_config();
+        config.general.force_local = true;
+        for command in [
+            "RCH_REQUIRE_REMOTE=1 cargo build",
+            "env RCH_REQUIRE_REMOTE=YES echo hello",
+            "env 'RCH_REQUIRE_REMOTE=on' cargo test",
+        ] {
+            assert_eq!(
+                unavailable_remote_fallback(command, &config, Some("0"), None),
+                Err("inline RCH_REQUIRE_REMOTE"),
+                "{command}",
+            );
+        }
+        for command in [
+            "echo RCH_REQUIRE_REMOTE=1",
+            "env RCH_REQUIRE_REMOTE=false echo hello",
+            "env RCH_REQUIRE_REMOTE=1 env -u RCH_REQUIRE_REMOTE echo hello",
+        ] {
+            assert_eq!(
+                unavailable_remote_fallback(command, &config, None, None),
+                Ok("non-compilation command"),
+                "{command}",
+            );
         }
     }
 
