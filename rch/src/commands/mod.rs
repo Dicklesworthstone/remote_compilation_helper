@@ -101,10 +101,10 @@ pub use init::init_wizard;
 pub use types::*;
 
 // Re-export config helpers from helpers module (single source of truth)
-pub(crate) use helpers::load_setup_workers;
 #[cfg(test)]
 pub(crate) use helpers::{TestConfigDirGuard, set_test_config_dir_override};
 pub use helpers::{config_dir, load_workers_from_config};
+pub(crate) use helpers::{confirm_or_explain_non_interactive, load_setup_workers};
 
 // Re-export commonly used helpers
 #[cfg(not(unix))]

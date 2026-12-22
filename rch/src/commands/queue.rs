@@ -686,8 +686,6 @@ pub async fn cancel_build(
     dry_run: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     if all && build_id.is_some() {
         debug!("Ignoring build_id since --all was provided");
     }
@@ -698,11 +696,7 @@ pub async fn cancel_build(
     }
 
     if all && !yes && !ctx.is_json() {
-        let confirmed = Confirm::new()
-            .with_prompt("Cancel all active builds?")
-            .default(false)
-            .interact()
-            .unwrap_or(false);
+        let confirmed = super::confirm_or_explain_non_interactive("Cancel all active builds?")?;
         if !confirmed {
             println!("{}", ctx.style().muted("No builds cancelled."));
             return Ok(());

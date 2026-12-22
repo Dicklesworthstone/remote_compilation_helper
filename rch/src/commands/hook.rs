@@ -99,8 +99,6 @@ pub fn hook_install(ctx: &OutputContext, dry_run: bool) -> Result<()> {
 ///
 /// If `skip_confirm` is false, prompts for confirmation before uninstalling.
 pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
-    use dialoguer::Confirm;
-
     let style = ctx.theme();
 
     let settings_path = claude_code_settings_path().context("Could not find home directory")?;
@@ -135,10 +133,7 @@ pub fn hook_uninstall(skip_confirm: bool, ctx: &OutputContext) -> Result<()> {
             "  {} Compilation commands will no longer be offloaded to remote workers.",
             StatusIndicator::Info.display(style)
         );
-        let confirmed = Confirm::new()
-            .with_prompt("Remove RCH hook?")
-            .default(false)
-            .interact()?;
+        let confirmed = super::confirm_or_explain_non_interactive("Remove RCH hook?")?;
         if !confirmed {
             println!("{} Aborted.", StatusIndicator::Info.display(style));
             return Ok(());

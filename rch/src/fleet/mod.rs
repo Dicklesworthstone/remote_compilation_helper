@@ -17,7 +17,7 @@ pub mod ssh;
 
 pub use lock::{FleetLockGuard, RCH_FLEET_WAIT_SECS_ENV};
 
-use crate::commands::load_setup_workers;
+use crate::commands::{confirm_or_explain_non_interactive, load_setup_workers};
 use crate::config::load_config;
 use crate::ui::context::OutputContext;
 use crate::ui::theme::StatusIndicator;
@@ -68,7 +68,6 @@ pub async fn deploy(
     audit_log: Option<PathBuf>,
     skip_confirm: bool,
 ) -> Result<()> {
-    use dialoguer::Confirm;
     let style = ctx.theme();
 
     let workers = fleet_workers(ctx, "fleet deploy")?;
@@ -166,10 +165,7 @@ pub async fn deploy(
                 StatusIndicator::Info.display(style)
             );
         }
-        let confirmed = Confirm::new()
-            .with_prompt("Proceed with deployment?")
-            .default(false)
-            .interact()?;
+        let confirmed = confirm_or_explain_non_interactive("Proceed with deployment?")?;
         if !confirmed {
             println!("{} Aborted.", StatusIndicator::Info.display(style));
             return Ok(());
@@ -394,8 +390,6 @@ pub async fn rollback(
     dry_run: bool,
     skip_confirm: bool,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     let style = ctx.theme();
 
     let workers = fleet_workers(ctx, "fleet rollback")?;
@@ -482,10 +476,7 @@ pub async fn rollback(
                 ver
             );
         }
-        let confirmed = Confirm::new()
-            .with_prompt("Proceed with rollback?")
-            .default(false)
-            .interact()?;
+        let confirmed = confirm_or_explain_non_interactive("Proceed with rollback?")?;
         if !confirmed {
             println!("{} Aborted.", StatusIndicator::Info.display(style));
             return Ok(());
@@ -834,8 +825,6 @@ pub async fn drain(
     timeout: u64,
     skip_confirm: bool,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     let style = ctx.theme();
 
     // Require exactly one selector. Never let --all override a specific request.
@@ -911,10 +900,7 @@ pub async fn drain(
                 StatusIndicator::Warning.display(style)
             );
         }
-        let confirmed = Confirm::new()
-            .with_prompt("Proceed with drain?")
-            .default(false)
-            .interact()?;
+        let confirmed = confirm_or_explain_non_interactive("Proceed with drain?")?;
         if !confirmed {
             println!("{} Aborted.", StatusIndicator::Info.display(style));
             return Ok(());

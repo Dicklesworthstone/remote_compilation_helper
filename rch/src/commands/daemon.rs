@@ -1978,8 +1978,6 @@ async fn daemon_maintenance(
     restarting: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
-    use dialoguer::Confirm;
-
     let socket_path_str = configured_socket_path()?;
     let socket_path = Path::new(&socket_path_str);
     let command_name = if restarting {
@@ -1993,10 +1991,7 @@ async fn daemon_maintenance(
         && !opts.yes
         && !ctx.is_json()
         && socket_path.exists()
-        && !Confirm::new()
-            .with_prompt("Stop even if builds are in flight?")
-            .default(false)
-            .interact()?
+        && !super::confirm_or_explain_non_interactive("Stop even if builds are in flight?")?
     {
         println!("{} Aborted.", StatusIndicator::Info.display(ctx.theme()));
         return Ok(());
