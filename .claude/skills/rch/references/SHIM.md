@@ -14,8 +14,9 @@
 
 ## Why It Exists
 
-rch only auto-intercepts builds through the Claude Code PreToolUse hook. Codex,
-Gemini CLI without the hook, plain shells, scripts, Makefiles and CI all invoke
+The hook only sees what an agent runs through its shell tool, and only once it
+is active there (`HOOKS.md` has the state for each agent). Agents without an
+active hook, plain shells, scripts, Makefiles and CI all invoke
 `cargo` directly — and on a dispatcher box those builds were compiling
 **locally**, defeating the point of rch. `rch shim` (shipped v1.0.52) is the one
 canonical cargo wrapper, managed as a first-class command instead of a

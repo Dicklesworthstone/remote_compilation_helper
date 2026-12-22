@@ -945,7 +945,7 @@ rch queue                     # See active/waiting builds
 
 If rch or its workers are unavailable, it fails open — builds run locally as normal.
 
-**Note for Codex/GPT-5.2:** Codex does not have the automatic PreToolUse hook, but you can (and should) still manually offload compute-intensive compilation commands using `rch exec -- <command>`. This avoids local resource contention when multiple agents are building simultaneously.
+**Note for Codex:** the hook works in Codex only after `rch agents install-hook codex` and after the user has approved it in Codex `/hooks`. Never approve it yourself. Unless `rch agents status codex --verify` shows it enabled and trusted, offload compute-intensive compilation commands with `rch exec -- <command>`. This avoids local resource contention when multiple agents are building simultaneously.
 
 ---
 
