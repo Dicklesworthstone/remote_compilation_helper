@@ -104,6 +104,83 @@ impl Fixture {
 }
 
 #[test]
+fn shared_physical_gc_defers_for_legacy_publications_without_winner_edges() {
+    use crate::metadata_store::{AuthorityRow, CommitOutcome, PublicationRow, ResultKindTag};
+
+    for legacy in [true, false] {
+        let mut fixture = Fixture::new();
+        let (manifest, _) = fixture.put(b"manifest");
+        let (evidence, evidence_path) = fixture.put(b"evidence");
+        let (output, output_path) = fixture.put(b"compiler output");
+        fixture.put(b"unrelated");
+        let authority = TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain: "rabs.authority.sha256.v1",
+            bytes: [1; 32],
+        };
+        let store = &mut fixture.store;
+        store
+            .acquire_authority(&AuthorityRow {
+                digest: authority.clone(),
+                cluster_id: "gc".into(),
+                incarnation: 1,
+                term: 1,
+                acquired_seq: 1,
+            })
+            .unwrap();
+        let row = PublicationRow {
+            action_key: TypedDigest {
+                domain: "rabs.action-key.sha256.v1",
+                ..authority.clone()
+            },
+            descriptor_digest: TypedDigest {
+                domain: "rabs.descriptor.sha256.v1",
+                ..authority.clone()
+            },
+            manifest_digest: manifest.clone(),
+            evidence_digest: evidence.clone(),
+            winner_generation: 1,
+            winner_attempt: 1,
+            result_kind: ResultKindTag::Success,
+            pin_id: 1,
+            pin_owner: "coordinator".into(),
+            provisional_ancestors: Vec::new(),
+        };
+        if legacy {
+            assert_eq!(
+                store.commit_publication(&authority, None, &row).unwrap(),
+                CommitOutcome::Committed
+            );
+            // Later evidence cannot prove which outputs an older pin protects.
+            store
+                .add_object_edge(&manifest, &evidence, "action-evidence")
+                .unwrap();
+        } else {
+            assert_eq!(
+                store
+                    .commit_publication_with_closure(&authority, None, &row, &[evidence, output])
+                    .unwrap(),
+                CommitOutcome::Committed
+            );
+        }
+        let before = store.differential_snapshot().unwrap();
+        let mut collector = Reclaimer::default();
+        let report = fixture
+            .sweep(&mut collector, Instant::now(), &GcWorld::default(), 10)
+            .unwrap();
+        if legacy {
+            assert_eq!(report.state, "publication-closure-unknown");
+            assert_eq!(fixture.store.differential_snapshot().unwrap(), before);
+        } else {
+            assert_eq!(report.state, "completed");
+            assert_eq!(report.observed, 1, "only the unrelated file is eligible");
+        }
+        assert!(output_path.is_file());
+        assert!(evidence_path.is_file());
+    }
+}
+
+#[test]
 fn shared_physical_gc_reclaims_real_raw_and_encoded_files_with_exact_receipts() {
     let mut fixture = Fixture::new();
     let (raw_object, raw_path) = fixture.put(b"real raw candidate");

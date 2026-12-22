@@ -1381,11 +1381,25 @@ pub trait RabsMetadataStore {
     /// this same transaction. The clock is sampled again before commit;
     /// elapsed validation time cannot extend a lease. `None` is the narrow
     /// metadata repair/fixture seam and grants no worker-originated right.
+    /// A row alone cannot prove which objects the manifest references.
+    /// Physical collection defers until the complete closure is known.
     fn commit_publication(
         &mut self,
         authority: &TypedDigest,
         attempt_authority: Option<(&AttemptAuthority, &dyn Fn() -> u64)>,
         row: &PublicationRow,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.commit_publication_with_closure(authority, attempt_authority, row, &[])
+    }
+
+    /// Live admission supplies every verified child of the manifest. The
+    /// reachability edges must commit or roll back with the publication pin.
+    fn commit_publication_with_closure(
+        &mut self,
+        authority: &TypedDigest,
+        attempt_authority: Option<(&AttemptAuthority, &dyn Fn() -> u64)>,
+        row: &PublicationRow,
+        children: &[TypedDigest],
     ) -> Result<CommitOutcome, StoreError>;
 
     /// Append an evidence-bundle association for an action, bound to the
@@ -1410,6 +1424,25 @@ pub trait RabsMetadataStore {
         authority: &AttemptAuthority,
         manifest_key: &str,
         evidence: &TypedDigest,
+        own_monotonic_now_ms: &dyn Fn() -> u64,
+    ) -> Result<(), StoreError> {
+        self.append_evidence_with_closure(
+            authority,
+            manifest_key,
+            evidence,
+            std::slice::from_ref(evidence),
+            own_monotonic_now_ms,
+        )
+    }
+
+    /// Retain the verified objects of a matching re-offer atomically with
+    /// its evidence, including evidence from a new attempt.
+    fn append_evidence_with_closure(
+        &mut self,
+        authority: &AttemptAuthority,
+        manifest_key: &str,
+        evidence: &TypedDigest,
+        children: &[TypedDigest],
         own_monotonic_now_ms: &dyn Fn() -> u64,
     ) -> Result<(), StoreError>;
 
@@ -3144,6 +3177,30 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         Ok(())
     }
 
+    /// Reuse the caller's transaction so a publication can never become
+    /// visible between writing its pin and recording what the pin protects.
+    fn insert_object_edges(
+        engine: &mut E,
+        parent_key: &str,
+        children: &[TypedDigest],
+        kind: &str,
+    ) -> Result<(), StoreError> {
+        let mut params = [
+            SqlValue::Text(parent_key.to_owned()),
+            SqlValue::Null,
+            SqlValue::Text(kind.to_owned()),
+        ];
+        for child in children {
+            params[1] = SqlValue::Text(digest_key(child));
+            engine.execute(
+                "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
+                 VALUES (?1, ?2, ?3)",
+                &params,
+            )?;
+        }
+        Ok(())
+    }
+
     fn append_evidence_row(
         engine: &mut E,
         action: &TypedDigest,
@@ -3151,11 +3208,11 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
         evidence: &TypedDigest,
         generation: u128,
         attempt: u128,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let [algo, domain, bytes] = Self::digest_params(evidence);
         // Append-only, first-writer-wins: re-append never rewrites the
         // original manifest, generation, or attempt attribution (H029; I37).
-        engine.execute(
+        let inserted = engine.execute(
             "INSERT OR IGNORE INTO action_evidence_index \
              (action_key, evidence_algo, evidence_domain, evidence_bytes, \
               generation_hex, attempt_hex, manifest_key) \
@@ -3170,7 +3227,7 @@ impl<E: SqlEngine> SqlMetadataStore<E> {
                 SqlValue::Text(manifest_key.to_owned()),
             ],
         )?;
-        Ok(())
+        Ok(inserted != 0)
     }
 
     fn require_quarantine_preserved(current: &str, proposed: &str) -> Result<(), StoreError> {
@@ -4162,11 +4219,12 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         })
     }
 
-    fn commit_publication(
+    fn commit_publication_with_closure(
         &mut self,
         authority: &TypedDigest,
         attempt_authority: Option<(&AttemptAuthority, &dyn Fn() -> u64)>,
         row: &PublicationRow,
+        children: &[TypedDigest],
     ) -> Result<CommitOutcome, StoreError> {
         self.intern(row.action_key.domain);
         self.intern(row.descriptor_digest.domain);
@@ -4299,6 +4357,12 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                     SqlValue::Text(digest_key(&row.manifest_digest)),
                 ],
             )?;
+            Self::insert_object_edges(
+                engine,
+                &digest_key(&row.manifest_digest),
+                children,
+                "action-publication",
+            )?;
             // The durable publication reachability pin, SAME transaction.
             engine.execute(
                 "INSERT INTO pins (id_hex, id, root_key, owner, class, expires_at_seq, released, \
@@ -4349,20 +4413,22 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         self.intern(evidence.domain);
         self.in_txn(|engine| {
             Self::append_evidence_row(engine, action, manifest_key, evidence, generation, attempt)
+                .map(|_| ())
         })
     }
 
-    fn append_evidence_for_attempt(
+    fn append_evidence_with_closure(
         &mut self,
         authority: &AttemptAuthority,
         manifest_key: &str,
         evidence: &TypedDigest,
+        children: &[TypedDigest],
         own_monotonic_now_ms: &dyn Fn() -> u64,
     ) -> Result<(), StoreError> {
         self.intern(evidence.domain);
         self.in_txn(|engine| {
             Self::require_live_attempt(engine, authority, own_monotonic_now_ms)?;
-            Self::append_evidence_row(
+            let inserted = Self::append_evidence_row(
                 engine,
                 &authority.action_key,
                 manifest_key,
@@ -4370,6 +4436,11 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
                 authority.action_generation.generation_id.0,
                 authority.attempt_id.0,
             )?;
+            // A re-offer can reference different evidence. It cannot certify
+            // the original winner's closure on a store from an older release.
+            if inserted {
+                Self::insert_object_edges(engine, manifest_key, children, "action-evidence")?;
+            }
             Self::require_live_attempt(engine, authority, own_monotonic_now_ms)
         })
     }
@@ -4634,22 +4705,7 @@ impl<E: SqlEngine> RabsMetadataStore for SqlMetadataStore<E> {
         if children.is_empty() {
             return Ok(());
         }
-        let mut params = [
-            SqlValue::Text(digest_key(parent)),
-            SqlValue::Null,
-            SqlValue::Text(kind.to_owned()),
-        ];
-        self.in_txn(move |engine| {
-            for child in children {
-                params[1] = SqlValue::Text(digest_key(child));
-                engine.execute(
-                    "INSERT OR REPLACE INTO object_edges (parent_key, child_key, kind) \
-                     VALUES (?1, ?2, ?3)",
-                    &params,
-                )?;
-            }
-            Ok(())
-        })
+        self.in_txn(|engine| Self::insert_object_edges(engine, &digest_key(parent), children, kind))
     }
 
     fn create_pin(

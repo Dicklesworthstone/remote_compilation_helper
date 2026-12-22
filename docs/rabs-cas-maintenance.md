@@ -445,6 +445,15 @@ It uses the existing GC planner and pin-reachability closure. Every unreleased
 pin remains a root, including an expired pin that has not passed the separate
 explicit reconciliation/release flow.
 
+When a compiler result is published, the same transaction records the
+manifest's references to its outputs, bundle, evidence, optional snapshot
+and stored transcript. Later matching attempts add their own evidence.
+Physical collection reports `publication-closure-unknown` and defers the
+whole pass if a publication lacks its pin or an active publication pin
+lacks the original references. Older stores can have this gap. An upgrade
+cannot reconstruct missing references from a manifest pin alone. Keep
+reclamation off for that store until its references can be verified.
+
 A file needs two matching inode/version observations separated by positive
 monotonic grace. Replacement restarts grace. Restart forgets the in-memory
 observations and starts grace again; old tombstones or a wall-clock change

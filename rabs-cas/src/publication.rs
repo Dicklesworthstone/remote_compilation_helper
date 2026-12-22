@@ -298,6 +298,36 @@ pub struct OfferPreparedActionResult {
 }
 
 impl OfferPreparedActionResult {
+    fn evidence_objects(&self) -> impl Iterator<Item = &TypedDigest> {
+        [
+            &self.evidence_id.0,
+            &self.evidence.execution_snapshot_root.0,
+            &self.evidence.observed_input_report.0,
+            &self.evidence.raw_process_and_event_evidence.0,
+            &self.evidence.provenance_receipt.0,
+        ]
+        .into_iter()
+        .chain(self.evidence.incremental_snapshot.as_ref().map(|id| &id.0))
+    }
+
+    /// Validate and retain exactly the same set of objects. A live compiler
+    /// uses the stored transcript as its canonical observation. A projection
+    /// digest in another domain does not identify a stored object.
+    fn manifest_children(&self) -> Vec<TypedDigest> {
+        let mut children = Vec::with_capacity(self.manifest.logical_outputs.len() + 8);
+        children.extend(self.evidence_objects().cloned());
+        if let Some(root) = &self.manifest.artifact_bundle_root {
+            children.push(root.0.clone());
+        }
+        for output in &self.manifest.logical_outputs {
+            children.push(output.object.0.clone());
+        }
+        if self.canonical_observations.domain == crate::digest_set::ATP_OBJECT_CONTENT_DOMAIN {
+            children.push(self.canonical_observations.clone());
+        }
+        children
+    }
+
     /// Worker-side build: validate the harvested manifest against the
     /// action's output declarations, recompute and STAMP both projection
     /// digests, and bind evidence to manifest. The returned offer is the
@@ -735,23 +765,9 @@ pub fn process_offer_resolving(
         return Err(OfferRefusal::ObservableDigestMismatch);
     }
 
-    // 7. Complete object closure: manifest, evidence, bundle root, every
-    // logical output, every evidence constituent.
-    let mut closure: Vec<&TypedDigest> = vec![&offer.manifest_id.0, &offer.evidence_id.0];
-    if let Some(root) = &offer.manifest.artifact_bundle_root {
-        closure.push(&root.0);
-    }
-    for output in &offer.manifest.logical_outputs {
-        closure.push(&output.object.0);
-    }
-    closure.push(&offer.evidence.execution_snapshot_root.0);
-    closure.push(&offer.evidence.observed_input_report.0);
-    closure.push(&offer.evidence.raw_process_and_event_evidence.0);
-    closure.push(&offer.evidence.provenance_receipt.0);
-    if let Some(snapshot) = &offer.evidence.incremental_snapshot {
-        closure.push(&snapshot.0);
-    }
-    for object in closure {
+    // 7. Check the manifest and every object that its pin will protect.
+    let children = offer.manifest_children();
+    for object in std::iter::once(&offer.manifest_id.0).chain(&children) {
         if !store.object_located(object)? {
             return Err(OfferRefusal::IncompleteObjectClosure {
                 missing: digest_key(object),
@@ -808,10 +824,11 @@ pub fn process_offer_resolving(
             // Idempotent re-offer: append evidence only, bound to the
             // committed canonical manifest it supports (H029; I37).
             store
-                .append_evidence_for_attempt(
+                .append_evidence_with_closure(
                     &offer.authority,
                     &committed_key,
                     &offer.evidence_id.0,
+                    &offer.evidence_objects().cloned().collect::<Vec<_>>(),
                     &own_monotonic_now_ms,
                 )
                 .map_err(lease_refusal)?;
@@ -837,6 +854,7 @@ pub fn process_offer_resolving(
             store,
             &offered_authority,
             offer,
+            &children,
             class,
             &committed_key,
             generation_id,
@@ -863,10 +881,11 @@ pub fn process_offer_resolving(
         provisional_ancestors: ancestor_rows,
     };
     match store
-        .commit_publication(
+        .commit_publication_with_closure(
             &offered_authority,
             Some((&offer.authority, &own_monotonic_now_ms)),
             &row,
+            &children,
         )
         .map_err(lease_refusal)?
     {
@@ -1229,6 +1248,7 @@ fn quarantine_divergence(
     store: &mut dyn RabsMetadataStore,
     authority: &TypedDigest,
     offer: &OfferPreparedActionResult,
+    children: &[TypedDigest],
     class: DivergenceClass,
     committed_key: &str,
     generation_id: u128,
@@ -1267,21 +1287,7 @@ fn quarantine_divergence(
     // 3. Preserve the losing candidate: reachability edges from its
     // manifest to everything it references, then a durable pin rooted at
     // the manifest so GC preserves the whole candidate closure.
-    store.add_object_edge(
-        &offer.manifest_id.0,
-        &offer.evidence_id.0,
-        "divergence-candidate",
-    )?;
-    if let Some(root) = &offer.manifest.artifact_bundle_root {
-        store.add_object_edge(&offer.manifest_id.0, &root.0, "divergence-candidate")?;
-    }
-    for output in &offer.manifest.logical_outputs {
-        store.add_object_edge(
-            &offer.manifest_id.0,
-            &output.object.0,
-            "divergence-candidate",
-        )?;
-    }
+    store.add_object_edges(&offer.manifest_id.0, children, "divergence-candidate")?;
     store.create_pin(
         pin_id,
         &offer.manifest_id.0,
@@ -3384,6 +3390,141 @@ mod tests {
     }
 
     #[test]
+    fn publication_gc_preserves_verified_objects_and_reoffer_evidence_after_restart() {
+        use crate::gc::{GcMode, GcWorld, ProtectionReason, plan_gc};
+
+        fn publish(store: &mut dyn RabsMetadataStore) {
+            ready_store(store);
+            let mut first = offer();
+            first.evidence.incremental_snapshot = Some(object(64));
+            locate_test_object(store, &object(64), "/cas/snapshot", 64);
+            first.canonical_observations = object(65).0;
+            first.manifest.observable_result_digest =
+                observable_result_digest_v1(&first.manifest, &first.canonical_observations);
+            let submit =
+                |store: &mut dyn RabsMetadataStore, offer: &OfferPreparedActionResult, pin| {
+                    process_offer(
+                        store,
+                        offer,
+                        &expected_descriptor(),
+                        no_committed,
+                        pin,
+                        42,
+                        CommitDurabilityProfile::RequireDurableClosure,
+                        || 10,
+                    )
+                };
+            // A CAS-backed transcript is replay data. The ordinary offer()
+            // fixture uses a projection digest instead and needs no such row.
+            assert_eq!(
+                submit(store, &first, 900),
+                Err(OfferRefusal::IncompleteObjectClosure {
+                    missing: digest_key(&object(65).0),
+                })
+            );
+            assert!(store.pin_row(900).unwrap().is_none());
+            locate_test_object(store, &object(65), "/cas/transcript", 64);
+            assert!(matches!(
+                submit(store, &first, 900).unwrap(),
+                PublicationOutcome::Committed(_)
+            ));
+            let committed = store.differential_snapshot().unwrap();
+            assert_eq!(
+                submit(store, &first, 901).unwrap(),
+                PublicationOutcome::IdempotentEvidenceAppended
+            );
+            assert_eq!(store.differential_snapshot().unwrap(), committed);
+
+            let mut repeated = first.clone();
+            repeated.evidence_id = object(66);
+            repeated.evidence.provenance_receipt = object(67);
+            locate_test_object(store, &object(66), "/cas/second-evidence", 64);
+            locate_test_object(store, &object(67), "/cas/second-provenance", 64);
+            assert_eq!(
+                submit(store, &repeated, 901).unwrap(),
+                PublicationOutcome::IdempotentEvidenceAppended
+            );
+            assert!(store.pin_row(901).unwrap().is_none());
+            locate_test_object(store, &object(68), "/cas/unrelated", 64);
+        }
+
+        fn check(store: &mut dyn RabsMetadataStore) {
+            let world = GcWorld {
+                reconciliation_complete: true,
+                reclaim_budget: usize::MAX,
+                ..GcWorld::default()
+            };
+            // Name the actual fixture objects independently of manifest_children.
+            let root = offer().manifest.artifact_bundle_root.unwrap();
+            for mode in [GcMode::Normal, GcMode::Emergency] {
+                let plan = plan_gc(store, &world, mode, 1000).unwrap();
+                assert!(!plan.truncated);
+                for id in [41, 50, 51, 60, 61, 62, 63, 64, 65, 66, 67]
+                    .into_iter()
+                    .map(object)
+                    .chain(std::iter::once(root.clone()))
+                {
+                    let key = digest_key(&id.0);
+                    assert!(plan.reclaim.iter().all(|loc| loc.object_key != key));
+                    assert!(
+                        plan.protected.iter().any(|(loc, reason)| {
+                            loc.object_key == key && *reason == ProtectionReason::PinnedOrReachable
+                        }),
+                        "{mode:?} lost {key}"
+                    );
+                }
+                assert!(
+                    plan.reclaim
+                        .iter()
+                        .any(|loc| loc.store_path == "/cas/unrelated")
+                );
+            }
+        }
+
+        let path = fresh_path("publication-gc-ref");
+        publish(&mut SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap());
+        check(&mut SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap());
+        #[cfg(feature = "fsqlite")]
+        {
+            let path = fresh_path("publication-gc-fsq");
+            publish(&mut SqlMetadataStore::open(FsqliteEngine::open(&path).unwrap()).unwrap());
+            check(&mut SqlMetadataStore::open(FsqliteEngine::open(&path).unwrap()).unwrap());
+        }
+    }
+
+    #[test]
+    fn publication_gc_edge_failure_rolls_back_the_whole_publication() {
+        use crate::metadata_store::SqlEngine;
+
+        let mut store = SqlMetadataStore::open(RusqliteEngine::open_in_memory().unwrap()).unwrap();
+        ready_store(&mut store);
+        store
+            .engine_mut()
+            .execute(
+                "CREATE TRIGGER refuse_second BEFORE INSERT ON object_edges \
+                 WHEN EXISTS (SELECT 1 FROM object_edges) \
+                 BEGIN SELECT RAISE(ABORT, 'edge fault'); END",
+                &[],
+            )
+            .unwrap();
+        let before = store.differential_snapshot().unwrap();
+        assert!(matches!(
+            process_offer(
+                &mut store,
+                &offer(),
+                &expected_descriptor(),
+                no_committed,
+                900,
+                42,
+                CommitDurabilityProfile::RequireDurableClosure,
+                || 10,
+            ),
+            Err(OfferRefusal::Store(_))
+        ));
+        assert_eq!(store.differential_snapshot().unwrap(), before);
+    }
+
+    #[test]
     fn h011_fence_refusals_write_nothing() {
         let engine = RusqliteEngine::open_in_memory().unwrap();
         let mut store = SqlMetadataStore::open(engine).unwrap();
@@ -3685,10 +3826,11 @@ mod tests {
                 .unwrap();
             store.engine_mut().armed = true;
             assert_eq!(
-                store.commit_publication(
+                store.commit_publication_with_closure(
                     &authority_digest(&prepared.authority.coordinator),
                     Some((&prepared.authority, &|| clock.get())),
                     &row,
+                    &prepared.manifest_children(),
                 ),
                 Err(StoreError::LeaseExpired)
             );
@@ -3706,7 +3848,11 @@ mod tests {
             after
         }
 
-        for trigger in ["BEGIN", "INSERT INTO action_publications"] {
+        for trigger in [
+            "BEGIN",
+            "INSERT INTO action_publications",
+            "INSERT OR REPLACE INTO object_edges",
+        ] {
             let _reference_snapshot = scenario(
                 RusqliteEngine::open(&fresh_path("txn-expiry-ref")).unwrap(),
                 trigger,
@@ -3889,6 +4035,10 @@ mod tests {
             (
                 SameKeyUpdate::AppendEvidence,
                 "INSERT OR IGNORE INTO action_evidence_index",
+            ),
+            (
+                SameKeyUpdate::AppendEvidence,
+                "INSERT OR REPLACE INTO object_edges",
             ),
             (SameKeyUpdate::SemanticQuarantine, "BEGIN"),
             (
