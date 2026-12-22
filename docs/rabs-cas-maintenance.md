@@ -6,6 +6,11 @@ A quota breach is advisory; it never enables physical deletion, releases a pin,
 or evicts a published result. The previous startup GC audit remains available
 in this default mode.
 
+`rabsd --canonical-compile-service` and `--canonical-compile-remote-service`
+run the same thread over the store they hold, with the same settings. Up to
+version 2.1.49 only the plain daemon did. One `--canonical-compile-local`
+build doesn't start it.
+
 ## Qualify a candidate metadata engine offline
 
 The daemon and offline tools use rusqlite for production metadata.
