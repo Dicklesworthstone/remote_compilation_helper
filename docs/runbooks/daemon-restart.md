@@ -225,6 +225,32 @@ vim ~/.config/rch/config.toml
 # max_entries = 1000
 ```
 
+### Slow ownership acknowledgements
+
+If a client times out during admission, a heartbeat or release, check the
+daemon log before restarting. Operations that take at least one second emit
+warnings. Match them by build ID within the same daemon process.
+
+- `Slow build ownership update` reports the operation and total time.
+  `lock_wait_ms` covers the ownership edit gate and the active-build lock,
+  including reacquisition. `durability_wait_ms` measures how long the caller
+  waited for its snapshot sequence to become durable. Progress-only heartbeats
+  can finish without waiting for a write.
+- `Slow ownership snapshot write` reports the writer's `write_ms`, including
+  serialization and syncing the file and directory. One write can cover
+  several callers. Match their `sequence` to the inclusive range from
+  `first_sequence` through `last_sequence`. Check `success` before treating
+  the snapshot as durable. Sequences start over when the daemon restarts.
+- `Slow release-worker handling` includes `release_lock_wait_ms` before
+  ownership, slot release and completion processing. A repeated release
+  can spend most of its time waiting for the first release.
+
+The caller's wait can overlap the writer's work and the release handler's
+ownership stage. Adding these durations would count the same time twice.
+A late acknowledgement alone cannot tell you whether the command finished.
+Use `rch jobs show <wrapper-id>` to inspect the original attempt before
+considering another run.
+
 ### Stuck Builds
 
 ```bash
