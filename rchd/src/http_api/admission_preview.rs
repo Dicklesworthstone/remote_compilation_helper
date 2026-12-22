@@ -250,7 +250,7 @@ async fn observe(
     // from taking that worker. Match the execution path's steer-then-busy rule
     // rather than reporting that held capacity as immediately available.
     let held_worker = ctx.history.queue_hold_against(None);
-    let mut steered_off_hold = false;
+    let mut steered_off_holds = std::collections::HashSet::<String>::new();
     let mut steered_off_full_lanes = false;
     loop {
         // Preserve the execution path's distinction between a configured job
@@ -267,7 +267,7 @@ async fn observe(
             Some(worker) => {
                 let endpoint = worker.endpoint_snapshot().await;
                 if held_worker.as_deref() == Some(endpoint.config.id.as_str()) {
-                    steered_off_hold = true;
+                    steered_off_holds.insert(endpoint.config.id.to_string());
                     excluded.insert(endpoint.config.id.to_string());
                     continue;
                 }
@@ -311,7 +311,7 @@ async fn observe(
             return Ok(refused("durable_ownership_uncertain"));
         }
         let reason = if selected.is_none()
-            && (steered_off_hold || steered_off_full_lanes)
+            && (!steered_off_holds.is_empty() || steered_off_full_lanes)
             && result.reason != SelectionReason::SourceTopologyIncompatible
         {
             SelectionReason::AllWorkersBusy
@@ -320,6 +320,7 @@ async fn observe(
         };
         if let Some(diagnostics) = &mut result.diagnostics {
             crate::api::describe_project_exclusions(diagnostics, &causes);
+            crate::api::describe_held_workers(diagnostics, &steered_off_holds);
         }
         let response = PreviewResponse {
             protocol_version: PROTOCOL_VERSION,
@@ -1467,5 +1468,48 @@ mod tests {
         );
         assert!(preview.selection.build_id.is_none());
         assert_unowned(&ctx, 4).await;
+    }
+
+    /// bd-zlyrt: a pin on a worker held for an older build is a wait. It used
+    /// to be reported as a running build of the caller's own project.
+    #[tokio::test]
+    async fn preview_names_the_hold_on_a_pinned_worker() {
+        let _guard = rch_common::test_guard!();
+        let (ctx, _) = fixture().await;
+        let (queued, _claim) = ctx
+            .history
+            .enqueue_selection_build(
+                "another-project".into(),
+                "make -j 4".into(),
+                std::process::id(),
+                4,
+                None,
+                crate::history::QueueSelectionContract {
+                    digest: [1; 32],
+                    timeout_secs: 3600,
+                },
+            )
+            .unwrap();
+        assert!(ctx.history.claim_queue_hold(
+            queued.id,
+            queued.queued_at_mono,
+            "requested".to_string()
+        ));
+
+        let selection = observe_on_socket(&ctx, input()).await.selection;
+        assert!(selection.worker.is_none());
+        assert_eq!(selection.reason, SelectionReason::AllWorkersBusy);
+        let diagnostics = selection.diagnostics.unwrap();
+        assert_eq!(diagnostics.active_project_exclusion_count, 0);
+        let held = diagnostics
+            .workers
+            .iter()
+            .find(|worker| worker.worker_id.as_str() == "requested")
+            .unwrap();
+        assert_eq!(
+            held.reason_codes,
+            [rch_common::placement::HELD_FOR_OLDER_BUILD]
+        );
+        assert!(!held.active_project_excluded);
     }
 }

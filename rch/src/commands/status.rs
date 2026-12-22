@@ -1058,9 +1058,10 @@ fn rejection_category_from_diagnostic(
             "telemetry.stale" | "telemetry_stale" | "pressure.telemetry_gap" => {
                 Some(C::TelemetryStale)
             }
-            "slots.insufficient" | "insufficient_slots" | "insufficient_total_slots" => {
-                Some(C::InsufficientSlots)
-            }
+            "slots.insufficient"
+            | "insufficient_slots"
+            | "insufficient_total_slots"
+            | rch_common::placement::HELD_FOR_OLDER_BUILD => Some(C::InsufficientSlots),
             "runtime.missing" | "missing_runtime" => Some(C::MissingRuntime),
             "toolchain.missing" | "missing_toolchain" => Some(C::MissingToolchain),
             "target.missing" | "missing_rust_target" => Some(C::MissingRustTarget),
