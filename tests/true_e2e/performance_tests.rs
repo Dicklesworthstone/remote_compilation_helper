@@ -537,12 +537,8 @@ async fn test_worker_ssh_connection_timing() {
     logger.print_summary();
 }
 
-/// Run on a dispatcher with RCH_WORKER set to a dedicated Linux worker.
-/// A refused run or missing output fails this pilot. It never falls back to
-/// manual SSH, and its intentional failures are not successful build samples.
-#[test]
-#[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
-fn strict_remote_delivery() -> anyhow::Result<()> {
+/// The pinned live worker and a fresh copy of the probe project.
+fn live_probe_project() -> anyhow::Result<(String, tempfile::TempDir)> {
     use anyhow::{Context, ensure};
     use serde_json::Value;
     use std::process::Command;
@@ -575,6 +571,20 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         &crate::fixtures_dir().join("hello_world"),
         project.path(),
     )?;
+    Ok((worker, project))
+}
+
+/// Run on a dispatcher with RCH_WORKER set to a dedicated Linux worker.
+/// A refused run or missing output fails this pilot. It never falls back to
+/// manual SSH, and its intentional failures are not successful build samples.
+#[test]
+#[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
+fn strict_remote_delivery() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::Value;
+    use std::process::Command;
+
+    let (worker, project) = live_probe_project()?;
     let decode = |format: &str, bytes: &[u8]| -> anyhow::Result<Value> {
         let text = std::str::from_utf8(bytes)?;
         if format == "--json" {
@@ -776,6 +786,136 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The same probe through the two ways ordinary builds reach RCH: a command
+/// that the PreToolUse hook rewrote, and a plain `cargo` that finds the shim.
+/// Needs the setup of `strict_remote_delivery`, and `rch-hook` beside `rch`.
+#[test]
+#[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
+fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let (worker, project) = live_probe_project()?;
+    let rch = Path::new(env!("CARGO_BIN_EXE_rch"));
+    let programs = rch.parent().context("rch has no folder")?;
+    let home = tempfile::tempdir()?;
+    let install = Command::new(rch)
+        .args(["shim", "install", "--no-toolchains"])
+        .env("HOME", home.path())
+        .output()?;
+    ensure!(install.status.success(), "{install:?}");
+    let search_path = |first: &Path| -> anyhow::Result<std::ffi::OsString> {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let folders = [first.to_path_buf(), programs.to_path_buf()]
+            .into_iter()
+            .chain(std::env::split_paths(&inherited));
+        Ok(std::env::join_paths(folders)?)
+    };
+    let hook_path = search_path(programs)?;
+    let shim_path = search_path(&home.path().join(".rch/shims"))?;
+    let rewrite = |typed: &str| -> anyhow::Result<String> {
+        let request = json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": typed},
+            "session_id": "live-probe",
+            "hook_event_name": "PreToolUse",
+            "cwd": project.path(),
+        });
+        let mut hook = Command::new(programs.join("rch-hook"))
+            .current_dir(project.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("build rch-hook beside rch")?;
+        hook.stdin
+            .take()
+            .context("no hook input")?
+            .write_all(request.to_string().as_bytes())?;
+        let output = hook.wait_with_output()?;
+        let reply: Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("the hook let {typed} pass: {output:?}"))?;
+        let rewritten = reply["hookSpecificOutput"]["updatedInput"]["command"].as_str();
+        Ok(rewritten.with_context(|| reply.to_string())?.to_owned())
+    };
+
+    for (route, path) in [("hook", &hook_path), ("shim", &shim_path)] {
+        for exit in [0, 17, 120] {
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            let code = exit.to_string();
+            let args = [
+                "--rch-probe",
+                &nonce,
+                &code,
+                "--help-json",
+                "--capabilities",
+                "--format",
+                "toon",
+                "two words",
+            ];
+            let typed = format!(
+                "cargo run --quiet --offline -j 1 -- {}",
+                shell_words::join(args)
+            );
+            let line = if route == "hook" {
+                rewrite(&typed)?
+            } else {
+                typed.clone()
+            };
+            let run = |worker: &str| {
+                Command::new("sh")
+                    .args(["-c", &line])
+                    .current_dir(project.path())
+                    .env("PATH", path)
+                    .env("RCH_WORKER", worker)
+                    .env("RCH_REQUIRE_REMOTE", "1")
+                    .output()
+            };
+            // Refused first: had it run anyway, its report folder would make
+            // the real run below fail.
+            let refused = run("no-such-worker")?;
+            ensure!(
+                !refused.status.success()
+                    && !String::from_utf8_lossy(&refused.stdout).contains(&nonce),
+                "{route} {exit}: a refused command must not run: {refused:?}"
+            );
+            let started = Instant::now();
+            let output = run(&worker)?;
+            let stdout = std::str::from_utf8(&output.stdout)?;
+            ensure!(
+                output.status.code() == Some(exit)
+                    && stdout == format!("rch-probe {nonce}\nrch-argv {args:?}\n"),
+                "{route} {exit}: {line}: {output:?}"
+            );
+            eprintln!(
+                "nonce={nonce} route={route} exit={exit} refused={:?} ms={}",
+                refused.status.code(),
+                started.elapsed().as_millis()
+            );
+        }
+    }
+
+    // Nothing may stay reserved. A new daemon also measures its worker's speed
+    // in one slot for about a minute; a leaked slot never comes back.
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        let status = Command::new(rch).args(["--json", "status"]).output()?;
+        let status: Value = serde_json::from_slice(&status.stdout)?;
+        let used = status["data"]["daemon"]["workers"]
+            .as_array()
+            .and_then(|workers| workers.iter().find(|entry| entry["id"] == worker.as_str()))
+            .and_then(|entry| entry["used_slots"].as_u64())
+            .with_context(|| format!("{worker} is not in {status}"))?;
+        if used == 0 {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "{used} slots of {worker} leaked");
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 // =============================================================================

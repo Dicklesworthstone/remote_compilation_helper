@@ -515,6 +515,8 @@ fn retrieval_reached_terminal_decision(
 /// Count it only when both Cargo's completed receipt and this transfer identify
 /// the file in the requested target's executable tree. Both collectors still
 /// verify all required staged files before publication.
+/// A receipt that proves there was nothing to return settles the question too:
+/// after a library-only build the transfer can match only target metadata.
 fn verified_zero_outputs_after_cargo_receipt(
     manifest: &[String],
     matched: Option<u32>,
@@ -525,15 +527,16 @@ fn verified_zero_outputs_after_cargo_receipt(
 ) -> bool {
     sync_back_verified_zero_build_outputs(manifest, matched, kind, custom_target)
         && !contract.is_some_and(|contract| {
-            manifest.iter().any(|path| {
-                contract.required_files.contains(Path::new(path))
-                    && super::artifact_triple::in_scope_output_path(
-                        path,
-                        custom_target,
-                        pinned_triple,
-                    )
-                    .is_some()
-            })
+            contract.only_private_libraries
+                || manifest.iter().any(|path| {
+                    contract.required_files.contains(Path::new(path))
+                        && super::artifact_triple::in_scope_output_path(
+                            path,
+                            custom_target,
+                            pinned_triple,
+                        )
+                        .is_some()
+                })
         })
 }
 

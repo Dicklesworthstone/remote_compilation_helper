@@ -13932,6 +13932,79 @@ func TestValue(t *testing.T) {{
         }
     }
 
+    /// bd-3i4z8: after a library-only build with Cargo 1.102 the transfer can
+    /// match only target metadata. The receipt decides whether that is the
+    /// whole result, for the live collector and for a detached one.
+    #[test]
+    fn a_library_only_receipt_settles_the_zero_output_question_after_detachment() {
+        let command = "cargo build -p core";
+        let (directory, writer, worker) = preparation_fixture();
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "library-only-build".into(),
+            "abc123".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override("/data/projects/source-recovery")
+        .with_remote_cargo_target_dir_override("/worker/target");
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            vec!["/data/projects/source-recovery".into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            Some(&directory.path().join("target")),
+            Some(CompilationKind::CargoBuild),
+            command,
+            &[],
+            "abc123".into(),
+        )
+        .unwrap();
+        let metadata_only = |contract: Option<&CargoOutputContract>| {
+            verified_zero_outputs_after_cargo_receipt(
+                &[".rustc_info.json".into(), "CACHEDIR.TAG".into()],
+                Some(2),
+                Some(CompilationKind::CargoBuild),
+                true,
+                None,
+                contract,
+            )
+        };
+        assert!(metadata_only(None));
+        assert!(metadata_only(Some(&CargoOutputContract::default())));
+
+        let record = serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"kind": ["lib"], "name": "core"},
+            "filenames": [
+                "/worker/target/debug/build/core/af8f42529ad65965/out/libcore-af8f42529ad65965.rlib",
+            ],
+            "executable": null,
+            "fresh": false,
+        });
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout: format!("{record}\n{{\"reason\":\"build-finished\",\"success\":true}}\n")
+                    .into_bytes(),
+                remote_root: PathBuf::from("/worker/target"),
+                remote_project_root: None,
+            })
+            .unwrap();
+        let restored = reload_publication(&session);
+        for collector in [&session, &restored] {
+            let contract = collector.cargo_output_contract(true);
+            assert!(contract.is_some_and(CargoOutputContract::is_proven));
+            assert!(!metadata_only(contract));
+            collector.recipe.validate_cargo_retrieval_policy().unwrap();
+        }
+    }
+
     #[test]
     fn windows_cargo_preparation_preserves_existing_capture_and_refuses_exclusions() {
         for (kind, command) in [

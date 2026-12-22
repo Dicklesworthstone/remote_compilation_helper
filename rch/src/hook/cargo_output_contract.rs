@@ -90,6 +90,12 @@ pub(super) struct CargoOutputContract {
     /// a whole instead of treating the bundle root as a regular file.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(super) required_directories: BTreeSet<PathBuf>,
+    /// A complete receipt in which every library stayed in Cargo's own cache
+    /// and no other target was built. Since 1.102 Cargo no longer copies a
+    /// requested rlib to `target/<profile>/`, so such a build succeeds with
+    /// nothing to return. Without this proof an empty set is still a failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) only_private_libraries: bool,
 }
 
 pub(super) struct CargoCallerPaths<'a> {
@@ -425,6 +431,7 @@ impl CargoOutputCapture {
         let mut seen = BTreeSet::new();
         let mut required_files = BTreeSet::new();
         let mut required_directories = BTreeSet::new();
+        let mut private_libraries = false;
         let mut finished = false;
         for line in text.lines() {
             if line == PIGGYBACK_MARKER {
@@ -593,10 +600,17 @@ impl CargoOutputCapture {
                                     // cannot affect them. Executables and
                                     // runtime/static libraries remain bound
                                     // to the admitted output roots.
+                                    private_libraries = true;
                                     continue;
                                 }
+                                // Programs load a Rust dylib when they start.
+                                // Cargo copies each one out, so one left in
+                                // the cache is not explained by the rule below.
+                                let runtime_dylib =
+                                    artifact.target.kind.iter().any(|kind| kind == "dylib")
+                                        && !private_intermediate;
                                 if library_intermediate
-                                    && private_intermediate
+                                    && !runtime_dylib
                                     && matched.is_empty()
                                     && in_new_layout_build_cache(&relative_output_path(
                                         filename,
@@ -607,10 +621,13 @@ impl CargoOutputCapture {
                                     // build-dir layout inside the target root:
                                     // retrieval drops that cache tree except
                                     // --no-run executables (bd-b7lot), so a
-                                    // dependency's rlib/rmeta there is worker
-                                    // cache, not a missing output (bd-8hb65).
-                                    // A selected target's own outputs are
-                                    // still held to the contract.
+                                    // library file there is worker cache, not
+                                    // a missing output (bd-8hb65). Cargo names
+                                    // a cdylib or staticlib here only when it
+                                    // was built as a dependency; a requested
+                                    // one is reported at its copied path in
+                                    // the profile directory (bd-3i4z8).
+                                    private_libraries = true;
                                     continue;
                                 }
                                 let relative = relative_output_path(filename, remote_phase_roots)?;
@@ -721,14 +738,14 @@ impl CargoOutputCapture {
             "Cargo output receipt is missing selected targets: {}",
             missing.join(", ")
         );
-        anyhow::ensure!(
-            !required_files.is_empty() || !required_directories.is_empty(),
-            "Cargo output contract is empty"
-        );
-        Ok(CargoOutputContract {
+        let nothing_to_return = required_files.is_empty() && required_directories.is_empty();
+        let contract = CargoOutputContract {
             required_files,
             required_directories,
-        })
+            only_private_libraries: nothing_to_return && private_libraries,
+        };
+        anyhow::ensure!(contract.is_proven(), "Cargo output contract is empty");
+        Ok(contract)
     }
 
     /// Validate selected caller metadata before any file can be published and
@@ -1016,6 +1033,13 @@ impl CargoOutputCapture {
 }
 
 impl CargoOutputContract {
+    /// Names what must come back, or proves that nothing has to.
+    pub(super) fn is_proven(&self) -> bool {
+        self.only_private_libraries
+            || !self.required_files.is_empty()
+            || !self.required_directories.is_empty()
+    }
+
     /// Staged presence cannot prove delivery if the publication filters later
     /// reject required files or any part of a required bundle. Check the exact
     /// partition before the publisher changes its journal or destination.
@@ -1037,10 +1061,7 @@ impl CargoOutputContract {
     /// that could hide a failed delivery. Symlinks anywhere below the stage
     /// root cannot satisfy a required executable, even when their targets exist.
     pub(super) fn verify_staged(&self, stage_root: &Path) -> Result<()> {
-        anyhow::ensure!(
-            !self.required_files.is_empty() || !self.required_directories.is_empty(),
-            "Cargo output contract is empty"
-        );
+        anyhow::ensure!(self.is_proven(), "Cargo output contract is empty");
         let root = std::fs::symlink_metadata(stage_root).with_context(|| {
             format!(
                 "Cargo staging directory is missing: {}",
@@ -2235,11 +2256,12 @@ mod tests {
             BTreeSet::from([PathBuf::from("debug/app")])
         );
 
-        // Still refused: a runtime library in that cache, the old layout's
-        // build-script tree, and anything deeper under out/.
+        // Still refused: a Rust dylib in that cache, which programs load when
+        // they start and Cargo always copies out; the old layout's
+        // build-script tree; and anything deeper under out/.
         for refused in [
             artifact(
-                "cdylib",
+                "dylib",
                 "plugin",
                 &["/target/debug/build/plugin/0123456789abcdef/out/libplugin.so"],
                 None,
@@ -2266,6 +2288,144 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// bd-3i4z8: Cargo 1.102 reports a requested cdylib or staticlib at its
+    /// copied path, every rlib only in its build cache, and a dependency's
+    /// cdylib or staticlib only there too (records from 1.103.0-nightly).
+    fn mixed_library(copied: bool) -> serde_json::Value {
+        let cache = "/target/debug/build/kinds/363bd84e77d521bd/out";
+        let native = if copied { "/target/debug" } else { cache };
+        let mut record = artifact(
+            "lib",
+            "kinds",
+            &[
+                &format!("{native}/libkinds.so"),
+                &format!("{native}/libkinds.a"),
+                &format!("{cache}/libkinds.rlib"),
+                &format!("{cache}/libkinds.rmeta"),
+            ],
+            None,
+            false,
+        );
+        record["target"]["kind"] = json!(["cdylib", "staticlib", "rlib"]);
+        record
+    }
+
+    fn cached_library(root: &str) -> serde_json::Value {
+        let out = format!("{root}/debug/build/core/af8f42529ad65965/out");
+        artifact(
+            "lib",
+            "core",
+            &[
+                &format!("{out}/libcore-af8f42529ad65965.rlib"),
+                &format!("{out}/libcore-af8f42529ad65965.rmeta"),
+            ],
+            None,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_library_cargo_keeps_in_its_cache_is_a_success_with_nothing_to_return() {
+        let stage = tempfile::tempdir().unwrap();
+        let build = retrieval_capture("cargo build -p core");
+        // The second root is a separate build.build-dir.
+        for root in ["/target", "/cache"] {
+            let contract = build
+                .parse_receipt(&receipt(&[cached_library(root)]), Path::new("/target"))
+                .unwrap();
+            assert_eq!(
+                contract,
+                CargoOutputContract {
+                    only_private_libraries: true,
+                    ..Default::default()
+                },
+                "{root}"
+            );
+            contract.verify_staged(stage.path()).unwrap();
+            let restored: CargoOutputContract =
+                serde_json::from_value(serde_json::to_value(&contract).unwrap()).unwrap();
+            assert_eq!(restored, contract);
+        }
+
+        // Older Cargo copies the rlib out, so it is still required.
+        let copied = artifact("lib", "core", &["/target/debug/libcore.rlib"], None, false);
+        let contract = build
+            .parse_receipt(&receipt(&[copied]), Path::new("/target"))
+            .unwrap();
+        assert_eq!(
+            contract.required_files,
+            BTreeSet::from([PathBuf::from("debug/libcore.rlib")])
+        );
+        assert!(!contract.only_private_libraries);
+        assert!(contract.verify_staged(stage.path()).is_err());
+
+        // Nothing built, only a build script, or a receipt that stops early
+        // proves nothing. Neither does a journal without the proof.
+        let script = artifact(
+            "custom-build",
+            "build-script-build",
+            &["/target/debug/build/core/af8f42529ad65965/out/build-script-build"],
+            None,
+            false,
+        );
+        let truncated = format!("{}\n", cached_library("/target")).into_bytes();
+        for unproven in [receipt(&[]), receipt(&[script]), truncated] {
+            assert!(
+                build
+                    .parse_receipt(&unproven, Path::new("/target"))
+                    .is_err()
+            );
+        }
+        let unproven: CargoOutputContract =
+            serde_json::from_value(json!({"required_files": []})).unwrap();
+        assert!(unproven.verify_staged(stage.path()).is_err());
+        // A named program that Cargo did not report is still missing.
+        assert!(
+            retrieval_capture("cargo build --bin app")
+                .parse_receipt(&receipt(&[cached_library("/target")]), Path::new("/target"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_requested_native_library_is_returned_and_a_dependencys_is_not() {
+        let app = artifact(
+            "bin",
+            "app",
+            &["/target/debug/app"],
+            Some("/target/debug/app"),
+            false,
+        );
+        let contract = retrieval_capture("cargo build -p app")
+            .parse_receipt(&receipt(&[mixed_library(false), app]), Path::new("/target"))
+            .unwrap();
+        assert_eq!(
+            contract,
+            CargoOutputContract {
+                required_files: BTreeSet::from([PathBuf::from("debug/app")]),
+                ..Default::default()
+            }
+        );
+        let contract = retrieval_capture("cargo build -p kinds")
+            .parse_receipt(&receipt(&[mixed_library(true)]), Path::new("/target"))
+            .unwrap();
+        assert_eq!(
+            contract,
+            CargoOutputContract {
+                required_files: BTreeSet::from([
+                    PathBuf::from("debug/libkinds.a"),
+                    PathBuf::from("debug/libkinds.so"),
+                ]),
+                ..Default::default()
+            }
+        );
+        assert!(
+            contract
+                .verify_staged(tempfile::tempdir().unwrap().path())
+                .is_err()
+        );
     }
 
     #[test]
@@ -4229,6 +4389,7 @@ mod tests {
             ]
             .into(),
             required_directories: [PathBuf::from("target/lean/app.dSYM")].into(),
+            ..Default::default()
         };
         for excluded in [
             "target/lean/app",

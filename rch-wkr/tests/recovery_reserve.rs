@@ -356,7 +356,9 @@ fn an_exclusive_owner_blocks_admission_payloads() {
     assert_eq!(output.status.code(), Some(74), "{}", stderr(&output));
     assert!(stderr(&output).contains("recovery lease busy"));
     assert!(!fixture.marker().exists());
-    drop(held);
+    // Unlock, not only close: a child that a parallel test has forked and not
+    // yet exec'd still shares this open file, and would keep the lock alive.
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::Unlock).unwrap();
     let admitted = run(
         &admission_command(fixture.registry(), &fixture.touch_marker()),
         b"",

@@ -1635,10 +1635,10 @@ async fn test_exit_code_clang_make_success() {
     );
 
     // Classification check (Tier 4 expected)
-    log_and_assert_classification(&logger, "make clean all CC=clang", CompilationKind::Make);
+    log_and_assert_classification(&logger, "make -B all CC=clang", CompilationKind::Make);
 
     // Phase: Local baseline
-    let local_exit_code = run_local_command("make", &["clean", "all", "CC=clang"], &local_fixture);
+    let local_exit_code = run_local_command("make", &["-B", "all", "CC=clang"], &local_fixture);
 
     logger.log_with_context(
         LogLevel::Info,
@@ -1646,7 +1646,7 @@ async fn test_exit_code_clang_make_success() {
         "Local execution",
         vec![
             ("phase".to_string(), "local_baseline".to_string()),
-            ("cmd".to_string(), "make clean all CC=clang".to_string()),
+            ("cmd".to_string(), "make -B all CC=clang".to_string()),
             (
                 "exit_code".to_string(),
                 local_exit_code
@@ -1669,7 +1669,7 @@ async fn test_exit_code_clang_make_success() {
     }
 
     // Phase: Remote execution
-    let remote_cmd = format!("cd {} && make clean all CC=clang 2>&1", remote_path);
+    let remote_cmd = format!("cd {} && make -B all CC=clang 2>&1", remote_path);
     let remote_result = client.execute(&remote_cmd).await;
     let remote_exit_code = match &remote_result {
         Ok(result) => result.exit_code,
@@ -1682,7 +1682,7 @@ async fn test_exit_code_clang_make_success() {
         "Remote execution",
         vec![
             ("phase".to_string(), "remote_execution".to_string()),
-            ("cmd".to_string(), "make clean all CC=clang".to_string()),
+            ("cmd".to_string(), "make -B all CC=clang".to_string()),
             ("worker".to_string(), worker_entry.id.clone()),
             ("exit_code".to_string(), remote_exit_code.to_string()),
         ],
@@ -2927,8 +2927,8 @@ async fn test_exit_code_arbitrary() {
         panic!("Failed to connect to worker {}", worker_entry.id);
     };
 
-    // Test various exit codes
-    let test_codes = vec![0, 1, 2, 42, 100, 127, 255];
+    // Not 255: ssh reports a lost connection with it (see `test_cmd_exit_code`).
+    let test_codes = vec![0, 1, 2, 42, 100, 127, 254];
 
     for expected_code in test_codes {
         let cmd = format!("exit {}", expected_code);

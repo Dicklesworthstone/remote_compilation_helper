@@ -18,6 +18,15 @@ The existing output selection and cache exclusions remain in force; this proof
 does not turn compiler intermediates or arbitrary worker-private files into
 required deliverables.
 
+Cargo decides which library files are intermediates, and newer versions keep
+more of them in the build cache, `target/<profile>/build/<package>/<hash>/out/`:
+
+- From 1.102, a requested `rlib` stays there and is no longer copied to
+  `target/<profile>/`. A build that produces only such libraries succeeds and
+  returns no library file, as a local build would leave none in that directory.
+- A `cdylib` or `staticlib` is copied out, and so returned, only when it was
+  requested. One that was built as another crate's dependency stays on the worker.
+
 The original selection, capture mode and complete producer receipt are retained
 with the job. If collection is interrupted or one output is missing, recovery
 uses that same completed invocation without rebuilding it. No local output is
