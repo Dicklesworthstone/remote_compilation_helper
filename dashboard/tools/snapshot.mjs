@@ -46,7 +46,7 @@ import { promisify } from "node:util";
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
   canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild,
-  placementHold, validGrowthCap, workerTags,
+  packBuildTiming, placementHold, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
@@ -1353,19 +1353,24 @@ export function dispatcherFromProbe(host, probe) {
     (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object").slice(0, max);
   // Positional, not named — see `builds` in the returned object below. Field
   // order is the contract: project, command, location, worker, duration,
-  // exit code, completed_at. `src/derive.ts` and `tools/llm-view.mjs` expand it.
+  // exit code, completed_at, optional timing. Both readers use buildTimingFields.
   // rchd sends newest first. Even a damaged row occupies a place in this
   // window, so keep its location unknown rather than promoting an older row.
   const rows = status?.daemon?.recent_builds;
-  const recent = (Array.isArray(rows) ? rows : []).slice(0, 25).map((b) => [
-    b?.project_id ?? null,
-    str(b?.command, 120),
-    typeof b?.location === "string" ? b.location : null,
-    b?.worker_id ?? null,
-    num(b?.duration_ms),
-    num(b?.exit_code),
-    typeof b?.completed_at === "string" ? b.completed_at : null,
-  ]);
+  const recent = (Array.isArray(rows) ? rows : []).slice(0, 25).map((b) => {
+    const row = [
+      b?.project_id ?? null,
+      str(b?.command, 120),
+      typeof b?.location === "string" ? b.location : null,
+      b?.worker_id ?? null,
+      num(b?.duration_ms),
+      num(b?.exit_code),
+      typeof b?.completed_at === "string" ? b.completed_at : null,
+    ];
+    const timing = packBuildTiming(b?.timing);
+    if (timing) row.push(timing);
+    return row;
+  });
 
   // Hints are capped for the wire, so the cap must keep the WORST ones. A
   // plain `.slice(0, 12)` kept the first twelve in daemon order, which on a box
@@ -1565,9 +1570,9 @@ export function dispatcherFromProbe(host, probe) {
     queued_builds: (status?.daemon?.queued_builds ?? []).length,
     /**
      * Recent builds as `[project, command, location, worker_id, duration_ms,
-     * exit_code, completed_at]` tuples.
+     * exit_code, completed_at, timing?]` tuples.
      *
-     * Every one of those seven values is consumed — the drawer renders six of
+     * Every one of the seven base values is consumed — the drawer renders six of
      * them and uses `command` as the row tooltip, and both classifiers count
      * `location` to decide whether this box is offloading — so nothing can be
      * dropped. What CAN go is the key names: 121 records on a 10-machine fleet
