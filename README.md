@@ -3129,12 +3129,11 @@ remote_base = "/data/tmp/rch"
 # Explicit rsync binary. Unset lets RCH prefer a modern (3.x) rsync over the
 # stock macOS openrsync automatically; RCH_RSYNC_BIN overrides this.
 # rsync_bin = "/opt/homebrew/bin/rsync"
-# On high-latency Unix links, set a positive idle window to share one SSH
-# connection across preflight, sync, execution and retrieval. With matching
-# keepalive and idle settings, rchd can lend a pooled connection and retain
-# it for the next dispatch. If the pool is busy or unavailable, rch opens a
-# dedicated connection and closes it after cleanup. Unset or zero keeps
-# one-shot sessions, as do Windows workers and automatic recovery.
+# A dispatch to a Unix worker shares one SSH connection among its preflight,
+# sync, execution and retrieval. Zero gives every command its own connection.
+# A positive idle window also lets a dispatch borrow rchd's open connection, if
+# the keepalive and idle settings match; such a build does not survive a daemon
+# restart without recovery.
 # ssh_control_persist_secs = 60
 adaptive_compression = true
 # The extra BLAKE3 pass requires a manifest from the producing job.

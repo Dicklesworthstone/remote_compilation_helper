@@ -3,7 +3,7 @@
 ## Contents
 
 - [Defaults Worth Knowing](#defaults-worth-knowing)
-- [ControlMaster Default Is OFF](#controlmaster-default-is-off)
+- [One Shared Connection per Dispatch](#one-shared-connection-per-dispatch)
 - [Keepalives for Long Builds](#keepalives-for-long-builds)
 - [Connect / Command Timeouts](#connect--command-timeouts)
 - [Authentication Failure Triage](#authentication-failure-triage)
@@ -25,8 +25,8 @@ Most "intermittent worker failure" reports trace to SSH transport quirks: stale 
 connect_timeout       = 10s
 command_timeout       = 300s
 server_alive_interval = None   (OpenSSH default; keepalive disabled)
-control_persist_idle  = None   (uses ControlPersist=yes when control_master is true)
-control_master        = false  (default OFF — see history below)
+control_persist_idle  = None   (a connection closes with its client)
+control_master        = false  (a dispatch turns it on for its own connection, see below)
 known_hosts           = Add    (add unknown hosts to ~/.ssh/known_hosts)
 ```
 
@@ -34,25 +34,17 @@ known_hosts           = Add    (add unknown hosts to ~/.ssh/known_hosts)
 
 ---
 
-## ControlMaster Default Is OFF
+## One Shared Connection per Dispatch
 
-Recent change: commit `464a25b` flipped the default to `control_master = false` because *stale local control sockets were poisoning otherwise healthy connections* — particularly painful for multi-agent fleets where one terminating session would orphan a master and the next agent would see hangs.
+From 2.1.49 on, each dispatch to a Unix worker opens one SSH connection and shares it among its commands. The socket lives in a private directory under `~/.ssh/rch/`, and the SSH process ends with the `rch` process, so no socket outlives a build and no two builds share one. A command that cannot use the connection dials the worker itself.
 
-Opt-in if you really want connection reuse on a single-agent box:
+| `RCH_SSH_CONTROL_PERSIST_SECS` | Effect |
+|---|---|
+| unset | one connection per dispatch, as above |
+| `0` | every command opens its own connection; use it to rule sharing out as a cause |
+| `60` | also borrows the daemon's pooled connection; a daemon restart then interrupts running builds, which are kept for recovery |
 
-```bash
-export RCH_SSH_CONTROL_PERSIST_SECS=60       # enables persistence with 60s idle
-```
-
-If you opt in, expect to manually clean stale sockets occasionally:
-
-```bash
-ls /run/user/$(id -u)/openssh-* ~/.ssh/control-* ~/.ssh/cm-* "${TMPDIR:-/tmp}"/ssh-* 2>/dev/null   # /run/user is Linux-only
-ssh -O check ubuntu@<host> 2>&1 || true
-ssh -O exit ubuntu@<host> 2>&1 || true
-```
-
-A symptom signature for ControlMaster poisoning: probes succeed (`rch workers probe --all`), but `rch exec -- ...` hangs at "syncing" or "executing" with no progress for ~30s before failing.
+Up to 2.1.48, unset meant `0`. Stale sockets under `~/.ssh/control-*` or `~/.ssh/cm-*` belong to your own SSH config, not to rch.
 
 ---
 
@@ -177,7 +169,7 @@ Then `[[workers]]` uses `host = "worker-a"`. Alias-based path topology resolutio
 | Knob | Purpose |
 |---|---|
 | `RCH_SSH_SERVER_ALIVE_INTERVAL_SECS` | Keepalive interval for long-running commands (`[transfer] ssh_server_alive_interval_secs`) |
-| `RCH_SSH_CONTROL_PERSIST_SECS` | Enable ControlMaster + persist N idle seconds. `0` = disable. |
+| `RCH_SSH_CONTROL_PERSIST_SECS` | Connection sharing: unset = one per dispatch, `0` = off, `N` = also borrow the daemon's connection, kept for N idle seconds |
 | `RCH_COMPRESSION_LEVEL` | Transfer compression level (default 3). `RCH_TRANSFER_ZSTD_LEVEL` is **not** read — it only triggers a validator warning |
 | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout (default payload-aware) |
 | `[transfer.retry]` | `max_attempts 3`, `base_delay_ms 100`, `max_delay_ms 5000`, `jitter_factor 0.1`, `total_timeout_ms 30000` |

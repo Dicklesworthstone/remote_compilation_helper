@@ -144,14 +144,10 @@ Host rch-worker-1
 
 ### SSH Multiplexing (Faster Connections)
 
-To reuse one SSH connection per dispatch, set `ssh_control_persist_secs` in
-the `[transfer]` section of the RCH config (see
-[configuration.md](configuration.md)):
-
-```toml
-[transfer]
-ssh_control_persist_secs = 300
-```
+Each dispatch to a Unix worker opens one SSH connection and shares it among its
+commands. This needs no setup. `ssh_control_persist_secs` in the `[transfer]`
+section turns it off (`0`) or also borrows the daemon's open connection (a
+positive value); see [configuration.md](configuration.md).
 
 Do not give worker hosts a `ControlMaster` in your own `~/.ssh/config`. A
 shared master carries every concurrent RCH session over one connection, and the

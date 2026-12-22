@@ -262,7 +262,7 @@ Every name below is read by 1.0.58 code (`references/CONFIGURATION.md` has the f
 | `RCH_DISABLE_TARGET_REUSE=1` | Legacy per-job remote target dir instead of the pooled `.rch-target-*-pool-*`. |
 | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout (1000..=3600000); default is payload-aware. |
 | `RCH_COMPRESSION_LEVEL` | Transfer compression (default 3). (`RCH_TRANSFER_ZSTD_LEVEL` is *not* read.) |
-| `RCH_SSH_SERVER_ALIVE_INTERVAL_SECS` / `RCH_SSH_CONTROL_PERSIST_SECS` | Keepalive (recommend 15) / opt-in ControlMaster (default OFF). |
+| `RCH_SSH_SERVER_ALIVE_INTERVAL_SECS` / `RCH_SSH_CONTROL_PERSIST_SECS` | Keepalive (recommend 15) / connection sharing: unset = one per dispatch (from 2.1.49), `0` = off, positive = also borrow the daemon's. |
 | `RCH_LOG_LEVEL=debug` | Diagnostics on stderr; surfaces which fail-open path was taken. |
 | `RCH_SOCKET_PATH` | Daemon socket override. (`RCH_DAEMON_SOCKET` is read as an alias only from 2.0.0; `RCH_SOCKET_PATH` wins.) |
 | `RCH_NO_SELF_HEALING=1` / `--no-self-healing` / `--no-hook-auto-start` | Disable autostart/hook re-install for one invocation. |

@@ -361,7 +361,11 @@ async fn completion_probe_output(
     }
     #[cfg(unix)]
     {
-        rch_common::ssh::capture_control_output(&mut command, None, 8192, 64 * 1024, deadline).await
+        let mut output =
+            rch_common::ssh::capture_control_output(&mut command, None, 8192, 64 * 1024, deadline)
+                .await?;
+        crate::hook::ssh::leave_refused_ssh_sharing(&mut output.stderr);
+        Ok(output)
     }
 }
 
@@ -430,12 +434,13 @@ async fn run_source_content_rsync_capture(
         Ok::<_, std::io::Error>(())
     };
     let collect = async {
-        let ((), stdout, stderr) = tokio::try_join!(
+        let ((), stdout, mut stderr) = tokio::try_join!(
             upload,
             read_bounded_output_stream(stdout, MAX_SOURCE_CONTENT_RSYNC_OUTPUT_BYTES),
             read_bounded_output_stream(stderr, MAX_SOURCE_CONTENT_RSYNC_OUTPUT_BYTES),
         )?;
         let status = child.wait().await?;
+        crate::hook::ssh::leave_refused_ssh_sharing(&mut stderr);
         Ok::<_, std::io::Error>(std::process::Output {
             status,
             stdout,
@@ -4233,6 +4238,12 @@ impl TransferPipeline {
             );
         }
 
+        // Zero is the documented way to turn connection sharing off.
+        #[cfg(unix)]
+        let control_persist_idle = transfer_config
+            .ssh_control_persist_secs
+            .filter(|seconds| *seconds > 0)
+            .map(std::time::Duration::from_secs);
         #[cfg(unix)]
         let ssh_options = SshOptions {
             connect_timeout: rch_common::timing::scale_duration(
@@ -4241,10 +4252,8 @@ impl TransferPipeline {
             server_alive_interval: Some(std::time::Duration::from_secs(
                 transfer_config.ssh_server_alive_interval_secs.unwrap_or(15),
             )),
-            control_persist_idle: transfer_config
-                .ssh_control_persist_secs
-                .map(std::time::Duration::from_secs),
-            control_master: transfer_config.ssh_control_persist_secs.is_some(),
+            control_persist_idle,
+            control_master: control_persist_idle.is_some(),
             ..Default::default()
         };
 

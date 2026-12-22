@@ -40,12 +40,51 @@ use crate::transfer::WorkerPlatform;
 /// later supplied to `ssh`. Never lend it to a different worker configuration.
 struct OffloadSshTransport {
     worker: WorkerConfig,
-    arguments: Vec<std::ffi::OsString>,
-    shell_arguments: String,
+    /// Empty while an automatic connection is still opening.
+    attachment: Arc<OnceLock<SshAttachment>>,
+    /// Nobody asked for this connection, so commands may dial without it.
+    automatic: bool,
+    /// An automatic connection turned a command away. The rest dial directly.
+    left: AtomicBool,
     lease: Option<LeaseWatch>,
 }
 
+/// The options that attach one command to an open connection.
+struct SshAttachment {
+    arguments: Vec<std::ffi::OsString>,
+    shell_arguments: String,
+}
+
+impl SshAttachment {
+    fn new(arguments: Vec<std::ffi::OsString>) -> anyhow::Result<Self> {
+        Ok(Self {
+            shell_arguments: transport_shell_arguments(&arguments)?,
+            arguments,
+        })
+    }
+}
+
 impl OffloadSshTransport {
+    fn new(
+        worker: WorkerConfig,
+        arguments: Vec<std::ffi::OsString>,
+        lease: Option<LeaseWatch>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            worker,
+            attachment: Arc::new(OnceLock::from(SshAttachment::new(arguments)?)),
+            automatic: false,
+            left: AtomicBool::new(false),
+            lease,
+        })
+    }
+
+    fn attachment(&self) -> Option<&SshAttachment> {
+        self.attachment
+            .get()
+            .filter(|_| !self.left.load(Ordering::Relaxed))
+    }
+
     fn matches(&self, worker: &WorkerConfig) -> bool {
         self.worker.id == worker.id
             && self.worker.host == worker.host
@@ -105,16 +144,19 @@ tokio::task_local! {
     static OFFLOAD_SSH_TRANSPORT: Option<OffloadSshTransport>;
 }
 
-/// Configure explicitly requested connection reuse for a Unix dispatch.
-/// Unset and zero retain the one-shot transport; only a positive idle window
-/// opts into the existing owned foreground connection on Unix workers.
+/// The connection that a Unix dispatch shares among its commands. Zero turns
+/// sharing off, and Windows workers never share.
 fn owned_offload_ssh_options(
     worker: &WorkerConfig,
     transfer: &TransferConfig,
 ) -> Option<rch_common::ssh::SshOptions> {
+    const AUTOMATIC_IDLE_SECS: u64 = 60;
     let idle = transfer
         .ssh_control_persist_secs
-        .filter(|seconds| *seconds > 0)?;
+        .unwrap_or(AUTOMATIC_IDLE_SECS);
+    if idle == 0 {
+        return None;
+    }
     if WorkerPlatform::from_worker(worker).is_windows() {
         return None;
     }
@@ -124,17 +166,73 @@ fn owned_offload_ssh_options(
         ),
         control_master: true,
         control_persist_idle: Some(Duration::from_secs(idle)),
-        server_alive_interval: Some(Duration::from_secs(
-            transfer.ssh_server_alive_interval_secs.unwrap_or(15),
-        )),
+        // Zero leaves the interval to the user's ssh configuration.
+        server_alive_interval: Some(transfer.ssh_server_alive_interval_secs.unwrap_or(15))
+            .filter(|secs| *secs > 0)
+            .map(Duration::from_secs),
         ..Default::default()
     })
+}
+
+/// Share one connection among the commands of a dispatch without depending on
+/// it. It opens while local preparation runs. A command that starts too early,
+/// or after the connection is lost, or that the server refuses another session,
+/// dials the worker itself, as every command does without sharing.
+async fn with_automatic_offload_ssh<T>(
+    worker: WorkerConfig,
+    options: rch_common::ssh::SshOptions,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let attachment = Arc::new(OnceLock::new());
+    let context = OffloadSshTransport {
+        worker: worker.clone(),
+        attachment: Arc::clone(&attachment),
+        automatic: true,
+        left: AtomicBool::new(false),
+        lease: None,
+    };
+    let (dispatch, dispatch_over) = tokio::sync::oneshot::channel::<()>();
+    let opened = Arc::clone(&attachment);
+    // Dropping the set aborts the task, also when this dispatch is cancelled.
+    let mut connection = tokio::task::JoinSet::new();
+    connection.spawn(async move {
+        let mut client = rch_common::ssh::SshClient::new(worker, options);
+        let transport = match client.connect().await {
+            Ok(()) => client.external_transport(),
+            Err(error) => Err(error),
+        };
+        let ready = transport.and_then(|transport| {
+            let attachment = SshAttachment::new(transport.optional_arguments())?;
+            Ok((attachment, transport))
+        });
+        match ready {
+            Ok((attachment, transport)) => {
+                let _ = opened.set(attachment);
+                let _ = dispatch_over.await;
+                transport.complete();
+            }
+            // The dispatch's own commands meet and report the same fault.
+            Err(error) => debug!("No shared SSH connection for this dispatch: {error:#}"),
+        }
+        if let Err(error) = client.disconnect().await {
+            warn!("Failed to finish shared SSH connection cleanup: {error:#}");
+        }
+    });
+    let outcome = OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await;
+    drop(dispatch);
+    // A connection that is still opening has no user left. Do not wait for it.
+    if attachment.get().is_some() {
+        connection.join_next().await;
+    }
+    outcome
 }
 
 /// Prefer a matching daemon-owned connection for an explicitly opted-in Unix
 /// dispatch, keeping its lease through cancellation cleanup. Before receiving
 /// a grant, unavailable pooling falls back to the dedicated foreground owner.
 /// Neither path creates a background master or redials a lost capability.
+/// Without a setting the dispatch shares a connection it does not depend on.
+/// Borrowing the daemon's would end running builds whenever the daemon stops.
 pub(super) async fn with_owned_offload_ssh<T>(
     worker: WorkerConfig,
     transfer: &TransferConfig,
@@ -153,6 +251,9 @@ pub(super) async fn with_owned_offload_ssh<T>(
     let Some(options) = options else {
         return OFFLOAD_SSH_TRANSPORT.scope(None, operation).await;
     };
+    if transfer.ssh_control_persist_secs.is_none() {
+        return with_automatic_offload_ssh(worker, options, operation).await;
+    }
     if let (Some(build_id), Some(local_wrapper_id)) = (build_id, local_wrapper_id) {
         use rch_common::ssh_transport_lease::{
             SSH_TRANSPORT_LEASE_ACQUIRE_TIMEOUT_MS, SSH_TRANSPORT_LEASE_VERSION,
@@ -187,12 +288,7 @@ pub(super) async fn with_owned_offload_ssh<T>(
         .await
         .context("connect owned offload SSH transport")?;
     let transport = client.external_transport()?;
-    let context = OffloadSshTransport {
-        worker,
-        arguments: transport.arguments()?,
-        shell_arguments: transport.shell_args()?,
-        lease: None,
-    };
+    let context = OffloadSshTransport::new(worker, transport.arguments()?, None)?;
     let outcome = OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await;
     if outcome.is_ok() {
         transport.complete();
@@ -220,12 +316,7 @@ pub(in crate::hook) async fn with_daemon_offload_ssh<T>(
         .iter()
         .map(std::ffi::OsString::from)
         .collect::<Vec<_>>();
-    let context = OffloadSshTransport {
-        worker,
-        shell_arguments: transport_shell_arguments(&arguments)?,
-        arguments,
-        lease: Some(lease.watch()),
-    };
+    let context = OffloadSshTransport::new(worker, arguments, Some(lease.watch()))?;
     let outcome = OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await;
     if outcome.is_ok()
         && let Err(error) = lease.complete().await
@@ -282,11 +373,12 @@ pub(crate) fn offload_ssh_transport_arguments(
             context
                 .as_ref()
                 .filter(|context| context.matches(worker))
-                .map(|context| {
+                .and_then(|context| {
                     if context.revoked() {
-                        revoked_transport_arguments()
+                        Some(revoked_transport_arguments())
                     } else {
-                        context.arguments.clone()
+                        let attachment = context.attachment()?;
+                        Some(attachment.arguments.clone())
                     }
                 })
         })
@@ -312,17 +404,47 @@ pub(crate) fn offload_ssh_transport_shell_arguments(worker: &WorkerConfig) -> Op
             context
                 .as_ref()
                 .filter(|context| context.matches(worker))
-                .map(|context| {
+                .and_then(|context| {
                     if context.revoked() {
                         // Every argument is a fixed ASCII literal.
-                        "-S none -o ControlMaster=no -o ControlPersist=no -o ProxyCommand=false -o ConnectionAttempts=1 -o BatchMode=yes -T".to_owned()
+                        Some("-S none -o ControlMaster=no -o ControlPersist=no -o ProxyCommand=false -o ConnectionAttempts=1 -o BatchMode=yes -T".to_owned())
                     } else {
-                        context.shell_arguments.clone()
+                        let attachment = context.attachment()?;
+                        Some(attachment.shell_arguments.clone())
                     }
                 })
         })
         .ok()
         .flatten()
+}
+
+/// `ssh` prints a line of its own when a server's `MaxSessions` or a dead
+/// connection turns a command away, then dials the worker and runs it. Many
+/// callers accept a result only if its stderr is empty. Remove such lines and
+/// let the later commands of this dispatch dial at once.
+pub(crate) fn leave_refused_ssh_sharing(stderr: &mut Vec<u8>) {
+    let mut refused = 0;
+    for line in stderr.split_inclusive(|byte| *byte == b'\n') {
+        if !(line.starts_with(b"mux_client_") || line.starts_with(b"Control socket connect(")) {
+            break;
+        }
+        refused += line.len();
+    }
+    if refused == 0 {
+        return;
+    }
+    // A borrowed or configured connection forbids dialing. Its commands
+    // failed, and these lines say why.
+    let _ = OFFLOAD_SSH_TRANSPORT.try_with(|context| {
+        if let Some(context) = context.as_ref().filter(|context| context.automatic) {
+            debug!(
+                "Leaving the shared SSH connection: {}",
+                String::from_utf8_lossy(&stderr[..refused]).trim_end()
+            );
+            context.left.store(true, Ordering::Relaxed);
+            stderr.drain(..refused);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -331,30 +453,8 @@ pub(crate) async fn with_offload_ssh_arguments_for_test<F: std::future::Future>(
     arguments: Vec<std::ffi::OsString>,
     operation: F,
 ) -> F::Output {
-    let shell_arguments = arguments
-        .iter()
-        .map(|argument| {
-            shell_escape::escape(
-                argument
-                    .to_str()
-                    .expect("UTF-8 SSH fixture argument")
-                    .into(),
-            )
-            .into_owned()
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    OFFLOAD_SSH_TRANSPORT
-        .scope(
-            Some(OffloadSshTransport {
-                worker,
-                arguments,
-                shell_arguments,
-                lease: None,
-            }),
-            operation,
-        )
-        .await
+    let context = OffloadSshTransport::new(worker, arguments, None).expect("SSH fixture arguments");
+    OFFLOAD_SSH_TRANSPORT.scope(Some(context), operation).await
 }
 
 /// Control evidence is valid only while its original deadline is open.
@@ -2603,9 +2703,10 @@ async fn collect_offload_ssh_child(
                 None => Ok(Vec::new()),
             }
         };
-        let (upload_error, stdout_bytes, stderr_bytes) =
+        let (upload_error, stdout_bytes, mut stderr_bytes) =
             tokio::try_join!(stdin_fut, stdout_fut, stderr_fut)?;
         let status = child.wait().await?;
+        leave_refused_ssh_sharing(&mut stderr_bytes);
         // A success receipt cannot establish that an incompletely uploaded
         // program ran. Preserve the original upload error in that case.
         if status.success()
@@ -3572,6 +3673,11 @@ mod tests {
                 .await
                 .unwrap()
             );
+            // This connection forbids dialing, so its refusal is a failure's cause.
+            let refusal = b"mux_client_request_session: read from master failed\n".to_vec();
+            let mut stderr = refusal.clone();
+            leave_refused_ssh_sharing(&mut stderr);
+            assert_eq!(stderr, refusal);
             assert_eq!(
                 offload_ssh_transport_arguments(&worker),
                 Some(arguments.clone())
@@ -3627,15 +3733,15 @@ mod tests {
     }
 
     #[test]
-    fn owned_offload_reuse_requires_positive_opt_in_and_unix_worker() {
+    fn owned_offload_reuse_is_on_for_unix_workers_unless_set_to_zero() {
         let worker = WorkerConfig::default();
-        for seconds in [1, 60] {
+        for (setting, seconds) in [(None, 60), (Some(1), 1), (Some(60), 60)] {
             let transfer = TransferConfig {
-                ssh_control_persist_secs: Some(seconds),
+                ssh_control_persist_secs: setting,
                 ..TransferConfig::default()
             };
             let options = owned_offload_ssh_options(&worker, &transfer)
-                .expect("positive settings opt into an owned Unix connection");
+                .expect("a Unix dispatch shares one connection");
             assert!(options.control_master);
             assert_eq!(
                 options.control_persist_idle,
@@ -3643,13 +3749,11 @@ mod tests {
             );
             assert_eq!(options.server_alive_interval, Some(Duration::from_secs(15)));
         }
-        for setting in [None, Some(0)] {
-            let disabled = TransferConfig {
-                ssh_control_persist_secs: setting,
-                ..TransferConfig::default()
-            };
-            assert!(owned_offload_ssh_options(&worker, &disabled).is_none());
-        }
+        let disabled = TransferConfig {
+            ssh_control_persist_secs: Some(0),
+            ..TransferConfig::default()
+        };
+        assert!(owned_offload_ssh_options(&worker, &disabled).is_none());
         let configured = TransferConfig {
             ssh_control_persist_secs: Some(60),
             ssh_server_alive_interval_secs: Some(30),
@@ -3661,9 +3765,161 @@ mod tests {
                 .server_alive_interval,
             Some(Duration::from_secs(30))
         );
+        let deferred = TransferConfig {
+            ssh_server_alive_interval_secs: Some(0),
+            ..TransferConfig::default()
+        };
+        assert_eq!(
+            owned_offload_ssh_options(&worker, &deferred)
+                .unwrap()
+                .server_alive_interval,
+            None
+        );
         let mut windows = worker;
         windows.tags = vec!["os:windows".into()];
         assert!(owned_offload_ssh_options(&windows, &configured).is_none());
+    }
+
+    /// The dispatch must finish the same way whether its shared connection
+    /// opens, is refused, or never answers, and must leave no process behind.
+    #[tokio::test]
+    async fn automatic_ssh_sharing_never_decides_a_dispatch() {
+        const CASE: &str = "RCH_TEST_AUTOMATIC_SHARING";
+        const FAKE_SSH: &str = r#"#!/bin/sh
+socket=
+operation=master
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -G) operation=probe ;;
+        -O) operation=check; shift ;;
+        -S) socket=$2; shift ;;
+        -E) shift ;;
+    esac
+    shift
+done
+case "$operation" in
+    probe) printf 'hostname none\nforkafterauthentication no\n'; exit 0 ;;
+    check) exit 0 ;;
+esac
+echo "$$" >> "$HOME/masters"
+case "$RCH_TEST_AUTOMATIC_SHARING" in
+    ready) : > "$socket" ;;
+    refused) exit 255 ;;
+esac
+exec sleep 30
+"#;
+        if let Ok(case) = std::env::var(CASE) {
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+            let worker = WorkerConfig {
+                host: "shared.invalid".into(),
+                ..WorkerConfig::default()
+            };
+            let transfer = TransferConfig::default();
+            let masters = || std::fs::read_to_string(home.join("masters")).unwrap_or_default();
+            let started = Instant::now();
+            for failing in [false, true] {
+                let before = masters().lines().count();
+                let outcome =
+                    with_owned_offload_ssh(worker.clone(), &transfer, "", None, None, async {
+                        while masters().lines().count() == before
+                            || (case == "ready"
+                                && offload_ssh_transport_arguments(&worker).is_none())
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        if case == "ready" {
+                            let shell = offload_ssh_transport_shell_arguments(&worker).unwrap();
+                            assert!(shell.starts_with("'-S' "), "{shell}");
+                            // A forced proxy would forbid dialing the worker.
+                            assert!(!shell.contains("ProxyCommand"), "{shell}");
+                            let mut stderr = b"remote: mux_client_x\n".to_vec();
+                            leave_refused_ssh_sharing(&mut stderr);
+                            assert_eq!(stderr, b"remote: mux_client_x\n");
+                            assert!(offload_ssh_transport_arguments(&worker).is_some());
+                            // OpenSSH 10.2 with MaxSessions 1, then with a dead master.
+                            for refusal in [
+                                "mux_client_request_session: session request failed: \
+                                 Session open refused by peer\n",
+                                "Control socket connect(/h/m): Connection refused\n",
+                            ] {
+                                let mut stderr = format!("{refusal}from the worker\n").into_bytes();
+                                leave_refused_ssh_sharing(&mut stderr);
+                                assert_eq!(stderr, b"from the worker\n");
+                                assert!(offload_ssh_transport_arguments(&worker).is_none());
+                                assert!(offload_ssh_transport_shell_arguments(&worker).is_none());
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            assert!(offload_ssh_transport_arguments(&worker).is_none());
+                        }
+                        anyhow::ensure!(!failing, "the build's own failure");
+                        Ok(42)
+                    })
+                    .await;
+                match outcome {
+                    Ok(value) => assert!(!failing && value == 42),
+                    Err(error) => {
+                        assert!(failing);
+                        assert_eq!(error.to_string(), "the build's own failure");
+                    }
+                }
+            }
+            for pid in masters().lines() {
+                let alive = || {
+                    std::process::Command::new("/bin/kill")
+                        .args(["-0", pid])
+                        .stderr(Stdio::null())
+                        .status()
+                        .unwrap()
+                        .success()
+                };
+                while alive() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            // An unanswered connection is given up, not waited for.
+            assert!(started.elapsed() < Duration::from_secs(8));
+            std::fs::write(home.join("finished"), masters()).unwrap();
+            return;
+        }
+
+        let name = concat!(
+            module_path!(),
+            "::automatic_ssh_sharing_never_decides_a_dispatch"
+        );
+        let (_, name) = name.split_once("::").unwrap();
+        for case in ["ready", "refused", "silent"] {
+            let home = tempfile::tempdir().unwrap();
+            let bin = home.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            rch_common::testing::write_program(&bin.join("ssh"), FAKE_SSH, 0o755);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let path =
+                std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)))
+                    .unwrap();
+            let output = timeout(
+                Duration::from_secs(30),
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CASE, case)
+                    .env("HOME", home.path())
+                    .env("PATH", path)
+                    .env("RCH_MOCK_SSH", "0")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("a dispatch must not wait for its shared connection")
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let masters = std::fs::read_to_string(home.path().join("finished")).unwrap();
+            assert_eq!(masters.lines().count(), 2, "{case}: one dial per dispatch");
+        }
     }
 
     #[tokio::test]
@@ -3672,19 +3928,17 @@ mod tests {
             host: "must-not-connect.invalid".into(),
             ..WorkerConfig::default()
         };
-        for setting in [None, Some(0)] {
-            let transfer = TransferConfig {
-                ssh_control_persist_secs: setting,
-                ..TransferConfig::default()
-            };
-            let value = with_owned_offload_ssh(worker.clone(), &transfer, "", None, None, async {
-                assert!(offload_ssh_transport_arguments(&worker).is_none());
-                Ok(42)
-            })
-            .await
-            .unwrap();
-            assert_eq!(value, 42);
-        }
+        let transfer = TransferConfig {
+            ssh_control_persist_secs: Some(0),
+            ..TransferConfig::default()
+        };
+        let value = with_owned_offload_ssh(worker.clone(), &transfer, "", None, None, async {
+            assert!(offload_ssh_transport_arguments(&worker).is_none());
+            Ok(42)
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, 42);
         let mut windows = worker.clone();
         windows.tags = vec!["os:windows".into()];
         let mut mock = worker;

@@ -80,7 +80,7 @@ compression_level = 3       # env RCH_COMPRESSION_LEVEL
 remote_base = "/data/tmp/rch"   # staging base on workers (older docs said /tmp/rch)
 # sync_timeout_ms = 120000  # per-attempt source upload; unset = 30s + 1s/MiB, capped 1h (1000..=3600000)
 # ssh_server_alive_interval_secs = 15 # optional; unset by default (recommend 15 for long builds)
-# ssh_control_persist_secs = 60       # opt-in ControlMaster; 0 disables
+# ssh_control_persist_secs = 60       # unset: one shared connection per dispatch; 0 disables; >0 also borrows rchd's
 adaptive_compression = false          # tiers: <10MB→1, <200MB→3, else 7, clamped to min/max
 min_compression_level = 1
 max_compression_level = 9

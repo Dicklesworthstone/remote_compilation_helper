@@ -4151,17 +4151,17 @@ pub struct TransferConfig {
     /// When unset, build transfers use 15 seconds. Zero defers to OpenSSH configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_server_alive_interval_secs: Option<u64>,
-    /// Optional SSH connection-reuse idle window in seconds.
+    /// How a Unix dispatch shares one supervised foreground SSH connection
+    /// among its control, transfer and execution channels.
     ///
-    /// Positive values enable one supervised foreground connection across a
-    /// Unix dispatch's control, transfer and execution channels. A matching
-    /// daemon pool lends its connection under an open build-bound lease and
-    /// retains it for later dispatches; unavailable or busy pools use a
-    /// dedicated connection reaped after cleanup. No detached ControlPersist
-    /// process is left behind. Windows and automatic recovery retain their
-    /// one-shot transports.
-    /// - Unset does not request connection reuse.
-    /// - `0` disables persistence (`ControlPersist=no`).
+    /// - Unset: the dispatch opens its own connection and closes it at the
+    ///   end. A command that cannot use it dials the worker itself.
+    /// - Positive: a matching daemon pool lends its connection under an open
+    ///   build-bound lease and keeps it this many idle seconds; an unavailable
+    ///   or busy pool means a dedicated connection. A lost connection is never
+    ///   redialed.
+    /// - `0`: every command opens its own connection, as Windows workers and
+    ///   automatic recovery always do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_control_persist_secs: Option<u64>,
     /// Staging base on the worker for the transfer paths that do NOT mirror

@@ -209,18 +209,17 @@ If `rch daemon start` itself fails, you have a real problem — check `rch daemo
 
 ## SSH ControlMaster Poisoning
 
-`SshOptions::default().control_master = false` since the recent fix (commit `464a25b`). Stale local control sockets had been poisoning otherwise healthy connections.
+This concerns a `ControlMaster` for worker hosts in your own `~/.ssh/config`. All agents then share one connection, and the worker's `MaxSessions` (10 by default) turns their commands away. Remove it. rch's own connections are private to one dispatch and end with it.
 
-If you (or another agent) explicitly opted into ControlMaster via `RCH_SSH_CONTROL_PERSIST_SECS` and you start seeing intermittent `RCH-E100`/`RCH-E105` errors:
+If you see intermittent `RCH-E100`/`RCH-E105` errors, find such sockets:
 
 ```bash
 ls ~/.ssh/control-* ~/.ssh/cm-* /run/user/$(id -u)/openssh-* "${TMPDIR:-/tmp}"/ssh-* 2>/dev/null   # /run/user is Linux-only
-# If stale sockets exist, remove them (with user authorization for /run path)
 ssh -O check ubuntu@<host> 2>&1 || true
-ssh -O exit ubuntu@<host> 2>&1 || true
+ssh -O exit ubuntu@<host> 2>&1 || true   # with user authorization: this ends sessions that use it
 ```
 
-Then unset `RCH_SSH_CONTROL_PERSIST_SECS` for the next swarm run. See `SSH_TUNING.md`.
+To rule out rch's own sharing, set `RCH_SSH_CONTROL_PERSIST_SECS=0` for one run. See `SSH_TUNING.md`.
 
 ---
 

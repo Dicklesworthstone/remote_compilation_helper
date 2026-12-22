@@ -131,7 +131,7 @@ ENVIRONMENT VARIABLES:
     RCH_SOCKET_PATH       Path to daemon Unix socket
     RCH_DAEMON_TIMEOUT_MS Daemon socket connect/read timeout in ms, 100-600000 (default: 5000)
     RCH_SSH_SERVER_ALIVE_INTERVAL_SECS  SSH keepalive interval (ServerAliveInterval)
-    RCH_SSH_CONTROL_PERSIST_SECS        SSH ControlPersist idle seconds (0 disables persistence)
+    RCH_SSH_CONTROL_PERSIST_SECS        Also share the daemon's SSH connection, idle seconds (0: share none)
     RCH_COMPRESSION_LEVEL Compression level 1-22 (default: 3)
     RCH_SYNC_TIMEOUT_MS   Per-attempt source-sync timeout (default: payload-aware)
     RCH_REMOTE_TEST_THREADS Test-runner default: slots, off, or a positive count

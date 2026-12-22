@@ -1107,6 +1107,20 @@ impl OwnedSshTransport {
         Ok(arguments)
     }
 
+    /// Arguments that use this master while it accepts sessions, and dial the
+    /// worker directly when it does not. They are for commands that would
+    /// otherwise each open a connection of their own. As with
+    /// [`Self::arguments`], put them before every other SSH option.
+    #[must_use]
+    pub fn optional_arguments(&self) -> Vec<OsString> {
+        vec![
+            OsString::from("-S"),
+            self.socket.as_os_str().to_owned(),
+            OsString::from("-o"),
+            OsString::from("ControlMaster=no"),
+        ]
+    }
+
     /// Configure an otherwise empty SSH command to use this transport.
     ///
     /// # Errors

@@ -245,26 +245,25 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   for the supported command grammar and immutable recovery behavior.
 - `ssh_server_alive_interval_secs` (u64, optional) — Sets `ssh -o ServerAliveInterval`
   for remote execution and rsync transfers to reduce dropped connections on flaky networks.
-- `ssh_control_persist_secs` (u64, optional) — Positive values opt Unix dispatches
-  into one supervised foreground SSH connection, shared by preparation, transfers,
-  execution and cleanup. When daemon connection pooling is enabled and its
-  keepalive and idle settings match, the dispatch borrows the daemon's connection
-  under its admitted build and wrapper identity. The open local lease pins that
-  connection through cleanup, then leaves it warm for the next dispatch. Only
-  one external dispatch borrows a master at a time; a busy pool, an older daemon,
-  or different project settings use the existing dedicated per-dispatch connection.
-  That dedicated connection is reaped after cleanup. Both paths keep the SSH
-  process supervised, without a detached background ControlPersist process.
-  Loss of a granted lease stops new channels and retains unconfirmed work for
-  recovery; it never redials or replays an admitted command. Unset or `0` keeps
-  one-shot transports. Windows workers and automatic
-  recovery also retain their one-shot transports. Enable it for high-latency
-  workers. A dispatch makes many short SSH requests, and without it each one
-  pays a fresh handshake: several seconds per request on an intercontinental
-  link, against about half a second on a reused connection. One such setup
-  (#132) cut the fixed per-`rch exec` overhead from about 60 s to about 24 s.
-  Without a matching daemon pool, the dedicated connection lasts for one dispatch
-  only, so each `rch exec` pays one handshake.
+- `ssh_control_persist_secs` (u64, optional) — How a dispatch to a Unix worker
+  shares one SSH connection among its preparation, transfers, execution and
+  cleanup. A dispatch runs about nine short SSH commands, and each one that
+  opens its own connection pays for a full handshake.
+  - Unset: the dispatch opens one connection while it prepares locally and
+    closes it when it ends. If the connection is not open yet, breaks, or the
+    worker's `MaxSessions` turns a command away, that command connects by
+    itself, so sharing never decides whether a build can run.
+  - A positive value also lets the dispatch borrow the daemon's pooled
+    connection, which saves the remaining handshake. This needs daemon connection
+    pooling with the same keepalive and idle settings. Only one dispatch borrows a
+    worker's connection at a time; the others open their own. Commands never
+    connect by themselves in this mode: if the connection is lost, for example
+    because `rchd` restarts, the build is kept for recovery and never run again.
+  - `0`: every command opens its own connection. Windows workers and automatic
+    recovery always work this way.
+
+  The SSH process of a shared connection ends with the `rch` process that owns
+  it. No detached ControlPersist process is left behind.
 - `sync_timeout_ms` (u64, optional; `1000..=3600000`) — Per-attempt timeout for
   uploading source to the worker. When unset, RCH uses a payload-aware default:
   30 seconds plus one second per MiB at a conservative 1 MiB/s floor, capped at

@@ -396,7 +396,7 @@ instead; they apply to every worker:
 ```toml
 [transfer]
 compression_level = 9                  # rsync zstd level for transfers (default 3)
-ssh_control_persist_secs = 300         # reuse one SSH connection per dispatch (unset by default)
+ssh_control_persist_secs = 300         # also borrow rchd's open connection (unset: one per dispatch)
 ssh_server_alive_interval_secs = 30    # ssh ServerAliveInterval (15 when unset)
 source_sync_silence_timeout_secs = 300 # abort an upload silent this long (default 120)
 # sync_timeout_ms = 1200000            # per-attempt upload cap (default: 30 s + 1 s/MiB, max 1 h)

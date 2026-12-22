@@ -72,7 +72,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
