@@ -21,11 +21,11 @@ use std::path::PathBuf;
 mod command_parsing;
 
 pub(crate) use command_parsing::{
-    cargo_job_count_for_command, cargo_scheduling_prefix, estimate_cores_for_command,
-    exec_requires_remote, extract_project_name, extract_project_name_with_policy,
-    job_estimate_is_default, join_exec_command, lease_command_fingerprint,
+    ChainDirectory, PreviewCommand, cargo_job_count_for_command, cargo_scheduling_prefix,
+    estimate_cores_for_command, exec_requires_remote, extract_project_name,
+    extract_project_name_with_policy, job_estimate_is_default, lease_command_fingerprint,
     local_fallback_forbidden, preferred_workers, project_topology_local_reason,
-    role_requires_remote,
+    role_requires_remote, shell_operator_refusal,
 };
 
 // The Unix hook's exit-code contract (hook.rs). `rch` lists these codes on

@@ -229,6 +229,12 @@ rch --json diagnose "cargo test --lib" |
   jq '.data | {classification, threshold, decision, required_runtime}'
 ```
 
+Quote the whole line to ask about one with a pipe or a redirect, for example
+`rch diagnose "cargo check --lib 2>&1 | head -n 20"`. `rch diagnose` and
+`rch admit` then answer for the line as the hook reads it, and `hook_runs` in the
+JSON of `diagnose` shows what the hook puts in its place. `rch exec` starts one
+program and no shell, so it refuses such a quoted line with `RCH-E301`.
+
 ### Yarn Berry / Plug'n'Play preparation
 
 Linux workers can prepare Yarn Berry projects using the standard project-local

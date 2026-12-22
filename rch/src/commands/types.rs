@@ -602,6 +602,10 @@ pub struct DiagnoseResponse {
     pub tiers: Vec<ClassificationTier>,
     pub command: String,
     pub normalized_command: String,
+    /// What the hook makes of a command line with shell operators, such as
+    /// `cd app && rch exec -- cargo build`. Present when it offloads one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_runs: Option<String>,
     pub decision: DiagnoseDecision,
     pub threshold: DiagnoseThreshold,
     pub daemon: DiagnoseDaemonStatus,

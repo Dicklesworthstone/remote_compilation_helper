@@ -937,6 +937,7 @@ mod tests {
             tiers: Vec::new(),
             command: "cargo build".to_string(),
             normalized_command: "cargo build".to_string(),
+            hook_runs: None,
             decision: DiagnoseDecision {
                 would_intercept: true,
                 reason: "meets confidence threshold".to_string(),
@@ -1434,6 +1435,7 @@ mod tests {
             command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture".to_string(),
             normalized_command: "cargo test -p frankenterm-core --lib agent_mail -- --nocapture"
                 .to_string(),
+            hook_runs: None,
             decision: DiagnoseDecision {
                 would_intercept: true,
                 reason: "Compilation command with confidence 0.95 >= threshold 0.85".to_string(),

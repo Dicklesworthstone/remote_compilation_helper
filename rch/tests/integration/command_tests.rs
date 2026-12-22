@@ -3922,6 +3922,163 @@ fn test_diagnose_json_output() {
     crate::test_log!("TEST PASS: test_diagnose_json_output");
 }
 
+/// bd-0uh10: for one shell command line, `diagnose` and `admit` say what the
+/// hook does with it, and `exec` never passes an operator to a program.
+#[cfg(unix)]
+#[test]
+fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    init_test_logging();
+    let home = tempfile::Builder::new()
+        .prefix("rch-lines-")
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(home.path().join("app")).unwrap();
+    for tool in ["cargo", "bun"] {
+        rch_common::testing::write_program(
+            &bin.join(tool),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\nexit 99\n",
+            0o700,
+        );
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .env("RCH_SOCKET_PATH", home.path().join("no-daemon.sock"))
+            .env("RCH_CANONICAL_PROJECT_ROOT", home.path())
+            .current_dir(home.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let data = |args: &[&str]| -> Value {
+        let output = run(&[&["--no-self-healing", "--json"], args].concat(), "");
+        let document: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {output:?}"));
+        assert_eq!(document["success"], true, "{args:?}: {document}");
+        document["data"].clone()
+    };
+    let hook = |line: &str| -> Value {
+        let request = json!({"tool_name": "Bash", "tool_input": {"command": line}});
+        let output = run(&[], &request.to_string());
+        assert!(output.status.success(), "{line}: {output:?}");
+        if output.stdout.is_empty() {
+            return Value::Null;
+        }
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        answer["hookSpecificOutput"].clone()
+    };
+
+    // The line, whether it goes to a worker, and the operator that keeps
+    // `rch exec` from taking it as one argument.
+    for (line, offloaded, operator) in [
+        // The examples in README, "How RCH reads a shell command".
+        ("printf '%s' 'cargo check'", false, ""),
+        ("RUST_BACKTRACE=1 cargo test --lib", true, ""),
+        ("cargo clean", false, ""),
+        ("cargo check --lib 2>&1 | head -n 20", true, ">&"),
+        ("cat input | cargo test", false, "|"),
+        ("cargo test --lib", true, ""),
+        ("cargo build > log.txt", true, ">"),
+        ("cargo build | tee log.txt", true, "|"),
+        ("cargo build &", true, "&"),
+        // Other output filters and redirects that stay on this machine.
+        ("cargo build 2>&1", true, ">&"),
+        ("cargo build > log.txt 2>&1", true, ">"),
+        ("cargo build 2>&1 | tail -5", true, ">&"),
+        ("cargo build 2>&1 | tee log.txt", true, ">&"),
+        // Chains.
+        ("cd app && cargo build", true, "&&"),
+        ("cargo build && cargo test", true, "&&"),
+        ("bun test && echo done", false, "&&"),
+        // Everything else keeps the whole line local.
+        ("cargo build | xargs rm", false, "|"),
+        ("cargo build | grep warning | wc -l", false, "|"),
+        ("cargo build || true", false, "||"),
+        ("cargo build; echo done", false, ";"),
+        ("cargo test < input.txt", false, "<"),
+        ("(cargo build)", false, "("),
+        ("echo $(cargo build)", false, "("),
+        // A quoted operator is an argument.
+        ("cargo test -- 'a|b'", true, ""),
+        ("cargo test -- \"a && b\"", true, ""),
+    ] {
+        let answer = hook(line);
+        let rewritten = &answer["updatedInput"]["command"];
+        let diagnosis = data(&["diagnose", line]);
+        let admission = data(&["admit", line]);
+        crate::test_log!(
+            "{line:?}: hook={rewritten} normalized={} intercept={} reason={} hook_runs={} admit={} ({})",
+            diagnosis["normalized_command"],
+            diagnosis["decision"]["would_intercept"],
+            diagnosis["classification"]["reason"],
+            diagnosis["hook_runs"],
+            admission["recommendation"],
+            admission["detail"]
+        );
+        assert_eq!(rewritten.is_string(), offloaded, "hook, {line}: {answer}");
+        assert_eq!(
+            diagnosis["decision"]["would_intercept"], offloaded,
+            "diagnose, {line}: {diagnosis}"
+        );
+        assert_eq!(
+            admission["is_compilation"], offloaded,
+            "admit, {line}: {admission}"
+        );
+        if operator.is_empty() {
+            assert_eq!(diagnosis["hook_runs"], Value::Null, "{line}");
+            continue;
+        }
+        assert_eq!(diagnosis["command"], line);
+        assert_eq!(&diagnosis["hook_runs"], rewritten, "{line}");
+
+        let output = run(&["--no-self-healing", "--json", "exec", "--", line], "");
+        assert_eq!(output.status.code(), Some(1), "{line}: {output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["outcome"], "refused", "{line}: {envelope}");
+        assert_eq!(envelope["error_code"], "RCH-E301", "{line}: {envelope}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains(&format!("refusing `{operator}`")),
+            "{line}: {message}"
+        );
+    }
+    let calls = std::fs::read_to_string(home.path().join("calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("build") && !calls.contains("test"),
+        "a program was started: {calls}"
+    );
+
+    // The caller's shell has read the operators of separate arguments.
+    let literal = data(&["diagnose", "cargo", "build", "|", "xargs", "rm"]);
+    assert_eq!(literal["command"], "cargo build '|' xargs rm");
+    assert_eq!(literal["decision"]["would_intercept"], true, "{literal}");
+
+    // The hook refuses a build that must run on a worker but can't.
+    let strict = "RCH_REQUIRE_REMOTE=1 cargo build | xargs rm";
+    assert_eq!(hook(strict)["permissionDecision"], "deny");
+    assert_eq!(data(&["admit", strict])["recommendation"], "defer");
+}
+
 // =============================================================================
 // Workers Subcommand Tests
 // =============================================================================

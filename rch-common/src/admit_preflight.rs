@@ -831,17 +831,19 @@ pub fn preflight(command: &str, proof_policy: bool) -> AdmitPreflight {
         compound
     };
 
-    // The whole command is a compilation if any sub-command classifies as one;
-    // capabilities are the union across compilation sub-commands.
-    let mut is_compilation = false;
+    // The hook decides on the whole line: `cargo build | xargs rm` stays local
+    // although one part is a compilation. Capabilities are the union across
+    // the compilation sub-commands of a line that it offloads.
+    let is_compilation = classify_command_detailed(command)
+        .classification
+        .is_compilation;
     let mut family: Option<String> = None;
     let mut required = RequiredCapabilities::default();
     let mut host_targets = Vec::new();
     for part in &compound {
         let detail = classify_command_detailed(part);
         let c = &detail.classification;
-        if c.is_compilation {
-            is_compilation = true;
+        if is_compilation && c.is_compilation {
             if let Some(kind) = c.kind
                 && family.is_none()
             {
@@ -2054,14 +2056,19 @@ mod tests {
     #[test]
     fn compound_shell_form_is_split_and_unioned() {
         let p = preflight("cargo build && bun test", false);
-        assert!(
-            p.compound.len() >= 2,
-            "compound must be split: {:?}",
-            p.compound
-        );
-        // It is compilation if either part is, and capabilities union.
-        if p.is_compilation {
-            assert!(p.required.needs_cargo || p.required.needs_bun);
+        assert_eq!(p.compound, ["cargo build", "bun test"]);
+        assert!(p.is_compilation);
+        assert!(p.required.needs_cargo && p.required.needs_bun);
+    }
+
+    #[test]
+    fn a_line_that_the_hook_leaves_alone_is_local() {
+        for command in ["cargo build | xargs rm", "bun test && echo done"] {
+            let p = preflight(command, false);
+            assert!(!p.is_compilation, "{command}");
+            assert_eq!(p.family, None, "{command}");
+            assert_eq!(p.required, RequiredCapabilities::default(), "{command}");
+            assert_eq!(p.base_recommendation, AdmitRecommendation::Local);
         }
     }
 

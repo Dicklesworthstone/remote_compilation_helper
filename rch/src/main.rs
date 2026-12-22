@@ -5392,8 +5392,9 @@ async fn handle_config(action: ConfigAction, ctx: &OutputContext) -> Result<()> 
 }
 
 async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::diagnose(&joined, dry_run, ctx).await?;
+    let preview = hook::PreviewCommand::new(&command);
+    preview.enter_directory()?;
+    commands::diagnose(&preview, dry_run, ctx).await?;
     Ok(())
 }
 
@@ -5405,8 +5406,12 @@ async fn handle_admit(
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::admit(&joined, job, require_tool, worker, require_remote, ctx).await
+    let preview = hook::PreviewCommand::new(&command);
+    if job && let Some(refusal) = hook::shell_operator_refusal(&command) {
+        anyhow::bail!(refusal);
+    }
+    preview.enter_directory()?;
+    commands::admit(&preview, job, require_tool, worker, require_remote, ctx).await
 }
 
 /// `rch cache warm` per-worker result (br-4zm6u). Emitted in the JSON
