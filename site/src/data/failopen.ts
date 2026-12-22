@@ -68,15 +68,15 @@ export const scenarios: Scenario[] = [
     example: "cargo test --workspace",
     normal: {
       outcome: "local",
-      line: "[RCH] local (selection error: queue_timeout)",
+      line: "[RCH] local (selection error: queue_timeout; blocked when the queue wait ended: slots.insufficient (bolt))",
       exit: "the build’s own",
       text: "The build waits in the daemon’s queue for up to {queue}. If a slot frees up, it runs there. Only when the wait runs out does it run here.",
     },
     strict: {
       outcome: "refused",
-      line: refusal("selection error: queue_timeout"),
+      line: refusal("selection error: queue_timeout; blocked when the queue wait ended: slots.insufficient (bolt)"),
       exit: "103",
-      text: "Same queue and wait. When the wait runs out, rch refuses instead of using your cores.",
+      text: "Same queue and wait. When the wait runs out, rch refuses instead of using your cores, and names what blocked each worker.",
     },
   },
   {
