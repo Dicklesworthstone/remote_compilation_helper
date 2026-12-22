@@ -845,7 +845,7 @@ mod tests {
         assert!(cmd.contains(
             "__gc_walk \"$__rt\" 8 -name \".rch-target-*-job-*\" -o -name \".rch-target-*-pid-*\" >> \"$__all\""
         ));
-        assert!(cmd.contains("-type d \\( \\( \"$@\" \\) -prune"));
+        assert!(cmd.contains("-o \\( \"$@\" \\) -prune"));
         assert!(!cmd.contains("for proj in \"$base\"/*"));
         // Base is canonicalized with `cd … && pwd -P` (defensive vs symlinks).
         // 40d410c8 captures it behind a sentinel byte so `$(…)` cannot trim

@@ -86,6 +86,7 @@ mod unix {
     use std::fs::File;
     use std::io::Read as _;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     const MAX_ENTRIES: usize = 65_536;
     const MAX_ROOT_PROBES: usize = 65_536;
@@ -97,6 +98,43 @@ mod unix {
         .union(OFlags::NOCTTY)
         .union(OFlags::CLOEXEC);
     const DIRECTORY_FLAGS: OFlags = FILE_FLAGS.union(OFlags::DIRECTORY);
+
+    /// How long a complete scan may be repeated while builds keep the registry busy.
+    const SETTLE_BUDGET: Duration = Duration::from_secs(10);
+    const SETTLE_PAUSE: Duration = Duration::from_millis(250);
+
+    /// Another build touched the registry during the scan or held its lock.
+    /// Nothing is wrong with the records, so a later complete scan can succeed.
+    #[derive(Debug)]
+    struct RegistryBusy(&'static str);
+
+    impl std::fmt::Display for RegistryBusy {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "source-claim inventory {}", self.0)
+        }
+    }
+
+    impl std::error::Error for RegistryBusy {}
+
+    /// Repeat a complete scan while the registry is only busy. A sweep without
+    /// this inventory leaves every recorded project alone for a whole cycle,
+    /// and on a worker with 29,000 entries half of the single scans were
+    /// refused (bd-lvebw). Any other error is final, and no scan reuses what an
+    /// earlier one read.
+    fn settled<T>(budget: Duration, mut scan: impl FnMut() -> Result<T>) -> Result<T> {
+        let started = Instant::now();
+        loop {
+            match scan() {
+                Err(error)
+                    if error.downcast_ref::<RegistryBusy>().is_some()
+                        && started.elapsed() < budget =>
+                {
+                    std::thread::sleep(SETTLE_PAUSE);
+                }
+                result => return result,
+            }
+        }
+    }
 
     struct Budget {
         entries: usize,
@@ -360,10 +398,9 @@ mod unix {
                 )?;
             }
         }
-        ensure!(
-            same_record(&before, &rustix::fs::fstat(directory)?),
-            "source-claim inventory directory changed during enumeration"
-        );
+        if !same_record(&before, &rustix::fs::fstat(directory)?) {
+            return Err(RegistryBusy("directory changed during enumeration").into());
+        }
         Ok(())
     }
 
@@ -403,8 +440,11 @@ mod unix {
             lock_before.st_nlink == 1,
             "source-claim metadata lock has aliases"
         );
-        rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared)
-            .context("source-claim inventory metadata lock is busy")?;
+        match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Err(RegistryBusy("metadata lock is busy").into()),
+            Err(error) => return Err(error).context("lock source-claim inventory metadata"),
+        }
         verify_directory(&parent, name, &registry)?;
         scan_directory(&registry, Path::new(path), roots, budget, after_read)?;
         for child in ["released", "cancelled"] {
@@ -438,7 +478,9 @@ mod unix {
     }
 
     pub(super) fn inventory(registries: &[&str]) -> Result<SourceClaimRootsInventory> {
-        inventory_with(registries, Budget::default(), |_| {})
+        settled(SETTLE_BUDGET, || {
+            inventory_with(registries, Budget::default(), |_| {})
+        })
     }
 
     // A grant can refer to an alias, or to an output that has not been
@@ -470,14 +512,17 @@ mod unix {
             RetainedJobInventory, RetainedJobTree, RetainedJobVerdict, SCHEMA_VERSION,
         };
 
-        let mut budget = Budget {
-            job_holds: Some(BTreeSet::new()),
-            ..Budget::default()
-        };
-        let mut roots = BTreeSet::new();
-        for registry in registries {
-            scan_registry(registry, &mut roots, &mut budget, &mut |_| {})?;
-        }
+        let (roots, budget) = settled(SETTLE_BUDGET, || {
+            let mut budget = Budget {
+                job_holds: Some(BTreeSet::new()),
+                ..Budget::default()
+            };
+            let mut roots = BTreeSet::new();
+            for registry in registries {
+                scan_registry(registry, &mut roots, &mut budget, &mut |_| {})?;
+            }
+            Ok((roots, budget))
+        })?;
         // Never hold the registry lock while inspecting output or receipts.
         let mut holds = BTreeSet::new();
         if !roots.is_empty() {
@@ -585,6 +630,55 @@ mod unix {
             fn inventory(&self) -> Result<SourceClaimRootsInventory> {
                 inventory(&[self.registry.to_str().unwrap()])
             }
+
+            /// One scan, without repeating it while the registry is busy.
+            fn scan(&self, after_read: impl FnMut(&Path)) -> Result<SourceClaimRootsInventory> {
+                inventory_with(
+                    &[self.registry.to_str().unwrap()],
+                    Budget::default(),
+                    after_read,
+                )
+            }
+        }
+
+        #[test]
+        fn a_busy_registry_is_scanned_again_and_a_damaged_record_is_not() {
+            let fixture = Fixture::new();
+            fixture.claim("", "ab01", &[&fixture.source]);
+            // What a starting build does: a lock file appears during the scan.
+            // The wait keeps it apart from the claim on a coarse file clock.
+            let interrupt = |scan: usize| {
+                std::thread::sleep(Duration::from_millis(20));
+                fs::write(fixture.registry.join(format!("{scan}.lock")), []).unwrap();
+            };
+
+            let mut scans = 0;
+            let settled_inventory = settled(Duration::from_secs(60), || {
+                scans += 1;
+                let scan = scans;
+                fixture.scan(|_| {
+                    if scan < 3 {
+                        interrupt(scan);
+                    }
+                })
+            })
+            .unwrap();
+            assert_eq!(scans, 3);
+            assert_eq!(settled_inventory.roots, [fixture.source.to_str().unwrap()]);
+
+            // The wait is bounded, and then nothing is returned.
+            let error = settled(Duration::ZERO, || fixture.scan(|_| interrupt(9))).unwrap_err();
+            assert!(format!("{error:#}").contains("changed during enumeration"));
+
+            // Damage is not contention: the first refusal is final.
+            let mut scans = 0;
+            let error = settled(Duration::from_secs(60), || {
+                scans += 1;
+                fixture.scan(|record| fs::write(record, "/changed/record\n").unwrap())
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("record changed"), "{error:#}");
+            assert_eq!(scans, 1);
         }
 
         #[cfg(target_os = "linux")]
@@ -778,7 +872,8 @@ mod unix {
             fixture.claim("released", "ab01", &[&fixture.source]);
             let lock = fs::File::open(fixture.registry.join("metadata.lock")).unwrap();
             rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
-            assert!(format!("{:#}", fixture.inventory().unwrap_err()).contains("lock is busy"));
+            let busy = settled(Duration::ZERO, || fixture.scan(|_| {})).unwrap_err();
+            assert!(format!("{busy:#}").contains("lock is busy"));
             // Unlock rather than close: a sibling test's fork can keep the lock
             // until its exec, and the next refusal must come from the symlink.
             rustix::fs::flock(&lock, FlockOperation::Unlock).unwrap();
