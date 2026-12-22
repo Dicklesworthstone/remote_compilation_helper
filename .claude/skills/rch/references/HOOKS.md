@@ -89,17 +89,22 @@ never emitted on the hook path, and diagnostics go to stderr.
 
 ## What Gets Intercepted
 
-Observed against 2.1.48 (`scripts/protocol_test.sh` reproduces):
+Observed against 2.1.48 (`scripts/protocol_test.sh` reproduces). The rows marked † need
+a release after 2.1.49; up to 2.1.49 those lines are left alone:
 
 | Command | Result |
 |---|---|
 | `cargo build\|check\|clippy\|doc\|test\|nextest run\|bench\|run`, `rustc` | rewritten (`cargo run` included) |
 | `RUST_BACKTRACE=1 cargo test`, `env X=1 cargo build` | rewritten with the env prefix preserved *inside* the command |
 | `cd /data/projects/x && cargo check` | `cd … && rch exec -- cargo check` |
-| `cargo build --release 2>&1 \| tee build.log`, `cargo build \| wc -l` | rewritten — a single pipe stage whose consumer is a benign pager (`tee head cat grep less more tail wc rg`); any other consumer, a second stage, `;`, `\|\|`, input redirects or subshells → not intercepted (verified: `cargo build ; cargo test` and `cargo build \|\| echo failed` stay local) |
+| `cargo build --release 2>&1 \| tee build.log`, `cargo build \| wc -l` | rewritten if the consumer is a benign pager (`tee head cat grep less more tail wc rg`); any other consumer or an input redirect → not intercepted |
+| `cargo build 2>&1 \| grep error \| head`, `cargo test \| sed … \| cut -c1-200` † | rewritten: several stages are fine if each is a benign pager or one of `awk cut sed sort tr uniq` |
 | `cargo build &` | rewritten (`rch exec -- cargo build &`) — backgrounding is *not* an exclusion |
 | `cargo build && cargo test` | every build in the chain is rewritten |
-| `cargo test && echo ok`, `cd x && cargo check 2>&1 \| tail -5` | **not intercepted**: the last command of an `&&` chain must be a plain build. Use separate commands. The shim still catches `cargo` here, but not `bun`, `go` or `make` |
+| `cargo build ; cargo test`, `cargo build \|\| echo failed`, `cargo test && echo ok`, `cd x && cargo check 2>&1 \| tail -5`, several lines † | every build in the list gets its own `rch exec -- `; all other text stays as it is |
+| a line with a heredoc, `( … )`, `{ …; }`, `$(…)`, backquotes, a loop, `if`, `case` or a function | **not intercepted** as a whole. The shim still catches `cargo` here, but not `bun`, `go` or `make` |
+| `export PATH=/usr/bin; cargo build` | **not intercepted**: `rch` might not be found there. `export PATH="$HOME/bin:$PATH"` is fine |
+| `export RUSTFLAGS=…; cargo build`, `source .env; cargo test`, `set -a; …` | **not intercepted**: the variable would not reach the worker. Write it in front of the build. In an `&&` chain that ends in a plain build it is still rewritten, and the variable is lost unless `[environment] allowlist` names it |
 | `gcc/g++/clang/clang++`; `make`, `cmake --build`, `ninja`, `meson compile` | rewritten (no runtime requirement) |
 | `bun test`, `bun typecheck`, `tsc` | rewritten; require a worker with Bun / Node — otherwise `rch exec` falls open with `[RCH] local (no workers with Bun installed)` |
 | `go build\|test\|vet`, `nix build\|nix-build\|nix flake check\|nix develop -c …\|nix shell -c …` | rewritten if `execution.allowlist` has the tool. The default list does. A config file written by an older rch can lack `go`, `nix` or `tsc`; the command then runs locally with `[RCH] local (command 'go' not in execution.allowlist)`. Check with `rch config get execution.allowlist`. The runtime gate applies inside `rch exec` (`no workers with Go installed`) |
@@ -111,9 +116,12 @@ Observed against 2.1.48 (`scripts/protocol_test.sh` reproduces):
 
 Inline `RCH_*=…` prefixes are **part of the command text**, not the hook's
 environment — `RCH_ENABLED=0 cargo build` is rewritten like any other build.
-To keep a build local from inside an agent, use `.rch/config.toml`
-`[general] force_local = true`; the cargo shim honors it too. Do not add
-`RCH_CARGO_WRAPPER_BYPASS=1`, which the shim refuses.
+To keep a project's builds local, use `.rch/config.toml`
+`[general] force_local = true`; the cargo shim honors it too. For one build, write
+`RCH_SHIM_LOCAL_IDE=1` in front of it. The shim always runs that build locally; the
+hook leaves the line alone in releases after 2.1.49 †, and up to 2.1.49 it rewrites a
+single command and an `&&` chain anyway. Do not add `RCH_CARGO_WRAPPER_BYPASS=1`,
+which the shim refuses.
 
 ## What the Hook Never Does
 

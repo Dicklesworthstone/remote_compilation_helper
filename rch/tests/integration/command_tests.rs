@@ -4110,12 +4110,15 @@ fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
         // Chains.
         ("cd app && cargo build", true, "&&"),
         ("cargo build && cargo test", true, "&&"),
-        ("bun test && echo done", false, "&&"),
+        ("bun test && echo done", true, "&&"),
+        // Other lists, and a pipeline with several readers.
+        ("cd app && cargo build 2>&1 | tail -5", true, "&&"),
+        ("cargo build || true", true, "||"),
+        ("cargo build; echo done", true, ";"),
+        ("cd app\ncargo build > log.txt\ncargo test", true, "\\n"),
+        ("cargo build | grep warning | wc -l", true, "|"),
         // Everything else keeps the whole line local.
         ("cargo build | xargs rm", false, "|"),
-        ("cargo build | grep warning | wc -l", false, "|"),
-        ("cargo build || true", false, "||"),
-        ("cargo build; echo done", false, ";"),
         ("cargo test < input.txt", false, "<"),
         ("(cargo build)", false, "("),
         ("echo $(cargo build)", false, "("),

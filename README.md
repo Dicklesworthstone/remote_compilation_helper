@@ -200,7 +200,8 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
 - Watch modes, and pipelines, redirects or background jobs that offloading could change.
   Simple forms such as `cargo build > log.txt`, `cargo build | tee log.txt` and
-  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine.
+  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine. So are
+  the builds in a list such as `cd app; cargo test || echo failed`.
 
 ### How RCH reads a shell command
 
@@ -218,6 +219,21 @@ reason. The hook can make this decision without probing every worker.
 | `cargo clean` | The caller wants to modify the local target directory. |
 | `cargo check --lib 2>&1 \| head -n 20` | The hook can keep this output filter on the caller and offload the build. |
 | `cat input \| cargo test` | Moving just the test would separate it from its input stream. |
+| `cd app; cargo test \|\| echo failed` | Only `cargo test` goes to a worker. Your shell runs the rest and sees the test's exit status. |
+
+The hook reads a whole list of commands joined by `;`, `&&`, `||`, `&` or line
+breaks. It puts `rch exec -- ` in front of each build that can go to a worker and
+changes nothing else in the line. Four kinds of lines run as they are:
+
+- Lines with a heredoc, a subshell or group, `$(…)`, backquotes, a loop, `if`,
+  `case` or a function. The hook does not follow those.
+- Lines that replace `PATH` before the build, since your shell might then not find `rch`.
+- Lists that export a variable before the build which RCH does not send along, for
+  example `export RUSTFLAGS=-Dwarnings; cargo build`. Write it in front of the build
+  instead (`RUSTFLAGS=-Dwarnings cargo build`), and it goes with it. RCH takes care of
+  `CARGO_TARGET_DIR`, `TMPDIR`, `RUSTUP_TOOLCHAIN`, Cargo's profile settings and its
+  own `RCH_*` variables.
+- Lines that set `RCH_SHIM_LOCAL_IDE=1`, which keeps a build on this machine.
 
 This distinction matters when diagnosing a surprising decision. For example,
 the following prints the classifier's answer alongside the hook's decision.

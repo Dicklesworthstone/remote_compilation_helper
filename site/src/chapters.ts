@@ -184,8 +184,8 @@ function storm(ask: D.Ask) {
 
 /* ---------- 02 The hook ---------- */
 const PRESETS: [group: string, cmds: string[]][] = [
-  ["Builds", ["cargo test --workspace", "cd crates/api && cargo clippy -- -D warnings", "RUST_BACKTRACE=1 cargo t", "cargo build 2>&1 | tail -20", 'bash -c "cargo check"', "go test ./...", "make -j32", "tsc --noEmit"]],
-  ["Stay local", ["git status", "cargo install ripgrep", "bun install", "cargo fmt --check", "cargo watch -x test", "cargo build --release && ./target/release/app", "npm test"]],
+  ["Builds", ["cargo test --workspace", "cd crates/api && cargo clippy -- -D warnings", "RUST_BACKTRACE=1 cargo t", "cargo build 2>&1 | tail -20", "cargo build --release && ./target/release/app", 'bash -c "cargo check"', "go test ./...", "make -j32", "tsc --noEmit"]],
+  ["Stay local", ["git status", "cargo install ripgrep", "bun install", "cargo fmt --check", "cargo watch -x test", "for i in 1 2 3; do cargo test; done", "npm test"]],
 ];
 export const FIRST_COMMAND = "cargo test --workspace";
 

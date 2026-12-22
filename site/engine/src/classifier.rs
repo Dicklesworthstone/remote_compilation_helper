@@ -8,9 +8,9 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 #[derive(serde::Serialize)]
 struct Answer {
-    /// What the hook acts on: `classify_command`, the function `rch` calls.
+    /// What the hook acts on: `classify_shell_line`, the function `rch hook` calls.
     hook: patterns::Classification,
-    /// The per-tier trace `rch diagnose` prints: `classify_command_detailed`.
+    /// The per-tier trace `rch diagnose` prints: `classify_shell_line_detailed`.
     details: patterns::ClassificationDetails,
 }
 
@@ -18,8 +18,8 @@ struct Answer {
 #[wasm_bindgen]
 pub fn classify(command: &str) -> String {
     let answer = Answer {
-        hook: patterns::classify_command(command.trim()),
-        details: patterns::classify_command_detailed(command),
+        hook: patterns::classify_shell_line(command.trim()),
+        details: patterns::classify_shell_line_detailed(command),
     };
     serde_json::to_string(&answer).unwrap_or_else(|_| String::from("null"))
 }

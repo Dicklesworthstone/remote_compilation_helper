@@ -20,8 +20,9 @@ no arguments before each Bash tool call and passes the call as JSON on stdin.
 - An offloadable build: `rch` returns the command rewritten to
   `rch exec -- <command>`. Other `tool_input` fields (such as `timeout` and
   `run_in_background`) are copied into `updatedInput`.
-- A compound command (`cd x && cargo build`) is rewritten without a
-  `permissionDecision`, so your own permission rules still decide.
+- In a line with several commands (`cd x && cargo build`, `cargo test; ls`) each
+  build gets its own `rch exec -- `. The answer has no `permissionDecision`, so
+  your own permission rules still decide.
 - Errors fail open: if `rch` cannot read or parse its input, the original
   command runs unchanged.
 

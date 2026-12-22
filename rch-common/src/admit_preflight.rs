@@ -20,7 +20,8 @@ use crate::admission_rejection::{AdmissionRejectionSummary, RejectionClass};
 use crate::capability_probe::CapabilityRequirement;
 use crate::patterns::{
     CompilationKind, cargo_xwin_compilation_kind, classify_command, classify_command_detailed,
-    native_tool_for_command, normalize_command, split_shell_commands, split_wrapper_word,
+    classify_shell_line_detailed, native_tool_for_command, normalize_command, shell_line_commands,
+    split_shell_commands, split_wrapper_word,
 };
 
 /// The decisive recommendation `rch admit` returns.
@@ -821,7 +822,7 @@ fn unique_host_os(hosts: impl IntoIterator<Item = &'static str>) -> Option<Strin
 /// caller's strict/proof-remote setting (from env/flags). Pure.
 #[must_use]
 pub fn preflight(command: &str, proof_policy: bool) -> AdmitPreflight {
-    let compound: Vec<String> = split_shell_commands(command)
+    let compound: Vec<String> = shell_line_commands(command)
         .into_iter()
         .map(Into::into)
         .collect();
@@ -834,14 +835,14 @@ pub fn preflight(command: &str, proof_policy: bool) -> AdmitPreflight {
     // The hook decides on the whole line: `cargo build | xargs rm` stays local
     // although one part is a compilation. Capabilities are the union across
     // the compilation sub-commands of a line that it offloads.
-    let is_compilation = classify_command_detailed(command)
+    let is_compilation = classify_shell_line_detailed(command)
         .classification
         .is_compilation;
     let mut family: Option<String> = None;
     let mut required = RequiredCapabilities::default();
     let mut host_targets = Vec::new();
     for part in &compound {
-        let detail = classify_command_detailed(part);
+        let detail = classify_shell_line_detailed(part);
         let c = &detail.classification;
         if is_compilation && c.is_compilation {
             if let Some(kind) = c.kind
@@ -2063,12 +2064,31 @@ mod tests {
 
     #[test]
     fn a_line_that_the_hook_leaves_alone_is_local() {
-        for command in ["cargo build | xargs rm", "bun test && echo done"] {
+        for command in ["cargo build | xargs rm", "(bun test)", "bun test | sh; ls"] {
             let p = preflight(command, false);
             assert!(!p.is_compilation, "{command}");
             assert_eq!(p.family, None, "{command}");
             assert_eq!(p.required, RequiredCapabilities::default(), "{command}");
             assert_eq!(p.base_recommendation, AdmitRecommendation::Local);
+        }
+    }
+
+    #[test]
+    fn builds_in_a_shell_list_need_what_each_of_them_needs() {
+        let one = |command: &str| preflight(command, false);
+        for command in [
+            "bun test 2>&1 | tail -3; cargo check || echo failed",
+            "cd app\nbun test\ncargo check > log 2>&1\ncat log",
+        ] {
+            let p = one(command);
+            assert!(p.is_compilation, "{command}");
+            assert_eq!(p.base_recommendation, AdmitRecommendation::Offload);
+            assert_eq!(
+                p.required.needs_cargo,
+                one("cargo check").required.needs_cargo
+            );
+            assert_eq!(p.required.needs_bun, one("bun test").required.needs_bun);
+            assert!(p.required.needs_cargo && p.required.needs_bun, "{command}");
         }
     }
 

@@ -771,7 +771,7 @@ Read by the integration points described in
   `OTEL_EXPORTER_OTLP_ENDPOINT`), `RCH_OTEL_EXPORT_INTERVAL_SECS`,
   `OTEL_SERVICE_NAME` — OTLP metrics export.
 - `RCH_SHIM_LOCAL_IDE` — set to `1` to make the cargo shim run that build
-  locally.
+  locally. The agent hook leaves a command with `RCH_SHIM_LOCAL_IDE=1` in it alone.
 
 RCH runs no pre-build, post-build or worker-selection scripts, so it sets no
 variables for them.

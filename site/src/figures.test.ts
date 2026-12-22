@@ -393,7 +393,8 @@ describe("classifier: the real engine and the hook's rewrite", () => {
     ['bash -c "cargo check"', "rch exec -- cargo check"],
     ["git status", null],
     ["cargo install ripgrep", null],
-    ["cargo build --release && ./target/release/app", null],
+    ["cargo build --release && ./target/release/app", "rch exec -- cargo build --release && ./target/release/app"],
+    ["for i in 1 2 3; do cargo test; done", null],
     // The engine answers as the hook on a Unix dispatcher does (engine/build.rs), not as a wasm32 target.
     ["go build -o bin/app ./cmd/app", "rch exec -- go build -o bin/app ./cmd/app"],
   ])("%s", (cmd, expected) => expect(rewrite(cmd, ask(cmd).hook, F.confidenceThreshold)).toBe(expected));
