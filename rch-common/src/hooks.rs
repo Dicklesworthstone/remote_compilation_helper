@@ -233,14 +233,22 @@ impl<'a> HookSettings<'a> {
             .open(parent.join(".rch-settings.lock"))?;
         gate.try_lock()
             .context("Agent settings are busy. Retry after other edits finish")?;
-        validate()?;
-        if dry_run {
-            return Ok(());
-        }
-        if let Some((text, _)) = &self.original {
-            create_backup(self.path, text.as_bytes())?;
-        }
-        atomic_write(self, content, validate)
+        let publish = || {
+            validate()?;
+            if dry_run {
+                return Ok(());
+            }
+            if let Some((text, _)) = &self.original {
+                create_backup(self.path, text.as_bytes())?;
+            }
+            atomic_write(self, content, validate)
+        };
+        let published = publish();
+        // Closing the file is not enough. A child that another thread is
+        // starting holds a copy of it until it execs, and the lock with it,
+        // so the next edit would find the settings busy.
+        let _ = gate.unlock();
+        published
     }
 }
 
@@ -1423,6 +1431,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn hook_edits_do_not_find_their_own_lock_in_a_child_being_started() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("settings.json");
+        let settings = HookSettings::read(&path).unwrap();
+        let done = AtomicBool::new(false);
+        let failures = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        let _ = std::process::Command::new("true").status();
+                    }
+                });
+            }
+            let failures = (0..2_000)
+                .filter_map(|_| settings.publish(b"{}", true).err())
+                .collect::<Vec<_>>();
+            done.store(true, Ordering::Relaxed);
+            failures
+        });
+        assert!(
+            failures.is_empty(),
+            "{} edits failed, first: {:#}",
+            failures.len(),
+            failures[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn hook_edit_preserves_mode_and_refuses_symlinks_locks_and_custom_removal() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let directory = TempDir::new().unwrap();
@@ -1438,7 +1476,7 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(read().edit_claude(Some("rch-hook"), true).is_err());
         assert!(read().edit_claude(Some("rch-hook"), false).is_err());
-        drop(lock);
+        lock.unlock().unwrap();
         assert_eq!(directory.path().read_dir().unwrap().count(), 1);
         assert!(read().edit_claude(Some("rch-hook"), false).unwrap());
         assert_eq!(mode(), 0o640);
