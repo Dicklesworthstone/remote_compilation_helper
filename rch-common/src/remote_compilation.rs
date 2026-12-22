@@ -12,7 +12,9 @@
 use crate::binary_hash::{
     BinaryHashResult, CanaryVerdict, classify_returned_canary, compute_binary_hash,
 };
-use crate::gc_roots::{remote_cargo_home_base_prelude, remote_cargo_home_expr};
+use crate::gc_roots::{
+    RCH_CARGO_HOME_BASE_VAR, remote_cargo_home_base_prelude, remote_cargo_home_expr,
+};
 use crate::mock::{self, MockConfig, MockRsync, MockRsyncConfig, MockSshClient};
 use crate::rsync_flavor::{RsyncFlavor, configure_rsync_remote_args, resolve_rsync_cached};
 use crate::ssh::{OwnedProcessGroup, SshClient, SshOptions};
@@ -651,12 +653,12 @@ impl RemoteCompilationTest {
         Ok(())
     }
 
-    /// Build the project on the remote worker.
-    async fn build_remote(&self) -> Result<()> {
+    /// The shell command that builds the project on the worker, with a unique
+    /// cargo home per attempt to prevent cache lock contention.
+    fn remote_build_command(&self) -> String {
         let remote_path = self.remote_project_path();
         let escaped_remote_path = escape(Cow::from(&remote_path));
 
-        // Generate a unique cargo home per build attempt to prevent cache lock contention.
         let session_id = Uuid::new_v4().simple().to_string();
         // `cargo_home` is a shell *expression* (`${RCH_CH_BASE}/rch-cargo-home-…`)
         // resolved on the worker by the prelude below — double-quote it (not
@@ -672,9 +674,16 @@ impl RemoteCompilationTest {
         } else {
             "cargo build"
         };
+        // The base can belong to root, with only the durable cache below it open
+        // to the worker user. Ordinary builds need nothing else there, so they
+        // work on such a worker, and so must this one: use the project instead.
+        // The fallback stays out of the shared prelude, which also decides
+        // where the durable cache is (GH #182).
         // Preserve the cargo status after removing the isolated cache.
-        let build_cmd = format!(
-            "{cargo_home_base_prelude}; mkdir -p -- {} {} && cd {} && CARGO_HOME={} CARGO_TARGET_DIR={} CARGO_INCREMENTAL=0 {}; status=$?; rm -rf -- {}; exit $status",
+        format!(
+            "{cargo_home_base_prelude}; \
+             [ -w \"${{{RCH_CARGO_HOME_BASE_VAR}}}\" ] || {RCH_CARGO_HOME_BASE_VAR}={escaped_remote_path}; \
+             mkdir -p -- {} {} && cd {} && CARGO_HOME={} CARGO_TARGET_DIR={} CARGO_INCREMENTAL=0 {}; status=$?; rm -rf -- {}; exit $status",
             quoted_cargo_home,
             escaped_cargo_target_dir,
             escaped_remote_path,
@@ -682,8 +691,12 @@ impl RemoteCompilationTest {
             escaped_cargo_target_dir,
             cargo_args,
             quoted_cargo_home
-        );
+        )
+    }
 
+    /// Build the project on the remote worker.
+    async fn build_remote(&self) -> Result<()> {
+        let build_cmd = self.remote_build_command();
         debug!(
             "Running remote build with isolated cargo cache: {}",
             build_cmd
@@ -806,7 +819,6 @@ impl RemoteCompilationTest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gc_roots::RCH_CARGO_HOME_BASE_VAR;
     use crate::mock::{
         MockConfig, MockRsyncConfig, clear_global_invocations, clear_mock_overrides,
         global_rsync_invocations_snapshot, global_ssh_invocations_snapshot, is_mock_enabled,
@@ -1763,6 +1775,46 @@ wait
         );
 
         logger.pass();
+    }
+
+    /// Runs the canary's command under `sh`, with a stand-in for cargo that
+    /// reports its cargo home, on a worker whose temp base is or is not open
+    /// to the user (GH #182).
+    #[cfg(unix)]
+    #[test]
+    fn remote_build_keeps_its_cargo_home_where_the_user_can_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap();
+        let mut test = RemoteCompilationTest::new(WorkerConfig::default(), "/src/canary".into());
+        test.remote_base = directory.path().join("it's remote").display().to_string();
+        let project = PathBuf::from(test.remote_project_path());
+        for mode in [0o755, 0o555] {
+            let base = directory.path().join(format!("base-{mode:o}"));
+            std::fs::create_dir(&base).unwrap();
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(mode)).unwrap();
+            // Root writes to the closed base too, and then may keep using it.
+            let open = tempfile::tempfile_in(&base).is_ok();
+            assert!(open || mode == 0o555);
+
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "cargo() {{ [ -d \"$CARGO_HOME\" ] && printf '%s' \"$CARGO_HOME\"; return 7; }}; {}",
+                    test.remote_build_command()
+                ))
+                .env("TMPDIR", &base)
+                .output()
+                .unwrap();
+
+            // Cargo ran, and its status is the command's.
+            assert_eq!(output.status.code(), Some(7), "{output:?}");
+            let home = PathBuf::from(String::from_utf8(output.stdout).unwrap());
+            let expected = if open { &base } else { &project };
+            assert_eq!(home.parent(), Some(expected.as_path()));
+            assert!(!home.exists(), "the cargo home is removed after the build");
+        }
     }
 
     /// The prelude must never bake in `/tmp`: it resolves the staging base on the
