@@ -7041,7 +7041,11 @@ mkdir -p {source}
         )
     }
 
+    /// Windows workers have no disk supervisor and so no receipt (bd-wlkkr).
     pub(crate) fn remote_disk_receipt_path(&self) -> Option<String> {
+        if self.worker_platform.is_windows() {
+            return None;
+        }
         self.disk_budget.map(|_| {
             let nonce = self
                 .deadline_marker
@@ -7103,6 +7107,83 @@ mkdir -p {source}
         )
     }
 
+    /// Windows workers have no build disk supervisor (rch-wkr's needs Unix
+    /// process ownership), so they get a typed degraded policy (bd-wlkkr, JE
+    /// 2026-12-18): measure free space on every build root right before the
+    /// workload, refuse with a `started:false` RCH-E330 receipt when it cannot
+    /// cover this build's growth allowance plus the protected floor or cannot
+    /// be measured, and otherwise warn that growth during the build is not
+    /// limited. Concurrent builds on the worker are covered only by the
+    /// daemon's reservation ledger, which uses its own disk telemetry.
+    fn windows_disk_floor_check(
+        &self,
+        budget: rch_common::BuildDiskBudget,
+        roots: &[String],
+        command: &str,
+    ) -> String {
+        // A warm allowance relies on a target pool this check cannot prove.
+        let growth = budget
+            .warm_policy
+            .map_or(budget.max_growth_bytes, |policy| {
+                policy.cold_growth_bytes.max(budget.max_growth_bytes)
+            });
+        let need_kib = budget.min_free_bytes.saturating_add(growth).div_ceil(1024);
+        let unmeasured = escape(Cow::Owned(self.disk_failure_line(
+            "could not measure free space on this Windows worker's build volume; nothing was started",
+            false,
+        )));
+        let refusal_head = escape(Cow::Owned(format!(
+            "{}_DISK_BUDGET:{{\"reason\":\"admission\",\"free_bytes\":",
+            self.deadline_marker
+        )));
+        let detail = format!(
+            "free space at build start cannot cover this build's {growth}-byte growth allowance \
+             and the protected floor; Windows workers check disk space only at build start"
+        );
+        let refusal_tail = escape(Cow::Owned(format!(
+            ",\"growth_bytes\":0,\"max_growth_bytes\":{},\"min_free_bytes\":{},\"started\":false,\"detail\":{}}}",
+            budget.max_growth_bytes,
+            budget.min_free_bytes,
+            serde_json::Value::String(detail)
+        )));
+        let gib = |bytes: u64| {
+            format!(
+                "{:.1}",
+                bytes as f64 / rch_common::BuildDiskBudget::GIB as f64
+            )
+        };
+        let warning_head = escape(Cow::Borrowed(
+            "[RCH] warning: this Windows worker has no build disk supervisor: ",
+        ));
+        let warning_tail = escape(Cow::Owned(format!(
+            " GiB was free at start (this build needs {} GiB of growth plus the {} GiB floor); \
+             disk growth during the build is not limited",
+            gib(growth),
+            gib(budget.min_free_bytes)
+        )));
+        let roots = roots
+            .iter()
+            .map(|root| escape(Cow::Borrowed(root.as_str())).into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shift = rch_common::capability_probe::DF_COUNT_SHIFT;
+        // Measure each root's closest existing ancestor, as the capability
+        // probe does; a negative available count means none is available.
+        format!(
+            "(rch_free=; for rch_root in {roots}; do rp=$rch_root; \
+while [ ! -e \"$rp\" ] && [ ! -L \"$rp\" ]; do parent=$(dirname -- \"$rp\") || break; \
+[ \"$parent\" != \"$rp\" ] || break; rp=$parent; done; \
+a=$(df -Pk \"$rp\" 2>/dev/null | awk 'NR==2{{{shift} print $(4+s)}}'); \
+case $a in -[0-9]*) a=0;; esac; \
+case $a in ''|*[!0-9]*) printf '\\n%s\\n' {unmeasured} >&2; exit 120;; esac; \
+if [ -z \"$rch_free\" ] || [ \"$a\" -lt \"$rch_free\" ]; then rch_free=$a; fi; done; \
+if [ -z \"$rch_free\" ]; then printf '\\n%s\\n' {unmeasured} >&2; exit 120; fi; \
+if [ \"$rch_free\" -lt {need_kib} ]; then \
+printf '\\n%s%s%s\\n' {refusal_head} \"$((rch_free * 1024))\" {refusal_tail} >&2; exit 120; fi; \
+printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2) && {{ {command}\n}}"
+        )
+    }
+
     fn wrap_with_disk_budget(
         &self,
         command: &str,
@@ -7112,18 +7193,6 @@ mkdir -p {source}
         let Some(budget) = self.disk_budget else {
             return command.to_owned();
         };
-        if self.worker_platform.is_windows() {
-            let line = escape(Cow::Owned(self.disk_failure_line(
-                "worker platform has no safe build disk supervisor",
-                false,
-            )));
-            return format!(
-                "sh -c {}",
-                escape(Cow::Owned(format!(
-                    "printf '\\n%s\\n' {line} >&2; exit 120"
-                )))
-            );
-        }
         let mut outputs = managed_dirs.to_vec();
         if !outputs.contains(&self.remote_cargo_target_dir()) {
             outputs.push(self.remote_cargo_target_dir());
@@ -7137,6 +7206,9 @@ mkdir -p {source}
             .unwrap_or_else(|| self.remote_path());
         if !outputs.contains(&source_root) {
             outputs.push(source_root);
+        }
+        if self.worker_platform.is_windows() {
+            return self.windows_disk_floor_check(budget, &outputs, command);
         }
         let probes = outputs.clone();
         let cargo_cache = self.cargo_disk_cache.as_ref().map(|cache| {
@@ -7577,6 +7649,11 @@ exit \"$__rch_disk_status\"; }}"
                 return Err(failure.into());
             }
             return Err(RemoteExecutionUnconfirmed.into());
+        }
+        // A Windows build passed its start-of-build floor check and ran
+        // without a supervisor, which is what reports usage (bd-wlkkr).
+        if self.worker_platform.is_windows() {
+            return Ok(());
         }
         let mut complete_usage = false;
         for line in result.stderr.split_inclusive('\n') {
@@ -16213,6 +16290,215 @@ Number of files transferred: 42
             remote_build_jobs: RemoteBuildJobs::Off,
             ..Default::default()
         })
+    }
+
+    /// Run `command` under `sh` with a fake Git Bash `df` in `directory`
+    /// reporting `available` KiB on a filesystem whose name has a space
+    /// (`None`: df fails). Returns the result and the paths df was asked to
+    /// measure (bd-wlkkr).
+    #[cfg(unix)]
+    fn run_with_fake_git_bash_df(
+        directory: &Path,
+        available: Option<&str>,
+        command: &str,
+    ) -> (CommandResult, Vec<String>) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = directory.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let measured = directory.join("df-paths");
+        let df = bin.join("df");
+        let body = match available {
+            Some(available) => format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$2\" >> '{}'\n\
+                 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\n\
+                 printf 'C:/Program Files/Git 104857600 10 {available} 1%% /\\n'\n",
+                measured.display()
+            ),
+            None => "#!/bin/sh\nexit 1\n".to_owned(),
+        };
+        std::fs::write(&df, body).unwrap();
+        std::fs::set_permissions(&df, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        let paths = std::fs::read_to_string(&measured)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (result, paths)
+    }
+
+    /// Run a Windows worker's whole remote command for `printf ran` against
+    /// the fake Git Bash `df` (bd-wlkkr).
+    #[cfg(unix)]
+    fn run_windows_disk_check(
+        available: Option<&str>,
+        warm_policy: Option<rch_common::BuildDiskWarmPolicy>,
+    ) -> (TransferPipeline, CommandResult, Vec<String>) {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let mut pipeline = disk_budget_test_pipeline(&workspace, None, 20)
+            .with_worker_platform(WorkerPlatform::Windows);
+        if let Some(policy) = warm_policy {
+            let mut budget = pipeline.disk_budget.unwrap();
+            budget.warm_policy = Some(policy);
+            pipeline = pipeline.with_disk_budget(Some(budget));
+        }
+        let command = pipeline.build_remote_command("printf ran", None);
+        assert!(
+            !command.contains("no safe build disk supervisor"),
+            "{command}"
+        );
+        let (result, paths) = run_with_fake_git_bash_df(root.path(), available, &command);
+        (pipeline, result, paths)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_disk_check_measures_a_missing_root_at_its_closest_existing_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let pipeline = disk_budget_test_pipeline(root.path(), None, 20)
+            .with_worker_platform(WorkerPlatform::Windows);
+        let missing = root.path().join("not/yet/target");
+        let script = pipeline.windows_disk_floor_check(
+            pipeline.disk_budget.unwrap(),
+            &[missing.to_str().unwrap().to_owned()],
+            "printf ran",
+        );
+        let (result, paths) = run_with_fake_git_bash_df(root.path(), Some("9216"), &script);
+        assert_eq!(
+            (result.exit_code, result.stdout.as_str()),
+            (0, "ran"),
+            "{result:?}"
+        );
+        assert_eq!(paths, [root.path().to_str().unwrap()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_build_runs_when_free_space_covers_growth_and_floor() {
+        // 8 MiB growth + 1 MiB floor = 9216 KiB: exactly enough.
+        let (pipeline, result, paths) = run_windows_disk_check(Some("9216"), None);
+        assert_eq!(
+            (result.exit_code, result.stdout.as_str()),
+            (0, "ran"),
+            "{result:?}"
+        );
+        assert!(
+            result.stderr.contains(
+                "[RCH] warning: this Windows worker has no build disk supervisor: 0 GiB was free \
+                 at start (this build needs 0.0 GiB of growth plus the 0.0 GiB floor); disk \
+                 growth during the build is not limited"
+            ),
+            "{result:?}"
+        );
+        // The source root and the target directory were both measured.
+        assert!(
+            paths.iter().any(|path| path.ends_with("/work")),
+            "{paths:?}"
+        );
+        assert!(
+            paths.iter().any(|path| path.ends_with("/work/.rch-target")),
+            "{paths:?}"
+        );
+        pipeline.ensure_remote_disk_budget(&result).unwrap();
+        assert_eq!(pipeline.remote_disk_receipt_path(), None);
+        // A workload's own failure is still the build's result.
+        let failed = CommandResult {
+            exit_code: 101,
+            ..result
+        };
+        pipeline.ensure_remote_disk_budget(&failed).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_build_is_refused_before_start_below_growth_plus_floor() {
+        for (available, free_bytes) in [("9215", 9215 * 1024), ("-5", 0)] {
+            let (pipeline, result, _) = run_windows_disk_check(Some(available), None);
+            assert_eq!(
+                (result.exit_code, result.stdout.as_str()),
+                (120, ""),
+                "{result:?}"
+            );
+            assert!(!result.stderr.contains("[RCH] warning"), "{result:?}");
+            let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            let failure = error
+                .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                .unwrap_or_else(|| panic!("{error:?}"));
+            assert_eq!(failure.reason, "admission");
+            assert_eq!(failure.free_bytes, free_bytes);
+            assert_eq!(
+                (failure.max_growth_bytes, failure.min_free_bytes),
+                (8 << 20, 1 << 20)
+            );
+            assert!(failure.is_prelaunch_admission_refusal(), "{failure:?}");
+            assert_eq!(failure.exit_code, Some(120));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_build_is_refused_when_free_space_cannot_be_measured() {
+        // df fails outright, or reports no figures (Git Bash's `-`).
+        for available in [None, Some("-")] {
+            let (pipeline, result, _) = run_windows_disk_check(available, None);
+            assert_eq!(
+                (result.exit_code, result.stdout.as_str()),
+                (120, ""),
+                "{result:?}"
+            );
+            let error = pipeline.ensure_remote_disk_budget(&result).unwrap_err();
+            let failure = error
+                .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+                .unwrap_or_else(|| panic!("{error:?}"));
+            assert_eq!(failure.reason, "monitor_unavailable");
+            assert!(!failure.started && failure.growth_bytes == 0, "{failure:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_build_needs_the_cold_allowance_for_a_warm_budget() {
+        let pool = rch_common::BuildDiskPool {
+            identity: [1; 32],
+            state: [2; 32],
+            retained_bytes: 1,
+        };
+        let mut pools = [None; 8];
+        pools[0] = Some(pool);
+        let policy = rch_common::BuildDiskWarmPolicy {
+            cold_growth_bytes: 32 << 20,
+            pools,
+        };
+        assert!(policy.valid_for_budget(8 << 20));
+        // 32 MiB cold growth + 1 MiB floor = 33792 KiB.
+        let (pipeline, refused, _) = run_windows_disk_check(Some("33791"), Some(policy));
+        assert_eq!(
+            (refused.exit_code, refused.stdout.as_str()),
+            (120, ""),
+            "{refused:?}"
+        );
+        let error = pipeline.ensure_remote_disk_budget(&refused).unwrap_err();
+        let failure = error
+            .downcast_ref::<RemoteBuildDiskBudgetExceeded>()
+            .unwrap_or_else(|| panic!("{error:?}"));
+        assert_eq!(failure.reason, "admission");
+        let (pipeline, ran, _) = run_windows_disk_check(Some("33792"), Some(policy));
+        assert_eq!((ran.exit_code, ran.stdout.as_str()), (0, "ran"), "{ran:?}");
+        pipeline.ensure_remote_disk_budget(&ran).unwrap();
     }
 
     #[test]

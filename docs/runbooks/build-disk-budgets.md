@@ -491,14 +491,29 @@ process-start identities, and `setsid` for the tracked SSH launch. macOS uses
 The accounting directory and receipt locations must support the required Unix
 permissions, locking, and atomic replacement operations.
 
-Missing worker support, unsupported platforms such as Windows, or unverifiable process
-identity refuse guarded execution before the workload starts. If monitoring
+Missing worker support or unverifiable process identity refuse guarded
+execution before the workload starts. If monitoring
 becomes unavailable after launch, the job is stopped and cannot be replayed
 automatically. Linux uses pidfds where available to terminate surviving
 background descendants safely. Kernels without pidfd support and macOS fail
 closed when such descendants require cleanup without a safe individual-process
 signal mechanism. Ordinary foreground completion does not require that fallback.
 See [worker recovery](worker-recovery.md) for ownership and cancellation recovery.
+
+### Windows workers
+
+Windows workers have no build disk supervisor, so they get a reduced check.
+Right before the workload starts, the worker measures free space under each
+build root with Git Bash `df`. The build is refused with a `started: false`
+`RCH-E330` receipt unless that space covers the job's growth allowance plus the
+protected floor. The reason is `admission` when the space is too small and
+`monitor_unavailable` when it cannot be measured. A warm budget must cover its
+cold allowance, because the check cannot prove the target pool. A build that
+passes prints one `[RCH] warning:` line saying that growth during the build is
+not limited. The worker then runs the build without stopping it at its budget
+and without reporting usage for footprint learning. Concurrent builds on one
+Windows worker are bounded only by the daemon's reservation ledger, which uses
+the daemon's own disk telemetry.
 
 ## Configuration and diagnosis
 

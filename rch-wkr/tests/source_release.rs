@@ -285,6 +285,17 @@ fn only_coherent_cancellation_yields_75_and_never_retires_durable_records() {
 }
 
 #[test]
+fn pair_waiting_before_its_claim_exists_yields_when_that_claim_is_cancelled() {
+    let fixture = Fixture::new();
+    let mut waiter = fixture.waiter("pair", None);
+    waiter.assert_waiting();
+    fixture.record("", "claim");
+    waiter.assert_waiting();
+    fixture.record("", "cancelling");
+    waiter.finish(75);
+}
+
+#[test]
 fn corrupted_conflicting_or_unrelated_snapshots_keep_waiting_for_explicit_release() {
     for problem in [
         "fence-only",
