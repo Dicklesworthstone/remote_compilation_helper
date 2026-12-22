@@ -369,7 +369,7 @@ fn real_environment_reads_keep_each_layouts_value_and_never_replay() {
             let expression = if read == "env" {
                 format!("env!(\"{variable}\")")
             } else {
-                format!("option_env!(\"{variable}\").unwrap_or(\"ABSENT\")")
+                format!("match option_env!(\"{variable}\") {{ Some(v) => v, None => \"ABSENT\" }}")
             };
             fixture.source(&format!("pub const MESSAGE: &str = {expression};\n"));
             for round in 0..2 {
