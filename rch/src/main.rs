@@ -1550,7 +1550,7 @@ remains available for the operator to decide whether all conditions are resolved
         /// Review this explicit condition; never infer it from the reason text
         #[arg(long, value_enum)]
         verify_disabled: Option<commands::types::DisabledWorkerCheck>,
-        /// Required free GiB on every observed build/temp filesystem (disk only)
+        /// Required free GiB on each build, temporary and configured staging filesystem (disk only)
         #[arg(long, requires = "verify_disabled", required_if_eq("verify_disabled", "disk"), value_parser = parse_worker_probe_free_gib)]
         min_free_gib: Option<f64>,
     },

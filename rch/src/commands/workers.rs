@@ -107,9 +107,23 @@ fn format_named_tool_matrix(capabilities: &WorkerCapabilities) -> String {
 }
 
 #[cfg(unix)]
-async fn probe_connected_worker_capabilities(client: &SshClient) -> Result<WorkerCapabilities> {
+fn worker_capabilities_command(worker: &WorkerConfig) -> Result<String> {
+    let staging = rch_common::capability_probe::capability_staging_argument(worker)
+        .map_err(anyhow::Error::msg)?;
+    Ok(format!(
+        "{}\nrch_wkr_locate || {{ echo RCH_WKR_NOT_INSTALLED >&2; exit 127; }}\n\
+         exec \"$RCH_WKR\" capabilities{staging}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL
+    ))
+}
+
+#[cfg(unix)]
+async fn probe_connected_worker_capabilities(
+    client: &SshClient,
+    worker: &WorkerConfig,
+) -> Result<WorkerCapabilities> {
     let output = client
-        .execute("if command -v rch-wkr >/dev/null 2>&1; then rch-wkr capabilities; else ~/.local/bin/rch-wkr capabilities; fi")
+        .execute(&worker_capabilities_command(worker)?)
         .await
         .context("worker capability command failed")?;
     if !output.success() {
@@ -119,7 +133,15 @@ async fn probe_connected_worker_capabilities(client: &SshClient) -> Result<Worke
             output.stderr.trim()
         );
     }
-    serde_json::from_str(&output.stdout).context("worker capability JSON was invalid")
+    parse_worker_capabilities(worker, &output.stdout)
+}
+
+#[cfg(any(unix, test))]
+fn parse_worker_capabilities(worker: &WorkerConfig, stdout: &str) -> Result<WorkerCapabilities> {
+    let mut capabilities: WorkerCapabilities =
+        serde_json::from_str(stdout).context("worker capability JSON was invalid")?;
+    capabilities.bind_staging_disk(worker.remote_base.as_deref());
+    Ok(capabilities)
 }
 
 #[cfg(any(unix, test))]
@@ -447,14 +469,19 @@ fn review_time_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-#[cfg(any(unix, test))]
+// A reload can leave a familiar ID pointing at a different host or account.
+fn same_worker_endpoint(worker: &WorkerConfig, live: &WorkerStatusFromApi) -> bool {
+    live.id == worker.id.as_str() && live.host == worker.host && live.user == worker.user
+}
+
 fn matching_worker_status<'a>(
     worker: &WorkerConfig,
     status: Option<&'a DaemonFullStatusResponse>,
 ) -> Option<&'a WorkerStatusFromApi> {
-    status?.workers.iter().find(|live| {
-        live.id == worker.id.as_str() && live.host == worker.host && live.user == worker.user
-    })
+    status?
+        .workers
+        .iter()
+        .find(|live| same_worker_endpoint(worker, live))
 }
 
 #[cfg(any(unix, test))]
@@ -572,11 +599,28 @@ fn evaluate_disable_condition(
                     None => missing.push(name),
                 }
             }
+            // Staging is independent of both the project and temporary mounts.
+            // A missing or mismatched reply retains an unmeasured requested root.
+            if let Some(staging) = &capabilities.staging_disk {
+                match staging.measured_gb() {
+                    Some((free, _)) if free < minimum => {
+                        return (
+                            ConditionPresent,
+                            format!(
+                                "staging filesystem for {:?} has {free:.2} GiB free, below the requested {minimum:.2} GiB",
+                                staging.root
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                    None => missing.push("configured staging filesystem"),
+                }
+            }
             if missing.is_empty() {
                 (
                     ConditionCleared,
                     format!(
-                        "all three fresh filesystem measurements meet {minimum:.2} GiB; this is not admission for an unbudgeted build"
+                        "all required fresh filesystem measurements meet {minimum:.2} GiB; this is not admission for an unbudgeted build"
                     ),
                 )
             } else {
@@ -602,9 +646,7 @@ fn attach_disable_review(
     result: &mut WorkerProbeResult,
     now_unix_ms: u64,
 ) {
-    let same_endpoint = |live: &&WorkerStatusFromApi| {
-        live.id == worker.id.as_str() && live.host == worker.host && live.user == worker.user
-    };
+    let same_endpoint = |live: &&WorkerStatusFromApi| same_worker_endpoint(worker, live);
     let before = before.filter(same_endpoint);
     let after = after.filter(same_endpoint);
     result.admin_disable_status_known = after.is_some_and(|live| {
@@ -614,7 +656,7 @@ fn attach_disable_review(
             || (live.admin_disable.is_none()
                 && matches!(
                     live.status.as_str(),
-                    "healthy" | "degraded" | "unreachable" | "draining" | "drained"
+                    "healthy" | "degraded" | "unreachable" | "draining" | "drained" | "pinned_only"
                 ))
     });
     // Keep an older hold visible when the current daemon snapshot is unavailable
@@ -787,45 +829,34 @@ fn format_worker_disk(disk: &WorkerDiskInfo) -> String {
     )
 }
 
-/// Apply the daemon's current capacity once, before choosing an output format.
-/// Missing daemon data retains the configured ceiling for offline inspection.
-fn apply_live_worker_slots(
-    workers: &mut [WorkerConfig],
-    daemon_status: Option<&DaemonFullStatusResponse>,
-) {
-    let Some(status) = daemon_status else {
-        return;
-    };
-    for worker in workers {
-        if let Some(live) = status
-            .workers
-            .iter()
-            .find(|live| live.id == worker.id.as_str())
-        {
-            worker.total_slots = live.total_slots;
-        }
-    }
-}
-
+/// Enrich both output formats from the same endpoint. Without a match, keep
+/// the configured ceiling and omit live readings, including ID-only scores.
 fn worker_info_with_status(
     worker: &WorkerConfig,
     daemon_status: Option<&DaemonFullStatusResponse>,
+    speedscores: Option<&SpeedScoreListResponseFromApi>,
 ) -> WorkerInfo {
-    let live = daemon_status.and_then(|status| {
-        status
-            .workers
-            .iter()
-            .find(|entry| entry.id == worker.id.as_str())
-    });
     let mut info = WorkerInfo::from(worker);
-    info.disk = disk_info_from_daemon(live);
-    info.source_topology_mismatches = live
-        .map(|worker| worker.source_topology_mismatches.clone())
-        .unwrap_or_default();
+    let Some(live) = matching_worker_status(worker, daemon_status) else {
+        return info;
+    };
+    info.total_slots = live.total_slots;
+    info.disk = disk_info_from_daemon(Some(live));
+    info.source_topology_mismatches = live.source_topology_mismatches.clone();
     info.admin_disable = live
-        .filter(|live| live.host == worker.host && live.user == worker.user)
-        .and_then(|live| live.admin_disable.clone())
-        .filter(|record| record.worker_id == worker.id.as_str());
+        .admin_disable
+        .as_ref()
+        .filter(|record| record.worker_id == live.id)
+        .cloned();
+    info.speedscore = speedscores
+        .and_then(|scores| {
+            scores
+                .workers
+                .iter()
+                .find(|entry| entry.worker_id == live.id)
+        })
+        .and_then(|entry| entry.speedscore.as_ref())
+        .map(|score| score.total);
     info
 }
 
@@ -836,8 +867,8 @@ fn render_worker_verbose_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
 
-    if let Some(status) = daemon_status {
-        if let Some(worker_status) = status.workers.iter().find(|w| w.id == worker.id.as_str()) {
+    if daemon_status.is_some() {
+        if let Some(worker_status) = matching_worker_status(worker, daemon_status) {
             let circuit_display = match worker_status.circuit_state.as_str() {
                 "closed" => style.success("Closed"),
                 "half_open" => style.warning("HalfOpen"),
@@ -875,6 +906,7 @@ fn render_worker_verbose_lines(
                 "unreachable" => style.error("Unreachable"),
                 "draining" => style.warning("Draining"),
                 "drained" => style.info("Drained"),
+                "pinned_only" => style.info("Pinned only"),
                 "disabled" => style.muted("Disabled"),
                 other => style.muted(other),
             };
@@ -906,7 +938,7 @@ fn render_worker_verbose_lines(
             lines.push(format!(
                 "    {} {}",
                 style.muted("Live status:"),
-                style.muted("(not in daemon)")
+                style.muted("(no matching worker endpoint in daemon)")
             ));
         }
     } else {
@@ -1036,7 +1068,7 @@ async fn query_speedscore_list() -> Result<SpeedScoreListResponseFromApi> {
 
 /// List all configured workers.
 pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<()> {
-    let mut workers = load_workers_from_config()?;
+    let workers = load_workers_from_config()?;
     let style = ctx.theme();
 
     // Fetch speedscores if requested
@@ -1053,24 +1085,13 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
     } else {
         query_worker_disk_status().await
     };
-    apply_live_worker_slots(&mut workers, daemon_status.as_ref());
-    let mut worker_infos: Vec<WorkerInfo> = workers
+    let worker_infos: Vec<WorkerInfo> = workers
         .iter()
-        .map(|worker| worker_info_with_status(worker, daemon_status.as_ref()))
+        .map(|worker| worker_info_with_status(worker, daemon_status.as_ref(), speedscores.as_ref()))
         .collect();
 
     // JSON output mode
     if ctx.is_json() {
-        // Enrich with speedscore data if available
-        if let Some(ref scores) = speedscores {
-            for info in &mut worker_infos {
-                if let Some(score_entry) = scores.workers.iter().find(|s| s.worker_id == info.id)
-                    && let Some(ref score) = score_entry.speedscore
-                {
-                    info.speedscore = Some(score.total);
-                }
-            }
-        }
         let response = WorkersListResponse {
             count: workers.len(),
             workers: worker_infos,
@@ -1114,21 +1135,15 @@ pub async fn workers_list(show_speedscore: bool, ctx: &OutputContext) -> Result<
             "    {} {} {}  {} {} {}",
             style.key("Slots"),
             style.muted(":"),
-            style.value(&worker.total_slots.to_string()),
+            style.value(&info.total_slots.to_string()),
             style.key("Priority"),
             style.muted(":"),
             style.value(&worker.priority.to_string())
         );
 
         // Add SpeedScore if available
-        if let Some(ref scores) = speedscores
-            && let Some(score_entry) = scores
-                .workers
-                .iter()
-                .find(|s| s.worker_id == worker.id.as_str())
-            && let Some(ref score) = score_entry.speedscore
-        {
-            let score_color = match score.total {
+        if let Some(score) = info.speedscore {
+            let score_color = match score {
                 x if x >= 75.0 => style.success(&format!("{:.0}", x)),
                 x if x >= 45.0 => style.warning(&format!("{:.0}", x)),
                 x => style.error(&format!("{:.0}", x)),
@@ -1681,12 +1696,7 @@ pub async fn workers_probe(
     }
 
     for worker in targets {
-        let daemon_worker = daemon_status.as_ref().and_then(|status| {
-            status
-                .workers
-                .iter()
-                .find(|live| live.id == worker.id.as_str())
-        });
+        let daemon_worker = matching_worker_status(worker, daemon_status.as_ref());
         if !ctx.is_json() {
             print!(
                 "  {} {}@{}... ",
@@ -1708,7 +1718,7 @@ pub async fn workers_probe(
                             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let roots = source_topology_probe::for_worker(&requested_topology, worker);
                         let (capability_result, source_topology) = tokio::join!(
-                            probe_connected_worker_capabilities(&client),
+                            probe_connected_worker_capabilities(&client, worker),
                             source_topology_probe::probe_connected(&client, worker, &roots),
                         );
                         let capabilities = capability_result.as_ref().ok().cloned();
@@ -3661,7 +3671,7 @@ rch_scope_launch_supervise() { exit 92; }
         let summary = summarize_probe_results(&[result]);
         assert_eq!(summary.healthy, 0);
         assert_eq!(summary.admin_disabled, 1);
-        let inventory = worker_info_with_status(&worker, Some(&status));
+        let inventory = worker_info_with_status(&worker, Some(&status), None);
         assert_eq!(inventory.admin_disable, before);
         assert!(
             inventory
@@ -3716,6 +3726,99 @@ rch_scope_launch_supervise() { exit 92; }
             evaluate_disable_condition(DisabledWorkerCheck::Connectivity, None, &result).0,
             DisableReviewOutcome::ConditionPresent
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn direct_probe_requests_only_the_configured_literal_staging_root() {
+        let mut worker = make_worker();
+        let argv = |worker: &WorkerConfig| {
+            let script = worker_capabilities_command(worker).unwrap();
+            shell_words::split(script.lines().next_back().unwrap()).unwrap()
+        };
+        assert_eq!(argv(&worker), ["exec", "$RCH_WKR", "capabilities"]);
+        let root = "/Volumes/Build Disk/$HOME/$(printf wrong)/'quote";
+        worker.remote_base = Some(format!("{root}///"));
+        assert_eq!(
+            argv(&worker),
+            ["exec", "$RCH_WKR", "capabilities", "--staging-root", root]
+        );
+        worker.remote_base = Some("/".into());
+        assert!(worker_capabilities_command(&worker).is_err());
+    }
+
+    #[test]
+    fn direct_probe_ignores_unsolicited_staging_and_keeps_project_capacity() {
+        let reply = serde_json::json!({
+            "build_disk_free_gb": 24.0, "build_disk_total_gb": 100.0,
+            "staging_disk": {"root":"/old/work", "free_gb":1.0, "total_gb":32.0},
+            "disk_mounts_v1": {"staging":{"mount_point":"/old"}}
+        });
+        let caps = parse_worker_capabilities(&make_worker(), &reply.to_string()).unwrap();
+        assert!(caps.staging_disk.is_none());
+        assert!(caps.disk_mounts_v1.staging.is_none());
+        assert_eq!(caps.build_disk_gb(), (Some(24.0), Some(100.0)));
+    }
+
+    #[test]
+    fn disabled_disk_review_binds_staging_to_the_probed_worker_before_clearance() {
+        let mut worker = make_worker();
+        let root = "/scratch/rch";
+        worker.remote_base = Some(root.into());
+        let status = held_status();
+        let held = &status.workers[0];
+        let review = |staging: serde_json::Value, tmp: f64| {
+            let reply = serde_json::json!({
+                "disk_free_gb": tmp, "disk_total_gb": 100.0,
+                "tmp_disk_free_gb": tmp, "tmp_disk_total_gb": 100.0,
+                "build_disk_free_gb": 55.0, "build_disk_total_gb": 100.0,
+                "staging_disk": staging,
+                "disk_mounts_v1": {"staging": {"mount_point": "/scratch"}}
+            });
+            let caps = parse_worker_capabilities(&worker, &reply.to_string()).unwrap();
+            let mut result = mk("ok", None, None);
+            result.latency_ms = Some(5);
+            result.disk = disk_info_from_probe(Some(&caps), Some(held));
+            result.capabilities = Some(caps);
+            attach_disable_review(
+                &worker,
+                Some(held),
+                Some(held),
+                Some(DisabledWorkerCheck::Disk),
+                Some(16.0),
+                &mut result,
+                2000,
+            );
+            assert_eq!(result.admin_disable, held.admin_disable);
+            assert_eq!(result.status, "disabled");
+            let review = result.disable_review.unwrap();
+            (review, result.disk)
+        };
+        let sample = |path: &str, free: f64| serde_json::json!({"root":path, "free_gb":free, "total_gb":32.0});
+        let (low, disk) = review(sample(root, 3.0), 24.0);
+        assert_eq!(low.outcome, DisableReviewOutcome::ConditionPresent);
+        assert!(low.detail.contains(root));
+        assert_eq!(disk.build_disk_free_gb, Some(3.0));
+        assert!(format_worker_disk(&disk).contains("/scratch"));
+        for free in [16.0, 20.0] {
+            let (clear, disk) = review(sample(root, free), 24.0);
+            assert_eq!(clear.outcome, DisableReviewOutcome::ConditionCleared);
+            assert_eq!(disk.build_disk_free_gb, Some(free));
+        }
+        for missing in [
+            serde_json::Value::Null,
+            sample("/different/rch", 32.0),
+            serde_json::json!({"root":root}),
+            sample(root, 33.0),
+        ] {
+            let (unknown, disk) = review(missing, 24.0);
+            assert_eq!(unknown.outcome, DisableReviewOutcome::Unknown);
+            assert!(unknown.detail.contains("staging"));
+            assert!(disk.build_disk_free_gb.is_none());
+            assert!(disk.pressure_mounts_v1.build.is_none());
+        }
+        let (low_tmp, _) = review(serde_json::Value::Null, 2.0);
+        assert_eq!(low_tmp.outcome, DisableReviewOutcome::ConditionPresent);
     }
 
     #[test]
@@ -4249,30 +4352,104 @@ rch_scope_launch_supervise() { exit 92; }
     #[test]
     fn workers_list_uses_live_capacity_including_zero_for_all_formats() {
         let mut status = make_daemon_status();
+        let worker = make_worker();
         for effective in [3, 0] {
             status.workers[0].total_slots = effective;
-            let mut workers = vec![make_worker()];
-            apply_live_worker_slots(&mut workers, Some(&status));
-            // Human rendering consumes this same enriched config as JSON.
-            assert_eq!(workers[0].total_slots, effective);
-            let json = serde_json::to_value(WorkerInfo::from(&workers[0])).unwrap();
+            let info = worker_info_with_status(&worker, Some(&status), None);
+            assert_eq!(info.total_slots, effective);
+            let json = serde_json::to_value(&info).unwrap();
             assert_eq!(json["total_slots"], effective);
-            assert_eq!(workers[0].priority, 100);
-            assert_eq!(workers[0].host, "127.0.0.1");
+            assert_eq!(info.priority, 100);
+            assert_eq!(info.host, "127.0.0.1");
+            assert_eq!(worker.total_slots, 8);
         }
     }
 
     #[test]
     fn workers_list_retains_configured_capacity_without_matching_live_status() {
-        let mut workers = vec![make_worker()];
-        apply_live_worker_slots(&mut workers, None);
-        assert_eq!(workers[0].total_slots, 8);
+        let worker = make_worker();
+        let offline = worker_info_with_status(&worker, None, None);
+        assert_eq!(offline.total_slots, 8);
 
         let mut status = make_daemon_status();
         status.workers[0].id = "different-worker".to_string();
         status.workers[0].total_slots = 0;
-        apply_live_worker_slots(&mut workers, Some(&status));
-        assert_eq!(workers[0].total_slots, 8);
+        let missing = worker_info_with_status(&worker, Some(&status), None);
+        assert_eq!(missing.total_slots, 8);
+    }
+
+    #[test]
+    fn reused_worker_id_does_not_inherit_the_previous_endpoint_readings() {
+        let mut status = held_status();
+        let live = &mut status.workers[0];
+        live.total_slots = 0;
+        live.pressure_disk_free_gb = Some(1.0);
+        live.pressure_state = Some("critical".into());
+        live.pressure_mounts_v1 = serde_json::from_value(serde_json::json!({
+            "trigger": {"mount_point":"/old"}
+        }))
+        .unwrap();
+        let scores = serde_json::from_value(serde_json::json!({"workers":[{
+            "worker_id":"builder-1", "status":"disabled",
+            "speedscore":{"total":79.0, "cpu_score":80.0, "memory_score":82.0,
+                "disk_score":81.0, "network_score":78.0, "compilation_score":74.0,
+                "measured_at":"2026-01-01T00:00:00Z", "version":1}
+        }]}))
+        .unwrap();
+        let original = worker_info_with_status(&make_worker(), Some(&status), Some(&scores));
+        assert_eq!(original.total_slots, 0);
+        assert_eq!(original.disk.disk_free_gb, Some(1.0));
+        assert_eq!(original.speedscore, Some(79.0));
+        assert!(original.admin_disable.is_some());
+        let style = crate::ui::theme::Style::new(false, true, false);
+        for (host, user) in [("127.0.0.2", "ubuntu"), ("127.0.0.1", "replacement")] {
+            let worker = WorkerConfig {
+                host: host.into(),
+                user: user.into(),
+                ..make_worker()
+            };
+            let info = worker_info_with_status(&worker, Some(&status), Some(&scores));
+            assert_eq!(info.total_slots, 8);
+            assert!(info.speedscore.is_none());
+            assert!(info.admin_disable.is_none());
+            assert!(info.disk.disk_free_gb.is_none());
+            assert!(info.disk.disk_pressure_state.is_none());
+            let cached = matching_worker_status(&worker, Some(&status));
+            let probe = disk_info_from_probe(None, cached);
+            assert!(probe.disk_pressure_state.is_none());
+            assert!(probe.pressure_mounts_v1.trigger.is_none());
+            let text = render_worker_verbose_lines(&worker, Some(&status), &style).join("\n");
+            assert!(text.contains("no matching worker endpoint"));
+            assert!(!text.contains("ssh timeout"));
+        }
+    }
+
+    #[test]
+    fn pinned_only_is_a_known_reservation_without_an_administrative_hold() {
+        let worker = make_worker();
+        let mut status = make_daemon_status();
+        status.workers[0].status = "pinned_only".into();
+        let live = matching_worker_status(&worker, Some(&status));
+        let mut result = mk("ok", None, None);
+        attach_disable_review(
+            &worker,
+            live,
+            live,
+            Some(DisabledWorkerCheck::Connectivity),
+            None,
+            &mut result,
+            2000,
+        );
+        assert!(result.admin_disable_status_known);
+        assert!(result.admin_disable.is_none());
+        assert_eq!(result.status, "ok");
+        assert_eq!(
+            result.disable_review.unwrap().outcome,
+            DisableReviewOutcome::NotDisabled
+        );
+        let style = crate::ui::theme::Style::new(false, true, false);
+        let text = render_worker_verbose_lines(&worker, Some(&status), &style).join("\n");
+        assert!(text.contains("Pinned only"));
     }
 
     #[test]
@@ -4287,7 +4464,7 @@ rch_scope_launch_supervise() { exit 92; }
         .unwrap();
         status.workers[0].source_topology_mismatches = vec![mismatch.clone()];
         let worker = make_worker();
-        let info = worker_info_with_status(&worker, Some(&status));
+        let info = worker_info_with_status(&worker, Some(&status), None);
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(
             json["source_topology_mismatches"][0]["topology"]["alias_root"],
@@ -4317,12 +4494,12 @@ rch_scope_launch_supervise() { exit 92; }
         );
         status.workers[0].id = "another-worker".into();
         assert!(
-            worker_info_with_status(&worker, Some(&status))
+            worker_info_with_status(&worker, Some(&status), None)
                 .source_topology_mismatches
                 .is_empty()
         );
         assert!(
-            worker_info_with_status(&worker, None)
+            worker_info_with_status(&worker, None, None)
                 .source_topology_mismatches
                 .is_empty()
         );

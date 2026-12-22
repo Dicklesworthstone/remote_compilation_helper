@@ -25,6 +25,17 @@ use crate::worker_facts::{
 /// separate from incidental stdout.
 pub const FACT_PREFIX: &str = "RCH_FACT ";
 
+/// Optional argument for both direct and daemon `rch-wkr capabilities` probes.
+/// A worker without a staging override keeps the legacy invocation.
+pub fn capability_staging_argument(config: &crate::WorkerConfig) -> Result<String, String> {
+    let Some(root) = config.remote_base.as_deref() else {
+        return Ok(String::new());
+    };
+    let os = crate::types::declared_os(&config.tags);
+    let root = crate::types::validate_worker_remote_base(root, os.as_deref())?;
+    Ok(format!(" --staging-root {}", shq(&root)))
+}
+
 /// Why an operator-declared tool probe was refused before it ever ran.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ToolProbeError {

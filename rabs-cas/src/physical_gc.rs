@@ -217,6 +217,18 @@ impl Reclaimer {
                 "SELECT 1 FROM object_locations WHERE quarantined != 0 LIMIT 1",
                 "quarantined-location",
             ),
+            // Older publishers pinned just the manifest. No safe subset of
+            // apparently orphaned files can be inferred for those results.
+            // Require edges from the winning transaction itself, since a
+            // subsequent attempt can have different evidence.
+            (
+                "SELECT 1 FROM action_publications a LEFT JOIN pins p ON p.id_hex = a.pin_hex \
+                 WHERE p.id_hex IS NULL OR (p.released = 0 AND NOT EXISTS ( \
+                     SELECT 1 FROM object_edges e WHERE e.parent_key = p.root_key \
+                     AND e.kind = 'action-publication' \
+                 )) LIMIT 1",
+                "publication-closure-unknown",
+            ),
         ] {
             if !store.query(sql, &[]).map_err(db_error)?.is_empty() {
                 return Ok(ReclaimReport::deferred(reason));

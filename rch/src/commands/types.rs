@@ -128,7 +128,7 @@ pub enum DisabledWorkerCheck {
     Connectivity,
     /// Check the complete x86-64-v3 CPU baseline, including AVX2.
     CpuV3,
-    /// Check fresh build, temporary, and tightest-filesystem free space.
+    /// Check fresh free space on the tightest, project, temporary and configured staging filesystems.
     Disk,
 }
 

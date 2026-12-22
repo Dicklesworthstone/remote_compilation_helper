@@ -10,6 +10,7 @@ use crate::ui::workers::WorkerStatusPanel;
 use crate::workers::{
     RegistryStoragePressure, ToolchainVerdictRevocation, WorkerPool, WorkerState,
 };
+use rch_common::capability_probe::capability_staging_argument;
 use rch_common::mock::{self, MockConfig, MockSshClient};
 use rch_common::timing::scale_duration;
 use rch_common::{
@@ -1456,18 +1457,6 @@ fn capability_tool_argument(tools: &[rch_common::types::WorkerToolProbe]) -> Str
         return String::new();
     };
     format!(" --tool-probe '{}'", json.replace('\'', "'\\''"))
-}
-
-fn capability_staging_argument(config: &rch_common::WorkerConfig) -> Result<String, String> {
-    let Some(root) = config.remote_base.as_deref() else {
-        return Ok(String::new());
-    };
-    let os = rch_common::types::declared_os(&config.tags);
-    let root = rch_common::types::validate_worker_remote_base(root, os.as_deref())?;
-    Ok(format!(
-        " --staging-root {}",
-        shell_escape::escape(root.into())
-    ))
 }
 
 /// Probe worker capabilities (Bun, Node, Rust versions).

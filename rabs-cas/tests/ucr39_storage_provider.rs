@@ -22,7 +22,7 @@ use rabs_cas::blob_store::{
     put_if_absent, put_if_absent_with_fault, read_verified_object,
 };
 use rabs_cas::digest_set::{DigestRequest, digest_set};
-use rabs_cas::gc::{GcMode, GcWorld, mark_plan, plan_gc, unlink_due};
+use rabs_cas::gc::{GcMode, GcWorld, ProtectionReason, mark_plan, plan_gc, unlink_due};
 use rabs_cas::metadata_store::{
     ActionEntryRow, AuthorityRow, CommitOutcome, PublicationRow, RabsMetadataStore, ResultKindTag,
     SqlBackend, SqlEngine, SqlMetadataStore, StoreError, digest_key,
@@ -143,10 +143,17 @@ impl<E: SqlEngine> StorageProvider for CasSqliteStorageProvider<E> {
             pin_owner: format!("ucr39-winner-{}", publication.winner_attempt.0),
             provisional_ancestors: Vec::new(),
         };
+        // The v1 adapter checks two objects before commitment. The manifest
+        // is the pin root and the winner's evidence is its child.
         let outcome = self
             .store
             .borrow_mut()
-            .commit_publication(&auth_dig, None, &row)
+            .commit_publication_with_closure(
+                &auth_dig,
+                None,
+                &row,
+                std::slice::from_ref(&row.evidence_digest),
+            )
             .map_err(|e| ProviderError::StorageUnavailable(format!("{e:?}")))?;
         match outcome {
             CommitOutcome::Committed => {
@@ -653,6 +660,23 @@ fn exercise_delivery<E: SqlEngine>(
             db.list_evidence_keys_for_manifest(&manifest_key).unwrap(),
             [digest_key(&winner.evidence_id.0)]
         );
+        let plan = plan_gc(
+            &mut db,
+            &GcWorld {
+                reconciliation_complete: true,
+                reclaim_budget: usize::MAX,
+                ..GcWorld::default()
+            },
+            GcMode::Emergency,
+            1000,
+        )
+        .unwrap();
+        for key in [manifest_key, digest_key(&winner.evidence_id.0)] {
+            assert!(plan.reclaim.iter().all(|loc| loc.object_key != key));
+            assert!(plan.protected.iter().any(|(loc, reason)| {
+                loc.object_key == key && *reason == ProtectionReason::PinnedOrReachable
+            }));
+        }
         assert_eq!(
             verified(&mut db, &winner.manifest_id).as_deref(),
             Some(b"manifest".as_slice())
