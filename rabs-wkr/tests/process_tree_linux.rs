@@ -527,7 +527,9 @@ fn main() {
         captured_stdin: None,
     };
     let original = request.clone();
-    let control = ExecutionControl::new(std::time::Duration::from_secs(120)).unwrap();
+    // Only a guard against a hang. It also covers copying and hashing the staged
+    // toolchain, minutes of work for an unoptimized build next to other tests.
+    let control = ExecutionControl::new(std::time::Duration::from_secs(600)).unwrap();
     let result = execute_canonical_controlled(
         &request,
         cargo_home.path(),
