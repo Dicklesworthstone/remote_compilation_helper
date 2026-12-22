@@ -9395,6 +9395,91 @@ mod tests {
         }
     }
 
+    /// The other process of the test below: enter offline maintenance, write,
+    /// say so, and wait to be killed before the transaction can commit.
+    #[cfg(unix)]
+    #[test]
+    fn offline_maintenance_subprocess_helper() {
+        let Some(root) = std::env::var_os("RABS_TEST_OFFLINE_MAINTENANCE") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let result: Result<(), StoreError> = SqlMetadataStore::with_offline_maintenance(
+            &root,
+            "cluster-a",
+            "killed",
+            "gc run",
+            false,
+            |store| {
+                store.record_object(&digest("rabs.object.sha256.v1", 1), 100)?;
+                std::fs::write(root.with_extension("written"), b"").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                Ok(())
+            },
+        );
+        panic!("the owner was not killed: {result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_offline_owner_changes_nothing_and_the_next_one_can_start() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cas");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("meta.sqlite");
+        let mut writer = SqlMetadataStore::open(RusqliteEngine::open(&path).unwrap()).unwrap();
+        // A daemon that died without giving up its authority left this lease.
+        writer.acquire_authority(&authority(1)).unwrap();
+        let before = writer.differential_snapshot().unwrap();
+        drop(writer);
+
+        let mut owner = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "metadata_store::tests::offline_maintenance_subprocess_helper",
+            ])
+            .env("RABS_TEST_OFFLINE_MAINTENANCE", &root)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.with_extension("written").exists() {
+            assert_eq!(owner.try_wait().unwrap(), None, "the owner ended early");
+            assert!(Instant::now() < deadline, "the owner never wrote");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let maintain = || -> Result<(), StoreError> {
+            SqlMetadataStore::with_offline_maintenance(
+                &root,
+                "cluster-a",
+                "next",
+                "verify",
+                false,
+                |store| store.record_object(&digest("rabs.object.sha256.v1", 2), 100),
+            )
+        };
+        let refused = maintain().unwrap_err().to_string();
+        assert!(refused.contains("already mounted"), "{refused}");
+        owner.kill().unwrap();
+        owner.wait().unwrap();
+
+        let inspect = || SqlMetadataStore::open_inspection(&path).unwrap();
+        assert_eq!(inspect().differential_snapshot().unwrap(), before);
+        maintain().unwrap();
+        let rows = inspect()
+            .query(
+                "SELECT subject, reason FROM decision_receipts WHERE kind='offline-maintenance'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1, "only the finished run has a receipt");
+        assert_eq!(rows[0][0], SqlValue::Text("verify".into()));
+        assert!(matches!(&rows[0][1], SqlValue::Text(reason)
+            if reason.contains("actor=next") && reason.contains("term=1")));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn offline_reclamation_keeps_writers_excluded_across_durable_commits_and_errors() {

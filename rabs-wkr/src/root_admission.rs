@@ -1044,11 +1044,21 @@ mod tests {
         let installed = directory.path().join("worker");
         fs::copy("/proc/self/exe", &installed).unwrap();
         fs::write(installed.with_extension("new"), b"replacement generation").unwrap();
-        let output = Command::new(&installed)
-            .args(["--exact", TEST])
-            .env(INSTALLED, &installed)
-            .output()
-            .unwrap();
+        // A child that a parallel test has just forked can still hold the copy open
+        // for writing. Until that child runs its own program, this one is busy.
+        let until = Instant::now() + Duration::from_secs(5);
+        let output = loop {
+            match Command::new(&installed)
+                .args(["--exact", TEST])
+                .env(INSTALLED, &installed)
+                .output()
+            {
+                Err(error) if error.raw_os_error() == Some(26) && Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert!(
             output.status.success(),
             "{}",

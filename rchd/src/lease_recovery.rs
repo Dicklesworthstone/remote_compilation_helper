@@ -67,6 +67,12 @@ const RECOVER_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Retry delay after the first failure; doubles per failure up to the cap.
 const BACKOFF_BASE: Duration = Duration::from_secs(10 * 60);
 const BACKOFF_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+/// A dead job that still owns source keeps its project off that worker, so its
+/// first retries come at the base delay, about an hour's worth, before the
+/// delay starts to double. A few such jobs can never be settled (the worker
+/// lost its record of them); without an end to the steady phase each of those
+/// would be retried 144 times a day for good.
+const SOURCE_OWNER_STEADY_RETRIES: u32 = 6;
 
 /// Snapshot one policy and deadline before admission. Every later phase,
 /// including the child CLI, consumes this window instead of renewing it.
@@ -798,6 +804,10 @@ struct RecoveryCandidate {
     /// worker slots stay reserved until recovery settles it. This only sets
     /// how soon a failed recovery is retried.
     holds_slots: bool,
+    /// The job still owns source on its worker, which then refuses its
+    /// project's other builds there. Like `holds_slots`, this only sets how
+    /// soon a failed recovery is retried.
+    owns_source: bool,
     readiness: RecoveryReadiness,
 }
 
@@ -907,6 +917,7 @@ fn recoverable_candidates(
             });
             Some(RecoveryCandidate {
                 holds_slots,
+                owns_source: lease_owns_unretired_source(&lease),
                 wrapper_id: lease.identity.local_wrapper_id,
                 daemon_socket_path: lease.daemon_socket_path,
                 case,
@@ -1071,13 +1082,16 @@ impl RecoveryQueue {
             .retain(|pending| pending.wrapper_id != candidate.wrapper_id);
         if outcome.is_err() {
             let now = Instant::now();
-            self.backoff.record_failure(&candidate.wrapper_id, now);
+            let failures = self.backoff.record_failure(&candidate.wrapper_id, now);
             // A doubling delay is for a job that costs nothing while it waits.
             // This one keeps worker slots from other builds: a few slow SSH
             // probes in a row left four of them reserved for over five hours.
             if candidate.holds_slots {
                 self.backoff
                     .retry_by(&candidate.wrapper_id, now + BACKOFF_BASE);
+            } else if candidate.owns_source {
+                let delay = backoff_after(failures.saturating_sub(SOURCE_OWNER_STEADY_RETRIES));
+                self.backoff.retry_by(&candidate.wrapper_id, now + delay);
             }
         } else if outcome == Ok(RecoveryOutcome::Recovered) {
             self.backoff.failures.remove(&candidate.wrapper_id);
@@ -2363,6 +2377,7 @@ mod tests {
             heartbeat_unix_ms: 0,
             terminal_exit: None,
             holds_slots: false,
+            owns_source: false,
             readiness: RecoveryReadiness::Network(None),
         }
     }
@@ -5894,12 +5909,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_dead_build_that_holds_slots_is_retried_without_a_growing_delay() {
-        for (holds_slots, delay) in [(true, BACKOFF_BASE), (false, BACKOFF_BASE * 8)] {
+    async fn a_dead_build_that_blocks_others_is_retried_sooner() {
+        // Delay after the 4th, 7th, 8th, 9th and 20th failure, in base delays.
+        let checked = [4, 7, 8, 9, 20];
+        for (holds_slots, owns_source, delays) in [
+            (true, false, [1, 1, 1, 1, 1]),
+            (true, true, [1, 1, 1, 1, 1]),
+            (false, true, [1, 1, 2, 4, 36]),
+            (false, false, [8, 36, 36, 36, 36]),
+        ] {
             let mut job = candidate("dead", "worker");
             job.holds_slots = holds_slots;
+            job.owns_source = owns_source;
             let mut queue = RecoveryQueue::default();
-            for failures in 1..=4 {
+            for failures in 1..=20 {
                 tokio::time::advance(BACKOFF_MAX).await;
                 queue.refresh(vec![job.clone()]);
                 queue.start_ready(Instant::now(), |_| async {
@@ -5907,16 +5930,22 @@ mod tests {
                 });
                 queue.next_completed().await.unwrap().1.unwrap_err();
                 assert_eq!(queue.backoff.failures["dead"].0, failures);
+                let Some(index) = checked.iter().position(|checked| *checked == failures) else {
+                    continue;
+                };
+                let case = format!("slots {holds_slots}, source {owns_source}, try {failures}");
+                let next = Instant::now() + BACKOFF_BASE * delays[index];
+                assert!(
+                    !queue.backoff.ready("dead", next - Duration::from_secs(1)),
+                    "{case}"
+                );
+                assert!(queue.backoff.ready("dead", next), "{case}");
             }
-            let failed = Instant::now();
-            let early = failed + delay - Duration::from_secs(1);
-            assert!(!queue.backoff.ready("dead", early), "{holds_slots}");
-            assert!(queue.backoff.ready("dead", failed + delay), "{holds_slots}");
         }
     }
 
     #[test]
-    fn only_an_active_build_marks_a_dead_owner_as_holding_slots() {
+    fn a_dead_owner_holds_slots_while_active_and_source_until_retired() {
         let directory = tempfile::tempdir().unwrap();
         let history = BuildHistory::new(16);
         let now = 100 * 60 * 60 * 1000;
@@ -5936,7 +5965,7 @@ mod tests {
         );
         owned.admit(build.id, "worker1".into(), now);
         persist_recovery_fixture(directory.path(), &owned);
-        let holds_slots = |history: Option<&BuildHistory>| {
+        let blocks = |history: Option<&BuildHistory>| {
             let selected = recoverable_candidates(
                 directory.path(),
                 Path::new("/tmp/test.sock"),
@@ -5945,14 +5974,21 @@ mod tests {
                 history,
             );
             assert_eq!(selected.len(), 1);
-            selected[0].holds_slots
+            (selected[0].holds_slots, selected[0].owns_source)
         };
-        assert!(holds_slots(Some(&history)));
-        assert!(!holds_slots(None));
+        assert_eq!(blocks(Some(&history)), (true, true));
+        assert_eq!(blocks(None), (false, true));
         history
             .finish_active_build(build.id, 1, None, None, None)
             .unwrap();
-        assert!(!holds_slots(Some(&history)));
+        assert_eq!(blocks(Some(&history)), (false, true));
+        // Once retired, only its result still has to be handed over.
+        let mut retired = handoff_lease(now, 11, 1);
+        retired.identity.local_wrapper_id = owned.identity.local_wrapper_id.clone();
+        retired.recovery.as_mut().unwrap()["wrapper_id"] =
+            serde_json::json!(owned.identity.local_wrapper_id);
+        persist_recovery_fixture(directory.path(), &retired);
+        assert_eq!(blocks(None), (false, false));
     }
 
     fn handoff_lease(stale: u64, pid: u32, exit: i32) -> DurableJobLease {
