@@ -3461,8 +3461,9 @@ mod maintenance_integration {
 
             /// Run the restart while both clients do what real ones do: report
             /// every few moments, and end one build once a new daemon is there.
-            /// With `kill_old`, SIGKILL ends the old daemon once admission is closed.
-            fn restart(&mut self, kill_old: bool) -> (Option<i32>, Value) {
+            /// With `kill_after`, SIGKILL ends the old daemon that long after
+            /// admission is closed.
+            fn restart(&mut self, kill_after: Option<Duration>) -> (Option<i32>, Value) {
                 let root = self.fixture.root.path();
                 let path = format!(
                     "{}:{}:/usr/bin:/bin",
@@ -3488,6 +3489,7 @@ mod maintenance_integration {
                 let reaper = std::thread::spawn(move || old.wait());
                 let deadline = Instant::now() + Duration::from_secs(60);
                 let mut finished = false;
+                let mut closed = None;
                 let mut killed = false;
                 while cli.0.as_mut().unwrap().try_wait().unwrap().is_none() {
                     assert!(Instant::now() < deadline, "the restart did not end");
@@ -3507,10 +3509,11 @@ mod maintenance_integration {
                         });
                     let replaced = (now.as_ref())
                         .is_some_and(|now| now.daemon_incarnation != self.incarnation);
-                    if kill_old
+                    if let Some(delay) = kill_after
                         && !killed
                         && !replaced
                         && now.is_some_and(|now| now.admission_closed)
+                        && closed.get_or_insert_with(Instant::now).elapsed() >= delay
                     {
                         nix::sys::signal::kill(old_pid, Signal::SIGKILL).unwrap();
                         killed = true;
@@ -3519,7 +3522,8 @@ mod maintenance_integration {
                         release(&self.fixture, self.finishing.0, &self.finishing.1, 101);
                         finished = true;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    let kill_is_due = kill_after.is_some() && !killed;
+                    std::thread::sleep(Duration::from_millis(if kill_is_due { 1 } else { 50 }));
                 }
                 let output = cli.finish();
                 while !reaper.is_finished() {
@@ -3527,8 +3531,8 @@ mod maintenance_integration {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 let ended = reaper.join().unwrap().unwrap();
-                assert_eq!(ended.success(), !kill_old, "{ended}: {output:?}");
-                assert_eq!(killed, kill_old, "{output:?}");
+                assert_eq!(ended.success(), kill_after.is_none(), "{ended}: {output:?}");
+                assert_eq!(killed, kill_after.is_some(), "{output:?}");
                 let answer = serde_json::from_slice(&output.stdout)
                     .unwrap_or_else(|error| panic!("{error}: {output:?}"));
                 (output.status.code(), answer)
@@ -3569,7 +3573,7 @@ mod maintenance_integration {
         fn handoff_leaves_running_builds_to_the_new_daemon_and_reports_each() {
             let mut handoff = Handoff::new();
             Handoff::install(&rchd_binary_path(), &handoff.bin.join("rchd"));
-            let (code, answer) = handoff.restart(false);
+            let (code, answer) = handoff.restart(None);
             assert_eq!(code, Some(0), "{answer}");
             let report = &answer["data"]["handoff"];
             assert_eq!(report["to_version"], env!("CARGO_PKG_VERSION"), "{answer}");
@@ -3596,9 +3600,18 @@ mod maintenance_integration {
         }
 
         /// A request that waits for a worker keeps the handoff busy for a
-        /// second after closing admission. The old daemon dies in that time.
+        /// second after closing admission. The old daemon dies in that time,
+        /// or as soon as admission is closed: then the command may not even
+        /// have heard that it is.
         #[test]
         fn handoff_starts_the_new_daemon_when_the_old_one_is_killed() {
+            for delay in [300, 0] {
+                old_daemon_is_killed(Duration::from_millis(delay));
+            }
+        }
+
+        #[track_caller]
+        fn old_daemon_is_killed(delay: Duration) {
             let mut handoff = Handoff::new();
             Handoff::install(&rchd_binary_path(), &handoff.bin.join("rchd"));
             let wrapper = JobIdentity::new_local().local_wrapper_id;
@@ -3618,7 +3631,7 @@ mod maintenance_integration {
                 assert!(Instant::now() < deadline, "the request does not wait");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let (code, answer) = handoff.restart(true);
+            let (code, answer) = handoff.restart(Some(delay));
             assert_eq!(code, Some(0), "{answer}");
             assert!(
                 answer["data"]["message"]
@@ -3628,11 +3641,25 @@ mod maintenance_integration {
             );
             let report = &answer["data"]["handoff"];
             assert_eq!(report["waiting_builds"], 1, "{answer}");
-            assert!(
-                (report["builds"].as_array().unwrap().iter()).any(|build| {
-                    build["id"] == handoff.running.0.to_string().as_str()
-                        && build["result"] == "reconnected"
-                }),
+            let mut results: Vec<_> = (report["builds"].as_array().unwrap().iter())
+                .map(|build| {
+                    (
+                        build["id"].as_str().unwrap(),
+                        build["result"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            results.sort_unstable();
+            let (running, finishing) = (
+                handoff.running.0.to_string(),
+                handoff.finishing.0.to_string(),
+            );
+            assert_eq!(
+                results,
+                [
+                    (running.as_str(), "reconnected"),
+                    (finishing.as_str(), "finished")
+                ],
                 "{answer}"
             );
             assert_eq!(
@@ -3649,7 +3676,7 @@ mod maintenance_integration {
             let broken =
                 "#!/bin/sh\n[ \"$1\" = --version ] && echo 'rchd 9.9.9' && exit 0\nexit 3\n";
             rch_common::testing::write_program(&handoff.bin.join("rchd"), broken, 0o755);
-            let (code, answer) = handoff.restart(false);
+            let (code, answer) = handoff.restart(None);
             assert_eq!(code, Some(1), "{answer}");
             let error = answer["error"].to_string();
             assert!(error.contains("rchd 9.9.9 did not come up"), "{error}");
