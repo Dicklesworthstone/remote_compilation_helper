@@ -309,8 +309,9 @@ fn output_pipeline_keeps_four_ranges_in_flight_and_drains_before_release() {
     let delivery = peer.dispatch(DeliveryMode::Execute, None).unwrap();
     assert!(delivery.acknowledgments_confirmed);
     peer.delivered_bytes();
-    // stdout, the empty stderr, bin/app, deps/lib.rlib
-    assert_eq!(peer.windows, sliding_windows(&[10, 1, 6, 1]));
+    // stdout, the empty stderr, then bin/app and deps/lib.rlib together: the
+    // artifacts of one result share a window across file boundaries (495fb407).
+    assert_eq!(peer.windows, sliding_windows(&[10, 1, 6 + 1]));
     assert_eq!(
         peer.maximum_pending, 4,
         "serial range I/O must fail this gate"
