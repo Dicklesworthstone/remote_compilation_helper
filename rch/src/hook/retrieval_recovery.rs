@@ -2169,6 +2169,28 @@ fn validate_retained_source_intent(
     )
 }
 
+/// Where the worker records that this build's command ended. The launch script
+/// creates this directory first, so it must exist or be creatable on that
+/// worker. `transfer.remote_base` is the worker's own base only for isolated
+/// sources; an in-place build still carries the dispatcher's global one, and a
+/// Mac without `/data` then stopped before the command started (bd-0in6f).
+/// Recovery reads the path from the recipe and never derives it again.
+fn completion_receipt_path(
+    worker: &WorkerConfig,
+    transfer: &TransferConfig,
+    build_id: u64,
+    identity: &str,
+) -> String {
+    let base = worker
+        .remote_base
+        .as_deref()
+        .unwrap_or(&transfer.remote_base);
+    format!(
+        "{}/recovery-{build_id}-{identity}.done",
+        base.trim_end_matches('/')
+    )
+}
+
 impl RecoverySession {
     /// Save the recovery identity before even a queued remote grant can exist.
     /// Until `starting_execution` is durable, recovery can drain transfers and
@@ -2202,12 +2224,7 @@ impl RecoverySession {
             retained_root.as_deref(),
             &identity,
         )?;
-        let completion = format!(
-            "{}/recovery-{}-{}.done",
-            transfer.remote_base.trim_end_matches('/'),
-            build_id,
-            identity
-        );
+        let completion = completion_receipt_path(worker, &transfer, build_id, &identity);
         let recipe = RecoveryRecipe {
             version: 2,
             wrapper_id: lease.identity.local_wrapper_id,
@@ -2427,12 +2444,7 @@ impl RecoverySession {
             .identity
             .remote_build_id
             .context("recovery requires admitted build identity")?;
-        let completion = format!(
-            "{}/recovery-{}-{}.done",
-            transfer.remote_base.trim_end_matches('/'),
-            build_id,
-            identity
-        );
+        let completion = completion_receipt_path(worker, &transfer, build_id, &identity);
         let mut phases = Vec::new();
         let native_outputs = (!WorkerPlatform::from_worker(worker).is_windows())
             .then(|| native_output_contract(kind, command, NativeOutputPlatform::Posix))
@@ -7482,6 +7494,67 @@ mod tests {
         assert_eq!(results.remote, remote_cwd);
         assert_eq!(results.local, spec.invocation_root());
         assert_eq!(results.result_dir.as_deref(), Some(Path::new("results")));
+    }
+
+    #[test]
+    fn an_in_place_build_keeps_its_receipt_on_the_workers_own_base() {
+        let _guard = test_guard!();
+        let identity = "0123456789abcdef0123456789abcdef";
+        let source = "/Users/builder/projects/app";
+        // An in-place source leaves the transfer base at the dispatcher's
+        // global value, which a Mac worker may not have at all.
+        let transfer = TransferConfig {
+            remote_base: "/data/tmp/rch".into(),
+            ..TransferConfig::default()
+        };
+        for (worker_base, expected) in [
+            (Some("/Volumes/store/rch/"), "/Volumes/store/rch"),
+            (None, "/data/tmp/rch"),
+        ] {
+            let (directory, writer, mut worker) = admitted_preparation_fixture();
+            worker.remote_base = worker_base.map(Into::into);
+            let expected = format!("{expected}/recovery-41-{identity}.done");
+            RecoverySession::begin(
+                &writer,
+                &worker,
+                vec![source.into()],
+                None,
+                None,
+                None,
+                transfer.clone(),
+                directory.path().to_path_buf(),
+                identity.into(),
+            )
+            .unwrap();
+            assert_eq!(load_recipe(&writer).unwrap().completion, expected);
+            let pipeline = TransferPipeline::new(
+                directory.path().to_path_buf(),
+                "app".into(),
+                identity.into(),
+                transfer.clone(),
+            )
+            .with_build_id(Some(41))
+            .with_remote_path_override(source);
+            let session = RecoverySession::prepare(
+                &writer,
+                &worker,
+                &pipeline,
+                vec![source.into()],
+                None,
+                None,
+                None,
+                transfer.clone(),
+                directory.path().to_path_buf(),
+                None,
+                Some(CompilationKind::CargoBuild),
+                "cargo build",
+                &[],
+                identity.into(),
+            )
+            .unwrap();
+            assert_eq!(session.recipe.completion, expected);
+            assert_eq!(load_recipe(&writer).unwrap().completion, expected);
+        }
     }
 
     #[tokio::test]

@@ -2991,7 +2991,9 @@ wait
 
         for (case, expected) in [
             ("source barrier", 101),
+            ("receipt on the worker's base", 101),
             ("other failure", 17),
+            ("receipt on another base", 130),
             ("user", 130),
             ("timeout", 130),
             ("live before cancellation", 130),
@@ -3109,6 +3111,16 @@ wait
                 "timeout" => record.reason = CancelReason::Timeout,
                 "live before cancellation" => {
                     record.wrapper_already_exited = live == WrapperProcessState::Exited;
+                }
+                "receipt on the worker's base" | "receipt on another base" => {
+                    recipe["worker"]["remote_base"] = "/Volumes/store/rch/".into();
+                    let base = if case == "receipt on another base" {
+                        "/elsewhere"
+                    } else {
+                        "/Volumes/store/rch"
+                    };
+                    recipe["completion"] =
+                        format!("{base}/recovery-{}-{attempt}.done", build.id).into();
                 }
                 "other failure" => recipe["exit_code"] = 17.into(),
                 "undelivered success" => recipe["exit_code"] = 0.into(),

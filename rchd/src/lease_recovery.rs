@@ -725,14 +725,23 @@ pub(crate) async fn abandoned_remote_failure(
         return None;
     }
     let attempt = recipe["identity"].as_str()?;
-    let base = recipe["transfer"]["remote_base"]
-        .as_str()?
-        .trim_end_matches('/');
+    let transfer_base = recipe["transfer"]["remote_base"].as_str()?;
+    // The receipt is under the worker's own base when it has one. Clients
+    // before bd-0in6f put an in-place build's receipt under the transfer base.
+    let receipt_under = |base: &str| {
+        recipe["completion"]
+            == format!(
+                "{}/recovery-{}-{attempt}.done",
+                base.trim_end_matches('/'),
+                build.id
+            )
+    };
     (attempt.len() == 32
         && attempt
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && recipe["completion"] == format!("{base}/recovery-{}-{attempt}.done", build.id))
+        && (receipt_under(transfer_base)
+            || worker.remote_base.as_deref().is_some_and(receipt_under)))
     .then_some(exit)
 }
 
