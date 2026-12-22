@@ -2024,18 +2024,18 @@ async fn recover_clean_overlay_source_pair_with_mode(
     Ok(guard)
 }
 
-/// Once the source intent has been cancelled, acquire the old pair only when
-/// it is still owned by that exact token. A missing/different owner yields no
-/// source authority; the cancellation tombstone fences a delayed acquisition.
-pub(super) async fn cancel_clean_overlay_source_pair_intent(
-    worker: &WorkerConfig,
+/// A build keeps the pair lock until it is done, so a job that died while it
+/// waited for the pair would hold its slot and disk reservation for as long as
+/// others build there. With an unowned intent whose only record is its
+/// tombstone, the token can no longer claim the pair. If the owner record then
+/// names another token, the answer is the same with and without the lock.
+fn cancel_source_pair_intent_command(
+    registry: &str,
+    lock: &str,
     source_root: &str,
     token: &str,
-    namespace: SourceAuthorityNamespace,
-) -> anyhow::Result<Option<RemoteSourceAuthorityLock>> {
-    validate_source_identity(token)?;
+) -> String {
     let quote = |value: &str| shell_escape::escape(value.into()).into_owned();
-    let lock = source_authority_lock_path_in(source_root, namespace);
     let script = format!(
         "set -eu; registry={registry}; token={token}; \
          set -- \"$registry/$token.\"*.claim; active=$1; owned=0; \
@@ -2047,12 +2047,51 @@ pub(super) async fn cancel_clean_overlay_source_pair_intent(
          set -- \"$registry/cancelled/$token.\"*.claim; \
          [ \"$#\" -eq 1 ] && [ ! -L \"$1\" ] && [ -f \"$1\" ]; fi; \
          if [ \"$owned\" -eq 1 ]; then {owned}; else {unowned}; fi",
-        registry = quote(namespace.registry()),
+        registry = quote(registry),
         token = quote(token),
-        owned = source_pair_custody_command("cancel-owned", &lock, source_root, token),
-        unowned = source_pair_custody_command("cancel-unowned", &lock, source_root, token),
+        owned = source_pair_custody_command("cancel-owned", lock, source_root, token),
+        unowned = source_pair_custody_command("cancel-unowned", lock, source_root, token),
     );
-    let command = format!("flock -x -- {} sh -c {}", quote(&lock), quote(&script));
+    let foreign = format!(
+        "set -eu; registry={registry}; token={token}; owner={owner}; \
+         set -- \"$registry/$token.\"*.claim; \
+         [ \"$#\" -eq 1 ] && [ ! -e \"$1\" ] && [ ! -L \"$1\" ] || exit 1; \
+         set -- \"$registry/cancelled/$token.\"*.claim; \
+         [ \"$#\" -eq 1 ] && [ ! -L \"$1\" ] && [ -f \"$1\" ] || exit 1; \
+         [ ! -L \"$owner\" ] && [ -f \"$owner\" ] || exit 1; \
+         holder=$(cat -- \"$owner\") || exit 1; \
+         case \"$holder\" in ''|\"$token\"|*[!0-9a-f-]*) exit 1 ;; esac",
+        registry = quote(registry),
+        token = quote(token),
+        owner = quote(&format!("{lock}.owner")),
+    );
+    format!(
+        "flock -n -E 75 -x -- {lock} sh -c {script} || {{ status=$?; \
+         [ \"$status\" -eq 75 ] || exit \"$status\"; \
+         if sh -c {foreign}; then printf unowned; \
+         else exec flock -x -- {lock} sh -c {script}; fi; }}",
+        lock = quote(lock),
+        script = quote(&script),
+        foreign = quote(&foreign),
+    )
+}
+
+/// Once the source intent has been cancelled, acquire the old pair only when
+/// it is still owned by that exact token. A missing/different owner yields no
+/// source authority; the cancellation tombstone fences a delayed acquisition.
+pub(super) async fn cancel_clean_overlay_source_pair_intent(
+    worker: &WorkerConfig,
+    source_root: &str,
+    token: &str,
+    namespace: SourceAuthorityNamespace,
+) -> anyhow::Result<Option<RemoteSourceAuthorityLock>> {
+    validate_source_identity(token)?;
+    let command = cancel_source_pair_intent_command(
+        namespace.registry(),
+        &source_authority_lock_path_in(source_root, namespace),
+        source_root,
+        token,
+    );
     let output = run_source_metadata_rpc(
         worker,
         &command,
@@ -7057,6 +7096,71 @@ exec "$RCH_TEST_REAL_WKR" "$@"
             std::fs::read_to_string(dir.join("pair.lock.owner")).unwrap(),
             "released\n"
         );
+    }
+
+    /// bd-zx43j: a job that died while it waited for a pair is cancelled while
+    /// the build that owns the pair is still running. The owner's own record
+    /// is only settled under the lock.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_dead_waiter_is_cancelled_while_another_build_holds_the_source_pair() {
+        let dir = source_lock_test_dir();
+        let root = dir.join("source");
+        let lock = dir.join("pair.lock");
+        let registry = dir.join("claims-v1");
+        let owner = dir.join("pair.lock.owner");
+        let roots = vec![root.display().to_string()];
+        let holder = claim_test_source_pair(&lock, &root).await.unwrap();
+        let holder_token = holder.pair_token().unwrap().to_owned();
+        let cancel = |token: &str| {
+            Command::new("sh")
+                .args([
+                    "-c",
+                    &cancel_source_pair_intent_command(
+                        registry.to_str().unwrap(),
+                        lock.to_str().unwrap(),
+                        root.to_str().unwrap(),
+                        token,
+                    ),
+                ])
+                .kill_on_drop(true)
+                .output()
+        };
+        let waiter = uuid::Uuid::new_v4().to_string();
+
+        // Without its tombstone the waiter could still claim the pair.
+        assert!(
+            timeout(Duration::from_millis(500), cancel(&waiter))
+                .await
+                .is_err()
+        );
+        for token in [&waiter, &holder_token] {
+            let cancelled = test_source_intent(&registry, &roots, token, "cancel").await;
+            assert_eq!(cancelled.stdout, b"unowned", "{cancelled:?}");
+        }
+        let output = timeout(TEST_LOCK_ACQUIRE_BUDGET, cancel(&waiter))
+            .await
+            .expect("the cancellation waited for the running build")
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"unowned");
+        assert_eq!(
+            std::fs::read_to_string(&owner).unwrap(),
+            format!("{holder_token}\n")
+        );
+
+        assert!(
+            timeout(Duration::from_millis(500), cancel(&holder_token))
+                .await
+                .is_err()
+        );
+        drop(holder);
+        let output = timeout(TEST_LOCK_ACQUIRE_BUDGET, cancel(&holder_token))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.stdout, b"unowned", "{output:?}");
+        assert_eq!(std::fs::read_to_string(&owner).unwrap(), "released\n");
     }
 
     /// bd-d9w5j: the next claimant waits for the predecessor's recovery to
