@@ -117,6 +117,7 @@ try {
   let activeEnvelopePath = defaultSnapshotPath;
   let testDispatcher;
   let testWorker;
+  let reservedWorker;
 
   if (!hasExplicitBundleAndPassphrase) {
     // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
@@ -128,6 +129,10 @@ try {
     const snapshot = JSON.parse(snapshotPlaintext(10));
     const dev = snapshot.dispatchers.find((d) => d.reachable);
     testDispatcher = dev.id;
+    const pinned = snapshot.workers.find((w, i) => i > 0 && dev.pool_slots[i] && !dev.pool_holds_v1[w.id]);
+    reservedWorker = pinned.id;
+    pinned.status = "pinned_only";
+    dev.pool_holds_v1[pinned.id] = "pinned_only";
     const test_stats = {
       scope: { source: "stored_history" },
       total_runs: 12, passed_runs: 7, failed_runs: 5,
@@ -325,7 +330,14 @@ if (testDispatcher) {
     `/api/fleet?view=diagnose&target=${encodeURIComponent("dev:" + testDispatcher)}&format=json`,
     { authorization: `Bearer ${PW}` },
   );
-  const tests = JSON.parse(result.body).detail?.tests;
+  const { dev_machine, detail, pool_as_seen_here } = JSON.parse(result.body);
+  const tests = detail?.tests;
+  chk(
+    "encrypted snapshot binds a pinned worker to the reporting dispatcher",
+    result.status === 200 && dev_machine?.workers_pinned_only === 1 &&
+      detail.worker_holds.some(({ worker, hold }) => worker === reservedWorker && hold === "pinned_only") &&
+      pool_as_seen_here.find(({ worker }) => worker === reservedWorker)?.hold === "pinned_only",
+  );
   chk(
     "encrypted snapshot preserves reported test failures and the worker refusal subtotal",
     result.status === 200 && tests?.scope?.source === "stored_history" &&

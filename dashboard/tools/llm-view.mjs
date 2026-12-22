@@ -17,7 +17,11 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage } from "../src/problems.js";
+import {
+  activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId,
+  holdsByWorker, isHookDead, isStalledBuild, pinReason, poolPolicy, pressureReason,
+  PROBLEM_KINDS, recordLocation, retainedCoverage,
+} from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -51,7 +55,7 @@ function fmtAgeBare(seconds) {
 }
 
 /** Mirror of `classify()` in src/derive.ts — keep in sync. */
-export function classifyWorker(w, snapshotMs) {
+export function classifyWorker(w, snapshotMs, holds) {
   const p = w.pressure ?? {};
   const diskUsedPct =
     p.disk_total_gb && p.disk_free_gb != null && p.disk_total_gb > 0
@@ -120,8 +124,8 @@ export function classifyWorker(w, snapshotMs) {
     reason = `${w.used_slots}/${w.total_slots} slots in use`;
   }
 
-  if (st === "pinned_only") {
-    const policy = "pinned only (automatic placement paused)";
+  const policy = pinReason(st, holds);
+  if (policy) {
     reason = health === "healthy" ? policy : `${reason} · ${policy}`;
     if (health === "healthy" || health === "busy") health = "warn";
   }
@@ -131,6 +135,7 @@ export function classifyWorker(w, snapshotMs) {
 /** Mirror of `classifyDispatcher()` in src/derive.ts — keep in sync. */
 export function classifyDev(d) {
   const records = buildWindow(d);
+  const policy = poolPolicy(d);
   const { remotePct, remote, total, scope } = records;
 
   let level, reason;
@@ -143,7 +148,7 @@ export function classifyDev(d) {
     reason = d.posture_description ?? "Daemon admission is closed; new remote builds are waiting or refused";
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
-    reason = d.posture_description ?? d.posture;
+    reason = policy.reservationReason ?? d.posture_description ?? d.posture;
   } else if (!scope) {
     level = "idle";
     reason = "Build history unavailable";
@@ -160,6 +165,7 @@ export function classifyDev(d) {
   return {
     level,
     reason,
+    ...policy,
     remotePct,
     records,
     remoteBasis: total === 0 ? null : scope === "recent" ? "recent" : "lifetime",
@@ -378,6 +384,8 @@ export function helpView() {
       on: "where to run `action`: a dev machine id (ssh there, or you are there), `collector` (the box that publishes this dashboard), or empty when informational",
       since: "ISO time the daemon first raised the underlying alert, when known",
     },
+    placement:
+      "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
     worker_disks:
       "disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown worker disk readings are null.",
     next_actions:
@@ -449,7 +457,8 @@ export function buildLlmView(snap, opts = {}) {
   const ageSeconds = timestampValid
     ? Math.round((now - snapshotMs) / 1000)
     : Number.POSITIVE_INFINITY;
-  const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs) }));
+  const holds = holdsByWorker(snap.dispatchers);
+  const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs, holds.get(w.id)) }));
   const retained = retainedCoverage(snap.dispatchers);
   const devs = snap.dispatchers.map((d) => ({
     ...d,
@@ -591,6 +600,7 @@ export function buildLlmView(snap, opts = {}) {
     // How this row was collected: `api` (rchd tailnet API, live) or `ssh`.
     via: d.transport ?? "",
     workers_healthy: d.daemon?.workers_healthy ?? null,
+    workers_pinned_only: d.workers_pinned_only,
     workers_total: d.daemon?.workers_total ?? null,
     slots_free: d.daemon?.slots_available ?? null,
     slots_total: d.daemon?.slots_total ?? null,
@@ -632,6 +642,7 @@ export function buildLlmView(snap, opts = {}) {
 
   const devDetail = (d) => ({
     id: d.id,
+    worker_holds: d.worker_holds,
     reason: d.reason,
     posture_description: d.posture_description ?? "",
     collection_errors: d.collection_errors ?? [],
@@ -729,10 +740,15 @@ export function buildLlmView(snap, opts = {}) {
     // This worker's derated slot reading on EVERY dev machine that has it —
     // rchd derates independently, so "0 slots on dev-a, 8 on dev-b" is a real
     // and diagnosable state.
-    const slotsBy = {};
+    const slotsBy = Object.create(null);
+    const heldBy = [];
+    const restrictions = holds.get(w.id);
     for (const d of snap.dispatchers) {
       const pair = d?.pool_slots?.[i];
-      if (Array.isArray(pair)) slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
+      if (!Array.isArray(pair)) continue;
+      slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
+      const hold = restrictions?.get(d.id);
+      if (hold) heldBy.push(`${d.id}=${hold}`);
     }
     return {
       id: w.id,
@@ -770,6 +786,7 @@ export function buildLlmView(snap, opts = {}) {
       load_15: r1(w.caps?.load_avg_15),
       priority: w.priority ?? null,
       seen_by: seenBy.join("|"),
+      holds_by_dev: heldBy.join("|"),
       slots_by_dev: Object.entries(slotsBy)
         .map(([k, v]) => `${k}=${v}`)
         .join("|"),
@@ -794,6 +811,7 @@ export function buildLlmView(snap, opts = {}) {
           pool.push({
             worker: workers[i].id,
             health: workers[i].health,
+            hold: holds.get(workers[i].id)?.get(d.id) ?? null,
             used: row[i][0] ?? null,
             total: row[i][1] ?? null,
           });

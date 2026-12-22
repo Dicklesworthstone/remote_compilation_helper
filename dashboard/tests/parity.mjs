@@ -15,7 +15,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { decode as decodeToon } from "@toon-format/toon";
-import { dispatcherFromProbe, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
+import { dispatcherFromProbe, mergeWorkers, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
 import { buildProblems, compilerSurvey, compilerTotals, PROBLEM_KINDS } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
@@ -985,6 +985,101 @@ chk(
   derive.classifyAll(snap, wayLater)[0].health === "healthy",
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
+
+// The same two workers have identical slot readings on each dispatcher.
+// Only the local pin identifies which worker accepts ordinary jobs there.
+{
+  const observe = (id, reserved, ssh) => {
+    const workers = ["bench-b", "bench-a"].map((worker) => ({
+      id: worker, host: worker, user: "build", total_slots: 8, used_slots: 0,
+      circuit_state: "closed", status: worker === reserved ? "pinned_only" : "healthy",
+    }));
+    const daemon = {
+      daemon: { workers_total: 2, workers_healthy: 1, slots_total: 16, slots_available: 8 },
+      workers, active_builds: [],
+    };
+    const probe = ssh
+      ? { sections: new Map([["s", { rc: 0, text: JSON.stringify({ success: true, data: { daemon } }) }]]) }
+      : sectionsFromApi({ status: { ok: true, text: JSON.stringify(daemon) } }, null);
+    return dispatcherFromProbe(id, probe);
+  };
+  for (const [here, there] of [["bench-a", "bench-b"], ["bench-b", "bench-a"]]) {
+    const observations = [observe("east", here, false), observe("west", there, true)];
+    const workers = mergeWorkers(observations);
+    const dispatchers = projectDispatchers(observations, workers);
+    const fixture = { ...snap, dispatchers, workers };
+    const diagnose = (target) => buildLlmView(fixture, { view: "diagnose", target, now: SNAP_MS });
+    const dev = diagnose("east");
+    const local = dev.pool_as_seen_here.find((entry) => entry.worker === here);
+    const peer = dev.pool_as_seen_here.find((entry) => entry.worker === there);
+    const { worker, detail } = diagnose(here);
+    const browser = derive.classifyAll(fixture).find((v) => v.id === here);
+    const slots = browser.slots_by_dispatcher;
+    chk(`API and CLI report opposite reservations for ${here} with equal slot readings`,
+      dev.dev_machine.workers_pinned_only === 1 && local.hold === "pinned_only" &&
+      peer.hold === null && local.total === 8 && peer.total === 8 &&
+      diagnose("west").pool_as_seen_here.find((entry) => entry.worker === there).hold === "pinned_only");
+    chk(`browser and agent identify the dispatcher requiring a pin on ${here}`,
+      slots.east.hold === "pinned_only" && !slots.west.hold &&
+      browser.healthReason === worker.reason && worker.reason.includes("pinned only on east") &&
+      detail.holds_by_dev === "east=pinned_only" && detail.slots_by_dev === "east=0/8|west=0/8");
+    const decoded = decodeToon(encodeView(dev));
+    chk(`TOON names the reserved worker and retains the slot table for ${here}`,
+      decoded.detail.worker_holds?.[0]?.worker === here &&
+      decoded.pool_as_seen_here.find((entry) => entry.worker === here).hold === "pinned_only");
+    const { problems } = buildLlmView(fixture, { view: "problems", now: SNAP_MS });
+    chk("intentional reservations alone never produce a fleet repair instruction",
+      !problems.some((p) => p.kind === "fleet.degraded") &&
+      problems.some((p) => p.target === here && p.detail.includes("pinned only on east")));
+    const legacy = { ...fixture, dispatchers: dispatchers.map(({ pool_holds_v1, ...d }) => d) };
+    const old = buildLlmView(legacy, { view: "diagnose", target: "east", now: SNAP_MS });
+    chk("older snapshots never infer local reservations from merged worker status",
+      old.dev_machine.workers_pinned_only === null && old.detail.worker_holds === null &&
+      old.pool_as_seen_here.every((row) => row.hold === null));
+  }
+  const east = observe("east", "bench-a", false);
+  const west = observe("west", "bench-b", true);
+  for (const worker of east.workers) worker.status = "pinned_only";
+  east.posture = "local_only";
+  east.posture_description = "No workers available for automatic remote placement";
+  east.daemon.workers_healthy = 0;
+  east.daemon.slots_available = 0;
+  const blocked = west.workers.find((v) => v.id === "bench-a");
+  blocked.status = "drained";
+  blocked.pressure.state = "critical";
+  blocked.pressure.reason = "disk";
+  const workers = mergeWorkers([east, west]);
+  const dispatchers = projectDispatchers([east, west], workers);
+  const fixture = { ...snap, dispatchers, workers };
+  const full = buildLlmView(fixture, { view: "full", now: SNAP_MS });
+  const pinned = full.problems.find((p) => p.kind === "dev.local-only");
+  const drawer = derive.classifyDispatcher(dispatchers[0]);
+  chk("a fully reserved pool explains automatic placement and keeps zero free slots",
+    full.dev_machines[0].slots_free === 0 && full.dev_machines[0].workers_pinned_only === 2 &&
+    drawer.workers_pinned_only === 2 && drawer.levelReason === pinned?.detail &&
+    pinned?.detail.includes("reserved for pinned jobs") && pinned.action === "rch status --workers");
+  const closed = {
+    ...dispatchers[0], posture: "admission_closed", posture_description: "Maintenance in progress",
+  };
+  chk("a fully reserved pool cannot mask an admission barrier",
+    derive.classifyDispatcher(closed).levelReason === "Maintenance in progress" &&
+    classifyDev(closed).reason === "Maintenance in progress");
+  const critical = full.problems.find((p) => p.kind === "worker.critical");
+  chk("a full drain and independent pressure remain visible alongside a reservation",
+    critical?.target === "bench-a" && critical.detail.includes("pressure: disk") &&
+    critical.detail.includes("pinned only on east") &&
+    full.worker_detail.find((r) => r.id === "bench-a").holds_by_dev === "east=pinned_only|west=drained");
+  blocked.circuit_state = "open";
+  const { worker: offline } = buildLlmView({ ...fixture, workers: mergeWorkers([east, west]) },
+    { view: "diagnose", target: "bench-a", now: SNAP_MS });
+  chk("an open circuit still takes precedence over a pin on another dispatcher",
+    offline.health === "offline" && offline.reason.includes("circuit breaker open") &&
+    offline.reason.includes("pinned only on east"));
+  const bad = { ...dispatchers[0], pool_holds_v1: { "bench-a": "something_new" } };
+  chk("a malformed hold cannot establish that the pool has zero reservations",
+    derive.classifyDispatcher(bad).worker_holds === null &&
+    buildLlmView({ ...fixture, dispatchers: [bad] }, { now: SNAP_MS }).dev_machines[0].workers_pinned_only === null);
+}
 
 // A tmpfs floor can fire while a third filesystem has the lowest free
 // percentage. A capability refresh may even see a different mount at /tmp.

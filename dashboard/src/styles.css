@@ -873,8 +873,10 @@ button.kv-link:hover .kv-v {
 }
 .kv-k {
   color: var(--text-dim);
+  overflow-wrap: anywhere;
 }
 .kv-v {
+  flex-shrink: 0;
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-dim);
@@ -1220,6 +1222,11 @@ button.kv-link:hover .kv-v {
 .fm-edge.active {
   stroke: var(--busy);
   stroke-width: 2.5;
+}
+.fm-edge.held {
+  stroke: var(--warn);
+  stroke-width: 2;
+  stroke-dasharray: 2 4;
 }
 .fm-edge.inv {
   stroke: var(--crit);

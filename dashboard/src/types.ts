@@ -44,6 +44,8 @@ export interface WorkerPressure {
   telemetry_fresh: boolean | null;
 }
 
+export type PlacementHold = "pinned_only" | "draining" | "drained" | "disabled";
+
 export interface Worker {
   id: string;
   host: string | null;
@@ -83,7 +85,7 @@ export interface Worker {
    * provenance as `seen_by`: rebuilt at classify time, keyed in dispatcher
    * order, absent from the wire.
    */
-  slots_by_dispatcher?: Record<string, { used: number | null; total: number | null }>;
+  slots_by_dispatcher?: Record<string, { used: number | null; total: number | null; hold?: PlacementHold }>;
 }
 
 /** One recent build, as `classifyDispatcher()` hands it to the UI. */
@@ -466,6 +468,8 @@ export interface Dispatcher {
    * expands from this row, skipping the nulls.
    */
   pool_slots: (WorkerSlotPair | null)[];
+  /** Observed administrative holds by worker ID. Omitted on older or incomplete inventories. */
+  pool_holds_v1?: Record<string, PlacementHold>;
   /**
    * The pre-matrix form of `pool_slots`: dense, and positional against THIS
    * dispatcher's own worker order rather than the fleet's.
@@ -572,9 +576,12 @@ export interface DispatcherView extends Dispatcher {
   remoteCounted: number;
   /**
    * `worker_slots` expanded into records, one per worker this machine can see.
-   * Slot readings only — every other worker fact lives on `Snapshot.workers`.
+   * Slot readings are independent of administrative restrictions.
    */
   workers: DispatcherWorkerSlots[];
+  worker_holds: { worker: string; hold: PlacementHold }[] | null;
+  workers_pinned_only: number | null;
+  reservationReason: string | null;
   /** `Dispatcher.builds` expanded back into records, oldest first. */
   recent_builds: RecentBuild[];
   /** `Dispatcher.hints` expanded back into records, in collector order. */

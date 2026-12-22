@@ -303,6 +303,24 @@ admission while a legacy daemon still reports free slots. The pool count
 is zero during that hold. An unverified count stays `null`. Query `/ready`
 on the dispatcher for a current observation before sending new work.
 
+**Reservations belong to individual dispatchers.** Two machines can both
+see eight idle slots on the same worker while only one requires an explicit
+pin. Open a dev machine's pool or the worker's **Slots per dev machine** to
+see where each restriction applies. On the wide fleet map, dotted amber lines
+mark restricted workers. Red dashed lines indicate zero slots.
+
+On the machine reporting `pinned_only`, select one worker explicitly with
+`rch exec --worker <id> -- cargo test`. Health, disk and slot checks still
+apply. A full drain (`draining` or `drained`) and `disabled` block new jobs
+even with a pin.
+
+In JSON and TOON, `workers_pinned_only` counts reservations on each dev
+machine. Its diagnosis lists `detail.worker_holds` and pairs the local
+`pool_as_seen_here[].hold` with fleet-wide `health`. Worker detail reports
+`holds_by_dev` alongside `slots_by_dev`. Older or incomplete inventories
+produce a null count and list. A null hold means no restriction was reported
+for this worker. Check pool readiness before assuming a job can run.
+
 The compiler survey uses the timestamp from `rch shim status`. Each scan
 counts visible Cargo and rustc processes on a Linux dispatcher, excluding
 RCH ancestry, managed fallbacks and zombies. The drawer and agent rows
@@ -406,8 +424,8 @@ summary{...}                                fleet health, incl. hooks_missing, l
 problems[]{severity,kind,target,detail,since,action,on}
                                             critical first — act on these
 next_actions[]{severity,on,run,fixes}       the problems folded into distinct commands, per machine
-dev_machines[]{id,level,posture,offload_pct,basis,remote_builds,local_builds,
-               local_now,hook,shim,doctor,workers_healthy,...,version,uptime_h}
+dev_machines[]{id,level,posture,...,offload_pct,basis,remote_builds,local_builds,
+               local_now,...,hook,shim,doctor,via,workers_healthy,workers_pinned_only,...,version,uptime_h}
 workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,
           disk_pct,speed,circuit,tags,reason}
 # view=full adds dev_detail[] (hints, alerts, issues, active/queued builds
@@ -547,7 +565,7 @@ The table lists worker health states in priority order.
 | `disabled` | disabled in `workers.toml` |
 | `offline` | circuit open, worker down, or not seen for over an hour |
 | `critical` | pressure critical, or disk ≥ 95% |
-| `warn` | pressure warning, disk ≥ 88%, load ≥ 2× cores, recent failures, half-open circuit |
+| `warn` | Pressure warning, high disk usage or load, recent failures, half-open circuit, drain or pinned-only reservation |
 | `busy` | slots in use |
 | `healthy` | none of the above |
 

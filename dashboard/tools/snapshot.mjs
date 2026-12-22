@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild } from "../src/problems.js";
+import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1729,8 +1729,9 @@ export function computeTotals(workers, dispatchers) {
  * re-downloaded whole on every 5-minute refresh. All of it was redundant:
  * every descriptive field (host, user, caps, pressure, tags, latency,
  * failure_history, ...) is already in the merged `workers[]`, folded worst-wins
- * across observers. The only genuinely per-dispatcher fact is the DERATED SLOT
- * READING, and this is the one place it survives.
+ * across observers. Keep each dispatcher's slot readings and its sparse set
+ * of administrative holds. Two dispatchers can report the same slots while
+ * only one requires a pin for the worker.
  *
  * THE (DISPATCHER x WORKER) MATRIX, AND WHY IT IS EMITTED EXACTLY ONCE
  *
@@ -1781,17 +1782,29 @@ export function projectDispatchers(dispatchers, workers) {
   const indexOfWorker = new Map(workers.map((w, i) => [w.id, i]));
   return dispatchers.map(({ workers: seen, ...rest }) => {
     const row = new Array(workers.length).fill(null);
+    const holds = Object.create(null);
+    const expected = rest.daemon?.workers_total;
+    let known = rest.reachable && (expected == null ? seen.length > 0 : seen.length === expected);
     for (const w of seen) {
       const i = indexOfWorker.get(w.id);
       // `undefined`, not a falsy check: index 0 is a real worker.
-      if (i !== undefined) row[i] = [w.used_slots, w.total_slots];
+      if (i === undefined || row[i] !== null || typeof w.id !== "string" || !w.id ||
+          typeof w.status !== "string" || !w.status) known = false;
+      if (i === undefined) continue;
+      row[i] = [w.used_slots, w.total_slots];
+      const hold = placementHold(w.status);
+      if (hold) holds[w.id] = hold;
     }
     // Trailing nulls carry nothing. A dispatcher that only has the first few
     // workers of a large fleet would otherwise pay 5 bytes per absent worker
     // for the privilege of saying nothing about it.
     let end = row.length;
     while (end > 0 && row[end - 1] === null) end--;
-    return { ...rest, pool_slots: end === row.length ? row : row.slice(0, end) };
+    return {
+      ...rest,
+      pool_slots: end === row.length ? row : row.slice(0, end),
+      pool_holds_v1: known ? holds : undefined,
+    };
   });
 }
 

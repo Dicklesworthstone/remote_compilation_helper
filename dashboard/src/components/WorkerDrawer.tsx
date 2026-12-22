@@ -179,16 +179,15 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
         <div className="kv-group">
           <h4>Slots per dev machine</h4>
           <p className="note">
-            rchd derates slots independently on each dispatcher, so the same worker can look
-            different from each box. A worker derated below a dispatcher's <code>build_slots</code>{" "}
-            is invisible to it. Click a machine to open it.
+            Each dispatcher reports its own used and total slots. A pinned-only reservation
+            requires an explicit pin from that machine. Select a machine to see its pool.
           </p>
           <dl style={{ margin: 0 }}>
             {Object.entries(w.slots_by_dispatcher).map(([id, s]) => (
               <button key={id} className="kv kv-link" onClick={() => onOpenDev(id)}>
-                <span className="kv-k">{id}</span>
+                <span className="kv-k">{id}{s.hold && ` · ${s.hold.replace("_", " ")}`}</span>
                 <span className="kv-v">
-                  {s.used ?? 0} / {s.total ?? "—"} ›
+                  {s.used ?? "—"} / {s.total ?? "—"} ›
                 </span>
               </button>
             ))}

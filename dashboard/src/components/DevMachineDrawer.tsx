@@ -143,7 +143,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
     const ws = d?.workers ?? [];
     const total = ws.reduce((n, w) => n + (w.total_slots ?? 0), 0);
     const used = ws.reduce((n, w) => n + (w.used_slots ?? 0), 0);
-    const zero = ws.filter((w) => (w.total_slots ?? 0) === 0).length;
+    const zero = ws.filter((w) => w.total_slots === 0).length;
     return { count: ws.length, total, used, zero };
   }, [d?.workers]);
 
@@ -153,6 +153,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
   // A closed native dialog stays in the DOM (display:none), and tests plus the
   // padding-click guard assert on its removal — early return keeps them honest.
   if (!d) return null;
+  const pinned = d.workers_pinned_only;
   const survey = compilerSurvey(d, now);
   const last = survey.last_success;
   const poolTime = d.readiness?.observed_unix_ms;
@@ -245,7 +246,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
             v={`${d.daemon?.workers_healthy ?? "—"} / ${d.daemon?.workers_total ?? "—"}`}
           />
           <Row
-            k="Slots free"
+            k="Reported free slots"
             v={`${d.daemon?.slots_available ?? "—"} / ${d.daemon?.slots_total ?? "—"}`}
           />
           <Row k="Active / queued" v={`${d.active_builds} / ${d.queued_builds}`} />
@@ -490,15 +491,27 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
       <div className="kv-group">
         <h4>This machine's view of the pool</h4>
         <p className="note">
-          rchd derates every worker from live RAM/disk telemetry, independently on each dispatcher.
-          A worker derated to <code>0</code> slots is invisible to any build — the root cause of a
-          machine quietly going local.
+          Slot counts include reserved capacity. Each dispatcher can restrict placement independently.
         </p>
         <dl style={{ margin: 0 }}>
           <Row k="Workers seen" v={pool.count} />
           <Row k="Derated slots" v={`${pool.used} used / ${pool.total} total`} />
           <Row k="Zero-slot workers" v={pool.zero > 0 ? `${pool.zero} of ${pool.count}` : "none"} />
+          <Row k="Pinned only" v={pinned ?? "Unknown"} />
+          {d.worker_holds?.map(({ worker, hold }) => (
+            <Row key={worker} k={hold === "pinned_only" ? "Requires pin" : hold} v={
+              fleetWorkerIds.has(worker)
+                ? <button className="link" onClick={() => onOpenWorker(worker)}>{worker}</button>
+                : worker
+            } />
+          ))}
         </dl>
+        {pinned != null && pinned > 0 && (
+          <p className="note">
+            Use <code style={{ whiteSpace: "nowrap" }}>--worker &lt;id&gt;</code> to select one reserved worker.
+            Health, disk and slot checks still apply. A full drain also blocks pinned jobs.
+          </p>
+        )}
         {pool.zero > 0 && (
           <p className="warn-note">
             {pool.zero} worker{pool.zero === 1 ? "" : "s"} derated to 0 slots — invisible to any

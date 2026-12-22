@@ -2025,8 +2025,36 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         `pinned_only merged with ${other}, ${pair[0].id} first, preserves policy and occupancy`,
         worker.status === expected && worker.used_slots === 2 && worker.total_slots === 8,
       );
+      const rows = projectDispatchers(pair, [worker]);
+      const here = rows.find((d) => d.id === "dev-a");
+      const there = rows.find((d) => d.id === "dev-b");
+      chk(
+        `local holds survive peer status ${other}, ${pair[0].id} first`,
+        here.pool_holds_v1?.bench === "pinned_only" &&
+          JSON.stringify(here.pool_slots) === "[[2,8]]" &&
+          JSON.stringify(there.pool_slots) === "[[0,8]]" &&
+          JSON.stringify(there.pool_holds_v1) === JSON.stringify(
+            ["draining", "drained", "disabled"].includes(other) ? { bench: other } : {},
+          ),
+      );
     }
   }
+
+  const special = md("dev-local", [
+    mw("zz", 0, 0, { status: "DRAINED" }),
+    mw("__proto__", 0, 4, { status: "pinned_only" }),
+    mw("active", 1, 4),
+  ]);
+  const [projected] = projectDispatchers([special], mergeWorkers([special]));
+  chk("holds survive sorting and JSON without writing ordinary workers or losing unusual IDs",
+    JSON.stringify(projected.pool_holds_v1) === '{"zz":"drained","__proto__":"pinned_only"}');
+  const [offline, missing, partial, duplicate] = projectDispatchers([
+    md("offline", [], { reachable: false }), md("missing", [], { daemon: { workers_total: 1 } }),
+    md("partial", [mw("active", 1, 4)], { daemon: { workers_total: 2 } }),
+    md("duplicate", [mw("active", 1, 4), mw("active", 1, 4)]),
+  ], [mw("active", 1, 4)]);
+  chk("unknown inventories cannot assert that a dispatcher has zero reservations",
+    [offline, missing, partial, duplicate].every((d) => d.pool_holds_v1 == null));
 
   // Three machines, a shared pool, and deliberate disagreement about it.
   const dispatchers = [
