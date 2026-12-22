@@ -5840,18 +5840,20 @@ exit "$TEST_CYGPATH_STATUS"
             "generated sweep emitted shell errors: {stderr}"
         );
 
+        // The sweep's own output says why it kept something.
+        let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             !stale_pool.exists(),
-            "stale pool under the TMP BASE must be reaped (the regression this fixes)"
+            "stale pool under the TMP BASE must be reaped (the regression this fixes); \
+             stdout: {stdout}; stderr: {stderr}"
         );
         assert!(
             !stale_job.exists(),
-            "stale job dir under $base must be reaped"
+            "stale job dir under $base must be reaped; stdout: {stdout}; stderr: {stderr}"
         );
         assert!(active_pool.exists(), "recently-touched pool must survive");
         assert!(active_job.exists(), "recently-touched job dir must survive");
 
-        let stdout = String::from_utf8_lossy(&out.stdout);
         let (removed, _freed) =
             parse_worker_reap_metrics(&stdout).expect("sweep must print its metrics line");
         assert_eq!(removed, 2, "exactly the two idle dirs; stdout: {stdout}");
