@@ -11167,7 +11167,8 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 /// that was too slow to answer. Any other failed disk check is a fault.
 ///
 /// bd-08me2: a source upload that lost its connection or timed out waits; one
-/// that ended on any other error does not.
+/// that ended on any other error does not. A worker too slow to prepare the
+/// source folder waits as well.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -11338,6 +11339,16 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                     "monitor_unavailable",
                     "stat output[0]: No such file or directory (os error 2)",
                 ),
+            )
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "slow source setup",
+                anyhow::Error::new(crate::transfer::SourceSetupTimedOut(
+                    "refused-a did not finish preparing the source folder in time".into(),
+                ))
+                .context("no source or execution grant was issued"),
             )
         },
         Case {

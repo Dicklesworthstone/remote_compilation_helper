@@ -1911,16 +1911,16 @@ struct PrelaunchDiskRefusal {
     allow_queue_on_busy: bool,
 }
 
-/// The worker refused this project's source before granting it, its CPU slots
-/// were taken by builds this daemon cannot see, or its connection failed during
-/// the source upload (bd-08me2), so nothing ran there. The placement was wrong,
+/// The worker refused this project's source before granting it, was too slow to
+/// prepare for it, had its CPU slots taken by builds this daemon cannot see, or
+/// lost the source upload (bd-08me2), so nothing ran there. The placement was wrong,
 /// not the build, and a fleet that is busy at that instant must not turn it into
 /// a lost build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
-    /// before the build. A lock timeout, a full worker or a lost upload still
-    /// spends a retry attempt.
+    /// before the build. A full or slow worker, or a lost upload, still spends a
+    /// retry attempt.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
 }
@@ -1939,6 +1939,7 @@ impl PlacementRefusal {
         (live_checkout
             || cpu_busy
             || crate::transfer::source_authority_busy(error)
+            || error.is::<crate::transfer::SourceSetupTimedOut>()
             || crate::transfer::source_upload_lost_transport(error))
         .then_some(Self {
             preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
@@ -1960,8 +1961,8 @@ struct RetryableRemoteFault {
     /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
     /// refusal (`started == false && growth_bytes == 0`).
     disk_refusal: Option<PrelaunchDiskRefusal>,
-    /// Present when the worker refused the source before any grant, had no CPU
-    /// slots left for the build, or lost the connection of the source upload.
+    /// Present when the worker refused the source before any grant, was too slow
+    /// to prepare for it, had no CPU slots left, or lost the source upload.
     placement_refusal: Option<PlacementRefusal>,
 }
 

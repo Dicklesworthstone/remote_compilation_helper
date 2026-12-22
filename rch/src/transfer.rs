@@ -1668,6 +1668,13 @@ impl std::error::Error for SourceAuthorityBusy {}
 #[error("{0}")]
 pub(crate) struct SourcePairOccupied(pub(crate) String);
 
+/// The worker did not finish preparing the source folder in time. That step
+/// holds no source or build grant, so a leftover of it cannot affect a build on
+/// another worker.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SourceSetupTimedOut(pub(crate) String);
+
 /// The attempt failed because another owner held this worker's source.
 pub(crate) fn source_authority_busy(error: &anyhow::Error) -> bool {
     error.is::<SourceAuthorityBusy>()
