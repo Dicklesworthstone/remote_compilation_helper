@@ -570,11 +570,9 @@ fn daemon_alive_consult_succeeds_and_breaker_stays_closed() {
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(output.stdout.as_slice(), raw_value);
     }
-    let decoded =
-        rabs_protocol::wrapper_breaker::decode_state(&std::fs::read(&breaker).unwrap()).unwrap();
-    assert_eq!(
-        decoded,
-        rabs_protocol::wrapper_breaker::BreakerState::fresh(),
+    // A failed consult is recorded; a healthy one leaves a fresh breaker alone.
+    assert!(
+        !breaker.exists(),
         "successful consults keep the breaker closed-fresh"
     );
 
