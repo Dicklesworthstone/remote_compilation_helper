@@ -3216,7 +3216,8 @@ remote_base = "/data/tmp/rch"
 # RCH rejects true until workers supply one. The reserved verify_max_size_bytes
 # setting has no effect on rsync checks or recovery publication checks.
 verify_artifacts = false
-# Run locally when the estimated upload is larger. No limit by default.
+# Run locally when the estimated upload is larger. Where local fallback is off or
+# remote is required, the build is refused instead. No limit by default.
 # max_transfer_mb = 2048
 # Optional worker-private directories, relative to the Cargo target root.
 # cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
