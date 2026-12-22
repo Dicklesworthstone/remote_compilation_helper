@@ -1746,6 +1746,7 @@ mod tests {
                 free_bytes: room * GIB,
                 reserved_bytes,
                 floor_bytes,
+                written_bytes: 0,
             };
             sample.ledger = vec![row];
             assert_eq!(policy.cold_test_room_gib(&sample), room);
@@ -1770,6 +1771,7 @@ mod tests {
             free_bytes: 0,
             reserved_bytes: 5 * GIB,
             floor_bytes: 0,
+            written_bytes: 0,
         });
         assert_eq!(policy.cold_test_room_gib(&sample), 45);
     }

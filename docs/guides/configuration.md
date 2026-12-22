@@ -300,6 +300,34 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   The `RCH_RSYNC_BIN` environment variable overrides this setting. `rch doctor`
   shows the resolved binary and flavour.
 
+### `[remediation.pooled_target]` — worker target sweep
+
+`rchd` can sweep its Linux and macOS workers for idle target directories and
+**delete** them. This is off by default. Preview what the workers hold with
+`rch gc` before turning it on. Each dispatcher sweeps all of its workers, so one
+dispatcher with the sweep on is enough for others that share them. Restart `rchd`
+after a change.
+
+```toml
+[remediation.pooled_target]
+reaper_enabled = true
+reaper_interval_mins = 120       # default
+reaper_idle_hours = 12           # per-job directories
+reaper_pooled_idle_hours = 168   # reused directories, 7 days
+```
+
+On a worker short of space the sweep also evicts target directories idle for an
+hour, oldest first, until the higher of two lines is reached:
+
+- the free-space ratio below which the worker gets no builds;
+- the room for one unmeasured `cargo test` beside the space that running builds
+  have reserved. The sweep evicts for this line only if the idle directories can
+  make that much room. Otherwise it keeps them, and the daemon log says how far
+  they reached (`Room for another build: avail_kb=… want_kb=… reach_kb=…`).
+
+It never takes a directory that a process has open, a running build claims or a
+keep marker covers.
+
 ### `[circuit]`
 
 - `failure_threshold` (u32, default `3`; alias `down_after_failures`) — Consecutive failures to open; consecutive connection failures also mark the worker temporarily offline.
