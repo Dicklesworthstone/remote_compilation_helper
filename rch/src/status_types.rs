@@ -310,6 +310,10 @@ pub struct QueuedBuildFromApi {
     pub slots_needed: u32,
     pub estimated_start: Option<String>,
     pub wait_time: String,
+    /// What stopped the build in its latest selection round. An older daemon
+    /// does not say, and a build that has just started to wait has none yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<rch_common::SelectionBlocker>,
 }
 
 /// Build record from API.

@@ -48,10 +48,11 @@ use rch_common::{
     IncidentSource, OutputVisibility, REPO_UPDATER_CANONICAL_PROJECTS_ROOT,
     RepoUpdaterAdapterCommand, RepoUpdaterAdapterContract, RepoUpdaterAdapterRequest,
     RepoUpdaterOutputFormat, RequestedWorkerFacts, RequestedWorkerOutcome, RequestedWorkerStatus,
-    RequiredRuntime, SelectedMode, SelectedWorker, SelectionDiagnostics, SelectionReason,
-    SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig, WorkerConfig, WorkerId,
-    build_dependency_closure_plan_with_policy, build_invocation, classify_command,
-    default_socket_path, evaluate_requested_worker, mock, normalize_project_path_with_policy,
+    RequiredRuntime, SelectedMode, SelectedWorker, SelectionBlocker, SelectionDiagnostics,
+    SelectionReason, SelectionResponse, SelfHealingConfig, ToolchainInfo, TransferConfig,
+    WorkerConfig, WorkerId, build_dependency_closure_plan_with_policy, build_invocation,
+    classify_command, default_socket_path, evaluate_requested_worker, mock,
+    normalize_project_path_with_policy,
     path_topology::PathTopologyPolicy,
     redaction::{redact_path, redact_secrets},
     ui::{
@@ -1495,8 +1496,6 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
 /// after a timeout. An older daemon sends no diagnostics with a timeout.
 /// Workers did not stop a request that found the wait queue full (bd-spkom).
 fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<String> {
-    use rch_common::WorkerSelectionDiagnosticDecision;
-    const WORKERS_NAMED: usize = 8;
     let diagnostics = response.diagnostics.as_ref()?;
     if let Some(limit) = diagnostics.full_queue_limit {
         return Some(format!(
@@ -1510,53 +1509,13 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         SelectionReason::NoAdmissibleWorkers(_) if !pinned => "blocked",
         _ => return None,
     };
-    let mut groups = std::collections::BTreeMap::<String, Vec<&str>>::new();
-    let mut target_missing = false;
-    for worker in &diagnostics.workers {
-        let Some(code) = worker.reason_codes.first() else {
-            continue;
-        };
-        let never_eligible = worker.status.eq_ignore_ascii_case("disabled")
-            || matches!(
-                code.as_str(),
-                "selection.not_requested" | "worker.pinned_only"
-            );
-        if worker.final_decision == WorkerSelectionDiagnosticDecision::Deny && !never_eligible {
-            // rchd's preflight reports "...missing_rustup_target:<toolchain>:<target>".
-            let missing_target = worker
-                .final_reason
-                .split_once("missing_rustup_target:")
-                .and_then(|(_, detail)| detail.split_whitespace().next()?.split_once(':'));
-            target_missing |= missing_target.is_some();
-            let cause = missing_target.map_or_else(
-                || code.clone(),
-                |(toolchain, target)| format!("Rust target {target} missing for {toolchain}"),
-            );
-            groups
-                .entry(cause)
-                .or_default()
-                .push(worker.worker_id.as_str());
-        }
-    }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    // Stable, so equally common reasons stay in code order.
-    groups.sort_by_key(|(_, workers)| std::cmp::Reverse(workers.len()));
-    let groups = groups
-        .into_iter()
-        .map(|(code, workers)| {
-            let named = workers[..workers.len().min(WORKERS_NAMED)].join(", ");
-            match workers.len().saturating_sub(WORKERS_NAMED) {
-                0 => format!("{code} ({named})"),
-                more => format!("{code} ({named} and {more} more)"),
-            }
-        })
-        .collect::<Vec<_>>();
-    let advice = if target_missing {
+    let blockers = diagnostics.blockers();
+    let advice = if blockers.iter().any(SelectionBlocker::is_missing_target) {
         "; to install the target, list it in rust-toolchain.toml and run `rch workers sync-toolchain --all`"
     } else {
         ""
     };
-    (!groups.is_empty()).then(|| format!("{lead}: {}{advice}", groups.join(", ")))
+    SelectionBlocker::describe(&blockers).map(|causes| format!("{lead}: {causes}{advice}"))
 }
 
 fn exit_with_local_fallback(

@@ -32,9 +32,9 @@ use rch_common::{
     ApiError, BuildHeartbeatRequest, BuildLocation, BuildRecord, BuildStats, BypassRecord,
     BypassRecordStore, CircuitState, CommandPriority, ErrorCode, ReleaseRequest,
     RepoConvergenceObservationRequest, RepoConvergenceObservationResponse, RequiredRuntime,
-    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionConvergenceScope,
-    SelectionReason, SelectionRequest, SelectionResponse, WorkerId, WorkerStatus,
-    default_bypass_record_path,
+    SELECTION_RESPONSE_PROTOCOL_VERSION, SavedTimeStats, SelectedWorker, SelectionBlocker,
+    SelectionConvergenceScope, SelectionReason, SelectionRequest, SelectionResponse, WorkerId,
+    WorkerStatus, default_bypass_record_path,
 };
 use rch_telemetry::protocol::{TelemetrySource, TestRunRecord, TestRunStats, WorkerTelemetry};
 use rch_telemetry::speedscore::SpeedScore;
@@ -497,6 +497,10 @@ pub struct QueuedBuild {
     pub estimated_start: Option<String>,
     /// Time waiting in queue (formatted string, e.g., "2m 15s").
     pub wait_time: String,
+    /// What stopped the build in its latest selection round, most common cause first.
+    /// Empty until its first round has ended, and after a daemon restart.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<SelectionBlocker>,
 }
 
 /// Issue or warning.
@@ -4319,15 +4323,18 @@ async fn handle_select_worker_request_inner(
             .timeout_secs
             .min(effective_queue_timeout_secs),
     );
-    // Every exit from the wait, including errors and a dropped future,
-    // releases a hold this waiter took.
-    let _hold_release = QueueHoldRelease {
+    // Every exit from the wait, including errors and a dropped future, ends what
+    // the daemon keeps for this waiter: the hold it took and its latest blockers.
+    let _wait_end = QueueWaitEnd {
         history: &ctx.history,
         queue_id: queued.id,
     };
     // A timeout reports what blocked each worker in the latest round. The
     // reason alone cannot tell a full fleet from one short of disk or memory.
     let mut last_diagnostics = initial.diagnostics;
+    if let Some(first) = &last_diagnostics {
+        ctx.history.note_queue_blockers(queued.id, first.blockers());
+    }
 
     loop {
         if local_wrapper_id
@@ -4537,7 +4544,11 @@ async fn handle_select_worker_request_inner(
             }
         }
         // A lost reservation race carries no diagnostics; keep the round before.
-        last_diagnostics = response.diagnostics.or(last_diagnostics);
+        if let Some(latest) = response.diagnostics {
+            ctx.history
+                .note_queue_blockers(queued.id, latest.blockers());
+            last_diagnostics = Some(latest);
+        }
 
         tokio::time::sleep(QUEUE_POLL_INTERVAL).await;
     }
@@ -4590,14 +4601,15 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
 /// How long a build waits before it may hold CPU or disk capacity (bd-decdd).
 const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
 
-struct QueueHoldRelease<'a> {
+struct QueueWaitEnd<'a> {
     history: &'a BuildHistory,
     queue_id: u64,
 }
 
-impl Drop for QueueHoldRelease<'_> {
+impl Drop for QueueWaitEnd<'_> {
     fn drop(&mut self) {
         self.history.release_queue_hold(self.queue_id);
+        self.history.forget_queue_blockers(self.queue_id);
     }
 }
 
@@ -7749,6 +7761,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
             .enumerate()
             .map(|(i, b)| {
                 let wait_secs = b.queued_at_mono.elapsed().as_secs();
+                let blocked_by = ctx.history.queue_blockers_of(b.id);
                 QueuedBuild {
                     id: b.id,
                     id_text: b.id.to_string(),
@@ -7762,6 +7775,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
                     slots_needed: b.slots_needed,
                     estimated_start: b.estimated_start,
                     wait_time: format_wait_time(wait_secs),
+                    blocked_by,
                 }
             })
             .collect(),
@@ -17490,6 +17504,7 @@ mod tests {
             slots_needed: 4,
             estimated_start: Some("2025-01-01T00:01:00Z".to_string()),
             wait_time: "1m 30s".to_string(),
+            blocked_by: Vec::new(),
         };
         let json = serde_json::to_string(&build).unwrap();
         assert!(json.contains("\"id\":9223372036854775809"));
@@ -17498,6 +17513,7 @@ mod tests {
         assert!(json.contains("\"position\":1"));
         assert!(json.contains("\"slots_needed\":4"));
         assert!(json.contains("\"wait_time\":\"1m 30s\""));
+        assert!(!json.contains("blocked_by"));
     }
 
     #[test]
@@ -24916,14 +24932,26 @@ mod tests {
             .await
         });
 
-        // Wait until the waiter is queued, then fail worker-a for this closure.
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while ctx.history.queue_depth() == 0 {
+        // Wait until the waiter is queued and its row says what stops it, then
+        // fail worker-a for this closure.
+        let waiting = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = handle_status(&ctx).await.expect("status");
+                if let Some(row) = status.queued_builds.into_iter().next()
+                    && !row.blocked_by.is_empty()
+                {
+                    break row;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .expect("waiter should enter queue while worker-a is full");
+        let full = waiting
+            .blocked_by
+            .iter()
+            .find(|blocker| blocker.cause == "slots.insufficient");
+        assert_eq!(full.unwrap().workers, [WorkerId::new("worker-a")]);
 
         let build_a2 = ctx
             .history
@@ -24984,6 +25012,10 @@ mod tests {
             SelectionReason::AllWorkersFailedConvergence
         );
         assert_eq!(ctx.history.queue_depth(), 0, "no leaked queued waiter");
+        assert!(
+            ctx.history.queue_blockers_of(waiting.id).is_empty(),
+            "the blockers go with the waiter"
+        );
 
         // 4. Queue deadline expiration with zero leaked reservations or waiters:
         // recover worker-a to Ready while keeping its slots saturated, wait with 1s timeout.

@@ -1221,6 +1221,92 @@ pub struct SelectionDiagnostics {
     pub workers: Vec<WorkerSelectionDiagnostic>,
 }
 
+/// One cause that kept a request from some of the workers it could use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionBlocker {
+    /// A stable reason code, or the Rust target the workers lack.
+    pub cause: String,
+    /// The workers it stopped.
+    pub workers: Vec<WorkerId>,
+}
+
+impl SelectionBlocker {
+    const MISSING_TARGET: &str = "Rust target ";
+
+    /// Whether installing a Rust target would help.
+    #[must_use]
+    pub fn is_missing_target(&self) -> bool {
+        self.cause.starts_with(Self::MISSING_TARGET)
+    }
+
+    /// `cause (worker, worker), cause (worker and 3 more)`, or nothing for an empty list.
+    #[must_use]
+    pub fn describe(blockers: &[Self]) -> Option<String> {
+        const WORKERS_NAMED: usize = 8;
+        let causes: Vec<String> = blockers
+            .iter()
+            .map(|Self { cause, workers }| {
+                let named: Vec<&str> = workers
+                    .iter()
+                    .take(WORKERS_NAMED)
+                    .map(WorkerId::as_str)
+                    .collect();
+                let named = named.join(", ");
+                match workers.len().saturating_sub(WORKERS_NAMED) {
+                    0 => format!("{cause} ({named})"),
+                    more => format!("{cause} ({named} and {more} more)"),
+                }
+            })
+            .collect();
+        (!causes.is_empty()).then(|| causes.join(", "))
+    }
+}
+
+impl SelectionDiagnostics {
+    /// What stopped each worker in this round, by its first reason, most common first.
+    /// Workers the request could never use are left out.
+    #[must_use]
+    pub fn blockers(&self) -> Vec<SelectionBlocker> {
+        let mut groups = std::collections::BTreeMap::<String, Vec<WorkerId>>::new();
+        for worker in &self.workers {
+            let Some(code) = worker.reason_codes.first() else {
+                continue;
+            };
+            let never_eligible = worker.status.eq_ignore_ascii_case("disabled")
+                || matches!(
+                    code.as_str(),
+                    "selection.not_requested" | "worker.pinned_only"
+                );
+            if worker.final_decision != WorkerSelectionDiagnosticDecision::Deny || never_eligible {
+                continue;
+            }
+            // rchd's preflight reports "...missing_rustup_target:<toolchain>:<target>".
+            let missing_target = worker
+                .final_reason
+                .split_once("missing_rustup_target:")
+                .and_then(|(_, detail)| detail.split_whitespace().next()?.split_once(':'));
+            let cause = match missing_target {
+                Some((toolchain, target)) => format!(
+                    "{}{target} missing for {toolchain}",
+                    SelectionBlocker::MISSING_TARGET
+                ),
+                None => code.clone(),
+            };
+            groups
+                .entry(cause)
+                .or_default()
+                .push(worker.worker_id.clone());
+        }
+        let mut blockers: Vec<SelectionBlocker> = groups
+            .into_iter()
+            .map(|(cause, workers)| SelectionBlocker { cause, workers })
+            .collect();
+        // Stable, so equally common causes stay in name order.
+        blockers.sort_by_key(|blocker| std::cmp::Reverse(blocker.workers.len()));
+        blockers
+    }
+}
+
 /// Bytes and files one remote build moved, by direction, as the hook reports
 /// them when it releases the build (bd-50j5k).
 ///
