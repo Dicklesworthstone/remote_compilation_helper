@@ -566,11 +566,22 @@ fn summarize_capabilities(caps: &rch_common::WorkerCapabilities) -> String {
 fn build_diagnose_placement(
     worker_selection: &Option<DiagnoseWorkerSelection>,
     role: rch_common::BoxRole,
+    requested: &[rch_common::WorkerId],
 ) -> PlacementPlan {
-    refine_diagnose_placement(
-        rch_common::placement::resolve_placement_with_role(|key| std::env::var(key).ok(), role),
-        worker_selection,
-    )
+    let mut plan =
+        rch_common::placement::resolve_placement_with_role(|key| std::env::var(key).ok(), role);
+    // Include project routing in the same order as the actual preview.
+    // A project may supply the only pin or extend an environment allow-list.
+    if !requested.is_empty() {
+        plan.requested_worker = Some(
+            requested
+                .iter()
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    refine_diagnose_placement(plan, worker_selection)
 }
 
 fn refine_diagnose_placement(
@@ -1202,6 +1213,61 @@ fn historical_status_label(entries: &[rch_common::readiness::IncidentChainEntry]
     }
 }
 
+/// Pool readiness measures automatic placement. Only a successful preview
+/// for the exact reserved endpoint can establish readiness for a single pin.
+fn verified_pinned_selection(
+    ctx: &DiagnoseReadinessContext<'_>,
+    full: &DaemonFullStatusResponse,
+    worker: &WorkerStatusFromApi,
+) -> bool {
+    use crate::status_types::SystemPosture;
+
+    let Some(selection) = ctx.worker_selection else {
+        return false;
+    };
+    let Some(selected) = selection.worker.as_ref() else {
+        return false;
+    };
+    let id = worker.id.as_str();
+    !ctx.refused
+        && ctx.placement.requested_worker.as_deref() == Some(id)
+        && ctx.placement.requested_worker_outcome.status == RequestedWorkerStatus::Honored
+        && matches!(
+            selection.reason,
+            SelectionReason::Success
+                | SelectionReason::AffinityPinned
+                | SelectionReason::AffinityFallback
+        )
+        && selected.id.as_str() == id
+        && selected.host == worker.host
+        && selected.user == worker.user
+        && selected.slots_available > 0
+        && worker.admin_disable.is_none()
+        && worker.circuit_state == "closed"
+        && worker.pressure_state.as_deref() != Some("critical")
+        && worker.used_slots < worker.total_slots
+        && worker.probe_times.is_some_and(|times| {
+            matches!((times.last_success_unix_ms, times.last_probe_unix_ms),
+                (Some(success), Some(probe)) if success > 0 && success == probe
+                    && u64::try_from(probe).is_ok_and(|ms| ms <= ctx.now_unix_ms.saturating_add(30_000)))
+        })
+        && full.daemon.workers_total > 0
+        && full.readiness.is_some()
+        && !matches!(
+            SystemPosture::at(full, ctx.now_unix_ms),
+            SystemPosture::AdmissionClosed | SystemPosture::ReadinessUnknown
+        )
+        && selection.diagnostics.as_ref().is_none_or(|diagnostics| {
+            let mut rows = diagnostics
+                .workers
+                .iter()
+                .filter(|entry| entry.worker_id == selected.id);
+            rows.next().is_some_and(|entry| {
+                entry.final_decision == rch_common::WorkerSelectionDiagnosticDecision::Allow
+            }) && rows.next().is_none()
+        })
+}
+
 /// Compute the command-level readiness split, decisive blocker, replayed
 /// incident chain, and observation provenance for `rch diagnose`
 /// (`bd-session-history-remediation-ocv9i.4.3`).
@@ -1313,6 +1379,7 @@ fn build_diagnose_readiness(
     let mut pool_readiness_status = None;
     let mut pool_readiness_reason = None;
     let mut pool_barrier_blocks_admission = false;
+    let mut selected_reservation = false;
     let mut health_detail_note: Option<String> = None;
     let mut unverified_worker_ids: std::collections::HashSet<&str> =
         std::collections::HashSet::new();
@@ -1375,6 +1442,15 @@ fn build_diagnose_readiness(
             let mut verified_healthy = 0usize;
             let mut unverified_healthy = 0usize;
             for worker in &full.workers {
+                if worker.status == "pinned_only" {
+                    if verified_pinned_selection(&ctx, full, worker) {
+                        selected_reservation = true;
+                        verified_healthy += 1;
+                    } else {
+                        unverified_worker_ids.insert(worker.id.as_str());
+                    }
+                    continue;
+                }
                 let is_healthy = worker.status == "healthy"
                     && !worker.circuit_state.eq_ignore_ascii_case("open");
                 if !is_healthy {
@@ -1396,7 +1472,7 @@ fn build_diagnose_readiness(
                 pool_barrier_blocks_admission = true;
                 health_detail_note = Some("pool readiness observation is stale".to_string());
                 (desired, 0, "stale")
-            } else if admission_barrier_closed || pool_closed {
+            } else if admission_barrier_closed || (pool_closed && !selected_reservation) {
                 pool_barrier_blocks_admission = true;
                 let reason = pool_readiness_reason
                     .as_deref()
@@ -1461,7 +1537,13 @@ fn build_diagnose_readiness(
                 .worker
                 .as_ref()
                 .is_some_and(|w| unverified_worker_ids.contains(w.id.as_str()));
-            let count = if let Some(diag) = sel.diagnostics.as_ref() {
+            let count = if selected_is_unverified {
+                0
+            } else if selected_reservation {
+                // This preview named exactly one worker, even if diagnostics
+                // include other healthy workers outside the requested set.
+                1
+            } else if let Some(diag) = sel.diagnostics.as_ref() {
                 let allowed = diag
                     .workers
                     .iter()
@@ -1472,15 +1554,13 @@ fn build_diagnose_readiness(
                         ) && !unverified_worker_ids.contains(w.worker_id.as_str())
                     })
                     .count();
-                if sel.worker.is_some() && !selected_is_unverified && allowed == 0 {
+                if sel.worker.is_some() && allowed == 0 {
                     1
                 } else {
                     allowed
                 }
-            } else if sel.worker.is_some() && !selected_is_unverified {
-                1
             } else {
-                0
+                usize::from(sel.worker.is_some())
             };
             (obs, dominant, count)
         } else {
@@ -1790,6 +1870,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         debug!("Daemon socket not found: {}", socket_path);
     }
 
+    let preferred_workers = preferred_workers();
     let mut worker_selection = None;
     let mut daemon_full_status = None;
     if would_intercept && daemon_status.reachable {
@@ -1812,8 +1893,6 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             None,
         )
         .await?;
-        let preferred_workers = preferred_workers(); // env + project .rch/config.toml [routing]
-
         // A dry run: a real selection opens a durable build, and releasing it
         // without its build_id is refused, so every diagnose leaked a ghost
         // build holding slots until the daemon restarted.
@@ -1973,7 +2052,8 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
 
     // Resolve the canonical placement plan (env controls + requested-worker
     // admissibility against the simulated selection).
-    let placement = build_diagnose_placement(&worker_selection, config.general.role);
+    let placement =
+        build_diagnose_placement(&worker_selection, config.general.role, &preferred_workers);
 
     // Build dry-run summary if requested
     let dry_run_summary = if dry_run {
@@ -4177,6 +4257,43 @@ fn render_self_test_result_verbose_lines(
 // Status Overview Command
 // =============================================================================
 
+fn no_automatic_capacity_hint(
+    workers: &[WorkerStatusFromApi],
+) -> crate::status_types::RemediationHint {
+    use crate::status_types::RemediationHint;
+    if workers.iter().any(|worker| worker.status == "pinned_only") {
+        RemediationHint {
+            reason_code: "workers_pinned_only".into(),
+            severity: "warning".into(),
+            message: "No automatic capacity. Reserved workers require a single explicit pin."
+                .into(),
+            suggested_action:
+                "Inspect rch status --workers and preview with rch admit --worker <id> -- <command>"
+                    .into(),
+            worker_id: None,
+        }
+    } else if workers
+        .iter()
+        .any(|worker| matches!(worker.status.as_str(), "healthy" | "degraded"))
+    {
+        RemediationHint {
+            reason_code: "no_assignable_slots".into(),
+            severity: "warning".into(),
+            message: "No worker has a slot available for new builds".into(),
+            suggested_action: "Inspect rch queue and rch status --workers, then retry".into(),
+            worker_id: None,
+        }
+    } else {
+        RemediationHint {
+            reason_code: "all_workers_down".into(),
+            severity: "critical".into(),
+            message: "All workers unreachable; builds falling back to local".into(),
+            suggested_action: "rch doctor --fix".into(),
+            worker_id: None,
+        }
+    }
+}
+
 fn local_build_status_hints(
     observation: Option<&crate::local_builds::LocalBuildObservation>,
 ) -> Vec<crate::status_types::RemediationHint> {
@@ -4471,27 +4588,8 @@ pub async fn status_overview(
                             .into(),
                     worker_id: None,
                 });
-            } else if status
-                .workers
-                .iter()
-                .any(|worker| matches!(worker.status.as_str(), "healthy" | "degraded"))
-            {
-                remediation_hints.push(RemediationHint {
-                    reason_code: "no_assignable_slots".into(),
-                    severity: "warning".into(),
-                    message: "No worker has a slot available for new builds".into(),
-                    suggested_action: "Inspect rch queue and rch status --workers, then retry"
-                        .into(),
-                    worker_id: None,
-                });
             } else {
-                remediation_hints.push(RemediationHint {
-                    reason_code: "all_workers_down".into(),
-                    severity: "critical".into(),
-                    message: "All workers unreachable; builds falling back to local".into(),
-                    suggested_action: "rch doctor --fix".into(),
-                    worker_id: None,
-                });
+                remediation_hints.push(no_automatic_capacity_hint(&status.workers));
             }
         }
         SystemPosture::Degraded => {
@@ -4835,10 +4933,12 @@ fn derive_check_outcome(
         .iter()
         .filter(|worker| worker.status != "healthy")
         .map(|worker| {
-            (
-                CheckIssueSeverity::Warning,
-                format!("Worker {} is {}", worker.id, worker.status),
-            )
+            let summary = if worker.status == "pinned_only" {
+                format!("Worker {} is reserved for pinned jobs", worker.id)
+            } else {
+                format!("Worker {} is {}", worker.id, worker.status)
+            };
+            (CheckIssueSeverity::Warning, summary)
         })
         .collect();
     ranked_issues.extend(
@@ -4872,6 +4972,13 @@ fn derive_check_outcome(
             )));
         }
         ("degraded".to_string(), 1)
+    } else if workers.iter().any(|worker| worker.status == "pinned_only") {
+        // Keep any daemon errors (e.g. critical pressure) ahead of the reservation.
+        ranked_issues.push((
+            CheckIssueSeverity::Error,
+            no_automatic_capacity_hint(workers).message,
+        ));
+        ("not_ready".to_string(), 2)
     } else {
         let cause = if workers.len() == total_count
             && workers.iter().all(|worker| worker.status == "unreachable")
@@ -5021,11 +5128,31 @@ struct DaemonCheckInfo {
     uptime_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, serde::Serialize, schemars::JsonSchema)]
 struct WorkersCheckInfo {
     total: usize,
     healthy: usize,
     unhealthy: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pinned_only: Vec<String>,
+}
+
+impl From<&DaemonFullStatusResponse> for WorkersCheckInfo {
+    fn from(status: &DaemonFullStatusResponse) -> Self {
+        let mut info = Self {
+            total: status.daemon.workers_total,
+            healthy: status.daemon.workers_healthy,
+            ..Self::default()
+        };
+        for worker in &status.workers {
+            match worker.status.as_str() {
+                "healthy" => {}
+                "pinned_only" => info.pinned_only.push(worker.id.clone()),
+                _ => info.unhealthy.push(worker.id.clone()),
+            }
+        }
+        info
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
@@ -5064,103 +5191,45 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         )
     };
 
+    // A malformed status document still proves that the daemon answered.
+    let running = daemon_result.is_ok();
+    let snapshot = daemon_result
+        .map_err(|error| daemon_unavailable_issue(&error))
+        .and_then(|response| {
+            let json = extract_json_body(&response)
+                .ok_or_else(|| "Daemon returned invalid response format".to_string())?;
+            serde_json::from_str::<DaemonFullStatusResponse>(json)
+                .map_err(|_| "Daemon returned invalid response".to_string())
+        });
     let mut readiness = None;
-    let (status, exit_code, daemon_info, workers_info, issues) = match daemon_result {
-        Ok(response) => {
-            match extract_json_body(&response) {
-                Some(json) => {
-                    match serde_json::from_str::<DaemonFullStatusResponse>(json) {
-                        Ok(daemon_status) => {
-                            // Daemon is running - determine health
-                            let healthy_count = daemon_status.daemon.workers_healthy;
-                            let total_count = daemon_status.daemon.workers_total;
-                            let unhealthy: Vec<String> = daemon_status
-                                .workers
-                                .iter()
-                                .filter(|w| w.status != "healthy")
-                                .map(|w| w.id.clone())
-                                .collect();
-
-                            let daemon_info = DaemonCheckInfo {
-                                running: true,
-                                pid: Some(daemon_status.daemon.pid),
-                                uptime_secs: Some(daemon_status.daemon.uptime_secs),
-                            };
-
-                            let workers_info = WorkersCheckInfo {
-                                total: total_count,
-                                healthy: healthy_count,
-                                unhealthy: unhealthy.clone(),
-                            };
-
-                            let (status, exit_code, issues) = check_readiness(
-                                &daemon_status,
-                                hook_installed,
-                                crate::config::load_config().ok().as_ref(),
-                            );
-                            readiness = daemon_status.readiness;
-                            (status, exit_code, daemon_info, workers_info, issues)
-                        }
-                        Err(_) => {
-                            let daemon_info = DaemonCheckInfo {
-                                running: true,
-                                pid: None,
-                                uptime_secs: None,
-                            };
-                            let workers_info = WorkersCheckInfo {
-                                total: 0,
-                                healthy: 0,
-                                unhealthy: vec![],
-                            };
-                            (
-                                "not_ready".to_string(),
-                                2,
-                                daemon_info,
-                                workers_info,
-                                vec!["Daemon returned invalid response".to_string()],
-                            )
-                        }
-                    }
-                }
-                None => {
-                    let daemon_info = DaemonCheckInfo {
-                        running: true,
-                        pid: None,
-                        uptime_secs: None,
-                    };
-                    let workers_info = WorkersCheckInfo {
-                        total: 0,
-                        healthy: 0,
-                        unhealthy: vec![],
-                    };
-                    (
-                        "not_ready".to_string(),
-                        2,
-                        daemon_info,
-                        workers_info,
-                        vec!["Daemon returned invalid response format".to_string()],
-                    )
-                }
-            }
-        }
-        Err(error) => {
-            // Daemon not running or socket not found
+    let (status, exit_code, daemon_info, workers_info, issues) = match snapshot {
+        Ok(daemon_status) => {
             let daemon_info = DaemonCheckInfo {
-                running: false,
+                running,
+                pid: Some(daemon_status.daemon.pid),
+                uptime_secs: Some(daemon_status.daemon.uptime_secs),
+            };
+            let workers_info = WorkersCheckInfo::from(&daemon_status);
+            let (status, exit_code, issues) = check_readiness(
+                &daemon_status,
+                hook_installed,
+                crate::config::load_config().ok().as_ref(),
+            );
+            readiness = daemon_status.readiness;
+            (status, exit_code, daemon_info, workers_info, issues)
+        }
+        Err(issue) => {
+            let daemon_info = DaemonCheckInfo {
+                running,
                 pid: None,
                 uptime_secs: None,
-            };
-            let workers_info = WorkersCheckInfo {
-                total: 0,
-                healthy: 0,
-                unhealthy: vec![],
             };
             (
                 "not_ready".to_string(),
                 2,
                 daemon_info,
-                workers_info,
-                vec![daemon_unavailable_issue(&error)],
+                WorkersCheckInfo::default(),
+                vec![issue],
             )
         }
     };
@@ -5246,6 +5315,14 @@ pub async fn check(ctx: &OutputContext) -> Result<()> {
         // Workers status
         let workers_status = if workers_info.total == 0 {
             format!("{} no workers configured", style.warning("\u{26A0}"))
+        } else if !workers_info.pinned_only.is_empty() {
+            format!(
+                "{} {}/{} healthy for automatic placement, {} pinned only",
+                style.warning("\u{26A0}"),
+                workers_info.healthy,
+                workers_info.total,
+                workers_info.pinned_only.len()
+            )
         } else if workers_info.healthy == workers_info.total {
             format!(
                 "{} all healthy ({}/{})",
@@ -6218,6 +6295,45 @@ mod tests {
         assert_eq!(exit_code, 2);
         assert_eq!(issues.first(), Some(&daemon_issues[1].summary));
         assert!(!issues.iter().any(|issue| issue.contains("unreachable")));
+    }
+
+    #[test]
+    fn check_pinned_only_separates_reservations_from_health_failures() {
+        let mut full = make_daemon_status();
+        full.issues.clear();
+        full.daemon.slots_available = 0;
+        full.daemon.workers_healthy = 0;
+        full.workers = vec![mk_worker_status("bench", "pinned_only", "closed", 4, 1.0)];
+        let config = rch_common::RchConfig::default();
+        let (status, exit, issues) = check_readiness(&full, true, Some(&config));
+        assert_eq!(status, "not_ready");
+        assert_eq!(exit, 2);
+        assert!(issues[0].contains("single explicit pin"));
+        let fields = serde_json::to_value(WorkersCheckInfo::from(&full)).unwrap();
+        assert_eq!(fields["pinned_only"], serde_json::json!(["bench"]));
+        assert_eq!(fields["unhealthy"], serde_json::json!([]));
+
+        full.issues
+            .push(worker_check_issue("error", "circuit open", "bench"));
+        assert_eq!(
+            check_readiness(&full, true, Some(&config)).2[0],
+            "circuit open"
+        );
+        full.issues.clear();
+        full.daemon.workers_total = 2;
+        full.daemon.workers_healthy = 1;
+        full.daemon.slots_available = 4;
+        full.workers
+            .push(mk_worker_status("auto", "healthy", "closed", 4, 1.0));
+        let (status, exit, issues) = check_readiness(&full, true, Some(&config));
+        assert_eq!(status, "degraded");
+        assert_eq!(exit, 1);
+        assert!(issues[0].contains("bench is reserved"));
+
+        full.workers[0].status = "unreachable".into();
+        let fields = serde_json::to_value(WorkersCheckInfo::from(&full)).unwrap();
+        assert!(fields.get("pinned_only").is_none());
+        assert_eq!(fields["unhealthy"], serde_json::json!(["bench"]));
     }
 
     #[test]
@@ -8280,6 +8396,141 @@ output_flag = "--output"
         assert!(mixed.remote_ready);
         assert_eq!(mixed.split.live_healthy_workers, 1);
         assert_eq!(mixed.split.command_admissible_workers, 1);
+    }
+
+    #[test]
+    fn diagnose_readiness_pinned_only_requires_a_verified_single_pin() {
+        use crate::status_types::SystemPosture;
+        use rch_common::WorkerSelectionDiagnosticDecision as D;
+        use rch_common::readiness::{PoolReadiness, WorkerProbeTimes};
+
+        let now = 1_700_000_050_000_u64;
+        let mut gate = crate::status_types::admission_test_snapshot(false);
+        gate.status = "open".into();
+        let mut full = make_daemon_status();
+        full.daemon.workers_healthy = 0;
+        full.daemon.slots_total = 4;
+        full.daemon.slots_available = 0;
+        full.readiness = Some(PoolReadiness::observe(&gate, 0, 0, now));
+        full.admission = Some(gate.clone());
+        let mut reserved = mk_worker_status("bench", "pinned_only", "closed", 4, 1.0);
+        reserved.host = "bench.internal".into();
+        reserved.user = "ubuntu".into();
+        reserved.probe_times = Some(WorkerProbeTimes {
+            last_probe_unix_ms: Some(1_700_000_049_000),
+            last_success_unix_ms: Some(1_700_000_049_000),
+        });
+        full.workers = vec![reserved];
+        let bench_diag = |decision| test_worker_diag("bench", "healthy", decision, "healthy", &[]);
+        let selected = Some(test_selection_with_diags(
+            Some("bench"),
+            SelectionReason::Success,
+            vec![bench_diag(D::Allow)],
+        ));
+        let pin = [rch_common::WorkerId::new("bench")];
+        let assess = |status: &DaemonFullStatusResponse,
+                      requested: &[rch_common::WorkerId],
+                      selection: &Option<DiagnoseWorkerSelection>| {
+            let plan =
+                build_diagnose_placement(selection, rch_common::BoxRole::Dispatcher, requested);
+            build_diagnose_readiness(DiagnoseReadinessContext {
+                would_intercept: true,
+                refused: false,
+                decision_reason: "compilation command",
+                strict_remote: true,
+                daemon_status: &test_diagnose_daemon_status(true),
+                daemon_full_status: Some(status),
+                configured_workers_count: status.workers.len(),
+                worker_selection: selection.as_ref(),
+                placement: &plan,
+                replayed_chain: ReplayedIncidentChain::default(),
+                now_unix_ms: now,
+            })
+        };
+
+        assert_eq!(SystemPosture::at(&full, now), SystemPosture::LocalOnly);
+        let hint = no_automatic_capacity_hint(&full.workers);
+        assert_eq!(hint.reason_code, "workers_pinned_only");
+        assert!(hint.suggested_action.contains("rch admit --worker"));
+        let (report, evidence) = assess(&full, &pin, &selected);
+        assert!(report.remote_ready && report.invariant_holds());
+        assert_eq!(report.split.command_admissible_workers, 1);
+        assert_eq!(
+            evidence.pool_readiness_reason.as_deref(),
+            Some("no_workers_available")
+        );
+
+        let other = [rch_common::WorkerId::new("other")];
+        let multiple = [pin[0].clone(), other[0].clone()];
+        assert!(!assess(&full, &other, &selected).0.remote_ready);
+        assert!(!assess(&full, &multiple, &selected).0.remote_ready);
+        let refused = Some(test_selection_with_diags(
+            None,
+            SelectionReason::AllWorkersBusy,
+            vec![bench_diag(D::Deny)],
+        ));
+        assert!(!assess(&full, &pin, &refused).0.remote_ready);
+
+        let reject = |conflict: &str, change: &dyn Fn(&mut DaemonFullStatusResponse)| {
+            let mut bad = full.clone();
+            change(&mut bad);
+            let (report, _) = assess(&bad, &pin, &selected);
+            assert!(!report.remote_ready, "{conflict}");
+            assert_eq!(report.split.command_admissible_workers, 0, "{conflict}");
+        };
+        reject("endpoint", &|s| s.workers[0].host = "old.internal".into());
+        reject("probe", &|s| s.workers[0].probe_times = None);
+        reject("failed probe", &|s| {
+            let times = s.workers[0].probe_times.as_mut().unwrap();
+            times.last_probe_unix_ms = Some(1_700_000_050_000);
+        });
+        reject("circuit", &|s| s.workers[0].circuit_state = "open".into());
+        reject("pressure", &|s| {
+            s.workers[0].pressure_state = Some("critical".into());
+        });
+        reject("busy", &|s| s.workers[0].used_slots = 4);
+        reject("stale", &|s| {
+            s.readiness = Some(PoolReadiness::observe(&gate, 0, 0, now - 31_000));
+        });
+        reject("missing", &|s| s.readiness = None);
+        reject("inconsistent", &|s| s.daemon.slots_available = 1);
+        reject("maintenance", &|s| {
+            let closed = crate::status_types::admission_test_snapshot(true);
+            s.readiness = Some(PoolReadiness::observe(&closed, 0, 0, now));
+            s.admission = Some(closed);
+        });
+
+        // An allowed peer cannot vouch for a contradictory selected worker.
+        full.daemon.workers_total = 2;
+        full.daemon.workers_healthy = 1;
+        full.daemon.slots_total = 8;
+        full.daemon.slots_available = 4;
+        full.readiness = Some(PoolReadiness::observe(&gate, 1, 4, now));
+        full.workers
+            .push(mk_worker_status("other", "healthy", "closed", 4, 1.0));
+        let other_allowed = test_worker_diag("other", "healthy", D::Allow, "healthy", &[]);
+        let mixed = Some(test_selection_with_diags(
+            Some("bench"),
+            SelectionReason::Success,
+            vec![bench_diag(D::Allow), other_allowed.clone()],
+        ));
+        let (report, _) = assess(&full, &pin, &mixed);
+        assert!(report.remote_ready);
+        assert_eq!(report.split.command_admissible_workers, 1);
+        let conflict = Some(test_selection_with_diags(
+            Some("bench"),
+            SelectionReason::Success,
+            vec![bench_diag(D::Deny), other_allowed],
+        ));
+        let (report, _) = assess(&full, &pin, &conflict);
+        assert!(!report.remote_ready);
+        assert_eq!(report.split.command_admissible_workers, 0);
+        let duplicate = Some(test_selection_with_diags(
+            Some("bench"),
+            SelectionReason::Success,
+            vec![bench_diag(D::Allow), bench_diag(D::Deny)],
+        ));
+        assert!(!assess(&full, &pin, &duplicate).0.remote_ready);
     }
 
     #[test]

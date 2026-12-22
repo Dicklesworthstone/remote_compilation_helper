@@ -855,7 +855,14 @@ to probe scheduling and slot release with `rustc --version`. A pinned run
 cannot measure how the scheduler distributes work across the fleet. Use
 `rch self-test --load --all` for that check. It skips reserved workers.
 
-`rch status --workers` shows `pinned only` (`pinned_only` in JSON).
+`rch status --workers`, `rch -v queue` and the TUI label reserved workers
+`pinned only` (`pinned_only` in worker status JSON). In `rch queue --json`,
+`workers_pinned_only` counts the reserved workers included in
+`workers_blocked`. Their idle slots are unavailable for automatic placement.
+An entirely reserved fleet shows `local_only` in `rch status`. To check a
+specific command, run `RCH_WORKER=<id> rch diagnose --dry-run "cargo test"`.
+A successful preview for that single worker can show `remote_ready` even
+when the automatic pool has no slots.
 The restriction survives daemon restarts. Run `rch workers enable <id>`
 to restore automatic placement. Clear all pinned-only drains before
 downgrading the daemon. While any are active the administrative state uses
@@ -3846,7 +3853,9 @@ for transparent offloading. A pool consisting entirely of usable degraded
 workers can return HTTP 200 and check exit 1. With `general.force_local` set,
 the same pool can return HTTP 200 and check exit 2. The nested `readiness`
 object describes shared capacity. The outer `status` includes this caller's
-configuration.
+configuration. If every worker is reserved, `rch check` returns 2.
+When reservations exist, `data.workers.pinned_only` lists their IDs
+separately from `data.workers.unhealthy`.
 
 The version 1 pool observation records `observed_unix_ms` at the start of
 sampling. Compare `daemon_incarnation` and `maintenance_generation` with

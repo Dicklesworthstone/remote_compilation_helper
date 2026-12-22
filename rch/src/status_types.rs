@@ -471,7 +471,7 @@ impl SystemPosture {
         Self::at(status, now_ms)
     }
 
-    fn at(status: &DaemonFullStatusResponse, now_ms: u64) -> Self {
+    pub(crate) fn at(status: &DaemonFullStatusResponse, now_ms: u64) -> Self {
         if status.admission.as_ref().is_some_and(|gate| {
             gate.admission_closed
                 || gate.maintenance_closed
@@ -541,7 +541,7 @@ impl SystemPosture {
             Self::Degraded => {
                 "Some workers unavailable or pressure-blocked, partial remote capability"
             }
-            Self::LocalOnly => "No admissible remote workers available; builds cannot run remotely",
+            Self::LocalOnly => "No workers available for automatic remote placement",
             Self::AdmissionClosed => {
                 "Daemon admission is closed; new remote builds are waiting or refused"
             }

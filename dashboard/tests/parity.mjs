@@ -224,6 +224,25 @@ for (const [name, worker] of cases) {
   );
 }
 
+for (const [name, facts, expected, evidence] of [
+  ["idle", {}, "warn", "automatic placement paused"],
+  ["in use", { used_slots: 2 }, "warn", "2/8 slots in use"],
+  ["circuit open", { circuit_state: "open" }, "offline", "circuit breaker open"],
+  ["critical pressure", { pressure: { state: "critical", reason: "disk" } }, "critical", "pressure: disk"],
+  ["stale", { last_seen_unix: SNAP_S - 7200 }, "offline", "not seen"],
+]) {
+  const worker = w({ status: "pinned_only", ...facts });
+  const browser = derive.classify(worker, SNAP_MS);
+  const agent = classifyWorker(worker, SNAP_MS);
+  chk(
+    `pinned-only worker: ${name}`,
+    browser.health === expected && agent.health === expected &&
+      browser.healthReason === agent.reason &&
+      agent.reason.includes("pinned only") && agent.reason.includes(evidence),
+    `${agent.health} / ${agent.reason}`,
+  );
+}
+
 for (const [state, expected] of [
   ["healthy", "healthy"],
   ["warning", "warn"],

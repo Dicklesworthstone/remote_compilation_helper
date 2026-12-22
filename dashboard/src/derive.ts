@@ -164,6 +164,13 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     healthReason = `${w.used_slots}/${w.total_slots} slots in use`;
   }
 
+  // A reservation is a placement restriction. Keep independent evidence
+  // of pressure, circuit failures and occupied slots in the same view.
+  if (st === "pinned_only") {
+    const policy = "pinned only (automatic placement paused)";
+    healthReason = health === "healthy" ? policy : `${healthReason} · ${policy}`;
+    if (health === "healthy" || health === "busy") health = "warn";
+  }
   return { ...w, health, healthReason, diskUsedPct, loadPerCore, staleSeconds, slotPct };
 }
 

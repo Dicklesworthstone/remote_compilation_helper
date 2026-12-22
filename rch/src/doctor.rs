@@ -2822,6 +2822,8 @@ enum ParsedStatus {
 enum KnownStatus {
     /// Healthy/available/ready/idle/running — counts as "ready".
     Ready,
+    /// Reserved for requests that explicitly name this worker.
+    PinnedOnly,
     /// Known non-ready statuses reported by daemon/status UIs.
     Degraded,
     /// Unreachable/offline/error/failed — critical.
@@ -2852,6 +2854,8 @@ fn parse_worker_ready_status(raw: &str) -> ParsedStatus {
         "healthy" | "available" | "ready" | "idle" | "running"
     ) {
         ParsedStatus::Known(KnownStatus::Ready)
+    } else if normalized == "pinned_only" {
+        ParsedStatus::Known(KnownStatus::PinnedOnly)
     } else if matches!(
         normalized.as_str(),
         "unreachable" | "offline" | "error" | "failed"
@@ -2921,6 +2925,14 @@ fn worker_topology_diagnostic(worker: &WorkerStatusFromApi) -> ReliabilityDiagno
                 worker.id, worker.status, worker.circuit_state
             ),
         ),
+        (_, ParsedStatus::Known(KnownStatus::PinnedOnly)) => (
+            ReliabilitySeverity::Warning,
+            ReliabilityReasonCode::WorkerDegraded,
+            format!(
+                "Worker {} is reserved for jobs pinned to it (pinned_only)",
+                worker.id
+            ),
+        ),
         (_, ParsedStatus::Known(KnownStatus::Degraded)) => (
             ReliabilitySeverity::Warning,
             ReliabilityReasonCode::WorkerDegraded,
@@ -2954,7 +2966,11 @@ fn worker_topology_diagnostic(worker: &WorkerStatusFromApi) -> ReliabilityDiagno
         worker.consecutive_failures
     ));
 
-    if severity != ReliabilitySeverity::Pass {
+    if parsed_status == ParsedStatus::Known(KnownStatus::PinnedOnly)
+        && parsed_circuit == ParsedCircuit::Known(KnownCircuit::Closed)
+    {
+        diagnostic = diagnostic.with_remediation("rch status --workers", "rch workers list --json");
+    } else if severity != ReliabilitySeverity::Pass {
         diagnostic = diagnostic.with_remediation(
             format!("rch workers probe {}", worker.id),
             "rch status --workers --json",
@@ -7935,6 +7951,24 @@ mod tests {
                 diagnostic.message
             );
         }
+    }
+
+    #[test]
+    fn test_worker_topology_pinned_only_respects_circuit_state() {
+        let worker = worker_status("bench", " PINNED_ONLY ", "closed");
+        let diagnostic = worker_topology_diagnostic(&worker);
+        assert_eq!(diagnostic.severity, ReliabilitySeverity::Warning);
+        assert_eq!(diagnostic.code, ReliabilityReasonCode::WorkerDegraded);
+        assert!(diagnostic.message.contains("reserved for jobs pinned"));
+        assert_eq!(
+            diagnostic.remediation_command.as_deref(),
+            Some("rch status --workers")
+        );
+
+        let worker = worker_status("bench", "pinned_only", "open");
+        let diagnostic = worker_topology_diagnostic(&worker);
+        assert_eq!(diagnostic.severity, ReliabilitySeverity::Critical);
+        assert_eq!(diagnostic.code, ReliabilityReasonCode::WorkerCircuitOpen);
     }
 
     #[test]
