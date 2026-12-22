@@ -8130,6 +8130,141 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
     }
 }
 
+/// The dashboard's machine view against a daemon whose records are known.
+/// Asking again must never look like a new observation.
+#[cfg(unix)]
+#[test]
+fn dashboard_dump_follows_the_daemons_observations() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead as _, Write as _};
+
+    const MIDNIGHT: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
+    let times = |probe: i64, success: i64| json!({"last_probe_unix_ms": probe, "last_success_unix_ms": success});
+    let worker = |id: &str, probe_times: Option<Value>| {
+        let mut row = json!({
+            "id": id, "host": "fixture.invalid", "user": "u", "status": "healthy",
+            "circuit_state": "closed", "used_slots": 0, "total_slots": 4,
+            "speed_score": 80.0, "last_error": null,
+        });
+        if let Some(times) = probe_times {
+            row["probe_times"] = times;
+        }
+        row
+    };
+    let status = |workers: Vec<Value>, recent: Vec<Value>, total: usize| {
+        json!({
+            "daemon": {
+                "pid": 1, "uptime_secs": 60, "version": "9.9.9", "socket_path": "fixture",
+                "started_at": "2025-01-01T00:00:00Z", "workers_total": workers.len(),
+                "workers_healthy": workers.len(), "slots_total": 4, "slots_available": 4,
+            },
+            "workers": workers, "active_builds": [], "recent_builds": recent, "issues": [],
+            "stats": {
+                "total_builds": total, "success_count": total, "failure_count": 0,
+                "remote_count": total, "local_count": 0, "avg_duration_ms": 1,
+            },
+        })
+    };
+    // 25 builds, ten of them on the day before. The daemon lists the last 20.
+    let recent: Vec<Value> = (6..=25_u64)
+        .rev()
+        .map(|id| {
+            let stamp = if id <= 10 {
+                "2024-12-31T23:59:59Z"
+            } else {
+                "2025-01-01T00:00:01Z"
+            };
+            json!({
+                "id": id, "started_at": stamp, "completed_at": stamp, "project_id": "p",
+                "worker_id": if id % 2 == 0 { "slow" } else { "seen" },
+                "command": "cargo check", "exit_code": 0, "duration_ms": 1,
+                "location": "remote", "bytes_transferred": (id != 15).then_some(id),
+            })
+        })
+        .collect();
+    let first = status(
+        vec![
+            worker("seen", Some(times(MIDNIGHT, MIDNIGHT))),
+            worker("slow", Some(times(MIDNIGHT + 5_000, MIDNIGHT - 1_000))),
+        ],
+        recent,
+        25,
+    );
+    let mut probed = first.clone();
+    probed["workers"][0]["probe_times"] = times(MIDNIGHT + 60_000, MIDNIGHT + 60_000);
+    let older_daemon = status(vec![worker("seen", None)], vec![], 0);
+
+    let dir = rch_common::testing::short_socket_dir();
+    let socket = dir.path().join("rch.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let replies = [first.clone(), first, probed, older_daemon];
+    let server = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(&stream)
+                .read_line(&mut request)
+                .unwrap();
+            assert_eq!(request, "GET /status\n");
+            write!(stream, "HTTP/1.1 200 OK\r\n\r\n{reply}").unwrap();
+        }
+    });
+    // The time of the query is separate from every observation.
+    let dump = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_NO_SELF_HEALING", "1")
+            .current_dir(dir.path())
+            .args(["dashboard", "--dump-state"])
+            .output()
+            .unwrap();
+        let mut view: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        let queried = view["daemon"]["refreshed_at"].take();
+        (output.status.code(), queried, view)
+    };
+
+    let (code, queried, view) = dump();
+    assert_eq!(code, Some(0));
+    assert!(queried.is_string());
+    assert_eq!(view["daemon"]["status"], "running");
+    assert_eq!(view["daemon"]["retained_builds"], 25);
+    assert_eq!(view["daemon"]["recent_builds"], 20);
+    assert_eq!(view["daemon"]["transfer_samples"], 19);
+    assert_eq!(view["daemon"]["bytes_transferred"], 295); // 6..=25 except 15
+    assert_eq!(view["workers"][0]["builds_completed"], 10);
+    assert_eq!(view["workers"][0]["last_seen"], "2025-01-01T00:00:00Z");
+    assert_eq!(view["workers"][1]["last_probe"], "2025-01-01T00:00:05Z");
+    assert_eq!(view["workers"][1]["last_seen"], "2024-12-31T23:59:59Z");
+
+    let (_, queried_again, again) = dump();
+    assert_ne!(queried_again, queried);
+    assert_eq!(again, view, "nothing was observed between the two queries");
+
+    let (_, _, mut newer) = dump();
+    for field in ["last_seen", "last_probe"] {
+        assert_eq!(newer["workers"][0][field], "2025-01-01T00:01:00Z");
+        newer["workers"][0][field] = view["workers"][0][field].clone();
+    }
+    assert_eq!(newer, view, "only the probed worker changed");
+
+    let (_, _, older) = dump();
+    server.join().unwrap();
+    assert!(older["workers"][0]["last_seen"].is_null());
+    assert!(older["workers"][0]["last_probe"].is_null());
+    assert!(older["daemon"]["bytes_transferred"].is_null());
+
+    // The listener is gone: no row and no time may survive from before.
+    let (_, queried, stopped) = dump();
+    assert_eq!(stopped["daemon"]["status"], "stopped");
+    assert!(queried.is_null(), "{queried}");
+    assert_eq!(stopped["workers"], json!([]));
+    assert!(stopped["error"].is_string());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_envelope_contract_refuses_full_stdout() {
