@@ -1175,13 +1175,12 @@ fn strip_uncompiled_test_items_and_fake_snippets(
             if comment.contains("#[test]") || comment.contains("::test]") {
                 keep[start..i].fill(false);
             }
-        } else if bytes[i] == b'r' && is_raw_string_start(bytes, i) {
-            let start = i;
-            i = skip_raw_string(bytes, i);
-            let lit = &source[start..i];
+        } else if let Some(end) = raw_string_end(bytes, i) {
+            let lit = &source[i..end];
             if lit.contains("#[test]") || lit.contains("::test]") {
-                keep[start..i].fill(false);
+                keep[i..end].fill(false);
             }
+            i = end;
         } else if bytes[i] == b'"' {
             let start = i;
             i = skip_quoted_string(bytes, i);
@@ -1236,8 +1235,8 @@ fn strip_uncompiled_test_items_and_fake_snippets(
                 continue;
             }
             pos = skip_bracket_group(bytes, pos + 1);
-        } else if bytes[pos] == b'r' && is_raw_string_start(bytes, pos) {
-            pos = skip_raw_string(bytes, pos);
+        } else if let Some(end) = raw_string_end(bytes, pos) {
+            pos = end;
         } else if bytes[pos] == b'"' {
             pos = skip_quoted_string(bytes, pos);
         } else if bytes[pos] == b'\'' {
@@ -1341,8 +1340,8 @@ fn inspect_annotated_test_fn(
             scan = skip_block_comment(bytes, scan);
         } else if bytes[scan] == b'"' {
             scan = skip_quoted_string(bytes, scan);
-        } else if bytes[scan] == b'r' && is_raw_string_start(bytes, scan) {
-            scan = skip_raw_string(bytes, scan);
+        } else if let Some(end) = raw_string_end(bytes, scan) {
+            scan = end;
         } else if bytes[scan] == b'\'' {
             scan = skip_char_or_lifetime(bytes, scan);
         } else if bytes[scan] == b'{' {
@@ -1414,44 +1413,34 @@ fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
     i.min(bytes.len())
 }
 
-fn is_raw_string_start(bytes: &[u8], pos: usize) -> bool {
-    if pos >= bytes.len() || bytes[pos] != b'r' {
-        return false;
+/// Recognize the whole `r`, `br` or `cr` prefix at a token boundary. Treating a raw
+/// byte or C string as quoted text can expose embedded comments to the scanner
+/// and hide real tests after the literal (bd-bqy42).
+fn raw_string_end(bytes: &[u8], pos: usize) -> Option<usize> {
+    let prefix_end = match bytes.get(pos)? {
+        b'r' => pos + 1,
+        b'b' | b'c' if bytes.get(pos + 1) == Some(&b'r') => pos + 2,
+        _ => return None,
+    };
+    if pos > 0 && (bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
+        return None;
     }
-    if pos > 0 && ((bytes[pos - 1] as char).is_ascii_alphanumeric() || bytes[pos - 1] == b'_') {
-        return false;
-    }
-    let mut i = pos + 1;
+    let mut i = prefix_end;
     while i < bytes.len() && bytes[i] == b'#' {
         i += 1;
     }
-    i < bytes.len() && bytes[i] == b'"'
-}
-
-fn skip_raw_string(bytes: &[u8], pos: usize) -> usize {
-    let mut i = pos + 1;
-    let mut hashes = 0usize;
-    while i < bytes.len() && bytes[i] == b'#' {
-        hashes += 1;
-        i += 1;
+    if bytes.get(i) != Some(&b'"') {
+        return None;
     }
-    if i >= bytes.len() || bytes[i] != b'"' {
-        return pos + 1;
-    }
+    let hashes = &bytes[prefix_end..i];
     i += 1;
     while i < bytes.len() {
-        if bytes[i] == b'"' {
-            let mut h = 0usize;
-            while h < hashes && i + 1 + h < bytes.len() && bytes[i + 1 + h] == b'#' {
-                h += 1;
-            }
-            if h == hashes {
-                return i + 1 + hashes;
-            }
+        if bytes[i] == b'"' && bytes[i + 1..].starts_with(hashes) {
+            return Some(i + 1 + hashes.len());
         }
         i += 1;
     }
-    bytes.len()
+    Some(bytes.len())
 }
 
 fn skip_quoted_string(bytes: &[u8], pos: usize) -> usize {
@@ -1493,8 +1482,8 @@ fn skip_delimited(bytes: &[u8], start: usize, open: u8, close: u8) -> usize {
             }
         } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i = skip_block_comment(bytes, i);
-        } else if bytes[i] == b'r' && is_raw_string_start(bytes, i) {
-            i = skip_raw_string(bytes, i);
+        } else if let Some(end) = raw_string_end(bytes, i) {
+            i = end;
         } else if bytes[i] == b'"' {
             i = skip_quoted_string(bytes, i);
         } else if bytes[i] == b'\'' {
@@ -1530,8 +1519,8 @@ pub fn count_real_test_attributes_lexical(source: &str) -> usize {
             }
         } else if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i = skip_block_comment(bytes, i);
-        } else if bytes[i] == b'r' && is_raw_string_start(bytes, i) {
-            i = skip_raw_string(bytes, i);
+        } else if let Some(end) = raw_string_end(bytes, i) {
+            i = end;
         } else if bytes[i] == b'"' {
             i = skip_quoted_string(bytes, i);
         } else if bytes[i] == b'\'' {
@@ -3130,6 +3119,49 @@ fn active_probe() {
         assert!(m_extra.contains("N101"));
         assert!(!m_extra.contains("F108"));
         assert!(!m_extra.contains("F109"));
+    }
+
+    #[test]
+    fn t001_raw_literals_neither_hide_real_tests_nor_invent_tests_or_markers() {
+        for prefix in ["r", "br", "cr"] {
+            let decoy = format!(
+                r###"
+const _: () = {{
+    let _ = {prefix}##"text "#[test] fn fake() {{ /* F108 */ }}" "##;
+}};
+"###
+            );
+            assert_eq!(count_real_test_attributes_lexical(&decoy), 0, "{prefix}");
+            let source = format!(
+                r##"{decoy}
+#[test]
+fn disabled() {{
+    let _ = {prefix}#"const char *s = "/*";"#;
+    // C102
+}}
+#[test]
+fn active() {{ /* N101 */ }}
+"##
+            );
+            assert_eq!(count_real_test_attributes_lexical(&source), 2, "{prefix}");
+            let compiled = BTreeSet::from(["active".to_owned()]);
+            assert_eq!(
+                extract_markers_for_compiled_source(&source, true, &compiled),
+                BTreeSet::from(["N101".to_owned()]),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn t001_raw_prefix_requires_a_token_boundary_and_matching_delimiter() {
+        assert_eq!(raw_string_end(br#"br"abc""#, 0), Some(7));
+        assert_eq!(raw_string_end(br#"cr"abc""#, 0), Some(7));
+        assert_eq!(raw_string_end(br#"abbr"abc""#, 2), None);
+        assert_eq!(raw_string_end(br#"a_cr"abc""#, 2), None);
+        assert_eq!(raw_string_end(b"br#identifier", 0), None);
+        let unfinished = br##"br##"text "# still inside"##;
+        assert_eq!(raw_string_end(unfinished, 0), Some(unfinished.len()));
     }
 
     #[test]
