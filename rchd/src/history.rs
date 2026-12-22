@@ -8858,6 +8858,7 @@ mod tests {
                         free_bytes: 60 * GIB,
                         reserved_bytes: held * GIB,
                         floor_bytes: 10 * GIB,
+                        written_bytes: 0,
                     }],
                     ..Default::default()
                 },

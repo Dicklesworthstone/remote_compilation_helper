@@ -338,14 +338,38 @@ cannot establish recovered capacity.
 The worker checks capacity again immediately before launching the command. Its
 private, locked ledger at `/var/tmp/rch-build-disk-<uid>` coordinates guarded
 jobs using the same Unix account, including jobs from different dispatchers.
-It charges the full budget on each involved filesystem and preserves the
-largest active floor. Entries are retired when the recorded boot has changed
+It charges each live build's budget on each involved filesystem, less what the
+build has written, and preserves the largest active floor. Entries are retired
+when the recorded boot has changed
 or the process group has no executing members, not by a timeout or a partial
 directory scan. Do not remove this ledger to manufacture free capacity.
 
+What a build has written is missing from the free space already. Holding it back
+a second time would keep usable space idle, so each supervisor publishes how much
+its output has grown, in `written-<group>` beside the ledger, after every walk of
+the output. The count is the smaller growth of the last two complete walks, so
+files that were deleted again do not count. For example, a build with a 20 GiB
+budget and 15 GiB written holds back 5 GiB.
+
+Admission trusts these counts only as far as the disk confirms them. What the
+disk has gained since a count is taken off again, because the build may have
+deleted files. All counts together never reduce the charge by more than the free
+space has fallen since those builds were admitted. One case stays open until the
+next walk, usually a few seconds later: a build deletes files just as other
+programs write the same amount. The floor and the supervisors, which stop a
+build that comes too close to it, cover that.
+
+A build is charged its full budget when its count is
+missing or older than 60 seconds, when a walk was incomplete, when its output
+lies on several filesystems, or when its supervisor is older than this feature.
+A worker program without the feature that admits a build charges full budgets
+too.
+
 On Unix, `rch-wkr capabilities` can report `build_disk_reservations_v1`.
-Each row gives the available bytes, sum of live growth budgets and largest
-live floor for one distinct project or staging filesystem with reservations.
+Each row gives, for one distinct project or staging filesystem with
+reservations, the available bytes, what live builds may still write
+(`reserved_bytes`), what they have written of their budgets (`written_bytes`,
+left out when zero) and the largest live floor.
 Aliases on the same filesystem count once. The probe checks the boot and
 process groups, reads the ledger without taking its writer lock and discards
 a snapshot that changes during the census. Missing or empty ledgers produce

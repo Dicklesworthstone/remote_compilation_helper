@@ -22,6 +22,10 @@ use std::time::{Duration, Instant};
 
 const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESERVATIONS: usize = 4096;
+const MAX_WRITTEN_BYTES: u64 = 1024;
+/// Twice the longest pause between two output walks. An older count may miss
+/// deletions, and a supervisor that stopped counting earns nothing.
+const MAX_WRITTEN_AGE: Duration = Duration::from_secs(60);
 #[cfg(target_os = "linux")]
 const MAX_PROCESS_RECORD_BYTES: u64 = 8192;
 const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
@@ -119,6 +123,61 @@ pub(super) struct Admission {
     pub sampled_at: Instant,
 }
 
+/// What a running build has written, published by its own supervisor in a small
+/// file beside the ledger.
+///
+/// Free space already shows these bytes, so holding them back a second time
+/// keeps usable space idle until the build ends (bd-xpan4.1). The record is a
+/// hint: if it is missing, old or unreadable, the build is charged its whole
+/// budget as before. It therefore needs neither the ledger's lock nor a flush.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(super) struct Written {
+    boot: String,
+    group: u64,
+    leader_start: String,
+    device: u64,
+    /// Free space there when the build was admitted.
+    free_at_admission: u64,
+    /// Free space there with `bytes` written. More of it now means that
+    /// someone, perhaps this build, has deleted files since.
+    free_at_count: u64,
+    /// What the build's output has grown by since then, never its peak: a
+    /// build may write again what it deleted.
+    bytes: u64,
+    /// `control_clock::continuous_ns` after the walk that counted `bytes`.
+    counted_at_ns: u64,
+}
+
+impl Written {
+    /// `None` for output on several filesystems: the walk does not say how
+    /// much went to which.
+    pub(super) fn new(reservation: &Reservation, admission: &Admission) -> Option<Self> {
+        let mut devices = reservation.devices.iter();
+        let (Some(&device), None) = (devices.next(), devices.next()) else {
+            return None;
+        };
+        Some(Self {
+            boot: reservation.boot.clone(),
+            group: u64::from(reservation.group),
+            leader_start: reservation.leader_start.clone(),
+            device,
+            free_at_admission: *admission.free.get(&device)?,
+            free_at_count: 0,
+            bytes: 0,
+            counted_at_ns: 0,
+        })
+    }
+
+    pub(super) fn counted(&self, bytes: u64, free: &Samples) -> Option<Self> {
+        Some(Self {
+            bytes,
+            free_at_count: *free.get(&self.device)?,
+            counted_at_ns: crate::control_clock::continuous_ns().ok()?,
+            ..self.clone()
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Entry {
     boot: String,
@@ -131,6 +190,9 @@ struct Entry {
     cpu_slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_capacity: Option<u32>,
+    /// From the build's own file, never from the shared ledger.
+    #[serde(skip)]
+    written: Option<Written>,
     // Older readers retain entry fields they do not interpret. Preserve that
     // property when compacting the same shared ledger under its original lock.
     #[serde(flatten)]
@@ -173,6 +235,7 @@ impl From<&Reservation> for Entry {
             floor: reservation.floor,
             cpu_slots: reservation.cpu.map(|cpu| cpu.slots),
             cpu_capacity: reservation.cpu.map(|cpu| cpu.capacity),
+            written: None,
             extra: BTreeMap::new(),
         }
     }
@@ -428,10 +491,14 @@ impl Registry {
         if ledger.entries.len() > MAX_RESERVATIONS {
             return Err(Failure::unavailable("invalid worker disk ledger"));
         }
-        for entry in &ledger.entries {
+        let mut entries = ledger.entries;
+        // Callers sample free space after this. The other way round, bytes
+        // written in between would count as written and still look free.
+        for entry in &mut entries {
             entry.validate()?;
+            entry.written = self.written(entry);
         }
-        Ok((ledger.entries, Some(before)))
+        Ok((entries, Some(before)))
     }
 
     fn check_ledger(&self, expected: Option<&Stat>) -> Result<()> {
@@ -516,6 +583,64 @@ impl Registry {
         Ok(())
     }
 
+    fn written(&self, entry: &Entry) -> Option<Written> {
+        let descriptor = rustix::fs::openat(
+            &self.descriptor,
+            written_name(entry.group),
+            FILE_FLAGS | OFlags::RDONLY,
+            Mode::empty(),
+        )
+        .ok()?;
+        let info = rustix::fs::fstat(&descriptor).ok()?;
+        // The build may replace the file at any time, which leaves this one
+        // without a name.
+        if info.st_nlink != 0 {
+            private_regular(&info).ok()?;
+        }
+        let mut bytes = Vec::new();
+        File::from(descriptor)
+            .take(MAX_WRITTEN_BYTES)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        let written: Written = serde_json::from_slice(&bytes).ok()?;
+        let age = crate::control_clock::continuous_ns()
+            .ok()?
+            .checked_sub(written.counted_at_ns)?;
+        (written.boot == entry.boot
+            && written.group == entry.group
+            && written.leader_start == entry.leader_start
+            && entry.devices == [written.device]
+            && Duration::from_nanos(age) <= MAX_WRITTEN_AGE)
+            .then_some(written)
+    }
+
+    /// Replace this build's own record. Only its supervisor calls this.
+    pub(super) fn publish_written(&self, written: &Written) -> Result<()> {
+        let bytes = serde_json::to_vec(written)
+            .map_err(|_| Failure::unavailable("cannot encode written output bytes"))?;
+        self.check()?;
+        let name = written_name(written.group);
+        let staged = format!(".{name}");
+        let descriptor = rustix::fs::openat(
+            &self.descriptor,
+            staged.as_str(),
+            FILE_FLAGS | OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            Mode::from_raw_mode(0o600),
+        )
+        .map_err(io::Error::from)?;
+        private_regular(&rustix::fs::fstat(&descriptor).map_err(io::Error::from)?)?;
+        File::from(descriptor).write_all(&bytes)?;
+        rustix::fs::renameat(&self.descriptor, staged, &self.descriptor, name)
+            .map_err(io::Error::from)?;
+        Ok(())
+    }
+
+    fn forget_written(&self, group: u64) {
+        let name = written_name(group);
+        let _ = rustix::fs::unlinkat(&self.descriptor, format!(".{name}"), AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&self.descriptor, name, AtFlags::empty());
+    }
+
     pub(super) fn admit(
         &self,
         reservation: &Reservation,
@@ -536,9 +661,11 @@ impl Registry {
         entry.validate()?;
         let lock = self.locked(heartbeat)?;
         let (mut records, previous) = self.read()?;
+        let mut retired = BTreeSet::new();
         let (mut free, mut sampled_at) = sample()?;
         verify_devices(&free, &reservation.devices)?;
         if records.len() >= MAX_RESERVATIONS || !fits(&records, reservation, &free) {
+            retired.extend(records.iter().map(|entry| entry.group));
             retain_live(&mut records, &reservation.boot, &census(heartbeat)?);
             (free, sampled_at) = sample()?;
             verify_devices(&free, &reservation.devices)?;
@@ -553,7 +680,7 @@ impl Registry {
         }
         let mut floors = Samples::new();
         for (&device, &available) in &free {
-            let (floor, required) = required_on_device(&records, reservation, device);
+            let (floor, required) = required_on_device(&records, reservation, device, available);
             if u128::from(available) < required {
                 return Err(Failure::new(
                     "admission",
@@ -566,13 +693,24 @@ impl Registry {
         }
         records.push(entry);
         heartbeat()?;
+        for entry in &records {
+            retired.remove(&entry.group);
+        }
         self.publish(records, previous.as_ref(), &lock)?;
+        // Under the lock, so no new owner of the number can have written yet.
+        for group in retired {
+            self.forget_written(group);
+        }
         Ok(Admission {
             free,
             floors,
             sampled_at,
         })
     }
+}
+
+fn written_name(group: u64) -> String {
+    format!("written-{group}")
 }
 
 /// What every dispatcher's live builds hold in one ledger snapshot.
@@ -647,11 +785,12 @@ fn probe_at(
 fn reservation_rows(entries: &[Entry], free: Samples) -> Vec<BuildDiskReservation> {
     free.into_iter()
         .filter_map(|(device, free_bytes)| {
-            let (floor_bytes, reserved) = reserved_on_device(entries, device);
-            (reserved > 0).then(|| BuildDiskReservation {
+            let (floor_bytes, reserved, written) = reserved_on_device(entries, device, free_bytes);
+            (reserved + written > 0).then(|| BuildDiskReservation {
                 free_bytes,
                 reserved_bytes: u64::try_from(reserved).unwrap_or(u64::MAX),
                 floor_bytes,
+                written_bytes: u64::try_from(written).unwrap_or(u64::MAX),
             })
         })
         .collect()
@@ -673,32 +812,54 @@ fn retain_live(records: &mut Vec<Entry>, boot: &str, snapshot: &Snapshot) {
     records.retain(|entry| entry.alive(boot, &groups));
 }
 
-fn reserved_on_device(records: &[Entry], device: u64) -> (u64, u128) {
+/// The largest floor, what live builds may still write, and what they have
+/// written of their budgets, with `free` bytes left on the device.
+fn reserved_on_device(records: &[Entry], device: u64, free: u64) -> (u64, u128, u128) {
     let mut floor = 0;
     let mut budgets = 0;
+    let mut written = 0;
+    let mut free_before = 0;
+    let mut free_with_written = u64::MAX;
     for entry in records
         .iter()
         .filter(|entry| entry.devices.contains(&device))
     {
         floor = floor.max(entry.floor);
         budgets += u128::from(entry.budget);
+        if let Some(record) = &entry.written {
+            written += u128::from(record.bytes.min(entry.budget));
+            free_before = free_before.max(record.free_at_admission);
+            free_with_written = free_with_written.min(record.free_at_count);
+        }
     }
-    (floor, budgets)
+    // Files can have been deleted after the count. That gives the device space
+    // back, and what it got back could be all theirs.
+    let written = written.saturating_sub(u128::from(free.saturating_sub(free_with_written)));
+    // Other programs' writes can hide that. But all of these builds together
+    // cannot have used more than the device has lost since the first of them
+    // started. Hard links, clones and compressed files never took their size.
+    let written = written.min(u128::from(free_before.saturating_sub(free)));
+    (floor, budgets - written, written)
 }
 
-fn required_on_device(records: &[Entry], reservation: &Reservation, device: u64) -> (u64, u128) {
-    let (floor, budgets) = reserved_on_device(records, device);
+fn required_on_device(
+    records: &[Entry],
+    reservation: &Reservation,
+    device: u64,
+    free: u64,
+) -> (u64, u128) {
+    let (floor, reserved, _) = reserved_on_device(records, device, free);
     let floor = floor.max(reservation.floor);
     (
         floor,
-        u128::from(floor) + budgets + u128::from(reservation.budget),
+        u128::from(floor) + reserved + u128::from(reservation.budget),
     )
 }
 
 fn fits(records: &[Entry], reservation: &Reservation, free: &Samples) -> bool {
     cpu_admission(records, reservation).is_none_or(CpuRefusal::fits)
         && free.iter().all(|(&device, &available)| {
-            u128::from(available) >= required_on_device(records, reservation, device).1
+            u128::from(available) >= required_on_device(records, reservation, device, available).1
         })
 }
 
@@ -1431,12 +1592,14 @@ mod tests {
                 BuildDiskReservation {
                     free_bytes: 60 * GIB,
                     reserved_bytes: 5 * GIB,
-                    floor_bytes: 9 * GIB
+                    floor_bytes: 9 * GIB,
+                    written_bytes: 0,
                 },
                 BuildDiskReservation {
                     free_bytes: 50 * GIB,
                     reserved_bytes: 8 * GIB,
-                    floor_bytes: 13 * GIB
+                    floor_bytes: 13 * GIB,
+                    written_bytes: 0,
                 },
             ]
         );
@@ -1904,6 +2067,274 @@ mod tests {
         let (entries, _) = fixture.registry.read().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].cpu_slots, Some(3));
+    }
+
+    /// A live build with this budget and a 10 GiB floor on device 1.
+    fn build(group: u64, budget: u64) -> Entry {
+        let mut entry = Entry::from(&request(budget, 10 * GIB, &[1]));
+        entry.group = group;
+        entry
+    }
+
+    /// Its count, on a device that nothing else uses.
+    fn written(entry: &Entry, free_at_admission: u64, bytes: u64) -> Written {
+        Written {
+            boot: entry.boot.clone(),
+            group: entry.group,
+            leader_start: entry.leader_start.clone(),
+            device: 1,
+            free_at_admission,
+            free_at_count: free_at_admission - bytes,
+            bytes,
+            counted_at_ns: crate::control_clock::continuous_ns().unwrap(),
+        }
+    }
+
+    fn admit_on_device_1(
+        fixture: &Fixture,
+        budget: u64,
+        free: u64,
+        live: &[u32],
+    ) -> Result<Admission> {
+        fixture.registry.admit_with(
+            &request(budget, 10 * GIB, &[1]),
+            &mut || Ok((Samples::from([(1, free)]), Instant::now())),
+            &mut || Ok(()),
+            |_| Ok(census(live)),
+        )
+    }
+
+    /// bd-xpan4.1: free space is already smaller by what a build wrote.
+    #[test]
+    fn written_bytes_admit_a_second_build_that_fits_beside_the_rest_of_the_budget() {
+        let fixture = Fixture::new();
+        let running = build(600, 20 * GIB);
+        let before = fixture.write_entries(vec![running.clone()]);
+        // Admitted at 40 GiB free, it wrote 15: 25 are left, it may take 5
+        // more, and the floor needs 10. That leaves 10.
+        assert!(admit_on_device_1(&fixture, 10 * GIB, 25 * GIB, &[600]).is_err());
+        let count = written(&running, 40 * GIB, 15 * GIB);
+        fixture.registry.publish_written(&count).unwrap();
+        let refused = admit_on_device_1(&fixture, 10 * GIB + 1, 25 * GIB, &[600]);
+        assert_eq!(refused.err().unwrap().reason, "admission");
+        assert_eq!(fixture.bytes(), before);
+        admit_on_device_1(&fixture, 10 * GIB, 25 * GIB, &[600]).unwrap();
+
+        let (entries, _) = fixture.registry.read().unwrap();
+        assert_eq!(
+            reservation_rows(&entries, Samples::from([(1, 25 * GIB)])),
+            [BuildDiskReservation {
+                free_bytes: 25 * GIB,
+                reserved_bytes: 15 * GIB,
+                floor_bytes: 10 * GIB,
+                written_bytes: 15 * GIB,
+            }]
+        );
+        // Workers of other versions share the ledger. It stays as it was.
+        let ledger: serde_json::Value = serde_json::from_slice(&fixture.bytes()).unwrap();
+        assert_eq!(
+            ledger["entries"],
+            serde_json::to_value([running, build(500, 10 * GIB)]).unwrap()
+        );
+        assert!(ledger["entries"][0].get("written").is_none());
+    }
+
+    #[test]
+    fn only_a_current_count_of_the_same_build_reduces_its_charge() {
+        let fixture = Fixture::new();
+        let running = build(600, 20 * GIB);
+        fixture.write_entries(vec![running.clone()]);
+        let credit = |free: u64| {
+            let (entries, _) = fixture.registry.read().unwrap();
+            let (floor, reserved, written) = reserved_on_device(&entries, 1, free);
+            assert_eq!(floor, 10 * GIB);
+            assert_eq!(reserved + written, u128::from(20 * GIB));
+            u64::try_from(written).unwrap()
+        };
+        assert_eq!(credit(25 * GIB), 0);
+        let good = written(&running, 60 * GIB, 15 * GIB);
+        let aged = |seconds: u64| Written {
+            counted_at_ns: good.counted_at_ns - seconds * 1_000_000_000,
+            ..good.clone()
+        };
+        let free = |at_admission: u64, at_count: u64| Written {
+            free_at_admission: at_admission * GIB,
+            free_at_count: at_count * GIB,
+            ..good.clone()
+        };
+        for (count, expected, why) in [
+            (good.clone(), 15, "current"),
+            (written(&running, 60 * GIB, 25 * GIB), 20, "over budget"),
+            // Hard links and clones never took their size from the device.
+            (free(35, 35), 10, "device lost less"),
+            (free(25, 25), 0, "device lost nothing"),
+            (free(20, 20), 0, "device gained"),
+            // Other programs took 20 GiB. That hides a deletion from the loss
+            // since admission, but not from the gain since the count.
+            (free(60, 25), 15, "nothing deleted since"),
+            (free(60, 20), 10, "5 GiB deleted since"),
+            (free(60, 9), 0, "all deleted since"),
+            (free(32, 20), 7, "both bounds"),
+            (aged(30), 15, "after a long pause"),
+            (aged(61), 0, "expired"),
+            (
+                Written {
+                    counted_at_ns: u64::MAX,
+                    ..good.clone()
+                },
+                0,
+                "from the future",
+            ),
+            (
+                Written {
+                    leader_start: "earlier owner of the number".into(),
+                    ..good.clone()
+                },
+                0,
+                "another process",
+            ),
+            (
+                Written {
+                    boot: OTHER_BOOT.into(),
+                    ..good.clone()
+                },
+                0,
+                "another boot",
+            ),
+            (
+                Written {
+                    device: 2,
+                    ..good.clone()
+                },
+                0,
+                "another device",
+            ),
+        ] {
+            fixture.registry.publish_written(&count).unwrap();
+            assert_eq!(credit(25 * GIB), expected * GIB, "{why}");
+        }
+
+        let path = fixture.registry.root.join("written-600");
+        let valid = serde_json::to_vec(&good).unwrap();
+        for (bytes, mode) in [
+            (&valid[..valid.len() - 1], 0o600),
+            (&b""[..], 0o600),
+            (&valid[..], 0o644),
+        ] {
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(credit(25 * GIB), 0, "{} bytes, {mode:o}", bytes.len());
+        }
+        fixture.registry.publish_written(&good).unwrap();
+        assert_eq!(credit(25 * GIB), 15 * GIB);
+        fs::rename(&path, fixture.root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(fixture.root.join("elsewhere"), &path).unwrap();
+        assert_eq!(credit(25 * GIB), 0);
+
+        // Which of two filesystems the bytes went to is not known.
+        let both = request(20 * GIB, 10 * GIB, &[1, 2]);
+        let admission = |devices: &[u64]| Admission {
+            free: devices.iter().map(|device| (*device, 60 * GIB)).collect(),
+            floors: Samples::new(),
+            sampled_at: Instant::now(),
+        };
+        assert!(Written::new(&both, &admission(&[1, 2])).is_none());
+        let one = request(20 * GIB, 10 * GIB, &[1]);
+        assert!(Written::new(&one, &admission(&[1])).is_some());
+        let mut entry = Entry::from(&both);
+        entry.group = 601;
+        fixture.write_entries(vec![entry.clone()]);
+        let count = written(&entry, 60 * GIB, 15 * GIB);
+        fixture.registry.publish_written(&count).unwrap();
+        assert_eq!(credit(25 * GIB), 0);
+    }
+
+    #[test]
+    fn a_dead_build_loses_its_charge_and_its_count_together() {
+        let fixture = Fixture::new();
+        let (dead, live) = (build(600, 20 * GIB), build(700, 20 * GIB));
+        fixture.write_entries(vec![dead.clone(), live.clone()]);
+        for entry in [&dead, &live] {
+            let count = written(entry, 60 * GIB, 5 * GIB);
+            fixture.registry.publish_written(&count).unwrap();
+        }
+        // 50 free: the live build may write 15 more, and the floor is 10.
+        admit_on_device_1(&fixture, 25 * GIB, 50 * GIB, &[700]).unwrap();
+        let (entries, _) = fixture.registry.read().unwrap();
+        let groups: Vec<_> = entries.iter().map(|entry| entry.group).collect();
+        assert_eq!(groups, [700, 500]);
+        assert!(!fixture.registry.root.join("written-600").exists());
+        assert!(fixture.registry.root.join("written-700").exists());
+    }
+
+    /// Two builds write, delete and publish while others are admitted. No
+    /// admission may count on space that either of them can still take.
+    #[test]
+    fn admissions_beside_publishing_builds_always_leave_room_for_every_budget() {
+        use std::sync::{Arc, Mutex, atomic::AtomicBool};
+        const START: u64 = 100 * GIB;
+        const BUDGET: u64 = 30 * GIB;
+        let fixture = Fixture::new();
+        let builds = [build(600, BUDGET), build(700, BUDGET)];
+        // What each build occupies. Nothing else uses the device.
+        let occupied = Arc::new(Mutex::new([0u64; 2]));
+        let done = Arc::new(AtomicBool::new(false));
+        let publishers: Vec<_> = (0..2)
+            .map(|index| {
+                let registry =
+                    Registry::at(fixture.registry.root.clone(), Duration::from_secs(300)).unwrap();
+                let entry = builds[index].clone();
+                let (occupied, done) = (Arc::clone(&occupied), Arc::clone(&done));
+                std::thread::spawn(move || {
+                    for step in 0u64.. {
+                        if done.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let now = (step * 7 + index as u64 * 11) % 31 * GIB;
+                        let free_at_count = {
+                            let mut occupied = occupied.lock().unwrap();
+                            occupied[index] = now;
+                            START - occupied[0] - occupied[1]
+                        };
+                        let count = Written {
+                            free_at_count,
+                            ..written(&entry, START, now)
+                        };
+                        registry.publish_written(&count).unwrap();
+                    }
+                })
+            })
+            .collect();
+        let (mut admitted, mut only_with_credit) = (0, 0);
+        for attempt in 0..400u64 {
+            fixture.write_entries(builds.to_vec());
+            let budget = (1 + attempt % 40) * GIB;
+            let mut seen = [0; 2];
+            let outcome = fixture.registry.admit_with(
+                &request(budget, 10 * GIB, &[1]),
+                &mut || {
+                    seen = *occupied.lock().unwrap();
+                    let free = START - seen[0] - seen[1];
+                    Ok((Samples::from([(1, free)]), Instant::now()))
+                },
+                &mut || Ok(()),
+                |_| Ok(census(&[600, 700])),
+            );
+            let (entries, _) = fixture.registry.read().unwrap();
+            assert_eq!(entries.len(), 2 + usize::from(outcome.is_ok()));
+            if outcome.is_ok() {
+                let free = START - seen[0] - seen[1];
+                let may_still_write = 2 * BUDGET - seen[0] - seen[1] + budget;
+                assert!(may_still_write + 10 * GIB <= free, "{seen:?} {budget}");
+                admitted += 1;
+                only_with_credit += u32::from(2 * BUDGET + budget + 10 * GIB > free);
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
+        assert!(only_with_credit > 0, "{admitted} admitted, none by credit");
     }
 
     #[test]

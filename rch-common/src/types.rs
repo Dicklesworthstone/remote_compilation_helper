@@ -1124,6 +1124,10 @@ fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// Worker selection response from daemon to hook.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionResponse {
@@ -1666,10 +1670,15 @@ fn valid_build_disk_gb(free: Option<f64>, total: Option<f64>) -> Option<(f64, f6
 pub struct BuildDiskReservation {
     /// Available bytes for the worker account, before reservation charges.
     pub free_bytes: u64,
-    /// Combined growth budgets of live groups on this filesystem.
+    /// What live groups on this filesystem may still write: their combined
+    /// growth budgets without `written_bytes`.
     pub reserved_bytes: u64,
     /// Largest free-space floor required by any of those groups.
     pub floor_bytes: u64,
+    /// What those groups have written of their budgets. `free_bytes` is
+    /// already smaller by it. Older workers do not report it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub written_bytes: u64,
 }
 
 /// CPU slots in the same worker ledger snapshot as [`BuildDiskReservation`].
