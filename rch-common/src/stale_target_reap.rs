@@ -1107,21 +1107,17 @@ fn find_name_alternatives(names: &[&str]) -> String {
 /// another candidate, including an absolute path outside every scan root.
 /// `$0` is the caller's diagnostic marker, never a discovered path.
 ///
-/// A path with a line break gets no record, so its directory is kept: only a
-/// recorded one is ever removed. It used to end the whole sweep. Tests under
-/// RCH leave such directories inside the scanned roots, and one of them kept
-/// hz4 from collecting anything while its disk was 94% full (bd-ym68w).
-const DISCOVERY_PATH_RECORDS: &str = r#"__discover='__cr=$(printf "\r"); __skipped=0
+/// A path that holds a line break is left out, so its folder is kept. It used
+/// to fail the whole discovery: one such folder, left by a test, stopped all
+/// cleanup on its worker until somebody removed it.
+const DISCOVERY_PATH_RECORDS: &str = r#"__discover='__cr=$(printf "\r")
+__odd=
 for candidate do
     case "$candidate" in *"
-"*|*"$__cr"*)
-        [ "$__skipped" -ne 0 ] || __first=$candidate
-        __skipped=$((__skipped + 1)); continue;; esac
+"*|*"$__cr"*) __odd=1; continue;; esac
     printf "%s\n" "$candidate" || exit 1
 done
-[ "$__skipped" -eq 0 ] ||
-    printf "%s %s first=%s\n" "$0" "$__skipped" "$(printf "%s" "$__first" | tr -c "[:print:]" "?")" >&2
-exit 0'; "#;
+[ -z "$__odd" ] || printf "%s\n" "$0" >&2'; "#;
 
 /// `__gc_walk <root> <maxdepth> <find name expression>...` writes the
 /// validated record of every matching directory under one scan root.
@@ -1168,13 +1164,13 @@ __gc_walk_once() {
     find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
-      -exec sh -c "$__discover" RCH_GC_SKIPPED_PATH {} + \
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \
       -o \( ! -readable -o ! -executable \) -prune \)
   else
     find "$__gc_walk_root" -maxdepth "$__gc_walk_depth" ${__gc_race:+"$__gc_race"} \
       -type d \( -name TemporaryItems -path "${__gc_apple:-//}/*" ! -path "$__gc_apple/rch/*" -prune \
       -o \( "$@" \) -prune \
-      -exec sh -c "$__discover" RCH_GC_SKIPPED_PATH {} + \)
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {} + \)
   fi
 }
 __gc_walk() {
@@ -1188,7 +1184,7 @@ __gc_walk() {
     __gc_walk_left=$((__gc_walk_left - 1))
     if [ "$__gc_walk_left" -eq 0 ] || [ -z "$__gc_walk_err" ] ||
        printf '%s\n' "$__gc_walk_err" |
-         grep -Eqv ': No such file or directory$|^RCH_GC_SKIPPED_PATH '; then
+         grep -qvE ': No such file or directory$|^RCH_GC_DISCOVERY_SKIPPED_PATH$'; then
       printf '%s\n' "$__gc_walk_err" >&2
       rm -f -- "$__gc_walk_out"; return 1
     fi
@@ -1834,7 +1830,7 @@ if [ "$remove_errors" -eq 0 ] && [ "$pressure_trigger_kb" -gt 0 ] &&
   {DISCOVERY_PATH_RECORDS}
   if ! find "$base" -mindepth 2 -maxdepth 2 -type d \
       \( -name ".rch-target-*-pool-*" -o -name "{DEFAULT_TARGET_NAME}" \) \
-      -exec sh -c "$__discover" RCH_GC_SKIPPED_PATH {{}} + > "$candidates"; then
+      -exec sh -c "$__discover" RCH_GC_DISCOVERY_SKIPPED_PATH {{}} + > "$candidates"; then
     printf 'RCH_GC_DISCOVERY_INCOMPLETE admission_line\n' >&2
     exit 1
   fi
@@ -4160,7 +4156,7 @@ exit "$TEST_CYGPATH_STATUS"
 
     #[cfg(unix)]
     #[test]
-    fn posix_inventory_leaves_forged_records_out_of_every_discovery_walk() {
+    fn posix_inventory_lists_the_rest_but_never_a_path_with_a_line_break() {
         use std::fs;
 
         for separator in ['\n', '\r'] {
@@ -4198,8 +4194,7 @@ exit "$TEST_CYGPATH_STATUS"
                     output.status.success(),
                     "{placement} {separator:?}: {output:?}"
                 );
-                // Neither half of the malformed path is listed, and it does
-                // not keep the ordinary directory from being listed.
+                // Neither the odd path nor the outside one it spells out.
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let listed: Vec<_> = parse_target_entries(&stdout)
                     .into_iter()
@@ -4207,17 +4202,15 @@ exit "$TEST_CYGPATH_STATUS"
                     .collect();
                 assert_eq!(
                     listed,
-                    [fs::canonicalize(&ordinary).unwrap().to_str().unwrap()],
+                    [ordinary.canonicalize().unwrap().to_str().unwrap()],
                     "{placement} {separator:?}: {stdout}"
                 );
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(
-                    stderr
-                        .lines()
-                        .filter(|line| line.starts_with("RCH_GC_SKIPPED_PATH 1 first=/"))
-                        .count(),
-                    1,
-                    "{placement} {separator:?}: {stderr}"
+                assert!(!stdout.contains("forged"), "{stdout}");
+                assert!(!stdout.contains("job-outside"), "{stdout}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("RCH_GC_DISCOVERY_SKIPPED_PATH"),
+                    "{placement} {separator:?}: {output:?}"
                 );
                 for candidate in [&ordinary, &outside, &malformed] {
                     assert_eq!(fs::read(candidate.join("artifact")).unwrap(), b"preserved");
@@ -4352,8 +4345,8 @@ exit "$TEST_CYGPATH_STATUS"
             let candidate = base.join("repo/.rch-target-worker-job-1");
             fs::create_dir_all(&candidate).unwrap();
             fs::create_dir_all(&temp).unwrap();
-            // The note about this one is not a complaint of find's.
-            fs::create_dir_all(base.join("repo/.rch-target-worker-job-\n")).unwrap();
+            // Its note beside the error must not decide whether to repeat.
+            fs::create_dir_all(base.join("odd\n/.rch-target-worker-job-2")).unwrap();
             let log = root.join("walks");
             // The walk of the configured root lists its candidate and then
             // fails, as find does for a directory it can no longer open.
@@ -8383,10 +8376,10 @@ esac
         use std::process::Command;
 
         // Under RCH this TMPDIR lies inside a worker root that every
-        // stale-target sweep scans. A kept copy of the pool-named directory
-        // below "physical\n" made each sweep on vmi1156319 and hz4 fail with
-        // RCH_GC_DISCOVERY_INVALID_PATH (the bd-b9rjs trap). Nest the fixture
-        // deeper than either walk reaches and remove it when the test ends.
+        // stale-target sweep scans, and workers with an older rch-wkr fail the
+        // whole sweep on the pool-named directory below "physical\n" (the
+        // bd-b9rjs trap). Nest the fixture deeper than either walk reaches and
+        // remove it when the test ends.
         let fixture = tempfile::tempdir().unwrap();
         let retained = (0..8u32.max(TMPBASE_MAXDEPTH))
             .fold(fixture.path().to_owned(), |parent, _| parent.join("d"));

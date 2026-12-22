@@ -3088,7 +3088,7 @@ flock -n "$__gc_source_registry/metadata.lock" true;
             pool("rch-cargo-cache-repo/.rch-target", 9),
             pool("nested/source/.rch-target", 9),
             pool("warm/.rch-target-w-pool-new", 2),
-            // It cannot be listed, and it must not end the pass (bd-ym68w).
+            // It cannot be listed, and it must not end the pass (bd-zjh6a).
             pool("line\nbreak/.rch-target", 9),
         ];
         let guard = rch_common::stale_target_reap::source_claim_gc_guard_fragment_with_registry(
