@@ -1697,6 +1697,7 @@ async fn async_main() -> Result<()> {
     }
 
     // Start cache cleanup scheduler
+    let staging_base = daemon_config.cache_cleanup.remote_base.clone();
     let cache_cleanup_scheduler = Arc::new(
         cache_cleanup::CacheCleanupScheduler::new(worker_pool.clone(), daemon_config.cache_cleanup)
             .with_ssh_pool(ssh_pool.clone()),
@@ -1717,6 +1718,7 @@ async fn async_main() -> Result<()> {
             config::StaleTargetReapConfig::from_remediation(&rch_config.remediation)
                 .with_env_overrides(),
         )
+        .with_staging_base(staging_base)
         .with_ssh_pool(ssh_pool.clone()),
     );
     let _stale_target_reaper_handle = stale_target_reaper.start();

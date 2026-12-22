@@ -4014,6 +4014,12 @@ an interrupted move without replacing an existing retained tree. The native Rust
 `rch-wkr source-retain` helper and Linux `RENAME_NOREPLACE` capability are
 checked before source ownership is acquired.
 
+While the worker target reaper is enabled, `rchd` removes these siblings once
+they are more than three days old. A sibling stays, at any age, while a source
+claim covers it, a process uses it, something is mounted in it, or it contains
+a `.sbh-protect` marker or a Git repository. A check that cannot be completed
+also keeps it. The daemon log names every removal and counts what was kept.
+
 This owned route validates Cargo manifests and configuration against the
 captured transfer inventory. Relative and absolute `--manifest-path` and `-m`
 selectors map into that inventory, including attached (`-mcrates/app/Cargo.toml`),

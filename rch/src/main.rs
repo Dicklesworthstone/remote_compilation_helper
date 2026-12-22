@@ -7338,7 +7338,7 @@ fn print_retained_sources(report: &serde_json::Value, style: &ui::Theme) {
     let total_mb = report["total_kb"].as_u64().unwrap_or(0) / 1024;
     let unclaimed_mb = report["unclaimed_kb"].as_u64().unwrap_or(0) / 1024;
     println!(
-        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; preview-only — never deleted by --apply):",
+        "    retained source trees ({} dir(s), {} MB total, {} MB unclaimed; --apply keeps them, rchd removes unclaimed ones after 3 days):",
         trees.len(),
         total_mb,
         unclaimed_mb,
