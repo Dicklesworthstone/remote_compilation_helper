@@ -634,6 +634,27 @@ impl DiskSlotPolicy {
         });
         (self.floor_gb.ceil() as u64).saturating_add(u64::from(growth))
     }
+
+    /// The same line on a worker that already runs builds: admission also
+    /// charges everything the worker's ledger holds, whoever launched it.
+    /// The rows name no filesystem, so with several of them take the lowest
+    /// line. Eviction up to it can then free too little, never too much.
+    pub(crate) fn cold_test_room_gib(&self, sample: &DiskCapacityObservation) -> u64 {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let alone = self.cold_test_admission_free_gib();
+        let floor_gib = self.floor_gb.ceil() as u64;
+        sample
+            .ledger
+            .iter()
+            .map(|row| {
+                row.reserved_bytes
+                    .saturating_add(row.floor_bytes.max(floor_gib.saturating_mul(gib)))
+                    .div_ceil(gib)
+                    .saturating_add(alone.saturating_sub(floor_gib))
+            })
+            .min()
+            .unwrap_or(alone)
+    }
 }
 
 /// Policy thresholds for pressure classification.
@@ -1706,6 +1727,54 @@ mod tests {
     use rch_telemetry::collect::disk::{DiskMetrics, DiskTelemetry};
     use rch_telemetry::collect::memory::{MemoryInfo, MemoryPressureStall, MemoryTelemetry};
     use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
+
+    /// Cleanup must aim at the free space admission asks for, not below it.
+    #[test]
+    fn cold_test_room_is_the_least_free_space_admission_accepts() {
+        use rch_common::types::BuildDiskReservation;
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let policy = DiskSlotPolicy::from(&rch_common::SelectionConfig::default());
+        let mut sample = DiskCapacityObservation::fixture("worker", 500.0, Duration::ZERO);
+        assert_eq!(policy.cold_test_room_gib(&sample), 40);
+        for (reserved_bytes, floor_bytes, room) in [
+            (0, 0, 40),
+            (50 * GIB, 4 * GIB, 90),
+            (25 * GIB + 1, 15 * GIB, 71),
+        ] {
+            let mut row = BuildDiskReservation {
+                free_bytes: room * GIB,
+                reserved_bytes,
+                floor_bytes,
+                written_bytes: 0,
+            };
+            sample.ledger = vec![row];
+            assert_eq!(policy.cold_test_room_gib(&sample), room);
+            let admitted = |row| {
+                let mut capacity = sample.clone();
+                capacity.ledger = vec![row];
+                DiskHeadroomAdmission {
+                    requested_gib: 30,
+                    floor_gib: 10,
+                    capacity: Some(capacity),
+                    warm_policy: None,
+                }
+                .check("worker", 0)
+                .is_ok()
+            };
+            assert!(admitted(row), "{room}");
+            row.free_bytes -= GIB;
+            assert!(!admitted(row), "{room}");
+        }
+        // Which row belongs to the mirrors is unknown, so the lower one counts.
+        sample.ledger.push(BuildDiskReservation {
+            free_bytes: 0,
+            reserved_bytes: 5 * GIB,
+            floor_bytes: 0,
+            written_bytes: 0,
+        });
+        assert_eq!(policy.cold_test_room_gib(&sample), 45);
+    }
 
     #[test]
     fn disk_reservations_bound_each_filesystem_without_inflating_pressure_or_stacking_holds() {

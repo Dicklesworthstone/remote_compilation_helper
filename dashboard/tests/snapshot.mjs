@@ -1344,6 +1344,13 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   }));
   many[1] = null;
   many[2].location = 1;
+  many[0].timing = {
+    classify: 0, select: 1400, pre_sync: 26300, sync_up: 6700, pre_exec: 4500,
+    exec: 12000, confirm: 153, sync_down: 10000, cleanup: null, total: 61053,
+    unexpected: "unpublished detail",
+  };
+  many[2].timing = { classify: -1, exec: "42", total: 1.5, cleanup: Number.MAX_SAFE_INTEGER + 1 };
+  many[3].timing = { sync_down: 0 };
   const history = { ...FULL, recent_builds: many, stats: { total_builds: 28, remote_count: 1 } };
   for (const [label, probe] of [
     ["API", sectionsFromApi({ ...api, status: ok(history) }, self)],
@@ -1356,6 +1363,12 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
       observed.builds.length === 25 && observed.builds[0][0] === "p28" &&
       observed.builds[24][0] === "p4" && observed.builds[1][2] === null &&
       observed.builds[2][2] === null && observed.builds[0][6] === "2026-01-01T00:00:28.000Z");
+    const packed = internSnapshotStrings([observed]).dispatchers[0].builds;
+    chk(`${label} keeps measured milliseconds in phase order through string interning`,
+      JSON.stringify(packed[0][7]) === "[1,0,1400,26300,6700,4500,12000,153,10000,null,61053]");
+    chk(`${label} omits absent and invalid timings but keeps a lone zero on the right row`,
+      packed[1].length === 7 && packed[2].length === 7 && packed[4].length === 7 &&
+      JSON.stringify(packed[3][7]) === "[1,null,null,null,null,null,null,null,0,null,null]");
     chk(`${label} distinguishes missing retained locations from zero`,
       observed.build_stats.remote === 1 && observed.build_stats.locations_complete === false);
   }

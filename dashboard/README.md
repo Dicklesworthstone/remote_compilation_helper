@@ -451,6 +451,14 @@ workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free
 # box (dev machine) or what every dev machine says about it (worker)
 ```
 
+To investigate a slow build, open **Recent builds** on its dev machine and
+expand **Phase timings**. A long **Before upload** points to setup and
+preflight. **Before execution** covers verification and launch preparation.
+The `full` and `diagnose` views expose the same measurements in `timing_ms`.
+Worker diagnosis shows the newest five matching builds per dispatcher.
+Missing measurements stay absent, and a measured zero stays zero. The
+dispatcher records pipeline total and build duration separately.
+
 Every `problems[]` row carries **`action`** (the command to run) and **`on`**
 (where to run it: a dev machine id, `collector` for the box that publishes the
 dashboard, or empty when informational), and `since` when the daemon's own

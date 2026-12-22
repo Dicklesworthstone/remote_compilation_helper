@@ -519,6 +519,13 @@ impl StaleTargetReaper {
         // that must not disable the configured roots or produce a partial set.
         let configured_roots = self.scan_roots_for(Some(&config))?;
         let configured_bases = configured_roots.scan_bases();
+        // The placement line only rescues a worker that is nearly full. One
+        // with 60 GiB free refuses builds too, once its running ones have
+        // reserved most of that (bd-7896d).
+        let room_kb = worker_state
+            .cold_test_room_gib()
+            .await
+            .map(|gib| gib.saturating_mul(1024 * 1024));
         let build_command = |bases: &[String]| {
             stale_target_reap::worker_sweep_command_for_roots_under_pressure(
                 bases,
@@ -526,6 +533,7 @@ impl StaleTargetReaper {
                 pooled_idle_minutes_from_hours(self.config.pooled_idle_hours),
                 max_cache_kb_from_gb(self.config.max_cache_gb),
                 crate::cache_cleanup::placement_low_disk_permille(),
+                room_kb,
             )
             .map_err(anyhow::Error::msg)
         };
@@ -592,6 +600,14 @@ impl StaleTargetReaper {
 /// bd-kwvy8: failed removals surface at warn — a half-removed dir with an
 /// unincremented counter was undiagnosable while `rm` was silenced.
 fn log_reap_audit(worker_id: &WorkerId, stdout: &str) {
+    // Printed only by a worker too full for another build. A reach below the
+    // wanted space says why its warm caches were left alone.
+    for room in stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("RCH_REAP_ROOM "))
+    {
+        info!(worker = %worker_id, "Room for another build: {room}");
+    }
     for event in stale_target_reap::parse_reap_events(stdout) {
         info!(
             worker = %worker_id,
@@ -770,6 +786,7 @@ mod tests {
             Some(7 * 24 * 60),
             Some(250 * 1024 * 1024),
             150,
+            Some(60 * 1024 * 1024),
         )
         .unwrap();
         let command = deprioritized(&sweep);
@@ -1420,6 +1437,7 @@ mod tests {
             None,
             None,
             0,
+            None,
         )
         .unwrap();
         assert!(command.contains("/mnt/worker-staging/rch"));
@@ -1443,6 +1461,7 @@ mod tests {
             None,
             None,
             0,
+            None,
         )
         .unwrap();
         assert!(command.contains(
@@ -1617,6 +1636,7 @@ mod tests {
                 Some(1440),
                 Some(1024),
                 0,
+                None,
             )
             .is_ok(),
             "rejected supplemental roots must leave a complete configured sweep available"
@@ -1654,6 +1674,7 @@ mod tests {
                 Some(1440),
                 Some(1024),
                 0,
+                None,
             )
         };
         assert!(

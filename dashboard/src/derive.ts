@@ -24,7 +24,7 @@ import type {
   WorkerView,
 } from "./types";
 import {
-  buildWindow, canonicalWrapper, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
+  buildTimingFields, buildWindow, canonicalWrapper, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
   pressureReason, workerTags,
 } from "./problems";
 
@@ -61,7 +61,8 @@ export function fmtDuration(ms: number | null): string {
   if (ms == null || !Number.isFinite(ms)) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  return `${Math.round(ms / 60_000)}m`;
+  const seconds = Math.round(ms / 1000);
+  return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 }
 
 /**
@@ -379,9 +380,8 @@ export function rehydrateStrings(snap: Snapshot): Snapshot {
  * Expand the wire form of a dev machine's recent builds.
  *
  * The collector ships `[project, command, location, worker_id, duration_ms,
- * exit_code, completed_at]` rather than an object per build: all seven values
- * are consumed, but at 121 records on a 10-machine fleet the repeated key names
- * alone were 10.2KB of a 92.3KB payload. Positions are the contract — keep this
+ * exit_code, completed_at, timing?]`. At 121 records on a 10-machine fleet the
+ * repeated key names alone were 10.2KB of a 92.3KB payload. Keep the positions
  * in step with `tools/snapshot.mjs` and the mirror in `tools/llm-view.mjs`.
  *
  * Tolerant of a missing or ragged array on purpose: a browser tab can be holding
@@ -404,6 +404,7 @@ export function expandBuilds(
     duration_ms: Array.isArray(b) ? (b[4] ?? null) : null,
     exit_code: Array.isArray(b) ? (b[5] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[6] ?? null) : null,
+    ...buildTimingFields(Array.isArray(b) ? b[7] : undefined),
   }));
 }
 

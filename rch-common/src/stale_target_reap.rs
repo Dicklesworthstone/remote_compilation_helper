@@ -1432,6 +1432,7 @@ pub fn worker_sweep_command_with_registry(
         pooled_idle_minutes,
         max_cache_kb,
         None,
+        None,
         registry,
     )
 }
@@ -1478,6 +1479,7 @@ pub fn worker_sweep_command_under_pressure_with_registry(
         pooled_idle_minutes,
         max_cache_kb,
         (low_disk_permille != 0).then_some(low_disk_permille),
+        None,
         registry,
     )
 }
@@ -1495,12 +1497,16 @@ pub fn worker_sweep_command_under_pressure_with_registry(
 /// packed worker argument nor the expanded shell argv grows with the roots.
 /// The worker stages and checks the complete framed list in reserve-backed
 /// scratch before discovering any candidate; a truncated list cannot sweep.
+///
+/// `room_kb` is the free space at which the worker admits another build. The
+/// pressure pass also evicts up to it if idle caches can make that much room.
 pub fn worker_sweep_command_for_roots_under_pressure(
     bases: &[String],
     idle_minutes: u64,
     pooled_idle_minutes: Option<u64>,
     max_cache_kb: Option<u64>,
     low_disk_permille: u64,
+    room_kb: Option<u64>,
 ) -> Result<String, String> {
     worker_sweep_command_for_roots_under_pressure_with_registry(
         bases,
@@ -1508,6 +1514,7 @@ pub fn worker_sweep_command_for_roots_under_pressure(
         pooled_idle_minutes,
         max_cache_kb,
         low_disk_permille,
+        room_kb,
         SOURCE_CLAIM_REGISTRY,
     )
 }
@@ -1521,6 +1528,7 @@ pub fn worker_sweep_command_for_roots_under_pressure_with_registry(
     pooled_idle_minutes: Option<u64>,
     max_cache_kb: Option<u64>,
     low_disk_permille: u64,
+    room_kb: Option<u64>,
     registry: &str,
 ) -> Result<String, String> {
     let bases = validate_discovery_roots(bases)?;
@@ -1530,9 +1538,51 @@ pub fn worker_sweep_command_for_roots_under_pressure_with_registry(
         pooled_idle_minutes,
         max_cache_kb,
         (low_disk_permille != 0).then_some(low_disk_permille),
+        room_kb,
         registry,
     );
     Ok(with_streamed_gc_roots(&bases, registry, &script))
+}
+
+/// Raise the pressure pass's line to `room_kb` when idle caches can reach it.
+///
+/// A worker refuses a build once its free space, less what running builds have
+/// reserved, no longer covers the new one. That line moves with the ledger and
+/// usually lies far above the placement line: hz3 refused builds 7 to 36 GiB
+/// short while it kept 56 GiB of pools idle for two hours or more (bd-7896d).
+///
+/// It can also lie above everything the idle caches hold. Evicting then would
+/// cost each project its warm cache and still not admit the build. So add up,
+/// oldest first, what the pressure pass could take under its own conditions,
+/// and stop as soon as the sum is enough. The rows a worker reports carry no
+/// path, so this covers the filesystem of the first root, the project mirrors.
+fn room_line_pass(room_kb: u64) -> String {
+    let idle_minutes = u64::from(MIN_IDLE_HOURS) * 60;
+    format!(
+        "IFS= read -r __rt < \"$__gc_scopes\" || __rt=\"\"; __rt=${{__rt#* }}; \
+         if __gc_room_mnt=$(__gc_df_field \"$__rt\" mount) \
+           && __pa=$(__gc_df_field \"$__rt\" 4) && [ \"$__pa\" -lt {room_kb} ] \
+           && __lst5=$(rch_gc_mktemp) && __tmpf5=$(rch_gc_mktemp); then \
+           __gc_select \"$__lst5\" {PRESSURE_CLASSES}; \
+           while IFS= read -r d; do \
+             __n=$(date -r \"$d\" +%s 2>/dev/null); [ -n \"$__n\" ] || __n=0; \
+             printf '%s %s\\n' \"$__n\" \"$d\" >> \"$__tmpf5\"; \
+           done < \"$__lst5\"; \
+           TMPDIR=\"${{RCH_GC_SCRATCH:-$__tmpbase}}\" sort -n \"$__tmpf5\" > \"$__lst5\"; \
+           __gc_reach=$__pa; \
+           while IFS= read -r __row; do \
+             d=${{__row#* }}; \
+             [ \"$(__gc_df_field \"$d\" mount)\" = \"$__gc_room_mnt\" ] || continue; \
+             __gc_source_recent_activity \"$d\" {idle_minutes}; [ \"$?\" -eq 1 ] || continue; \
+             __gc_gates_ok \"$d\" && __gc_source_inspect \"$d\" || continue; \
+             __k=$(du -sk \"$d\" 2>/dev/null | awk '{{print $1}}'); [ -n \"$__k\" ] || __k=0; \
+             __gc_reach=$((__gc_reach + __k)); \
+             if [ \"$__gc_reach\" -ge {room_kb} ]; then __gc_room_kb={room_kb}; break; fi; \
+           done < \"$__lst5\"; \
+           printf 'RCH_REAP_ROOM avail_kb=%s want_kb={room_kb} reach_kb=%s\\n' \"$__pa\" \"$__gc_reach\"; \
+           rm -f \"$__lst5\" \"$__tmpf5\"; \
+         fi; "
+    )
 }
 
 /// Supply the validated roots separately from the small reserve payload.
@@ -1556,8 +1606,12 @@ fn worker_sweep_script(
     pooled_idle_minutes: Option<u64>,
     max_cache_kb: Option<u64>,
     low_disk_permille: Option<u64>,
+    room_kb: Option<u64>,
     registry: &str,
 ) -> String {
+    // The room line only ever raises the placement line, so it needs that
+    // pass even where placement itself asks for nothing.
+    let low_disk_permille = low_disk_permille.or(room_kb.map(|_| 0));
     let loop_body = reap_loop_body_with_source_gate(
         idle_minutes,
         None,
@@ -1676,6 +1730,7 @@ fn worker_sweep_script(
     let pressure_pass = low_disk_permille
         .map(|permille| pressure_eviction_pass(idle_minutes, PressureLine::Placement(permille)))
         .unwrap_or_default();
+    let room_pass = room_kb.map(room_line_pass).unwrap_or_default();
     // Preserve the daemon's per-root cap. Combining unrelated roots before a
     // byte-cap pass would silently turn N separate budgets into one shared
     // budget and evict caches which were previously under their limit.
@@ -1692,10 +1747,11 @@ fn worker_sweep_script(
                if __gc_sizes=$(rch_gc_mktemp); then \
                  {SELECT_SCOPES}\
                  {GC_FILESYSTEM_SNAPSHOT}\
-                 __gc_temp_visited=none; __gc_temp_mnt=\"\"; \
+                 __gc_temp_visited=none; __gc_temp_mnt=\"\"; __gc_room_kb=0; __gc_room_mnt=\"\"; \
                  if [ -s \"$__gc_scopes\" ]; then \
                    [ -z \"$__tmpscan\" ] || __gc_temp_mnt=$(__gc_df_field \"$__tmpscan\" mount) || __gc_temp_mnt=\"\"; \
                    {measure_pass}\
+                   {room_pass}\
                  fi; \
                  while IFS= read -r __rt; do \
                    {VISIT_SHARED_SCOPE_ONCE}\
@@ -1749,6 +1805,11 @@ enum PressureLine {
     Placement(u64),
     Admission,
 }
+
+/// What the sweep evicts under disk pressure, as `__gc_select` arguments. The
+/// last but one is [`DEFAULT_TARGET_NAME`].
+const PRESSURE_CLASSES: &str = "\".rch-target-*-job-*\" \".rch-target-*-pid-*\" \
+    \".rch-target-*-pool-*\" \".rch-target\" \"rch_target_*\"";
 
 /// The daemon runs this after its normal source-cache age pass. Reuse its
 /// scratch list and source-claim helpers. Only direct project target stores
@@ -1815,10 +1876,13 @@ fn pressure_eviction_pass(idle_minutes: u64, line: PressureLine) -> String {
             format!(
                 "__fs_kb=$(__gc_df_field \"$__rt\" 2) || __fs_kb=0; \
                  case \"$__fs_kb\" in ''|*[!0-9]*) __fs_kb=0;; esac; \
-                 __want_kb=$((__fs_kb / 1000 * {low_disk_permille})); "
+                 __want_kb=$((__fs_kb / 1000 * {low_disk_permille})); \
+                 if [ \"$__gc_room_kb\" -gt \"$__want_kb\" ] \
+                   && [ \"$(__gc_df_field \"$__rt\" mount)\" = \"$__gc_room_mnt\" ]; then \
+                   __want_kb=$__gc_room_kb; fi; "
             ),
             format!(
-                "__gc_select \"$__tmpf4\" \".rch-target-*-job-*\" \".rch-target-*-pid-*\" \".rch-target-*-pool-*\" \"{DEFAULT_TARGET_NAME}\" \"rch_target_*\"; \
+                "__gc_select \"$__tmpf4\" {PRESSURE_CLASSES}; \
                  : > \"$__lst4\"; \
                  while IFS= read -r d; do \
                    [ -d \"$d\" ] || continue; \
@@ -3963,6 +4027,7 @@ exit "$TEST_CYGPATH_STATUS"
             None,
             Some(1),
             Some(1000),
+            None,
             "/unused/registry",
         );
         let (setup, visits) = generated
@@ -5402,6 +5467,124 @@ exit "$TEST_CYGPATH_STATUS"
         assert!(source.join("artifact.o").exists(), "source beside a target");
         let (count, _) = parse_worker_reap_metrics(&stdout).unwrap();
         assert_eq!(count, 2, "{stdout}");
+    }
+
+    /// A worker above the placement line that still refuses builds. Free space
+    /// and sizes are fixed here: 30 GiB free, and 10 GiB per cache.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn room_line_evicts_only_when_idle_caches_can_reach_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        const GIB_KB: u64 = 1024 * 1024;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let base = root.join("projects");
+        let temporary = root.join("tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        let cache = |path: &str, stamp: Option<&str>| {
+            let path = base.join(path);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("artifact.o"), b"x").unwrap();
+            if let Some(stamp) = stamp {
+                let aged = Command::new("find")
+                    .arg(&path)
+                    .args(["-exec", "touch", "-t", stamp, "{}", "+"])
+                    .status()
+                    .unwrap();
+                assert!(aged.success());
+            }
+            path
+        };
+        // Older than all others, but marked to be kept.
+        let held = cache("held/.rch-target-w-pool-held", Some("201801010000"));
+        std::fs::write(base.join("held/.rch-retention-v1"), b"retained\n").unwrap();
+        let oldest = cache("a/.rch-target-w-pool-a", Some("201901010000"));
+        let middle = cache("b/crates/b/.rch-target", Some("202001010000"));
+        let newest = cache("c/.rch-target-w-pool-c", Some("202101010000"));
+        let active = cache("d/.rch-target-w-pool-d", None);
+        let worker = root.join("rch-wkr");
+        std::fs::write(
+            &worker,
+            "#!/bin/sh\ncase \"$2\" in\n\
+             snapshot-probe) echo 'rch-wkr control-capture snapshot v1' ;;\n\
+             proc-references-probe) echo 'rch-wkr proc-references v1' ;;\n\
+             probe) echo 'rch-wkr cache-inventory v1' ;;\n\
+             snapshot) if [ \"$5\" = ps ]; then echo '99999999 cargo build' > \"$4\";\n\
+             else echo /nowhere/held > \"$4\"; fi ;;\n\
+             *) exit 125 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sweep = |room_gib: Option<u64>| {
+            let command = worker_sweep_script(
+                DiscoveryRoots::Inline(&[base.to_str().unwrap()]),
+                720,
+                None,
+                None,
+                Some(1),
+                room_gib.map(|gib| gib * GIB_KB),
+                root.join("claims-v1").to_str().unwrap(),
+            );
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "du() {{ printf '%s\\t%s\\n' {size} \"$2\"; }}; \
+                     df() {{ __free=30; for __c in '{}' '{}' '{}'; do \
+                       [ -d \"$__c\" ] || __free=$((__free + 10)); done; \
+                       printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'; \
+                       printf 'fs 1048576000 1 %s 1%% /disk\\n' $((__free * {GIB_KB})); }}; \
+                     {command}",
+                    oldest.display(),
+                    middle.display(),
+                    newest.display(),
+                    size = 10 * GIB_KB,
+                ))
+                .env("TMPDIR", &temporary)
+                .env("RCH_WKR_BIN", &worker)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                stdout.contains("RCH_GC_GATES handles=1") && stdout.contains(" procs=1"),
+                "{stdout}"
+            );
+            let room = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("RCH_REAP_ROOM "))
+                .map(str::to_owned);
+            let removed: Vec<_> = parse_reap_events(&stdout)
+                .into_iter()
+                .map(|event| std::path::PathBuf::from(event.path))
+                .collect();
+            (room, removed)
+        };
+        let report = |want: u64, reach: u64| {
+            Some(format!(
+                "avail_kb={} want_kb={} reach_kb={}",
+                30 * GIB_KB,
+                want * GIB_KB,
+                reach * GIB_KB
+            ))
+        };
+
+        // No line, and a line the worker already meets.
+        assert_eq!(sweep(None), (None, vec![]));
+        assert_eq!(sweep(Some(30)), (None, vec![]));
+        // Three idle caches reach 60 GiB. The held and the active one would
+        // have to go as well, so all of them stay.
+        assert_eq!(sweep(Some(61)), (report(61, 60), vec![]));
+        // Two are enough, so the newest stays.
+        assert_eq!(
+            sweep(Some(45)),
+            (report(45, 50), vec![oldest.clone(), middle.clone()])
+        );
+        for kept in [&held, &newest, &active] {
+            assert!(kept.join("artifact.o").is_file(), "{kept:?}");
+        }
+        assert!(!oldest.exists() && !middle.exists());
     }
 
     #[test]
@@ -7543,6 +7726,7 @@ esac
                     Some(MIN_POOLED_IDLE_MINUTES),
                     None,
                     0,
+                    None,
                 )
                 .is_err()
             );
@@ -7667,6 +7851,7 @@ esac
             Some(MIN_POOLED_IDLE_MINUTES),
             Some(1024),
             50,
+            Some(1024),
         )
         .unwrap();
         let prepared = crate::ssh::remote_shell_command(&worker, &sweep);
@@ -7677,7 +7862,9 @@ esac
         // when a later root fails validation.
         roots.push("/tmp/safe\n/outside".to_owned());
         assert!(enumerate_targets_command_for_roots(&roots).is_err());
-        assert!(worker_sweep_command_for_roots_under_pressure(&roots, 60, None, None, 0).is_err());
+        assert!(
+            worker_sweep_command_for_roots_under_pressure(&roots, 60, None, None, 0, None).is_err()
+        );
     }
 
     #[test]
@@ -7736,6 +7923,7 @@ esac
             DiscoveryRoots::Stdin { count: 2 },
             60,
             Some(MIN_POOLED_IDLE_MINUTES),
+            None,
             None,
             None,
             retained.join("claims-v1").to_str().unwrap(),
@@ -8042,6 +8230,7 @@ esac
             None,
             Some(budget),
             None,
+            None,
             retained.join("claims-v1").to_str().unwrap(),
         );
         let output = Command::new("sh")
@@ -8112,6 +8301,7 @@ esac
                 None,
                 cap,
                 permille,
+                None,
                 base.join("claims-v1").to_str().unwrap(),
             );
             let output = Command::new("sh")

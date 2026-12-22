@@ -1,6 +1,9 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, Issue, PlacementHold, RemediationHint, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, Issue, PlacementHold, RemediationHint, Worker, WorkerPressure } from "./types";
+
+export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
+export function buildTimingFields(slot: unknown): { timing_ms?: BuildTiming };
 
 export function placementHold(status: unknown): PlacementHold | null;
 export function workerTags(tags: unknown): string[];

@@ -32,6 +32,30 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// CommandTimingBreakdown from rchd. The optional eighth build slot starts
+// with a version so an unfamiliar layout never assigns a time to the wrong
+// phase. Keep the order shared by the collector, browser and agent view.
+const TIMING_V1 = [
+  "classify", "select", "pre_sync", "sync_up", "pre_exec", "exec",
+  "confirm", "sync_down", "cleanup", "total",
+];
+const measuredMs = (v) => Number.isSafeInteger(v) && v >= 0;
+
+export function packBuildTiming(timing) {
+  if (!timing || typeof timing !== "object" || Array.isArray(timing)) return null;
+  const values = TIMING_V1.map((key) => measuredMs(timing[key]) ? timing[key] : null);
+  return values.some(measuredMs) ? [1, ...values] : null;
+}
+
+export function buildTimingFields(slot) {
+  if (!Array.isArray(slot) || slot[0] !== 1) return {};
+  const timing_ms = {};
+  TIMING_V1.forEach((key, i) => {
+    if (measuredMs(slot[i + 1])) timing_ms[key] = slot[i + 1];
+  });
+  return Object.keys(timing_ms).length ? { timing_ms } : {};
+}
+
 // rchd carries its normalized cap in a reserved tag. A merged worker can
 // contain another dispatcher's tags, including in pre-cap snapshots.
 export function workerTags(tags) {

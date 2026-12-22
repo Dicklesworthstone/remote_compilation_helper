@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtUptime } from "../derive";
 import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, recordLocation } from "../problems";
-import type { ActiveBuild, DispatcherView, QueuedBuild } from "../types";
+import type { ActiveBuild, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
 interface Props {
@@ -22,6 +22,38 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
       <dt>{k}</dt>
       <dd>{v ?? "—"}</dd>
     </div>
+  );
+}
+
+const phaseLabels: Record<keyof BuildTiming, string> = {
+  classify: "Classification",
+  select: "Worker selection",
+  pre_sync: "Before upload",
+  sync_up: "Source upload",
+  pre_exec: "Before execution",
+  exec: "Execution",
+  confirm: "Completion checks",
+  sync_down: "Artifact download",
+  cleanup: "Cleanup",
+  total: "Pipeline total",
+};
+
+function PhaseTimings({ timing }: { timing: BuildTiming }) {
+  return (
+    <details className="build-timing">
+      <summary>Phase timings</summary>
+      <dl>
+        {(Object.keys(phaseLabels) as (keyof BuildTiming)[]).map((phase) => {
+          const ms = timing[phase];
+          return ms == null ? null : (
+            <div key={phase}>
+              <dt>{phaseLabels[phase]}</dt>
+              <dd title={`${ms} ms`}>{fmtDuration(ms)}</dd>
+            </div>
+          );
+        })}
+      </dl>
+    </details>
   );
 }
 
@@ -134,13 +166,10 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
       seen.set(base, n);
       const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
       return {
+        ...b,
         key: n === 1 ? base : `${base}|${n}`,
         location: recordLocation(b.location),
-        project: b.project,
-        command: b.command,
-        worker_id: b.worker_id,
         knownWorker: b.worker_id != null && fleetWorkerIds.has(b.worker_id),
-        duration_ms: b.duration_ms,
         // Judged against snapshot time so an old drawer never claims "0s ago".
         ago: Number.isFinite(completedMs) ? fmtAge((snapshotMs - completedMs) / 1000) : null,
         failed: b.exit_code != null && b.exit_code !== 0,
@@ -590,22 +619,23 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                 </span>
                 {b.knownWorker ? (
                   <button
-                    className="link"
+                    className="link build-worker"
                     onClick={() => onOpenWorker(b.worker_id as string)}
                     title={`Open worker ${b.worker_id}`}
                   >
                     {b.worker_id}
                   </button>
                 ) : (
-                  <span className="metric-value">{b.worker_id ?? (b.location === "remote" ? "?" : "—")}</span>
+                  <span className="metric-value build-worker">{b.worker_id ?? (b.location === "remote" ? "?" : "—")}</span>
                 )}
-                <span className="metric-value" title="when the build finished (snapshot time)">
+                <span className="metric-value build-age" title="when the build finished (snapshot time)">
                   {b.ago ?? "—"}
                 </span>
-                <span className="metric-value">
+                <span className="metric-value" title={b.duration_ms == null ? undefined : `${b.duration_ms} ms`}>
                   {fmtDuration(b.duration_ms)}
                   {b.failed && <span className="fail-mark"> · exit {b.exit}</span>}
                 </span>
+                {b.timing_ms && <PhaseTimings timing={b.timing_ms} />}
               </div>
             ))}
           </div>

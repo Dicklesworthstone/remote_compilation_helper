@@ -12,8 +12,9 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 ## RULE 0.5 - SUITE-WIDE RULES LIVE IN /data/projects/AGENTS.md
 
-The suite-wide rules in **`/data/projects/AGENTS.md`** bind you here too. Read it. Two sections
-are load-bearing for perf work and are NOT duplicated below, so they cannot drift out of sync:
+The suite-wide rules in **`/data/projects/AGENTS.md`** bind you here too. Read it. Two sets of
+rules are load-bearing for perf work. Not every machine's copy of that file has them as sections
+(hetzner2's and yto's did not on 2026-12-22), so where they are missing, this list is the rule:
 
 - **`## Named Reward-Hacking Patterns (ALL FORBIDDEN)`** — 12 named patterns, several already
   observed in this suite: gate self-weakening (and the exact price of a legitimate gate fix),
@@ -251,11 +252,13 @@ cargo test --workspace
 # Run with output
 cargo test --workspace -- --nocapture
 
-# Run tests for a specific crate
-cargo test -p rch
+# Run tests for a specific crate. The tests of rch, rchd and rch-common run the
+# rch-wkr binary of this tree, so name that crate too: alone they fail with
+# "worker protocol tests require the current rch-wkr build".
+cargo test -p rch -p rch-wkr
 cargo test -p rch-hook
-cargo test -p rchd
-cargo test -p rch-common
+cargo test -p rchd -p rch-wkr
+cargo test -p rch-common -p rch-wkr
 cargo test -p rch-wkr
 cargo test -p rch-telemetry
 

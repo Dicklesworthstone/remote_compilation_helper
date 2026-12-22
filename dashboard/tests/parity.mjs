@@ -285,7 +285,7 @@ const d = (over = {}) => ({
   queued_builds: 0,
   // The wire shape the collector actually emits: positional tuples, not objects
   // — `worker_slots` as `[used, total]`, `builds` as
-  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at]`
+  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at, timing?]`
   // and `hints` as `[worker_id, severity, message, suggested_action, reason_code]`.
   // `issues`/`alerts` are gone entirely: nothing ever read them.
   builds: [],
@@ -985,6 +985,45 @@ chk(
   derive.classifyAll(snap, wayLater)[0].health === "healthy",
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
+
+// The dispatcher reports newest first. A worker diagnosis must first filter
+// by worker, then take that worker's newest five records from each dispatcher.
+{
+  const builds = Array.from({ length: 8 }, (_, i) =>
+    bt({ project: `p${8 - i}`, worker_id: i === 1 ? "elsewhere" : "w1", duration_ms: 80498 }));
+  builds[0].push([1, 0, 1400, 26300, 6700, 4500, 12000, 153, 10000, null, 61053]);
+  builds[2].push([2, 99]);
+  builds[3].push([1, -3, "15", 10.1, null, null, 0]);
+  builds[4].push({ exec: 80 });
+  const expected = {
+    classify: 0, select: 1400, pre_sync: 26300, sync_up: 6700, pre_exec: 4500,
+    exec: 12000, confirm: 153, sync_down: 10000, total: 61053,
+  };
+  const input = { ...snap, dispatchers: [d({ builds })], workers: [w({ id: "w1" })] };
+  const browser = derive.classifyDispatcher(input.dispatchers[0]).recent_builds;
+  chk("minute-scale build and pipeline durations remain distinguishable",
+    derive.fmtDuration(80498) === "1m 20s" && derive.fmtDuration(61053) === "1m 1s" &&
+    derive.fmtDuration(119999) === "2m 0s" && derive.fmtDuration(0) === "0ms");
+  chk("browser and agent readers retain zero, skip invalid phases and ignore unknown versions",
+    isDeepStrictEqual(browser, expandBuilds(builds)) &&
+    isDeepStrictEqual(browser[0].timing_ms, expected) && browser[0].duration_ms === 80498 &&
+    isDeepStrictEqual(browser[3].timing_ms, { exec: 0 }) &&
+    [1, 2, 4, 5].every((i) => !("timing_ms" in browser[i])));
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev:d", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w1", now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  chk("dispatcher detail keeps phase times separate from the recorded build duration",
+    isDeepStrictEqual(full.dev_detail[0].recent_builds, dev.detail.recent_builds) &&
+    isDeepStrictEqual(dev.detail.recent_builds[0].timing_ms, expected) &&
+    dev.detail.recent_builds[0].ms === 80498);
+  for (const [format, result] of [["JSON", worker], ["TOON", decodeToon(encodeView(worker))]]) {
+    const rows = result.recent_builds_here;
+    chk(`${format} worker diagnosis keeps the newest five matching jobs and their own phases`,
+      rows.map((row) => row.project).join(",") === "p8,p6,p5,p4,p3" &&
+      isDeepStrictEqual(rows[0].timing_ms, expected) &&
+      !("timing_ms" in rows[1]) && isDeepStrictEqual(rows[2].timing_ms, { exec: 0 }));
+  }
+}
 
 // One dispatcher can report two invocations of the very same command. Only
 // the journal on the individual row identifies the build or the waiter.

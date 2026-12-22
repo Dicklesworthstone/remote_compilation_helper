@@ -18,7 +18,7 @@
 
 import { encode as toonEncode } from "@toon-format/toon";
 import {
-  activeCounts, buildProblems, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId,
+  activeCounts, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId,
   growthCap, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
   pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
@@ -190,7 +190,8 @@ const B_PROJECT = 0,
   B_WORKER = 3,
   B_DURATION = 4,
   B_EXIT = 5,
-  B_COMPLETED = 6;
+  B_COMPLETED = 6,
+  B_TIMING = 7;
 const H_WORKER = 0,
   H_SEVERITY = 1,
   H_MESSAGE = 2,
@@ -231,6 +232,7 @@ export function expandBuilds(rows, strings) {
     duration_ms: Array.isArray(b) ? (b[B_DURATION] ?? null) : null,
     exit_code: Array.isArray(b) ? (b[B_EXIT] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[B_COMPLETED] ?? null) : null,
+    ...buildTimingFields(Array.isArray(b) ? b[B_TIMING] : undefined),
   }));
 }
 
@@ -749,6 +751,7 @@ export function buildLlmView(snap, opts = {}) {
         worker: b.worker_id ?? "",
         ms: b.duration_ms ?? null,
         exit: b.exit_code ?? null,
+        ...(b.timing_ms && { timing_ms: b.timing_ms }),
       })),
   });
   const workerDetail = (w) => {
@@ -892,13 +895,14 @@ export function buildLlmView(snap, opts = {}) {
       out.recent_builds_here = devs.flatMap((d) =>
         expandBuilds(d.builds, snap.strings)
           .filter((b) => b.worker_id === w.id)
-          .slice(-5)
+          .slice(0, 5)
           .map((b) => ({
             from: d.id,
             project: b.project ?? "",
             ms: b.duration_ms ?? null,
             exit: b.exit_code ?? null,
             at: b.completed_at ?? "",
+            ...(b.timing_ms && { timing_ms: b.timing_ms }),
           })),
       );
     }
