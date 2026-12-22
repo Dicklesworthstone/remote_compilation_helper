@@ -2992,6 +2992,7 @@ wait
         for (case, expected) in [
             ("source barrier", 101),
             ("receipt on the worker's base", 101),
+            ("receipt an older client left on the global base", 101),
             ("other failure", 17),
             ("receipt on another base", 130),
             ("user", 130),
@@ -3111,6 +3112,9 @@ wait
                 "timeout" => record.reason = CancelReason::Timeout,
                 "live before cancellation" => {
                     record.wrapper_already_exited = live == WrapperProcessState::Exited;
+                }
+                "receipt an older client left on the global base" => {
+                    recipe["worker"]["remote_base"] = "/Volumes/store/rch/".into();
                 }
                 "receipt on the worker's base" | "receipt on another base" => {
                     recipe["worker"]["remote_base"] = "/Volumes/store/rch/".into();

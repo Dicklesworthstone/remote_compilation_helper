@@ -7113,8 +7113,18 @@ pub async fn run_exec(
                     {
                         warn!("Output delivery remains unacknowledged: {error}");
                     }
+                    // A build stopped at its limit often has no outputs to deliver,
+                    // so name the cause here too.
+                    let limit = if result.deadline_triggered {
+                        format!(
+                            " It was stopped at its time limit. {}.",
+                            time_limit_advice(&config.compilation, classification.kind)
+                        )
+                    } else {
+                        String::new()
+                    };
                     reporter.summary_critical(&format!(
-                        "[RCH] Worker {} build {remote_build_id} returned {}. Delivery failed. \
+                        "[RCH] Worker {} build {remote_build_id} returned {}.{limit} Delivery failed. \
                          Inspect `rch jobs show {wrapper_id}` and verify the files. \
                          Use `rch jobs recover {wrapper_id}` only for pending delivery.",
                         worker.id, failure.payload_exit_code,

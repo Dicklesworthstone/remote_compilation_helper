@@ -7176,6 +7176,48 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
     }
 }
 
+/// bd-6b9j5: exit 137 alone reads like an out-of-memory kill. A build stopped at
+/// its time limit names the limit at stock visibility, even when its outputs
+/// could not be delivered either.
+#[cfg(unix)]
+#[test]
+fn a_job_stopped_at_its_time_limit_names_the_limit() {
+    const STOPPED: &str = "{deadline_marker}\n";
+    for (stderr, fail_collection, exit_code, outcome) in [
+        (STOPPED, false, 137, "deadline_exceeded"),
+        (STOPPED, true, 102, "collection_error"),
+        ("Killed\n", false, 137, "completed"),
+        ("Killed\n", true, 102, "collection_error"),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            false,
+            true,
+            &["--job", "--result-dir=reports", "--", "gate-fixture"],
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code: 137,
+                stderr,
+                fail_collection,
+                reject_test_report: false,
+                full_stderr: false,
+                stdout: MockStdout::Receipt(""),
+                warm_offer_first: false,
+            },
+        );
+        let context = format!("{stderr:?} {fail_collection}: {}", run.stderr);
+        assert_eq!(run.status.code(), Some(exit_code), "{context}");
+        assert_eq!(run.envelope()["outcome"], outcome, "{context}");
+        for text in ["`build_timeout_sec`", "RCH_BUILD_TIMEOUT_SEC"] {
+            assert_eq!(
+                run.stderr.contains(text),
+                stderr == STOPPED,
+                "{text}: {context}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {

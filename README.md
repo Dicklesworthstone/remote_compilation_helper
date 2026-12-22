@@ -3546,7 +3546,9 @@ tags = ["fast", "ssd"]
 # Optional literal absolute POSIX staging base for this worker. Isolated
 # `--clean-overlay`, source-receipt and off-root jobs use this instead of
 # [transfer].remote_base. Shared canonical mirrors keep [path_topology]; their
-# builds put only the completion receipt here.
+# builds put the completion receipt here, and Go builds also their caches. No
+# build starts on this worker while the path cannot be created, for example on
+# an unmounted drive.
 # remote_base = "/mnt/build-storage/rch"
 
 # Verified named tools. Each entry is a FIXED argv the worker runs as the

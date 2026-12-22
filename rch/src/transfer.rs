@@ -10393,7 +10393,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             self.durable_execution_command(self.build_remote_command(command, toolchain));
 
         if use_mock_transport(worker) {
-            let mut client = MockSshClient::new(worker.clone(), MockConfig::from_env());
+            let mut config = MockConfig::from_env();
+            // A worker reports a build it stopped at the time limit with this
+            // run's private marker, which scripted stderr cannot know.
+            config.default_stderr = config
+                .default_stderr
+                .replace("{deadline_marker}", &self.deadline_marker);
+            let mut client = MockSshClient::new(worker.clone(), config);
             client.connect().await?;
             let result = client
                 .execute_streaming(&wrapped_command, on_stdout, on_stderr)
