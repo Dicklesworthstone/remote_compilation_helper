@@ -101,13 +101,14 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
     let path = root.join("config.toml");
     let original = "# operator settings\n[transfer]\ncompression_level = 7 # keep\n";
     std::fs::write(&path, original).unwrap();
-    let run = |args: &[&str], success: bool| {
+    let run_with_env = |args: &[&str], success: bool, overrides: &[(&str, &str)]| {
         let output = Command::new(env!("CARGO_BIN_EXE_rch"))
             .env_clear()
             .env("HOME", &root)
             .env("PATH", "/usr/bin:/bin")
             .env("RCH_CONFIG_DIR", &root)
             .env("RCH_SOCKET_PATH", root.join("absent.sock"))
+            .envs(overrides.iter().copied())
             .current_dir(&root)
             .args(["--no-self-healing", "--json", "config"])
             .args(args)
@@ -119,6 +120,7 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         assert_eq!(response["success"], success, "{args:?}: {response}");
         response["data"].clone()
     };
+    let run = |args: &[&str], success: bool| run_with_env(args, success, &[]);
 
     let stage = root.join("fast disk/保留");
     let settings = [
@@ -129,6 +131,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         ),
         ("transfer.retrieval_min_free_bytes", "67108864", "0"),
         ("transfer.max_transfer_time_ms", "900000", "(none)"),
+        ("transfer.ssh_control_persist_secs", "60", "(none)"),
+        ("transfer.ssh_server_alive_interval_secs", "0", "(none)"),
     ];
     for (key, value, _) in settings {
         run(&["set", key, value], true);
@@ -138,6 +142,8 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
     assert_eq!(show["transfer"]["retrieval_staging_dir"], settings[0].1);
     assert_eq!(show["transfer"]["retrieval_min_free_bytes"], 67_108_864);
     assert_eq!(show["transfer"]["max_transfer_time_ms"], 900_000);
+    assert_eq!(show["transfer"]["ssh_control_persist_secs"], 60);
+    assert_eq!(show["transfer"]["ssh_server_alive_interval_secs"], 0);
     assert_eq!(show["transfer"]["compression_level"], 7);
     for (key, value, default) in settings {
         let get = run(&["get", "--sources", key], true);
@@ -153,12 +159,31 @@ fn retrieval_config_round_trips_through_the_cli_without_changing_other_settings(
         assert_eq!(change["current"], value);
         assert_eq!(change["default"], default);
     }
+
+    for (key, env, value) in [
+        (
+            "transfer.ssh_control_persist_secs",
+            "RCH_SSH_CONTROL_PERSIST_SECS",
+            "0",
+        ),
+        (
+            "transfer.ssh_server_alive_interval_secs",
+            "RCH_SSH_SERVER_ALIVE_INTERVAL_SECS",
+            "30",
+        ),
+    ] {
+        let get = run_with_env(&["get", "--sources", key], true, &[(env, value)]);
+        assert_eq!(get["value"], value);
+        assert_eq!(get["source"], format!("env:{env}"));
+    }
     let saved = std::fs::read(&path).unwrap();
     for (key, invalid) in [
         (settings[0].0, "relative"),
         (settings[0].0, "/bad\npath"),
         (settings[1].0, "9223372036854775808"),
         (settings[2].0, "900s"),
+        ("transfer.ssh_control_persist_secs", "forever"),
+        ("transfer.ssh_server_alive_interval_secs", "1.5"),
     ] {
         run(&["set", key, invalid], false);
         assert_eq!(std::fs::read(&path).unwrap(), saved);

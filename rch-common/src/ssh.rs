@@ -1183,7 +1183,8 @@ pub struct SshOptions {
     pub command_timeout: Duration,
     /// Server keepalive interval (`ssh -o ServerAliveInterval`).
     ///
-    /// Defaults to `None` (OpenSSH default; keepalive disabled).
+    /// For a foreground connection, `None` and zero defer to OpenSSH.
+    /// Explicit zero also defers to OpenSSH on the Windows fallback.
     pub server_alive_interval: Option<Duration>,
     /// How long the SSH ControlMaster should remain alive while idle.
     ///
@@ -1537,10 +1538,12 @@ impl SshClient {
         if can_disable_background {
             command.args(["-o", "ForkAfterAuthentication=no"]);
         }
-        if let Some(interval) = self.options.server_alive_interval {
-            command
-                .arg("-o")
-                .arg(format!("ServerAliveInterval={}", interval.as_secs()));
+        if let Some(option) = self
+            .options
+            .server_alive_interval
+            .and_then(server_alive_option)
+        {
+            command.arg("-o").arg(option);
         }
         let identity = shellexpand::tilde(&self.config.identity_file);
         if Path::new(identity.as_ref()).exists() {
@@ -2352,6 +2355,16 @@ pub fn remote_shell_command(config: &WorkerConfig, command: &str) -> RemoteShell
 
 pub use crate::ssh_utils::identities_only_args;
 
+// Zero asks RCH to inherit the host's keepalive policy. Passing an explicit
+// zero to OpenSSH would disable that policy. Keep the requested duration
+// intact for pool matching and normalize only when building the command.
+fn server_alive_option(interval: Duration) -> Option<OsString> {
+    (!interval.is_zero()).then(|| {
+        let secs = interval.as_secs().max(1);
+        OsString::from(format!("ServerAliveInterval={secs}"))
+    })
+}
+
 /// Build the argv for the system-ssh fallback, mirroring the proven CLI
 /// system-ssh pattern (see `rch/src/fleet/ssh.rs::SshExecutor::build_ssh_args`
 /// and `rch/src/commands/workers_init.rs`). Pure / testable: no process is
@@ -2410,13 +2423,9 @@ pub(crate) fn system_ssh_argv(
     }
     argv.push(OsString::from("-o"));
     argv.push(OsString::from("StrictHostKeyChecking=accept-new"));
-    if !server_alive_interval.is_zero() {
-        // `0` means "no keepalive" in OpenSSH; otherwise emit the requested
-        // interval in whole seconds (sub-second values are rounded up to 1s
-        // because OpenSSH only accepts integer seconds for this option).
-        let secs = server_alive_interval.as_secs().max(1);
+    if let Some(option) = server_alive_option(server_alive_interval) {
         argv.push(OsString::from("-o"));
-        argv.push(OsString::from(format!("ServerAliveInterval={secs}")));
+        argv.push(option);
     }
     argv.push(OsString::from(destination));
     argv.push(OsString::from(&command.command));
@@ -6393,6 +6402,40 @@ exec sleep 30
                 vec![format!("ConnectTimeout={expected_seconds}")],
                 "budget={budget:?}"
             );
+        }
+    }
+
+    #[test]
+    fn foreground_master_defers_zero_keepalive_to_openssh() {
+        let fake = FakeSsh::new("ready");
+        let mut client = fake.client(Duration::from_secs(7), true);
+        for (interval, expected) in [
+            (None, None),
+            (Some(Duration::ZERO), None),
+            (
+                Some(Duration::from_millis(1)),
+                Some("ServerAliveInterval=1"),
+            ),
+            (
+                Some(Duration::from_secs(15)),
+                Some("ServerAliveInterval=15"),
+            ),
+        ] {
+            client.options.server_alive_interval = interval;
+            let command = client.master_command(
+                &fake.program,
+                "builder@worker",
+                Path::new("/private/control/master"),
+                Path::new("/private/control/log"),
+                true,
+            );
+            let mut args = command
+                .as_std()
+                .get_args()
+                .filter_map(|arg| arg.to_str())
+                .filter(|arg| arg.starts_with("ServerAliveInterval="));
+            assert_eq!(args.next(), expected);
+            assert_eq!(args.next(), None);
         }
     }
 

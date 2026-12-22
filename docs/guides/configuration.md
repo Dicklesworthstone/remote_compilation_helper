@@ -243,8 +243,10 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
   directories are unaffected. See
   [Cargo target exclusions](../recovery-artifact-selection.md#cargo-target-exclusions)
   for the supported command grammar and immutable recovery behavior.
-- `ssh_server_alive_interval_secs` (u64, optional) — Sets `ssh -o ServerAliveInterval`
-  for remote execution and rsync transfers to reduce dropped connections on flaky networks.
+- `ssh_server_alive_interval_secs` (u64, optional) — Build connections default to
+  15 seconds. A positive value sets OpenSSH's `ServerAliveInterval` in seconds.
+  Set `0` to let OpenSSH use the worker host's own keepalive setting, including
+  on a shared connection.
 - `ssh_control_persist_secs` (u64, optional) — How a dispatch to a Unix worker
   shares one SSH connection among its preparation, transfers, execution and
   cleanup. A dispatch runs about nine short SSH commands, and each one that
@@ -264,6 +266,15 @@ Use `rch config set timeouts.scale 2.5`, `get`, `reset`,
 
   The SSH process of a shared connection ends with the `rch` process that owns
   it. No detached ControlPersist process is left behind.
+
+  Use `rch config get --sources transfer.ssh_control_persist_secs` and
+  `rch config get --sources transfer.ssh_server_alive_interval_secs` to check
+  the active settings. An unset value appears as `(none)` in `get` and `null`
+  in `rch --json config show`. To disable sharing for one invocation, set
+  `RCH_SSH_CONTROL_PERSIST_SECS=0` for that command. For a persistent user
+  setting, use `rch config set transfer.ssh_control_persist_secs 0`.
+  `rch config reset transfer.ssh_control_persist_secs` removes the user override.
+  Project and environment settings still take precedence.
 - `sync_timeout_ms` (u64, optional; `1000..=3600000`) — Per-attempt timeout for
   uploading source to the worker. When unset, RCH uses a payload-aware default:
   30 seconds plus one second per MiB at a conservative 1 MiB/s floor, capped at

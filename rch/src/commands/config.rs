@@ -22,6 +22,7 @@ use super::types::{
 const SUPPORTED_CONFIG_KEYS: &str = concat!(
     "timeouts.scale, transfer.verify_artifacts, ",
     "transfer.retrieval_staging_dir, transfer.retrieval_min_free_bytes, transfer.max_transfer_time_ms, ",
+    "transfer.ssh_control_persist_secs, transfer.ssh_server_alive_interval_secs, ",
     "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
     "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
@@ -146,6 +147,8 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
                 remote_test_threads: config.compilation.remote_test_threads.to_string(),
             },
             transfer: ConfigTransferSection {
+                ssh_control_persist_secs: config.transfer.ssh_control_persist_secs,
+                ssh_server_alive_interval_secs: config.transfer.ssh_server_alive_interval_secs,
                 retrieval_staging_dir: config.transfer.retrieval_staging_dir.clone(),
                 retrieval_min_free_bytes: config.transfer.retrieval_min_free_bytes,
                 compression_level: config.transfer.compression_level,
@@ -470,7 +473,7 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
             &value_sources
         )
     );
-    for (key, mut value) in retrieval_config_values(&config.transfer) {
+    for (key, mut value) in transfer_config_values(&config.transfer) {
         if key == RETRIEVAL_STAGING_DIR && config.transfer.retrieval_staging_dir.is_some() {
             value = format!("{value:?}");
         }
@@ -881,11 +884,24 @@ pub fn config_get(key: &str, show_sources: bool, ctx: &OutputContext) -> Result<
 const RETRIEVAL_STAGING_DIR: &str = "transfer.retrieval_staging_dir";
 const RETRIEVAL_MIN_FREE_BYTES: &str = "transfer.retrieval_min_free_bytes";
 const MAX_TRANSFER_TIME_MS: &str = "transfer.max_transfer_time_ms";
+const SSH_CONTROL_PERSIST_SECS: &str = "transfer.ssh_control_persist_secs";
+const SSH_SERVER_ALIVE_INTERVAL_SECS: &str = "transfer.ssh_server_alive_interval_secs";
 
-// Keep get, show --sources and diff consistent. In particular an explicit
-// zero threshold and an absent threshold differ for offload estimation.
-fn retrieval_config_values(transfer: &rch_common::TransferConfig) -> [(&'static str, String); 3] {
+// Keep get, show --sources and diff consistent. Unset and explicit zero
+// have different meanings for SSH reuse, keepalives and transfer estimates.
+fn transfer_config_values(transfer: &rch_common::TransferConfig) -> [(&'static str, String); 5] {
+    let optional = |value: Option<u64>| {
+        value.map_or_else(|| "(none)".to_string(), |number| number.to_string())
+    };
     [
+        (
+            SSH_CONTROL_PERSIST_SECS,
+            optional(transfer.ssh_control_persist_secs),
+        ),
+        (
+            SSH_SERVER_ALIVE_INTERVAL_SECS,
+            optional(transfer.ssh_server_alive_interval_secs),
+        ),
         (
             RETRIEVAL_STAGING_DIR,
             transfer
@@ -899,9 +915,7 @@ fn retrieval_config_values(transfer: &rch_common::TransferConfig) -> [(&'static 
         ),
         (
             MAX_TRANSFER_TIME_MS,
-            transfer
-                .max_transfer_time_ms
-                .map_or_else(|| "(none)".to_string(), |ms| ms.to_string()),
+            optional(transfer.max_transfer_time_ms),
         ),
     ]
 }
@@ -1087,7 +1101,7 @@ pub(super) fn collect_value_sources(
         config.transfer.compression_level.to_string(),
         sources,
     );
-    for (key, value) in retrieval_config_values(&config.transfer) {
+    for (key, value) in transfer_config_values(&config.transfer) {
         push_value_source(&mut values, key, value, sources);
     }
     push_value_source(
@@ -1522,9 +1536,9 @@ fn config_set_at(config_path: &Path, key: &str, value: &str, ctx: &OutputContext
     Ok(())
 }
 
-// A controller short on space must be able to change staging without
-// truncating its config or materializing unrelated defaults (e.g. socket_path).
-fn edit_retrieval_config(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
+// Change one transfer setting without pinning unrelated defaults such as
+// socket_path. Stage the edit so low space cannot truncate the original.
+fn edit_transfer_config(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
     use std::io::Write;
     use toml_edit::{DocumentMut, Item, Value};
 
@@ -1627,9 +1641,13 @@ fn edit_retrieval_config(path: &Path, key: &str, value: Option<&str>) -> Result<
 pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Result<()> {
     if matches!(
         key,
-        RETRIEVAL_STAGING_DIR | RETRIEVAL_MIN_FREE_BYTES | MAX_TRANSFER_TIME_MS
+        RETRIEVAL_STAGING_DIR
+            | RETRIEVAL_MIN_FREE_BYTES
+            | MAX_TRANSFER_TIME_MS
+            | SSH_CONTROL_PERSIST_SECS
+            | SSH_SERVER_ALIVE_INTERVAL_SECS
     ) {
-        return edit_retrieval_config(config_path, key, Some(value))
+        return edit_transfer_config(config_path, key, Some(value))
             .with_context(|| format!("Failed to update {config_path:?}"));
     }
     let mut config = if config_path.exists() {
@@ -1979,11 +1997,11 @@ pub fn config_reset(key: &str, ctx: &OutputContext) -> Result<()> {
 
 fn apply_config_reset(config_path: &Path, key: &str) -> Result<String> {
     let defaults = RchConfig::default();
-    if let Some((_, value)) = retrieval_config_values(&defaults.transfer)
+    if let Some((_, value)) = transfer_config_values(&defaults.transfer)
         .into_iter()
         .find(|(name, _)| *name == key)
     {
-        edit_retrieval_config(config_path, key, None)
+        edit_transfer_config(config_path, key, None)
             .with_context(|| format!("Failed to reset {key} in {config_path:?}"))?;
         return Ok(value);
     }
@@ -2992,9 +3010,9 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         defaults.transfer.compression_level,
         "transfer.compression_level"
     );
-    for ((key, current), (_, default)) in retrieval_config_values(&config.transfer)
+    for ((key, current), (_, default)) in transfer_config_values(&config.transfer)
         .into_iter()
-        .zip(retrieval_config_values(&defaults.transfer))
+        .zip(transfer_config_values(&defaults.transfer))
     {
         diff_field!(key, current, default, key);
     }

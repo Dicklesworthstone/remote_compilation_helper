@@ -707,6 +707,8 @@ mod tests {
                 remote_test_threads: "slots".to_string(),
             },
             transfer: ConfigTransferSection {
+                ssh_control_persist_secs: Some(0),
+                ssh_server_alive_interval_secs: None,
                 retrieval_staging_dir: None,
                 retrieval_min_free_bytes: 0,
                 compression_level: 3,
@@ -767,6 +769,11 @@ mod tests {
         assert_eq!(json["compilation"]["build_timeout_sec"], 300);
         assert_eq!(json["compilation"]["external_timeout_enabled"], true);
         assert_eq!(json["transfer"]["compression_level"], 3);
+        assert_eq!(json["transfer"]["ssh_control_persist_secs"], 0);
+        assert_eq!(
+            json["transfer"].get("ssh_server_alive_interval_secs"),
+            Some(&serde_json::Value::Null)
+        );
         assert_eq!(json["circuit"]["failure_threshold"], 3);
     }
 

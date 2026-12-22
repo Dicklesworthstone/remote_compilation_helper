@@ -566,6 +566,8 @@ mod tests {
                 remote_test_threads: "slots".to_string(),
             },
             transfer: ConfigTransferSection {
+                ssh_control_persist_secs: None,
+                ssh_server_alive_interval_secs: Some(0),
                 retrieval_staging_dir: None,
                 retrieval_min_free_bytes: 0,
                 compression_level: 6,
