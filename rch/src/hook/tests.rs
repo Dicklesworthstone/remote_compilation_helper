@@ -11165,6 +11165,9 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 ///
 /// bd-croj8: a disk without room waits, and so does a disk or reservation lock
 /// that was too slow to answer. Any other failed disk check is a fault.
+///
+/// bd-08me2: a source upload that lost its connection or timed out waits; one
+/// that ended on any other error does not.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -11201,6 +11204,12 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         .context("clean-overlay pair acquisition failed")
     };
     let dropped = || anyhow::anyhow!("rsync error");
+    let upload_ended = |outcome: &'static str, detail: &str| {
+        anyhow::Error::new(
+            crate::transfer::TransferAttemptsExhausted::after_one_attempt(outcome, detail),
+        )
+        .context("clean-overlay base transfer failed before remote Cargo execution")
+    };
     let cpu_refused = |reason: &str| {
         anyhow::Error::new(crate::transfer::RemoteBuildCpuBudgetExceeded {
             reason: reason.into(),
@@ -11328,6 +11337,39 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                 disk_refused(
                     "monitor_unavailable",
                     "stat output[0]: No such file or directory (os error 2)",
+                ),
+            )
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "lost upload",
+                upload_ended(
+                    "retryable",
+                    "clean_overlay_base_sync: timed out after 30000ms",
+                ),
+            )
+        },
+        Case {
+            queue_when_busy: false,
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "lost upload without queueing",
+                upload_ended(
+                    "retryable",
+                    "clean_overlay_base_sync: timed out after 30000ms",
+                ),
+            )
+        },
+        Case {
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "failed upload",
+                upload_ended(
+                    "fatal",
+                    "rsync: [receiver] mkdir failed: Permission denied (13)",
                 ),
             )
         },
