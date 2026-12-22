@@ -131,8 +131,7 @@ async fn failures_before_connect_do_not_invent_unconfirmed_ownership() {
     let root = rch_common::testing::short_socket_dir();
     let missing = root.path().join("missing.sock");
     let refused = root.path().join("refused.sock");
-    // Dropping the listener leaves a socket path with nobody accepting it.
-    drop(std::os::unix::net::UnixListener::bind(&refused).unwrap());
+    rch_common::testing::leave_refusing_socket(&refused);
     for path in [&missing, &refused] {
         for wait in [false, true] {
             let error = query_daemon(
@@ -709,7 +708,7 @@ async fn unavailable_resume_socket_exhausts_only_the_original_deadline() {
     let root = rch_common::testing::short_socket_dir();
     let missing = root.path().join("missing.sock");
     let refused = root.path().join("refused.sock");
-    drop(std::os::unix::net::UnixListener::bind(&refused).unwrap());
+    rch_common::testing::leave_refusing_socket(&refused);
     for path in [&missing, &refused] {
         let started = tokio::time::Instant::now();
         let budget = Duration::from_millis(160);

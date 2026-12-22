@@ -124,6 +124,20 @@ pub fn short_socket_dir() -> tempfile::TempDir {
         })
 }
 
+/// Leave a Unix socket at `path` that refuses every connection.
+///
+/// A process that a parallel test forks holds a copy of a dropped listener
+/// until its exec. A client that connects before that is accepted, and then
+/// loses its connection instead of being refused. So wait for the refusal; it
+/// is final once it comes.
+#[cfg(unix)]
+pub fn leave_refusing_socket(path: &std::path::Path) {
+    drop(std::os::unix::net::UnixListener::bind(path).expect("bind a socket to abandon"));
+    while std::os::unix::net::UnixStream::connect(path).is_ok() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// A temporary directory outside every Git checkout.
 ///
 /// On an RCH worker `TMPDIR` is the project mirror's `.rch-tmp`. Where repo

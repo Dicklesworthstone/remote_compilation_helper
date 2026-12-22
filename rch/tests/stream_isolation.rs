@@ -434,9 +434,7 @@ fn test_daemon_status_stale_socket_exits_nonzero() {
 
     let isolated = rch_common::testing::short_socket_dir();
     let socket = isolated.path().join("stale.sock");
-    // Binding then dropping the listener leaves the socket file behind with
-    // nothing accepting on it.
-    drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind stale socket"));
+    rch_common::testing::leave_refusing_socket(&socket);
     let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
         .args(["--json", "daemon", "status"])
         .current_dir(isolated.path())
@@ -514,7 +512,7 @@ fn test_daemon_reload_stale_socket_exits_nonzero() {
 
     let isolated = rch_common::testing::short_socket_dir();
     let socket = isolated.path().join("stale.sock");
-    drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind stale socket"));
+    rch_common::testing::leave_refusing_socket(&socket);
     let output = Command::new(rch_binary()) // ubs:ignore — trusted test binary from Cargo or RCH_BINARY.
         .args(["--json", "daemon", "reload"])
         .current_dir(isolated.path())

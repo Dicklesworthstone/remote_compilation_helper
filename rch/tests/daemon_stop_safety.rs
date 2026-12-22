@@ -402,7 +402,7 @@ fn restart_lost_admission_reply_releases_the_barrier_and_never_launches() {
 fn stop_unreachable_socket_is_retained_without_process_fallback() {
     let directory = rch_common::testing::short_socket_dir();
     let socket = directory.path().join("daemon.sock");
-    drop(UnixListener::bind(&socket).unwrap());
+    rch_common::testing::leave_refusing_socket(&socket);
     let meta = std::fs::symlink_metadata(&socket).unwrap();
     let output = run_cli(directory.path(), &socket, "stop", true, &[]);
     assert_refused(

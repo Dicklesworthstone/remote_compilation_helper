@@ -2386,6 +2386,107 @@ mod installed_output_tests {
     }
 
     #[test]
+    fn a_scrub_checks_a_published_bundle_root_against_its_own_digest() {
+        use rabs_cas::materialization::{
+            ScrubBatchReport, ScrubLimits, inspect_quarantine, scrub_and_repair_batch,
+        };
+        use rabs_cas::metadata_store::QuarantineScope;
+
+        fn scrub(store: &mut dyn RabsMetadataStore, root: &Path, seq: u64) -> ScrubBatchReport {
+            let limits = ScrubLimits {
+                max_objects: 16,
+                max_replicas: 4,
+                max_bytes: 1 << 20,
+            };
+            scrub_and_repair_batch(store, root, seq, None, limits, &|| true).unwrap()
+        }
+
+        let directory = crate::test_util::private_tempdir();
+        let cas = Arc::new(mount_and_reconcile(directory.path()).unwrap());
+        let authority = rabs_cas::test_support::sample_offer().authority;
+        let mut pins = CapturePins::new(Arc::clone(&cas), &authority);
+        let outputs = [
+            LogicalOutput {
+                role: OutputRole::Materializable,
+                virtual_path: RawBytes::from(&b"libleaf.rmeta"[..]),
+                object: ObjectId(object_id(b"leaf metadata").unwrap()),
+            },
+            LogicalOutput {
+                role: OutputRole::DepInfo,
+                virtual_path: RawBytes::from(&b"leaf.d"[..]),
+                object: ObjectId(object_id(b"leaf dep-info").unwrap()),
+            },
+        ];
+        put_bundle_root(&cas, &outputs, &mut pins).unwrap();
+        let root = rabs_key::logical_output_map::compute_bundle_root(&outputs)
+            .unwrap()
+            .0;
+        let key = digest_key(&root);
+        let mut store = cas.store().lock().unwrap();
+        let locations = store.object_locations(&root).unwrap();
+        assert_eq!(locations.len(), 1);
+        let path = locations[0].0.clone();
+
+        let healthy = scrub(&mut *store, directory.path(), 1);
+        assert_eq!(healthy.scrub.scanned_locations, 1);
+        assert_eq!(healthy.scrub.healthy_locations, 1);
+        assert_eq!(healthy.deferred_objects, 0);
+        assert!(healthy.scrub.quarantined_locations.is_empty());
+        assert!(healthy.scrub.escalated_logical_objects.is_empty());
+        assert!(store.object_durably_located(&root).unwrap());
+
+        // One changed byte is caught, and the damaged file cannot lift its hold.
+        let original = std::fs::read(&path).unwrap();
+        let mut damaged = original.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &damaged).unwrap();
+        let caught = scrub(&mut *store, directory.path(), 10);
+        assert_eq!(caught.scrub.healthy_locations, 0);
+        assert_eq!(
+            caught.scrub.quarantined_locations,
+            std::slice::from_ref(&path)
+        );
+        assert_eq!(
+            caught.scrub.escalated_logical_objects,
+            std::slice::from_ref(&key)
+        );
+        assert!(!store.object_durably_located(&root).unwrap());
+        assert!(
+            store
+                .verify_quarantine_repair(QuarantineScope::Location, &path)
+                .is_err()
+        );
+
+        // The right bytes release the location. The next scrub then lifts the
+        // hold on the object. This also clears the holds that older versions
+        // put on healthy roots.
+        std::fs::write(&path, &original).unwrap();
+        let repair = store
+            .verify_quarantine_repair(QuarantineScope::Location, &path)
+            .unwrap();
+        assert!(
+            store
+                .release_quarantine_with_receipt(QuarantineScope::Location, &path, &repair, 20)
+                .unwrap()
+        );
+        let repaired = scrub(&mut *store, directory.path(), 30);
+        assert_eq!(repaired.scrub.healthy_locations, 1);
+        assert_eq!(repaired.deferred_objects, 0);
+        for (scope, subject) in [
+            (QuarantineScope::Location, path.as_str()),
+            (QuarantineScope::LogicalObject, key.as_str()),
+        ] {
+            assert!(
+                inspect_quarantine(&mut *store, scope, subject)
+                    .unwrap()
+                    .is_none(),
+                "{scope:?} is still held"
+            );
+        }
+        assert!(store.object_durably_located(&root).unwrap());
+    }
+
+    #[test]
     fn staged_large_manifest_uses_encoded_storage_and_loads_exactly() {
         use rabs_cas::compression_policy::MIN_COMPRESS_BYTES;
         use rabs_cas::test_support::{sample_evidence, sample_offer};

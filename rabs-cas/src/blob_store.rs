@@ -23,11 +23,12 @@
 //!
 //! A publish that finds the path already present VERIFIES the existing
 //! representation byte-for-byte (by digest recompute): identical →
-//! idempotent duplicate; different → a digest-domain
-//! collision/corruption INCIDENT — the incoming candidate is preserved
-//! under `quarantine/`, every implicated location row is flagged, a
-//! logical-object quarantine row opens, and publication is REFUSED.
-//! The store never picks a winner (T044's rule).
+//! idempotent duplicate; different → the copy at that path is damaged,
+//! an INCIDENT — the incoming candidate is preserved under
+//! `quarantine/`, the damaged location is held, the logical object is
+//! held too unless another copy verifies, and publication is REFUSED.
+//! The store never picks a winner (T044's rule). An operator who puts
+//! the right bytes back can release both holds.
 //!
 //! This bead ships the `raw-v1` storage profile (encoded digest ==
 //! logical digest). The namespace already keys by profile + encoded
@@ -47,7 +48,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rabs_protocol::result_identity::TypedDigest;
 
-use crate::collision_policy::REASON_OBJECT_COLLISION_QUARANTINED;
 use crate::digest_set::{DigestError, DigestRequest, StreamingObjectWriter};
 use crate::metadata_store::{QuarantineScope, RabsMetadataStore, StoreError, digest_key};
 
@@ -896,9 +896,10 @@ fn handle_existing(
         });
     }
 
-    // Existing digest, different bytes: incident. Preserve BOTH
-    // candidates — the existing file stays exactly where it is; the
-    // incoming bytes get a new, exclusive link beside older incident evidence.
+    // The target's name carries the digest that its bytes no longer have, so
+    // this copy is damaged. Refuse, and preserve BOTH candidates — the
+    // existing file stays exactly where it is; the incoming bytes get a new,
+    // exclusive link beside older incident evidence.
     if let Some(observation) = observation {
         observation.validate(target, file_digest)?;
     }
@@ -908,14 +909,29 @@ fn handle_existing(
             .and_then(|directory| directory.sync_all())
             .map_err(io_err("fsync-quarantine-dir"))?;
     }
-    store.add_quarantine(
-        QuarantineScope::LogicalObject,
-        &digest_key(declared),
-        REASON_OBJECT_COLLISION_QUARANTINED,
-    )?;
-    // Flag every implicated location row (the published copy is now
-    // suspect evidence, not identity).
+    // Flag the damaged copy, and hold the object if no other copy verifies.
+    // Both are integrity holds: the right bytes in place, for example the
+    // preserved ones, can release them. A collision hold could never be
+    // released, and nothing here is a collision.
     store.set_location_quarantined(declared, &target.to_string_lossy(), true)?;
+    let key = digest_key(declared);
+    let usable = store
+        .object_locations(declared)?
+        .iter()
+        .any(|(path, encoding, _)| {
+            crate::materialization::verify_location_matches_object_key(path, encoding, &key)
+        });
+    if !usable {
+        match store.add_quarantine(
+            QuarantineScope::LogicalObject,
+            &key,
+            "scrub-all-replicas-corrupt",
+        ) {
+            // A stronger hold on the object stays in place.
+            Ok(()) | Err(StoreError::QuarantineRequiresRepair) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let _ = fs::remove_file(staging);
     Err(PutError::CollisionIncident {
         digest: digest_key(declared),
@@ -1637,23 +1653,56 @@ mod tests {
         // incoming under quarantine/.
         assert_eq!(fs::read(&existing_path).unwrap(), b"corrupted!");
         assert_eq!(fs::read(&preserved_incoming_path).unwrap(), bytes);
-        // Quarantine row + implicated location flagged; publication
-        // refused (pointer unchanged).
-        let snapshot = store.differential_snapshot().unwrap();
-        assert!(
-            snapshot
-                .iter()
-                .any(|l| l.starts_with("quarantines|logical-object|")
-                    && l.contains(REASON_OBJECT_COLLISION_QUARANTINED))
-        );
-        assert!(
-            store
-                .reconciliation_scan()
-                .unwrap()
-                .iter()
-                .any(|row| row.quarantined)
-        );
         assert_eq!(fs::read_dir(layout.staging_dir()).unwrap().count(), 0);
+        // The damaged copy and, without another copy, the object are held.
+        let key = digest_key(&declared);
+        let holds = [
+            (QuarantineScope::Location, existing_path.as_str()),
+            (QuarantineScope::LogicalObject, key.as_str()),
+        ];
+        let reasons = holds.map(|(scope, subject)| {
+            crate::materialization::inspect_quarantine(&mut store, scope, subject)
+                .unwrap()
+                .map(|row| row.reason)
+        });
+        assert_eq!(
+            reasons,
+            [
+                Some(crate::metadata_store::LOCATION_INTEGRITY_QUARANTINE_REASON.to_owned()),
+                Some("scrub-all-replicas-corrupt".to_owned())
+            ]
+        );
+        assert!(!store.object_durably_located(&declared).unwrap());
+
+        // Neither hold yields to the damaged file. With the preserved bytes
+        // back in place both do, and the next put finds its object again.
+        for (scope, subject) in holds {
+            assert!(store.verify_quarantine_repair(scope, subject).is_err());
+        }
+        fs::copy(&preserved_incoming_path, &existing_path).unwrap();
+        for (scope, subject) in holds {
+            let repair = store.verify_quarantine_repair(scope, subject).unwrap();
+            assert!(
+                store
+                    .release_quarantine_with_receipt(scope, subject, &repair, 1)
+                    .unwrap()
+            );
+        }
+        assert!(store.object_durably_located(&declared).unwrap());
+        assert_eq!(
+            put_if_absent(
+                &layout,
+                &mut store,
+                &declared,
+                &mut bytes.as_slice(),
+                PutLimits::default(),
+                DurabilityPolicy::FULL,
+            )
+            .unwrap(),
+            PutOutcome::IdempotentDuplicate {
+                path: existing_path
+            }
+        );
     }
 
     #[test]
