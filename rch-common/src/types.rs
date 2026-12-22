@@ -4123,10 +4123,11 @@ fn default_check_slots() -> u32 {
     2
 }
 
-/// Default build timeout: 5 minutes (300 seconds).
-/// Most builds complete well within this time.
+/// Default build timeout: 30 minutes (1800 seconds), the same as tests.
+/// A cold build of a large graph takes longer than five minutes on a shared
+/// worker, and a build stopped at its limit returns nothing (bd-6b9j5).
 fn default_build_timeout() -> u64 {
-    300
+    1800
 }
 
 /// Default test timeout: 30 minutes (1800 seconds).
@@ -8444,8 +8445,8 @@ retry_max = 2
     fn test_compilation_config_default_timeouts() {
         let _guard = test_guard!();
         let config = CompilationConfig::default();
-        // Default build timeout: 5 minutes
-        assert_eq!(config.build_timeout_sec, 300);
+        // Default build timeout: 30 minutes (bd-6b9j5)
+        assert_eq!(config.build_timeout_sec, 1800);
         // Default test timeout: 30 minutes
         assert_eq!(config.test_timeout_sec, 1800);
     }
@@ -8473,24 +8474,29 @@ retry_max = 2
     #[test]
     fn test_compilation_config_timeout_for_build_kinds() {
         let _guard = test_guard!();
-        let config = CompilationConfig::default();
+        // The defaults are equal, so only a distinct value shows which setting
+        // a command uses.
+        let config = CompilationConfig {
+            build_timeout_sec: 420,
+            ..Default::default()
+        };
 
         // Build/check commands should get build_timeout_sec
         assert_eq!(
             config.timeout_for_kind(Some(crate::CompilationKind::CargoBuild)),
-            std::time::Duration::from_secs(300)
+            std::time::Duration::from_secs(420)
         );
         assert_eq!(
             config.timeout_for_kind(Some(crate::CompilationKind::CargoCheck)),
-            std::time::Duration::from_secs(300)
+            std::time::Duration::from_secs(420)
         );
         assert_eq!(
             config.timeout_for_kind(Some(crate::CompilationKind::CargoClippy)),
-            std::time::Duration::from_secs(300)
+            std::time::Duration::from_secs(420)
         );
         assert_eq!(
             config.timeout_for_kind(None),
-            std::time::Duration::from_secs(300)
+            std::time::Duration::from_secs(420)
         );
     }
 

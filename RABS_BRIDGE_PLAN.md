@@ -10,6 +10,15 @@ have independently verified candidate results, including the failures and
 excluded cases. Dotted IDs here extend `remote_compilation_helper-rabs-root-4pidu`.
 Source references use `00404ff6`. Earlier entries describe their own revisions.
 
+**Checked again on December 22 at `bdd04b86`: the decision stands.** No release up to
+v2.1.48 ships a RABS binary, and no comparison with ordinary RCH is newer than the one
+below. Of 271 library modules, 74 have no caller outside their own file and tests,
+against 75 on December 14 by the same text search. The gate ledger marks "served-result
+divergence" as `ENFORCING`, but only tests call `evaluate_release_gate`; `.20.13` and
+`.45` track that. Its wrapper latency figure dates from August 10 and uses a stub
+compiler. RCH's own refusals come first: see the
+[RCH plan](PLAN_TO_MAKE_REMOTE_COMPILATION_HELPER.md).
+
 The [Linux worker experiment](docs/rabs-rch-worker-cache.md#L289) returned
 eight matching dependency outputs but took 27.98 seconds warm versus 22.75
 and 22.80 seconds for ordinary RCH, about 23% slower. This is a historical

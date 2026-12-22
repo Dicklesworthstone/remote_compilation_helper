@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { DispatcherView, WorkerView } from "../types";
+import type { DispatcherView, PlacementHold, WorkerView } from "../types";
 
 interface Props {
   devs: DispatcherView[];
@@ -13,6 +13,7 @@ interface Edge {
   worker: string;
   used: number | null;
   total: number | null;
+  hold?: PlacementHold;
 }
 
 const NODE_GAP = 10;
@@ -77,7 +78,8 @@ function useWideMap() {
  *
  * Edge grammar, busiest meaning loudest:
  *   solid blue   — this machine has builds running on that worker right now
- *   faint gray   — the machine sees the worker with derated capacity free
+ *   faint gray   — the machine sees idle slots
+ *   dotted amber — this dispatcher restricts new jobs on this worker
  *   dashed red   — the machine's derated view of that worker is ZERO slots:
  *                  the worker is invisible to it, the silent-local root cause
  *
@@ -115,7 +117,7 @@ export function FleetMap({ devs: rawDevs, workers: rawWorkers, onOpenDev, onOpen
     for (const w of workers) {
       for (const dev of w.seen_by ?? []) {
         const s = w.slots_by_dispatcher?.[dev];
-        out.push({ dev, worker: w.id, used: s?.used ?? null, total: s?.total ?? null });
+        out.push({ dev, worker: w.id, used: s?.used ?? null, total: s?.total ?? null, hold: s?.hold });
       }
     }
     return out;
@@ -148,7 +150,7 @@ export function FleetMap({ devs: rawDevs, workers: rawWorkers, onOpenDev, onOpen
   );
 }
 
-/** A dev machine's reachable pool: the totals across its own derated row. */
+/** The total includes idle slots reserved for pinned jobs. */
 function devCap(d: DispatcherView): number {
   return (d.pool_slots ?? []).reduce((n, p) => n + (Array.isArray(p) ? (p[1] ?? 0) : 0), 0);
 }
@@ -171,6 +173,7 @@ function columnOffsets(heights: number[]): number[] {
 
 function edgeClass(e: Edge): string {
   if (e.total === 0) return "fm-edge inv";
+  if (e.hold) return "fm-edge held";
   if ((e.used ?? 0) > 0) return "fm-edge active";
   return "fm-edge avail";
 }
@@ -239,6 +242,9 @@ function BipartiteMap({
 
   return (
     <div className="fm-scroll">
+      {edges.some((e) => e.hold && e.total !== 0) && (
+        <p className="note">Dotted amber lines mark placement restrictions. Open a machine to see its policy.</p>
+      )}
       <div className="fm-wrap" ref={wrapRef} style={{ height }} onMouseLeave={() => setFocus(null)}>
         <svg className="fm-edges" width={width} height={height} aria-hidden="true">
           {edges.map((e) => {
@@ -274,7 +280,7 @@ function BipartiteMap({
               onMouseEnter={() => setFocus(d.id)}
               onFocus={() => setFocus(d.id)}
               onClick={() => onOpenDev(d.id)}
-              title={`${d.id} — ${d.level} · pool ${used}/${cap} slots — open details`}
+              title={`${d.id} — ${d.level} · pool ${used}/${cap} slots${d.worker_holds?.length ? ` · ${d.worker_holds.length} restricted` : ""} — open details`}
             >
               <span className="fm-fill dev" style={{ width: `${pct}%` }} aria-hidden="true" />
               <span className={`fm-dot ${devDot(d)}`} />
@@ -351,6 +357,7 @@ function GroupedMap({ devs, workers, orphans, onOpenDev, onOpenWorker }: NarrowP
 
   const workerChip = (w: WorkerView, dev?: string) => {
     const pair = dev ? w.slots_by_dispatcher?.[dev] : undefined;
+    const hold = pair?.hold?.replace("_", " ");
     const invisible = pair != null && pair.total === 0;
     const big = (pair?.total ?? w.total_slots ?? 0) >= 8;
     return (
@@ -361,14 +368,15 @@ function GroupedMap({ devs, workers, orphans, onOpenDev, onOpenWorker }: NarrowP
         title={
           invisible
             ? `${w.id} is derated to 0 slots on ${dev} — invisible to it`
-            : `${w.id} — ${w.health}`
+            : `${w.id} — ${w.health}${hold ? ` · ${hold} on ${dev}` : ""}`
         }
       >
         <span className={`fm-dot ${workerDot(w)}`} />
         {w.id}
         <span className="fm-sub">
+          {hold && `${hold} · `}
           {pair
-            ? `${pair.used ?? 0}/${pair.total ?? "—"}`
+            ? `${pair.used ?? "—"}/${pair.total ?? "—"}`
             : `${w.used_slots ?? 0}/${w.total_slots ?? "—"}`}
         </span>
       </button>

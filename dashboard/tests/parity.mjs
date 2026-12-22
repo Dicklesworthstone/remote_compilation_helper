@@ -12,8 +12,10 @@
  * Usage: npm run test:llm
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
-import { dispatcherFromProbe } from "../tools/snapshot.mjs";
+import { decode as decodeToon } from "@toon-format/toon";
+import { dispatcherFromProbe, mergeWorkers, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
 import { buildProblems, compilerSurvey, compilerTotals, PROBLEM_KINDS } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
@@ -21,6 +23,7 @@ import {
   buildLlmView,
   classifyDev,
   classifyWorker,
+  encodeView,
   expandActive,
   expandAlerts,
   expandBuilds,
@@ -983,6 +986,298 @@ chk(
   "a 6h-old snapshot must not mark a freshly-seen worker offline",
 );
 
+// One dispatcher can report two invocations of the very same command. Only
+// the journal on the individual row identifies the build or the waiter.
+{
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const busy = "rchw-66666666-7777-4888-8999-aaaaaaaaaaaa";
+  const active = ["42", "p", "w", "cargo test", null, 220, 310, "execute",
+    false, true, true, 0.9, 3, 500, owner, 3];
+  const live = ["44", "p", "w", "cargo test", null, 3, 1900, "execute",
+    true, false, true, 0.9, 3, 2000, busy, 3];
+  const queued = ["9223372036854775809", "p", "cargo test", 1, 3, "2m", waiter];
+  const source = d({ id: "dev-a", active_builds: 2, active: [active, live], queued: [queued], queued_builds: 1 });
+  const input = { ...snap, dispatchers: [source] };
+  const browser = derive.classifyDispatcher(source);
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w", now: SNAP_MS });
+  const inspect = `rch jobs show ${owner}`;
+  const recover = `rch jobs recover ${owner}`;
+  chk("browser preserves the active journal separately from the waiter",
+    browser.active_records[0].local_wrapper_id === owner && browser.queued_records[0].local_wrapper_id === waiter &&
+    browser.active_records[0].detector_slots_owned === 3);
+  for (const [format, result] of [["JSON", dev], ["TOON", decodeToon(encodeView(dev))]]) {
+    const [first, second] = result.detail.active_builds;
+    const [pending] = result.detail.queued_builds;
+    chk(`${format} keeps exact job and wait identities in diagnosis`,
+      first.local_wrapper_id === owner && second.local_wrapper_id === busy &&
+      pending.local_wrapper_id === waiter && pending.id === queued[0] &&
+      pending.inspect === `rch jobs show ${waiter}` && !pending.recovery_hint);
+    chk(`${format} makes inspection the action and limits recovery to a conditional hint`,
+      first.inspect === inspect && first.recovery_hint?.includes(recover) && !second.recovery_hint &&
+      result.next_actions.some((a) => a.on === "dev-a" && a.run === inspect) &&
+      !result.next_actions.some((a) => /rch (cancel|jobs recover)/.test(a.run)));
+  }
+  const hook = dev.problems.find((p) => p.kind === "build.hook_dead");
+  const stalled = dev.problems.find((p) => p.kind === "build.stalled");
+  chk("a quiet live job and a dead hook lead to separate inspections",
+    hook?.action === inspect && hook.detail.includes(recover) &&
+    stalled?.action === `rch jobs show ${busy}` && !/cancel|recover/.test(stalled.detail));
+  chk("worker diagnosis identifies the dispatcher and owner without borrowing the waiter",
+    worker.builds_running_here.some((b) => b.from === "dev-a" && b.local_wrapper_id === owner &&
+      b.inspect === inspect) && !JSON.stringify(worker).includes(waiter));
+  for (const [index, value] of [[9, false], [10, false], [8, true], [8, null], [12, null], [15, null], [15, 2]]) {
+    const changed = active.with(index, value);
+    const row = { ...source, active_builds: 1, active: [changed] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    const [detail] = full.dev_detail[0].active_builds;
+    chk(`no recovery suggestion with incomplete or conflicting ownership (${index}=${value})`,
+      detail.inspect === inspect && !detail.recovery_hint && !JSON.stringify(full).includes(recover));
+  }
+  for (const slots of [0, -1, 3.5, 4294967296, "3"]) {
+    const row = { ...source, active_builds: 1, active: [active.with(12, slots).with(15, slots)] };
+    const full = buildLlmView({ ...snap, dispatchers: [row] }, { view: "full", now: SNAP_MS });
+    chk(`matching invalid slot counts never authorize recovery (${slots})`,
+      full.dev_detail[0].active_builds[0].inspect === inspect && !JSON.stringify(full).includes(recover));
+  }
+  const invalid = active.with(14, owner + " extra");
+  const bad = { ...source, active: [invalid], queued: [queued.with(6, waiter.toUpperCase())] };
+  const rejected = buildLlmView({ ...snap, dispatchers: [bad] }, { view: "full", now: SNAP_MS });
+  chk("readers reject noncanonical journals even on already collected rows",
+    !derive.classifyDispatcher(bad).active_records[0].local_wrapper_id &&
+    !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
+}
+
+// The same two workers have identical slot readings on each dispatcher.
+// Only the local pin identifies which worker accepts ordinary jobs there.
+{
+  const observe = (id, reserved, ssh) => {
+    const workers = ["bench-b", "bench-a"].map((worker) => ({
+      id: worker, host: worker, user: "build", total_slots: 8, used_slots: 0,
+      circuit_state: "closed", status: worker === reserved ? "pinned_only" : "healthy",
+    }));
+    const daemon = {
+      daemon: { workers_total: 2, workers_healthy: 1, slots_total: 16, slots_available: 8 },
+      workers, active_builds: [],
+    };
+    const probe = ssh
+      ? { sections: new Map([["s", { rc: 0, text: JSON.stringify({ success: true, data: { daemon } }) }]]) }
+      : sectionsFromApi({ status: { ok: true, text: JSON.stringify(daemon) } }, null);
+    return dispatcherFromProbe(id, probe);
+  };
+  for (const [here, there] of [["bench-a", "bench-b"], ["bench-b", "bench-a"]]) {
+    const observations = [observe("east", here, false), observe("west", there, true)];
+    const workers = mergeWorkers(observations);
+    const dispatchers = projectDispatchers(observations, workers);
+    const fixture = { ...snap, dispatchers, workers };
+    const diagnose = (target) => buildLlmView(fixture, { view: "diagnose", target, now: SNAP_MS });
+    const dev = diagnose("east");
+    const local = dev.pool_as_seen_here.find((entry) => entry.worker === here);
+    const peer = dev.pool_as_seen_here.find((entry) => entry.worker === there);
+    const { worker, detail } = diagnose(here);
+    const browser = derive.classifyAll(fixture).find((v) => v.id === here);
+    const slots = browser.slots_by_dispatcher;
+    chk(`API and CLI report opposite reservations for ${here} with equal slot readings`,
+      dev.dev_machine.workers_pinned_only === 1 && local.hold === "pinned_only" &&
+      peer.hold === null && local.total === 8 && peer.total === 8 &&
+      diagnose("west").pool_as_seen_here.find((entry) => entry.worker === there).hold === "pinned_only");
+    chk(`browser and agent identify the dispatcher requiring a pin on ${here}`,
+      slots.east.hold === "pinned_only" && !slots.west.hold &&
+      browser.healthReason === worker.reason && worker.reason.includes("pinned only on east") &&
+      detail.holds_by_dev === "east=pinned_only" && detail.slots_by_dev === "east=0/8|west=0/8");
+    const decoded = decodeToon(encodeView(dev));
+    chk(`TOON names the reserved worker and retains the slot table for ${here}`,
+      decoded.detail.worker_holds?.[0]?.worker === here &&
+      decoded.pool_as_seen_here.find((entry) => entry.worker === here).hold === "pinned_only");
+    const { problems } = buildLlmView(fixture, { view: "problems", now: SNAP_MS });
+    chk("intentional reservations alone never produce a fleet repair instruction",
+      !problems.some((p) => p.kind === "fleet.degraded") &&
+      problems.some((p) => p.target === here && p.detail.includes("pinned only on east")));
+    const legacy = { ...fixture, dispatchers: dispatchers.map(({ pool_holds_v1, ...d }) => d) };
+    const old = buildLlmView(legacy, { view: "diagnose", target: "east", now: SNAP_MS });
+    chk("older snapshots never infer local reservations from merged worker status",
+      old.dev_machine.workers_pinned_only === null && old.detail.worker_holds === null &&
+      old.pool_as_seen_here.every((row) => row.hold === null));
+  }
+  const east = observe("east", "bench-a", false);
+  const west = observe("west", "bench-b", true);
+  for (const worker of east.workers) worker.status = "pinned_only";
+  east.posture = "local_only";
+  east.posture_description = "No workers available for automatic remote placement";
+  east.daemon.workers_healthy = 0;
+  east.daemon.slots_available = 0;
+  const blocked = west.workers.find((v) => v.id === "bench-a");
+  blocked.status = "drained";
+  blocked.pressure.state = "critical";
+  blocked.pressure.reason = "disk";
+  const workers = mergeWorkers([east, west]);
+  const dispatchers = projectDispatchers([east, west], workers);
+  const fixture = { ...snap, dispatchers, workers };
+  const full = buildLlmView(fixture, { view: "full", now: SNAP_MS });
+  const pinned = full.problems.find((p) => p.kind === "dev.local-only");
+  const drawer = derive.classifyDispatcher(dispatchers[0]);
+  chk("a fully reserved pool explains automatic placement and keeps zero free slots",
+    full.dev_machines[0].slots_free === 0 && full.dev_machines[0].workers_pinned_only === 2 &&
+    drawer.workers_pinned_only === 2 && drawer.levelReason === pinned?.detail &&
+    pinned?.detail.includes("reserved for pinned jobs") && pinned.action === "rch status --workers");
+  const closed = {
+    ...dispatchers[0], posture: "admission_closed", posture_description: "Maintenance in progress",
+  };
+  chk("a fully reserved pool cannot mask an admission barrier",
+    derive.classifyDispatcher(closed).levelReason === "Maintenance in progress" &&
+    classifyDev(closed).reason === "Maintenance in progress");
+  const critical = full.problems.find((p) => p.kind === "worker.critical");
+  chk("a full drain and independent pressure remain visible alongside a reservation",
+    critical?.target === "bench-a" && critical.detail.includes("pressure: disk") &&
+    critical.detail.includes("pinned only on east") &&
+    full.worker_detail.find((r) => r.id === "bench-a").holds_by_dev === "east=pinned_only|west=drained");
+  blocked.circuit_state = "open";
+  const { worker: offline } = buildLlmView({ ...fixture, workers: mergeWorkers([east, west]) },
+    { view: "diagnose", target: "bench-a", now: SNAP_MS });
+  chk("an open circuit still takes precedence over a pin on another dispatcher",
+    offline.health === "offline" && offline.reason.includes("circuit breaker open") &&
+    offline.reason.includes("pinned only on east"));
+  const bad = { ...dispatchers[0], pool_holds_v1: { "bench-a": "something_new" } };
+  chk("a malformed hold cannot establish that the pool has zero reservations",
+    derive.classifyDispatcher(bad).worker_holds === null &&
+    buildLlmView({ ...fixture, dispatchers: [bad] }, { now: SNAP_MS }).dev_machines[0].workers_pinned_only === null);
+}
+
+// A tmpfs floor can fire while a third filesystem has the lowest free
+// percentage. A capability refresh may even see a different mount at /tmp.
+{
+  const pressure = {
+    ...w().pressure,
+    state: "critical", reason: "tmp_free_below_floor",
+    disk_source: "build", disk_free_gb: 50, disk_total_gb: 100,
+    tightest_disk_free_gb: 136, tightest_disk_total_gb: 387,
+    mounts_v1: {
+      trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+      build: { mount_point: "/scratch", fs_type: "xfs" },
+      tightest: { mount_point: "/data", fs_type: "ext4" },
+    },
+  };
+  const row = w({
+    pressure,
+    caps: {
+      ...w().caps, tmp_disk_free_gb: 1.5, tmp_disk_total_gb: 2,
+      tmp_disk_mount: { mount_point: "/", fs_type: "ext4" },
+    },
+  });
+  const input = { ...snap, workers: [row] };
+  const diagnose = buildLlmView(input, { view: "diagnose", target: row.id, now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const browser = derive.classify(row, SNAP_MS);
+  const reason = "pressure: tmp_free_below_floor on /tmp (tmpfs)";
+  chk("trigger alone explains pressure in the browser, worker and problem rows",
+    browser.healthReason === reason && diagnose.worker.reason === reason &&
+    diagnose.problems.find((p) => p.kind === "worker.critical")?.detail === reason &&
+    full.workers[0].reason === reason);
+  const detail = diagnose.detail;
+  chk("agent detail separates capacity, trigger, lowest free ratio and capability probe",
+    detail.pressure_trigger_mount === "/tmp" && detail.pressure_trigger_fs_type === "tmpfs" &&
+    detail.build_disk_mount === "/scratch" && detail.build_disk_fs_type === "xfs" &&
+    diagnose.worker.disk_source === "build" && diagnose.worker.disk_free_gb === 50 &&
+    detail.disk_total_gb === 100 && diagnose.worker.disk_pct === 50 &&
+    detail.tightest_disk_mount === "/data" && detail.tightest_disk_fs_type === "ext4" &&
+    detail.tightest_disk_free_gb === 136 && detail.tightest_disk_total_gb === 387 &&
+    detail.tmp_disk_mount === "/" && detail.tmp_disk_fs_type === "ext4" &&
+    diagnose.worker.tmp_disk_free_gb === 1.5 && detail.tmp_disk_total_gb === 2);
+  const toon = encodeView(full);
+  chk("worker detail preserves mount fields in a flat TOON table",
+    toon.includes("worker_detail[1]{") && isDeepStrictEqual(full.worker_detail[0], detail) &&
+    isDeepStrictEqual(decodeToon(toon).worker_detail[0], detail));
+  for (const [patch, expected] of [
+    [{ reason: null }, "critical pressure on /tmp (tmpfs)"],
+    [{ reason: null, mounts_v1: { build: pressure.mounts_v1.build } }, "critical pressure"],
+    [{ mounts_v1: undefined }, "pressure: tmp_free_below_floor"],
+    [{ state: "warning", reason: null, mounts_v1: { trigger: { mount_point: "/cache disk" } } },
+      "pressure warning on /cache disk"],
+    [{ state: null, reason: null, disk_free_gb: 4, mounts_v1: undefined }, "disk 96% full"],
+  ]) {
+    const worker = w({ pressure: { ...pressure, ...patch } });
+    chk(`pressure labels respect missing and legacy readings (${expected})`,
+      derive.classify(worker, SNAP_MS).healthReason === expected &&
+      classifyWorker(worker, SNAP_MS).reason === expected);
+  }
+  const unnamed = [null, 0].map((free, i) => w({
+    id: `legacy-${i}`, pressure: { ...w().pressure, disk_free_gb: free, disk_total_gb: null },
+  }));
+  const mixed = buildLlmView({ ...snap, workers: unnamed }, { view: "full", now: SNAP_MS });
+  for (const [reporting, expected] of [[0, null], [1, 0]]) {
+    const totals = { disk_reporting_workers: reporting, disk_free_gb: 0, disk_total_gb: reporting * 100 };
+    const { summary } = buildLlmView({ ...snap, totals }, { now: SNAP_MS });
+    chk(`fleet summary distinguishes a full disk from unknown capacity (${reporting} reporting)`,
+      summary.disk_reporting_workers === reporting && summary.disk_free_gb === expected &&
+      summary.disk_used_pct === (reporting ? 100 : null));
+  }
+  for (const [format, result] of [["JSON", mixed], ["TOON", decodeToon(encodeView(mixed))]]) {
+    chk(`missing disk readings stay distinct from measured zero in ${format}`,
+      result.workers.find((r) => r.id === "legacy-0").disk_free_gb === null &&
+      result.workers.find((r) => r.id === "legacy-1").disk_free_gb === 0 &&
+      result.worker_detail.every((r) => r.disk_total_gb === null && r.pressure_trigger_mount === ""));
+  }
+}
+
+// Keep outcomes per dispatcher. A memory window and stored history can
+// overlap, and a refusal is already counted once in the failure total.
+{
+  const tests = {
+    total_runs: 20, passed_runs: 8, failed_runs: 12,
+    scope: { source: "recent_memory", max_records: 30 },
+    failures_by_reason: {
+      worker_refused: 6, tests_failed: 2, build_failed: 1, killed: 1, timed_out: 1, failed: 1,
+    },
+    worker_refusals_by_code: { "RCH-E330": 4, RCH_SOURCE_LOCK_UNAVAILABLE: 1, unknown: 1 },
+  };
+  const collect = (id, test_stats) => {
+    const body = { daemon: d().daemon, workers: [], test_stats };
+    return dispatcherFromProbe(id, sectionsFromApi({ status: { ok: true, text: JSON.stringify(body) } }, null));
+  };
+  const dispatchers = projectDispatchers([
+    collect("dev-a", tests),
+    collect("dev-b", { total_runs: 3, passed_runs: 2, failed_runs: 1 }),
+  ], []);
+  const input = { ...snap, dispatchers, workers: [] };
+  const browser = derive.classifyDispatcher(dispatchers[0]);
+  const diagnosis = buildLlmView(input, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const expected = {
+    runs: 20, passed: 8, failed: 12, scope: tests.scope,
+    failures_by_reason: tests.failures_by_reason,
+    worker_refusals_by_code: tests.worker_refusals_by_code,
+  };
+  for (const [format, read] of [
+    ["browser", () => browser.tests],
+    ["full view", () => full.dev_detail.find((row) => row.id === "dev-a")?.tests],
+    ["JSON", () => JSON.parse(encodeView(diagnosis, "json")).detail.tests],
+    ["TOON", () => decodeToon(encodeView(diagnosis)).detail.tests],
+  ]) {
+    const name = `${format} retains the test failure evidence`;
+    try {
+      const actual = read();
+      chk(name, isDeepStrictEqual(actual, expected), JSON.stringify(actual));
+    } catch (error) {
+      chk(name, false, error.message);
+    }
+  }
+  const older = full.dev_detail.find((row) => row.id === "dev-b")?.tests;
+  chk(
+    "an older dispatcher keeps its own counts without borrowing causes or scope",
+    older?.failed === 1 && older.scope.source === "unknown" &&
+      !older.failures_by_reason && !older.worker_refusals_by_code,
+  );
+  const without = dispatchers.map(({ tests, ...rest }) => rest);
+  const baseline = buildLlmView({ ...input, dispatchers: without }, { view: "full", now: SNAP_MS });
+  chk(
+    "recorded test failures never change current fleet problems or dispatcher health",
+    browser.level === derive.classifyDispatcher(without[0]).level &&
+      JSON.stringify(full.problems) === JSON.stringify(baseline.problems) &&
+      JSON.stringify(full.dev_machines) === JSON.stringify(baseline.dev_machines),
+  );
+}
+
 // ------------------------------------------ the re-added daemon facts
 //
 // alerts / issues / active / queued were dropped from the wire as unread and
@@ -1664,6 +1959,15 @@ chk(
       forward.problems[0].action === `rch cancel ${rows[n - 1].id_text}` &&
       JSON.stringify(forward.problems) === JSON.stringify(reverse.problems));
   }
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const tail = buildRow(40, { local_wrapper_id: owner, detector_hook_alive: false });
+  const healthyRows = Array.from({ length: 40 }, (_, i) => buildRow(i));
+  const retained = inspect(snapshot([...healthyRows, tail]));
+  chk("a stopped owner beyond the detail cap retains its own inspection command",
+    retained.dev_detail[0].active_builds.length === 40 &&
+    retained.dev_detail[0].active_builds[0].id === tail.id_text &&
+    retained.next_actions[0].run === `rch jobs show ${owner}` &&
+    JSON.stringify(retained) === JSON.stringify(inspect(snapshot([tail, ...healthyRows]))));
   const many = Array.from({ length: 4096 }, (_, i) => buildRow(i, {
     detector_hook_alive: i >= 60,
     detector_progress_stale: i >= 60 && i < 80,

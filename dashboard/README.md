@@ -303,6 +303,24 @@ admission while a legacy daemon still reports free slots. The pool count
 is zero during that hold. An unverified count stays `null`. Query `/ready`
 on the dispatcher for a current observation before sending new work.
 
+**Reservations belong to individual dispatchers.** Two machines can both
+see eight idle slots on the same worker while only one requires an explicit
+pin. Open a dev machine's pool or the worker's **Slots per dev machine** to
+see where each restriction applies. On the wide fleet map, dotted amber lines
+mark restricted workers. Red dashed lines indicate zero slots.
+
+On the machine reporting `pinned_only`, select one worker explicitly with
+`rch exec --worker <id> -- cargo test`. Health, disk and slot checks still
+apply. A full drain (`draining` or `drained`) and `disabled` block new jobs
+even with a pin.
+
+In JSON and TOON, `workers_pinned_only` counts reservations on each dev
+machine. Its diagnosis lists `detail.worker_holds` and pairs the local
+`pool_as_seen_here[].hold` with fleet-wide `health`. Worker detail reports
+`holds_by_dev` alongside `slots_by_dev`. Older or incomplete inventories
+produce a null count and list. A null hold means no restriction was reported
+for this worker. Check pool readiness before assuming a job can run.
+
 The compiler survey uses the timestamp from `rch shim status`. Each scan
 counts visible Cargo and rustc processes on a Linux dispatcher, excluding
 RCH ancestry, managed fallbacks and zombies. The drawer and agent rows
@@ -334,8 +352,8 @@ the same format `rch -F toon` emits — encodes arrays of objects as one header
 plus rows, so per-worker keys appear once instead of N times:
 
 ```
-workers[16]{id,health,used,total,cores,load,disk_free_gb,disk_pct,speed,circuit,reason}:
-  worker-a,warn,0,16,64,7.4,349,61.5,74.9,closed,pressure: disk_io_high
+workers[1]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,disk_pct,speed,circuit,tags,reason}:
+  worker-a,critical,0,16,64,7.4,50,build,1,50,74.9,closed,"","pressure: tmp_free_below_floor on /tmp (tmpfs)"
 ```
 
 Measured on a real 16-worker fleet: **3.4 KB of TOON vs 10.1 KB of JSON — 66%
@@ -406,9 +424,10 @@ summary{...}                                fleet health, incl. hooks_missing, l
 problems[]{severity,kind,target,detail,since,action,on}
                                             critical first — act on these
 next_actions[]{severity,on,run,fixes}       the problems folded into distinct commands, per machine
-dev_machines[]{id,level,posture,offload_pct,basis,remote_builds,local_builds,
-               local_now,hook,shim,doctor,workers_healthy,...,version,uptime_h}
-workers[]{id,health,used,total,cores,load,disk_free_gb,disk_pct,speed,circuit,tags,reason}
+dev_machines[]{id,level,posture,...,offload_pct,basis,remote_builds,local_builds,
+               local_now,...,hook,shim,doctor,via,workers_healthy,workers_pinned_only,...,version,uptime_h}
+workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free_gb,
+          disk_pct,speed,circuit,tags,reason}
 # view=full adds dev_detail[] (hints, alerts, issues, active/queued builds
 # with stall detectors, hook/shim/doctor, convergence, recent builds),
 # worker_detail[] (pressure confidence/rule, recovery, bypass, probe history,
@@ -437,8 +456,22 @@ fix, are served by `?view=help`:
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
 | `worker.offline` / `worker.critical` / `worker.warn` | critical / critical / warn | as before, now with `since`, circuit recovery countdown, bypass code, pressure confidence, and rch's own suggested action |
 | `worker.convergence_drift` | warn | worker missing repos a dev machine's builds need |
-| `build.hook_dead` / `build.stalled` | critical / warn | an active build whose dispatching hook is gone (slots leak until `rch cancel <id>`), or that has stopped heartbeating and progressing |
+| `build.hook_dead` / `build.stalled` | critical / warn | the daemon reported a stopped hook for an active build, or detected a possible stall |
 | `snapshot.stale` / `snapshot.timestamp_unreadable` | critical | this feed itself |
+
+**Build ownership.** In the dev machine drawer or the `diagnose` and `full`
+views, use the row's `inspect` command (`rch jobs show <local_wrapper_id>`)
+on the reporting dev machine. Worker diagnosis names that machine in `from`.
+The queued row identifies the waiter, which has its own journal even when
+its command matches an active build. Older snapshots can lack these IDs.
+
+An active row can include a conditional `recovery_hint` when the hook has
+stopped, heartbeat and progress are stale, and both slot counts agree on
+a positive reservation. Check the journal for pending delivery before
+recovery. If admission refuses the project with an empty queue, run
+`rch diagnose --dry-run "cargo test"` in the project on that dev machine,
+substituting the original command. Look for the excluding lease under
+`project.source_fenced`.
 
 Worker **last seen** is the most recent successful health probe for that
 endpoint. A failed probe leaves this time unchanged. The daemon clears it
@@ -491,6 +524,22 @@ completion times. `first_completion_ms` and `last_completion_ms` are their
 UTC bounds in Unix milliseconds. Check `locations_complete` alongside
 `remote_builds`, `local_builds` and `unknown_location`.
 
+The dev machine drawer shows test command outcomes for each dispatcher.
+In the agent API, look under `detail.tests` in a dev machine diagnosis or
+`dev_detail[].tests` in the full view. Check `scope` before comparing machines.
+Stored history and a daemon's recent in-memory sample can cover different periods.
+The counts cover confirmed command exits. A later artifact delivery error
+can leave a successful command in the totals, and an admission refusal
+before dispatch can leave no test record at all.
+
+`failures_by_reason` divides failed commands by cause. For example, a worker
+can refuse a command before any tests run. `worker_refusals_by_code` divides
+only those refusals, so its counts are already included in `failed`. The
+drawer shows the three most frequent codes first. Expand the list to see
+the rest. An `unknown` count records missing or unrecognized evidence.
+A missing breakdown means the daemon supplied no complete breakdown for
+that window. Older snapshots still show the command totals.
+
 The fleet summary adds retained counts from reachable dispatchers.
 `history_dispatchers` counts reporting machines and
 `history_dispatchers_complete` counts those whose locations reconcile
@@ -504,19 +553,33 @@ produce multiple records for one command. `offload_coverage` is
 |---|---|
 | slots | **derated** used / total, per `rch status` |
 | cpu | 1-minute load against core count |
-| disk | build-filesystem free space and used percentage when reported; otherwise the tightest mount, with the independent `/tmp` sample shown separately in the worker details |
+| disk | Free space and usage on the build filesystem when available. Older workers can report the filesystem with the lowest free percentage instead. |
 | SpeedScore | `rch`'s own worker ranking |
 | pressure | state + reason code (disk ratio, disk IO, memory) |
 | circuit | breaker state, consecutive failures, probe history strip |
 
-Worker health, worst first:
+Open **Pressure** in a worker's details to see which filesystem triggered a
+warning or refusal. For example, `/tmp` can fall below its free-space floor
+while `/scratch` still has 50 GB for builds and `/data` has the lowest free
+percentage. The separate `/tmp` capability probe may have run at a different
+time. Older workers can omit mount names.
+
+In JSON and TOON, `disk_source` identifies the capacity reading as `build`
+or `tightest` when known. The `full` and `diagnose` views expose
+`pressure_trigger_mount`, `build_disk_mount`, `tightest_disk_mount` and
+`tmp_disk_mount` with corresponding `_fs_type` fields. Missing labels are
+empty strings and missing measurements are `null`.
+`summary.disk_reporting_workers` counts workers with both free and total
+space. If none report both, fleet free space and usage are `null`.
+
+The table lists worker health states in priority order.
 
 | Status | Meaning |
 |---|---|
 | `disabled` | disabled in `workers.toml` |
 | `offline` | circuit open, worker down, or not seen for over an hour |
 | `critical` | pressure critical, or disk ≥ 95% |
-| `warn` | pressure warning, disk ≥ 88%, load ≥ 2× cores, recent failures, half-open circuit |
+| `warn` | Pressure warning, high disk usage or load, recent failures, half-open circuit, drain or pinned-only reservation |
 | `busy` | slots in use |
 | `healthy` | none of the above |
 

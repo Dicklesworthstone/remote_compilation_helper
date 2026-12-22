@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { fmtAge, fmtGb } from "../derive";
+import { mountLabel } from "../problems";
 import type { WorkerView } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -32,6 +33,12 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
   // A closed native dialog stays in the DOM (display:none), and tests plus the
   // padding-click guard assert on its removal — early return keeps them honest.
   if (!w || !c || !p) return null;
+
+  const trigger = mountLabel(p.mounts_v1?.trigger);
+  const build = mountLabel(p.mounts_v1?.build);
+  const tightest = mountLabel(p.mounts_v1?.tightest);
+  const tmp = mountLabel(c.tmp_disk_mount);
+  const capacity = p.disk_source === "build" ? build : p.disk_source === "tightest" ? tightest : null;
 
   return (
     <dialog
@@ -113,15 +120,20 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
         <dl style={{ margin: 0 }}>
           <Row k="State" v={p.state ?? "—"} />
           <Row k="Reason" v={p.reason ?? "—"} />
-          <Row k="Disk scope" v={p.disk_source === "build" ? "build filesystem" : p.disk_source === "tightest" ? "tightest filesystem" : "not reported"} />
+          {trigger && <Row k="Pressure trigger" v={trigger} />}
+          <Row k="Disk scope" v={p.disk_source === "build" ? "build filesystem" : p.disk_source === "tightest" ? "lowest free ratio" : "not reported"} />
+          {capacity && <Row k="Capacity mount" v={capacity} />}
           <Row k="Disk free" v={fmtGb(p.disk_free_gb, 1)} />
           <Row k="Disk total" v={fmtGb(p.disk_total_gb, 1)} />
           <Row k="Disk used" v={w.diskUsedPct != null ? `${w.diskUsedPct.toFixed(1)}%` : "—"} />
-          {p.disk_source === "build" && (
-            <Row k="Tightest mount free" v={fmtGb(p.tightest_disk_free_gb, 1)} />
+          {p.disk_source !== "build" && build && <Row k="Build mount" v={build} />}
+          {p.disk_source !== "tightest" && tightest && <Row k="Lowest free % on" v={tightest} />}
+          {p.disk_source === "build" && (p.tightest_disk_free_gb != null || p.tightest_disk_total_gb != null) && (
+            <Row k="Tightest free / total" v={`${fmtGb(p.tightest_disk_free_gb, 1)} / ${fmtGb(p.tightest_disk_total_gb, 1)}`} />
           )}
-          {(w.caps.tmp_disk_free_gb != null || w.caps.tmp_disk_total_gb != null) && (
-            <Row k="/tmp (capability probe)" v={`${fmtGb(w.caps.tmp_disk_free_gb, 1)} free / ${fmtGb(w.caps.tmp_disk_total_gb, 1)}`} />
+          {tmp && <Row k="/tmp probe mount" v={tmp} />}
+          {(c.tmp_disk_free_gb != null || c.tmp_disk_total_gb != null) && (
+            <Row k="/tmp probe free / total" v={`${fmtGb(c.tmp_disk_free_gb, 1)} / ${fmtGb(c.tmp_disk_total_gb, 1)}`} />
           )}
           <Row
             k="Disk IO util"
@@ -167,16 +179,15 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
         <div className="kv-group">
           <h4>Slots per dev machine</h4>
           <p className="note">
-            rchd derates slots independently on each dispatcher, so the same worker can look
-            different from each box. A worker derated below a dispatcher's <code>build_slots</code>{" "}
-            is invisible to it. Click a machine to open it.
+            Each dispatcher reports its own used and total slots. A pinned-only reservation
+            requires an explicit pin from that machine. Select a machine to see its pool.
           </p>
           <dl style={{ margin: 0 }}>
             {Object.entries(w.slots_by_dispatcher).map(([id, s]) => (
               <button key={id} className="kv kv-link" onClick={() => onOpenDev(id)}>
-                <span className="kv-k">{id}</span>
+                <span className="kv-k">{id}{s.hold && ` · ${s.hold.replace("_", " ")}`}</span>
                 <span className="kv-v">
-                  {s.used ?? 0} / {s.total ?? "—"} ›
+                  {s.used ?? "—"} / {s.total ?? "—"} ›
                 </span>
               </button>
             ))}

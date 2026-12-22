@@ -1,5 +1,10 @@
 /** Shapes emitted by `tools/snapshot.mjs` (schema rch.dashboard.snapshot.v2). */
 
+export interface DiskMount {
+  mount_point: string;
+  fs_type?: string;
+}
+
 export interface WorkerCaps {
   num_cpus: number | null;
   load_avg_1: number | null;
@@ -15,6 +20,7 @@ export interface WorkerCaps {
   /** Independent /tmp sample from the worker capability probe. */
   tmp_disk_free_gb?: number | null;
   tmp_disk_total_gb?: number | null;
+  tmp_disk_mount?: DiskMount;
 }
 
 export interface WorkerPressure {
@@ -24,6 +30,8 @@ export interface WorkerPressure {
   confidence?: string | null;
   /** Which pressure policy rule fired, when reported. */
   policy_rule?: string | null;
+  /** Filesystems reported alongside this specific pressure verdict. */
+  mounts_v1?: { trigger?: DiskMount; build?: DiskMount; tightest?: DiskMount };
   disk_free_gb: number | null;
   disk_total_gb: number | null;
   /** Capacity disk when separately reported, otherwise the tightest mount. */
@@ -35,6 +43,8 @@ export interface WorkerPressure {
   telemetry_age_secs: number | null;
   telemetry_fresh: boolean | null;
 }
+
+export type PlacementHold = "pinned_only" | "draining" | "drained" | "disabled";
 
 export interface Worker {
   id: string;
@@ -75,7 +85,7 @@ export interface Worker {
    * provenance as `seen_by`: rebuilt at classify time, keyed in dispatcher
    * order, absent from the wire.
    */
-  slots_by_dispatcher?: Record<string, { used: number | null; total: number | null }>;
+  slots_by_dispatcher?: Record<string, { used: number | null; total: number | null; hold?: PlacementHold }>;
 }
 
 /** One recent build, as `classifyDispatcher()` hands it to the UI. */
@@ -201,7 +211,8 @@ export interface Issue {
  * Wire form of an active build with rchd's stall detectors:
  * `[id, project, worker, command, started_at, heartbeat_age_secs,
  *   progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
- *   confidence, slots, build_age_secs]`.
+ *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?]`.
+ * Collectors append the last two fields together for a known journal.
  */
 export type ActiveBuildTuple = [
   id: string | null,
@@ -218,6 +229,8 @@ export type ActiveBuildTuple = [
   confidence: number | null,
   slots: number | null,
   build_age_secs: number | null,
+  local_wrapper_id?: string,
+  detector_slots_owned?: number | null,
 ];
 
 export interface ActiveBuild {
@@ -235,9 +248,11 @@ export interface ActiveBuild {
   confidence: number | null;
   slots: number | null;
   build_age_secs: number | null;
+  local_wrapper_id: string | null;
+  detector_slots_owned: number | null;
 }
 
-/** Wire form of a queued build: `[id, project, command, position, slots_needed, wait_time]`. */
+/** Queued build with an optional journal belonging to this waiter. */
 export type QueuedBuildTuple = [
   id: string | null,
   project: string | null,
@@ -245,6 +260,7 @@ export type QueuedBuildTuple = [
   position: number | null,
   slots_needed: number | null,
   wait_time: string | null,
+  local_wrapper_id?: string,
 ];
 
 export interface QueuedBuild {
@@ -254,6 +270,7 @@ export interface QueuedBuild {
   position: number | null;
   slots_needed: number | null;
   wait_time: string | null;
+  local_wrapper_id: string | null;
 }
 
 /**
@@ -426,6 +443,10 @@ export interface Dispatcher {
     runs: number;
     passed: number;
     failed: number;
+    /** Complete partition of failed commands, when the daemon can provide one. */
+    failures_by_reason?: Record<string, number>;
+    /** Subtotals of failures_by_reason.worker_refused, already counted in failed. */
+    worker_refusals_by_code?: Record<string, number>;
     scope?:
       | { source: "stored_history" }
       | { source: "recent_memory"; max_records: number }
@@ -454,6 +475,8 @@ export interface Dispatcher {
    * expands from this row, skipping the nulls.
    */
   pool_slots: (WorkerSlotPair | null)[];
+  /** Observed administrative holds by worker ID. Omitted on older or incomplete inventories. */
+  pool_holds_v1?: Record<string, PlacementHold>;
   /**
    * The pre-matrix form of `pool_slots`: dense, and positional against THIS
    * dispatcher's own worker order rather than the fleet's.
@@ -560,9 +583,12 @@ export interface DispatcherView extends Dispatcher {
   remoteCounted: number;
   /**
    * `worker_slots` expanded into records, one per worker this machine can see.
-   * Slot readings only — every other worker fact lives on `Snapshot.workers`.
+   * Slot readings are independent of administrative restrictions.
    */
   workers: DispatcherWorkerSlots[];
+  worker_holds: { worker: string; hold: PlacementHold }[] | null;
+  workers_pinned_only: number | null;
+  reservationReason: string | null;
   /** `Dispatcher.builds` expanded back into records, oldest first. */
   recent_builds: RecentBuild[];
   /** `Dispatcher.hints` expanded back into records, in collector order. */

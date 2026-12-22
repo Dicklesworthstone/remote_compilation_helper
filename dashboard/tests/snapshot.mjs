@@ -732,7 +732,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   );
 
   // ---- the daemon facts that used to be thrown away ----------------------
-  const RICH = JSON.stringify({
+  const richStatus = {
     success: true,
     data: {
       posture: "degraded",
@@ -836,7 +836,8 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         test_stats: { total_runs: 10, passed_runs: 7, failed_runs: 3 },
       },
     },
-  });
+  };
+  const RICH = JSON.stringify(richStatus);
   const rich = dispatcherFromProbe(
     "dev-a",
     probe([
@@ -878,6 +879,43 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "queued builds survive as [id, project, command, position, slots_needed, wait_time]",
     JSON.stringify(rich.queued) === JSON.stringify([["43", "q", "cargo build", 1, 4, "2m"]]),
   );
+  {
+    const owner = "rchw-11111111-2222-4333-8444-555555555555";
+    const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const status = structuredClone(richStatus);
+    const daemon = status.data.daemon;
+    const [active] = daemon.active_builds;
+    const [waiting] = daemon.queued_builds;
+    active.local_wrapper_id = owner;
+    active.detector_slots_owned = 8;
+    waiting.project_id = active.project_id;
+    waiting.command = active.command;
+    waiting.local_wrapper_id = waiter;
+    const viaCli = () => dispatcherFromProbe("dev-a", probe([["s", JSON.stringify(status)]]));
+    const viaApi = () => dispatcherFromProbe("dev-a", sectionsFromApi(
+      { status: { ok: true, text: JSON.stringify(daemon) } }, null,
+    ));
+    for (const [source, observation] of [["CLI", viaCli()], ["API", viaApi()]]) {
+      chk(`${source} keeps the active owner and same-command waiter on their own rows`,
+        JSON.stringify(observation.active[0].slice(14)) === JSON.stringify([owner, 8]) &&
+        JSON.stringify(observation.queued[0].slice(6)) === JSON.stringify([waiter]));
+    }
+    active.slots = null;
+    chk("the detector cannot corroborate its own count when reported slots are missing",
+      viaApi().active[0][12] === null && viaCli().active[0][15] === 8);
+    active.slots = 8;
+    for (const invalid of [
+      waiter.toUpperCase(), waiter.replaceAll("-", ""), waiter.slice(5), owner + "\n",
+      owner + " extra", owner.slice(0, -1), "", null, { id: owner }, 42,
+    ]) {
+      active.local_wrapper_id = invalid;
+      waiting.local_wrapper_id = invalid;
+      const sample = viaCli();
+      chk("invalid wrapper metadata preserves the original active and waiting rows",
+        JSON.stringify(sample.active) === JSON.stringify(rich.active) &&
+        JSON.stringify(sample.queued[0]) === JSON.stringify(["43", "p", "cargo test", 1, 4, "2m"]));
+    }
+  }
   {
     // These adjacent real u64 IDs collapse to one JavaScript number during
     // JSON parsing. The string companion must survive collector projection.
@@ -931,6 +969,74 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "every test command contributes to exactly one terminal outcome",
     rich.tests.runs === rich.tests.passed + rich.tests.failed,
   );
+  const outcomes = {
+    total_runs: 18,
+    passed_runs: 7,
+    failed_runs: 11,
+    scope: { source: "stored_history" },
+    failures_by_reason: { tests_failed: 2, build_failed: 1, worker_refused: 7, unknown: 1 },
+    worker_refusals_by_code: { "RCH-E330": 5, RCH_SOURCE_CLAIM_LINK_FAILED: 1, unknown: 1 },
+  };
+  const collectTests = (patch, api = false) => {
+    const daemon = { test_stats: { ...outcomes, ...patch } };
+    const sample = api
+      ? sectionsFromApi({ status: { ok: true, text: JSON.stringify(daemon) } }, null)
+      : probe([["s", JSON.stringify({ success: true, data: { daemon } })]]);
+    return dispatcherFromProbe("dev-a", sample).tests;
+  };
+  const counts = collectTests({});
+  chk(
+    "CLI and API preserve failure causes and worker refusal subtotals in the same scope",
+    JSON.stringify(counts) === JSON.stringify(collectTests({}, true)) &&
+      counts.scope.source === "stored_history" &&
+      counts.failed === 11 && counts.failures_by_reason?.tests_failed === 2 &&
+      counts.failures_by_reason?.build_failed === 1 && counts.failures_by_reason?.unknown === 1 &&
+      counts.failures_by_reason?.worker_refused === 7 &&
+      counts.worker_refusals_by_code?.["RCH-E330"] === 5 &&
+      counts.worker_refusals_by_code?.RCH_SOURCE_CLAIM_LINK_FAILED === 1 &&
+      counts.worker_refusals_by_code?.unknown === 1,
+    JSON.stringify(counts),
+  );
+  // Use raw wire JSON so even special object names are ordinary data keys.
+  const bounded = dispatcherFromProbe("dev-a", probe([["s", `{
+    "success": true, "data": { "daemon": { "test_stats": {
+      "total_runs": 18, "passed_runs": 7, "failed_runs": 11,
+      "failures_by_reason": {"worker_refused":7, "unknown":1, "private diagnostic":2, "constructor":1},
+      "worker_refusals_by_code": {
+        "RCH-E330":1, "RCH-E330 suffix":1, "RCH-E100":1, "RCH_SOURCE_PRIVATE":1,
+        "__proto__":1, "unknown":2
+      }
+    } } }
+  }`]])).tests;
+  chk(
+    "unexpected labels become unknown counts without exporting arbitrary strings",
+    bounded.failures_by_reason?.unknown === 4 && bounded.worker_refusals_by_code?.unknown === 6 &&
+      !/private|suffix|E100|constructor|__proto__/i.test(JSON.stringify(bounded)),
+  );
+  for (const bad of [null, [], { failed: "11" }, { failed: 10 }, { failed: 12 },
+    { failed: -1, killed: 12 }, { failed: 0.5, killed: 10.5 }]) {
+    const result = collectTests({ failures_by_reason: bad });
+    chk(
+      `invalid reason totals leave command totals intact and withhold codes: ${JSON.stringify(bad)}`,
+      result.failed === 11 && !result.failures_by_reason && !result.worker_refusals_by_code,
+    );
+  }
+  for (const bad of [undefined, { "RCH-E330": 6 }, { unknown: 11 }, { unknown: "7" }]) {
+    const result = collectTests({ worker_refusals_by_code: bad });
+    chk(
+      `worker codes require a complete subtotal: ${JSON.stringify(bad)}`,
+      result.failures_by_reason?.worker_refused === 7 && !result.worker_refusals_by_code,
+    );
+  }
+  const passed = collectTests({ passed_runs: 18, failed_runs: 0 });
+  chk(
+    "a successful window never inherits stale failure counts",
+    passed.passed === 18 && !passed.failures_by_reason && !passed.worker_refusals_by_code,
+  );
+  for (const bad of [{ total_runs: 19 }, { failed_runs: undefined }, { passed_runs: "7" },
+    { total_runs: 2 ** 53, passed_runs: 2 ** 53, failed_runs: 0 }, { passed_runs: -1, failed_runs: 19 }]) {
+    chk(`inconsistent test counters are unavailable: ${JSON.stringify(bad)}`, collectTests(bad) === null);
+  }
   for (const [label, scope, expected] of [
     ["stored history", { source: "stored_history" }, { source: "stored_history" }],
     [
@@ -951,6 +1057,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     ["missing capacity", { source: "recent_memory" }, { source: "unknown" }],
     ["string capacity", { source: "recent_memory", max_records: "200" }, { source: "unknown" }],
     ["negative capacity", { source: "recent_memory", max_records: -1 }, { source: "unknown" }],
+    ["smaller than the sample", { source: "recent_memory", max_records: 9 }, { source: "unknown" }],
     ["fractional capacity", { source: "recent_memory", max_records: 1.5 }, { source: "unknown" }],
     [
       "unsafe capacity",
@@ -1428,6 +1535,103 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     computeTotals(current.workers, [current]).disk_free_gb === 200 &&
       computeTotals(current.workers, [current]).disk_total_gb === 900,
   );
+  // rchd's disk_mount_verdict_follows_the_winning_rule_independently_of_capacity
+  // case. The pressure verdict, capacity and lowest ratio are three observations.
+  const mounts = {
+    trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+    build: { mount_point: "/scratch", fs_type: "xfs" },
+    tightest: { mount_point: "/data", fs_type: "ext4" },
+  };
+  const mountedWorker = {
+    ...FULL.workers[0], pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
+    pressure_mounts_v1: mounts, pressure_telemetry_age_secs: 7,
+    pressure_build_disk_free_gb: 50, pressure_build_disk_total_gb: 100,
+    pressure_disk_free_gb: 136, pressure_disk_total_gb: 387,
+  };
+  const tmpCaps = {
+    id: "worker-a", host: "h", user: "u",
+    capabilities: { tmp_disk_free_gb: 1, tmp_disk_total_gb: 2, disk_mounts_v1: { tmp: mounts.trigger } },
+  };
+  const diskObserver = (patch, caps = tmpCaps, ssh = false) => {
+    const daemon = { ...FULL, workers: [{ ...mountedWorker, ...patch }] };
+    const capabilities = { workers: [caps] };
+    const sample = ssh
+      ? { sections: new Map([
+          ["s", { rc: 0, text: JSON.stringify({ success: true, data: { daemon } }) }],
+          ["c", { rc: 0, text: JSON.stringify({ success: true, data: capabilities }) }],
+        ]) }
+      : sectionsFromApi({ status: ok(daemon), caps: ok(capabilities) }, null);
+    return dispatcherFromProbe(ssh ? "ssh-dev" : "api-dev", sample);
+  };
+  const mounted = diskObserver({});
+  const unseenDisk = diskObserver({
+    pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+    pressure_disk_free_gb: null, pressure_disk_total_gb: null,
+  }).workers[0].pressure;
+  chk("a trigger alone cannot establish the capacity source",
+    !unseenDisk.disk_source && unseenDisk.mounts_v1?.trigger?.mount_point === "/tmp" &&
+    unseenDisk.disk_free_gb === null && unseenDisk.disk_total_gb === null);
+  const measured = mounted.workers[0];
+  const sshWorker = diskObserver({}, tmpCaps, true).workers[0];
+  chk(
+    "CLI and API retain the independent trigger, capacity, lowest ratio and temporary probe",
+    measured.pressure.mounts_v1?.trigger?.fs_type === "tmpfs" &&
+      measured.pressure.mounts_v1?.build?.mount_point === "/scratch" &&
+      measured.pressure.mounts_v1?.tightest?.mount_point === "/data" &&
+      measured.pressure.disk_free_gb === 50 && measured.pressure.tightest_disk_free_gb === 136 &&
+      measured.caps.tmp_disk_mount?.mount_point === "/tmp" && measured.caps.tmp_disk_free_gb === 1 &&
+      JSON.stringify(sshWorker.pressure) === JSON.stringify(measured.pressure) &&
+      JSON.stringify(sshWorker.caps) === JSON.stringify(measured.caps),
+  );
+  for (const [label, patch] of [["host", { host: "new" }], ["user", { user: "changed" }]]) {
+    const moved = diskObserver({}, { ...tmpCaps, ...patch }).workers[0];
+    chk(
+      `capability measurements from a different ${label} cannot name the status worker's /tmp`,
+      moved.caps.tmp_disk_free_gb == null && !moved.caps.tmp_disk_mount &&
+        moved.pressure.mounts_v1?.trigger?.mount_point === "/tmp",
+    );
+  }
+  for (const invalid of [
+    { mount_point: "relative" }, { mount_point: "/data/../wrong" }, { mount_point: "/./tmp" },
+    { mount_point: "/bad\nname" }, { mount_point: "/bad\u009b" }, { mount_point: "/" + "é".repeat(2048) },
+    { mount_point: "/tmp", fs_type: "a b" }, { mount_point: "/", fs_type: "x".repeat(65) },
+    { mount_point: "/tmp", fs_type: 1 }, "/tmp", null,
+  ]) {
+    const p = diskObserver({ pressure_mounts_v1: {
+      trigger: invalid, tightest: { mount_point: "/data disk", noise: "unused" },
+    } }).workers[0].pressure;
+    chk(
+      "invalid trigger is omitted without inventing a replacement or dropping valid siblings",
+      JSON.stringify(p.mounts_v1) === JSON.stringify({ tightest: { mount_point: "/data disk" } }),
+    );
+  }
+  const missing = diskObserver({
+    pressure_mounts_v1: undefined, pressure_build_disk_free_gb: 0,
+    pressure_telemetry_age_secs: 1,
+  });
+  const stale = diskObserver({
+    pressure_mounts_v1: { trigger: { mount_point: "/old" } },
+    pressure_build_disk_free_gb: 9, pressure_telemetry_age_secs: 99,
+  });
+  for (const observers of [[mounted, stale], [stale, mounted]]) {
+    const sample = mergeWorkers(observers)[0].pressure;
+    const newer = mergeWorkers([...observers, missing])[0].pressure;
+    chk(
+      "pressure labels follow the winning observer and cannot leak into a newer unnamed sample",
+      sample.mounts_v1?.trigger?.mount_point === "/tmp" && sample.disk_free_gb === 50 &&
+        newer.disk_free_gb === 0 && !newer.mounts_v1,
+    );
+  }
+  const withoutTmpTotal = diskObserver({}, {
+    ...tmpCaps, capabilities: { ...tmpCaps.capabilities, tmp_disk_total_gb: null },
+  });
+  const otherTmp = diskObserver({}, {
+    ...tmpCaps, capabilities: { tmp_disk_free_gb: 8, tmp_disk_total_gb: 9 },
+  });
+  const combined = mergeWorkers([withoutTmpTotal, otherTmp])[0].caps;
+  chk("a replacement temporary sample cannot inherit a different probe's mount",
+    withoutTmpTotal.workers[0].caps.tmp_disk_mount?.mount_point === "/tmp" &&
+    combined.tmp_disk_free_gb === 8 && !combined.tmp_disk_mount);
   const partialTmp = {
     ...current.workers[0],
     caps: { ...current.workers[0].caps, tmp_disk_free_gb: 1, tmp_disk_total_gb: null },
@@ -1859,8 +2063,36 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         `pinned_only merged with ${other}, ${pair[0].id} first, preserves policy and occupancy`,
         worker.status === expected && worker.used_slots === 2 && worker.total_slots === 8,
       );
+      const rows = projectDispatchers(pair, [worker]);
+      const here = rows.find((d) => d.id === "dev-a");
+      const there = rows.find((d) => d.id === "dev-b");
+      chk(
+        `local holds survive peer status ${other}, ${pair[0].id} first`,
+        here.pool_holds_v1?.bench === "pinned_only" &&
+          JSON.stringify(here.pool_slots) === "[[2,8]]" &&
+          JSON.stringify(there.pool_slots) === "[[0,8]]" &&
+          JSON.stringify(there.pool_holds_v1) === JSON.stringify(
+            ["draining", "drained", "disabled"].includes(other) ? { bench: other } : {},
+          ),
+      );
     }
   }
+
+  const special = md("dev-local", [
+    mw("zz", 0, 0, { status: "DRAINED" }),
+    mw("__proto__", 0, 4, { status: "pinned_only" }),
+    mw("active", 1, 4),
+  ]);
+  const [projected] = projectDispatchers([special], mergeWorkers([special]));
+  chk("holds survive sorting and JSON without writing ordinary workers or losing unusual IDs",
+    JSON.stringify(projected.pool_holds_v1) === '{"zz":"drained","__proto__":"pinned_only"}');
+  const [offline, missing, partial, duplicate] = projectDispatchers([
+    md("offline", [], { reachable: false }), md("missing", [], { daemon: { workers_total: 1 } }),
+    md("partial", [mw("active", 1, 4)], { daemon: { workers_total: 2 } }),
+    md("duplicate", [mw("active", 1, 4), mw("active", 1, 4)]),
+  ], [mw("active", 1, 4)]);
+  chk("unknown inventories cannot assert that a dispatcher has zero reservations",
+    [offline, missing, partial, duplicate].every((d) => d.pool_holds_v1 == null));
 
   // Three machines, a shared pool, and deliberate disagreement about it.
   const dispatchers = [

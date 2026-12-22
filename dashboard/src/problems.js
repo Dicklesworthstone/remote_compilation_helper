@@ -32,6 +32,88 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// Administrative restrictions are local to the dispatching daemon. Neither
+// a positive slot count nor the fleet-wide status establishes local policy.
+export function placementHold(status) {
+  const normalized = typeof status === "string" ? status.toLowerCase() : null;
+  switch (normalized) {
+    case "pinned_only":
+    case "draining":
+    case "drained":
+    case "disabled":
+      return normalized;
+    default:
+      return null;
+  }
+}
+
+function poolHolds(d) {
+  const holds = d?.pool_holds_v1;
+  if (!d?.reachable || !holds || typeof holds !== "object" || Array.isArray(holds)) return null;
+  const rows = [];
+  for (const [worker, value] of Object.entries(holds)) {
+    const hold = placementHold(value);
+    if (!worker || !hold) return null;
+    rows.push({ worker, hold });
+  }
+  return rows;
+}
+
+export function poolPolicy(d) {
+  const worker_holds = poolHolds(d);
+  const workers_pinned_only = worker_holds?.filter(({ hold }) => hold === "pinned_only").length ?? null;
+  // A local-only verdict can also come from build history. Only explain it
+  // as a reservation when the whole pool matches the same observation.
+  const total = d.daemon?.workers_total;
+  const reserved = d.posture === "local_only" && total > 0 && d.daemon.workers_healthy === 0 &&
+    d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
+  return {
+    worker_holds,
+    workers_pinned_only,
+    reservationReason: reserved ? "All workers are reserved for pinned jobs. Automatic placement is unavailable." : null,
+  };
+}
+
+export function holdsByWorker(dispatchers) {
+  const index = new Map();
+  for (const d of dispatchers ?? []) {
+    for (const { worker, hold } of poolHolds(d) ?? []) {
+      if (!index.has(worker)) index.set(worker, new Map());
+      index.get(worker).set(d.id, hold);
+    }
+  }
+  return index;
+}
+
+export function pinReason(status, holds) {
+  const observers = [];
+  for (const [dev, hold] of holds ?? []) {
+    if (hold === "pinned_only") observers.push(dev);
+  }
+  if (observers.length) {
+    const first = observers.slice(0, 3).join(", ");
+    const more = observers.length > 3 ? ` and ${observers.length - 3} more` : "";
+    return `pinned only on ${first}${more} (automatic placement paused)`;
+  }
+  return status === "pinned_only" ? "pinned only (automatic placement paused)" : null;
+}
+
+export function mountLabel(mount) {
+  if (!mount?.mount_point) return null;
+  return mount.fs_type ? `${mount.mount_point} (${mount.fs_type})` : mount.mount_point;
+}
+
+// Only the legacy percentage-based classifier knows the capacity disk
+// caused the verdict. The daemon can also flag /tmp, memory or disk IO.
+export function pressureReason(pressure, diskUsedPct, fallback) {
+  const reason = pressure.reason ? `pressure: ${pressure.reason}` : null;
+  if (!pressure.state && diskUsedPct != null) {
+    return reason ?? `disk ${diskUsedPct.toFixed(0)}% full`;
+  }
+  const trigger = mountLabel(pressure.mounts_v1?.trigger);
+  return trigger ? `${reason ?? fallback} on ${trigger}` : reason ?? fallback;
+}
+
 /** A cancellation target must be an exact decimal u64, never a rounded JSON
  * number. Large strings from old active-build snapshots also lack provenance:
  * their collectors used String(number), which cannot restore lost digits. */
@@ -43,6 +125,28 @@ export function exactBuildId(value, exactText = false) {
   const id = BigInt(value);
   if (id > 18446744073709551615n || (!exactText && id > BigInt(Number.MAX_SAFE_INTEGER))) return null;
   return value;
+}
+
+// Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
+// truncate or case-fold an identifier used to select a local journal.
+export function canonicalWrapper(value) {
+  return typeof value === "string" && value.length === 41 &&
+    /^rchw-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) ? value : null;
+}
+
+export function jobInspection(row) {
+  const id = canonicalWrapper(row?.local_wrapper_id);
+  return id ? `rch jobs show ${id}` : null;
+}
+
+// Follow rch queue's stale_slot_warning. A snapshot can suggest checking
+// delivery, but only the local journal can establish that it is pending.
+export function jobRecoveryHint(b) {
+  const id = canonicalWrapper(b?.local_wrapper_id);
+  const slots = b?.detector_slots_owned;
+  if (!id || !isHookDead(b) || b.heartbeat_stale !== true || b.progress_stale !== true ||
+      !Number.isInteger(slots) || slots < 1 || slots > 0xffffffff || b.slots !== slots) return null;
+  return `If the wrapper has stopped and delivery is still pending, run rch jobs recover ${id}.`;
 }
 
 /**
@@ -76,8 +180,8 @@ export const PROBLEM_KINDS = {
   "dev.local-only": {
     severity: "critical",
     meaning:
-      "This dev machine is compiling on itself: posture local_only, or under half of its recent builds went to the pool.",
-    fix: "`rch doctor` on the box, then act on what it names.",
+      "Automatic placement is unavailable, or under half of this machine's recent builds went to the pool.",
+    fix: "Check reservations with `rch status --workers`. A pinned-only pool still accepts a single explicit pin subject to normal checks. Use `rch doctor` to investigate other failures.",
   },
   "dev.degraded": {
     severity: "warn",
@@ -150,7 +254,7 @@ export const PROBLEM_KINDS = {
     severity: "critical",
     meaning:
       "Critical pressure (disk ≥95% or the daemon's pressure policy fired). Admission is refused; every dev machine derates it to 0 slots.",
-    fix: "Free disk on the worker (`rch gc --workers <id>`, `rch cache clean --workers <id>`), then `rch workers capabilities --refresh`.",
+    fix: "Check the pressure reason in `rch status --workers`. For disk space, check the reported trigger mount with `df -h` on the worker.",
   },
   "worker.warn": {
     severity: "warn",
@@ -167,14 +271,14 @@ export const PROBLEM_KINDS = {
   "build.hook_dead": {
     severity: "critical",
     meaning:
-      "An active build's dispatching hook process is gone. The build cannot complete and its slots stay reserved until cancelled.",
-    fix: "`rch cancel <build id>` on the dev machine that owns it.",
+      "The daemon reported a stopped hook for a build it still listed as active.",
+    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch -v queue` for current slot ownership.",
   },
   "build.stalled": {
     severity: "warn",
     meaning:
       "An active build has stopped heartbeating and progressing, or has made no progress for 30+ minutes with the daemon's stall detector fairly confident.",
-    fix: "`rch queue --json` on the owning dev machine to confirm; `rch cancel <build id>` if it is genuinely hung.",
+    fix: "Inspect the journal and `rch -v queue` on the reporting dev machine. A quiet build with a fresh heartbeat may still be working.",
   },
 };
 
@@ -506,13 +610,13 @@ export function buildProblems({
   // The workers that can actually put a dev machine into a degraded posture:
   // rch derives that posture from workers it counts as unhealthy or
   // pressure-blocked, never from a mere warning (high load, a half-open
-  // circuit). Blaming warn-level workers for a fleet-wide symptom sends an
-  // agent to fix the wrong box.
+  // circuit). A planned reservation or drain alone calls for no repair.
+  // Independent evidence of a fault on the same worker still counts.
   const rootCauseWorkers = workers.filter(
     (w) =>
       w.health === "critical" ||
       w.health === "offline" ||
-      (w.status && !["healthy", "busy"].includes(String(w.status).toLowerCase())),
+      (w.status && !placementHold(w.status) && !["healthy", "busy"].includes(String(w.status).toLowerCase())),
   );
   for (const w of workers) {
     if (w.health !== "critical" && w.health !== "offline" && w.health !== "warn") continue;
@@ -581,7 +685,9 @@ export function buildProblems({
       );
     } else if (d.level === "local-only") {
       problems.push(
-        row("critical", "dev.local-only", d.id, dReason(d), { action: "rch doctor", on: d.id }),
+        row("critical", "dev.local-only", d.id, dReason(d), {
+          action: d.reservationReason ? "rch status --workers" : "rch doctor", on: d.id,
+        }),
       );
     } else if (d.level === "degraded" && !collapseDegraded) {
       problems.push(
@@ -703,18 +809,21 @@ export function buildProblems({
     for (const b of d.active_records ?? []) {
       if (worker != null && b.worker_id !== worker) continue;
       const id = exactBuildId(b.id, true);
+      const inspect = jobInspection(b);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
-      const held = b.slots != null ? `${b.slots} slots held` : "slots held";
       if (isHookDead(b)) {
+        const recovery = jobRecoveryHint(b);
+        const held = b.slots != null ? ` (${b.slots} ${b.slots === 1 ? "slot" : "slots"} reported)` : "";
         problems.push(
           row(
             "critical",
             "build.hook_dead",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: dispatching hook process is gone after ${fmtSecs(b.build_age_secs)}; ${held} until cancelled`,
+            `${who} had a stopped hook at build age ${fmtSecs(b.build_age_secs)}${held}.` +
+              (recovery ? ` ${recovery}` : ""),
             {
               since: b.started_at,
-              action: id ? `rch cancel ${id}` : "rch queue --json",
+              action: inspect ?? (id ? `rch cancel ${id}` : "rch queue --json"),
               on: d.id,
             },
           ),
@@ -725,10 +834,10 @@ export function buildProblems({
             "warn",
             "build.stalled",
             `${d.id}:${id ?? b.project ?? "?"}`,
-            `${who}: no heartbeat for ${fmtSecs(b.heartbeat_age_secs)}, no progress for ${fmtSecs(b.progress_age_secs)}` +
-              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}); ` +
-              (id ? `cancel with: rch cancel ${id}` : "inspect rch queue --json for its exact ID"),
-            { since: b.started_at, action: "rch queue --json", on: d.id },
+            `${who} last reported a heartbeat ${fmtSecs(b.heartbeat_age_secs)} ago and progress ${fmtSecs(b.progress_age_secs)} ago` +
+              ` (phase ${b.phase ?? "?"}, age ${fmtSecs(b.build_age_secs)}).` +
+              (!inspect && id && b.heartbeat_stale === true ? ` If confirmed hung, run rch cancel ${id}.` : ""),
+            { since: b.started_at, action: inspect ?? "rch queue --json", on: d.id },
           ),
         );
       }

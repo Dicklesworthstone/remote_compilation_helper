@@ -14,7 +14,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { snapshotPlaintext } from "../tools/scaling.mjs";
-import { encrypt } from "../tools/snapshot.mjs";
+import { dispatcherFromProbe, encrypt, sectionsFromApi } from "../tools/snapshot.mjs";
 
 const tmpRoots = [];
 const activeServers = [];
@@ -115,6 +115,11 @@ try {
   let PW = process.env.RCH_DASH_PASSPHRASE;
   let activeBundlePath = builtBundlePath;
   let activeEnvelopePath = defaultSnapshotPath;
+  let testDispatcher;
+  let testWorker;
+  let reservedWorker;
+  const owner = "rchw-11111111-2222-4333-8444-555555555555";
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
   if (!hasExplicitBundleAndPassphrase) {
     // Clean-checkout / secret-free mode: synthesize a realistic encrypted fixture
@@ -123,8 +128,54 @@ try {
     PW = "synthetic-clean-checkout-test-passphrase-256bit";
     const synthDir = await mkdtemp(join(tmpdir(), "rch-endpoint-synth-"));
     tmpRoots.push(synthDir);
-    const json = snapshotPlaintext(10);
-    const synthEnvelope = await encrypt(json, PW);
+    const snapshot = JSON.parse(snapshotPlaintext(10));
+    const dev = snapshot.dispatchers.find((d) => d.reachable);
+    testDispatcher = dev.id;
+    const pinned = snapshot.workers.find((w, i) => i > 0 && dev.pool_slots[i] && !dev.pool_holds_v1[w.id]);
+    reservedWorker = pinned.id;
+    pinned.status = "pinned_only";
+    dev.pool_holds_v1[pinned.id] = "pinned_only";
+    const test_stats = {
+      scope: { source: "stored_history" },
+      total_runs: 12, passed_runs: 7, failed_runs: 5,
+      failures_by_reason: { worker_refused: 3, tests_failed: 2 },
+      worker_refusals_by_code: { "RCH-E330": 2, unknown: 1 },
+    };
+    // Keep an unrelated offline verdict from masking this pressure event.
+    const worker = snapshot.workers[0];
+    worker.status = "healthy";
+    worker.circuit_state = "closed";
+    worker.last_seen_unix = Date.parse(snapshot.generated_at) / 1000;
+    testWorker = worker.id;
+    const workers = [{
+      id: worker.id, pressure_state: "critical", pressure_reason_code: "tmp_free_below_floor",
+      pressure_build_disk_free_gb: worker.pressure.disk_free_gb,
+      pressure_build_disk_total_gb: worker.pressure.disk_total_gb,
+      pressure_mounts_v1: {
+        trigger: { mount_point: "/tmp", fs_type: "tmpfs" },
+        build: { mount_point: "/scratch", fs_type: "xfs" },
+      },
+    }];
+    const job = { project_id: "demo", command: "cargo test" };
+    const status = { ok: true, text: JSON.stringify({
+      daemon: dev.daemon, test_stats, workers,
+      active_builds: [{
+        ...job, worker_id: worker.id, id_text: "42", slots: 3, local_wrapper_id: owner,
+        detector_hook_alive: false, detector_heartbeat_stale: true,
+        detector_progress_stale: true, detector_slots_owned: 3,
+      }],
+      queued_builds: [{ ...job, id_text: "9223372036854775809", position: 1, local_wrapper_id: waiter }],
+    }) };
+    const observed = dispatcherFromProbe(dev.id, sectionsFromApi({ status }, null));
+    dev.tests = observed.tests;
+    dev.active = observed.active;
+    dev.active_ids_exact = observed.active_ids_exact;
+    dev.active_summary = observed.active_summary;
+    dev.active_builds = observed.active_builds;
+    dev.queued = observed.queued;
+    dev.queued_builds = observed.queued_builds;
+    worker.pressure = observed.workers[0].pressure;
+    const synthEnvelope = await encrypt(JSON.stringify(snapshot), PW);
     activeEnvelopePath = join(synthDir, "fleet.enc.json");
     await writeFile(activeEnvelopePath, JSON.stringify(synthEnvelope));
     activeBundlePath = join(synthDir, "index.mjs");
@@ -276,6 +327,52 @@ chk(
   r.status === 200 && r.body.includes("worker_detail"),
   `${r.body.length}B`,
 );
+
+if (testWorker) {
+  const result = await call(
+    `/api/fleet?view=diagnose&target=${encodeURIComponent("worker:" + testWorker)}&format=json`,
+    { authorization: `Bearer ${PW}` },
+  );
+  const { worker, detail } = JSON.parse(result.body);
+  chk(
+    "encrypted snapshot preserves the pressure trigger separately from the capacity mount",
+    result.status === 200 && worker?.reason === "pressure: tmp_free_below_floor on /tmp (tmpfs)" &&
+      worker.disk_source === "build" && detail?.pressure_trigger_mount === "/tmp" &&
+      detail.pressure_trigger_fs_type === "tmpfs" && detail.build_disk_mount === "/scratch",
+  );
+}
+
+if (testDispatcher) {
+  const result = await call(
+    `/api/fleet?view=diagnose&target=${encodeURIComponent("dev:" + testDispatcher)}&format=json`,
+    { authorization: `Bearer ${PW}` },
+  );
+  const { dev_machine, detail, pool_as_seen_here } = JSON.parse(result.body);
+  const tests = detail?.tests;
+  const active = detail?.active_builds?.[0];
+  const queued = detail?.queued_builds?.[0];
+  chk(
+    "encrypted snapshot preserves separate owner and waiter inspections",
+    result.status === 200 && active?.local_wrapper_id === owner && active.inspect === `rch jobs show ${owner}` &&
+      active.recovery_hint?.includes(`rch jobs recover ${owner}`) &&
+      queued?.local_wrapper_id === waiter && queued.id === "9223372036854775809" &&
+      queued.inspect === `rch jobs show ${waiter}` && !queued.recovery_hint,
+  );
+  chk(
+    "encrypted snapshot binds a pinned worker to the reporting dispatcher",
+    result.status === 200 && dev_machine?.workers_pinned_only === 1 &&
+      detail.worker_holds.some(({ worker, hold }) => worker === reservedWorker && hold === "pinned_only") &&
+      pool_as_seen_here.find(({ worker }) => worker === reservedWorker)?.hold === "pinned_only",
+  );
+  chk(
+    "encrypted snapshot preserves reported test failures and the worker refusal subtotal",
+    result.status === 200 && tests?.scope?.source === "stored_history" &&
+      tests.failed === 5 && tests.failures_by_reason?.tests_failed === 2 &&
+      tests.failures_by_reason?.worker_refused === 3 &&
+      tests.worker_refusals_by_code?.["RCH-E330"] === 2 &&
+      tests.worker_refusals_by_code?.unknown === 1,
+  );
+}
 
 r = await call("/api/fleet?view=problems&format=json", { authorization: `Bearer ${PW}` });
 {

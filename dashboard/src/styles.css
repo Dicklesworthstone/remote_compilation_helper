@@ -873,8 +873,10 @@ button.kv-link:hover .kv-v {
 }
 .kv-k {
   color: var(--text-dim);
+  overflow-wrap: anywhere;
 }
 .kv-v {
+  flex-shrink: 0;
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-dim);
@@ -1118,6 +1120,34 @@ button.kv-link:hover .kv-v {
   white-space: nowrap;
 }
 
+.inflight .build-row {
+  grid-template-columns: auto minmax(0, 1fr) fit-content(52%);
+  row-gap: 4px;
+  padding: 8px 0;
+}
+.inflight .metric-value,
+.inflight .link {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.inflight .build-age {
+  grid-column: 1 / 3;
+  text-align: left;
+}
+.job-inspection {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+  color: var(--text-dim);
+  line-height: 1.5;
+}
+.job-inspection code {
+  display: block;
+  font: 11.5px/1.5 var(--mono);
+  color: var(--accent);
+  user-select: all;
+}
+
 /* probe failure strip */
 .fail-strip {
   display: flex;
@@ -1220,6 +1250,11 @@ button.kv-link:hover .kv-v {
 .fm-edge.active {
   stroke: var(--busy);
   stroke-width: 2.5;
+}
+.fm-edge.held {
+  stroke: var(--warn);
+  stroke-width: 2;
+  stroke-dasharray: 2 4;
 }
 .fm-edge.inv {
   stroke: var(--crit);
