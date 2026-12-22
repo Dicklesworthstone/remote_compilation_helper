@@ -2036,7 +2036,7 @@ async fn try_retry_on_bigger_worker(
     source_topology: &rch_common::SourceTopology,
     isolated_source: bool,
     durable_lease: &DurableLeaseWriter,
-    release_acknowledged: bool,
+    released_build: Option<u64>,
     reporter: &HookReporter,
 ) -> anyhow::Result<RetryWorkerSelection> {
     let estimated_cores = estimated_cores.into();
@@ -2045,7 +2045,7 @@ async fn try_retry_on_bigger_worker(
     };
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
-        dispatch_retry_selection(durable_lease, release_acknowledged, async || {
+        dispatch_retry_selection(durable_lease, released_build, async || {
             daemon_ipc::query_daemon_with_mode(
                 socket_path,
                 project,
@@ -2173,12 +2173,14 @@ async fn try_retry_on_bigger_worker(
 /// An uncertain query must leave no old build/worker receipt that recovery
 /// could mistake for the result of this attempt. Only a definite no-admission
 /// outcome may restore the already-released previous attempt.
+/// `released_build` is the build whose reservation the daemon confirmed
+/// released, if it did.
 async fn dispatch_retry_selection(
     lease: &DurableLeaseWriter,
-    release_acknowledged: bool,
+    released_build: Option<u64>,
     query: impl AsyncFnOnce() -> anyhow::Result<SelectionResponse>,
 ) -> anyhow::Result<Option<SelectionResponse>> {
-    let intent = lease.begin_retry_selection(release_acknowledged)?;
+    let intent = lease.begin_retry_selection(released_build)?;
     match query().await {
         Ok(response) => {
             if response.worker.is_none() && !selection_cancelled_before_start(&response) {
@@ -2930,14 +2932,21 @@ impl DurableLeaseWriter {
         Ok(())
     }
 
+    /// Grant one retry. The check and the published intent are one step under
+    /// the lease mutex and the journal gate, so of several observers of one
+    /// settled attempt only one gets to dispatch.
     fn begin_retry_selection(
         &self,
-        release_acknowledged: bool,
+        released_build: Option<u64>,
     ) -> anyhow::Result<RetrySelectionIntent> {
         let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        let released_build = released_build
+            .context("previous daemon reservation release is unconfirmed; retry refused")?;
+        // Another observer may have retried since. The release says nothing
+        // about the build that retry admitted.
         anyhow::ensure!(
-            release_acknowledged,
-            "previous daemon reservation release is unconfirmed; retry refused"
+            selection_is_pending(&lease) || lease.identity.remote_build_id == Some(released_build),
+            "the released build {released_build} is not this job's current admission; retry refused"
         );
         anyhow::ensure!(
             !selection_is_pending(&lease)
@@ -2969,8 +2978,32 @@ impl DurableLeaseWriter {
         pending.terminal_acknowledged = false;
         pending.state = rch_common::job_identity::JobLifecycleState::Queued;
         pending.heartbeat("selection_pending", now_unix_ms());
+        #[cfg(unix)]
+        if let Some(writer) = self.current_loaded_writer(&lease)? {
+            writer.publish_transition(&mut lease, pending.clone())?;
+            return Ok(RetrySelectionIntent { previous, pending });
+        }
         self.publish_transition(&mut lease, pending.clone())?;
         Ok(RetrySelectionIntent { previous, pending })
+    }
+
+    /// A separately loaded writer must cooperate with the live wrapper's gate.
+    /// Never overwrite a live owner's journal or act on a stale cached lease:
+    /// this returns a writer holding the gate, once the journal on disk equals
+    /// `lease`. `None` when `self` already owns the journal.
+    #[cfg(unix)]
+    fn current_loaded_writer(&self, lease: &DurableJobLease) -> anyhow::Result<Option<Self>> {
+        if self.recovery_ownership.is_some() {
+            return Ok(None);
+        }
+        let ownership = transfer_orchestration::recovery::recovery_owner::acquire_gate(&self.path)?;
+        anyhow::ensure!(
+            ownership.read(&lease.identity.local_wrapper_id)? == *lease,
+            "job journal changed since it was loaded; reload the same wrapper"
+        );
+        let mut writer = self.clone();
+        writer.recovery_ownership = Some(Arc::new(ownership));
+        Ok(Some(writer))
     }
 
     fn restore_after_unadmitted_retry(&self, intent: RetrySelectionIntent) -> anyhow::Result<()> {
@@ -2989,27 +3022,9 @@ impl DurableLeaseWriter {
     pub(crate) fn confirm_selection_cancelled(&self) -> anyhow::Result<bool> {
         let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         #[cfg(unix)]
-        let cancellation_writer = if self.recovery_ownership.is_none() {
-            // A separately loaded cancellation writer must cooperate with the
-            // live wrapper's gate. Never overwrite a live owner's journal or
-            // acknowledge cancellation from a stale cached lease.
-            let ownership =
-                match transfer_orchestration::recovery::recovery_owner::acquire_gate(&self.path) {
-                    Ok(ownership) => Arc::new(ownership),
-                    Err(error) if error.downcast_ref::<JobJournalBusy>().is_some() => {
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
-                };
-            anyhow::ensure!(
-                ownership.read(&lease.identity.local_wrapper_id)? == *lease,
-                "job journal changed before no-start cancellation; reload the same wrapper"
-            );
-            let mut writer = self.clone();
-            writer.recovery_ownership = Some(ownership);
-            Some(writer)
-        } else {
-            None
+        let cancellation_writer = match self.current_loaded_writer(&lease) {
+            Err(error) if error.downcast_ref::<JobJournalBusy>().is_some() => return Ok(false),
+            writer => writer?,
         };
         anyhow::ensure!(
             lease.identity.remote_build_id.is_none()
@@ -6637,8 +6652,9 @@ pub async fn run_exec(
                 warn!(%error, "Could not refresh capacity before cold disk admission");
             }
             let preferred = vec![worker.id.clone()];
+            let released_build = release_acknowledged.then_some(remote_build_id);
             if let Some(next_response) =
-                dispatch_retry_selection(&durable_lease, release_acknowledged, async || {
+                dispatch_retry_selection(&durable_lease, released_build, async || {
                     daemon_ipc::query_daemon_with_mode(
                         &config.general.socket_path,
                         &selection_project,
@@ -7399,7 +7415,7 @@ pub async fn run_exec(
             &source_topology,
             isolated_source,
             &durable_lease,
-            release_acknowledged,
+            release_acknowledged.then_some(remote_build_id),
             &reporter,
         )
         .await?;
@@ -9091,7 +9107,7 @@ mod source_cancellation_retirement_tests {
         let bytes = std::fs::read(&writer.path).unwrap();
         assert!(writer.acknowledge_terminal().is_err());
         assert!(writer.ensure_released_for_retry().is_err());
-        assert!(writer.begin_retry_selection(true).is_err());
+        assert!(writer.begin_retry_selection(Some(7)).is_err());
         assert!(writer.admit(8, &WorkerId::new("worker2")).is_err());
         assert_eq!(writer.snapshot(), before);
         assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);

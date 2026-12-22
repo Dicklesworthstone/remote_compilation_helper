@@ -8392,7 +8392,7 @@ mod tests {
             let before = std::fs::read(&writer.path).unwrap();
             if settled != Some(true) {
                 assert!(writer.ensure_released_for_retry().is_err());
-                assert!(writer.begin_retry_selection(true).is_err());
+                assert!(writer.begin_retry_selection(Some(41)).is_err());
                 assert!(writer.admit(42, &worker.id).is_err());
                 assert_eq!(std::fs::read(&writer.path).unwrap(), before);
             }
@@ -8460,7 +8460,7 @@ mod tests {
             assert!(load_recipe(&writer).is_err(), "{key}");
             assert!(writer.acknowledge_terminal().is_err(), "{key}");
             assert!(writer.ensure_released_for_retry().is_err(), "{key}");
-            assert!(writer.begin_retry_selection(true).is_err(), "{key}");
+            assert!(writer.begin_retry_selection(Some(41)).is_err(), "{key}");
             assert!(writer.admit(42, &worker.id).is_err(), "{key}");
             assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{key}");
         }
@@ -17961,7 +17961,7 @@ func TestValue(t *testing.T) {{
             ("retry permission", writer.ensure_released_for_retry()),
             (
                 "retry selection",
-                writer.begin_retry_selection(true).map(|_| ()),
+                writer.begin_retry_selection(Some(41)).map(|_| ()),
             ),
             (
                 "admission",

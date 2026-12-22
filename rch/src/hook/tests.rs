@@ -5300,7 +5300,7 @@ fn daemon_ownership_is_persisted_before_admission_and_survives_retries() {
     let bytes = std::fs::read(&writer.path).unwrap();
     assert!(writer.bind_daemon_socket(Path::new(&original)).is_err());
     assert_eq!(std::fs::read(&writer.path).unwrap(), bytes);
-    let intent = writer.begin_retry_selection(true).unwrap();
+    let intent = writer.begin_retry_selection(Some(42)).unwrap();
     assert_eq!(
         read_retry_lease(&writer).daemon_socket_path,
         admitted.daemon_socket_path
@@ -5398,7 +5398,7 @@ fn compiler_admission_reference_binds_one_durable_attempt_without_rounding() {
             .is_err()
     );
     writer.record_exit(0).unwrap();
-    let intent = writer.begin_retry_selection(true).unwrap();
+    let intent = writer.begin_retry_selection(Some(build)).unwrap();
     assert!(
         writer
             .admission_reference(&wrapper, build, &worker)
@@ -5526,8 +5526,8 @@ fn terminal_job_report_retains_only_the_current_attempts_refusal() {
             writer.record_attempt_exit(120, Some(refusal)).unwrap();
             writer.heartbeat("release_unconfirmed").unwrap();
             assert_eq!(read_retry_lease(&writer).phase, refusal.phase());
-            assert!(writer.begin_retry_selection(false).is_err());
-            let intent = writer.begin_retry_selection(true).unwrap();
+            assert!(writer.begin_retry_selection(None).is_err());
+            let intent = writer.begin_retry_selection(Some(41)).unwrap();
             let pending = read_retry_lease(&writer);
             assert_eq!(pending.exit_code, None);
             assert_eq!(ResourceRefusal::from_phase(&pending.phase), None);
@@ -5816,6 +5816,28 @@ fn retry_unassigned_response() -> SelectionResponse {
     }
 }
 
+fn retry_admission(build: u64) -> SelectionResponse {
+    SelectionResponse {
+        worker: Some(rch_common::SelectedWorker {
+            id: WorkerId::new("next-worker"),
+            host: "not-contacted.invalid".into(),
+            user: "test".into(),
+            identity_file: "/unused/key".into(),
+            remote_base: None,
+            slots_available: 4,
+            reserved_slots: Some(2),
+            selection_us: None,
+            speed_score: 90.0,
+            declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
+        }),
+        build_id: Some(build),
+        reason: SelectionReason::Success,
+        diagnostics: None,
+    }
+}
+
 fn assert_retry_pending(writer: &DurableLeaseWriter, previous: &DurableJobLease) {
     let disk = read_retry_lease(writer);
     assert_eq!(disk, writer.snapshot());
@@ -5902,7 +5924,7 @@ async fn retry_custody_survives_uncertain_selection_and_writer_loss() {
         let original = std::fs::read(&writer.path).unwrap();
         let wrapper = writer.wrapper_id();
         let path = writer.path.clone();
-        let error = dispatch_retry_selection(&writer, true, async || {
+        let error = dispatch_retry_selection(&writer, Some(41), async || {
             assert_retry_pending(&writer, &previous);
             let snapshots = retry_custody_snapshots(directory.path(), &wrapper);
             assert_eq!(snapshots.len(), 1, "custody must precede query dispatch");
@@ -5950,7 +5972,7 @@ async fn retry_custody_deduplicates_refusals_and_cannot_complete_a_new_attempt()
         let original = std::fs::read(&writer.path).unwrap();
         let wrapper = writer.wrapper_id();
         for _ in 0..3 {
-            dispatch_retry_selection(&writer, true, async || {
+            dispatch_retry_selection(&writer, Some(41), async || {
                 assert_retry_pending(&writer, &previous);
                 Ok(retry_unassigned_response())
             })
@@ -5962,7 +5984,7 @@ async fn retry_custody_deduplicates_refusals_and_cannot_complete_a_new_attempt()
             assert_eq!(snapshots.len(), 1, "identical evidence must be reused");
             assert_eq!(snapshots[0].1, original);
         }
-        writer.begin_retry_selection(true).unwrap();
+        writer.begin_retry_selection(Some(41)).unwrap();
         assert!(
             writer
                 .acknowledge_observed_completion(&previous, 137)
@@ -6061,7 +6083,7 @@ async fn retry_custody_preservation_failure_blocks_dispatch_and_readmission() {
         corrupt.sync_all().unwrap();
         let mut polled = false;
         assert!(
-            dispatch_retry_selection(&writer, true, async || {
+            dispatch_retry_selection(&writer, Some(41), async || {
                 polled = true;
                 Ok(retry_unassigned_response())
             })
@@ -6090,7 +6112,7 @@ async fn retry_selection_unconfirmed_retains_new_intent_and_never_exhausts() {
     let previous = writer.snapshot();
     let mut exhausted = false;
     let result: anyhow::Result<()> = async {
-        dispatch_retry_selection(&writer, true, async || {
+        dispatch_retry_selection(&writer, Some(41), async || {
             // This is the production dispatch boundary. Evidence is durable
             // before a request can create another reservation.
             assert_retry_pending(&writer, &previous);
@@ -6130,7 +6152,7 @@ async fn retry_selection_unconfirmed_retains_new_intent_and_never_exhausts() {
     assert!(writer.set_recovery(previous.recovery.unwrap()).is_err());
     assert_eq!(read_retry_lease(&writer), disk);
     assert!(
-        dispatch_retry_selection(&writer, true, async || {
+        dispatch_retry_selection(&writer, Some(41), async || {
             panic!("an uncertain selection cannot dispatch again");
         })
         .await
@@ -6145,7 +6167,7 @@ async fn retry_selection_definitive_refusal_restores_previous_settled_evidence()
         let writer = retry_selection_test_lease(directory.path().join("lease.json"));
         let previous = writer.snapshot();
         let bytes = std::fs::read(&writer.path).unwrap();
-        let response = dispatch_retry_selection(&writer, true, async || {
+        let response = dispatch_retry_selection(&writer, Some(41), async || {
             assert_retry_pending(&writer, &previous);
             if preconnect_error {
                 anyhow::bail!(std::io::Error::new(
@@ -6170,27 +6192,9 @@ async fn retry_selection_selected_response_stays_pending_until_new_admission() {
     let directory = tempfile::tempdir().unwrap();
     let writer = retry_selection_test_lease(directory.path().join("lease.json"));
     let previous = writer.snapshot();
-    let response = dispatch_retry_selection(&writer, true, async || {
+    let response = dispatch_retry_selection(&writer, Some(41), async || {
         assert_retry_pending(&writer, &previous);
-        Ok(SelectionResponse {
-            worker: Some(rch_common::SelectedWorker {
-                id: WorkerId::new("next-worker"),
-                host: "not-contacted.invalid".into(),
-                user: "test".into(),
-                identity_file: "/unused/key".into(),
-                remote_base: None,
-                slots_available: 4,
-                reserved_slots: Some(2),
-                selection_us: None,
-                speed_score: 90.0,
-                declared_os: None,
-                project_lane: 0,
-                disk_budget: None,
-            }),
-            build_id: Some(42),
-            reason: SelectionReason::Success,
-            diagnostics: None,
-        })
+        Ok(retry_admission(42))
     })
     .await
     .unwrap()
@@ -6218,7 +6222,7 @@ async fn retry_selection_cancelled_response_requires_explicit_terminal_receipt()
     let directory = tempfile::tempdir().unwrap();
     let writer = retry_selection_test_lease(directory.path().join("lease.json"));
     let previous = writer.snapshot();
-    let response = dispatch_retry_selection(&writer, true, async || {
+    let response = dispatch_retry_selection(&writer, Some(41), async || {
         assert_retry_pending(&writer, &previous);
         Ok(SelectionResponse {
             reason: SelectionReason::SelectionError("job_cancelled_before_start".into()),
@@ -6273,7 +6277,7 @@ async fn a_refused_retry_selection_keeps_the_previous_admission() {
     let directory = tempfile::tempdir().unwrap();
     let writer = retry_selection_test_lease(directory.path().join("lease.json"));
     let previous = writer.snapshot();
-    let response = dispatch_retry_selection(&writer, true, async || {
+    let response = dispatch_retry_selection(&writer, Some(41), async || {
         Ok(SelectionResponse {
             reason: SelectionReason::SelectionError("queue_timeout".into()),
             ..retry_unassigned_response()
@@ -6294,7 +6298,7 @@ fn retry_selection_old_observed_completion_cannot_acknowledge_new_admission() {
     // An older heartbeat retained this observation while waiting for the
     // daemon's cancellation/completion reply.
     let observed = writer.snapshot();
-    writer.begin_retry_selection(true).unwrap();
+    writer.begin_retry_selection(Some(41)).unwrap();
     let pending = std::fs::read(&writer.path).unwrap();
     assert!(
         writer
@@ -6384,7 +6388,8 @@ async fn retry_selection_requires_both_release_and_source_retirement_before_disp
         }
         let previous = writer.snapshot();
         let bytes = std::fs::read(&writer.path).unwrap();
-        let result = dispatch_retry_selection(&writer, release_acknowledged, async || {
+        let released = release_acknowledged.then_some(41);
+        let result = dispatch_retry_selection(&writer, released, async || {
             panic!("unreleased prior ownership must prevent query dispatch");
         })
         .await;
@@ -6408,7 +6413,7 @@ async fn retry_selection_failed_intent_publication_does_not_dispatch_or_change_m
         recovery_ownership: None,
         lease: writer.lease.clone(),
     };
-    let result = dispatch_retry_selection(&blocked, true, async || {
+    let result = dispatch_retry_selection(&blocked, Some(41), async || {
         panic!("failed durable intent must prevent network dispatch");
     })
     .await;
@@ -6421,7 +6426,7 @@ async fn retry_selection_failed_intent_publication_does_not_dispatch_or_change_m
 async fn retry_selection_late_refusal_cannot_restore_over_confirmed_cancellation() {
     let directory = tempfile::tempdir().unwrap();
     let writer = retry_selection_test_lease(directory.path().join("lease.json"));
-    let result = dispatch_retry_selection(&writer, true, async || {
+    let result = dispatch_retry_selection(&writer, Some(41), async || {
         writer.confirm_selection_cancelled().unwrap();
         Ok(retry_unassigned_response())
     })
@@ -6442,7 +6447,7 @@ async fn retry_selection_dropped_query_leaves_durable_pending_without_old_receip
     let previous = writer.snapshot();
     let result = tokio::time::timeout(
         Duration::from_millis(10),
-        dispatch_retry_selection(&writer, true, async || {
+        dispatch_retry_selection(&writer, Some(41), async || {
             assert_retry_pending(&writer, &previous);
             std::future::pending().await
         }),
@@ -6458,6 +6463,453 @@ async fn retry_selection_dropped_query_leaves_durable_pending_without_old_receip
             .is_err()
     );
     assert!(writer.acknowledge_terminal().is_err());
+}
+
+/// Every order in which two observers can each read a settled attempt and then
+/// act on what they read.
+#[cfg(unix)]
+const RETRY_SCHEDULES: [&str; 6] = ["AABB", "ABAB", "ABBA", "BAAB", "BABA", "BBAA"];
+
+/// Build 41 was refused for disk space before anything ran: no source was
+/// staged, no command started. The writer owns the journal, as a wrapper does.
+#[cfg(unix)]
+fn refused_before_launch(directory: &Path) -> DurableLeaseWriter {
+    let writer = DurableLeaseWriter::create_in(directory, "cargo test", true, false).unwrap();
+    writer.admit(41, &WorkerId::new("full-worker")).unwrap();
+    writer
+        .record_attempt_exit(120, Some(ResourceRefusal::Disk))
+        .unwrap();
+    writer
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_selection_grants_one_of_two_observers_sharing_a_writer() {
+    let _guard = test_guard!();
+    let directory = tempfile::tempdir().unwrap();
+    for schedule in RETRY_SCHEDULES {
+        let owner = refused_before_launch(&directory.path().join(schedule));
+        let observers = [owner.clone(), owner.clone()];
+        let mut seen = [None, None];
+        let mut launched = Vec::new();
+        let mut granted_by_the_read = 0;
+        for observer in schedule.bytes().map(|name| usize::from(name - b'A')) {
+            let writer = &observers[observer];
+            let Some(observed) = seen[observer].take() else {
+                seen[observer] = Some(writer.snapshot());
+                continue;
+            };
+            granted_by_the_read += usize::from(observed.identity.remote_build_id == Some(41));
+            // The daemon did release build 41, so both observers may say so.
+            let build = 42 + launched.len() as u64;
+            match dispatch_retry_selection(writer, Some(41), async || Ok(retry_admission(build)))
+                .await
+            {
+                Ok(response) => {
+                    let response = response.unwrap();
+                    let worker = response.worker.unwrap().id;
+                    writer.admit(response.build_id.unwrap(), &worker).unwrap();
+                    launched.push(observer);
+                }
+                Err(error) => assert!(
+                    format!("{error:#}").contains("released build 41 is not"),
+                    "{schedule}: {error:#}"
+                ),
+            }
+        }
+        let first = usize::from(schedule.rfind('B') < schedule.rfind('A'));
+        assert_eq!(launched, [first], "{schedule}");
+        assert_eq!(owner.snapshot().identity.remote_build_id, Some(42));
+        // Deciding from the earlier read alone grants both in four orders of
+        // six, so these schedules can show a double grant.
+        let sequential = matches!(schedule, "AABB" | "BBAA");
+        assert_eq!(granted_by_the_read, if sequential { 1 } else { 2 });
+    }
+}
+
+/// A retry needs all of its evidence: this build released, its source retired
+/// and its admission settled. Recording a fact twice, or in another order,
+/// changes nothing. A refusal asks no daemon and leaves the journal alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_selection_needs_every_fact_in_any_order() {
+    type Change = fn(&mut DurableJobLease);
+    /// Case, released build, source retired, change to the journal, granted.
+    type Case = (&'static str, Option<u64>, Option<bool>, Change, bool);
+    let _guard = test_guard!();
+    let directory = tempfile::tempdir().unwrap();
+    let unchanged: Change = |_| ();
+    // The complete evidence, then each fact missing on its own.
+    let cases: [Case; 10] = [
+        ("no source was staged", Some(41), None, unchanged, true),
+        ("source retired", Some(41), Some(true), unchanged, true),
+        ("source kept", Some(41), Some(false), unchanged, false),
+        ("not released", None, None, unchanged, false),
+        ("another build released", Some(40), None, unchanged, false),
+        (
+            "selection pending",
+            Some(41),
+            None,
+            |lease| lease.phase = "selection_pending".into(),
+            false,
+        ),
+        (
+            "selection unconfirmed",
+            Some(41),
+            None,
+            |lease| lease.phase = "selection_unconfirmed".into(),
+            false,
+        ),
+        (
+            "finished",
+            Some(41),
+            None,
+            |lease| lease.acknowledge_terminal(now_unix_ms()),
+            false,
+        ),
+        (
+            "no worker",
+            Some(41),
+            None,
+            |lease| lease.worker_id = None,
+            false,
+        ),
+        (
+            "no build",
+            Some(41),
+            None,
+            |lease| lease.identity.remote_build_id = None,
+            false,
+        ),
+    ];
+    for (case, released, retired, change, granted) in cases {
+        for source_first in [false, true] {
+            let writer =
+                DurableLeaseWriter::create_in(directory.path(), "cargo test", true, false).unwrap();
+            writer.admit(41, &WorkerId::new("full-worker")).unwrap();
+            for source in [source_first, !source_first, source_first] {
+                if !source {
+                    writer
+                        .record_attempt_exit(120, Some(ResourceRefusal::Disk))
+                        .unwrap();
+                } else if let Some(retired) = retired {
+                    writer
+                        .set_recovery(serde_json::json!({
+                            "retired": retired, "returned": 120, "build_id": 41,
+                            "worker": {"id": "full-worker"},
+                        }))
+                        .unwrap();
+                }
+            }
+            change(&mut writer.lease.lock().unwrap());
+            writer.persist().unwrap();
+            let before = std::fs::read(&writer.path).unwrap();
+            let mut asked = false;
+            let result = dispatch_retry_selection(&writer, released, async || {
+                asked = true;
+                Ok(retry_admission(42))
+            })
+            .await;
+            assert_eq!((result.is_ok(), asked), (granted, granted), "{case}");
+            let kept = std::fs::read(&writer.path).unwrap() == before;
+            assert_eq!(kept, !granted, "{case}");
+        }
+    }
+}
+
+/// A process that reads a journal and tries to retry it. Its stdin is a socket
+/// to the test, which orders each step and answers as the daemon.
+#[cfg(unix)]
+struct RetryObserver {
+    child: std::process::Child,
+    control: std::io::BufReader<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(unix)]
+impl RetryObserver {
+    const CHILD: &str = "RCH_TEST_RETRY_OBSERVER";
+
+    fn spawn(state: &Path) -> Self {
+        let (control, stdin) = std::os::unix::net::UnixStream::pair().unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hook::tests::retry_selection_grants_one_of_two_observing_processes",
+            ])
+            .env(Self::CHILD, "1")
+            .env("RCH_STATE_HOME", state)
+            .stdin(std::os::fd::OwnedFd::from(stdin))
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self {
+            child,
+            control: std::io::BufReader::new(control),
+        }
+    }
+
+    fn ask(&mut self, line: &str) -> String {
+        Self::say(&mut self.control, line);
+        Self::hear(&mut self.control)
+    }
+
+    /// Try the retry. Each selection request that reaches the daemon is
+    /// counted and gets `reply`.
+    fn act(&mut self, selections: &mut usize, reply: &str) -> String {
+        let answer = self.ask("act");
+        if answer != "select" {
+            return answer;
+        }
+        *selections += 1;
+        self.ask(reply)
+    }
+
+    fn say(control: &mut std::io::BufReader<std::os::unix::net::UnixStream>, line: &str) {
+        std::io::Write::write_all(control.get_mut(), format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn hear(control: &mut std::io::BufReader<std::os::unix::net::UnixStream>) -> String {
+        let mut line = String::new();
+        std::io::BufRead::read_line(control, &mut line).unwrap();
+        line.trim_end().to_string()
+    }
+
+    /// The observer's side, until the test hangs up.
+    async fn serve() {
+        let stdin = std::os::fd::AsFd::as_fd(&std::io::stdin())
+            .try_clone_to_owned()
+            .unwrap();
+        let mut control = std::io::BufReader::new(std::os::unix::net::UnixStream::from(stdin));
+        let state = PathBuf::from(std::env::var_os("RCH_STATE_HOME").unwrap());
+        let mut writer = None;
+        loop {
+            let line = Self::hear(&mut control);
+            let (command, wrapper) = line.split_once(' ').unwrap_or((&line, ""));
+            let answer = match command {
+                "" => return,
+                "create" => {
+                    let created = refused_before_launch(&default_job_lease_directory());
+                    writer.insert(created).wrapper_id()
+                }
+                // What `rch jobs` commands do: read the journal without its lock.
+                "load" => Self::observed(writer.insert(DurableLeaseWriter::load(wrapper).unwrap())),
+                // What recovery does: take the lock, then read.
+                "claim" => {
+                    let loaded = DurableLeaseWriter::load(wrapper).unwrap();
+                    match transfer_orchestration::recovery::recovery_owner::claim_journal(&loaded)
+                        .await
+                    {
+                        Ok(claimed) => Self::observed(writer.insert(claimed)),
+                        Err(error) => format!("refused: {error:#}"),
+                    }
+                }
+                "act" => match writer.as_ref() {
+                    Some(writer) => Self::retry(writer, &mut control, &state).await,
+                    None => "no writer".into(),
+                },
+                "close" => {
+                    writer = None;
+                    "closed".into()
+                }
+                other => panic!("unknown step {other}"),
+            };
+            Self::say(&mut control, &answer);
+        }
+    }
+
+    fn observed(writer: &mut DurableLeaseWriter) -> String {
+        let lease = writer.snapshot();
+        format!("{:?} {}", lease.identity.remote_build_id, lease.phase)
+    }
+
+    async fn retry(
+        writer: &DurableLeaseWriter,
+        control: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+        state: &Path,
+    ) -> String {
+        let response = dispatch_retry_selection(writer, Some(41), async || {
+            Self::say(control, "select");
+            match Self::hear(control).as_str() {
+                "unassigned" => Ok(retry_unassigned_response()),
+                "cancelled" => Ok(SelectionResponse {
+                    reason: SelectionReason::SelectionError("job_cancelled_before_start".into()),
+                    ..retry_unassigned_response()
+                }),
+                "lost" => Err(anyhow::anyhow!("reply lost after admission")
+                    .context(daemon_ipc::SelectionOutcomeUnconfirmed)),
+                build => Ok(retry_admission(build.parse().unwrap())),
+            }
+        })
+        .await;
+        let response = match response {
+            Ok(response) => response.unwrap(),
+            Err(error) => return format!("refused: {error:#}").replace('\n', " "),
+        };
+        if selection_cancelled_before_start(&response) {
+            assert!(writer.confirm_selection_cancelled().unwrap());
+            return "cancelled".into();
+        }
+        let Some(worker) = response.worker else {
+            return "unassigned".into();
+        };
+        let build = response.build_id.unwrap();
+        writer.admit(build, &worker.id).unwrap();
+        // Stands in for the worker's command, and is counted apart from every
+        // reply: one line per start.
+        let mut launches = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state.join(writer.wrapper_id()))
+            .unwrap();
+        std::io::Write::write_all(&mut launches, format!("{build}\n").as_bytes()).unwrap();
+        format!("launched {build}")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RetryObserver {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The same six orders with observers in separate processes, which share only
+/// the journal file and its lock.
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_selection_grants_one_of_two_observing_processes() {
+    const REFUSED: &str = "Some(41) disk_admission_refused";
+    if std::env::var_os(RetryObserver::CHILD).is_some() {
+        return RetryObserver::serve().await;
+    }
+    let _guard = test_guard!();
+    let state = tempfile::tempdir().unwrap();
+    let launches =
+        |wrapper: &str| std::fs::read_to_string(state.path().join(wrapper)).unwrap_or_default();
+    // Jobs whose wrapper is gone: the journals stay, their locks do not.
+    let mut abandoned = {
+        let mut wrapper_process = RetryObserver::spawn(state.path());
+        [(); 16].map(|()| wrapper_process.ask("create"))
+    }
+    .into_iter();
+    let mut abandoned = || abandoned.next().unwrap();
+    let mut observers = [(); 2].map(|()| RetryObserver::spawn(state.path()));
+
+    // Observers that only read the journal, so all six orders can happen.
+    for schedule in RETRY_SCHEDULES {
+        let wrapper = abandoned();
+        let (mut selections, mut seen, mut answers) = (0, [false; 2], Vec::new());
+        for observer in schedule.bytes().map(|name| usize::from(name - b'A')) {
+            if std::mem::replace(&mut seen[observer], true) {
+                let build = (42 + selections).to_string();
+                answers.push(observers[observer].act(&mut selections, &build));
+            } else {
+                let expected = if answers.is_empty() {
+                    REFUSED
+                } else {
+                    "Some(42) sync_up"
+                };
+                let observed = observers[observer].ask(&format!("load {wrapper}"));
+                assert_eq!(observed, expected, "{schedule}");
+            }
+        }
+        let refusal = if matches!(schedule, "AABB" | "BBAA") {
+            "released build 41 is not"
+        } else {
+            "job journal changed since it was loaded"
+        };
+        assert_eq!(answers[0], "launched 42", "{schedule}");
+        assert!(answers[1].contains(refusal), "{schedule}: {}", answers[1]);
+        let counted = (selections, launches(&wrapper));
+        assert_eq!(counted, (1, "42\n".into()), "{schedule}");
+    }
+
+    // Observers that take the lock first. Whoever opens second is refused
+    // there while the first holds it, so four of the orders cannot happen.
+    for schedule in RETRY_SCHEDULES {
+        let wrapper = abandoned();
+        let claim = format!("claim {wrapper}");
+        let mut selections = 0;
+        let first = usize::from(schedule.starts_with('B'));
+        let interleaved = !matches!(schedule, "AABB" | "BBAA");
+        assert_eq!(observers[first].ask(&claim), REFUSED, "{schedule}");
+        observers[1 - first].ask("close");
+        if interleaved {
+            let excluded = observers[1 - first].ask(&claim);
+            assert!(excluded.contains("held by another handle"), "{excluded}");
+            assert_eq!(observers[1 - first].ask("act"), "no writer");
+        }
+        assert_eq!(observers[first].act(&mut selections, "42"), "launched 42");
+        observers[first].ask("close");
+        // The lock is free again, but the retry is spent.
+        assert_eq!(observers[1 - first].ask(&claim), "Some(42) sync_up");
+        let second = observers[1 - first].act(&mut selections, "43");
+        assert!(second.contains("released build 41 is not"), "{second}");
+        observers[1 - first].ask("close");
+        let counted = (selections, launches(&wrapper));
+        assert_eq!(counted, (1, "42\n".into()), "{schedule}");
+    }
+
+    let [a, b] = &mut observers;
+    // An answer without a worker gives the retry back, once.
+    let wrapper = abandoned();
+    let load = format!("load {wrapper}");
+    let mut selections = 0;
+    assert_eq!(a.ask(&load), REFUSED);
+    assert_eq!(a.act(&mut selections, "unassigned"), "unassigned");
+    assert_eq!(b.ask(&load), REFUSED);
+    assert_eq!(b.act(&mut selections, "42"), "launched 42");
+    assert!(a.act(&mut selections, "43").starts_with("refused"));
+    assert_eq!((selections, &*launches(&wrapper)), (2, "42\n"));
+
+    // A lost answer may have admitted a build, and a confirmed cancellation
+    // ends the job. Neither leaves a retry, to an old reader or a new one.
+    for (reply, answer) in [("lost", "refused"), ("cancelled", "cancelled")] {
+        let wrapper = abandoned();
+        let load = format!("load {wrapper}");
+        let mut selections = 0;
+        assert_eq!(a.ask(&load), REFUSED);
+        assert_eq!(b.ask(&load), REFUSED);
+        assert!(a.act(&mut selections, reply).starts_with(answer), "{reply}");
+        let old_reader = b.act(&mut selections, "42");
+        assert!(old_reader.starts_with("refused"), "{reply}: {old_reader}");
+        assert!(b.ask(&load).starts_with("None "), "{reply}");
+        let new_reader = b.act(&mut selections, "42");
+        assert!(new_reader.starts_with("refused"), "{reply}: {new_reader}");
+        assert_eq!((selections, &*launches(&wrapper)), (1, ""), "{reply}");
+    }
+
+    // While the wrapper lives it holds the lock. An observer attached to its
+    // job cannot retry for it; the wrapper still can.
+    let mut wrapper_process = RetryObserver::spawn(state.path());
+    let wrapper = wrapper_process.ask("create");
+    let mut selections = 0;
+    assert_eq!(b.ask(&format!("load {wrapper}")), REFUSED);
+    let attached = b.act(&mut selections, "42");
+    assert!(attached.contains("held by another handle"), "{attached}");
+    assert_eq!(wrapper_process.act(&mut selections, "42"), "launched 42");
+    assert_eq!((selections, &*launches(&wrapper)), (1, "42\n"));
+
+    // An owner lost before it asked leaves the retry to the next owner. One
+    // lost while it waited for the answer does not.
+    let wrapper = abandoned();
+    let claim = format!("claim {wrapper}");
+    let mut selections = 0;
+    let mut lost = RetryObserver::spawn(state.path());
+    assert_eq!(lost.ask(&claim), REFUSED);
+    drop(lost);
+    assert_eq!(a.ask(&claim), REFUSED);
+    assert_eq!(a.ask("act"), "select");
+    selections += 1;
+    drop(observers);
+    let mut next = RetryObserver::spawn(state.path());
+    assert!(next.ask(&claim).starts_with("None selection_pending"));
+    assert!(next.act(&mut selections, "42").starts_with("refused"));
+    assert_eq!((selections, &*launches(&wrapper)), (1, ""));
 }
 
 #[cfg(unix)]
@@ -6572,7 +7024,7 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
             &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
             false,
             &writer,
-            true,
+            writer.snapshot().identity.remote_build_id,
             &HookReporter::new(OutputVisibility::None),
         )
         .await
@@ -6756,7 +7208,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
                 &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
                 false,
                 &writer,
-                true,
+                writer.snapshot().identity.remote_build_id,
                 &HookReporter::new(OutputVisibility::None),
             )
             .await
@@ -6805,7 +7257,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
                 &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
                 false,
                 &writer,
-                true,
+                writer.snapshot().identity.remote_build_id,
                 &HookReporter::new(OutputVisibility::None),
             )
             .await
@@ -6846,7 +7298,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
                 &mut budget, &fault, socket.to_str().unwrap(), "project", 1, 0,
                 "true", None, RequiredRuntime::None, CommandPriority::Normal,
                 &[], &[], true, &[],
-                &topology, false, &writer, true, &reporter,
+                &topology, false, &writer, Some(41), &reporter,
             ) => result.unwrap(),
             _ = listener.accept() => panic!("exhausted or single-shot retry contacted the daemon"),
         };
@@ -8913,7 +9365,7 @@ async fn namespace_preflight_failure_retries_only_after_confirmed_release() {
         let bytes = std::fs::read(&writer.path).unwrap();
 
         assert!(
-            dispatch_retry_selection(&writer, false, async || {
+            dispatch_retry_selection(&writer, None, async || {
                 panic!("an unconfirmed daemon release must prevent reselection")
             })
             .await
@@ -8948,7 +9400,7 @@ async fn namespace_preflight_failure_retries_only_after_confirmed_release() {
         assert_eq!(previous.exit_code, Some(EXIT_BUILD_ERROR));
         assert_eq!(read_retry_lease(&writer), previous);
 
-        let response = dispatch_retry_selection(&writer, true, async || {
+        let response = dispatch_retry_selection(&writer, Some(41), async || {
             assert_retry_pending(&writer, &previous);
             if next_admitted {
                 Ok(SelectionResponse {
@@ -9018,7 +9470,7 @@ fn namespace_preflight_failure_cannot_replace_other_admission_or_source_evidence
         let wrapper = writer.wrapper_id();
         match case {
             "pending" => {
-                writer.begin_retry_selection(true).unwrap();
+                writer.begin_retry_selection(Some(41)).unwrap();
             }
             "source" => writer
                 .set_recovery(serde_json::json!({"retired": false}))
@@ -9437,7 +9889,7 @@ async fn namespace_preflight_release_ack_can_report_prior_terminal_cancellation(
         rch_common::job_identity::JobLifecycleState::Finished
     );
     assert!(
-        dispatch_retry_selection(&writer, true, async || {
+        dispatch_retry_selection(&writer, Some(41), async || {
             panic!("confirmed cancellation must not select another worker")
         })
         .await
@@ -10638,7 +11090,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
             false,
             &writer,
-            true,
+            writer.snapshot().identity.remote_build_id,
             &HookReporter::new(OutputVisibility::None),
         )
         .await
@@ -10675,7 +11127,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             &rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default()),
             false,
             &writer,
-            true,
+            writer.snapshot().identity.remote_build_id,
             &HookReporter::new(OutputVisibility::None),
         )
         .await
@@ -10954,7 +11406,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             &topology,
             false,
             &writer,
-            true,
+            Some(41),
             &reporter,
         );
         let (selection, ()) = timeout(Duration::from_secs(5), async {
