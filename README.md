@@ -85,7 +85,7 @@ RCH currently recognizes and can offload:
 
 | Ecosystem | Intercepted Commands |
 |---|---|
-| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo nextest run`, `cargo bench`, `rustc` |
+| Rust | `cargo build`, `cargo check`, `cargo clippy`, `cargo doc`, `cargo test`, `cargo run`, `cargo nextest run`, `cargo bench`, `cargo zigbuild`, `rustc` |
 | Bun/TypeScript | `bun test`, `bun typecheck` |
 | TypeScript | `tsc --noEmit`, `npx tsc --noEmit` |
 | Go | `go build`, `go build -o <file>`, ordinary `go test`, `go test -c`, `go test -c -o <file>`, `go test -coverprofile <file>`, `go vet` |
@@ -198,7 +198,9 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
 - Bun runners/dev: `bun run`, `bun build`, `bun dev`, `bun x` / `bunx`
 - Nix interactive/mutating: bare `nix develop` / `nix shell`, `nix run`, `nix repl`,
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
-- Watch/background/piped/redirected commands where deterministic offload is unsafe
+- Watch modes, and pipelines, redirects or background jobs that offloading could change.
+  Simple forms such as `cargo build > log.txt`, `cargo build | tee log.txt` and
+  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine.
 
 ### How RCH reads a shell command
 
@@ -3152,7 +3154,9 @@ precedence.
 enabled = true
 force_local = false
 force_remote = false
-socket_path = "~/.cache/rch/rch.sock"
+# Leave this unset: rch and rchd then find each other in $XDG_RUNTIME_DIR, or
+# in the user cache directory without one.
+# socket_path = "~/.cache/rch/rch.sock"
 log_level = "info"
 
 [compilation]
@@ -3198,12 +3202,14 @@ remote_base = "/data/tmp/rch"
 # the keepalive and idle settings match; such a build does not survive a daemon
 # restart without recovery.
 # ssh_control_persist_secs = 60
-adaptive_compression = true
+# Choose the zstd level by upload size instead of compression_level. Off by default.
+# adaptive_compression = true
 # The extra BLAKE3 pass requires a manifest from the producing job.
 # RCH rejects true until workers supply one. The reserved verify_max_size_bytes
 # setting has no effect on rsync checks or recovery publication checks.
 verify_artifacts = false
-max_transfer_mb = 2048
+# Run locally when the estimated upload is larger. No limit by default.
+# max_transfer_mb = 2048
 # Optional worker-private directories, relative to the Cargo target root.
 # cargo_retrieval_exclude_dirs = ["debug/.wrapper-shims", "debug/.kache-build-script-shims"]
 

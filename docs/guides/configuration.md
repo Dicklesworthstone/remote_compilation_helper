@@ -659,6 +659,16 @@ These are read by the hook configuration loader:
 - `RCH_SYNC_TIMEOUT_MS` (per-attempt source-upload timeout; `1000..=3600000`)
 - `RCH_CANONICAL_PROJECT_ROOT`
 - `RCH_ALIAS_PROJECT_ROOT`
+- `RCH_TEST_SLOTS`, `RCH_CHECK_SLOTS` (`[compilation] test_slots`, `check_slots`)
+- `RCH_EXTERNAL_TIMEOUT_ENABLED` (`[compilation] external_timeout_enabled`)
+- `RCH_ENV_ALLOWLIST` (`[environment] allowlist`, comma-separated; replaces the configured list)
+- `RCH_HOOK_STARTS_DAEMON`, `RCH_DAEMON_INSTALLS_HOOKS` (the `[self_healing]` keys of the same name;
+  `0` or `false` switches one off, `RCH_NO_SELF_HEALING=1` both)
+- `RCH_ALLOW_FOREIGN_ARTIFACTS` (`1` keeps programs built for another platform instead of failing with
+  `RCH-E327`)
+- `RCH_STALE_TARGET_REAP_HOURS` (idle hours before an abandoned per-job target folder on a worker may be
+  removed; default `12`, at least `1`; also read by `rchd`)
+- `RCH_NO_UPDATE_CHECK` (set to anything: no background check for a new version)
 
 `rch config export` emits the loader-consumed names above so exported shell or
 `.env` output can be sourced directly. Use `rch config show --sources` to verify
@@ -672,6 +682,8 @@ which layer supplied each value.
 - `RCH_TRANSFER_ZSTD_LEVEL` (legacy alias for `RCH_COMPRESSION_LEVEL`, lowest precedence)
 - `RCH_WORKER` (preferred worker override)
 - `RCH_WORKERS` (comma-separated preferred worker override list)
+- `RCH_FLEET_WAIT_SECS` (seconds a fleet command waits for another one to finish; default `0`, fail at
+  once)
 
 SSH identities are per worker (`identity_file` in `workers.toml`); there is no
 global `RCH_SSH_KEY` override.
