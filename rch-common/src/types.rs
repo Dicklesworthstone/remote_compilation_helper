@@ -901,6 +901,12 @@ pub struct BuildDiskBudget {
 impl BuildDiskBudget {
     pub const GIB: u64 = 1 << 30;
 
+    /// Start of the `detail` in a worker's `monitor_unavailable` refusal when its
+    /// disk check, or the wait for the reservation ledger, ran out of time. The
+    /// client matches this text, and workers already in use send it, so keep it.
+    pub const PROBE_DEADLINE: &str = "disk probe or scan deadline reached";
+    pub const LEDGER_LOCK_DEADLINE: &str = "worker reservation lock deadline";
+
     /// Apply the operator limit last, including to a conditional cold retry.
     /// Once the same allowance funds both cases, the pool scan is unnecessary.
     #[must_use]

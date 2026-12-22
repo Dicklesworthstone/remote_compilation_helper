@@ -1481,6 +1481,23 @@ impl RemoteBuildDiskBudgetExceeded {
         !self.started && self.growth_bytes == 0 && self.reason == "admission"
     }
 
+    /// Whether the worker ran out of time while checking its disk before launch.
+    /// That says nothing about this build or about other workers. Any other
+    /// `monitor_unavailable` names a fault.
+    pub(crate) fn is_prelaunch_probe_timeout(&self) -> bool {
+        use rch_common::BuildDiskBudget;
+        !self.started
+            && self.growth_bytes == 0
+            && self.reason == "monitor_unavailable"
+            // Not equality: a note about a growth cap may follow.
+            && [
+                BuildDiskBudget::PROBE_DEADLINE,
+                BuildDiskBudget::LEDGER_LOCK_DEADLINE,
+            ]
+            .iter()
+            .any(|deadline| self.detail.starts_with(deadline))
+    }
+
     /// Whether this failure is the synthetic `with_disk_receipt_replay`
     /// fallback emitted when the supervisor died before publishing a receipt
     /// (such as when the guardian killed the group after a cancellation signal).
