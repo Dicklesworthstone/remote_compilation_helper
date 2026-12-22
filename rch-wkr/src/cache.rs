@@ -31,7 +31,8 @@ mod discovery {
     use std::ffi::{OsStr, OsString};
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt as _;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
     pub(super) const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -107,15 +108,172 @@ mod discovery {
         }
     }
 
+    /// Listing a directory that is not in memory costs a read or two, and one
+    /// reader waits for each: that took 7 of a sweep's 10 minutes on a busy
+    /// worker. Its disk serves several reads at once. Eight finds listed 7 to
+    /// 11 times as many directories per second as one on such a worker.
+    const READERS: usize = 8;
+    const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+
     struct Walk<'a> {
         roots: HashMap<&'a OsStr, (u64, u64)>,
         patterns: Vec<(&'a [u8], &'a [u8])>,
+        queue: Mutex<Queue<'a>>,
+        changed: Condvar,
+    }
+
+    /// Roots not started yet, and subtrees one reader left to the others. It
+    /// holds an open directory per subtree, so it never grows past `READERS`.
+    #[derive(Default)]
+    struct Queue<'a> {
+        roots: Vec<&'a Path>,
+        subtrees: Vec<(PathBuf, Dir, usize)>,
+        reading: usize,
+        failed: Option<anyhow::Error>,
+    }
+
+    enum Work<'a> {
+        Root(&'a Path),
+        Subtree(PathBuf, Dir, usize),
+    }
+
+    #[derive(Default)]
+    struct Found {
         candidates: Vec<u8>,
         directories: usize,
     }
 
-    impl Walk<'_> {
-        fn candidate(&mut self, path: &Path) -> Result<bool> {
+    /// Held while a reader works. Its end wakes the others, also after a
+    /// panic, or they would wait for this reader forever.
+    struct Reading<'w, 'a>(&'w Walk<'a>);
+
+    impl Drop for Reading<'_, '_> {
+        fn drop(&mut self) {
+            let mut queue = self.0.queue();
+            queue.reading -= 1;
+            if std::thread::panicking() {
+                queue
+                    .failed
+                    .get_or_insert_with(|| anyhow::anyhow!("discovery reader panicked"));
+            }
+            drop(queue);
+            self.0.changed.notify_all();
+        }
+    }
+
+    impl<'a> Walk<'a> {
+        fn queue(&self) -> MutexGuard<'_, Queue<'a>> {
+            self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Read with up to `READERS` threads. One failure ends the walk.
+        fn run(&self) -> Result<Found> {
+            let mut found = std::thread::scope(|scope| {
+                let others: Vec<_> = (1..READERS)
+                    .map_while(|_| {
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || self.read())
+                            .ok()
+                    })
+                    .collect();
+                let mut all = vec![Ok(self.read())];
+                all.extend(others.into_iter().map(std::thread::ScopedJoinHandle::join));
+                all
+            })
+            .into_iter()
+            .collect::<std::thread::Result<Vec<Found>>>()
+            .map_err(|_| anyhow::anyhow!("discovery reader panicked"))?;
+            if let Some(error) = self.queue().failed.take() {
+                return Err(error);
+            }
+            let mut all = found.pop().unwrap_or_default();
+            for part in found {
+                all.candidates.extend(part.candidates);
+                all.directories += part.directories;
+            }
+            ensure!(
+                all.candidates.len() < MAX_OUTPUT_BYTES,
+                "discovery output too large"
+            );
+            Ok(all)
+        }
+
+        fn read(&self) -> Found {
+            let mut found = Found::default();
+            while let Some(work) = self.next() {
+                let _reading = Reading(self);
+                let result = match work {
+                    Work::Root(path) => self.visit_root(path, &mut found),
+                    Work::Subtree(path, dir, depth) => self
+                        .visit(&path, dir, depth, &mut found)
+                        .with_context(|| format!("walking {}", path.display())),
+                };
+                if let Err(error) = result {
+                    self.queue().failed.get_or_insert(error);
+                }
+            }
+            found
+        }
+
+        /// `None` once nothing is left and no reader can add anything.
+        fn next(&self) -> Option<Work<'a>> {
+            let mut queue = self.queue();
+            loop {
+                if queue.failed.is_some() {
+                    return None;
+                }
+                let work = match queue.subtrees.pop() {
+                    Some((path, dir, depth)) => Some(Work::Subtree(path, dir, depth)),
+                    None => queue.roots.pop().map(Work::Root),
+                };
+                if work.is_some() {
+                    queue.reading += 1;
+                    return work;
+                }
+                if queue.reading == 0 {
+                    return None;
+                }
+                queue = self
+                    .changed
+                    .wait(queue)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+
+        fn visit_root(&self, path: &Path, found: &mut Found) -> Result<()> {
+            let Some(&identity) = self.roots.get(path.as_os_str()) else {
+                return Ok(());
+            };
+            let Some(fd) = unless_gone(path, reopen(path, identity))? else {
+                return Ok(());
+            };
+            if self.candidate(path, found)? {
+                return Ok(());
+            }
+            self.visit(path, Dir::new(fd)?, super::inventory::BASE_DEPTH, found)
+                .with_context(|| format!("walking {}", path.display()))
+        }
+
+        /// Leave a subtree to another reader, or give it back if they all
+        /// have enough to do.
+        fn leave(
+            &self,
+            path: PathBuf,
+            dir: Dir,
+            depth: usize,
+        ) -> Result<Option<(PathBuf, Dir, usize)>> {
+            let mut queue = self.queue();
+            ensure!(queue.failed.is_none(), "another discovery reader failed");
+            if queue.subtrees.len() >= READERS {
+                return Ok(Some((path, dir, depth)));
+            }
+            queue.subtrees.push((path, dir, depth));
+            drop(queue);
+            self.changed.notify_one();
+            Ok(None)
+        }
+
+        fn candidate(&self, path: &Path, found: &mut Found) -> Result<bool> {
             // Explicit discovery roots can start inside a retained output.
             if path
                 .to_str()
@@ -132,16 +290,22 @@ mod discovery {
                 "invalid discovery path"
             );
             ensure!(
-                self.candidates.len() + bytes.len() < 8 * 1024 * 1024,
+                found.candidates.len() + bytes.len() < MAX_OUTPUT_BYTES,
                 "discovery output too large"
             );
-            self.candidates.extend_from_slice(bytes);
-            self.candidates.push(b'\n');
+            found.candidates.extend_from_slice(bytes);
+            found.candidates.push(b'\n');
             Ok(true)
         }
 
-        fn visit(&mut self, parent: &Path, mut dir: Dir, depth: usize) -> Result<()> {
-            self.directories += 1;
+        fn visit(
+            &self,
+            parent: &Path,
+            mut dir: Dir,
+            depth: usize,
+            found: &mut Found,
+        ) -> Result<()> {
+            found.directories += 1;
             while let Some(entry) = dir.next() {
                 let entry = entry?;
                 let name = entry.file_name();
@@ -161,12 +325,16 @@ mod discovery {
                     continue;
                 }
                 let path = parent.join(OsStr::from_bytes(name.to_bytes()));
-                if self.roots.contains_key(path.as_os_str()) || self.candidate(&path)? || depth == 1
+                if self.roots.contains_key(path.as_os_str())
+                    || self.candidate(&path, found)?
+                    || depth == 1
                 {
                     continue;
                 }
-                if let Some(child) = open_child(&dir, name)? {
-                    self.visit(&path, child, depth - 1)?;
+                if let Some(child) = open_child(&dir, name)?
+                    && let Some((path, child, depth)) = self.leave(path, child, depth - 1)?
+                {
+                    self.visit(&path, child, depth, found)?;
                 }
             }
             Ok(())
@@ -200,8 +368,8 @@ mod discovery {
         let mut walk = Walk {
             roots: HashMap::with_capacity(count),
             patterns: globs.iter().map(pattern).collect::<Result<_>>()?,
-            candidates: Vec::new(),
-            directories: 0,
+            queue: Mutex::default(),
+            changed: Condvar::new(),
         };
         let mut requested = HashSet::with_capacity(count);
         for record in records.split('\n') {
@@ -213,33 +381,27 @@ mod discovery {
             }
         }
         ensure!(requested.len() == count, "incomplete discovery roots");
-        for path in records.split('\n').map(Path::new) {
-            let Some(&identity) = walk.roots.get(path.as_os_str()) else {
-                continue;
-            };
-            let Some(fd) = unless_gone(path, reopen(path, identity))? else {
-                continue;
-            };
-            if !walk.candidate(path)? {
-                walk.visit(path, Dir::new(fd)?, super::inventory::BASE_DEPTH)
-                    .with_context(|| format!("walking {}", path.display()))?;
-            }
-        }
-        report(&walk, output)?;
-        Ok(walk.directories)
+        walk.queue().roots = records.split('\n').map(Path::new).collect();
+        let found = walk.run()?;
+        report(&walk.roots, &found.candidates, output)?;
+        Ok(found.directories)
     }
 
     /// Check every walked root once more, then write the candidates. Those of
     /// a root that has gone since are left out.
-    fn report(walk: &Walk<'_>, output: &mut impl Write) -> Result<()> {
+    fn report(
+        roots: &HashMap<&OsStr, (u64, u64)>,
+        candidates: &[u8],
+        output: &mut impl Write,
+    ) -> Result<()> {
         let mut gone = Vec::new();
-        for (path, identity) in &walk.roots {
+        for (path, identity) in roots {
             let path = Path::new(path);
             if unless_gone(path, reopen(path, *identity))?.is_none() {
                 gone.push(path);
             }
         }
-        for line in walk.candidates.split_inclusive(|byte| *byte == b'\n') {
+        for line in candidates.split_inclusive(|byte| *byte == b'\n') {
             let path = Path::new(OsStr::from_bytes(line.strip_suffix(b"\n").unwrap_or(line)));
             if !gone.iter().any(|root| path.starts_with(root)) {
                 output.write_all(line)?;
@@ -400,6 +562,44 @@ mod discovery {
         }
 
         #[test]
+        fn one_failed_reader_ends_the_walk_for_all() {
+            let base = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            for index in 0..64 {
+                fs::create_dir_all(base.join(format!("dir-{index}/a/b"))).unwrap();
+            }
+            // Not a path the line protocol can carry.
+            fs::create_dir(base.join("dir-7/a/.rch-target-w-job-\n")).unwrap();
+            let args = ["1", ".rch-target-*-job-*"].map(OsString::from);
+            let input = format!("{}\n", base.display());
+            let mut output = Vec::new();
+            let error = run(&args, input.as_bytes(), &mut output).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("invalid discovery path"), "{error}");
+            assert!(output.is_empty());
+
+            // A reader that panics while another one waits for its work.
+            let walk = Walk {
+                roots: HashMap::new(),
+                patterns: Vec::new(),
+                queue: Mutex::default(),
+                changed: Condvar::new(),
+            };
+            walk.queue().reading = 1;
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| walk.next().is_none());
+                let panicked = scope
+                    .spawn(|| {
+                        let _reading = Reading(&walk);
+                        panic!("planned");
+                    })
+                    .join();
+                assert!(panicked.is_err());
+                assert!(waiting.join().unwrap());
+            });
+            assert!(walk.queue().failed.is_some());
+        }
+
+        #[test]
         fn a_root_that_vanished_is_left_out_and_a_replaced_one_ends_the_walk() {
             let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
             let kept = fixture.join("kept ");
@@ -412,16 +612,12 @@ mod discovery {
             let input = format!("{}\n{}\n", vanished.display(), kept.display());
             let (_, kept_identity) = open_root(&kept).unwrap();
             let (_, identity) = open_root(&vanished).unwrap();
-            let walk = Walk {
-                roots: HashMap::from([
-                    (kept.as_os_str(), kept_identity),
-                    (vanished.as_os_str(), identity),
-                ]),
-                patterns: Vec::new(),
-                candidates: format!("{}\n{expected}", vanished.join(".rch-target").display())
-                    .into_bytes(),
-                directories: 0,
-            };
+            let roots = HashMap::from([
+                (kept.as_os_str(), kept_identity),
+                (vanished.as_os_str(), identity),
+            ]);
+            let candidates = format!("{}\n{expected}", vanished.join(".rch-target").display());
+            let report = |output: &mut Vec<u8>| report(&roots, candidates.as_bytes(), output);
 
             // Gone before the walk, and gone between the walk and its report.
             fs::rename(&vanished, fixture.join("moved")).unwrap();
@@ -429,18 +625,18 @@ mod discovery {
             run(&args, input.as_bytes(), &mut output).unwrap();
             assert_eq!(output, expected.as_bytes());
             output.clear();
-            report(&walk, &mut output).unwrap();
+            report(&mut output).unwrap();
             assert_eq!(output, expected.as_bytes());
 
             // Another directory, then a link, at the same path.
             fs::create_dir(&vanished).unwrap();
             output.clear();
-            let error = format!("{:#}", report(&walk, &mut output).unwrap_err());
+            let error = format!("{:#}", report(&mut output).unwrap_err());
             assert!(error.contains(vanished.to_str().unwrap()), "{error}");
             assert!(error.contains("discovery root changed"), "{error}");
             fs::rename(&vanished, fixture.join("replacement")).unwrap();
             symlink(&kept, &vanished).unwrap();
-            assert!(report(&walk, &mut output).is_err());
+            assert!(report(&mut output).is_err());
             assert!(run(&args, input.as_bytes(), &mut output).is_err());
             assert!(output.is_empty());
         }
