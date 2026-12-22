@@ -188,50 +188,10 @@ export const exits = {
 
 /* ---------- The engine's `hook` export models the shared Unix hook policy with the default config ---------- */
 // The classifier and wire types are compiled unchanged. The browser has no filesystem or operator
-// configuration. Review the policy, fast path and both frontends when updating its default response.
-const HOOK_PATH_DIGEST = "b72b70762bc35195";
+// configuration, so site/engine/src/hook.rs repeats the steps between them. `cargo test -p rch-hook` compiles that
+// file too and compares its answers with the real hook's (the_websites_demo_answers_like_this_hook);
+// engine.test.ts compares the built package with the installed `rch` and `rch-hook`.
 const hookPolicy = "rch-common/src/hook_decision.rs";
-export function verifyHookPath(source: (path: string) => string) {
-  /** A top-level fn, from its signature to the closing brace at the start of a line. */
-  const fn = (text: string, file: string, signature: string) => {
-    const at = text.indexOf(`\n${signature}`);
-    const end = at < 0 ? -1 : text.indexOf("\n}\n", at);
-    if (end < 0) fail(`${file} no longer has a top-level "${signature}"`);
-    return text.slice(at + 1, end + 2);
-  };
-  const cli = source("rch/src/hook.rs");
-  const frontend = source("rch-hook/src/main.rs");
-  const shared = source(hookPolicy).split("\n#[cfg(test)]\nmod tests {")[0]!;
-  const process = fn(cli, "rch/src/hook.rs", "async fn process_hook(input: HookInput) -> HookOutput {");
-  const write = fn(frontend, "rch-hook/src/main.rs", "fn write_decision(input: &str) {");
-  // The CLI has already decoded HookInput. The lightweight frontend borrows
-  // the JSON strings. Both adapters must delegate to the same decision.
-  const command = "process_hook_command_with_jobs_hint(";
-  for (const [caller, adapter] of [
-    [process, "process_hook_with_jobs_hint("],
-    [write, "process_hook_json_with_jobs_hint("],
-  ] as const) {
-    if (!caller.includes(`rch_common::hook_decision::${adapter}`) ||
-        !fn(shared, hookPolicy, `pub fn ${adapter}`).includes(command))
-      fail("both Unix hook frontends must reach the shared process_hook_command_with_jobs_hint decision");
-  }
-  fn(shared, hookPolicy, `pub fn ${command}`);
-  const followed = [
-    shared,
-    fn(cli, "rch/src/hook.rs", "pub fn try_fast_passthrough() -> bool {"),
-    fn(cli, "rch/src/hook.rs", "fn fast_passthrough_allows(input: &str) -> bool {"),
-    fn(cli, "rch/src/hook.rs", "pub async fn run_hook() -> anyhow::Result<()> {"),
-    process,
-    fn(frontend, "rch-hook/src/main.rs", "fn run_hook() {"),
-    write,
-  ].join("\n");
-  const digest = new Bun.CryptoHasher("sha256").update(followed).digest("hex").slice(0, 16);
-  if (digest !== HOOK_PATH_DIGEST)
-    throw new Error(
-      `facts: the shared hook decision or one of its frontends changed. Review site/engine/src/hook.rs against ${hookPolicy}, rch/src/hook.rs and rch-hook/src/main.rs before recording HOOK_PATH_DIGEST "${digest}" and rebuilding the engine.`,
-    );
-}
-verifyHookPath(read);
 // The default config the export assumes: enabled, neither force flag, and an allowlist that admits every command base.
 if (!/impl Default for GeneralConfig \{\s*fn default\(\) -> Self \{\s*Self \{\s*enabled: true,[^}]*force_local: false,\s*force_remote: false,/.test(types))
   fail("GeneralConfig's defaults (enabled, force_local, force_remote)");

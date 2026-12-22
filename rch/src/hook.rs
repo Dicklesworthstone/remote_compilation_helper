@@ -1493,8 +1493,10 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
 
 /// What stopped each worker, grouped by reason code: in the last round before
 /// the queue wait ran out (bd-ysq58), or when no worker was admissible at all
-/// (bd-lxo65). Without it the caller cannot tell a full fleet from one short
-/// of disk, memory or a Rust target. Workers this request could never use are
+/// (bd-lxo65), or when all were busy and the request does not wait. Without it
+/// the caller cannot tell a full fleet from one short of disk, memory or a
+/// Rust target: "at capacity" also covers a worker with free slots whose disk
+/// room is reserved (bd-eh0nw.11). Workers this request could never use are
 /// left out. The refusal of a `pinned` request already names its cause, except
 /// after a timeout. An older daemon sends no diagnostics with a timeout.
 /// Workers did not stop a request that found the wait queue full (bd-spkom).
@@ -1509,7 +1511,9 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
         SelectionReason::SelectionError(tag) if tag == "queue_timeout" => {
             "blocked when the queue wait ended"
         }
-        SelectionReason::NoAdmissibleWorkers(_) if !pinned => "blocked",
+        SelectionReason::NoAdmissibleWorkers(_) | SelectionReason::AllWorkersBusy if !pinned => {
+            "blocked"
+        }
         _ => return None,
     };
     let blockers = diagnostics.blockers();
@@ -9593,8 +9597,15 @@ mod requested_worker_retry_tests {
             );
         }
 
-        // Any other reason already carries its own explanation.
+        // "All workers at capacity" can mean disk room on a worker with free slots.
         reply.reason = SelectionReason::AllWorkersBusy;
+        assert_eq!(
+            selection_blockers(&reply, false).as_deref(),
+            Some("blocked: disk_headroom_reserved (disk-a, disk-b), pressure.critical (ram)")
+        );
+        // A pinned refusal and any other reason carry their own explanation.
+        assert_eq!(selection_blockers(&reply, true), None);
+        reply.reason = SelectionReason::AllWorkersUnreachable;
         assert_eq!(selection_blockers(&reply, false), None);
         // An older daemon sends the timeout alone.
         reply.reason = timeout();

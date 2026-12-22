@@ -27,7 +27,7 @@ Use `bun run stills cards` for all pages. A bare `bun run stills` also re-shoots
 ## Tests
 
 - `bun run test` type-checks and runs the unit tests: the selection score against rchd's formula, the transfer rules against `default_excludes()`, the hero's queueing sketch, the real classifier's rewrites, the docs' link resolution, and each engine package's answers (`src/engine.test.ts`).
-- The hook tests require both `rch` and `rch-hook` on PATH. They run the installed Unix frontends with isolated settings, compare the default replies with the browser and verify where a configured job or strict command needs installed policy. The build checks both entry points against [the shared hook decision](../rch-common/src/hook_decision.rs).
+- The hook tests require both `rch` and `rch-hook` on PATH. They run the installed Unix frontends with isolated settings, compare the default replies with the browser and verify where a configured job or strict command needs installed policy. `cargo test -p rch-hook` compares the same demo code with the hook in this checkout.
 - `bun run smoke` drives a running preview in Chrome: every figure mounts, each control changes what its label says, search opens and closes, nothing overflows on a phone, share cards are 1200 × 630 and 1200 × 600, and unknown paths return 404. Set `SMOKE_CHROME_CHANNEL=chromium` to use Playwright's Chromium. Pass a URL to check a deployment.
 
 ## Share cards
@@ -36,7 +36,7 @@ Use `bun run stills cards` for all pages. A bare `bun run stills` also re-shoots
 
 ## Publish
 
-`bun run deploy` rebuilds the engine and the site and publishes `out/` to the Cloudflare Worker in `wrangler.jsonc`, which serves rch-tool.com. `worker.js` sends http and www.rch-tool.com to https://rch-tool.com with one 308 redirect and adds HSTS (a year, this host only) to https answers. `wrangler dev` serves `out/` locally through the same Worker: wrangler.jsonc's `dev.upstream_protocol` hands it local requests as https, so they are served rather than redirected to the live site.
+`bun run deploy` rebuilds the engine and the site, runs the tests and publishes `out/` to the Cloudflare Worker in `wrangler.jsonc`, which serves rch-tool.com. `worker.js` sends http and www.rch-tool.com to https://rch-tool.com with one 308 redirect and adds HSTS (a year, this host only) to https answers. `wrangler dev` serves `out/` locally through the same Worker: wrangler.jsonc's `dev.upstream_protocol` hands it local requests as https, so they are served rather than redirected to the live site.
 
 ## Layout
 

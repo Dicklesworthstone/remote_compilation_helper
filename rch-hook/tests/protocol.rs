@@ -2,10 +2,17 @@
 
 #![cfg(unix)]
 
+use rch_common::{patterns, protocol};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+/// The live demo of this hook on rch-tool.com. The site compiles the same file to WebAssembly.
+#[rustfmt::skip]
+#[path = "../../site/engine/src/hook.rs"]
+mod site_demo;
 
 struct Fixture {
     root: PathBuf,
@@ -98,8 +105,12 @@ fn request(command: &str) -> String {
 }
 
 fn response(output: &Output) -> Value {
-    serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|error| panic!("expected one protocol response: {error}: {output:?}"))
+    response_text(std::str::from_utf8(&output.stdout).unwrap())
+}
+
+fn response_text(reply: &str) -> Value {
+    serde_json::from_str(reply)
+        .unwrap_or_else(|error| panic!("expected one protocol response: {error}: {reply:?}"))
 }
 
 fn assert_plain_allow(output: Output) {
@@ -138,6 +149,97 @@ fn ordinary_and_invalid_input_allow_without_executing_anything() {
         br#"{"tool_name":"Read","tool_input":{"command":"cargo build"}}"#,
         &[],
     ));
+}
+
+/// The demo repeats the hook's default-config steps, because the browser can't
+/// run the rest of the hook. Compare answers, not source text.
+#[test]
+fn the_websites_demo_answers_like_this_hook() {
+    let fixture = Fixture::new();
+    let threshold = rch_common::CompilationConfig::default().confidence_threshold;
+    let mut seen = BTreeMap::<String, usize>::new();
+    let mut compare = |input: &str| {
+        let demo: Value = serde_json::from_str(&site_demo::hook(input, threshold)).unwrap();
+        let outcome = demo["outcome"].as_str().unwrap();
+        *seen.entry(outcome.to_owned()).or_default() += 1;
+        if outcome == "unmodelled" {
+            // The demo says that it can't answer these.
+            assert!(input.contains("RCH_REQUIRE_REMOTE"), "{input}");
+            return;
+        }
+        let hook = fixture.run(input.as_bytes(), &[("RCH_VISIBILITY", "summary")]);
+        let parse = |reply: &str| (!reply.is_empty()).then(|| response_text(reply));
+        assert_eq!(
+            parse(std::str::from_utf8(&hook.stdout).unwrap()),
+            parse(demo["stdout"].as_str().unwrap()),
+            "{input}"
+        );
+        let notes: Vec<_> = std::str::from_utf8(&hook.stderr)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("[RCH]"))
+            .collect();
+        assert_eq!(json!(notes), demo["stderr"], "{input}");
+    };
+    for command in [
+        "cargo test -p api",
+        "  cargo build  ",
+        "cargo clippy --workspace -- -D warnings",
+        "cargo run --release",
+        "cargo nextest run",
+        "cargo zigbuild --release",
+        "RUST_LOG=debug cargo test",
+        "rustc main.rs",
+        "gcc -c main.c -o main.o",
+        "make -j8",
+        "cmake --build build",
+        "go build ./cmd/app",
+        "go test -c ./pkg",
+        "bun test",
+        "bun typecheck",
+        "tsc --noEmit",
+        "nix build",
+        "cargo test 2>&1",
+        "cargo test > log.txt 2>&1",
+        "cargo test 2>&1 | tail -40",
+        "cargo build 2>&1 | tee build.log",
+        "bash -c \"cargo check\"",
+        "cd /data/projects/app && cargo build --release",
+        "cargo build && cargo test",
+        "cargo fmt && cargo build",
+        "  cargo fmt && cargo test  ",
+        "cargo build --message-format=json | jq .reason",
+        "cargo build | xargs echo",
+        "cargo test; echo done",
+        "cargo test || true",
+        "cargo build &",
+        "(cargo build)",
+        "echo $(cargo build)",
+        "cargo build --artifact-dir dist",
+        "cargo install ripgrep",
+        "cargo fmt",
+        "cargo --version",
+        "cargo mutants --workspace",
+        "bun install",
+        "rch exec -- cargo check",
+        "echo cargo build",
+        "git status",
+        "RCH_REQUIRE_REMOTE=1 cargo test",
+    ] {
+        compare(&request(command));
+    }
+    let kept = json!({"command": "cargo test", "timeout": 600000, "run_in_background": true,
+        "description": "tests", "future_field": [1, null]});
+    compare(&json!({"tool_name": "Bash", "tool_input": kept}).to_string());
+    compare(&json!({"tool_name": "Read", "tool_input": {"command": "cargo build"}}).to_string());
+    compare("");
+    compare("{not JSON");
+    let kinds: Vec<_> = seen.keys().map(String::as_str).collect();
+    assert_eq!(
+        kinds,
+        ["allow", "rewrite", "rewrite-ask", "unmodelled"],
+        "{seen:?}"
+    );
 }
 
 #[test]

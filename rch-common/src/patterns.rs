@@ -471,7 +471,7 @@ pub fn declined_compilation_due_to_structure(cmd: &str) -> Option<&'static str> 
 
 /// Fast path for callers that already classified `trimmed` as non-compilation.
 #[must_use]
-pub(crate) fn declined_compilation_due_to_structure_for_non_compilation(
+pub fn declined_compilation_due_to_structure_for_non_compilation(
     trimmed: &str,
 ) -> Option<&'static str> {
     if trimmed.is_empty() {
