@@ -2742,12 +2742,35 @@ Failure retains the outputs and ownership and does not acknowledge completion.
 Internal `.rch-clean-overlay-base.tar` source archives are excluded even when
 recovering an older broad Make artifact recipe.
 
-Recovery can redirect an old recipe's staging before any phase has published
-or recorded a pending publication. It leaves the old stage intact and collects
-the same worker outputs into the new location. Once publication begins, a
-location change is refused to preserve its pending and published evidence;
-extend its timeout or provide space on its existing filesystem instead.
-Terminal acknowledgment still requires verified delivery and source release.
+You can also set these values in your user configuration from the CLI.
+They persist across jobs. The time limit also affects transfer estimates for
+new builds. Check for project overrides with `rch config show --sources` and
+use `rch config reset <key>` to remove a user override.
+
+```sh
+rch config set transfer.retrieval_staging_dir /mnt/controller-storage/rch-retrieval
+rch config set transfer.retrieval_min_free_bytes 67108864
+rch config set transfer.max_transfer_time_ms 900000
+rch config get --sources transfer.retrieval_staging_dir
+```
+
+Before publication begins, ordinary recovery can use the new staging base.
+If a publication is pending or another phase has already published, changing
+the config alone is refused. To relocate unfinished collection after a
+successful build, choose a fresh, private staging base outside the output and
+journal directories. Keep the original state home and daemon endpoint.
+Replace both occurrences of `rchw-example` with the original wrapper ID.
+
+```sh
+RCH_RECOVERY_RELOCATE_STAGING=rchw-example \
+  rch jobs recover rchw-example --timeout-secs 1200
+```
+
+This authorization applies to one wrapper. Do not combine it with
+`RCH_RECOVERY_ARTIFACT_EXCLUSIONS`. Recovery retains the old stage and
+publication checkpoints and recollects unfinished outputs without replaying
+the build. Terminal acknowledgment still requires verified delivery and
+source release. See the [relocation checks and retry instructions](docs/recovery-artifact-selection.md#relocating-an-unfinished-collection-without-changing-its-artifact-policy).
 
 `rch --json jobs` reports valid leases alongside `journal_errors`. An unreadable
 or malformed journal, or an entry observed as nonregular, makes `complete` false

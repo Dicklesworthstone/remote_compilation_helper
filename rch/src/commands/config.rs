@@ -21,6 +21,7 @@ use super::types::{
 
 const SUPPORTED_CONFIG_KEYS: &str = concat!(
     "timeouts.scale, transfer.verify_artifacts, ",
+    "transfer.retrieval_staging_dir, transfer.retrieval_min_free_bytes, transfer.max_transfer_time_ms, ",
     "general.role, general.enabled, general.force_local, general.force_remote, general.log_level, general.socket_path, compilation.confidence_threshold, compilation.min_local_time_ms, compilation.remote_speedup_threshold, compilation.local_slots, compilation.build_slots, compilation.test_slots, compilation.check_slots, compilation.build_timeout_sec, compilation.test_timeout_sec, compilation.bun_timeout_sec, compilation.external_timeout_enabled, compilation.allow_local_fallback, compilation.remote_build_jobs, compilation.remote_test_threads, selection.disk_gb_per_slot, selection.weights.disk, transfer.compression_level, transfer.exclude_patterns, transfer.exclude_defaults_acknowledged, environment.allowlist, environment.forward_cargo_profile_settings, output.visibility, output.first_run_complete, self_healing.hook_starts_daemon, self_healing.daemon_installs_hooks, self_healing.auto_start_cooldown_secs, self_healing.auto_start_timeout_secs, path_topology.canonical_root, path_topology.alias_root, layer0.enabled, layer0.release_lto_thin, layer0.release_codegen_units_1, layer0.debug_line_tables_only, api.bind, api.token, api.token_file, api.no_token, api.allow_any_addr, dashboard.url, ",
     "selection.disk_warning_free_ratio, selection.disk_warning_ratio_cap_gb, selection.disk_critical_free_ratio, selection.disk_critical_ratio_cap_gb, ",
     "circuit.failure_threshold, circuit.down_after_failures, circuit.success_threshold, circuit.error_rate_threshold, circuit.window_secs, circuit.open_cooldown_secs, circuit.half_open_max_probes, circuit.command_failure_threshold, circuit.open_cooldown_max_secs, circuit.recovery_probe_interval_secs"
@@ -469,14 +470,16 @@ pub fn config_show(show_sources: bool, ctx: &OutputContext) -> Result<()> {
             &value_sources
         )
     );
-    println!(
-        "  retrieval_staging_dir = {:?}",
-        config.transfer.retrieval_staging_dir
-    );
-    println!(
-        "  retrieval_min_free_bytes = {}",
-        config.transfer.retrieval_min_free_bytes
-    );
+    for (key, mut value) in retrieval_config_values(&config.transfer) {
+        if key == RETRIEVAL_STAGING_DIR && config.transfer.retrieval_staging_dir.is_some() {
+            value = format!("{value:?}");
+        }
+        println!(
+            "  {} = {}",
+            style.key(key.trim_start_matches("transfer.")),
+            format_with_source(key, &style.value(&value), &value_sources)
+        );
+    }
 
     println!("\n{}", style.highlight("[environment]"));
     println!(
@@ -875,6 +878,34 @@ pub fn config_get(key: &str, show_sources: bool, ctx: &OutputContext) -> Result<
     Ok(())
 }
 
+const RETRIEVAL_STAGING_DIR: &str = "transfer.retrieval_staging_dir";
+const RETRIEVAL_MIN_FREE_BYTES: &str = "transfer.retrieval_min_free_bytes";
+const MAX_TRANSFER_TIME_MS: &str = "transfer.max_transfer_time_ms";
+
+// Keep get, show --sources and diff consistent. In particular an explicit
+// zero threshold and an absent threshold differ for offload estimation.
+fn retrieval_config_values(transfer: &rch_common::TransferConfig) -> [(&'static str, String); 3] {
+    [
+        (
+            RETRIEVAL_STAGING_DIR,
+            transfer
+                .retrieval_staging_dir
+                .as_deref()
+                .map_or_else(|| "(none)".to_string(), |path| path.display().to_string()),
+        ),
+        (
+            RETRIEVAL_MIN_FREE_BYTES,
+            transfer.retrieval_min_free_bytes.to_string(),
+        ),
+        (
+            MAX_TRANSFER_TIME_MS,
+            transfer
+                .max_transfer_time_ms
+                .map_or_else(|| "(none)".to_string(), |ms| ms.to_string()),
+        ),
+    ]
+}
+
 /// Determine the source of each configuration value using tracked sources.
 pub(super) fn collect_value_sources(
     config: &RchConfig,
@@ -1056,6 +1087,9 @@ pub(super) fn collect_value_sources(
         config.transfer.compression_level.to_string(),
         sources,
     );
+    for (key, value) in retrieval_config_values(&config.transfer) {
+        push_value_source(&mut values, key, value, sources);
+    }
     push_value_source(
         &mut values,
         config::VERIFY_ARTIFACTS_KEY,
@@ -1488,14 +1522,116 @@ fn config_set_at(config_path: &Path, key: &str, value: &str, ctx: &OutputContext
     Ok(())
 }
 
+// A controller short on space must be able to change staging without
+// truncating its config or materializing unrelated defaults (e.g. socket_path).
+fn edit_retrieval_config(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    use toml_edit::{DocumentMut, Item, Value};
+
+    let field = key
+        .strip_prefix("transfer.")
+        .context("expected a transfer setting")?;
+    let replacement = match (key, value) {
+        (_, None) => None,
+        (RETRIEVAL_STAGING_DIR, Some(dir)) => {
+            if !Path::new(dir).is_absolute() || dir.chars().any(char::is_control) {
+                return Err(ConfigError::InvalidValue {
+                    field: key.to_string(),
+                    reason: "expected an absolute path without control characters".to_string(),
+                    suggestion: "Use an absolute directory on durable controller storage"
+                        .to_string(),
+                }
+                .into());
+            }
+            Some(Value::from(dir))
+        }
+        (_, Some(number)) => {
+            let number =
+                i64::try_from(parse_u64(number, key)?).map_err(|_| ConfigError::InvalidValue {
+                    field: key.to_string(),
+                    reason: "value exceeds the TOML integer range".to_string(),
+                    suggestion: format!("Use a whole number between 0 and {}", i64::MAX),
+                })?;
+            Some(Value::from(number))
+        }
+    };
+
+    // Follow an existing config symlink. Refuse an unresolved link instead
+    // of replacing it with a new regular file.
+    let (target, original, permissions) = match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let target = std::fs::canonicalize(path)?;
+            let metadata = std::fs::metadata(&target)?;
+            anyhow::ensure!(metadata.is_file(), "expected a regular config file");
+            anyhow::ensure!(!metadata.permissions().readonly(), "read-only config file");
+            let original = std::fs::read_to_string(&target)?;
+            (target, original, Some(metadata.permissions()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            (path.to_path_buf(), String::new(), None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut doc = original.parse::<DocumentMut>()?;
+    let transfer = doc
+        .entry("transfer")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .context("expected a transfer table")?;
+    if let Some(mut new) = replacement {
+        if let Some(old) = transfer.get_mut(field).and_then(Item::as_value_mut) {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        } else {
+            transfer.insert(field, Item::Value(new));
+        }
+    } else if transfer.remove(field).is_none() {
+        return Ok(());
+    }
+
+    let contents = doc.to_string();
+    let config: RchConfig = toml::from_str(&contents)?;
+    validate_config_update(&config, key)?;
+    if contents == original {
+        return Ok(());
+    }
+    let parent = target.parent().context("missing config directory")?;
+    let mut pending = tempfile::Builder::new()
+        .prefix(".rch-config-")
+        .disable_cleanup(true)
+        .tempfile_in(parent)?;
+    pending.write_all(contents.as_bytes())?;
+    if let Some(mode) = &permissions {
+        pending.as_file().set_permissions(mode.clone())?;
+    }
+    pending.as_file().sync_all()?;
+    if permissions.is_some() {
+        anyhow::ensure!(
+            std::fs::canonicalize(path)? == target && std::fs::read_to_string(&target)? == original,
+            "configuration changed during update, retry"
+        );
+        pending.persist(&target)?;
+    } else {
+        pending.persist_noclobber(&target)?;
+    }
+    Ok(())
+}
+
 /// Apply a single `key=value` mutation to the on-disk config, with no stdout or
 /// JSON output.
 ///
 /// Shared by the `config set` command (which adds its own success output) and
 /// the reliability doctor's `--fix` executor, which must not emit its own
 /// `ApiResponse` envelope into the doctor's single JSON document. Performs the
-/// same parse → mutate → validate → atomic-rewrite as `config set`.
+/// same parse, validation and write as `config set`.
 pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Result<()> {
+    if matches!(
+        key,
+        RETRIEVAL_STAGING_DIR | RETRIEVAL_MIN_FREE_BYTES | MAX_TRANSFER_TIME_MS
+    ) {
+        return edit_retrieval_config(config_path, key, Some(value))
+            .with_context(|| format!("Failed to update {config_path:?}"));
+    }
     let mut config = if config_path.exists() {
         let contents = std::fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read {:?}", config_path))?;
@@ -1808,6 +1944,18 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
         }
     }
 
+    validate_config_update(&config, key)?;
+    if key.starts_with("circuit.") {
+        let errors = config::circuit_validation_errors(&config.circuit);
+        anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    }
+    let contents = toml::to_string_pretty(&config)?;
+    std::fs::write(config_path, format!("{}\n", contents))
+        .with_context(|| format!("Failed to write {:?}", config_path))?;
+    Ok(())
+}
+
+fn validate_config_update(config: &RchConfig, key: &str) -> Result<()> {
     if config.general.force_local && config.general.force_remote {
         return Err(ConfigError::InvalidValue {
             field: "general.force_local / general.force_remote".to_string(),
@@ -1817,17 +1965,7 @@ pub(crate) fn apply_config_set(config_path: &Path, key: &str, value: &str) -> Re
         .into());
     }
 
-    if key.starts_with("circuit.") {
-        let errors = config::circuit_validation_errors(&config.circuit);
-        anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
-    }
-    validate_disk_free_ratios(&config.selection, key)?;
-
-    let contents = toml::to_string_pretty(&config)?;
-    std::fs::write(config_path, format!("{}\n", contents))
-        .with_context(|| format!("Failed to write {:?}", config_path))?;
-
-    Ok(())
+    validate_disk_free_ratios(&config.selection, key)
 }
 
 /// Reset a configuration value to its default.
@@ -1839,7 +1977,16 @@ pub fn config_reset(key: &str, ctx: &OutputContext) -> Result<()> {
     config_reset_at(&config_path, key, ctx)
 }
 
-fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result<()> {
+fn apply_config_reset(config_path: &Path, key: &str) -> Result<String> {
+    let defaults = RchConfig::default();
+    if let Some((_, value)) = retrieval_config_values(&defaults.transfer)
+        .into_iter()
+        .find(|(name, _)| *name == key)
+    {
+        edit_retrieval_config(config_path, key, None)
+            .with_context(|| format!("Failed to reset {key} in {config_path:?}"))?;
+        return Ok(value);
+    }
     let mut config = if config_path.exists() {
         let contents = std::fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read {:?}", config_path))?;
@@ -1849,7 +1996,6 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
         RchConfig::default()
     };
 
-    let defaults = RchConfig::default();
     let value = match key {
         "timeouts.scale" => {
             config.timeouts = defaults.timeouts;
@@ -2107,21 +2253,16 @@ fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result
         }
     };
 
-    if config.general.force_local && config.general.force_remote {
-        return Err(ConfigError::InvalidValue {
-            field: "general.force_local / general.force_remote".to_string(),
-            reason: "both options cannot be true simultaneously".to_string(),
-            suggestion: "Set only one of force_local or force_remote to true".to_string(),
-        }
-        .into());
-    }
-
-    validate_disk_free_ratios(&config.selection, key)?;
+    validate_config_update(&config, key)?;
 
     let contents = toml::to_string_pretty(&config)?;
     std::fs::write(config_path, format!("{}\n", contents))
         .with_context(|| format!("Failed to write {:?}", config_path))?;
+    Ok(value)
+}
 
+fn config_reset_at(config_path: &Path, key: &str, ctx: &OutputContext) -> Result<()> {
+    let value = apply_config_reset(config_path, key)?;
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok(
             "config reset",
@@ -2851,6 +2992,12 @@ pub fn config_diff(ctx: &OutputContext) -> Result<()> {
         defaults.transfer.compression_level,
         "transfer.compression_level"
     );
+    for ((key, current), (_, default)) in retrieval_config_values(&config.transfer)
+        .into_iter()
+        .zip(retrieval_config_values(&defaults.transfer))
+    {
+        diff_field!(key, current, default, key);
+    }
 
     // Compare exclude patterns
     let current_excludes = config.transfer.exclude_patterns.join(",");
@@ -3719,6 +3866,58 @@ mod tests {
         let reset: RchConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(reset.environment.forward_cargo_profile_settings);
         assert_eq!(reset.environment.allowlist, config.environment.allowlist);
+    }
+
+    #[test]
+    fn retrieval_config_handles_new_files_and_toml_integer_boundaries() {
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap().keep();
+        let path = dir.join("config.toml");
+        apply_config_reset(&path, RETRIEVAL_MIN_FREE_BYTES).unwrap();
+        assert!(!path.exists());
+        for bad in ["", "-1", "9223372036854775808", "18446744073709551616"] {
+            assert!(apply_config_set(&path, MAX_TRANSFER_TIME_MS, bad).is_err());
+            assert!(!path.exists());
+        }
+        apply_config_set(&path, RETRIEVAL_MIN_FREE_BYTES, &i64::MAX.to_string()).unwrap();
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let cfg: RchConfig = toml::from_str(&bytes).unwrap();
+        assert_eq!(cfg.transfer.retrieval_min_free_bytes, i64::MAX as u64);
+        assert!(!bytes.contains("socket_path"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retrieval_config_keeps_symlinks_permissions_and_inline_tables() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _guard = test_guard!();
+        let dir = tempfile::tempdir().unwrap().keep();
+        let target = dir.join("controller.toml");
+        let link = dir.join("config.toml");
+        symlink("controller.toml", &link).unwrap();
+        assert!(apply_config_set(&link, MAX_TRANSFER_TIME_MS, "900000").is_err());
+        assert!(link.is_symlink());
+        assert!(!target.exists());
+
+        let original = "transfer = { compression_level = 7, max_transfer_time_ms = 80 } # keep\n";
+        std::fs::write(&target, original).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        apply_config_set(&link, MAX_TRANSFER_TIME_MS, "900000").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "transfer = { compression_level = 7, max_transfer_time_ms = 900000 } # keep\n"
+        );
+        apply_config_reset(&link, MAX_TRANSFER_TIME_MS).unwrap();
+        let bytes = std::fs::read_to_string(&target).unwrap();
+        assert!(bytes.contains("compression_level = 7"));
+        assert!(bytes.contains("# keep"));
+        assert!(!bytes.contains("max_transfer_time_ms"));
+        assert!(link.is_symlink());
+        assert_eq!(
+            std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[test]
