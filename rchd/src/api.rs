@@ -201,7 +201,10 @@ enum ApiRequest {
         action: MaintenanceAction,
     },
     /// Read the restart barrier without changing daemon state.
-    RestartAdmissionStatus,
+    RestartAdmissionStatus {
+        /// Also list the client leases that block a restart.
+        include_leases: bool,
+    },
     /// Reload configuration (workers.toml) without restart.
     Reload,
     CancelBuild {
@@ -1301,9 +1304,9 @@ async fn handle_connection_with_metrics(
                 handle_restart_admission(&ctx, &fence, action, maintenance_peer.as_ref()).await;
             (serde_json::to_string(&response)?, "application/json")
         }
-        Ok(ApiRequest::RestartAdmissionStatus) => {
+        Ok(ApiRequest::RestartAdmissionStatus { include_leases }) => {
             metrics::inc_requests("restart-admission-status");
-            let response = restart_admission_status(&ctx).await;
+            let response = restart_admission_snapshot(&ctx, include_leases).await;
             (serde_json::to_string(&response)?, "application/json")
         }
         Ok(ApiRequest::Reload) => {
@@ -1801,7 +1804,12 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
 
     let (maintenance_path, maintenance_query) = split_path_query(path);
     if maintenance_path == "/restart-admission" && method == "GET" {
-        return Ok(ApiRequest::RestartAdmissionStatus);
+        // Every build asks only whether admission is closed. The lease list
+        // reads a directory that can hold 176,000 files, and selection waits
+        // for the barrier meanwhile.
+        return Ok(ApiRequest::RestartAdmissionStatus {
+            include_leases: maintenance_query != "leases=skip",
+        });
     }
     if method == "POST"
         && matches!(
@@ -5077,6 +5085,8 @@ async fn handle_shutdown(
     response
 }
 
+/// Status may recover a dead/expired operator, but never another live operation.
+/// Without `include_leases` it never permits a restart.
 pub(crate) async fn restart_admission_snapshot(
     ctx: &DaemonContext,
     include_leases: bool,
@@ -5090,11 +5100,6 @@ pub(crate) async fn restart_admission_snapshot(
         event.emit();
     }
     response
-}
-
-/// Status may recover a dead/expired operator, but never another live operation.
-async fn restart_admission_status(ctx: &DaemonContext) -> RestartAdmissionResponse {
-    restart_admission_snapshot(ctx, true).await
 }
 
 struct ClientLeaseMaintenance {
@@ -14291,6 +14296,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_build_learns_whether_admission_is_closed_without_a_lease_scan() {
+        let ctx = make_test_context(WorkerPool::new());
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let live = make_test_lease(now, std::process::id());
+        let live_id = live.identity.local_wrapper_id.clone();
+        write_private_test_journal(
+            &ctx.client_lease_dir.join(format!("{live_id}.json")),
+            &serde_json::to_vec(&live).unwrap(),
+        );
+        let build = "GET /restart-admission?leases=skip\n";
+        let operator = "GET /restart-admission\n";
+
+        let status = send_socket_request(&ctx, operator).await;
+        assert_eq!(status["client_lease_ids"], serde_json::json!([live_id]));
+
+        // While the only scan permit is taken, a scan can only report an error.
+        let scan = ctx.client_lease_scans.clone().try_acquire_owned().unwrap();
+        for closed in [false, true] {
+            let _fence = match closed {
+                true => Some(acquire_test_maintenance(&ctx).await),
+                false => None,
+            };
+            let status = send_socket_request(&ctx, build).await;
+            assert_eq!(status["admission_closed"], closed);
+            assert!(status["client_lease_scan_error"].is_null(), "{status}");
+            assert_eq!(status["restart_permitted"], false);
+            let status = send_socket_request(&ctx, operator).await;
+            assert_eq!(status["admission_closed"], closed);
+            assert!(status["client_lease_scan_error"].is_string(), "{status}");
+        }
+        drop(scan);
+    }
+
+    #[tokio::test]
     async fn stalled_lease_maintenance_keeps_restart_census_available_after_timeout() {
         let ctx = make_test_context(WorkerPool::new());
         let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
@@ -17495,7 +17534,9 @@ mod tests {
         ));
         assert!(matches!(
             parse_request("GET /restart-admission").unwrap(),
-            ApiRequest::RestartAdmissionStatus
+            ApiRequest::RestartAdmissionStatus {
+                include_leases: true
+            }
         ));
         assert!(
             parse_request(&format!(

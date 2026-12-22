@@ -867,7 +867,7 @@ mod source_topology_cli {
                     let route = line.trim_end().to_owned();
                     let mut state = server_state.lock().unwrap();
                     state.requests.push(route.clone());
-                    let reply = if route == "GET /restart-admission" {
+                    let reply = if route == "GET /restart-admission?leases=skip" {
                         json!({"admission_closed": false})
                     } else if route.starts_with("GET /select-worker") {
                         let query = parameters(&route);
@@ -4942,7 +4942,7 @@ impl FallbackDaemonServer {
                     }
                     requests.push(request.trim_end().to_owned());
                     let route = request.trim_end();
-                    let body = if route == "GET /restart-admission" {
+                    let body = if route == "GET /restart-admission?leases=skip" {
                         if matches!(fixture, FallbackDaemonFixture::RestartDisappears)
                             && requests.len() == 3
                         {

@@ -308,9 +308,11 @@ pub(crate) async fn restart_admission_is_closed(socket_path: &str) -> anyhow::Re
             )
         })??;
     let (reader, mut writer) = stream.into_split();
+    // Daemons 2.1.35 to 2.1.48 ignore the query and scan every job lease first.
+    // Older ones refuse it, so a build does not wait for them to reopen.
     write_daemon_request(
         &mut writer,
-        b"GET /restart-admission\n",
+        b"GET /restart-admission?leases=skip\n",
         daemon_io_timeout(),
     )
     .await?;
@@ -2264,8 +2266,12 @@ mod bounded_ipc_tests {
     async fn restart_admission_rejects_http_errors_through_the_real_socket_caller() {
         for (status, success) in [("200 OK", true), ("500 Error", false), ("503 Busy", false)] {
             let response = format!("HTTP/1.1 {status}\r\n\r\n{{\"admission_closed\":false}}");
-            let result =
-                caller_fixture(response.into_bytes(), "GET /restart-admission", true).await;
+            let result = caller_fixture(
+                response.into_bytes(),
+                "GET /restart-admission?leases=skip\n",
+                true,
+            )
+            .await;
             assert_eq!(result.is_ok(), success, "{status}: {result:?}");
         }
     }
