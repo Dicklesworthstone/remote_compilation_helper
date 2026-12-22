@@ -32,6 +32,31 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// rchd carries its normalized cap in a reserved tag. A merged worker can
+// contain another dispatcher's tags, including in pre-cap snapshots.
+export function workerTags(tags) {
+  return Array.isArray(tags)
+    ? tags.filter((t) => typeof t === "string" && !t.startsWith("max_build_growth_gib:"))
+    : [];
+}
+
+export function validGrowthCap(value) {
+  return Number.isInteger(value) && value > 0 && value <= 0xffffffff;
+}
+
+// A merged worker with the same ID may name a different SSH endpoint.
+export function growthCap(d, worker, endpoint) {
+  const caps = d?.pool_growth_caps_v1;
+  if (!d?.reachable || d.config_degraded || !worker || !caps || typeof caps !== "object" ||
+      Array.isArray(caps) || !Object.hasOwn(caps, worker)) return null;
+  const cap = caps[worker];
+  if (!validGrowthCap(cap?.max_build_growth_gib) ||
+      (cap.source !== "daemon" && cap.source !== "workers.toml") ||
+      typeof cap.host !== "string" || !cap.host || typeof cap.user !== "string" || !cap.user ||
+      (endpoint && (cap.host !== endpoint.host || cap.user !== endpoint.user))) return null;
+  return { max_build_growth_gib: cap.max_build_growth_gib, source: cap.source };
+}
+
 // Administrative restrictions are local to the dispatching daemon. Neither
 // a positive slot count nor the fleet-wide status establishes local policy.
 export function placementHold(status) {
@@ -61,6 +86,11 @@ function poolHolds(d) {
 
 export function poolPolicy(d) {
   const worker_holds = poolHolds(d);
+  const growth_caps = [];
+  for (const worker of Object.keys(d.pool_growth_caps_v1 ?? {})) {
+    const cap = growthCap(d, worker);
+    if (cap) growth_caps.push({ worker, ...cap });
+  }
   const workers_pinned_only = worker_holds?.filter(({ hold }) => hold === "pinned_only").length ?? null;
   // A local-only verdict can also come from build history. Only explain it
   // as a reservation when the whole pool matches the same observation.
@@ -69,6 +99,7 @@ export function poolPolicy(d) {
     d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
   return {
     worker_holds,
+    growth_caps,
     workers_pinned_only,
     reservationReason: reserved ? "All workers are reserved for pinned jobs. Automatic placement is unavailable." : null,
   };

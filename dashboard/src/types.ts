@@ -46,6 +46,11 @@ export interface WorkerPressure {
 
 export type PlacementHold = "pinned_only" | "draining" | "drained" | "disabled";
 
+export interface GrowthCap {
+  max_build_growth_gib: number;
+  source: "daemon" | "workers.toml";
+}
+
 export interface Worker {
   id: string;
   host: string | null;
@@ -85,7 +90,12 @@ export interface Worker {
    * provenance as `seen_by`: rebuilt at classify time, keyed in dispatcher
    * order, absent from the wire.
    */
-  slots_by_dispatcher?: Record<string, { used: number | null; total: number | null; hold?: PlacementHold }>;
+  slots_by_dispatcher?: Record<string, {
+    used: number | null;
+    total: number | null;
+    hold?: PlacementHold;
+    growth_cap?: GrowthCap;
+  }>;
 }
 
 /** One recent build, as `classifyDispatcher()` hands it to the UI. */
@@ -477,6 +487,8 @@ export interface Dispatcher {
   pool_slots: (WorkerSlotPair | null)[];
   /** Observed administrative holds by worker ID. Omitted on older or incomplete inventories. */
   pool_holds_v1?: Record<string, PlacementHold>;
+  /** Explicit growth limits for this inventory. Absence gives no admission guarantee. */
+  pool_growth_caps_v1?: Record<string, GrowthCap & { host: string; user: string }>;
   /**
    * The pre-matrix form of `pool_slots`: dense, and positional against THIS
    * dispatcher's own worker order rather than the fleet's.
@@ -587,6 +599,7 @@ export interface DispatcherView extends Dispatcher {
    */
   workers: DispatcherWorkerSlots[];
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
+  growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;
   reservationReason: string | null;
   /** `Dispatcher.builds` expanded back into records, oldest first. */

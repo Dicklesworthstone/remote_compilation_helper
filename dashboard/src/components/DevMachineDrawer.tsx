@@ -521,7 +521,25 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                 : worker
             } />
           ))}
+          {d.growth_caps.map(({ worker, max_build_growth_gib, source }) => (
+            <Row key={`cap-${worker}`} k="Build growth cap" v={
+              <>
+                {fleetWorkerIds.has(worker)
+                  ? <button className="link" onClick={() => onOpenWorker(worker)}>{worker}</button>
+                  : worker}
+                {` · ${max_build_growth_gib} GiB (${source})`}
+              </>
+            } />
+          ))}
         </dl>
+        {d.growth_caps.length > 0 && (
+          <p className="note">
+            Each cap limits disk growth per build.{" "}
+            {d.growth_caps.some((cap) => cap.source === "workers.toml") &&
+              "The daemon may still be using an older file. "}
+            Preview the allowance and protected floor with <code>rch admit --worker &lt;id&gt; -- &lt;command&gt;</code>.
+          </p>
+        )}
         {pinned != null && pinned > 0 && (
           <p className="note">
             Use <code style={{ whiteSpace: "nowrap" }}>--worker &lt;id&gt;</code> to select one reserved worker.

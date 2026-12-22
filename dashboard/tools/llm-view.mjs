@@ -19,8 +19,8 @@
 import { encode as toonEncode } from "@toon-format/toon";
 import {
   activeCounts, buildProblems, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId,
-  holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy, pressureReason,
-  PROBLEM_KINDS, recordLocation, retainedCoverage,
+  growthCap, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
+  pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
@@ -393,6 +393,8 @@ export function helpView() {
       "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
     worker_disks:
       "disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown worker disk readings are null.",
+    growth_caps:
+      "max_build_growth_gib limits growth per job. The daemon reports its loaded limit. workers.toml can be newer. Missing values mean no cap was reported. Preview the actual allowance and protected floor with rch admit --worker <id> -- <command> on that dev machine.",
     next_actions:
       "problems folded into distinct commands, grouped by machine, most severe first. `fixes` lists the targets each command addresses.",
     kinds: Object.entries(PROBLEM_KINDS).map(([kind, k]) => ({
@@ -630,7 +632,7 @@ export function buildLlmView(snap, opts = {}) {
     disk_pct: r1(w.diskUsedPct),
     speed: r1(w.speed),
     circuit: w.circuit_state ?? "",
-    tags: (w.tags ?? []).join("|"),
+    tags: workerTags(w.tags).join("|"),
     reason: w.health === "healthy" ? "" : w.reason,
   });
 
@@ -654,6 +656,7 @@ export function buildLlmView(snap, opts = {}) {
   const devDetail = (d) => ({
     id: d.id,
     worker_holds: d.worker_holds,
+    growth_caps: d.growth_caps,
     reason: d.reason,
     posture_description: d.posture_description ?? "",
     collection_errors: d.collection_errors ?? [],
@@ -822,10 +825,13 @@ export function buildLlmView(snap, opts = {}) {
       if (Array.isArray(row)) {
         for (let i = 0; i < row.length && i < workers.length; i++) {
           if (!Array.isArray(row[i])) continue;
+          const cap = growthCap(d, workers[i].id);
           pool.push({
             worker: workers[i].id,
             health: workers[i].health,
             hold: holds.get(workers[i].id)?.get(d.id) ?? null,
+            max_build_growth_gib: cap?.max_build_growth_gib ?? null,
+            growth_cap_source: cap?.source ?? "",
             used: row[i][0] ?? null,
             total: row[i][1] ?? null,
           });
@@ -839,6 +845,13 @@ export function buildLlmView(snap, opts = {}) {
       // `detail` is the worker's when the target is only a worker; beside a
       // dev-machine half it is named so neither shadows the other.
       out[wantDev ? "worker_detail" : "detail"] = workerDetail(w);
+      out.growth_caps = [];
+      const index = colIndex.get(w.id);
+      for (const d of devs) {
+        if (!Array.isArray(d.pool_slots?.[index])) continue;
+        const cap = growthCap(d, w.id, w);
+        if (cap) out.growth_caps.push({ dev: d.id, ...cap });
+      }
       out.hints_about = devs.flatMap((d) =>
         (d.remediation_hints ?? [])
           .filter((h) => h.worker_id === w.id)

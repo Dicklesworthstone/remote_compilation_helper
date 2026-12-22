@@ -1,10 +1,14 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, Issue, PlacementHold, RemediationHint, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, Issue, PlacementHold, RemediationHint, Worker, WorkerPressure } from "./types";
 
 export function placementHold(status: unknown): PlacementHold | null;
+export function workerTags(tags: unknown): string[];
+export function validGrowthCap(value: unknown): value is number;
+export function growthCap(d: Dispatcher, worker: string, endpoint?: Pick<Worker, "host" | "user">): GrowthCap | null;
 export function poolPolicy(d: Dispatcher): {
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
+  growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;
   reservationReason: string | null;
 };
