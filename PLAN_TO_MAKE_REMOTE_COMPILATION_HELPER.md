@@ -4,7 +4,107 @@
 
 ---
 
+## Reality check, December 22, 2026: does a request come back with an answer?
+
+**On the dispatcher that was checked, usually not for its busiest project.** RCH's parts
+work and are well tested. But on hetzner2 about five in six commands from
+`franken_engine`, which sends most of the traffic, ended without the compiler's answer.
+Ship the fixes that are already on `main` first, then judge every other change by one
+number: the share of compile requests that return the compiler's or test's own answer
+(`bd-xpan4`). Consumers of this section: the operator who decides on 2.1.49 (`bd-qr44z`)
+and whoever takes `bd-xpan4`. Retire it when `bd-xpan4.5` has a result.
+
+Source `bdd04b86`. Installed: `rchd` 2.1.47 running, `rch` 2.1.47, `rch-hook` and
+`rch-wkr` 2.1.48.
+
+### What was measured
+
+hetzner2, 05:55Z to 14:09Z, both record files over the same window:
+
+| Outcome | Count |
+|---|---:|
+| Refused before any worker was chosen | 171 |
+| of those, for disk headroom | 123 |
+| Attempts that reached a worker | 192 |
+| of those, refused there (exit 120) | 113 |
+| of those, returned a verdict (17 exit 0, 14 exit 101) | 31 |
+
+By project, `franken_engine` had 178 attempts for 136 commands, and 24 commands got a
+verdict. All other projects together had 15 attempts for 7 commands, and 6 got one. That
+second sample is too small for a rate. This is one dispatcher on one day.
+
+The smallest case also failed. The two-file `hello_world` fixture was sent twice with
+strict remote. Both runs were refused after 72 s and nothing started. The build uploaded
+to three workers, and each then reported its CPU slots as taken.
+
+### Where each goal stands
+
+| # | Goal | Status | Evidence on December 22 | Tracked by |
+|---|---|---|---|---|
+| 1 | A request returns the tool's own answer | **Failing for the busiest project** | Table above | `bd-xpan4` (new) |
+| 2 | Commands are classified correctly | Working in the hook. `diagnose` and `admit` are wrong for quoted pipes and `&&` | 120 commands checked; three mismatches reproduced | `bd-0uh10` (new) |
+| 3 | Hook decides in under 1 ms, or 5 ms for a compile | Borderline | Per `bd-qr44z`, median 0.896 ms, but 2 of 10 rounds were over 1 ms | `bd-qr44z` |
+| 4 | Worker selection under 10 ms | Partial | 84% of 47,063 selections since the daemon started, repeated polls included. 1.2% passed the 50 ms alarm level | `bd-i4koc` |
+| 5 | Under 15% overhead; 100 MB in 30 s, edits in 3 s, artifacts in 10 s | Unproven | The test named "full pipeline simulation" only classifies a command and handles JSON in memory | `bd-eh0nw.7` |
+| 6 | Admission matches what workers can take | Partial | Worker and dispatcher disagree on free CPU. Fix on `main`, unreleased | `bd-cub1a`, `bd-zuqsa`, `bd-is4t8` |
+| 7 | Disk protection without needless refusals | Partial | Under the unreleased rule budgets would average 10.9 GiB for builds that grow 3.9, and 14.1 with fixed estimates only. Written space is counted twice | `bd-e4yxe`, `bd-xpan4.1`, `.3` (new) |
+| 8 | State survives restart and reboot | Partial | Per `bd-qr44z`, builds survived a daemon restart. Ownership and learned sizes are on tmpfs, so a reboot erases them | `bd-xpan4.2` (new) |
+| 9 | Fixes reach busy dispatchers | Partial | 2.1.48 was on disk here while 2.1.47 kept running | `bd-xpan4.4` (new) |
+| 10 | Correct artifacts return | Not exercised | Neither test build started | `bd-eh0nw.8` |
+| 11 | Windows workers | Failing | `wsurf` refuses every build. No Windows release asset | `bd-wlkkr`, `bd-3bh1b` |
+| 12 | Codex and Gemini hooks | Partial | Not rechecked here | `bd-eh0nw.28`, `.29` |
+| 13 | Operators see current facts | Partial | `rch daemon logs` showed eight-day-old lines without a warning | `bd-60n1u` (new), `bd-eh0nw.18` |
+| 14 | Instructions agents read are right | Partial | AGENTS.md says to re-run on exit 102 and omits exit 120 | `bd-y0jg3` (new) |
+| 15 | RABS speeds up builds | Not shown | Opt-in, no release ships it, no measured win over ordinary RCH | [RABS plan](RABS_BRIDGE_PLAN.md) |
+| 16 | Remaining promises of the original plan | 31 of 64 working, several replaced on purpose | Twelve are missing or partial and not withdrawn | `bd-3hnxh` (new, owner's decision) |
+
+**Would finishing every open bead have closed the gap?** No. Before this check no bead
+set a target for goal 1, and nothing tracked goals 8 and 9 or the double counting in
+goal 7 as work of its own. The backlog was also growing: about 370 beads created and
+246 closed in 14 days. In a sample of 30 new beads, 13 were defects in shipped binaries.
+
+### Order of work
+
+1. **Decide on 2.1.49.** It carries the measured disk budgets and lets `rchd` see CPU
+   and disk held by other dispatchers. It needs the owner's yes, including for the
+   disk budgets. Update `rch-wkr` on the workers first, because the CPU fix needs both
+   sides.
+2. **Make upgrades take effect** on busy dispatchers (`bd-xpan4.4`), or step 1 reaches
+   the busiest hosts last.
+3. **Keep what was learned** across reboots (`bd-xpan4.2`). Losing it undoes the
+   measured budgets.
+4. **Return space already written** (`bd-xpan4.1`) and **correct first-build estimates**
+   (`bd-xpan4.3`). Both are smaller gains than step 1.
+5. **Measure** (`bd-xpan4.5`). If the target is met without steps 3 and 4, lower their
+   priority.
+6. **Finish before starting.** 118 beads are in progress. Fourteen of them have their
+   code on `main`, lack only a check, and hold up 16 others (`bd-znmuo` lists them).
+
+### Ideas tested on the records
+
+Each was replayed on growth samples from this dispatcher's footprint book. The first two
+are dropped.
+
+- **Pool the risk of concurrent builds** instead of adding up their budgets. No gain at
+  equal risk: for six builds it needs 66.5 GiB at 0.58% overflow, against 65.2 GiB at
+  0.36% for the plain sum.
+- **Predict disk growth from the size of `Cargo.lock`.** No usable relation across seven
+  projects: 371 packages reached a 95th percentile of 27.7 GiB, 654 reached 8.7.
+- **Require fewer samples before trusting a project's own data.** A real but small
+  effect: one sample instead of eight lowers early budgets from 17.3 to 10.6 GiB and
+  raises stopped builds from 6.0% to 8.6%. Left as an option in `bd-xpan4.3`.
+
+### Not verified
+
+No workspace check, Clippy or test run: `sbh check --need 20G` failed (11.4% free), and
+the rules forbid building then. `cargo fmt --check` passed. Test results quoted for
+2.1.49 come from its bead. No other dispatcher was examined. The plan and README audits
+were done by read-only helper agents. Every claim that became a bead was rechecked, those
+in `bd-3hnxh` only by searching for names. The counts in goal 16 were not.
+
 ## What can an agent safely run? December 18, 2026
+
+Superseded where the December 22 section above differs. Its details still apply.
 
 **Keep ordinary RCH available. Prioritize admission and recovery before claiming a throughput gain.**
 The next release operator and the engineers working on `bd-4bq1z` and `bd-eh0nw.7` need to
