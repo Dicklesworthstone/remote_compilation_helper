@@ -27,7 +27,7 @@ mod discovery {
     use rch_common::stale_target_reap::{CARGO_CACHE_GLOB, DEFAULT_TARGET_NAME, is_safe_gc_path};
     use rustix::fs::{self, Access, AtFlags, CWD, Dir, FileType, Mode, OFlags, ResolveFlags};
     use rustix::io::Errno;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{OsStr, OsString};
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt as _;
@@ -203,28 +203,64 @@ mod discovery {
             candidates: Vec::new(),
             directories: 0,
         };
+        let mut requested = HashSet::with_capacity(count);
         for record in records.split('\n') {
             ensure!(is_safe_gc_path(record), "invalid discovery root");
+            ensure!(requested.insert(record), "duplicate discovery root");
             let path = Path::new(record);
-            let (_, identity) = open_root(path)?;
-            ensure!(
-                walk.roots.insert(path.as_os_str(), identity).is_none(),
-                "duplicate discovery root"
-            );
-        }
-        ensure!(walk.roots.len() == count, "incomplete discovery roots");
-        for path in records.split('\n').map(Path::new) {
-            let fd = reopen(path, walk.roots[path.as_os_str()])?;
-            if !walk.candidate(path)? {
-                walk.visit(path, Dir::new(fd)?, super::inventory::BASE_DEPTH)?;
+            if let Some((_, identity)) = unless_gone(path, open_root(path))? {
+                walk.roots.insert(path.as_os_str(), identity);
             }
         }
-        for (path, identity) in walk.roots {
-            reopen(Path::new(path), identity)?;
+        ensure!(requested.len() == count, "incomplete discovery roots");
+        for path in records.split('\n').map(Path::new) {
+            let Some(&identity) = walk.roots.get(path.as_os_str()) else {
+                continue;
+            };
+            let Some(fd) = unless_gone(path, reopen(path, identity))? else {
+                continue;
+            };
+            if !walk.candidate(path)? {
+                walk.visit(path, Dir::new(fd)?, super::inventory::BASE_DEPTH)
+                    .with_context(|| format!("walking {}", path.display()))?;
+            }
         }
-        output.write_all(&walk.candidates)?;
-        output.flush()?;
+        report(&walk, output)?;
         Ok(walk.directories)
+    }
+
+    /// Check every walked root once more, then write the candidates. Those of
+    /// a root that has gone since are left out.
+    fn report(walk: &Walk<'_>, output: &mut impl Write) -> Result<()> {
+        let mut gone = Vec::new();
+        for (path, identity) in &walk.roots {
+            let path = Path::new(path);
+            if unless_gone(path, reopen(path, *identity))?.is_none() {
+                gone.push(path);
+            }
+        }
+        for line in walk.candidates.split_inclusive(|byte| *byte == b'\n') {
+            let path = Path::new(OsStr::from_bytes(line.strip_suffix(b"\n").unwrap_or(line)));
+            if !gone.iter().any(|root| path.starts_with(root)) {
+                output.write_all(line)?;
+            }
+        }
+        output.flush()?;
+        Ok(())
+    }
+
+    /// `None` when the root no longer exists. Builds delete their own mirrors
+    /// while a sweep runs, and one worker's sweep names over 1,400 roots; the
+    /// shell already skips a root missing when it resolves the list. A missing
+    /// root holds nothing to collect. Every other failure, a root replaced by
+    /// another directory or a link included, still ends the walk.
+    fn unless_gone<T>(path: &Path, opened: Result<T>) -> Result<Option<T>> {
+        match opened {
+            Err(error) if error.downcast_ref() == Some(&Errno::NOENT) => Ok(None),
+            result => result
+                .map(Some)
+                .with_context(|| format!("discovery root {}", path.display())),
+        }
     }
 
     pub(super) fn reopen(path: &Path, expected: (u64, u64)) -> Result<rustix::fd::OwnedFd> {
@@ -364,6 +400,52 @@ mod discovery {
         }
 
         #[test]
+        fn a_root_that_vanished_is_left_out_and_a_replaced_one_ends_the_walk() {
+            let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+            let kept = fixture.join("kept ");
+            let vanished = fixture.join("vanished");
+            for root in [&kept, &vanished] {
+                fs::create_dir_all(root.join(".rch-target")).unwrap();
+            }
+            let expected = format!("{}\n", kept.join(".rch-target").display());
+            let args = ["2", ".rch-target"].map(OsString::from);
+            let input = format!("{}\n{}\n", vanished.display(), kept.display());
+            let (_, kept_identity) = open_root(&kept).unwrap();
+            let (_, identity) = open_root(&vanished).unwrap();
+            let walk = Walk {
+                roots: HashMap::from([
+                    (kept.as_os_str(), kept_identity),
+                    (vanished.as_os_str(), identity),
+                ]),
+                patterns: Vec::new(),
+                candidates: format!("{}\n{expected}", vanished.join(".rch-target").display())
+                    .into_bytes(),
+                directories: 0,
+            };
+
+            // Gone before the walk, and gone between the walk and its report.
+            fs::rename(&vanished, fixture.join("moved")).unwrap();
+            let mut output = Vec::new();
+            run(&args, input.as_bytes(), &mut output).unwrap();
+            assert_eq!(output, expected.as_bytes());
+            output.clear();
+            report(&walk, &mut output).unwrap();
+            assert_eq!(output, expected.as_bytes());
+
+            // Another directory, then a link, at the same path.
+            fs::create_dir(&vanished).unwrap();
+            output.clear();
+            let error = format!("{:#}", report(&walk, &mut output).unwrap_err());
+            assert!(error.contains(vanished.to_str().unwrap()), "{error}");
+            assert!(error.contains("discovery root changed"), "{error}");
+            fs::rename(&vanished, fixture.join("replacement")).unwrap();
+            symlink(&kept, &vanished).unwrap();
+            assert!(report(&walk, &mut output).is_err());
+            assert!(run(&args, input.as_bytes(), &mut output).is_err());
+            assert!(output.is_empty());
+        }
+
+        #[test]
         fn overlapping_discovery_rejects_replaced_roots_and_partial_records() {
             let fixture = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
             let base = fixture.join("base");
@@ -376,7 +458,7 @@ mod discovery {
             assert!(reopen(&base, identity).is_err());
             symlink(&moved, &alias).unwrap();
             let args = ["2", ".rch-target"].map(OsString::from);
-            for other in [&alias, &moved, &fixture.join("absent")] {
+            for other in [&alias, &moved] {
                 let input = format!("{}\n{}\n", moved.display(), other.display());
                 let mut output = Vec::new();
                 assert!(run(&args, input.as_bytes(), &mut output).is_err());
