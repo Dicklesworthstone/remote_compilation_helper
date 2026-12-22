@@ -16,7 +16,7 @@ use rch_common::footprints::{FootprintReset, FootprintSnapshot, validate_selecti
 use rch_common::job_identity::canonical_wrapper;
 use rch_common::{
     BuildCancellationMetadata, BuildHeartbeatPhase, BuildHeartbeatRequest, BuildLocation,
-    BuildRecord, BuildStats, CommandTimingBreakdown, SavedTimeStats,
+    BuildRecord, BuildStats, CommandTimingBreakdown, SavedTimeStats, SelectionBlocker,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -848,6 +848,9 @@ pub struct BuildHistory {
     /// At most one worker reserved for the oldest starving waiter (bd-decdd).
     /// Never held while taking `queued`.
     queue_hold: Mutex<Option<QueueHold>>,
+    /// What stopped each waiting build in its latest selection round, by queue ID.
+    /// Kept out of `queued`, whose rows are journaled. Never held while taking `queued`.
+    queue_blockers: Mutex<HashMap<u64, Vec<SelectionBlocker>>>,
     /// Maximum capacity for history.
     capacity: usize,
     /// Maximum queue depth (0 = unlimited).
@@ -911,6 +914,7 @@ impl BuildHistory {
             source_topology_fences: Mutex::new(Vec::new()),
             queued: RwLock::new(VecDeque::new()),
             queue_hold: Mutex::new(None),
+            queue_blockers: Mutex::new(HashMap::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             next_id: AtomicU64::new(initial_id),
@@ -3200,6 +3204,31 @@ impl BuildHistory {
         }
     }
 
+    /// Keep what stopped `queue_id` in its latest selection round.
+    pub fn note_queue_blockers(&self, queue_id: u64, blockers: Vec<SelectionBlocker>) {
+        self.queue_blockers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(queue_id, blockers);
+    }
+
+    /// What stopped `queue_id` in its latest selection round, while it waits.
+    pub fn queue_blockers_of(&self, queue_id: u64) -> Vec<SelectionBlocker> {
+        self.queue_blockers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&queue_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn forget_queue_blockers(&self, queue_id: u64) {
+        self.queue_blockers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&queue_id);
+    }
+
     /// Dequeue the next build (FIFO).
     ///
     /// Called when a worker becomes available.
@@ -3870,6 +3899,7 @@ impl BuildHistory {
             source_topology_fences: Mutex::new(source_topology_fences),
             queued: RwLock::new(queued),
             queue_hold: Mutex::new(None),
+            queue_blockers: Mutex::new(HashMap::new()),
             capacity,
             max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
             next_id: AtomicU64::new(initial_id),

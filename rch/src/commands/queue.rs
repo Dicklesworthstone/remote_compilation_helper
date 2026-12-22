@@ -245,6 +245,9 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                     style.muted("position:"),
                     style.value(&build.position.to_string())
                 );
+                if let Some(blocked) = queue_blocked_display(build) {
+                    println!("      {} {}", style.muted("blocked by:"), blocked);
+                }
 
                 if ctx.is_verbose() {
                     debug!(target: "rch::verbose", build_id = build.id, "rendering verbose queued build details");
@@ -407,10 +410,19 @@ fn stale_slot_warning(build: &ActiveBuildFromApi) -> Option<String> {
 }
 
 fn queue_wait_display(build: &QueuedBuildFromApi) -> String {
-    match &build.estimated_start {
+    // The daemon estimates once, from its own builds. A moment already past says nothing.
+    let ahead = build.estimated_start.as_ref().filter(|start| {
+        chrono::DateTime::parse_from_rfc3339(start).is_ok_and(|start| start > chrono::Utc::now())
+    });
+    match ahead {
         Some(start) => format!("{} · estimated start {start}", build.wait_time),
         None => build.wait_time.clone(),
     }
+}
+
+/// Why the build still waits, from its latest selection round.
+fn queue_blocked_display(build: &QueuedBuildFromApi) -> Option<String> {
+    rch_common::SelectionBlocker::describe(&build.blocked_by)
 }
 
 fn format_project_id_for_queue(project_id: &str) -> String {
@@ -932,10 +944,24 @@ mod tests {
         let ordinary = "p::clean-overlay::x";
         assert_eq!(format_project_id_for_queue(ordinary), ordinary);
         assert_eq!(queue_wait_display(&queued), "4m 12s");
-        queued.estimated_start = Some("2026-01-01T01:00:00Z".into());
+        queued.estimated_start = Some("2126-01-01T01:00:00Z".into());
         assert_eq!(
             queue_wait_display(&queued),
-            "4m 12s · estimated start 2026-01-01T01:00:00Z"
+            "4m 12s · estimated start 2126-01-01T01:00:00Z"
+        );
+        queued.estimated_start = Some("2026-01-01T01:00:00Z".into());
+        assert_eq!(queue_wait_display(&queued), "4m 12s");
+
+        // An older daemon sends no blockers.
+        assert_eq!(queue_blocked_display(&queued), None);
+        queued.blocked_by = serde_json::from_value(serde_json::json!([
+            {"cause": "disk_headroom_reserved", "workers": ["w1", "w2"]},
+            {"cause": "slots.insufficient", "workers": ["w3"]}
+        ]))
+        .unwrap();
+        assert_eq!(
+            queue_blocked_display(&queued).as_deref(),
+            Some("disk_headroom_reserved (w1, w2), slots.insufficient (w3)")
         );
     }
 

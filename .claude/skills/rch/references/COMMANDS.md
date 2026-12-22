@@ -48,6 +48,7 @@ rch status [-w|--workers] [-J|--jobs]
 rch status --fleet                     # desired vs live worker grouping, dominant problem class, absence alerts
 rch status --remediation               # bands tagged operator-action / self-healing / normal fail-open
 rch queue [-w|--watch] [-f|--follow]   # follow = stream build events (tail -f)
+                                       # 2.1.49+: "blocked by:" names what a waiting build waits for (--json: queued_builds[].blocked_by)
 rch cancel [<build_id>] [-a|--all] [-f|--force] [-y|--yes] [-n|--dry-run]
 ```
 
