@@ -521,9 +521,9 @@ fn same_process_recovers_complete_result_after_partial_ack_in_either_order() {
         let hello = admit_retention(&mut peer);
         let scheduled = worker.last_reconnect();
         assert_eq!(scheduled["completed_delivery"], true);
-        assert!(
-            (125..=250).contains(&scheduled["delay_ms"].as_u64().unwrap()),
-            "complete acknowledged delivery must reset short-session backoff: {scheduled}"
+        assert_eq!(
+            scheduled["delay_ms"], 0,
+            "a complete acknowledged delivery earns one immediate reconnect: {scheduled}"
         );
         assert_eq!(hello["incarnation"], identity["incarnation"]);
         assert_eq!(hello["retained_result_available"], false);
@@ -534,10 +534,11 @@ fn same_process_recovers_complete_result_after_partial_ack_in_either_order() {
         worker.assert_alive();
         drop(peer);
 
-        // The same durable release cannot keep resetting later connections.
-        // These use the actual process supervisor and duplicate-execution/ACK
-        // handling, not a manufactured successful-session counter.
-        for ceiling in [500, 1000] {
+        // The same durable release cannot keep resetting later connections:
+        // the delay starts again at its first step and grows. These use the
+        // actual process supervisor and duplicate-execution/ACK handling, not
+        // a manufactured successful-session counter.
+        for ceiling in [250, 500] {
             let mut peer = Peer::accept(&listener, &mut worker);
             admit_retention(&mut peer);
             let scheduled = worker.last_reconnect();
