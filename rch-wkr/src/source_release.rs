@@ -72,6 +72,9 @@ mod unix {
         token: String,
         selector: OsString,
         expected: Vec<u8>,
+        /// The claim digest to probe for. A source waiter is given it. A pair is
+        /// locked before its claim is published, so a pair waiter finds it.
+        digest: Option<String>,
     }
 
     impl Request {
@@ -110,12 +113,15 @@ mod unix {
             if arguments[5].as_bytes() != release.as_bytes() {
                 return Err(invalid("invalid source release request"));
             }
+            let digest = (mode == ReleaseMode::Source)
+                .then(|| String::from_utf8_lossy(selector).into_owned());
             Ok(Self {
                 mode,
                 registry: PathBuf::from(&arguments[2]),
                 token,
                 selector: arguments[4].clone(),
                 expected: format!("{release}\n").into_bytes(),
+                digest,
             })
         }
     }
@@ -141,7 +147,7 @@ mod unix {
                 _ => REFUSED,
             };
         }
-        match Request::parse(arguments).and_then(|request| wait(&request)) {
+        match Request::parse(arguments).and_then(|mut request| wait(&mut request)) {
             Ok(status) => status,
             Err(error) => {
                 diagnostic(&format!("RCH: source release wait failed: {error}"));
@@ -150,7 +156,7 @@ mod unix {
         }
     }
 
-    fn wait(request: &Request) -> Result<i32> {
+    fn wait(request: &mut Request) -> Result<i32> {
         let mut incoming = Vec::new();
         let mut descriptors = [PollFd::from_borrowed_fd(
             rustix::stdio::stdin(),
@@ -259,6 +265,7 @@ mod unix {
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Observation {
+        BeforeDigestSearch,
         BeforeInventory,
         AfterRecordRead,
         BeforeFinalCheck,
@@ -381,10 +388,51 @@ mod unix {
         Ok((record, content))
     }
 
+    /// The one digest this token's active and cancelled records carry, or None
+    /// while it has no record or its records disagree. This reads the whole
+    /// registry, which can hold tens of thousands of names, so it runs without
+    /// the metadata lock that every admission needs. It only tells `snapshot`
+    /// which names to check under that lock.
+    fn find_digest(request: &Request) -> Result<Option<String>> {
+        let root = Directory::new(rustix::fs::open(
+            &request.registry,
+            directory_flags(),
+            Mode::empty(),
+        )?)?;
+        let cancelled = Directory::new(rustix::fs::openat(
+            &root.descriptor,
+            "cancelled",
+            directory_flags(),
+            Mode::empty(),
+        )?)?;
+        let prefix = format!("{}.", request.token).into_bytes();
+        let mut found: Option<String> = None;
+        for directory in [&root, &cancelled] {
+            for name in listing(directory, &prefix)? {
+                let (digest, _) = record_name(&name, &prefix)?;
+                if found
+                    .as_deref()
+                    .is_some_and(|existing| existing.as_bytes() != digest)
+                {
+                    return Ok(None);
+                }
+                found = Some(String::from_utf8_lossy(digest).into_owned());
+            }
+        }
+        Ok(found)
+    }
+
     fn snapshot(
-        request: &Request,
+        request: &mut Request,
         mut observe: impl FnMut(Observation) -> Result<()>,
     ) -> Result<bool> {
+        if request.digest.is_none() {
+            observe(Observation::BeforeDigestSearch)?;
+            request.digest = find_digest(request)?;
+        }
+        let Some(wanted) = request.digest.clone() else {
+            return Ok(false);
+        };
         let root = Directory::new(rustix::fs::open(
             &request.registry,
             directory_flags(),
@@ -414,42 +462,30 @@ mod unix {
         )?)?;
         let mut directories = vec![root, cancelled];
         let prefix = format!("{}.", request.token).into_bytes();
-        let mut names = Vec::new();
-        if request.mode == ReleaseMode::Source {
-            let digest = request
-                .selector
-                .to_str()
-                .ok_or_else(|| invalid("invalid source digest"))?;
-            // Two constant-cost name probes for a healthy source holder. Do not
-            // inventory retained receipts unless this invocation has a fence.
-            let active = candidate(
-                &directories[0],
-                &format!("{}.{digest}.cancelling", request.token),
-            )?;
-            let terminal = candidate(
-                &directories[1],
-                &format!("{}.{digest}.claim", request.token),
-            )?;
-            if !active && !terminal {
-                return Ok(false);
-            }
-            observe(Observation::BeforeInventory)?;
-            names.push(listing(&directories[0], &prefix)?);
-            names.push(listing(&directories[1], &prefix)?);
-        } else {
-            observe(Observation::BeforeInventory)?;
-            names.push(listing(&directories[0], &prefix)?);
-            names.push(listing(&directories[1], &prefix)?);
-            if !names[0]
-                .iter()
-                .any(|name| name.as_bytes().ends_with(b".cancelling"))
-                && !names[1]
-                    .iter()
-                    .any(|name| name.as_bytes().ends_with(b".claim"))
+        // Constant-cost name probes for a healthy holder. Do not inventory
+        // retained receipts unless this invocation has a fence.
+        let recorded = |directory: usize, extension: &str| {
+            candidate(
+                &directories[directory],
+                &format!("{}.{wanted}.{extension}", request.token),
+            )
+        };
+        if !recorded(0, "cancelling")? && !recorded(1, "claim")? {
+            // A found digest stands only while it names a live record. Without
+            // one, the next snapshot searches again.
+            if request.mode == ReleaseMode::Pair
+                && !recorded(0, "claim")?
+                && !recorded(0, "pending")?
             {
-                return Ok(false);
+                request.digest = None;
             }
+            return Ok(false);
         }
+        observe(Observation::BeforeInventory)?;
+        let mut names = vec![
+            listing(&directories[0], &prefix)?,
+            listing(&directories[1], &prefix)?,
+        ];
         for name in &CHILD_NAMES[1..] {
             let directory = Directory::new(rustix::fs::openat(
                 &directories[0].descriptor,
@@ -480,7 +516,7 @@ mod unix {
         let Some(digest) = one_digest else {
             return Ok(false);
         };
-        if request.mode == ReleaseMode::Source && digest != request.selector.as_bytes() {
+        if digest != wanted.as_bytes() {
             return Ok(false);
         }
         let active = records.contains_key(&(0, Kind::Claim));
@@ -606,7 +642,7 @@ mod unix {
             }
 
             fn observed(&self) -> bool {
-                snapshot(&self.request("source", &self.digest), |_| Ok(())).unwrap_or(false)
+                snapshot(&mut self.request("source", &self.digest), |_| Ok(())).unwrap_or(false)
             }
         }
 
@@ -669,12 +705,79 @@ mod unix {
             let registry = Registry::new(b"/root\n");
             registry.record("", "claim");
             assert!(
-                !snapshot(&registry.request("source", &registry.digest), |stage| {
+                !snapshot(&mut registry.request("source", &registry.digest), |stage| {
                     assert_ne!(stage, Observation::BeforeInventory);
                     Ok(())
                 })
                 .unwrap()
             );
+        }
+
+        #[test]
+        fn pair_searches_for_its_digest_once_then_only_probes_names() {
+            let registry = Registry::new(b"/root\n");
+            let mut request = registry.request("pair", "/root");
+            // The pair is locked before its claim exists.
+            assert!(!snapshot(&mut request, |_| Ok(())).unwrap());
+            assert_eq!(request.digest, None);
+            registry.record("", "pending");
+            assert!(!snapshot(&mut request, |_| Ok(())).unwrap());
+            assert_eq!(request.digest.as_deref(), Some(registry.digest.as_str()));
+            std::fs::rename(
+                registry
+                    .root
+                    .join(format!("abc-123.{}.pending", registry.digest)),
+                registry
+                    .root
+                    .join(format!("abc-123.{}.claim", registry.digest)),
+            )
+            .unwrap();
+            assert!(
+                !snapshot(&mut request, |stage| {
+                    assert_ne!(stage, Observation::BeforeDigestSearch);
+                    assert_ne!(stage, Observation::BeforeInventory);
+                    Ok(())
+                })
+                .unwrap()
+            );
+            registry.record("", "cancelling");
+            assert!(snapshot(&mut request, |_| Ok(())).unwrap());
+        }
+
+        #[test]
+        fn pair_digest_search_does_not_need_the_metadata_lock() {
+            let registry = Registry::new(b"/root\n");
+            registry.record("", "claim");
+            let mut request = registry.request("pair", "/root");
+            let mutex = File::open(registry.root.join("metadata.lock")).unwrap();
+            rustix::fs::flock(&mutex, FlockOperation::NonBlockingLockExclusive).unwrap();
+            assert!(snapshot(&mut request, |_| Ok(())).is_err());
+            assert_eq!(request.digest.as_deref(), Some(registry.digest.as_str()));
+            rustix::fs::flock(&mutex, FlockOperation::Unlock).unwrap();
+        }
+
+        #[test]
+        fn pair_searches_again_once_its_record_is_gone() {
+            let registry = Registry::new(b"/root\n");
+            let first = registry.record("", "claim");
+            let mut request = registry.request("pair", "/root");
+            assert!(!snapshot(&mut request, |_| Ok(())).unwrap());
+            std::fs::rename(first, registry.owner.path().join("retained-claim")).unwrap();
+            let content = b"/root\n/dependency\n";
+            let digest: String = Sha256::digest(content)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            std::fs::write(
+                registry
+                    .root
+                    .join("cancelled")
+                    .join(format!("abc-123.{digest}.claim")),
+                content,
+            )
+            .unwrap();
+            assert!(!snapshot(&mut request, |_| Ok(())).unwrap());
+            assert!(snapshot(&mut request, |_| Ok(())).unwrap());
         }
 
         #[test]
@@ -737,12 +840,12 @@ mod unix {
             registry.record("", "cancelling");
             assert!(
                 snapshot(
-                    &registry.request("pair", "/dependency with spaces"),
+                    &mut registry.request("pair", "/dependency with spaces"),
                     |_| Ok(())
                 )
                 .unwrap()
             );
-            assert!(!snapshot(&registry.request("pair", "/different"), |_| Ok(())).unwrap());
+            assert!(!snapshot(&mut registry.request("pair", "/different"), |_| Ok(())).unwrap());
         }
 
         #[test]
@@ -803,7 +906,7 @@ mod unix {
             for replacement in [false, true] {
                 let registry = Registry::new(b"/root\n");
                 let record = registry.record("cancelled", "claim");
-                let result = snapshot(&registry.request("source", &registry.digest), |stage| {
+                let result = snapshot(&mut registry.request("source", &registry.digest), |stage| {
                     if stage == Observation::BeforeFinalCheck {
                         if replacement {
                             std::fs::rename(
@@ -824,7 +927,7 @@ mod unix {
             for own in [false, true] {
                 let registry = Registry::new(b"/root\n");
                 registry.record("cancelled", "claim");
-                let result = snapshot(&registry.request("source", &registry.digest), |stage| {
+                let result = snapshot(&mut registry.request("source", &registry.digest), |stage| {
                     if stage == Observation::BeforeFinalCheck {
                         let name = if own {
                             format!("abc-123.{}.pending", registry.digest)
@@ -850,7 +953,7 @@ mod unix {
             ] {
                 let registry = Registry::new(b"/root\n");
                 registry.record("cancelled", "claim");
-                let result = snapshot(&registry.request("source", &registry.digest), |stage| {
+                let result = snapshot(&mut registry.request("source", &registry.digest), |stage| {
                     if stage == Observation::BeforeFinalCheck {
                         let original = if name == "registry" {
                             registry.root.clone()
