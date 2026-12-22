@@ -6,7 +6,8 @@
 # Borrow only a free FD; never reopen paths or overwrite inherited authority.
 rch_scope_launch_fds() {
     __sl_open_fds=
-    case "$(uname -s)" in
+    rch_detect_platform || return 1
+    case "$rch_launch_platform" in
         Linux)
             rch_check_procfs_namespace || return 1
             __sl_fd_dir=/proc/$rch_self_pid/fd
@@ -86,7 +87,8 @@ rch_scope_launch_select() {
 rch_scope_launch_process() {
     rch_launch_group= rch_launch_birth=
     rch_valid_pgid "$1" || return 2
-    if [ "$(uname -s)" = Darwin ]; then
+    rch_detect_platform || return 2
+    if [ "$rch_launch_platform" = Darwin ]; then
         if ! rch_darwin_process "$1"; then
             # Only independent ESRCH proves this process absent after libproc
             # failure. This never proves group absence or authorizes signals.
@@ -127,8 +129,9 @@ rch_scope_launch_linux_stat() {
 # Linux uptime is monotonic, including suspend. Keep its hundredths so a cap
 # does not expire early because its starting fractional second was discarded.
 rch_scope_launch_clock() {
-    if [ "$(uname -s)" = Darwin ]; then
-        # The native RAW clock retains Darwin's suspend-inclusive time domain.
+    rch_detect_platform || return 1
+    if [ "$rch_launch_platform" = Darwin ]; then
+        # The native Darwin RAW clock includes suspend time.
         rch_observation_budget
         rch_wkr_locate || return 1
         rch_launch_now=$(rch_control_capture "${rch_observation_seconds}s" \
@@ -183,7 +186,9 @@ rch_scope_launch_binding_matches() {
 rch_scope_launch_kill_self() {
     if [ "$rch_scope_bound" = 1 ]; then
         rch_scope_operation kill
-    elif [ "$(uname -s)" = Darwin ]; then
+    elif ! rch_detect_platform; then
+        return 1
+    elif [ "$rch_launch_platform" = Darwin ]; then
         # Kernel membership grants this in-session authority, never a receipt.
         rch_valid_pgid "$rch_pgid" || return 1
         rch_wkr_locate || return 1
@@ -259,7 +264,7 @@ rch_scope_launch_child() {
                 exit 255
             fi
             if [ "$__sl_clock_read" = 1 ] && [ "$((rch_launch_now - __sl_started))" -ge "$((__sl_limit * 100))" ]; then
-                (umask 077; set -C; printf '%s\n' deadline > "$__sl_control/deadline") || :
+                (umask 077; set -C; printf "%s\n" deadline > "$__sl_control/deadline") || :
                 rch_scope_launch_deadline_marker "$__sl_marker"
                 rch_scope_launch_kill_self
                 exit 255
@@ -276,7 +281,7 @@ rch_scope_launch_child() {
     wait "$__sl_payload"; __sl_status=$?
     [ "$__sl_cancelled" != 1 ] || __sl_status=143
     # Payload status is NOT completion: the parent must prove tree cleanup.
-    (umask 077; set -C; printf 'RCH_SCOPED_RESULT_V1:%s:%s:%s:%s\n' \
+    (umask 077; set -C; printf "RCH_SCOPED_RESULT_V1:%s:%s:%s:%s\n" \
         "$__sl_build" "$rch_pgid" "$rch_start" "$__sl_status" > "$__sl_control/result.tmp") &&
         mv "$__sl_control/result.tmp" "$__sl_control/result" || exit 255
     while :; do sleep 1 3>&- || exit 255; done
@@ -284,11 +289,12 @@ rch_scope_launch_child() {
 
 rch_scope_launch_read_result() {
     [ -f "$__sl_control/result" ] && [ ! -L "$__sl_control/result" ] || return 1
-    # Balance case-pattern parentheses for Darwin's bash 3.2 substitution parser.
+    rch_detect_platform || return 1
+    # Balance case-pattern parentheses for the Darwin bash 3.2 parser.
     __sl_result_metadata=$(
-        case "$(uname -s)" in
-            (Darwin) stat -f '%u:%Lp:%l:%z' "$__sl_control/result";;
-            (Linux) stat -c '%u:%a:%h:%s' -- "$__sl_control/result";;
+        case "$rch_launch_platform" in
+            (Darwin) stat -f "%u:%Lp:%l:%z" "$__sl_control/result";;
+            (Linux) stat -c "%u:%a:%h:%s" -- "$__sl_control/result";;
             (*) exit 1;;
         esac
     ) || return 1
@@ -325,7 +331,8 @@ rch_scope_launch_stop_setup() {
 # Preserve child PID and FDs. The native session launcher restores explicitly
 # closed stdio after runtime startup; inherited nonstandard FDs stay untouched.
 rch_scope_launch_exec() {
-    case "$(uname -s)" in
+    rch_detect_platform || return 125
+    case "$rch_launch_platform" in
         Linux) exec setsid "$@";;
         Darwin)
             rch_wkr_locate || return 125
@@ -371,7 +378,7 @@ rch_scope_launch_supervise() {
     rch_scope_uint "$__sl_limit" && [ "${#__sl_limit}" -le 10 ] &&
         [ "$__sl_limit" -le 2147483647 ] || return 125
     [ "$#" -gt 0 ] && rch_check_procfs_namespace || return 125
-    case "$(uname -s)" in
+    case "$rch_launch_platform" in
         Linux) command -v setsid >/dev/null 2>&1 || return 125;;
         Darwin) rch_wkr_locate || return 125;;
         *) return 125;;
@@ -428,7 +435,7 @@ rch_scope_launch_finish() {
         elif [ "$__sl_live" = 1 ]; then
             __sl_reason=exited; break
         elif [ -z "$__sl_child_start" ]; then
-            # Darwin libproc refuses a first witness racing the child's setsid().
+            # Darwin libproc refuses a first witness racing setsid() in the child.
             # Unbound, unadmitted and unreaped: re-observe until setup deadline.
             [ "$__sl_cancelled" = 0 ] || { __sl_reason=cancelled; break; }
             rch_scope_launch_clock && [ "$rch_launch_now" -lt "$__sl_setup_deadline" ] &&
@@ -493,7 +500,7 @@ rch_scope_launch_finish() {
                 # receipt loss/replacement cannot redirect or waive cleanup.
                 __sl_admission_record=$rch_record
                 __sl_admitted=1
-                (umask 077; set -C; printf '%s\n' go > "$__sl_control/go") || {
+                (umask 077; set -C; printf "%s\n" go > "$__sl_control/go") || {
                     __sl_reason=unknown; break;
                 }
             fi
@@ -591,5 +598,5 @@ rch_scope_launch_supervise "$@"
         "$rch_health_dir/receipt.supervisor.v1/go" \
         "$rch_health_dir/receipt.supervisor.v1/result" || exit 1
     rmdir -- "$rch_health_dir/receipt.supervisor.v1" "$rch_health_dir" || exit 1
-    printf '%s\n' RCH_PROCESS_HEALTH_V1
+    printf "%s\n" RCH_PROCESS_HEALTH_V1
 )

@@ -1157,8 +1157,15 @@ else
     sleep 60 &
 fi
 descendant=$!
-printf '%s %s\n' "$$" "$descendant" > "$2"
-while [ ! -e "$3" ]; do sleep 0.01; done
+printf '%s %s\n' "$$" "$descendant" > "$2" || exit 92
+# Outlast the five-second startup and three-second teardown assertions,
+# but stop even if the test runner disappears before releasing the barrier.
+attempt=0
+while [ ! -e "$3" ]; do
+    [ "$attempt" -lt 100 ] || exit 93
+    sleep 0.1 || exit 94
+    attempt=$((attempt + 1))
+done
 case "$1" in
     stdout-overflow) printf '%4097s' '';;
     stderr-overflow) printf '%4097s' '' >&2;;

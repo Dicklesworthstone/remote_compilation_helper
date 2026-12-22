@@ -1,6 +1,15 @@
 # Process-group identity shared by launch, timeout cleanup, and recovery.
 # A PID is not durable authority: bind it to the worker boot and leader start.
 set -f
+# Never inherit a platform claim. The rch-build bootstrap fills this slot
+# before launch. Fresh child shells and standalone probes fill it on demand.
+rch_launch_platform=
+rch_detect_platform() {
+    case "$rch_launch_platform" in Linux|Darwin) return 0;; esac
+    rch_launch_platform=$(uname -s) || { rch_launch_platform=; return 1; }
+    case "$rch_launch_platform" in Linux|Darwin) return 0;; *) return 1;; esac
+}
+
 # Parse exported policy as data in C locale; round positive caps upward.
 # Whole-second helpers and monotonic tick budgets share this one multiplier.
 rch_timing_micros=1000000
@@ -60,7 +69,7 @@ rch_observation_budget() {
 # its native probe has no pipe holders and is independently bounded.
 rch_observation_clock() {
     if [ ! -r /proc/uptime ]; then
-        [ "$(uname -s)" = Darwin ] || return 1
+        rch_detect_platform && [ "$rch_launch_platform" = Darwin ] || return 1
         rch_wkr_locate || return 1
         rch_timing_budget 5
         rch_observation_now=$(rch_group_timeout --signal=KILL "${rch_timing_scaled}s" \
@@ -97,7 +106,8 @@ rch_observation_clock_checked() {
 rch_check_procfs_namespace() {
     # Darwin has one PID view. Never infer this from missing Linux procfs:
     # Linux must still supply positive namespace evidence at every boundary.
-    case "$(uname -s)" in Darwin) return 0;; Linux) ;; *) return 1;; esac
+    rch_detect_platform || return 1
+    [ "$rch_launch_platform" != Darwin ] || return 0
     rch_self_pid=$(exec /bin/sh -c 'echo "$PPID"') || return 1
     while IFS= read -r rch_status_line; do
         case "$rch_status_line" in
@@ -127,7 +137,8 @@ rch_darwin_process() {
 }
 
 rch_read_boot() {
-    case "$(uname -s)" in
+    rch_detect_platform || return 1
+    case "$rch_launch_platform" in
         Linux) rch_check_procfs_namespace && cat /proc/sys/kernel/random/boot_id;;
         Darwin)
             # Boot changes can retire execution without a process census.
@@ -143,7 +154,8 @@ rch_read_boot() {
 
 # BSD stat uses -f; do not let GNU-only receipt/output checks break recovery.
 rch_file_size() {
-    case "$(uname -s)" in
+    rch_detect_platform || return 1
+    case "$rch_launch_platform" in
         Darwin) stat -f "%z" "$1";;
         Linux) stat -c "%s" -- "$1";;
         *) return 1;;
@@ -155,12 +167,12 @@ rch_file_size() {
 # Function positional arguments leave the launcher command arguments intact.
 rch_read_process() {
     rch_valid_pgid "$1" && rch_check_procfs_namespace || return 1
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$rch_launch_platform" = Darwin ]; then
         rch_darwin_process "$1" && [ "$rch_observed_pgid" = "$rch_pgid" ]
         return $?
     fi
     rch_proc_pid=$1
-    rch_observed_boot=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null) || return 1
+    IFS= read -r rch_observed_boot 2>/dev/null < /proc/sys/kernel/random/boot_id || return 1
     rch_valid_boot "$rch_observed_boot" || return 1
     rch_stat=$(cat "/proc/$rch_proc_pid/stat" 2>/dev/null) || return 1
     case "$rch_stat" in "$rch_proc_pid ("*") "*) ;; *) return 1;; esac
@@ -187,7 +199,7 @@ rch_remote_leader_matches() {
 
 # 0: match; 1: proven gone or replaced; 2: no evidence (GH #166).
 rch_remote_leader_state() {
-    rch_read_leader || { [ "$(uname -s)" != Darwin ] && [ ! -d "/proc/$rch_pgid" ] && return 1; return 2; }
+    rch_read_leader || { [ "$rch_launch_platform" = Linux ] && [ ! -d "/proc/$rch_pgid" ] && return 1; return 2; }
     [ "$rch_observed_boot" = "$rch_boot" ] && [ "$rch_observed_start" = "$rch_start" ] || return 1
 }
 
@@ -258,7 +270,7 @@ rch_read_record() {
 rch_group_state() {
     rch_check_procfs_namespace || return 2
     rch_observation_budget
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$rch_launch_platform" = Darwin ]; then
         # Darwin process zombie state is terminal for the whole task. Linux
         # needs the separate LWP census below (a zombie leader can have LWPs).
         # State "?" (e.g. a shell stuck exiting) is valid, and live in-group.
@@ -450,7 +462,7 @@ rch_posix_signal_authorized() (
     rch_requested_signal=$1
     [ "${rch_identified:-0}" = 1 ] || exit 43
     rch_check_procfs_namespace || exit 44
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$rch_launch_platform" = Darwin ]; then
         rch_self_pid=$(exec /bin/sh -c 'echo "$PPID"') || exit 44
         rch_darwin_process "$rch_self_pid" && [ "$rch_observed_pgid" != "$rch_pgid" ] || exit 44
         rch_remote_leader_matches && exit 0
@@ -568,7 +580,7 @@ rch_remote_cancel_loaded() (
     rch_kill_sent=0
     # Birth-fenced KILL precedes slow census; completion still needs census.
     if [ "$rch_mode" = kill ] && [ "${rch_scope_bound:-0}" != 1 ] &&
-        [ "${rch_identified:-0}" = 1 ] && [ "$(uname -s)" = Linux ]; then
+        [ "${rch_identified:-0}" = 1 ] && rch_detect_platform && [ "$rch_launch_platform" = Linux ]; then
         rch_kill_status=0
         rch_signal_group KILL || rch_kill_status=$?
         case "$rch_kill_status" in
@@ -1038,7 +1050,7 @@ rch_policy_enter_scope() {
 
 rch_policy_enforce() {
     rch_scope_reset
-    [ "$(uname -s)" = Linux ] || { rch_policy_refuse platform; return 125; }
+    rch_detect_platform && [ "$rch_launch_platform" = Linux ] || { rch_policy_refuse platform; return 125; }
     rch_remote_leader_matches || { rch_policy_refuse process_identity; return 125; }
     if [ -n "$rch_policy_nice" ]; then
         # util-linux -n becomes relative with POSIXLY_CORRECT. Clear that flag

@@ -1300,10 +1300,9 @@ pub(super) async fn remote_execution_lost(
     namespace: SourceAuthorityNamespace,
 ) -> anyhow::Result<bool> {
     let script = remote_execution_probe_script(namespace.registry(), identity, receipt)?;
-    let output = run_offload_ssh_command_with_stdin(
+    let output = run_offload_preflight_script(
         worker,
-        "sh -s",
-        script.as_bytes(),
+        &script,
         rch_common::timing::scale_duration(Duration::from_secs(15)),
     )
     .await?;
@@ -1607,19 +1606,15 @@ pub(super) async fn settle_remote_source_cancellation(
 fn source_authority_lock_transport(
     platform: WorkerPlatform,
     remote_cmd: &str,
-) -> (String, Option<String>) {
-    let reader = if platform.is_windows() {
-        "sh -s".to_owned()
-    } else {
-        // Preserve POSIX login initialization without putting the closure in
-        // its -c argument, and replace the login shell rather than retaining it.
-        build_remote_shell_command(platform, "exec sh -s")
-    };
+) -> (&'static str, Option<String>) {
     // Parse the entire compound command before executing any stdin consumer.
     // The pipe must remain OPEN afterward: durable source holders and source
     // pairs read their explicit release request from the same pipe.
     // An exec sh -c '<large script>' bootstrap would merely move E2BIG remotely.
-    (reader, Some(format!("{{\n{remote_cmd}\n}}\n")))
+    (
+        source_script_reader(platform),
+        Some(format!("{{\n{remote_cmd}\n}}\n")),
+    )
 }
 
 /// Supervise only this session, including waits for hierarchy and metadata
@@ -2411,28 +2406,31 @@ pub(super) async fn run_offload_ssh_command_with_stdin(
     run_offload_ssh_transport(worker, &command, Some(stdin_payload), timeout_duration).await
 }
 
-// Only the topology and manifest probes use this reader. Their finite
-// activity frame needs the source-lock utilities, but no build toolchain.
-// Most Linux workers have no OS tag. Check on the existing SSH channel
-// before reading any stdin, so a missing tool or a different OS can still
-// use the login PATH without ever retrying a partially executed probe.
-pub(super) const PREFLIGHT_STDIN_READER: &str = r#"sh -c 'if [ "$(uname -s </dev/null 2>/dev/null)" = Linux ] &&
+// Source probes and lock holders need the worker utilities, but no build
+// toolchain. Most Linux workers have no OS tag. Choose once on the existing
+// SSH channel, before reading script bytes or live heartbeat/release frames.
+// Neither a failed script nor a partial handoff is safe to retry.
+pub(super) const PREFLIGHT_STDIN_READER: &str = r#"sh -c 'if os=$(uname -s </dev/null 2>/dev/null) && [ "$os" = Linux ] &&
     command -v nohup >/dev/null && command -v flock >/dev/null && command -v sha256sum >/dev/null
 then
     exec sh -s
 fi
 exec sh -lc "exec sh -s"'"#;
 
+fn source_script_reader(platform: WorkerPlatform) -> &'static str {
+    if platform.is_windows() {
+        "sh -s"
+    } else {
+        PREFLIGHT_STDIN_READER
+    }
+}
+
 pub(super) async fn run_offload_preflight_script(
     worker: &WorkerConfig,
     script: &str,
     timeout_duration: Duration,
 ) -> anyhow::Result<Output> {
-    let reader = if WorkerPlatform::from_worker(worker).is_windows() {
-        "sh -s"
-    } else {
-        PREFLIGHT_STDIN_READER
-    };
+    let reader = source_script_reader(WorkerPlatform::from_worker(worker));
     run_offload_ssh_transport(worker, reader, Some(script.as_bytes()), timeout_duration).await
 }
 
@@ -7209,9 +7207,9 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     ) -> (tokio::process::Child, Option<String>) {
         let (remote_arg, bootstrap) = source_authority_lock_transport(platform, script);
         let expected = if platform.is_windows() {
-            "sh -s".to_owned()
+            "sh -s"
         } else {
-            build_remote_shell_command(platform, "exec sh -s")
+            PREFLIGHT_STDIN_READER
         };
         assert_eq!(remote_arg, expected);
         assert_eq!(
@@ -7826,6 +7824,7 @@ exit 43"#,
         install(
             "uname",
             r#"read -r stolen && exit 93
+if [ "$TEST_OS" = failed ]; then printf Linux; exit 1; fi
 printf '%s\n' "$TEST_OS""#,
         );
         install("nohup", "exit 94");
@@ -7848,6 +7847,7 @@ printf '%s\n' "$TEST_OS""#,
         install("sha256sum", "exit 94");
         check("Linux", "-s");
         check("Darwin", "-lc exec sh -s");
+        check("failed", "-lc exec sh -s");
     }
 
     #[test]
