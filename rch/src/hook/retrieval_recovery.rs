@@ -9,6 +9,7 @@ use super::super::cargo_output_contract::{
     CargoCallerPaths, CargoOutputCapture, CargoOutputContract,
 };
 use super::*;
+use crate::hook::ssh::RemoteSourceAuthorityLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -2303,12 +2304,7 @@ impl RecoverySession {
                 // Recovery reattaches only the identical live intent. It may
                 // not acquire a fresh grant or reopen prepared source paths.
                 let guard = super::super::ssh::recover_remote_source_authority_lock(
-                    worker,
-                    roots,
-                    None,
-                    identity,
-                    Duration::from_secs(15),
-                    namespace,
+                    worker, roots, None, identity, namespace,
                 )
                 .await?;
                 guard.release().await?;
@@ -5534,6 +5530,20 @@ impl RecoverySession {
         Ok(())
     }
     pub(crate) async fn retire_returned(&mut self) -> anyhow::Result<()> {
+        self.retire_returned_holding(None, None).await
+    }
+
+    /// Settle a returned command with the source locks this dispatcher still
+    /// holds. Dropping them first makes a loaded worker notice the lost
+    /// sessions before it can grant the same locks again, and a clean
+    /// pre-start refusal then ended "completion unconfirmed" instead of
+    /// retrying on another worker (bd-j77zi). A lock whose session is gone is
+    /// reattached.
+    pub(in crate::hook) async fn retire_returned_holding(
+        &mut self,
+        held_sources: Option<RemoteSourceAuthorityLock>,
+        held_pair: Option<RemoteSourceAuthorityLock>,
+    ) -> anyhow::Result<()> {
         if self.recipe.retired {
             self.reconcile_source_cancellation().await?;
             return self.release_retired_staging();
@@ -5553,8 +5563,12 @@ impl RecoverySession {
                 .unwrap_or(SourceAuthorityNamespace::Current)
         };
         let worker = self.recipe.worker.clone();
+        let held_sources = held_sources.and_then(RemoteSourceAuthorityLock::if_held);
+        let held_pair = held_pair.and_then(RemoteSourceAuthorityLock::if_held);
         let mut pair = if !self.recipe.pair_released {
-            if let Some((root, token)) = self.recipe.pair.clone() {
+            if held_pair.is_some() {
+                held_pair
+            } else if let Some((root, token)) = self.recipe.pair.clone() {
                 if super::super::ssh::clean_overlay_source_pair_was_released(
                     &worker, &root, &token, namespace,
                 )
@@ -5565,11 +5579,7 @@ impl RecoverySession {
                 } else {
                     Some(
                         super::super::ssh::recover_clean_overlay_source_pair(
-                            &worker,
-                            &root,
-                            &token,
-                            Duration::from_secs(15),
-                            namespace,
+                            &worker, &root, &token, namespace,
                         )
                         .await?,
                     )
@@ -5582,6 +5592,8 @@ impl RecoverySession {
         };
         let mut sources = if self.recipe.sources_released || self.recipe.source_roots.is_empty() {
             None
+        } else if held_sources.is_some() {
+            held_sources
         } else if super::super::ssh::remote_source_authority_was_released(
             &worker,
             &self.recipe.source_roots,
@@ -5605,7 +5617,6 @@ impl RecoverySession {
                     &self.recipe.source_roots,
                     pair.as_mut(),
                     &self.recipe.identity,
-                    Duration::from_secs(15),
                     namespace,
                 )
                 .await?,
@@ -5964,11 +5975,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
     .await?;
     let mut pair = if let Some((root, token)) = session.recipe.pair.clone() {
         super::super::ssh::cancel_clean_overlay_source_pair_intent(
-            &worker,
-            &root,
-            &token,
-            Duration::from_secs(15),
-            namespace,
+            &worker, &root, &token, namespace,
         )
         .await?
     } else {
@@ -6611,14 +6618,8 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
     }
     let mut pair = if let Some((root, token)) = &session.recipe.pair {
         Some(
-            super::super::ssh::recover_clean_overlay_source_pair(
-                &worker,
-                root,
-                token,
-                Duration::from_secs(15),
-                namespace,
-            )
-            .await?,
+            super::super::ssh::recover_clean_overlay_source_pair(&worker, root, token, namespace)
+                .await?,
         )
     } else {
         None
@@ -6628,7 +6629,6 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
         &session.recipe.source_roots,
         pair.as_mut(),
         &session.recipe.identity,
-        Duration::from_secs(15),
         namespace,
     )
     .await?;
@@ -18038,6 +18038,87 @@ func TestValue(t *testing.T) {{
         assert!(recipe.staging_released);
         ensure_local_retirement_complete(&writer.snapshot(), writer.recovery_ownership.as_deref())
             .unwrap();
+    }
+
+    /// bd-j77zi: a refused build still holds both of its source locks. Settling
+    /// it releases those sessions and never asks the worker for the same locks
+    /// again. This worker cannot be reached, so any such request fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_build_is_settled_with_the_source_locks_it_still_holds() {
+        use crate::hook::ssh::local_lock_holder;
+
+        let _guard = test_guard!();
+        for lost in [None, Some("sources"), Some("pair")] {
+            let (directory, writer, worker) = admitted_preparation_fixture();
+            let directory = directory.keep();
+            let identity = uuid::Uuid::new_v4().simple().to_string();
+            let remote = format!("/data/tmp/rch/held-locks-{identity}");
+            RecoverySession::begin(
+                &writer,
+                &worker,
+                vec![remote.clone()],
+                Some((remote, identity.clone())),
+                None,
+                None,
+                TransferConfig::default(),
+                directory.clone(),
+                identity.clone(),
+            )
+            .unwrap();
+            let mut session = RecoverySession {
+                recipe: load_recipe(&writer).unwrap(),
+                writer: writer.clone(),
+            };
+            session.recipe.prepared = true;
+            session.starting_execution().unwrap();
+            session.completed(120).unwrap();
+            session.returned(120).unwrap();
+
+            // Each holder answers its release request the way a worker does,
+            // after recording it. A lost holder has already exited.
+            let released = directory.join("released");
+            let mut held = Vec::new();
+            for (kind, name) in [("AUTHORITY", "sources"), ("PAIR", "pair")] {
+                let script = if lost == Some(name) {
+                    "echo READY".to_owned()
+                } else {
+                    format!(
+                        "echo READY; IFS= read -r request; \
+                         printf '%s\\n' \"$request\" >> '{}'; printf '%s\\n' \"$request\"",
+                        released.display()
+                    )
+                };
+                let request = format!("RCH_SOURCE_{kind}_RELEASE:{identity}");
+                let mut holder = local_lock_holder(&script, request).await;
+                while lost == Some(name) && holder.ensure_held().is_ok() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                held.push(holder);
+            }
+            let pair = held.pop();
+            let settled = session.retire_returned_holding(held.pop(), pair).await;
+
+            let recipe = load_recipe(&writer).unwrap();
+            assert_eq!(recipe.returned, Some(120), "{lost:?}");
+            if lost.is_none() {
+                settled.unwrap();
+                assert!(recipe.retired && recipe.sources_released && recipe.pair_released);
+                assert_eq!(
+                    std::fs::read_to_string(&released).unwrap(),
+                    format!(
+                        "RCH_SOURCE_AUTHORITY_RELEASE:{identity}\n\
+                         RCH_SOURCE_PAIR_RELEASE:{identity}\n"
+                    )
+                );
+            } else {
+                // Only the worker can settle a lost session. Until it answers,
+                // ownership stays recorded and the other lock is not released.
+                assert!(settled.is_err(), "{lost:?}");
+                assert!(!recipe.retired && !recipe.sources_released && !recipe.pair_released);
+                assert!(!released.exists(), "{lost:?}");
+            }
+        }
     }
 
     #[tokio::test]

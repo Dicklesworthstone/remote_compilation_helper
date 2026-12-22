@@ -1917,18 +1917,21 @@ struct PrelaunchDiskRefusal {
     max_growth_bytes: u64,
     min_free_bytes: u64,
     is_admission_contention: bool,
+    /// The refusal only concerns this worker at this instant, and the caller
+    /// lets the build wait for another one.
     allow_queue_on_busy: bool,
 }
 
-/// The worker refused this project's source before granting it, or its CPU slots
-/// were taken by builds this daemon cannot see, so nothing ran there. The
-/// placement was wrong, not the build, and a fleet that is busy at that instant
-/// must not turn it into a lost build (bd-1tash).
+/// The worker refused this project's source before granting it, was too slow to
+/// prepare for it, had its CPU slots taken by builds this daemon cannot see, or
+/// lost the source upload (bd-08me2), so nothing ran there. The placement was wrong,
+/// not the build, and a fleet that is busy at that instant must not turn it into
+/// a lost build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
-    /// before the build. A lock timeout or a full worker still spends a retry
-    /// attempt.
+    /// before the build. A full or slow worker, or a lost upload, still spends a
+    /// retry attempt.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
 }
@@ -1944,13 +1947,15 @@ impl PlacementRefusal {
         let cpu_busy = error
             .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
             .is_some_and(|refusal| !refusal.started && refusal.reason == "capacity_busy");
-        (live_checkout || cpu_busy || crate::transfer::source_authority_busy(error)).then_some(
-            Self {
-                preserve_attempt: live_checkout
-                    || error.is::<crate::transfer::SourcePairOccupied>(),
-                allow_queue_on_busy,
-            },
-        )
+        (live_checkout
+            || cpu_busy
+            || crate::transfer::source_authority_busy(error)
+            || error.is::<crate::transfer::SourceSetupTimedOut>()
+            || crate::transfer::source_upload_lost_transport(error))
+        .then_some(Self {
+            preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
+            allow_queue_on_busy,
+        })
     }
 }
 
@@ -1967,8 +1972,8 @@ struct RetryableRemoteFault {
     /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
     /// refusal (`started == false && growth_bytes == 0`).
     disk_refusal: Option<PrelaunchDiskRefusal>,
-    /// Present when the worker refused the source before any grant, or had no
-    /// CPU slots left for the build.
+    /// Present when the worker refused the source before any grant, was too slow
+    /// to prepare for it, had no CPU slots left, or lost the source upload.
     placement_refusal: Option<PlacementRefusal>,
 }
 
@@ -2010,6 +2015,40 @@ impl RetryableRemoteFault {
         }
     }
 
+    /// The worker refused this build's disk budget before the build started.
+    /// A worker without room, or too slow to check its disk, must not cost the
+    /// build while the others are only busy (bd-croj8). Any other failed check
+    /// is a fault, and waiting would only delay the report.
+    fn disk_refusal(
+        error: &anyhow::Error,
+        failure: &crate::transfer::RemoteBuildDiskBudgetExceeded,
+        failed_worker: WorkerId,
+        exit_code: i32,
+        allow_queue_on_busy: bool,
+    ) -> Self {
+        let summary = remote_pipeline_failure_summary(&failed_worker, error);
+        let is_admission_contention = failure.is_prelaunch_admission_refusal();
+        Self {
+            disk_refusal: Some(PrelaunchDiskRefusal {
+                free_bytes: failure.free_bytes,
+                max_growth_bytes: failure.max_growth_bytes,
+                min_free_bytes: failure.min_free_bytes,
+                is_admission_contention,
+                allow_queue_on_busy: allow_queue_on_busy
+                    && (is_admission_contention || failure.is_prelaunch_probe_timeout()),
+            }),
+            ..Self::new(
+                format!("disk admission refused: {}", failure.reason),
+                failed_worker,
+                RemoteFaultExhaustAction::ExitWithCode {
+                    code: exit_code,
+                    summary,
+                    error_code: ResourceRefusal::Disk.error_code(),
+                },
+            )
+        }
+    }
+
     fn retry_strategy(&self) -> RetrySelectionStrategy {
         if self.disk_refusal.is_some() {
             RetrySelectionStrategy::DiskHeadroom
@@ -2020,7 +2059,7 @@ impl RetryableRemoteFault {
 
     fn allows_queued_retry_on_busy(&self) -> bool {
         self.disk_refusal
-            .is_some_and(|refusal| refusal.is_admission_contention && refusal.allow_queue_on_busy)
+            .is_some_and(|refusal| refusal.allow_queue_on_busy)
             || self
                 .placement_refusal
                 .is_some_and(|refusal| refusal.allow_queue_on_busy)
@@ -2225,10 +2264,10 @@ async fn try_retry_on_bigger_worker(
             }
         }
     }
-    // If a prelaunch RCH-E330 admission refusal found no immediately idle
-    // worker, but other untried healthy workers are temporarily busy and the
-    // caller permitted queueing, wait once on that non-excluded subset rather
-    // than failing immediately with exit 120. So does a source refusal.
+    // No idle worker took the build, but untried healthy ones are only busy. If
+    // the refusal concerned just the failed worker (its disk, CPU or source
+    // tree) and the caller permits queueing, wait once for those rather than
+    // failing at once with exit 120.
     if !busy_workers.is_empty()
         && fault.allows_queued_retry_on_busy()
         && let Some(response) = ask(&busy_workers, busy_cores, true).await?
@@ -7409,36 +7448,26 @@ pub async fn run_exec(
                     // zero disk growth may relocate; started/mutating failures
                     // were already stopped fail-closed above.
                     debug_assert!(!failure.started && failure.growth_bytes == 0);
-                    let is_admission_contention = failure.is_prelaunch_admission_refusal();
                     warn!(
                         worker_id = %worker.id,
                         reason = %failure.reason,
+                        detail = %failure.detail,
                         started = failure.started,
                         growth_bytes = failure.growth_bytes,
                         free_bytes = failure.free_bytes,
                         budget_bytes = failure.max_growth_bytes,
                         min_free_bytes = failure.min_free_bytes,
-                        admission_contention = is_admission_contention,
+                        admission_contention = failure.is_prelaunch_admission_refusal(),
                         tried_workers = tried_workers.len(),
                         "Prelaunch RCH-E330 disk refusal before build start; excluding worker and retrying another eligible candidate"
                     );
-                    RetryableRemoteFault {
-                        log_reason: format!("disk admission refused: {}", failure.reason),
-                        failed_worker: worker.id.clone(),
-                        on_exhaust: RemoteFaultExhaustAction::ExitWithCode {
-                            code: release_exit_code,
-                            summary: remote_pipeline_failure_summary(&worker.id, &e),
-                            error_code: ResourceRefusal::Disk.error_code(),
-                        },
-                        disk_refusal: Some(PrelaunchDiskRefusal {
-                            free_bytes: failure.free_bytes,
-                            max_growth_bytes: failure.max_growth_bytes,
-                            min_free_bytes: failure.min_free_bytes,
-                            is_admission_contention,
-                            allow_queue_on_busy: wait_for_worker,
-                        }),
-                        placement_refusal: None,
-                    }
+                    RetryableRemoteFault::disk_refusal(
+                        &e,
+                        failure,
+                        worker.id.clone(),
+                        release_exit_code,
+                        wait_for_worker,
+                    )
                 } else if let Some(stall) = crate::transfer::find_source_sync_stall(&e) {
                     warn!(
                         "Source sync stalled on {} (phase {}, no output for {}s); failing over to another worker",

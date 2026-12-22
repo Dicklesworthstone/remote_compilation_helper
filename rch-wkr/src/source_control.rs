@@ -62,7 +62,8 @@ mod imp {
     const TICK: u64 = 20_000_000;
     const GUARDIAN: &str = "--guardian";
     const CHECKER: &str = "--checker";
-    /// Controllers match this prefix; the reason after it is for people.
+    /// Controllers match this prefix. The reason after it is for people, except
+    /// `CONTROL_TIME_LIMIT`, which the client also matches.
     const UNSETTLED: &str =
         "RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED cause=execution-or-process-settlement-unconfirmed";
     const REASON_LIMIT: usize = 512;
@@ -599,7 +600,9 @@ mod imp {
                 if interrupted.load(Ordering::SeqCst) {
                     Err(invalid("interrupted"))
                 } else if now() >= settlement {
-                    Err(invalid("the time limit passed"))
+                    Err(invalid(
+                        rch_common::source_namespace_paths::CONTROL_TIME_LIMIT,
+                    ))
                 } else {
                     Ok(())
                 }

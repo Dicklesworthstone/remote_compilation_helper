@@ -1200,7 +1200,7 @@ mod unix {
             let initial_heartbeat = heartbeat.clone();
             let (scanner, owner) = Pending::spawn(
                 timing.scan,
-                "disk probe or scan deadline reached",
+                rch_common::BuildDiskBudget::PROBE_DEADLINE,
                 move || initialize(initial_invocation, initial_heartbeat),
             )?
             .wait(heartbeat, signals)?;
@@ -1228,7 +1228,7 @@ mod unix {
             let admission_heartbeat = heartbeat.clone();
             let admission = Pending::spawn(
                 timing.admission,
-                "disk probe or scan deadline reached",
+                rch_common::BuildDiskBudget::PROBE_DEADLINE,
                 move || {
                     ledger::Registry::open(timing.reservation_lock)?.admit(
                         &reservation,

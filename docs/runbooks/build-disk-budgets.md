@@ -478,7 +478,7 @@ Typed failures use **`RCH-E330`** (`BuildDiskBudgetExceeded`):
 | Evidence | Recovery behavior |
 | --- | --- |
 | Exact `cold_required` refusal before compiler launch | After acknowledged release, `rch exec` permits one fresh cold selection. Unsupported source modes make this decision before any source-content receipt or upload. |
-| Confirmed refusal before command launch (`started: false`) | After the daemon acknowledges release, RCH may select another eligible worker while excluding the refusing worker. Exhausting alternatives reports E330. |
+| Confirmed refusal before command launch (`started: false`) | After the daemon acknowledges release, RCH may select another eligible worker while excluding the refusing worker. If the others are only busy, it waits for one after `admission`, or after `monitor_unavailable` when the disk check or the reservation lock ran out of time. Exhausting alternatives reports E330. |
 | Command started, or spawning it may have started it (`started: true`) | Stop the owned group and report the failure. Do not automatically replay the command locally or on another worker. |
 | Missing or invalid receipt, unknown execution state, or unacknowledged release | Retain uncertain ownership and use the existing no-replay recovery path. A transport error does not prove a safe pre-start refusal. |
 

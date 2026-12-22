@@ -16,6 +16,10 @@ use std::path::{Component, Path, PathBuf};
 pub const PROBE_REPLY: &str = "rch-wkr source-namespace-paths v1";
 /// A create operation could not establish the requested namespace.
 pub const REFUSAL_EXIT: i32 = 73;
+/// Reason in a worker's `RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED` refusal when
+/// the setup ran out of time. The client matches this text, and workers already
+/// in use send it, so keep it.
+pub const CONTROL_TIME_LIMIT: &str = "the time limit passed";
 const REPORT_PREFIX: &str = "RCH_SOURCE_TOPOLOGY_CHECK_V1 ";
 const MAX_REPORT_BYTES: usize = 65_535;
 const MAX_PATH_BYTES: usize = 4096;

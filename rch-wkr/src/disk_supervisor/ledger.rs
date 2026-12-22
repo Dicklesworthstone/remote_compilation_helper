@@ -6,7 +6,7 @@
 //! different verified boot can retire a record; age never grants authority.
 
 use super::{Failure, Result};
-use rch_common::types::BuildDiskReservation;
+use rch_common::types::{BuildDiskBudget, BuildDiskReservation};
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, Stat};
 use rustix::io::Errno;
@@ -362,7 +362,7 @@ impl Registry {
             heartbeat()?;
             self.check_lock(&lock)?;
             if Instant::now() >= deadline {
-                return Err(Failure::unavailable("worker reservation lock deadline"));
+                return Err(Failure::unavailable(BuildDiskBudget::LEDGER_LOCK_DEADLINE));
             }
             match rustix::fs::flock(&lock.descriptor, FlockOperation::NonBlockingLockExclusive) {
                 Ok(()) => break,
@@ -377,7 +377,7 @@ impl Registry {
         }
         self.check_lock(&lock)?;
         if Instant::now() >= deadline {
-            return Err(Failure::unavailable("worker reservation lock deadline"));
+            return Err(Failure::unavailable(BuildDiskBudget::LEDGER_LOCK_DEADLINE));
         }
         Ok(lock)
     }

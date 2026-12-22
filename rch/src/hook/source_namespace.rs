@@ -419,6 +419,20 @@ fn namespace_refusal(
         && retryable_source_admission_error(&error)
     {
         overlapping_owner_outlived_wait(error, worker)
+    } else if !admission_unconfirmed
+        && status == Some(rch_common::source_namespace_paths::REFUSAL_EXIT)
+        && detail.lines().any(|line| {
+            line.strip_prefix("RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED ")
+                .and_then(|cause| cause.split_once(": "))
+                .is_some_and(|(_, reason)| {
+                    reason.starts_with(rch_common::source_namespace_paths::CONTROL_TIME_LIMIT)
+                })
+        })
+    {
+        error.context(crate::transfer::SourceSetupTimedOut(format!(
+            "{} did not finish preparing the source folder in time",
+            worker.id
+        )))
     } else {
         error
     }
@@ -1073,6 +1087,62 @@ mod tests {
                 assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
                 assert!(format!("{error:#}").contains(refusal));
             }
+        }
+    }
+
+    /// The text is what hz3 sent on 2026-12-22. Only a completed refusal that
+    /// names the time limit is typed; any other unsettled control is a fault.
+    #[test]
+    fn a_source_setup_that_ran_out_of_time_is_typed() {
+        let worker = WorkerConfig {
+            id: rch_common::WorkerId::new("slow-worker"),
+            host: "localhost".to_owned(),
+            user: "test".to_owned(),
+            identity_file: "/tmp/test_key".to_owned(),
+            total_slots: 4,
+            priority: 1,
+            tags: vec![],
+            tools: vec![],
+            remote_base: None,
+        };
+        let unsettled = |reason: &str| {
+            format!(
+                "RCH_TOPOLOGY_PATHS_PRESENT\n\
+                 RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED \
+                 cause=execution-or-process-settlement-unconfirmed: {reason}\n"
+            )
+        };
+        let slow =
+            unsettled("the time limit passed io_psi_full_avg10=35.60 io_psi_full_avg60=30.03");
+        for (status, stderr, typed) in [
+            (Some(73), slow.clone(), true),
+            (Some(73), unsettled("the time limit passed"), true),
+            (None, slow.clone(), false),
+            (Some(137), slow.clone(), false),
+            (
+                Some(73),
+                format!("{slow}RCH_SOURCE_ADMISSION_UNCONFIRMED cause=deadline-after-success\n"),
+                false,
+            ),
+            (
+                Some(73),
+                unsettled("the guardian did not confirm its result (exit status: 73)"),
+                false,
+            ),
+            (
+                Some(73),
+                unsettled("the session was still running when the time limit passed"),
+                false,
+            ),
+        ] {
+            let error = namespace_refusal(&worker, &test_policy(), status, stderr.as_bytes());
+            assert_eq!(
+                error.is::<crate::transfer::SourceSetupTimedOut>(),
+                typed,
+                "{status:?} {stderr}"
+            );
+            assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("RCH_SOURCE_NAMESPACE_CONTROL_UNSETTLED"));
         }
     }
 

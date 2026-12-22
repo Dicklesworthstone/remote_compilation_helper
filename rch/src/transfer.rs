@@ -1481,6 +1481,23 @@ impl RemoteBuildDiskBudgetExceeded {
         !self.started && self.growth_bytes == 0 && self.reason == "admission"
     }
 
+    /// Whether the worker ran out of time while checking its disk before launch.
+    /// That says nothing about this build or about other workers. Any other
+    /// `monitor_unavailable` names a fault.
+    pub(crate) fn is_prelaunch_probe_timeout(&self) -> bool {
+        use rch_common::BuildDiskBudget;
+        !self.started
+            && self.growth_bytes == 0
+            && self.reason == "monitor_unavailable"
+            // Not equality: a note about a growth cap may follow.
+            && [
+                BuildDiskBudget::PROBE_DEADLINE,
+                BuildDiskBudget::LEDGER_LOCK_DEADLINE,
+            ]
+            .iter()
+            .any(|deadline| self.detail.starts_with(deadline))
+    }
+
     /// Whether this failure is the synthetic `with_disk_receipt_replay`
     /// fallback emitted when the supervisor died before publishing a receipt
     /// (such as when the guardian killed the group after a cancellation signal).
@@ -1650,6 +1667,13 @@ impl std::error::Error for SourceAuthorityBusy {}
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct SourcePairOccupied(pub(crate) String);
+
+/// The worker did not finish preparing the source folder in time. That step
+/// holds no source or build grant, so a leftover of it cannot affect a build on
+/// another worker.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SourceSetupTimedOut(pub(crate) String);
 
 /// The attempt failed because another owner held this worker's source.
 pub(crate) fn source_authority_busy(error: &anyhow::Error) -> bool {
@@ -3345,6 +3369,73 @@ impl std::error::Error for TransferAttemptsExhausted {
     }
 }
 
+/// The source upload ended on a transient transport failure (a timeout, or a
+/// dropped or refused connection). A refusal by the worker or an error in the
+/// project is not one.
+pub(crate) fn source_upload_lost_transport(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<TransferAttemptsExhausted>()
+        .and_then(|exhausted| exhausted.attempts.last())
+        .is_some_and(|last| last.outcome == "retryable")
+}
+
+#[cfg(test)]
+impl TransferAttemptsExhausted {
+    pub(crate) fn after_one_attempt(outcome: &'static str, detail: &str) -> Self {
+        Self {
+            attempts: vec![TransferAttemptDiagnostic {
+                attempt: 1,
+                max_attempts: 1,
+                outcome,
+                detail: detail.into(),
+            }],
+            last_error: detail.into(),
+            cause: None,
+        }
+    }
+}
+
+/// A transfer's retry budget, and which transient failures may use it.
+struct TransferRetry {
+    config: RetryConfig,
+    /// Set for an upload that holds a source-authority token. A timed-out
+    /// remote mutator may still arrive or run, and the token must be retired
+    /// through preparation cancellation first; otherwise the older upload could
+    /// start after source verification.
+    only_before_login: bool,
+}
+
+impl TransferRetry {
+    fn may_repeat(&self, error: &anyhow::Error) -> bool {
+        !self.only_before_login || ssh_failed_before_login(error)
+    }
+}
+
+impl From<&RetryConfig> for TransferRetry {
+    fn from(config: &RetryConfig) -> Self {
+        Self {
+            config: config.clone(),
+            only_before_login: false,
+        }
+    }
+}
+
+/// The transfer's own ssh client never logged in, so it cannot have started a
+/// remote command. A refused shared session ("mux_client_request_session") does
+/// not show that: ssh then opens its own connection and may run the command.
+fn ssh_failed_before_login(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<TransferError>(),
+            Some(TransferError::SyncFailed { stderr, .. })
+                if stderr.lines().any(|line| {
+                    line.starts_with("kex_exchange_identification: ")
+                        || line.starts_with("ssh: connect to host ")
+                })
+        )
+    })
+}
+
 /// Run a source-transfer operation with a full timeout budget for each attempt.
 ///
 /// The older generic transfer retry path treats `total_timeout_ms` as one shared
@@ -3354,7 +3445,7 @@ impl std::error::Error for TransferAttemptsExhausted {
 /// remote base. The injected operation makes the state machine deterministic in
 /// unit tests without presenting the injection as live network evidence.
 async fn run_source_transfer_attempts<T, F, Fut>(
-    retry: &RetryConfig,
+    retry: impl Into<TransferRetry>,
     attempt_timeout: std::time::Duration,
     operation_name: &str,
     mut operation: F,
@@ -3363,12 +3454,13 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let max_attempts = retry.max_attempts.max(1);
+    let retry = retry.into();
+    let max_attempts = retry.config.max_attempts.max(1);
     let mut attempts = Vec::with_capacity(max_attempts as usize);
 
     for attempt in 1..=max_attempts {
         if attempt > 1 {
-            sleep(retry.delay_for_attempt(attempt - 1)).await;
+            sleep(retry.config.delay_for_attempt(attempt - 1)).await;
         }
 
         let result = match tokio::time::timeout(attempt_timeout, operation(attempt)).await {
@@ -3407,7 +3499,7 @@ where
                     error
                 );
 
-                if !retryable || attempt == max_attempts {
+                if !retryable || !retry.may_repeat(&error) || attempt == max_attempts {
                     return Err(TransferAttemptsExhausted {
                         attempts,
                         last_error: detail,
@@ -5454,14 +5546,11 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         retry
     }
 
-    fn source_retry_config(&self, mut retry: RetryConfig) -> RetryConfig {
-        if self.source_authority_prefix.is_some() {
-            // A timed-out remote mutator may still arrive or run. Retire this
-            // token through preparation cancellation before retrying a job;
-            // otherwise an older upload could start after source verification.
-            retry.max_attempts = 1;
+    fn source_retry(&self, config: RetryConfig) -> TransferRetry {
+        TransferRetry {
+            config,
+            only_before_login: self.source_authority_prefix.is_some(),
         }
-        retry
     }
 
     fn artifact_retry_config_for_size(&self, bytes: u64) -> RetryConfig {
@@ -8824,7 +8913,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         if self.worker_platform.is_windows() {
             let start = std::time::Instant::now();
             let ((), attempts) = run_source_transfer_attempts(
-                &self.source_retry_config(self.transfer_config.retry.clone()),
+                self.source_retry(self.transfer_config.retry.clone()),
                 attempt_timeout,
                 "clean_overlay_base_sync",
                 |_attempt| async {
@@ -8901,7 +8990,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let start = std::time::Instant::now();
         let ((cache_status, mut attempts), duration_ms) = {
             let result = run_source_transfer_attempts(
-                &self.source_retry_config(self.transfer_config.retry.clone()),
+                self.source_retry(self.transfer_config.retry.clone()),
                 attempt_timeout,
                 "clean_overlay_base_sync",
                 |_attempt| {
@@ -9490,10 +9579,10 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Create MockRsync ONCE and share via Arc so failure counters persist across retries
         let rsync = std::sync::Arc::new(MockRsync::new(MockRsyncConfig::from_env()));
         let project_root_str = self.project_root.display().to_string();
-        let retry_config = self.source_retry_config(self.transfer_config.retry.clone());
+        let retry = self.source_retry(self.transfer_config.retry.clone());
         let attempt_timeout = self.source_sync_attempt_timeout(effective_excludes);
         let (result, _attempts) = run_source_transfer_attempts(
-            &retry_config,
+            retry,
             attempt_timeout,
             "mock_sync_to_remote",
             |_attempt| {
@@ -9564,23 +9653,19 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // Source uploads receive a full payload-aware timeout on every attempt.
         // This is intentionally independent of the remote Cargo command timeout
         // and artifact-return retry budget.
-        let retry_config = self.source_retry_config(self.transfer_config.retry.clone());
+        let retry = self.source_retry(self.transfer_config.retry.clone());
         let attempt_timeout = self.source_sync_attempt_timeout(&effective_excludes);
-        let (output, _attempts) = run_source_transfer_attempts(
-            &retry_config,
-            attempt_timeout,
-            "sync_to_remote",
-            |_attempt| {
+        let (output, _attempts) =
+            run_source_transfer_attempts(retry, attempt_timeout, "sync_to_remote", |_attempt| {
                 execute_source_rsync_attempt(self.build_sync_command(
                     worker,
                     &destination,
                     &escaped_remote_path,
                     &effective_excludes,
                 ))
-            },
-        )
-        .await
-        .map_err(anyhow::Error::new)?;
+            })
+            .await
+            .map_err(anyhow::Error::new)?;
 
         let duration = start.elapsed();
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -9739,7 +9824,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             build_cmd().as_std().get_args().collect::<Vec<_>>()
         );
 
-        let retry_config = self.source_retry_config(self.effective_rsync_retry_config());
+        let retry = self.source_retry(self.effective_rsync_retry_config());
         let attempt_timeout = self.source_sync_attempt_timeout(&effective_excludes);
         // Issue #59: silence-based stall detection rides alongside the
         // wall-clock attempt timeout. Every rsync output segment (including
@@ -9749,7 +9834,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let silence_policy = self.source_sync_silence_policy(worker, &effective_excludes);
         let mut receiver_disk_full = false;
         let result = run_command_streaming_with_retry(
-            &retry_config,
+            retry,
             "sync_to_remote_streaming",
             Some(attempt_timeout),
             silence_policy.as_ref(),
@@ -12342,7 +12427,7 @@ fn source_transfer_error_detail(err: &anyhow::Error) -> String {
 /// `streaming_error_is_retryable`) and keeps its typed [`SourceSyncStalled`]
 /// for the hook's worker-failover downcast.
 async fn run_command_streaming_with_retry<F>(
-    config: &RetryConfig,
+    retry: impl Into<TransferRetry>,
     operation_name: &str,
     source_attempt_timeout: Option<std::time::Duration>,
     silence: Option<&SyncSilencePolicy>,
@@ -12354,6 +12439,8 @@ where
 {
     let start = std::time::Instant::now();
     let mut last_error: Option<anyhow::Error> = None;
+    let retry = retry.into();
+    let config = &retry.config;
     let max_attempts = config.max_attempts.max(1);
     let mut source_attempts = Vec::with_capacity(max_attempts as usize);
 
@@ -12461,7 +12548,11 @@ where
                     config.max_attempts,
                     err
                 );
+                let may_repeat = retry.may_repeat(&err);
                 last_error = Some(err);
+                if !may_repeat {
+                    break;
+                }
             }
         }
     }
@@ -19703,6 +19794,92 @@ Number of files transferred: 42
         // upload/error pipeline, not a live SSH worker or a filled filesystem.
         pipeline.source_authority_prefix = Some("env RCH_SOURCE_TEST=owned".into());
         pipeline
+    }
+
+    /// bd-08me2: an upload that holds a source-authority token is sent again only
+    /// if its ssh client never logged in. After any other failure the first
+    /// upload may still be running on the worker.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_owned_upload_is_sent_again_only_if_ssh_never_logged_in() {
+        let _guard = test_guard!();
+        let _real = RealTransport::pin();
+        let worker = estimate_test_worker();
+        for (stderr, sent, lost_transport) in [
+            (
+                "kex_exchange_identification: read: Connection reset by peer",
+                3,
+                true,
+            ),
+            (
+                "ssh: connect to host worker.invalid port 22: Connection refused",
+                3,
+                true,
+            ),
+            (
+                "mux_client_request_session: session request failed: Session open refused by peer",
+                1,
+                true,
+            ),
+            ("client_loop: send disconnect: Broken pipe", 1, true),
+            (
+                "rsync: [receiver] mkdir failed: Permission denied (13)",
+                1,
+                false,
+            ),
+        ] {
+            for streaming in [true, false] {
+                let directory = tempfile::tempdir().unwrap();
+                let calls = directory.path().join("calls");
+                let mut pipeline = source_upload_disk_fixture(
+                    directory.path(),
+                    &format!(
+                        "echo sent >> {calls}\n\
+                         [ $(wc -l < {calls}) -lt 3 ] || exit 0\n\
+                         printf '%s\\n' '{stderr}' 'rsync: connection unexpectedly closed (0 bytes received so far) [sender]' >&2\n\
+                         exit 255",
+                        calls = escape(calls.to_string_lossy()),
+                    ),
+                );
+                pipeline.transfer_config.retry.max_attempts = 3;
+                pipeline.transfer_config.retry.base_delay_ms = 1;
+                let result = if streaming {
+                    pipeline.sync_to_remote_streaming(&worker, |_| {}).await
+                } else {
+                    pipeline.sync_to_remote(&worker).await
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&calls).unwrap().lines().count(),
+                    sent,
+                    "{stderr}, streaming={streaming}: {result:?}"
+                );
+                match result {
+                    Ok(_) => assert_eq!(sent, 3, "{stderr}, streaming={streaming}"),
+                    Err(error) => assert_eq!(
+                        source_upload_lost_transport(&error),
+                        lost_transport,
+                        "{stderr}, streaming={streaming}: {error:#}"
+                    ),
+                }
+            }
+        }
+
+        let timed_out = run_source_transfer_attempts(
+            TransferRetry {
+                config: RetryConfig {
+                    max_attempts: 3,
+                    ..RetryConfig::default()
+                },
+                only_before_login: true,
+            },
+            std::time::Duration::from_millis(10),
+            "owned upload",
+            |_attempt| std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timed_out.attempts.len(), 1);
+        assert!(source_upload_lost_transport(&anyhow::Error::new(timed_out)));
     }
 
     #[cfg(unix)]

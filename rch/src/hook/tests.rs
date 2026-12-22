@@ -11162,6 +11162,13 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 /// A worker whose CPU slots are taken is the same case, but spends an attempt;
 /// one that could not measure its load is a worker fault and does not wait.
 /// Nothing waits when the caller disabled it or after other failures.
+///
+/// bd-croj8: a disk without room waits, and so does a disk or reservation lock
+/// that was too slow to answer. Any other failed disk check is a fault.
+///
+/// bd-08me2: a source upload that lost its connection or timed out waits; one
+/// that ended on any other error does not. A worker too slow to prepare the
+/// source folder waits as well.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -11198,6 +11205,12 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         .context("clean-overlay pair acquisition failed")
     };
     let dropped = || anyhow::anyhow!("rsync error");
+    let upload_ended = |outcome: &'static str, detail: &str| {
+        anyhow::Error::new(
+            crate::transfer::TransferAttemptsExhausted::after_one_attempt(outcome, detail),
+        )
+        .context("clean-overlay base transfer failed before remote Cargo execution")
+    };
     let cpu_refused = |reason: &str| {
         anyhow::Error::new(crate::transfer::RemoteBuildCpuBudgetExceeded {
             reason: reason.into(),
@@ -11207,6 +11220,22 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             reserved_slots: 8,
             detail: "worker CPU capacity cannot cover active build reservations".into(),
             worker_id: "refused-a".into(),
+        })
+    };
+    let disk_refused = |reason: &str, detail: &str| {
+        anyhow::Error::new(crate::transfer::RemoteBuildDiskBudgetExceeded {
+            worker_id: "refused-a".into(),
+            roots: vec!["/data/projects/demo".into()],
+            reason: reason.into(),
+            started: false,
+            free_bytes: 0,
+            growth_bytes: 0,
+            max_growth_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+            min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
+            peak_output_bytes: None,
+            required_growth_bytes: None,
+            detail: detail.into(),
+            exit_code: Some(120),
         })
     };
     let full_worker = |name, error| Case {
@@ -11265,6 +11294,95 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             exchanges: &[("b cores=4", "busy")],
             placed: None,
             ..full_worker("unmeasured CPU", cpu_refused("monitor_unavailable"))
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "disk without room",
+                disk_refused("admission", "free space cannot cover the reservations"),
+            )
+        },
+        // The next two spell out what workers already in use send. The second
+        // carries the note that the client adds under a growth cap.
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "slow disk check",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "slow reservation lock",
+                disk_refused(
+                    "monitor_unavailable",
+                    "worker reservation lock deadline (worker max_build_growth_gib=8 capped it)",
+                ),
+            )
+        },
+        Case {
+            queue_when_busy: false,
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "slow disk check without queueing",
+                disk_refused("monitor_unavailable", "disk probe or scan deadline reached"),
+            )
+        },
+        Case {
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "failed disk check",
+                disk_refused(
+                    "monitor_unavailable",
+                    "stat output[0]: No such file or directory (os error 2)",
+                ),
+            )
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "slow source setup",
+                anyhow::Error::new(crate::transfer::SourceSetupTimedOut(
+                    "refused-a did not finish preparing the source folder in time".into(),
+                ))
+                .context("no source or execution grant was issued"),
+            )
+        },
+        Case {
+            placed: Some(("b", 2)),
+            ..full_worker(
+                "lost upload",
+                upload_ended(
+                    "retryable",
+                    "clean_overlay_base_sync: timed out after 30000ms",
+                ),
+            )
+        },
+        Case {
+            queue_when_busy: false,
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "lost upload without queueing",
+                upload_ended(
+                    "retryable",
+                    "clean_overlay_base_sync: timed out after 30000ms",
+                ),
+            )
+        },
+        Case {
+            exchanges: &[("b cores=4", "busy")],
+            placed: None,
+            ..full_worker(
+                "failed upload",
+                upload_ended(
+                    "fatal",
+                    "rsync: [receiver] mkdir failed: Permission denied (13)",
+                ),
+            )
         },
         Case {
             queue_when_busy: false,
@@ -11405,21 +11523,34 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             max_attempts: 3,
             source_content_receipt: false,
         };
-        let fault = match case
+        let refused = WorkerId::new("refused-a");
+        let fault = if let Some(refusal) = case
             .error
             .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
         {
-            Some(refusal) => RetryableRemoteFault::cpu_refusal(
+            RetryableRemoteFault::cpu_refusal(
                 &case.error,
                 &refusal.reason,
-                WorkerId::new("refused-a"),
+                refused,
                 120,
                 case.queue_when_busy,
-            ),
-            None => RetryableRemoteFault {
+            )
+        } else if let Some(refusal) = case
+            .error
+            .downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
+        {
+            RetryableRemoteFault::disk_refusal(
+                &case.error,
+                refusal,
+                refused,
+                120,
+                case.queue_when_busy,
+            )
+        } else {
+            RetryableRemoteFault {
                 placement_refusal: PlacementRefusal::from_error(&case.error, case.queue_when_busy),
                 ..retry_budget_test_fault("refused-a", false)
-            },
+            }
         };
         let pin = case
             .pin
