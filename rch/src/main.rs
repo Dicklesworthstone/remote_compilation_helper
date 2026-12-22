@@ -31,6 +31,7 @@ mod transfer;
 pub mod tui;
 pub mod ui;
 mod update;
+mod worker_toolchains;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -1498,6 +1499,21 @@ enum WorkersAction {
         #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u64).range(1..))]
         worker_timeout: u64,
     },
+    /// Report each Linux worker's rustup toolchains and which ones nothing still needs (read-only)
+    Toolchains {
+        /// Worker ID to inspect
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        worker: Option<String>,
+        /// Inspect every configured Linux worker
+        #[arg(long)]
+        all: bool,
+        /// Keep a toolchain a build used within this many days
+        #[arg(long, default_value_t = 14, value_parser = clap::value_parser!(u64).range(1..=3650))]
+        used_within_days: u64,
+        /// Deadline per worker, in seconds
+        #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u64).range(1..))]
+        worker_timeout: u64,
+    },
     /// Show worker runtime capabilities
     Capabilities {
         /// Refresh cached capabilities by probing workers now
@@ -1738,6 +1754,7 @@ impl WorkersAction {
         match self {
             WorkersAction::List { .. } => "list",
             WorkersAction::StaleMirrorState { .. } => "stale-mirror-state",
+            WorkersAction::Toolchains { .. } => "toolchains",
             WorkersAction::Capabilities { .. } => "capabilities",
             WorkersAction::Policy { .. } => "policy",
             WorkersAction::Probe { .. } => "probe",
@@ -5205,6 +5222,20 @@ async fn handle_workers(action: WorkersAction, ctx: &OutputContext) -> Result<()
             ..
         } => {
             handle_mirror_state(worker.as_slice(), worker_timeout, ctx).await?;
+        }
+        WorkersAction::Toolchains {
+            worker,
+            used_within_days,
+            worker_timeout,
+            ..
+        } => {
+            worker_toolchains::handle_worker_toolchains(
+                worker.as_slice(),
+                used_within_days,
+                worker_timeout,
+                ctx,
+            )
+            .await?;
         }
         WorkersAction::Capabilities { refresh, command } => {
             commands::workers_capabilities(command, refresh, ctx).await?;
@@ -11376,6 +11407,54 @@ mod tests {
     // -------------------------------------------------------------------------
     // Workers Subcommand Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn worker_toolchains_is_a_scoped_preview_with_no_way_to_remove() {
+        let _guard = test_guard!();
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["rch", "workers", "toolchains"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["one", "--all"]).is_err());
+        assert!(parse(&["--all", "--apply"]).is_err());
+        assert!(parse(&["--all", "--used-within-days", "0"]).is_err());
+        match parse(&["vmi1"]).unwrap().command {
+            Some(Commands::Workers {
+                action:
+                    WorkersAction::Toolchains {
+                        worker,
+                        all,
+                        used_within_days,
+                        worker_timeout,
+                    },
+            }) => {
+                assert_eq!(worker.as_deref(), Some("vmi1"));
+                assert!(!all);
+                assert_eq!(used_within_days, 14);
+                assert_eq!(worker_timeout, 150);
+            }
+            _ => fail_expected("Expected workers toolchains command"),
+        }
+        match parse(&["--all", "--used-within-days", "30"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Workers {
+                action:
+                    WorkersAction::Toolchains {
+                        worker: None,
+                        all: true,
+                        used_within_days: 30,
+                        ..
+                    },
+            }) => {}
+            _ => fail_expected("Expected workers toolchains --all"),
+        }
+    }
 
     #[test]
     fn mirror_state_requires_an_explicit_scope_and_uses_the_worker_staging_override() {

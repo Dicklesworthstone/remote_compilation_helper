@@ -254,7 +254,8 @@ pub fn remote_worker_binary_paths(user: &str, declared_os: Option<&str>) -> Vec<
 /// figureless `df -Pi` line for a numbered name (`D:/Backup 2024 - - - - /d`)
 /// matched at the name's `2024`, which became the inode pool. A line without
 /// either shape falls back to the first number or `-`, and then to no shift.
-const DF_COUNT_SHIFT: &str = "s=-1; n=\"^-?[0-9]+$\"; \
+/// The Windows build-start disk check (`rch` transfer) parses `df` the same way.
+pub const DF_COUNT_SHIFT: &str = "s=-1; n=\"^-?[0-9]+$\"; \
     for(c=2;c+3<=NF;c++) if(($c~n&&$(c+1)~n&&$(c+2)~n&&$(c+3)~/^([0-9]+%|-)$/) \
     ||($c==\"-\"&&$(c+1)==\"-\"&&$(c+2)==\"-\"&&$(c+3)==\"-\")){s=c-2; break}; \
     if(s<0) for(c=2;c<=NF;c++) if($c~/^([0-9]+|-)$/){s=c-2; break}; \

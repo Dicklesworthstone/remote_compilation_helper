@@ -61,6 +61,7 @@ fn unsupported_artifact_verification_is_rejected_before_execution_and_can_be_dis
             "workers stale-mirror-state",
             &["workers", "stale-mirror-state", "--all"],
         ),
+        ("workers toolchains", &["workers", "toolchains", "--all"]),
         ("fleet status", &["fleet", "status"]),
         ("fleet verify", &["fleet", "verify"]),
     ] {
@@ -4688,6 +4689,9 @@ enum FallbackDaemonFixture {
         fail_collection: bool,
         reject_test_report: bool,
         full_stderr: bool,
+        /// Before that job, build 41 is offered `warm-worker` with a warm disk
+        /// budget, and the next request finds that worker full.
+        warm_offer_first: bool,
     },
 }
 
@@ -4806,8 +4810,50 @@ impl FallbackDaemonServer {
                             retire_fixture_listener(listener.take().unwrap());
                         }
                         json!({"admission_closed": false})
-                    } else if route.starts_with("GET /select-worker?") {
+                    } else if route.starts_with("GET /select-worker?")
+                        || route.starts_with("GET /select-worker/disk-budget?")
+                    {
+                        let asked = requests
+                            .iter()
+                            .filter(|request| request.starts_with("GET /select-worker"))
+                            .count();
                         match fixture {
+                            FallbackDaemonFixture::MockCompletedJob {
+                                warm_offer_first: true,
+                                ..
+                            } if asked == 1 => {
+                                let pool = json!({
+                                    "identity": vec![1_u8; 32], "state": vec![2_u8; 32],
+                                    "retained_bytes": 5_u64 << 30,
+                                });
+                                json!({
+                                    "worker": {
+                                        "id": "warm-worker",
+                                        "host": "mock://warm-worker",
+                                        "user": "fixture",
+                                        "identity_file": "/unused/identity",
+                                        "slots_available": 4,
+                                        "reserved_slots": 1,
+                                        "speed_score": 90.0,
+                                        "disk_budget": {
+                                            "max_growth_bytes": 1_u64 << 30,
+                                            "min_free_bytes": 10_u64 << 30,
+                                            "warm_policy": {
+                                                "cold_growth_bytes": 8_u64 << 30,
+                                                "pools": [pool, null, null, null, null, null, null, null],
+                                            },
+                                        },
+                                    },
+                                    "reason": "success",
+                                    "build_id": 41,
+                                })
+                            }
+                            FallbackDaemonFixture::MockCompletedJob {
+                                warm_offer_first: true,
+                                ..
+                            } if asked == 2 => {
+                                json!({"worker": null, "reason": "all_workers_busy"})
+                            }
                             FallbackDaemonFixture::RestartDisappears => json!({
                                 "worker": null,
                                 "reason": {"selection_error": "restart_admission_barrier_active"},
@@ -4853,7 +4899,10 @@ impl FallbackDaemonServer {
                             _ => panic!("unexpected live fixture {fixture:?}"),
                         }
                     } else if route.starts_with("POST /release-worker?") {
-                        if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. }) {
+                        // Build 41 was refused before launch: it has no timing.
+                        if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
+                            && !route.contains("&build_id=41")
+                        {
                             let mut timing = String::new();
                             reader.read_line(&mut timing).unwrap();
                             release_timing = Some(serde_json::from_str(&timing).unwrap());
@@ -4915,11 +4964,23 @@ impl FallbackDaemonServer {
                             "ownership_retained": true, "slots_released": 0,
                         })
                     } else if matches!(fixture, FallbackDaemonFixture::MockCompletedJob { .. })
-                        && (route == "GET /status" || route.starts_with("POST /workers/"))
+                        && (route == "GET /status"
+                            || route.starts_with("POST /workers/")
+                            || route.starts_with("GET /workers/capabilities?"))
                     {
                         // Let old retry/quarantine code finish so the regression
                         // reports the unwanted requests instead of hanging.
                         json!({})
+                    } else if let Some(wrapper) =
+                        route.strip_prefix("GET /builds/41?local_wrapper_id=")
+                    {
+                        json!({
+                            "status": "active",
+                            "active": {
+                                "id": 41, "worker_id": "warm-worker",
+                                "local_wrapper_id": urlencoding::decode(wrapper).unwrap(),
+                            },
+                        })
                     } else if let Some(query) = route.strip_prefix("GET /builds/42?") {
                         let wrapper = query.strip_prefix("local_wrapper_id=").unwrap();
                         let wrapper = urlencoding::decode(wrapper).unwrap();
@@ -4931,7 +4992,9 @@ impl FallbackDaemonServer {
                             // the terminal record that release wrote.
                             FallbackDaemonFixture::MockCompletedJob { .. } => {
                                 let release = requests.iter().find_map(|request| {
-                                    request.strip_prefix("POST /release-worker?")
+                                    request
+                                        .strip_prefix("POST /release-worker?")
+                                        .filter(|query| query.contains("&build_id=42"))
                                 });
                                 match release {
                                     None => json!({
@@ -5650,6 +5713,7 @@ fn exec_preserves_numeric_status_without_a_second_admission() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                warm_offer_first: false,
             },
         );
         assert_eq!(run.status.code(), Some(exit_code), "{}", run.stderr);
@@ -5696,6 +5760,98 @@ fn exec_preserves_numeric_status_without_a_second_admission() {
     }
 }
 
+/// bd-fg9nb: only a plain Cargo upload can use a warm disk budget. Any other
+/// build refuses the offer before launch and needs the full budget, for which
+/// the offered worker may have no room. It used to wait for that worker alone
+/// and gave up while others were free.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_refused_warm_offer_queues_for_the_full_budget_on_any_worker() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        false,
+        true,
+        true,
+        &["--", "make"],
+        FallbackDaemonFixture::MockCompletedJob {
+            exit_code: 0,
+            stderr: "",
+            fail_collection: false,
+            reject_test_report: false,
+            full_stderr: false,
+            warm_offer_first: true,
+        },
+    );
+    let context = format!("{:?}\n{}", run.daemon_requests, run.stderr);
+    assert_eq!(run.status.code(), Some(0), "{context}");
+    assert!(!run.local_cargo_ran && !run.ssh_ran, "{context}");
+    let output = run.envelope();
+    assert_eq!(output["outcome"], "completed", "{output}");
+    assert_eq!(output["worker_id"], "mock-job-worker", "{output}");
+    let selections: Vec<_> = run
+        .daemon_requests
+        .iter()
+        .filter(|request| request.starts_with("GET /select-worker"))
+        .map(|request| {
+            [
+                "&disk_observation_version=",
+                "&disk_headroom_gib=8&",
+                "&worker=warm-worker",
+                "&worker=",
+                "&wait=1&",
+            ]
+            .map(|field| request.contains(field))
+        })
+        .collect();
+    // Invites a warm budget, asks for the full one, names the offered worker,
+    // names any worker, waits.
+    assert_eq!(
+        selections,
+        [
+            [true, false, false, false, true],
+            [false, true, true, true, false],
+            [false, true, false, false, true],
+        ],
+        "{context}"
+    );
+}
+
+/// bd-fg9nb: a receipt build, like a clean overlay, always refuses a warm disk
+/// budget, so its first request must not invite one.
+#[cfg(unix)]
+#[test]
+fn exec_receipt_build_does_not_invite_a_warm_disk_budget() {
+    for (args, invited) in [
+        (&["--", "cargo", "check"][..], true),
+        (
+            &["--source-content-receipt", "--", "cargo", "check"][..],
+            false,
+        ),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            true,
+            true,
+            args,
+            FallbackDaemonFixture::UnconfirmedSelection,
+        );
+        let invitations: Vec<_> = run
+            .daemon_requests
+            .iter()
+            .filter(|request| request.starts_with("GET /select-worker"))
+            .map(|request| request.contains("&disk_observation_version="))
+            .collect();
+        assert_eq!(
+            invitations,
+            [invited],
+            "{args:?}: {:?}\n{}",
+            run.daemon_requests,
+            run.stderr
+        );
+    }
+}
+
 /// The same diagnostic on a compile-only command still requests a runtime
 /// probe while the daemon can authenticate this admission. Cargo's report
 /// about its child must not become the observed wait of Cargo itself.
@@ -5714,6 +5870,7 @@ fn exec_cargo_child_fault_is_reported_under_the_live_owner_before_release() {
             fail_collection: false,
             reject_test_report: false,
             full_stderr: false,
+            warm_offer_first: false,
         },
     );
     assert_eq!(run.status.code(), Some(101), "{}", run.stderr);
@@ -5776,6 +5933,7 @@ fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                warm_offer_first: false,
             },
         );
         assert_eq!(
@@ -5825,6 +5983,7 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                warm_offer_first: false,
             },
         );
         assert_eq!(run.status.code(), Some(1), "{}", run.stderr);
@@ -5889,6 +6048,7 @@ fn exec_records_boundaries_before_exiting_on_remote_failure() {
             fail_collection: false,
             reject_test_report: false,
             full_stderr: false,
+            warm_offer_first: false,
         },
     );
     let after = now();
@@ -6664,6 +6824,7 @@ fn failed_collection_keeps_the_payload_exit_and_never_replays_the_command() {
                 fail_collection: true,
                 reject_test_report: args == test,
                 full_stderr,
+                warm_offer_first: false,
             },
         );
         let output = run.envelope();
@@ -6794,6 +6955,7 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
                 fail_collection: false,
                 reject_test_report: false,
                 full_stderr: false,
+                warm_offer_first: false,
             },
         );
         let context = format!("job exit {exit_code}: stderr={}", run.stderr);
@@ -6903,9 +7065,11 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         "daemon status" | "daemon logs" | "daemon admission status" => (path, "", Report),
         "workers list" | "workers discover" => (path, "", Success),
         "workers capabilities" => (path, "", Failure),
-        "workers benchmark" | "workers probe" | "workers policy" | "workers stale-mirror-state" => {
-            (path, "missing", Failure)
-        }
+        "workers benchmark"
+        | "workers probe"
+        | "workers policy"
+        | "workers stale-mirror-state"
+        | "workers toolchains" => (path, "missing", Failure),
         "workers compare" => (path, "missing another", Failure),
         "workers deploy-binary" | "workers sync-toolchain" | "workers setup" => {
             (path, "missing --dry-run", Failure)

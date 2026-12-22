@@ -217,38 +217,35 @@ fn parse_declared_components(content: &str) -> Vec<String> {
 /// Parse a rust-toolchain.toml file.
 fn parse_toolchain_file(path: &Path) -> Result<ToolchainInfo, ToolchainError> {
     let content = std::fs::read_to_string(path)?;
-    let toml: toml::Value = toml::from_str(&content)?;
-
-    let channel = toml
-        .get("toolchain")
-        .and_then(|t| t.get("channel"))
-        .and_then(|c| c.as_str())
-        .ok_or(ToolchainError::InvalidFormat)?;
-
-    parse_channel_string(channel)
+    parse_channel_string(&toolchain_file_channel(&content, false)?)
 }
 
 /// Parse a legacy rust-toolchain file (plain text channel name or TOML).
 fn parse_legacy_toolchain_file(path: &Path) -> Result<ToolchainInfo, ToolchainError> {
     let content = std::fs::read_to_string(path)?;
+    parse_channel_string(&toolchain_file_channel(&content, true)?)
+}
 
-    // rustup allows `rust-toolchain` (no extension) to be either TOML or plain text.
-    // Try TOML parsing first.
-    if let Ok(toml) = toml::from_str::<toml::Value>(&content) {
-        let channel = toml
+/// The channel a toolchain file's content names: `[toolchain] channel` in
+/// TOML. rustup also accepts a bare channel name in the legacy extensionless
+/// `rust-toolchain` file, so `legacy` allows that form when TOML fails.
+pub fn toolchain_file_channel(content: &str, legacy: bool) -> Result<String, ToolchainError> {
+    match toml::from_str::<toml::Value>(content) {
+        Ok(toml) => toml
             .get("toolchain")
             .and_then(|t| t.get("channel"))
             .and_then(|c| c.as_str())
-            .ok_or(ToolchainError::InvalidFormat)?;
-        return parse_channel_string(channel);
+            .map(str::to_owned)
+            .ok_or(ToolchainError::InvalidFormat),
+        Err(error) if !legacy => Err(error.into()),
+        Err(_) => {
+            let channel = content.trim();
+            if channel.is_empty() || channel.contains(char::is_whitespace) {
+                return Err(ToolchainError::InvalidFormat);
+            }
+            Ok(channel.to_owned())
+        }
     }
-
-    // Fallback: treat as plain text channel name (trim whitespace)
-    let channel = content.trim();
-    if channel.is_empty() || channel.contains(char::is_whitespace) {
-        return Err(ToolchainError::InvalidFormat);
-    }
-    parse_channel_string(channel)
 }
 
 /// Parse a channel string like "nightly-2024-01-15" or "stable".

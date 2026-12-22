@@ -650,6 +650,25 @@ fn cold_disk_retry_gib(
     .ok()
 }
 
+/// Ask for the full budget where the sources already are, without waiting:
+/// the warm offer chose that worker for its small budget, so it may have no
+/// room. Then queue for any worker the caller allows.
+async fn readmit_with_full_disk_budget<'a>(
+    same_worker: &'a [WorkerId],
+    allowed_workers: &'a [WorkerId],
+    wait_for_worker: bool,
+    ask: impl AsyncFn(&[WorkerId], bool) -> anyhow::Result<Option<SelectionResponse>>,
+) -> anyhow::Result<Option<(SelectionResponse, &'a [WorkerId])>> {
+    for (workers, wait) in [(same_worker, false), (allowed_workers, wait_for_worker)] {
+        if let Some(response) = ask(workers, wait).await?
+            && (response.worker.is_some() || selection_cancelled_before_start(&response))
+        {
+            return Ok(Some((response, workers)));
+        }
+    }
+    Ok(None)
+}
+
 fn source_topology_preflight_failure<'a>(
     error: &'a anyhow::Error,
     worker_id: &WorkerId,
@@ -1890,13 +1909,15 @@ struct PrelaunchDiskRefusal {
     allow_queue_on_busy: bool,
 }
 
-/// The worker refused this project's source before granting it, so nothing ran
-/// there. The placement was wrong, not the build, and a fleet that is busy at
-/// that instant must not turn it into a lost build (bd-1tash).
+/// The worker refused this project's source before granting it, or its CPU slots
+/// were taken by builds this daemon cannot see, so nothing ran there. The
+/// placement was wrong, not the build, and a fleet that is busy at that instant
+/// must not turn it into a lost build (bd-1tash).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
-    /// before the build. A lock timeout still spends a retry attempt.
+    /// before the build. A lock timeout or a full worker still spends a retry
+    /// attempt.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
 }
@@ -1907,10 +1928,18 @@ impl PlacementRefusal {
             return None;
         }
         let live_checkout = crate::transfer::sync_refused_by_live_checkout(error);
-        (live_checkout || crate::transfer::source_authority_busy(error)).then_some(Self {
-            preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
-            allow_queue_on_busy,
-        })
+        // Only a measured shortage. A worker that could not read its own load
+        // is faulty, and waiting for others would hide that.
+        let cpu_busy = error
+            .downcast_ref::<crate::transfer::RemoteBuildCpuBudgetExceeded>()
+            .is_some_and(|refusal| !refusal.started && refusal.reason == "capacity_busy");
+        (live_checkout || cpu_busy || crate::transfer::source_authority_busy(error)).then_some(
+            Self {
+                preserve_attempt: live_checkout
+                    || error.is::<crate::transfer::SourcePairOccupied>(),
+                allow_queue_on_busy,
+            },
+        )
     }
 }
 
@@ -1927,7 +1956,8 @@ struct RetryableRemoteFault {
     /// Present when relocating after a confirmed prelaunch `RCH-E330` disk
     /// refusal (`started == false && growth_bytes == 0`).
     disk_refusal: Option<PrelaunchDiskRefusal>,
-    /// Present when the worker refused the source before any grant.
+    /// Present when the worker refused the source before any grant, or had no
+    /// CPU slots left for the build.
     placement_refusal: Option<PlacementRefusal>,
 }
 
@@ -1943,6 +1973,29 @@ impl RetryableRemoteFault {
             on_exhaust,
             disk_refusal: None,
             placement_refusal: None,
+        }
+    }
+
+    /// The worker refused CPU admission before the build started.
+    fn cpu_refusal(
+        error: &anyhow::Error,
+        reason: &str,
+        failed_worker: WorkerId,
+        exit_code: i32,
+        allow_queue_on_busy: bool,
+    ) -> Self {
+        let summary = remote_pipeline_failure_summary(&failed_worker, error);
+        Self {
+            placement_refusal: PlacementRefusal::from_error(error, allow_queue_on_busy),
+            ..Self::new(
+                format!("worker CPU admission refused: {reason}"),
+                failed_worker,
+                RemoteFaultExhaustAction::ExitWithCode {
+                    code: exit_code,
+                    summary,
+                    error_code: None,
+                },
+            )
         }
     }
 
@@ -2055,12 +2108,13 @@ async fn try_retry_on_bigger_worker(
     job_mode: bool,
     required_tools: &[String],
     source_topology: &rch_common::SourceTopology,
-    isolated_source: bool,
+    source_mode: impl Into<daemon_ipc::SourceMode>,
     durable_lease: &DurableLeaseWriter,
     released_build: Option<u64>,
     reporter: &HookReporter,
 ) -> anyhow::Result<RetryWorkerSelection> {
     let estimated_cores = estimated_cores.into();
+    let source_mode = source_mode.into();
     let Some(next_attempt) = budget.next_attempt(fault) else {
         return Ok(RetryWorkerSelection::Exhausted);
     };
@@ -2088,10 +2142,9 @@ async fn try_retry_on_bigger_worker(
                 required_tools,
                 daemon_ipc::SelectionQueryIntent::Retry {
                     original_workers: worker_pin,
-                    cold: false,
                 },
                 Some(source_topology),
-                isolated_source,
+                source_mode,
             )
             .await
         })
@@ -5675,10 +5728,14 @@ pub async fn run_exec(
     // Build path topology policy from loaded config so that any normalization
     // warnings reference the configured roots rather than compiled-in defaults.
     let topology_policy = config.path_topology.to_policy();
-    let isolated_source = clean_overlay || source_content_receipt || topology_policy.is_off_root();
+    let materialized_source = clean_overlay || source_content_receipt;
+    let mut source_mode = daemon_ipc::SourceMode {
+        isolated: materialized_source || topology_policy.is_off_root(),
+        cold_budget_only: materialized_source,
+    };
     let source_topology = rch_common::SourceTopology::for_worker_namespace(
         &topology_policy,
-        isolated_source,
+        source_mode.isolated,
         &config.transfer.remote_base,
     )
     .map_err(anyhow::Error::msg)?;
@@ -5918,7 +5975,7 @@ pub async fn run_exec(
         classification.kind == Some(CompilationKind::Job),
         &required_tools,
         Some(&source_topology),
-        isolated_source,
+        source_mode,
     )
     .await
     {
@@ -5989,7 +6046,7 @@ pub async fn run_exec(
                     classification.kind == Some(CompilationKind::Job),
                     &required_tools,
                     Some(&source_topology),
-                    isolated_source,
+                    source_mode,
                 )
                 .await
                 {
@@ -6138,7 +6195,7 @@ pub async fn run_exec(
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
             Some(&source_topology),
-            isolated_source,
+            source_mode,
         )
         .await
         {
@@ -6680,9 +6737,18 @@ pub async fn run_exec(
             if let Err(error) = refresh_result {
                 warn!(%error, "Could not refresh capacity before cold disk admission");
             }
-            let preferred = vec![worker.id.clone()];
+            // This build has spent its one cold retry. A second warm offer, now
+            // or after a later failure, would end it.
+            source_mode.cold_budget_only = true;
+            let same_worker = std::slice::from_ref(&worker.id);
+            // A receipt stays bound to the worker selected for it.
+            let allowed_workers = if source_content_receipt {
+                same_worker
+            } else {
+                &preferred_workers
+            };
             let released_build = release_acknowledged.then_some(remote_build_id);
-            if let Some(next_response) =
+            let ask = async |workers: &[WorkerId], wait_for_worker: bool| {
                 dispatch_retry_selection(&durable_lease, released_build, async || {
                     daemon_ipc::query_daemon_with_mode(
                         &config.general.socket_path,
@@ -6697,23 +6763,24 @@ pub async fn run_exec(
                         Some(std::process::id()),
                         Some(&wrapper_id),
                         wait_for_worker,
-                        &preferred,
+                        workers,
                         classification.kind == Some(CompilationKind::Job),
                         &required_tools,
                         daemon_ipc::SelectionQueryIntent::Retry {
                             original_workers: &preferred_workers,
-                            cold: true,
                         },
                         Some(&source_topology),
-                        isolated_source,
+                        source_mode,
                     )
                     .await
                 })
-                .await?
-                && (next_response.worker.is_some()
-                    || selection_cancelled_before_start(&next_response))
+                .await
+            };
+            if let Some((next_response, workers)) =
+                readmit_with_full_disk_budget(same_worker, allowed_workers, wait_for_worker, ask)
+                    .await?
             {
-                current_query_preferred = preferred;
+                current_query_preferred = workers.to_vec();
                 response = next_response;
                 continue;
             }
@@ -7316,14 +7383,12 @@ pub async fn run_exec(
                     // and source ownership. The shared retry path below also
                     // requires acknowledged daemon release, excludes this
                     // worker, and consumes the ordinary bounded retry budget.
-                    RetryableRemoteFault::new(
-                        format!("worker CPU admission refused: {}", failure.reason),
+                    RetryableRemoteFault::cpu_refusal(
+                        &e,
+                        &failure.reason,
                         worker.id.clone(),
-                        RemoteFaultExhaustAction::ExitWithCode {
-                            code: release_exit_code,
-                            summary: remote_pipeline_failure_summary(&worker.id, &e),
-                            error_code: None,
-                        },
+                        release_exit_code,
+                        wait_for_worker,
                     )
                 } else if let Some(failure) =
                     e.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>()
@@ -7442,7 +7507,7 @@ pub async fn run_exec(
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
             &source_topology,
-            isolated_source,
+            source_mode,
             &durable_lease,
             release_acknowledged.then_some(remote_build_id),
             &reporter,

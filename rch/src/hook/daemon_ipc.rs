@@ -426,10 +426,7 @@ fn unresolved_toolchain_refusal(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectionQueryIntent<'a> {
     Admit,
-    Retry {
-        original_workers: &'a [WorkerId],
-        cold: bool,
-    },
+    Retry { original_workers: &'a [WorkerId] },
     Preview,
 }
 
@@ -449,9 +446,7 @@ impl SelectionQueryIntent<'_> {
         // between reading /status and actually reserving that worker.
         let caller_workers = match self {
             Self::Admit | Self::Preview => workers,
-            Self::Retry {
-                original_workers, ..
-            } => original_workers,
+            Self::Retry { original_workers } => original_workers,
         };
         if workers.len() == 1 && workers == caller_workers {
             return;
@@ -484,6 +479,27 @@ impl From<u32> for CoreRequest {
         Self {
             cores,
             job_default: false,
+        }
+    }
+}
+
+/// How a build's source reaches its worker, as far as a selection needs it.
+/// A plain bool is the isolation alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceMode {
+    /// Staged in its own namespace instead of the shared mirror.
+    pub(crate) isolated: bool,
+    /// This build refuses a warm disk budget: its source is written before the
+    /// worker's disk supervisor starts (`require_guarded_warm_source_mode`),
+    /// or it has already refused one and spent its cold retry.
+    pub(crate) cold_budget_only: bool,
+}
+
+impl From<bool> for SourceMode {
+    fn from(isolated: bool) -> Self {
+        Self {
+            isolated,
+            cold_budget_only: false,
         }
     }
 }
@@ -521,7 +537,7 @@ pub(crate) async fn query_daemon(
     job_mode: bool,
     required_tools: &[String],
     source_topology: Option<&rch_common::SourceTopology>,
-    isolated_source: bool,
+    source_mode: impl Into<SourceMode>,
 ) -> anyhow::Result<SelectionResponse> {
     query_daemon_with_mode(
         socket_path,
@@ -541,7 +557,7 @@ pub(crate) async fn query_daemon(
         required_tools,
         SelectionQueryIntent::Admit,
         source_topology,
-        isolated_source,
+        source_mode,
     )
     .await
 }
@@ -614,7 +630,7 @@ pub(crate) async fn query_daemon_dry_run_excluding(
         &[],
         SelectionQueryIntent::Preview,
         source_topology,
-        isolated_source,
+        isolated_source.into(),
         excluded_workers,
     )
     .await
@@ -673,7 +689,7 @@ pub(super) async fn query_daemon_with_mode(
     required_tools: &[String],
     intent: SelectionQueryIntent<'_>,
     source_topology: Option<&rch_common::SourceTopology>,
-    isolated_source: bool,
+    source_mode: impl Into<SourceMode>,
 ) -> anyhow::Result<SelectionResponse> {
     query_daemon_with_mode_excluding(
         socket_path,
@@ -693,7 +709,7 @@ pub(super) async fn query_daemon_with_mode(
         required_tools,
         intent,
         source_topology,
-        isolated_source,
+        source_mode.into(),
         &[],
     )
     .await
@@ -718,13 +734,14 @@ async fn query_daemon_with_mode_excluding(
     required_tools: &[String],
     intent: SelectionQueryIntent<'_>,
     source_topology: Option<&rch_common::SourceTopology>,
-    isolated_source: bool,
+    source_mode: SourceMode,
     excluded_workers: &[WorkerId],
 ) -> anyhow::Result<SelectionResponse> {
     let CoreRequest {
         cores,
         job_default: cores_job_default,
     } = cores.into();
+    let isolated_source = source_mode.isolated;
     let dry_run = intent == SelectionQueryIntent::Preview;
     if let Some(topology) = source_topology {
         topology
@@ -773,12 +790,11 @@ async fn query_daemon_with_mode_excluding(
     // Only the durable exec path can acknowledge release and obtain a cold
     // reservation after an exact prelaunch pool refusal. Legacy hooks keep
     // conservative cold admission until they support that transition.
-    // Explicit cold retries omit capability even if concurrent learning raises
-    // the cold requirement above the requested minimum. An ordinary positive
-    // minimum must not disable verified retained-pool credit.
-    if !matches!(intent, SelectionQueryIntent::Retry { cold: true, .. })
-        && (local_wrapper_id.is_some() || dry_run)
-    {
+    // A build that refuses warm budgets must not be offered one: it would give
+    // its worker back and queue a second time. That holds even if concurrent
+    // learning raises the cold requirement above the requested minimum. An
+    // ordinary positive minimum must not disable verified retained-pool credit.
+    if !source_mode.cold_budget_only && (local_wrapper_id.is_some() || dry_run) {
         query.push_str(&format!(
             "&disk_observation_version={}",
             rch_common::BuildDiskObservation::VERSION
@@ -1842,19 +1858,14 @@ mod bounded_ipc_tests {
                 "&worker=timing&worker=other&preferred_workers=timing%2Cother"
             );
         }
-        for cold in [false, true] {
-            for original_workers in [&[][..], &workers[..], &workers[1..], timing] {
-                let intent = SelectionQueryIntent::Retry {
-                    original_workers,
-                    cold,
-                };
-                let expected = if original_workers == timing {
-                    "&worker=timing"
-                } else {
-                    "&worker=timing&preferred_workers=timing"
-                };
-                assert_eq!(selectors(intent, timing), expected, "{intent:?}");
-            }
+        for original_workers in [&[][..], &workers[..], &workers[1..], timing] {
+            let intent = SelectionQueryIntent::Retry { original_workers };
+            let expected = if original_workers == timing {
+                "&worker=timing"
+            } else {
+                "&worker=timing&preferred_workers=timing"
+            };
+            assert_eq!(selectors(intent, timing), expected, "{intent:?}");
         }
     }
 
@@ -1937,10 +1948,12 @@ mod bounded_ipc_tests {
                     &[],
                     SelectionQueryIntent::Retry {
                         original_workers: &[],
-                        cold: true,
                     },
                     None,
-                    false,
+                    SourceMode {
+                        isolated: false,
+                        cold_budget_only: true,
+                    },
                 )
                 .await
                 .unwrap();
@@ -2654,7 +2667,7 @@ mod bounded_ipc_tests {
     }
 
     #[tokio::test]
-    async fn isolated_source_selection_is_explicit_for_admission_cold_retry_and_preview() {
+    async fn source_mode_selection_is_explicit_for_admission_retry_and_preview() {
         let root = rch_common::testing::short_socket_dir();
         let path = root.path().join("isolated-topology.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -2664,7 +2677,7 @@ mod bounded_ipc_tests {
         };
         let server = async {
             let mut observed = Vec::new();
-            for _ in 0..6 {
+            for _ in 0..9 {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (reader, mut writer) = stream.into_split();
                 let mut request = String::new();
@@ -2685,11 +2698,15 @@ mod bounded_ipc_tests {
                 SelectionQueryIntent::Admit,
                 SelectionQueryIntent::Retry {
                     original_workers: &[],
-                    cold: true,
                 },
                 SelectionQueryIntent::Preview,
             ] {
-                for isolated_source in [false, true] {
+                // The last one is a clean overlay or a content receipt.
+                let materialized = SourceMode {
+                    isolated: true,
+                    cold_budget_only: true,
+                };
+                for source_mode in [false.into(), true.into(), materialized] {
                     let response = query_daemon_with_mode(
                         path.to_str().unwrap(),
                         "project",
@@ -2708,7 +2725,7 @@ mod bounded_ipc_tests {
                         &[],
                         intent,
                         Some(&topology),
-                        isolated_source,
+                        source_mode,
                     )
                     .await
                     .unwrap();
@@ -2729,16 +2746,22 @@ mod bounded_ipc_tests {
             );
             assert_eq!(
                 request.contains("&isolated_source=true"),
-                index % 2 == 1,
+                index % 3 != 0,
                 "{request}"
             );
-            assert_eq!(request.contains("&dry_run=1"), index >= 4, "{request}");
+            assert_eq!(request.contains("&dry_run=1"), index >= 6, "{request}");
+            // A build that takes no warm disk budget may not invite one.
+            assert_eq!(
+                request.contains("&disk_observation_version="),
+                index % 3 != 2,
+                "{request}"
+            );
         }
     }
 
     /// bd-8csrs: only a job whose estimate is the configured default asks
-    /// rchd to fit it to the requested worker, on first admission and on the
-    /// cold retry that pins the same worker. A stated count, a plain count
+    /// rchd to fit it to the requested worker, on first admission and on a
+    /// retry that pins the same worker. A stated count, a plain count
     /// and a compilation never do.
     #[tokio::test]
     async fn only_a_default_job_estimate_is_sent_as_fittable() {
@@ -2753,7 +2776,7 @@ mod bounded_ipc_tests {
             cores: 4,
             job_default: false,
         };
-        // (cores, job_mode, cold retry, marked)
+        // (cores, job_mode, retry, marked)
         let cases = [
             (default_job, true, false, true),
             (default_job, true, true, true),
@@ -2781,8 +2804,8 @@ mod bounded_ipc_tests {
         };
         let pin = [WorkerId::new("small")];
         let client = async {
-            for (cores, job_mode, cold, _) in cases {
-                let response = if cold {
+            for (cores, job_mode, retry, _) in cases {
+                let response = if retry {
                     query_daemon_with_mode(
                         path.to_str().unwrap(),
                         "project",
@@ -2801,7 +2824,6 @@ mod bounded_ipc_tests {
                         &[],
                         SelectionQueryIntent::Retry {
                             original_workers: &pin,
-                            cold: true,
                         },
                         None,
                         false,
