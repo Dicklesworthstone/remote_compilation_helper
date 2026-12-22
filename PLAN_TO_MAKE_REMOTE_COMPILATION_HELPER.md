@@ -2325,6 +2325,9 @@ pub enum SelectionReason {
 
 ### 6.6 Compilation Deduplication
 
+> Withdrawn 2026-12-22 for ordinary RCH (bd-3hnxh). Equal command and project do not prove equal
+> source or side effects. RABS joins identical compiler actions instead.
+
 When multiple agents compile the same project simultaneously, RCH can share the result rather than running redundant compilations. This is especially valuable in multi-agent scenarios.
 
 ```rust
@@ -2448,6 +2451,9 @@ impl Daemon {
 ```
 
 ### 6.7 Cost-Benefit Analysis
+
+> Withdrawn 2026-12-22 (bd-3hnxh): a local baseline for each command, and the `always_remote` and
+> `never_remote` lists. bd-eh0nw.7 measures the benefit of offloading.
 
 Not every compilation benefits from remote execution. For very quick builds, the transfer overhead may exceed local execution time. RCH performs a cost-benefit analysis before deciding to intercept.
 
@@ -3336,6 +3342,8 @@ pub fn write_progress(buffer: &mut impl Write, line: &str) -> io::Result<()> {
 
 ### 8.4 Pre-flight Syntax Validation
 
+> The local syntax check was withdrawn 2026-12-22 (bd-3hnxh): `cargo check` is itself offloaded.
+
 Before investing time in code transfer and remote execution, validate that the compilation
 has a reasonable chance of success. This "fail-fast" approach saves significant time when
 commands have obvious errors.
@@ -3861,6 +3869,8 @@ pub async fn sync_rust_toolchain(workers: &[Worker]) -> Result<()> {
 
 ### 10.2 C/C++ Toolchain Management
 
+> Withdrawn 2026-12-22 (bd-3hnxh), with `toolchain.toml` in section 10.3.
+
 ```rust
 pub async fn sync_cpp_toolchain(workers: &[Worker]) -> Result<()> {
     let install_script = r#"
@@ -3915,6 +3925,8 @@ cc_wrapper = "ccache"
 ## 11. Configuration System
 
 ### 11.1 Configuration Hierarchy
+
+> The dispatcher's system file `/etc/rch/config.toml` was withdrawn 2026-12-22 (bd-3hnxh).
 
 Following DCG's layered approach:
 
@@ -4011,6 +4023,10 @@ RCH_BYPASS=1                   # Disable entirely
 ```
 
 ### 11.4 Project-Level Configuration
+
+> Withdrawn 2026-12-22 (bd-3hnxh): allowed and blocked workers, minimum speed, forced includes,
+> extra artifact patterns and hooks as project settings. Preferred workers, excludes, timeouts and
+> force-local exist.
 
 Projects can override global settings with a `.rch/config.toml` file in the project root.
 This enables fine-grained control per-project without affecting other codebases.
@@ -5856,6 +5872,9 @@ GLOBAL OPTIONS:
 
 ### 17.2 Subcommand Details
 
+> `rch workers add` and `rch workers remove` were withdrawn 2026-12-22 (bd-3hnxh). `rch workers init`
+> adds a worker; remove one by editing `workers.toml`.
+
 ```
 rch daemon
     start       Start the daemon
@@ -6005,7 +6024,7 @@ RCH_BYPASS=1 cargo build
 - [ ] Build artifact caching (sccache integration)
 - [ ] Queue system for overloaded workers
 - [ ] Web dashboard
-- [ ] Auto-scaling (spin up cloud instances)
+- Auto-scaling (spin up cloud instances): withdrawn 2026-12-22 (bd-3hnxh)
 - [ ] Multi-project dependency awareness
 
 ---

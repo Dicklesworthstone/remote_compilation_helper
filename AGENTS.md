@@ -12,8 +12,9 @@ If I tell you to do something, even if it goes against what follows below, YOU M
 
 ## RULE 0.5 - SUITE-WIDE RULES LIVE IN /data/projects/AGENTS.md
 
-The suite-wide rules in **`/data/projects/AGENTS.md`** bind you here too. Read it. Two sections
-are load-bearing for perf work and are NOT duplicated below, so they cannot drift out of sync:
+The suite-wide rules in **`/data/projects/AGENTS.md`** bind you here too. Read it. Two sets of
+rules are load-bearing for perf work. Not every machine's copy of that file has them as sections
+(hetzner2's and yto's did not on 2026-12-22), so where they are missing, this list is the rule:
 
 - **`## Named Reward-Hacking Patterns (ALL FORBIDDEN)`** — 12 named patterns, several already
   observed in this suite: gate self-weakening (and the exact price of a legitimate gate fix),
@@ -127,7 +128,7 @@ Use **Cargo exclusively for Rust crates**. The separate web projects use npm in
 - **Edition:** Rust 2024 (nightly required — see `rust-toolchain.toml`)
 - **Dependency versions:** Explicit versions for stability
 - **Configuration:** Cargo.toml workspace with `workspace = true` pattern
-- **Unsafe code:** Forbidden (`#![forbid(unsafe_code)]`)
+- **Unsafe code:** Forbidden (`#![forbid(unsafe_code)]`; `rch-common` uses `deny`)
 
 ### Key Dependencies
 
@@ -219,7 +220,7 @@ Never enable or dispatch GitHub Actions, including as a fallback for unavailable
 # Check for compiler errors and warnings (workspace-wide)
 cargo check --workspace --all-targets
 
-# Check for clippy lints (pedantic + nursery are enabled)
+# Check for clippy lints (the default set; warnings are errors)
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Verify formatting
@@ -250,11 +251,13 @@ cargo test --workspace
 # Run with output
 cargo test --workspace -- --nocapture
 
-# Run tests for a specific crate
-cargo test -p rch
+# Run tests for a specific crate. The tests of rch, rchd and rch-common run the
+# rch-wkr binary of this tree, so name that crate too: alone they fail with
+# "worker protocol tests require the current rch-wkr build".
+cargo test -p rch -p rch-wkr
 cargo test -p rch-hook
-cargo test -p rchd
-cargo test -p rch-common
+cargo test -p rchd -p rch-wkr
+cargo test -p rch-common -p rch-wkr
 cargo test -p rch-wkr
 cargo test -p rch-telemetry
 
@@ -318,7 +321,7 @@ If you aren't 100% sure how to use a third-party library, **SEARCH ONLINE** to f
 
 ### What It Does
 
-Intercepts compilation commands (cargo build/test/clippy, gcc, clang, bun test/typecheck, make, etc.) and transparently offloads them to a fleet of remote workers (18 in `~/.config/rch/workers.toml` as of 2026-09: Contabo, OVH, Hetzner, one Windows box; `rch workers list` is authoritative). This prevents compilation storms from overwhelming the local machine when many agents run simultaneously.
+Intercepts compilation commands (cargo build/test/clippy, gcc, clang, bun test/typecheck, make, etc.) and transparently offloads them to a fleet of remote workers (Contabo, OVH, Hetzner, one Windows box; each dispatcher has its own list, shown by `rch workers list`). This prevents compilation storms from overwhelming the local machine when many agents run simultaneously.
 
 ### Key Differences from DCG
 
@@ -415,7 +418,7 @@ RCH must identify compilation commands with high precision:
 
 **Supported Commands:**
 - Rust includes `cargo build`, `cargo test`, `cargo run`, `cargo check`, `cargo clippy`,
-  `cargo doc`, `cargo nextest run`, `cargo bench` and `rustc`.
+  `cargo doc`, `cargo nextest run`, `cargo bench`, `cargo zigbuild` and `rustc`.
 - JavaScript and TypeScript include `bun test`, `bun typecheck` and supported `tsc` checks.
 - Go includes `go build`, `go test` and `go vet`.
 - C and C++ include `gcc`, `g++`, `clang` and `clang++`.
@@ -448,7 +451,7 @@ Bun's `test` and `typecheck` commands are CPU-intensive operations (running test
 | **CompilationKind** | `CargoTest` |
 | **Confidence** | 0.95 |
 | **RequiredRuntime** | `Rust` |
-| **Artifact Patterns** | `target/debug/**`, `target/release/**` |
+| **Artifact Patterns** | Reports only (coverage, nextest, JUnit, Criterion), not `target/` |
 
 **Supported Variants (all classified as CargoTest):**
 - `cargo test` — Basic test execution
@@ -500,10 +503,12 @@ Local Project → rsync + zstd → worker mirror under its [path_topology] canon
 ```
 
 **Excluded from transfer:**
-- `target/`
-- `.git/objects/`
-- `node_modules/`
-- Build artifacts (`.rlib`, `.rmeta`, `.o`)
+- `target/`, `dist/`, `build/` and `*.rlib`, `*.rmeta` (but not `*.o`)
+- `.git/`
+- `node_modules/` and package-manager caches
+- Agent state (`.beads/`, `.ntm/`) and credential files (`.env`, `*.pem`, `*.key`)
+
+`default_excludes` in `rch-common/src/types.rs` is the full list; `.rchignore` adds to it.
 
 #### 4. Daemon Communication
 
@@ -586,7 +591,7 @@ This means:
 | Variable | Effect |
 |----------|--------|
 | `RCH_JSON=1` | Force JSON output mode |
-| `RCH_HOOK_MODE=1` | Force hook mode (pure JSON) |
+| `RCH_HOOK_MODE=1` | Force hook mode when `rch` runs without a subcommand (pure JSON) |
 | `NO_COLOR=1` | Disable all ANSI colors |
 | `FORCE_COLOR=1` | Enable colors even without TTY |
 | `FORCE_COLOR=0` | Disable colors explicitly |
@@ -601,10 +606,11 @@ All JSON responses follow a standard envelope:
   "timestamp": 1706000000,
   "command": "workers list",
   "success": true,
-  "data": { ... },
-  "error": null
+  "data": { ... }
 }
 ```
+
+An empty `error` or `data` key is left out, not set to null.
 
 On error:
 
@@ -614,7 +620,6 @@ On error:
   "timestamp": 1706000000,
   "command": "workers probe",
   "success": false,
-  "data": null,
   "error": {
     "code": "RCH-E100",
     "message": "SSH connection failed",
@@ -631,16 +636,18 @@ On error:
 
 #### Error Code Reference
 
-Error codes follow the pattern `RCH-Ennn`:
+Error codes follow the pattern `RCH-Ennn`. `rch error list --json` prints every code with its remediation:
 
 | Range | Category | Examples |
 |-------|----------|----------|
-| E001-E099 | Configuration | `ConfigNotFound`, `ConfigParseError` |
+| E001-E099 | Configuration | `ConfigNotFound`, `ConfigReadError` |
 | E100-E199 | Network/SSH | `SshConnectionFailed`, `SshAuthFailed` |
-| E200-E299 | Worker | `WorkerUnreachable`, `WorkerBusy` |
-| E300-E399 | Build | `BuildFailed`, `TransferError` |
-| E400-E499 | Daemon | `DaemonNotRunning`, `SocketError` |
-| E500-E599 | Internal | `InternalError` (unexpected errors) |
+| E200-E299 | Worker | `WorkerNoneAvailable`, `WorkerAllUnhealthy` |
+| E300-E399 | Build | `BuildCompilationFailed`, `BuildUnknownCommand` |
+| E400-E499 | Transfer | `TransferRsyncFailed`, `TransferTimeout` |
+| E500-E599 | Internal, including the daemon | `InternalDaemonSocket`, `InternalDaemonProtocol` |
+
+`RCH-Innn` codes name incidents and refusals; `RCH-Rnnn` codes name health findings.
 
 #### Exit Code Semantics
 
@@ -650,12 +657,13 @@ Error codes follow the pattern `RCH-Ennn`:
 | 1 | General error; for `rch exec`, a build error or a permanent fail-closed refusal (e.g. `RCH-E301`) |
 | 2 | Command usage error, `rch check` not ready, or (`rch exec`) an invalid `--result-dir` |
 | 101 | `rch exec`: the command's own failure passed through (cargo exits 101 when compilation or tests fail) |
-| 102 | `rch exec`: the remote build succeeded but artifacts/result dirs did not come back (`RCH-E309`); re-run |
-| 103 | `rch exec`: retryable strict-remote refusal (no slot, daemon briefly unavailable); nothing ran |
-| 128+N | Process killed by signal N |
+| 102 | `rch exec`: the program returned 102, or its outputs did not come back (`RCH-E309`). Never replay on the code alone; use `rch jobs recover <wrapper-id>` for pending delivery |
+| 103 | `rch exec`: the program returned 103, or strict remote execution was refused. Retry only if every attempt is confirmed unstarted |
+| 120 | `rch exec`: the program returned 120, or a worker reported a resource limit (disk `RCH-E330`, or CPU). Same retry condition as 103 |
+| 128+N | Process killed by signal N; 137 is also a build stopped at its time limit |
 
-These are `rch/src/hook.rs`'s `EXIT_*` constants; `rch capabilities --json` publishes the same table (pinned by
-`capability_exit_codes_are_the_codes_rch_exits_with`). `rch/src/state/exit_codes.rs` defines 100-105 for
+These are `rch/src/hook.rs`'s `EXIT_*` constants. `rch capabilities --json` has the full action for each code and is
+pinned to them by `capability_exit_codes_are_the_codes_rch_exits_with`; follow it where this table is shorter. `rch/src/state/exit_codes.rs` defines 100-105 for
 setup/daemon/worker states, but no command exits with them today.
 
 #### UI Module Structure
@@ -669,7 +677,7 @@ The UI module is located in `rch-common/src/ui/` with these components:
 | `error.rs` | `ErrorPanel` component for rich error display |
 | `icons.rs` | Unicode icons with ASCII fallbacks |
 | `theme.rs` | `RchTheme` colors and styling |
-| `progress.rs` | Progress bars, spinners, build status |
+| `progress/` | Progress bars, spinners, build status |
 
 Key principles:
 - All rich output goes to stderr
