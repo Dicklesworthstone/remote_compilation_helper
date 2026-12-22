@@ -2911,6 +2911,12 @@ and `client-result-delivery`. Forced invalidation also requires a POSIX worker.
 the installed binary. Use `rch admit` to check availability for a particular
 command. Discovery works without a worker or daemon.
 
+On a non-Unix client, `rch --schema exec` describes local completion and
+invocation errors. When policy permits a local command, its receipt reports
+`location: "local"` and the program's exit in `remote_exit_code`. Requests
+that require the Unix transport, including `--job`, `--sync-only` and
+`--require-remote`, fail before the command starts.
+
 The `response_schema_commands` field in `rch capabilities --json` identifies
 groups that publish the full response schema. Older schemas such as
 `rch --schema workers list` describe the payload under `data`.

@@ -3393,6 +3393,29 @@ fn exec_response_schema() -> serde_json::Value {
     };
     let mut receipt = json!(settings().into_root_schema_for::<hook::ExecResultEnvelope<'static>>());
     receipt["properties"]["api_version"] = json!({"const":"1.0"});
+    #[cfg(not(unix))]
+    {
+        receipt["properties"]["location"] = json!({"const":"local"});
+        receipt["properties"]["outcome"] = json!({"const":"completed"});
+    }
+    #[cfg(unix)]
+    constrain_unix_exec_receipt(&mut receipt);
+    let mut failure = json!(settings().into_root_schema_for::<ApiResponse<()>>());
+    failure["properties"]["command"] = json!({"const":"exec"});
+    failure["properties"]["success"] = json!({"const":false});
+    failure["allOf"] = json!([{
+        "required":["command","error"], "properties":{"error":{"type":"object"}},
+        "not":{"anyOf":[{"required":["outcome"]},{"required":["refusal"]}]}
+    }]);
+    json!({
+        "$schema":"http://json-schema.org/draft-07/schema#",
+        "title":"rch exec", "oneOf":[receipt, failure]
+    })
+}
+
+#[cfg(unix)]
+fn constrain_unix_exec_receipt(receipt: &mut serde_json::Value) {
+    use serde_json::json;
     receipt["properties"]["location"] = json!({"enum":["local","remote"]});
     receipt["properties"]["outcome"] = json!({"enum":[
         "completed", "refused", "synced", "collection_error", "deadline_exceeded",
@@ -3410,17 +3433,6 @@ fn exec_response_schema() -> serde_json::Value {
         "not":{"anyOf":[{"required":["remote_exit_code"]},{"required":["payload_exit_code"]}]}
     });
     receipt["else"] = json!({"not":{"required":["refusal"]}});
-    let mut failure = json!(settings().into_root_schema_for::<ApiResponse<()>>());
-    failure["properties"]["command"] = json!({"const":"exec"});
-    failure["properties"]["success"] = json!({"const":false});
-    failure["allOf"] = json!([{
-        "required":["command","error"], "properties":{"error":{"type":"object"}},
-        "not":{"anyOf":[{"required":["outcome"]},{"required":["refusal"]}]}
-    }]);
-    json!({
-        "$schema":"http://json-schema.org/draft-07/schema#",
-        "title":"rch exec", "oneOf":[receipt, failure]
-    })
 }
 
 fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json::Value> {
@@ -4058,6 +4070,14 @@ struct FeatureCapability {
 // Keep this aligned with the hook_windows and transfer_stub module selection.
 // Worker platform and live readiness are separate admission decisions.
 const CLIENT_HAS_UNIX_TRANSPORT: bool = cfg!(unix);
+
+const CLIENT_EXEC_GUIDANCE: &str = if CLIENT_HAS_UNIX_TRANSPORT {
+    "This client supports remote execution. Check rch admit before submitting a job. \
+     Local fallback requires policy permission and is forbidden with --require-remote."
+} else {
+    "This client has no remote transport. Use a Unix client for remote jobs. \
+     --require-remote fails before local launch."
+};
 
 fn client_features(unix_transport: bool) -> [FeatureCapability; 7] {
     [
@@ -4700,10 +4720,9 @@ fn policies() -> Vec<PolicyCapability> {
         PolicyCapability {
             id: "fail_open".to_string(),
             env_var: None,
-            behavior:
-                "Default. If remote execution is unavailable or unsafe, the command runs locally \
-                 instead of blocking."
-                    .to_string(),
+            behavior: "Best-effort requests can run locally before launch when policy permits. \
+                 An uncertain remote start forbids local replay."
+                .to_string(),
             reason_code: Some("RCH-I011".to_string()),
             next_action: "If you expected offload, inspect `rch status --remediation --json` and \
                  `rch diagnose --json \"<cmd>\"`."
@@ -4712,10 +4731,9 @@ fn policies() -> Vec<PolicyCapability> {
         PolicyCapability {
             id: "force_remote".to_string(),
             env_var: Some("RCH_FORCE_REMOTE".to_string()),
-            behavior:
-                "Always attempt offload, bypassing the local-time and predicted-speedup gating, \
-                 but still fail open to local execution if offload cannot proceed."
-                    .to_string(),
+            behavior: "On clients with remote transport, bypass local-time and predicted-speedup \
+                 checks. Local fallback still requires policy permission."
+                .to_string(),
             reason_code: Some("RCH-I011".to_string()),
             next_action:
                 "Force an offload attempt; confirm routing with `rch diagnose --json \"<cmd>\"`."
@@ -4729,11 +4747,9 @@ fn policies() -> Vec<PolicyCapability> {
                  RCH_FORCE_REMOTE."
                     .to_string(),
             reason_code: Some("RCH-I012".to_string()),
-            next_action:
-                "Run proofs as `RCH_REQUIRE_REMOTE=1 rch exec -- <build cmd>` or, for one call, \
-                 `rch exec --require-remote -- <build cmd>`; a refusal surfaces RCH-I012 instead \
-                 of silently running locally."
-                    .to_string(),
+            next_action: "Check client-remote-execution in `rch capabilities --json`, then use \
+                 `rch exec --require-remote -- <build cmd>` to forbid local execution."
+                .to_string(),
         },
         PolicyCapability {
             id: "queue_when_busy".to_string(),
@@ -4788,14 +4804,14 @@ fn handle_robot_docs(action: RobotDocsAction, ctx: &OutputContext) -> Result<()>
                 output_contracts: vec![
                     "Use --json or --format toon for parseable stdout.".to_string(),
                     "Diagnostics, progress, and remediation text belong on stderr.".to_string(),
-                    "JSON commands use the ApiResponse envelope unless documented as legacy raw JSON."
+                    "Use rch --schema exec for execution receipts and invocation errors. Other JSON commands usually return an ApiResponse envelope."
                         .to_string(),
                 ],
                 safety_notes: vec![
                     "Prefer --dry-run before commands that change hooks, workers, or fleet state."
                         .to_string(),
                     "Use --yes only when the intended mutation is explicit.".to_string(),
-                    "If remote execution is unavailable, RCH fails open to local execution.".to_string(),
+                    CLIENT_EXEC_GUIDANCE.to_string(),
                 ],
             };
 
@@ -4813,6 +4829,9 @@ fn robot_docs_guide_text() -> &'static str {
     r#"RCH Agent Guide
 
 Primary contract:
+  Before offering a job, check client-remote-execution in the features
+  from rch capabilities --json. A non-Unix client can run permitted local
+  commands and returns an invocation error for remote-only requests.
   RCH offloads build and test commands to remote workers. Best-effort
   requests may fall back locally before launch when policy permits it.
   Strict remote requests forbid local replay.
@@ -4951,8 +4970,8 @@ fn remediation_workflows() -> Vec<RemediationWorkflow> {
                 "rch workers capabilities --refresh --json".to_string(),
             ],
             observe: Some(
-                "admit --job bypasses the compilation classifier, so a non-compilation workload \
-                 reads offload rather than local. A required tool must appear under a worker's \
+                "Check client-remote-execution first. A utility-only client reports defer. \
+                 A required tool must appear under a worker's \
                  verified named tools; capability_missing:tool:<name>:not_declared means no \
                  worker declares a probe for it, :probe_failed means one does and the probe \
                  fails."
@@ -5090,7 +5109,7 @@ fn handle_robot_triage(ctx: &OutputContext) -> Result<()> {
         safety_notes: vec![
             "Run mutating commands with --dry-run first when the flag exists.".to_string(),
             "Use `rch diagnose --json <command>` before forcing local/remote behavior.".to_string(),
-            "If RCH cannot safely offload, it fails open instead of blocking builds.".to_string(),
+            CLIENT_EXEC_GUIDANCE.to_string(),
         ],
     };
 
@@ -5099,6 +5118,7 @@ fn handle_robot_triage(ctx: &OutputContext) -> Result<()> {
     } else {
         ctx.header("RCH Robot Triage");
         ctx.key_value("Purpose", &output.quick_ref.purpose);
+        ctx.key_value("Client", CLIENT_EXEC_GUIDANCE);
         ctx.key_value("Default probe", &output.quick_ref.default_probe);
         ctx.print("");
         ctx.print("Recommended commands:");

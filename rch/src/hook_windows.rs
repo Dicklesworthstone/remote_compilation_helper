@@ -74,6 +74,20 @@ pub async fn run_hook() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The utility client can only confirm a local child exit. Admission and
+/// launch failures return through the CLI's normal API error path.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecResultEnvelope<'a> {
+    api_version: &'static str,
+    command: &'a str,
+    outcome: &'static str,
+    location: &'static str,
+    fallback_reason: &'a str,
+    remote_exit_code: i32,
+    duration_ms: u64,
+}
+
 /// Execute locally only when the caller and configuration permit it.
 ///
 /// Non-Unix clients do not support daemon-based offloading. Every refusal below
@@ -94,8 +108,9 @@ pub async fn run_exec(
     exact_worker: Option<WorkerId>,
     caller_requires_remote: bool,
     command_parts: Vec<String>,
-    _out_ctx: &crate::ui::context::OutputContext,
+    out_ctx: &crate::ui::context::OutputContext,
 ) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
     if sync_only {
         anyhow::bail!(
             "--sync-only requires source admission and upload through the Unix daemon transport; no local command was started"
@@ -107,6 +122,14 @@ pub async fn run_exec(
     if caller_requires_remote {
         anyhow::bail!(
             "--require-remote: remote execution requires the Unix daemon transport; no local command was started"
+        );
+    }
+    if exec_policy_env("RCH_CARGO_JSON_STDOUT")?
+        .as_deref()
+        .is_some_and(rch_common::hook_decision::env_flag_enabled)
+    {
+        anyhow::bail!(
+            "RCH_CARGO_JSON_STDOUT requires verified Cargo output delivery through the Unix client; no local command was started"
         );
     }
     if clean_overlay
@@ -166,12 +189,33 @@ pub async fn run_exec(
         "[RCH] local ({reason}; Unix daemon transport unavailable)"
     );
 
-    let status = std::process::Command::new("cmd") // ubs:ignore — explicit local execution permitted by the policy above.
-        .arg("/C")
-        .arg(&command)
-        .status()?;
-
-    std::process::exit(status.code().unwrap_or(1));
+    let mut child = std::process::Command::new("cmd"); // ubs:ignore — explicit local execution permitted by the policy above.
+    child.arg("/C").arg(&command);
+    if out_ctx.is_json() {
+        child.stdout(std::io::stderr());
+    }
+    let code = child.status()?.code().unwrap_or(1);
+    if out_ctx.is_json() {
+        let receipt = ExecResultEnvelope {
+            api_version: "1.0",
+            command: &command,
+            outcome: "completed",
+            location: "local",
+            fallback_reason: reason,
+            // Both client profiles use this wire name for the payload status.
+            remote_exit_code: code,
+            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        if let Err(error) = out_ctx.json_compact(&receipt) {
+            // Never append an API error to a partial result or lose a failing exit.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[RCH] execution result output failed: {error}"
+            );
+            std::process::exit(if code == 0 { 1 } else { code });
+        }
+    }
+    std::process::exit(code);
 }
 
 fn exec_policy_env(name: &str) -> anyhow::Result<Option<String>> {
