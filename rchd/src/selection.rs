@@ -2296,7 +2296,15 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     pressure.critical_reason(),
                 )
-            } else if total_slots < request.estimated_cores {
+            // Without a pin a build may run on a smaller worker, so selection
+            // can wait for reserved disk there too. A queue hold on that
+            // worker needs the disk named, not the size. If the worker also
+            // fails a soft check, selection refuses it, but no hold follows.
+            } else if total_slots < request.estimated_cores
+                && (total_slots == 0
+                    || !request.preferred_workers.is_empty()
+                    || disk_availability.rejection().is_none())
+            {
                 push_reason_code(&mut reason_codes, "slots.request_exceeds_capacity");
                 (
                     WorkerSelectionDiagnosticDecision::Deny,

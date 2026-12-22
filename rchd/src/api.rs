@@ -9849,6 +9849,62 @@ mod tests {
         aged_disk_waiter_drains_reservations(false, wait).await;
     }
 
+    /// Without a pin a build may run on a worker smaller than its estimate, so
+    /// it can hold that worker until the disk is free. A pinned build, or a
+    /// worker without slots, is refused for good. The caller must hear that
+    /// and not wait for the disk.
+    #[tokio::test]
+    async fn a_build_can_hold_a_smaller_worker_for_its_reserved_disk() {
+        let _guard = test_guard!();
+        let (_tmp, ctx, mut request, owner_id) = disk_contention_fixture().await;
+        request.estimated_cores = 9;
+        let nothing_excluded = std::collections::HashSet::new();
+        let mut pinned = request.clone();
+        pinned.preferred_workers = vec![WorkerId::new("disk-worker")];
+        let refused = ctx
+            .worker_selector
+            .select_with_waiter(&ctx.pool, &pinned, &nothing_excluded, true)
+            .await;
+        assert_ne!(refused.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(
+            refused.diagnostics.unwrap().workers[0].reason_codes,
+            ["slots.request_exceeds_capacity"]
+        );
+
+        let mut hold = None;
+        for cause in ["disk_headroom_reserved", "disk_headroom_awaiting_probe"] {
+            if hold.is_some() {
+                // The hold must last until the worker is measured again.
+                handle_release_worker(&ctx, disk_contention_release(owner_id))
+                    .await
+                    .unwrap();
+            }
+            let (waiting, candidates) = ctx
+                .worker_selector
+                .select_with_queue_candidates(&ctx.pool, &request, &nothing_excluded, true)
+                .await;
+            assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy, "{cause}");
+            let diagnostics = waiting.diagnostics.unwrap();
+            assert_eq!(diagnostics.workers[0].reason_codes, [cause]);
+            hold = queue_hold_candidate(&diagnostics, &candidates, hold.as_deref());
+            assert_eq!(hold.as_deref(), Some("disk-worker"), "{cause}");
+        }
+
+        let worker = ctx.pool.get(&WorkerId::new("disk-worker")).await.unwrap();
+        worker
+            .update_config(make_test_worker("disk-worker", 0))
+            .await;
+        let refused = ctx
+            .worker_selector
+            .select_with_waiter(&ctx.pool, &request, &nothing_excluded, true)
+            .await;
+        assert_ne!(refused.reason, SelectionReason::AllWorkersBusy);
+        assert_eq!(
+            refused.diagnostics.unwrap().workers[0].reason_codes,
+            ["slots.request_exceeds_capacity"]
+        );
+    }
+
     async fn aged_disk_waiter_drains_reservations(job_mode: bool, wait: QueueWait) {
         let _guard = test_guard!();
         let (tmp, mut ctx, mut request, owner_id) = disk_contention_fixture().await;
