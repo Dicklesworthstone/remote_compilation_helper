@@ -2028,8 +2028,20 @@ and examples through the canonical Cargo shim.
 
 ```bash
 RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1 cargo build --locked --release \
-  --bin my-tool --bin my-alias --message-format=json,json-render-diagnostics
+  -p my-cli --bin my-tool --bin my-alias --message-format=json,json-render-diagnostics
 ```
+
+Use `-p` or `--package` to bind selected outputs to a package, especially when
+workspace members have targets with the same name. Before publication, RCH
+checks the worker's Cargo package ID against the translated manifest's name,
+version and source directory. Inherited versions must resolve within the
+caller source tree. Recovery retains the same package selection. Older clients
+that cannot read this policy will refuse recovery of these jobs.
+
+This mode accepts repeated literal package names made of ASCII letters,
+digits, underscores and hyphens. It rejects package globs, version-qualified
+selectors and combining `-p` with `--workspace` or `--all`. Without `-p` or
+`--package`, the target selection can span workspace members.
 
 This opt-in requires the durable POSIX worker route and refuses local fallback,
 arbitrary jobs, machine envelopes, and unsupported target selections. Selected
@@ -4059,6 +4071,16 @@ the exact root archive transport file are exempt; selected source inputs that
 overlap those exclusions refuse before upload. Missing selected paths also
 refuse. Commands that leave source changes or outputs outside the owned runtime
 paths therefore cannot produce a successful source-content receipt.
+
+If the worker confirms the exit but the final source check fails,
+`rch --json exec` reports `outcome: "source_receipt_error"` and the command's
+`remote_exit_code`. RCH withholds the source receipt and exits with the
+command's nonzero status, or 1 if the command succeeded. Check `fallback_reason`
+for a count and sample of any rsync differences. In clean-overlay mode,
+even a test log under a checkout-relative `target/` can change the source
+tree. Write test output under the worker's `$CARGO_TARGET_DIR` instead.
+Inspect the original wrapper with `rch jobs show <wrapper-id>` for pending
+delivery or cleanup. Recovery cannot retroactively certify the source tree.
 
 On Linux with target reuse enabled, supported Cargo commands use an owned
 source/target pair. The source layout preserves sibling dependencies, selected

@@ -3436,7 +3436,7 @@ fn constrain_unix_exec_receipt(receipt: &mut serde_json::Value) {
     receipt["properties"]["location"] = json!({"enum":["local","remote"]});
     receipt["properties"]["outcome"] = json!({"enum":[
         "completed", "refused", "synced", "collection_error", "deadline_exceeded",
-        "cancelled", "disk_budget_exceeded", "transport_error"
+        "cancelled", "disk_budget_exceeded", "transport_error", "source_receipt_error"
     ]});
     receipt["properties"]["payload_exit_code"] = json!({"type":"integer"});
     receipt["properties"]["source_sync"] = json!({
@@ -3449,7 +3449,18 @@ fn constrain_unix_exec_receipt(receipt: &mut serde_json::Value) {
         "properties":{"refusal":{"type":"object"}},
         "not":{"anyOf":[{"required":["remote_exit_code"]},{"required":["payload_exit_code"]}]}
     });
-    receipt["else"] = json!({"not":{"required":["refusal"]}});
+    receipt["else"] = json!({
+        "not":{"required":["refusal"]},
+        "if":{"properties":{"outcome":{"const":"source_receipt_error"}}},
+        "then":{
+            "required":["remote_exit_code","error_code","fallback_reason"],
+            "properties":{
+                "remote_exit_code":{"type":"integer"},
+                "location":{"const":"remote"},
+                "error_code":{"const":"RCH_SOURCE_CONTENT_RECEIPT_REJECTED"}
+            }
+        }
+    });
 }
 
 fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json::Value> {

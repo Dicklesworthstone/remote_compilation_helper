@@ -522,8 +522,8 @@ impl ExecMeasurements {
 /// `completed` means the remote command ran and its outputs were handled
 /// (whatever the exit code). `refused` has no payload exit, even if a worker
 /// supervisor returned 120. `deadline_exceeded` means the launcher enforced
-/// its deadline (exit 137). Transport and collection errors denote failure
-/// to deliver the result.
+/// its deadline (exit 137). `source_receipt_error` reports the confirmed
+/// payload exit without claiming source verification or delivery.
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 pub(crate) struct ExecResultEnvelope<'a> {
     pub api_version: &'static str,

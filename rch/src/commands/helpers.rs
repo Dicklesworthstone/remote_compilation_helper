@@ -24,12 +24,8 @@ const DAEMON_CAPABILITIES_REFRESH_RESPONSE_TIMEOUT: Duration = Duration::from_se
 /// it at the ordinary 10s status-query deadline (issue #129).
 #[cfg(unix)]
 const DAEMON_CANCELLATION_RESPONSE_TIMEOUT: Duration = Duration::from_secs(75);
-/// Extra wall-clock margin added on top of a self-test's per-worker `timeout`
-/// budget when waiting for the daemon response. The daemon caps each worker's
-/// whole canary (local build → remote build → rsync-back → hash verify) at the
-/// requested `timeout`, runs workers in parallel, and then serializes the
-/// report; this margin covers that scheduling/serialization overhead so the
-/// client does not give up a few seconds before a build that is about to land.
+/// Allow time for scheduling overhead, slot release and report serialization
+/// after accounting for the self-test's work.
 #[cfg(unix)]
 const DAEMON_SELF_TEST_RESPONSE_MARGIN_SECS: u64 = 60;
 /// Hard ceiling on the self-test response timeout, so a pathological
@@ -1158,11 +1154,7 @@ fn daemon_command_response_timeout_with_scale(
         // barrier is an operator action, so wait for its verdict.
         DAEMON_RESTART_ADMISSION_RESPONSE_TIMEOUT
     } else if let Some(budget) = daemon_command_self_test_budget(command) {
-        // A self-test run blocks the daemon for the duration of a real canary
-        // build, which routinely exceeds the default 10s IO timeout. Wait for
-        // the worker budget plus a fixed margin (capped), never less than the
-        // default IO timeout. Without this the client times out (RCH-E504)
-        // while the daemon is still building.
+        // A queued probe or canary build can outlast the ordinary IO limit.
         let secs = budget
             .saturating_add(DAEMON_SELF_TEST_RESPONSE_MARGIN_SECS)
             .min(DAEMON_SELF_TEST_RESPONSE_TIMEOUT_CAP.as_secs());
@@ -1215,36 +1207,31 @@ pub(super) fn daemon_job_cancellation_timeout(scale: rch_common::timing::TimingS
         + scale.duration(DAEMON_CANCELLATION_RESPONSE_TIMEOUT)
 }
 
-/// If `command` is a `POST /self-test/run` request, return its per-worker
-/// `timeout` budget in seconds (the CLI default when the param is absent).
-/// Returns `None` for any other command.
+/// Budget in seconds for the blocking self-test routes only.
 #[cfg(unix)]
 fn daemon_command_self_test_budget(command: &str) -> Option<u64> {
-    let request_target = command
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("");
-    let rest = request_target.strip_prefix("/self-test/run")?;
-    // Accept the bare path and the query form, but not a different route that
-    // merely shares the prefix (e.g. `/self-test/run-extra`).
-    let query = match rest {
-        "" => "",
-        q => q.strip_prefix('?')?,
-    };
-    let budget = query
-        .split('&')
-        .filter_map(|param| {
-            let mut kv = param.splitn(2, '=');
-            let key = kv.next().unwrap_or("");
-            let value = kv.next().unwrap_or("");
-            (key == "timeout")
-                .then(|| value.parse::<u64>().ok())
-                .flatten()
-        })
-        .next()
-        .unwrap_or(DAEMON_SELF_TEST_DEFAULT_TIMEOUT_SECS);
-    Some(budget)
+    let mut request = command.lines().next()?.split_whitespace();
+    if request.next()? != "POST" {
+        return None;
+    }
+    let target = request.next()?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path {
+        "/self-test/load-canary" => {
+            // The daemon can wait for admission, then spend another full
+            // timeout executing the probe before returning its receipt.
+            Some(rch_common::storm_control::load_probe_query_timeout_secs(query) * 2)
+        }
+        "/self-test/run" => Some(
+            query
+                .split('&')
+                .rev()
+                .find_map(|param| param.strip_prefix("timeout="))
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DAEMON_SELF_TEST_DEFAULT_TIMEOUT_SECS),
+        ),
+        _ => None,
+    }
 }
 
 #[cfg(unix)]
@@ -1488,16 +1475,40 @@ mod daemon_command_tests {
     }
 
     #[test]
+    fn load_canary_allows_queue_and_execution_before_the_release_margin() {
+        for (query, phase_secs) in [
+            ("", 60),
+            ("&timeout=bad", 60),
+            ("&timeout=0", 1),
+            ("&timeout=30&slots=1&worker=w1", 30),
+            ("&timeout=45&timeout=90&timeout=bad", 90),
+            ("&timeout=18446744073709551615", 600),
+        ] {
+            let request = format!("POST /self-test/load-canary?submission_id=rchw-1{query}\n");
+            let now = tokio::time::Instant::now();
+            assert_eq!(
+                daemon_command_response_deadline(&request, now, Some(now)),
+                now + Duration::from_secs(phase_secs * 2 + DAEMON_SELF_TEST_RESPONSE_MARGIN_SECS),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
     fn self_test_status_and_lookalike_routes_keep_default_timeout() {
-        // The status/history reads are quick; only the run blocks. And a route
-        // that merely shares the prefix must not be mistaken for the run route.
-        assert_eq!(
-            daemon_command_response_timeout("GET /self-test/status\n"),
-            DAEMON_COMMAND_IO_TIMEOUT
-        );
-        assert_eq!(
-            daemon_command_response_timeout("POST /self-test/run-extra?worker=css\n"),
-            DAEMON_COMMAND_IO_TIMEOUT
-        );
+        for request in [
+            "GET /self-test/status\n",
+            "GET /self-test/run?timeout=60\n",
+            "POST /self-test/run-extra?worker=css\n",
+            "GET /self-test/load-canary?timeout=60\n",
+            "POST /self-test/load-canary-extra?timeout=60\n",
+            "POST /self-test/load-canary/history\n",
+        ] {
+            assert_eq!(
+                daemon_command_response_timeout(request),
+                DAEMON_COMMAND_IO_TIMEOUT,
+                "{request}"
+            );
+        }
     }
 }

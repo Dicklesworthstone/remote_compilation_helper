@@ -1424,7 +1424,11 @@ pub(super) async fn execute_remote_compilation(
         // The inner future has dropped every local holder before cleanup tries to
         // reattach it. Cancellation drains remote mutation descriptors first; once
         // execution may have started, its exact completion must resolve ownership.
-        if outcome.is_err()
+        // A post-command receipt failure has a persisted exit. It cannot
+        // cancel preparation or be reclassified as a lost completion.
+        if outcome
+            .as_ref()
+            .is_err_and(|error| !error.is::<SourceReceiptFailure>())
             && let Some(writer) =
                 durable_lease.filter(|writer| writer.snapshot().recovery.is_some())
         {
@@ -4186,6 +4190,7 @@ async fn execute_remote_compilation_inner(
                 &pipeline,
                 Path::new(&primary_remote_source_root),
                 &normalized_project_root,
+                super::artifact_patterns::cargo_bins::caller_packages(kind, caller_command)?,
             )?;
     }
     pipeline.ensure_prepared_execution_time()?;
@@ -4600,58 +4605,68 @@ async fn execute_remote_compilation_inner(
     ));
 
     if let Some(proof_build_id) = source_content_build_id {
-        let receipt = if owned_source_content_pair {
-            finalize_owned_source_content_receipt(
-                &worker_config,
-                proof_build_id,
-                caller_command,
-                result.exit_code,
-                &prepared_source_roots,
-                source_identity,
-            )
-            .await?
-        } else {
-            finalize_source_content_receipt(
-                &worker_config,
-                proof_build_id,
-                if clean_overlay.is_some() {
-                    caller_command
-                } else {
-                    command
-                },
-                result.exit_code,
-                &prepared_source_roots,
-                source_identity,
-            )
-            .await?
-        };
-        if owned_source_content_pair {
-            let source_container = overlay_remote_root
-                .as_deref()
-                .context("owned source verification has no source container")?;
-            // A pre-execution ledger alone cannot qualify a warm cache. If
-            // execution or its post-proof is interrupted, the next owner must
-            // advance all source timestamps beyond any incomplete artifacts.
-            pipeline
-                .clone()
-                .with_remote_path_override(source_container.to_owned())
-                .mark_owned_source_closure_verified(
+        let receipt = async {
+            let receipt = if owned_source_content_pair {
+                finalize_owned_source_content_receipt(
                     &worker_config,
-                    owned_freshness_identity
-                        .as_deref()
-                        .context("owned source verification has no captured identity")?,
-                    source_container,
-                    source_freshness_control
-                        .as_deref()
-                        .context("owned source verification has no granted metadata directory")?,
-                    &recovery_identity,
+                    proof_build_id,
+                    caller_command,
+                    result.exit_code,
+                    &prepared_source_roots,
+                    source_identity,
                 )
-                .await?;
+                .await?
+            } else {
+                finalize_source_content_receipt(
+                    &worker_config,
+                    proof_build_id,
+                    if clean_overlay.is_some() {
+                        caller_command
+                    } else {
+                        command
+                    },
+                    result.exit_code,
+                    &prepared_source_roots,
+                    source_identity,
+                )
+                .await?
+            };
+            if owned_source_content_pair {
+                let source_container = overlay_remote_root
+                    .as_deref()
+                    .context("owned source verification has no source container")?;
+                // A pre-execution ledger alone cannot qualify a warm cache. If
+                // execution or its post-proof is interrupted, the next owner must
+                // advance all source timestamps beyond any incomplete artifacts.
+                pipeline
+                    .clone()
+                    .with_remote_path_override(source_container.to_owned())
+                    .mark_owned_source_closure_verified(
+                        &worker_config,
+                        owned_freshness_identity
+                            .as_deref()
+                            .context("owned source verification has no captured identity")?,
+                        source_container,
+                        source_freshness_control.as_deref().context(
+                            "owned source verification has no granted metadata directory",
+                        )?,
+                        &recovery_identity,
+                    )
+                    .await?;
+            }
+            receipt.canonical_json()
         }
-        reporter.summary_critical(&format!(
-            "[RCH] source content receipt: {}",
-            receipt.canonical_json()?
-        ));
+        .await
+        .map_err(|error| {
+            // Only a session that persisted an exact completion above can
+            // distinguish receipt rejection from an unknown command outcome.
+            if recovery_session.is_some() {
+                SourceReceiptFailure::after_completion(error, result.exit_code)
+            } else {
+                error.context(crate::transfer::RemoteExecutionUnconfirmed)
+            }
+        })?;
+        reporter.summary_critical(&format!("[RCH] source content receipt: {receipt}"));
     }
 
     {

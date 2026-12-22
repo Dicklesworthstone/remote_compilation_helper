@@ -97,6 +97,7 @@ pub(super) struct CargoCallerPaths<'a> {
     pub(super) local_output_root: &'a Path,
     pub(super) remote_project_roots: &'a [&'a Path],
     pub(super) local_project_root: &'a Path,
+    pub(super) packages: Option<&'a BTreeSet<String>>,
     pub(super) published: &'a BTreeMap<PathBuf, String>,
     pub(super) receipt_binding: &'a serde_json::Value,
 }
@@ -105,6 +106,19 @@ pub(super) struct CargoCallerOutput {
     pub(super) stdout: Vec<u8>,
     /// Only caller-visible selected files need another fingerprint read.
     pub(super) files: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(super) struct CargoCallerMetadata {
+    pub(super) contract: CargoOutputContract,
+    pub(super) files: BTreeSet<PathBuf>,
+    manifests: BTreeMap<PathBuf, CallerManifest>,
+}
+
+#[derive(Debug)]
+struct CallerManifest {
+    local: PathBuf,
+    package_ids: Option<BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -725,15 +739,17 @@ impl CargoOutputCapture {
         remote_output_roots: &[&Path],
         remote_project_roots: &[&Path],
         local_project_root: &Path,
-    ) -> Result<BTreeSet<PathBuf>> {
+        packages: Option<&BTreeSet<String>>,
+    ) -> Result<CargoCallerMetadata> {
         anyhow::ensure!(
             self.caller_json_supported(),
             "caller JSON requires named build outputs or --no-run executables and an explicit JSON format"
         );
-        self.parse_receipt_with_roots(stdout, remote_output_roots)?;
+        let contract = self.parse_receipt_with_roots(stdout, remote_output_roots)?;
         let mut selected = BTreeSet::new();
         let mut executables = BTreeSet::new();
         let mut required_files = BTreeSet::new();
+        let mut manifests = BTreeMap::new();
         for line in std::str::from_utf8(stdout)?.lines() {
             if line == PIGGYBACK_MARKER {
                 break;
@@ -767,14 +783,44 @@ impl CargoOutputCapture {
                     .is_some_and(|name| name == "Cargo.toml"),
                 "selected Cargo manifest is not Cargo.toml"
             );
-            let local = local_project_root
-                .join(relative)
-                .canonicalize()
-                .context("selected caller Cargo manifest is unavailable")?;
-            anyhow::ensure!(
-                local.starts_with(local_project_root) && local.is_file(),
-                "selected caller Cargo manifest escapes its source root"
-            );
+            // Resolve each manifest once per pass. Use the same canonical
+            // path when projecting the record, even if a symlink changes.
+            let checked = match manifests.entry(relative) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let local = local_project_root
+                        .join(entry.key())
+                        .canonicalize()
+                        .context("selected caller Cargo manifest is unavailable")?;
+                    anyhow::ensure!(
+                        local.starts_with(local_project_root) && local.is_file(),
+                        "selected caller Cargo manifest escapes its source root"
+                    );
+                    let package_ids = packages
+                        .map(|names| {
+                            caller_package_ids(
+                                names,
+                                &local,
+                                local_project_root,
+                                entry.key(),
+                                remote_project_roots,
+                            )
+                        })
+                        .transpose()?;
+                    entry.insert(CallerManifest { local, package_ids })
+                }
+            };
+            if let Some(expected) = &checked.package_ids {
+                let id = value
+                    .get("package_id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("selected Cargo record has no package ID")?;
+                anyhow::ensure!(
+                    expected.contains(id),
+                    "selected Cargo package ID disagrees with its caller manifest: {}",
+                    checked.local.display()
+                );
+            }
             if let Some(source) = value
                 .pointer("/target/src_path")
                 .and_then(serde_json::Value::as_str)
@@ -805,7 +851,11 @@ impl CargoOutputCapture {
             selected == self.selected,
             "caller JSON did not bind every selected target"
         );
-        Ok(required_files)
+        Ok(CargoCallerMetadata {
+            contract,
+            files: required_files,
+            manifests,
+        })
     }
 
     /// Project selected executable records into the caller's delivered tree.
@@ -821,19 +871,16 @@ impl CargoOutputCapture {
             local_output_root,
             remote_project_roots,
             local_project_root,
+            packages,
             published,
             receipt_binding,
         } = paths;
-        anyhow::ensure!(
-            self.caller_json_supported(),
-            "caller JSON requires named build outputs or --no-run executables and an explicit JSON format"
-        );
-        let contract = self.parse_receipt_with_roots(stdout, remote_output_roots)?;
-        self.validate_caller_metadata(
+        let metadata = self.validate_caller_metadata(
             stdout,
             remote_output_roots,
             remote_project_roots,
             local_project_root,
+            *packages,
         )?;
         validate_absolute_path(local_output_root)?;
         for root in *remote_project_roots {
@@ -841,13 +888,14 @@ impl CargoOutputCapture {
         }
         validate_absolute_path(local_project_root)?;
         anyhow::ensure!(
-            contract
+            metadata
+                .contract
                 .required_files
                 .iter()
                 .all(|file| published.contains_key(file)),
             "caller JSON cannot name an executable outside this invocation's published set"
         );
-        for directory in &contract.required_directories {
+        for directory in &metadata.contract.required_directories {
             anyhow::ensure!(
                 published
                     .keys()
@@ -877,21 +925,11 @@ impl CargoOutputCapture {
                 .and_then(serde_json::Value::as_str)
                 .context("selected Cargo record has no manifest path")?;
             let relative_manifest = relative_output_path(manifest, remote_project_roots)?;
-            anyhow::ensure!(
-                relative_manifest
-                    .file_name()
-                    .is_some_and(|name| name == "Cargo.toml"),
-                "selected Cargo manifest is not Cargo.toml"
-            );
-            let local_manifest = local_project_root.join(relative_manifest);
-            let canonical_manifest = local_manifest
-                .canonicalize()
-                .context("selected caller Cargo manifest is unavailable")?;
-            anyhow::ensure!(
-                canonical_manifest.starts_with(local_project_root) && canonical_manifest.is_file(),
-                "selected caller Cargo manifest escapes its source root"
-            );
-            value["manifest_path"] = serde_json::to_value(canonical_manifest)?;
+            let checked = metadata
+                .manifests
+                .get(&relative_manifest)
+                .context("selected Cargo manifest was not validated")?;
+            value["manifest_path"] = serde_json::to_value(&checked.local)?;
             let executable = original["executable"]
                 .as_str()
                 .map(|path| relative_output_path(path, remote_output_roots))
@@ -1054,6 +1092,95 @@ impl CargoOutputContract {
         }
         Ok(())
     }
+}
+
+/// Cargo shortens the ID to `path+file:///…/name#version` when the directory
+/// already supplies the package name. Construct both possible spellings from
+/// the caller manifest and the proven source aliases. Never infer the package
+/// from the executable name or accept a matching suffix on a different URL.
+fn caller_package_ids(
+    packages: &BTreeSet<String>,
+    manifest: &Path,
+    local_root: &Path,
+    relative: &Path,
+    remote_roots: &[&Path],
+) -> Result<BTreeSet<String>> {
+    let document = std::fs::read_to_string(manifest)?.parse::<toml::Table>()?;
+    let package = document
+        .get("package")
+        .or_else(|| document.get("project"))
+        .context("selected Cargo manifest is missing its package")?;
+    let name = package
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .context("selected Cargo manifest is missing its package name")?;
+    anyhow::ensure!(
+        packages.contains(name),
+        "selected Cargo artifact belongs to unrequested package {name:?}"
+    );
+    let version = match package.get("version") {
+        None => "0.0.0".to_owned(),
+        Some(toml::Value::String(version)) => version.clone(),
+        Some(value) if value.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+            caller_workspace_version(manifest, local_root, package)?
+        }
+        _ => anyhow::bail!("invalid package version in selected Cargo manifest"),
+    };
+    let mut ids = BTreeSet::new();
+    for root in remote_roots {
+        let remote = root.join(relative);
+        let dir = remote.parent().context("missing Cargo package directory")?;
+        let url = reqwest::Url::from_file_path(dir)
+            .map_err(|()| anyhow::anyhow!("invalid remote Cargo package directory"))?;
+        ids.insert(format!("path+{url}#{name}@{version}"));
+        if dir.file_name().and_then(|part| part.to_str()) == Some(name) {
+            ids.insert(format!("path+{url}#{version}"));
+        }
+    }
+    Ok(ids)
+}
+
+/// Resolve inherited versions without running Cargo during receipt recovery.
+/// A manifest outside the admitted caller tree cannot supply this binding.
+fn caller_workspace_version(
+    manifest: &Path,
+    local_root: &Path,
+    package: &toml::Value,
+) -> Result<String> {
+    let directory = manifest
+        .parent()
+        .context("missing local package directory")?;
+    let explicit = package.get("workspace").and_then(toml::Value::as_str);
+    let start = match explicit {
+        Some(path) => directory.join(path).canonicalize()?,
+        None => directory.to_owned(),
+    };
+    for ancestor in start
+        .ancestors()
+        .take_while(|dir| dir.starts_with(local_root))
+    {
+        let path = ancestor.join("Cargo.toml");
+        if path.try_exists()? {
+            let path = path.canonicalize()?;
+            anyhow::ensure!(
+                path.starts_with(local_root) && path.is_file(),
+                "workspace manifest escapes the caller source root"
+            );
+            let document = std::fs::read_to_string(path)?.parse::<toml::Table>()?;
+            if let Some(workspace) = document.get("workspace") {
+                return workspace
+                    .get("package")
+                    .and_then(|table| table.get("version"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+                    .context("Cargo workspace has no inherited package version");
+            }
+        }
+        if explicit.is_some() {
+            break;
+        }
+    }
+    anyhow::bail!("cannot resolve the selected package version inside the caller source root")
 }
 
 /// Cargo examples can be binaries or libraries. A JSON null executable is
@@ -1344,6 +1471,86 @@ mod tests {
             .collect::<String>();
         text.push_str("{\"reason\":\"build-finished\",\"success\":true}\n");
         text.into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn caller_package_selection_rejects_wrong_member_even_for_same_named_binary() {
+        let caller = tempfile::tempdir().unwrap();
+        let local = caller.path().canonicalize().unwrap();
+        std::fs::write(
+            local.join("Cargo.toml"),
+            "[workspace]\nmembers=['tool dir','other']\n[workspace.package]\nversion='1.2.3'\n",
+        )
+        .unwrap();
+        for (dir, name) in [("tool dir", "kit-cli"), ("other", "other")] {
+            std::fs::create_dir(local.join(dir)).unwrap();
+            std::fs::write(
+                local.join(dir).join("Cargo.toml"),
+                format!(
+                    "[package]\nname='{name}'\nversion.workspace=true\n[[bin]]\nname='app'\npath='main.rs'\n"
+                ),
+            )
+            .unwrap();
+        }
+        let command = "cargo build --bin app --message-format=json -p kit-cli";
+        let capture = capture(command);
+        let packages =
+            cargo_bins::caller_packages(Some(CompilationKind::CargoBuild), command).unwrap();
+        let bin = "/worker/target/debug/app";
+        let mut record = artifact("bin", "app", &[bin], Some(bin), true);
+        record["profile"] = json!({"test":false});
+        record["manifest_path"] = json!("/alias/tool dir/Cargo.toml");
+        record["package_id"] = json!("path+file:///physical%20%CE%BB/tool%20dir#kit-cli@1.2.3");
+        let roots = [Path::new("/alias"), Path::new("/physical λ")];
+        let published = BTreeMap::from([(PathBuf::from("debug/app"), "digest".into())]);
+        let binding = json!({"wrapper_id":"package-selection"});
+        let target = local.join("delivered");
+        let paths = CargoCallerPaths {
+            remote_output_roots: &[Path::new("/worker/target")],
+            local_output_root: &target,
+            remote_project_roots: &roots,
+            local_project_root: &local,
+            packages: Some(&packages),
+            published: &published,
+            receipt_binding: &binding,
+        };
+        let project = |value: &serde_json::Value| {
+            capture.caller_json(&receipt(std::slice::from_ref(value)), &paths)
+        };
+        let output = project(&record).unwrap();
+        let projected: serde_json::Value =
+            serde_json::from_slice(output.stdout.split(|byte| *byte == b'\n').next().unwrap())
+                .unwrap();
+        assert_eq!(projected["rch"]["worker_record"], record);
+        assert_eq!(
+            projected["manifest_path"],
+            json!(local.join("tool dir/Cargo.toml"))
+        );
+        assert_eq!(projected["executable"], json!(target.join("debug/app")));
+        for id in [
+            json!(null),
+            json!("path+file:///alias/tool%20dir#other@1.2.3"),
+            json!("path+file:///alias/tool%20dir#kit-cli@1.2.4"),
+            json!("path+file:///alias/other#kit-cli@1.2.3"),
+            json!("path+file:///alias/tool%20dir#1.2.3"),
+            json!("path+file:///unrelated/tool%20dir#kit-cli@1.2.3"),
+        ] {
+            let mut changed = record.clone();
+            changed["package_id"] = id;
+            assert!(project(&changed).is_err(), "{changed}");
+        }
+        let mut other = record;
+        other["manifest_path"] = json!("/alias/other/Cargo.toml");
+        other["package_id"] = json!("path+file:///alias/other#1.2.3");
+        let data = receipt(&[other]);
+        assert!(capture.caller_json(&data, &paths).is_err());
+        let both = BTreeSet::from(["kit-cli".into(), "other".into()]);
+        let other_paths = CargoCallerPaths {
+            packages: Some(&both),
+            ..paths
+        };
+        assert!(capture.caller_json(&data, &other_paths).is_ok());
     }
 
     fn retrieval_capture(command: &str) -> CargoOutputCapture {
@@ -2727,6 +2934,7 @@ mod tests {
                 local_output_root: &target_root,
                 remote_project_roots: &[Path::new("/worker/source")],
                 local_project_root: &local,
+                packages: None,
                 published: &published,
                 receipt_binding: &binding,
             };
@@ -2879,8 +3087,15 @@ mod tests {
                     String::from_utf8_lossy(&result.stderr)
                 );
                 let files = capture
-                    .validate_caller_metadata(&result.stdout, &[&remote_target], &[&source], &local)
-                    .unwrap();
+                    .validate_caller_metadata(
+                        &result.stdout,
+                        &[&remote_target],
+                        &[&source],
+                        &local,
+                        None,
+                    )
+                    .unwrap()
+                    .files;
                 let mut published = BTreeMap::new();
                 for relative in &files {
                     let bytes = std::fs::read(remote_target.join(relative)).unwrap();
@@ -2899,6 +3114,7 @@ mod tests {
                     local_output_root: &local_target,
                     remote_project_roots: &[&source],
                     local_project_root: &local,
+                    packages: None,
                     published: &published,
                     receipt_binding: &binding,
                 };
@@ -3015,8 +3231,29 @@ mod tests {
                     String::from_utf8_lossy(&result.stderr)
                 );
                 let files = restored
-                    .validate_caller_metadata(&result.stdout, &[&remote_target], &[&source], &local)
-                    .unwrap();
+                    .validate_caller_metadata(
+                        &result.stdout,
+                        &[&remote_target],
+                        &[&source],
+                        &local,
+                        None,
+                    )
+                    .unwrap()
+                    .files;
+                // Both packages actually produced a target named smoke.
+                // A receipt for the whole workspace cannot stand in for one
+                // that selected just the first package.
+                let alpha = BTreeSet::from(["rch_workspace_alpha_fixture".to_owned()]);
+                let err = restored
+                    .validate_caller_metadata(
+                        &result.stdout,
+                        &[&remote_target],
+                        &[&source],
+                        &local,
+                        Some(&alpha),
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("unrequested package"), "{err:#}");
                 let mut published = BTreeMap::new();
                 for relative in &files {
                     let destination = local_target.join(relative);
@@ -3035,6 +3272,7 @@ mod tests {
                     local_output_root: &local_target,
                     remote_project_roots: &[&source],
                     local_project_root: &local,
+                    packages: None,
                     published: &published,
                     receipt_binding: &binding,
                 };
@@ -3125,6 +3363,7 @@ mod tests {
             local_output_root: &target,
             remote_project_roots: &[Path::new("/worker/source")],
             local_project_root: &local,
+            packages: None,
             published: &published,
             receipt_binding: &binding,
         };
@@ -3195,7 +3434,9 @@ mod tests {
             )
             .unwrap();
         }
-        let command = "cargo build --offline --bin viewer --example viewer --example sample --message-format=json";
+        let command = "cargo build --offline -p viewer --bin viewer --example viewer --example sample --message-format=json";
+        let packages =
+            cargo_bins::caller_packages(Some(CompilationKind::CargoBuild), command).unwrap();
         let capture = capture(command);
         let restored: CargoOutputCapture =
             serde_json::from_slice(&serde_json::to_vec(&capture).unwrap()).unwrap();
@@ -3226,8 +3467,15 @@ mod tests {
             let contract = restored.parse_receipt(&output.stdout, &target).unwrap();
             contract.verify_staged(&target).unwrap();
             let selected = restored
-                .validate_caller_metadata(&output.stdout, &[&target], &[&source], &consumer)
-                .unwrap();
+                .validate_caller_metadata(
+                    &output.stdout,
+                    &[&target],
+                    &[&source],
+                    &consumer,
+                    Some(&packages),
+                )
+                .unwrap()
+                .files;
             let published: BTreeMap<_, _> = selected
                 .into_iter()
                 .map(|path| {
@@ -3241,6 +3489,7 @@ mod tests {
                 local_output_root: &consumer,
                 remote_project_roots: &[&source],
                 local_project_root: &consumer,
+                packages: Some(&packages),
                 published: &published,
                 receipt_binding: &binding,
             };
@@ -3306,6 +3555,7 @@ mod tests {
                 &[Path::new("/target")],
                 &[Path::new("/src")],
                 &local,
+                None,
             )
         };
         assert!(validate(std::slice::from_ref(&library)).is_ok());
@@ -3346,6 +3596,7 @@ mod tests {
             local_output_root: &local,
             remote_project_roots: &[Path::new("/src")],
             local_project_root: &local,
+            packages: None,
             published: &empty,
             receipt_binding: &binding,
         };
@@ -3918,6 +4169,7 @@ mod tests {
                     local_output_root: &local_output,
                     remote_project_roots: &[Path::new("/worker/source")],
                     local_project_root: &source_root,
+                    packages: None,
                     published,
                     receipt_binding: &binding,
                 },

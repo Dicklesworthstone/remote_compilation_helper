@@ -4,7 +4,9 @@ use super::super::artifact_patterns::direct_compiler::{
     GoCompilationOnly, GoCoverageCapture, NativeOutputContract, NativeOutputPlatform,
     native_output_contract,
 };
-use super::super::artifact_patterns::{cargo_retrieval_exclusions_apply, cargo_retrieval_patterns};
+use super::super::artifact_patterns::{
+    cargo_bins, cargo_retrieval_exclusions_apply, cargo_retrieval_patterns,
+};
 use super::super::cargo_output_contract::{
     CargoCallerPaths, CargoOutputCapture, CargoOutputContract,
 };
@@ -50,6 +52,34 @@ mod result_inspection;
 pub(crate) use result_inspection::inspect_result;
 #[path = "result_recovery.rs"]
 mod result_recovery;
+
+/// The publication journal seals this whole field. A path-only reader must
+/// reject an explicit package selection instead of publishing without it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum CallerJsonPolicy {
+    PackagesV1 {
+        root: PathBuf,
+        packages: BTreeSet<String>,
+    },
+    #[serde(untagged)]
+    Root(PathBuf),
+}
+
+impl CallerJsonPolicy {
+    fn root(&self) -> &Path {
+        match self {
+            Self::Root(root) | Self::PackagesV1 { root, .. } => root,
+        }
+    }
+
+    fn packages(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::PackagesV1 { packages, .. } => Some(packages),
+            Self::Root(_) => None,
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RecoveryRecipe {
@@ -142,7 +172,7 @@ pub(crate) struct RecoveryRecipe {
     /// Persist the caller's output contract before execution so detached
     /// recovery cannot downgrade it to ordinary glob-only Cargo delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    caller_json_policy: Option<PathBuf>,
+    caller_json_policy: Option<CallerJsonPolicy>,
     /// Selected source namespace used to project Cargo manifest/source paths.
     /// Execution and output phases keep `project_root` as the invocation cwd.
     /// Missing in legacy journals, whose source root was their invocation root.
@@ -2857,6 +2887,7 @@ impl RecoverySession {
         pipeline: &TransferPipeline,
         remote_project_root: &Path,
         local_source_root: &Path,
+        packages: BTreeSet<String>,
     ) -> anyhow::Result<()> {
         let canonical_local_source_root = local_source_root.canonicalize()?;
         anyhow::ensure!(
@@ -2885,7 +2916,12 @@ impl RecoverySession {
             "caller Cargo JSON requires a fresh admitted named-binary contract"
         );
         let mut next_recipe = self.recipe.clone();
-        next_recipe.caller_json_policy = Some(remote_project_root.to_owned());
+        let root = remote_project_root.to_owned();
+        next_recipe.caller_json_policy = Some(if packages.is_empty() {
+            CallerJsonPolicy::Root(root)
+        } else {
+            CallerJsonPolicy::PackagesV1 { root, packages }
+        });
         next_recipe.cargo_diagnostic_filter = Some(Box::new(pipeline.cargo_diagnostic_filter()?));
         next_recipe.caller_json_local_source_root = Some(local_source_root.to_owned());
         self.persist_next_recipe(next_recipe)
@@ -2983,28 +3019,31 @@ impl RecoverySession {
             // The transport proved this exact configured path resolves to the
             // canonical root. Cargo can report either spelling (or both); no
             // unrelated suffix/prefix inference can authorize an output.
-            let mut contract = capture.parse_receipt_with_roots(
-                stdout,
-                &[Path::new(configured_root), canonical_remote_root],
-            )?;
-            if let Some(project) = self.recipe.caller_json_policy.as_deref() {
+            let output_roots = [Path::new(configured_root), canonical_remote_root];
+            let contract = if let Some(policy) = &self.recipe.caller_json_policy {
                 let receipt = self.recipe.cargo_stdout.as_ref().context("caller Cargo output requires complete retained producer evidence before publication")?;
                 anyhow::ensure!(receipt.exit_code == 0 && receipt.blake3 == blake3::hash(stdout).to_hex().to_string(), "caller Cargo output contradicts its retained producer receipt");
                 let source_root = self.recipe.caller_local_source_root().canonicalize()?;
-                for relative in capture.validate_caller_metadata(
+                let metadata = capture.validate_caller_metadata(
                     stdout,
-                    &[Path::new(configured_root), canonical_remote_root],
-                    &[project, receipt.remote_project_root.as_deref()
+                    &output_roots,
+                    &[policy.root(), receipt.remote_project_root.as_deref()
                         .context("caller Cargo output has no retained verified source root")?],
                     &source_root,
-                )? {
+                    policy.packages(),
+                )?;
+                let mut contract = metadata.contract;
+                for relative in metadata.files {
                     if relative.extension().is_some_and(|extension| extension == "dSYM") {
                         contract.required_directories.insert(relative);
                     } else {
                         contract.required_files.insert(relative);
                     }
                 }
-            }
+                contract
+            } else {
+                capture.parse_receipt_with_roots(stdout, &output_roots)?
+            };
             let index = self
                 .recipe
                 .phases
@@ -3158,7 +3197,7 @@ impl RecoverySession {
         pipeline: &TransferPipeline,
         worker: &WorkerConfig,
     ) -> anyhow::Result<()> {
-        let Some(project) = self.recipe.caller_json_policy.clone() else {
+        let Some(policy) = &self.recipe.caller_json_policy else {
             return Ok(());
         };
         let exit = self
@@ -3180,7 +3219,8 @@ impl RecoverySession {
         let bytes = pipeline
             .clone()
             .with_remote_path_override(
-                project
+                policy
+                    .root()
                     .to_str()
                     .context("persisted Cargo source root is not UTF-8")?,
             )
@@ -3222,11 +3262,12 @@ impl RecoverySession {
         if let Some(delivery) = self.recipe.caller_delivery.as_ref() {
             return delivery.read(receipt);
         }
-        let remote_project_root = self
+        let policy = self
             .recipe
             .caller_json_policy
-            .as_deref()
+            .as_ref()
             .context("caller Cargo JSON has no persisted source policy")?;
+        let remote_project_root = policy.root();
         let stdout = receipt.read()?;
         let (index, phase) = self
             .recipe
@@ -3317,6 +3358,7 @@ impl RecoverySession {
                 local_output_root: &caller_root,
                 remote_project_roots: &source_roots,
                 local_project_root: &source_root,
+                packages: policy.packages(),
                 published: &phase.published,
                 receipt_binding: &binding,
             },
@@ -5806,10 +5848,14 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
         }),
         "Cargo output evidence is attached to an unrelated recovery phase"
     );
-    if let Some(project) = recipe.caller_json_policy.as_ref() {
+    if let Some(policy) = recipe.caller_json_policy.as_ref() {
+        let project = policy.root();
         let local_source = recipe.caller_local_source_root();
         anyhow::ensure!(
             recipe.prepared
+                && policy
+                    .packages()
+                    .is_none_or(cargo_bins::literal_package_names)
                 && project.is_absolute()
                 && !project.to_string_lossy().chars().any(char::is_control)
                 && local_source.is_absolute()
@@ -6674,12 +6720,13 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
         // attempt as a delivery failure while retaining its receipt/stage.
         let evidence = if let Some(retained) = retained_cargo_evidence {
             Ok(retained)
-        } else if let Some(project) = session.recipe.caller_json_policy.as_ref() {
+        } else if let Some(policy) = session.recipe.caller_json_policy.as_ref() {
             // The generic recovery pipeline is not the executed source root.
             // Restore only the exact opt-in path persisted before execution.
             base.clone()
                 .with_remote_path_override(
-                    project
+                    policy
+                        .root()
                         .to_str()
                         .context("persisted Cargo source root is not UTF-8")?,
                 )
@@ -6727,13 +6774,14 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
         session.install_complete_cargo_evidence(&retained)?;
     }
     if command_exit != 0
-        && let Some(project) = session.recipe.caller_json_policy.clone()
+        && let Some(policy) = &session.recipe.caller_json_policy
     {
         if session.recipe.cargo_stdout.is_none() {
             // Failed Cargo need not create a target tree. Use the executed
             // source root for physical-path proof, and preserve the complete
             // same-attempt nonzero stdout before retiring its supervisor log.
-            let source = project
+            let source = policy
+                .root()
                 .to_str()
                 .context("persisted Cargo source root is not UTF-8")?;
             let evidence = base
@@ -15109,7 +15157,11 @@ func TestValue(t *testing.T) {{
         };
         let local = directory.join("caller");
         std::fs::create_dir(&local).unwrap();
-        std::fs::write(local.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        std::fs::write(
+            local.join("Cargo.toml"),
+            "[package]\nname='tool-kit'\nversion='1.2.3'\n[workspace]\n",
+        )
+        .unwrap();
         let remote = PathBuf::from(session.recipe.retire_root.as_ref().unwrap());
         let (output_local, output_remote, output_relative) = if custom_target {
             session.recipe.phases.push(RecoveryPhase {
@@ -15138,7 +15190,7 @@ func TestValue(t *testing.T) {{
             (local.clone(), remote.clone(), Path::new("target/lean"))
         };
         let command = if bundle {
-            "cargo build --bin app --bin helper --example plugin --profile lean --message-format=json"
+            "cargo build -p tool-kit --bin app --bin helper --example plugin --profile lean --message-format=json"
         } else {
             "cargo build --bin app --bin helper --profile lean --message-format=json"
         };
@@ -15195,7 +15247,12 @@ func TestValue(t *testing.T) {{
                 warm_policy: None,
             }));
             session
-                .request_caller_json(&pipeline, &remote, &session.recipe.project_root.clone())
+                .request_caller_json(
+                    &pipeline,
+                    &remote,
+                    &session.recipe.project_root.clone(),
+                    cargo_bins::caller_packages(session.recipe.kind, command).unwrap(),
+                )
                 .unwrap();
         }
         session.starting_execution().unwrap();
@@ -15205,6 +15262,10 @@ func TestValue(t *testing.T) {{
         // Publication, retained caller copies and terminal JSON recovery below
         // use the production paths and real files, without contacting a peer.
         let mut stdout = Vec::new();
+        let package_id = format!(
+            "path+{}#tool-kit@1.2.3",
+            reqwest::Url::from_file_path(&remote).unwrap()
+        );
         for name in ["app", "helper"] {
             let path = output_remote.join(output_relative).join(name);
             let mut filenames = vec![path.clone()];
@@ -15213,6 +15274,7 @@ func TestValue(t *testing.T) {{
             }
             let record = serde_json::json!({
                 "reason": "compiler-artifact",
+                "package_id": package_id,
                 "target": {"name": name, "kind": ["bin"]},
                 "profile": {"test": false},
                 "manifest_path": remote.join("Cargo.toml"),
@@ -15225,6 +15287,7 @@ func TestValue(t *testing.T) {{
         if bundle {
             let record = serde_json::json!({
                 "reason": "compiler-artifact",
+                "package_id": package_id,
                 "target": {"name": "plugin", "kind": ["example"], "crate_types": ["staticlib"]},
                 "profile": {"test": false}, "manifest_path": remote.join("Cargo.toml"),
                 "filenames": [output_remote.join(&library)], "executable": null, "fresh": true
@@ -15526,6 +15589,52 @@ func TestValue(t *testing.T) {{
     }
 
     #[cfg(unix)]
+    #[test]
+    fn caller_package_policy_survives_reload_and_rejects_mismatched_evidence() {
+        let _guard = test_guard!();
+        let legacy = serde_json::json!("/worker/source");
+        let restored: CallerJsonPolicy = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(restored.packages().is_none());
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+
+        let (_directory, session) = caller_delivery_fixture_with_bundle(true, true, true);
+        let stored = session.writer.snapshot().recovery.unwrap();
+        let policy = &stored["caller_json_policy"];
+        assert_eq!(
+            policy["packages_v1"]["packages"],
+            serde_json::json!(["tool-kit"])
+        );
+        assert!(serde_json::from_value::<PathBuf>(policy.clone()).is_err());
+        let mut recovered = reload_publication(&session);
+        let receipt = recovered.recipe.cargo_stdout.clone().unwrap();
+        let stdout = receipt.read().unwrap();
+        recovered
+            .install_cargo_artifact_evidence(&stdout, &receipt.remote_root)
+            .unwrap();
+        let Some(CallerJsonPolicy::PackagesV1 { packages, .. }) =
+            &mut recovered.recipe.caller_json_policy
+        else {
+            panic!("package selection lost during reload");
+        };
+        *packages = BTreeSet::from(["other".to_owned()]);
+        let error = recovered
+            .install_cargo_artifact_evidence(&stdout, &receipt.remote_root)
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("unrequested package"),
+            "{error:#}"
+        );
+        assert_eq!(recovered.writer.snapshot().recovery.unwrap(), stored);
+        assert!(
+            recovered
+                .recipe
+                .phases
+                .iter()
+                .all(|phase| phase.published.is_empty())
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn caller_cargo_json_bundle_recovers_retained_descendant_copies() {
         let _guard = test_guard!();
@@ -15623,7 +15732,7 @@ func TestValue(t *testing.T) {{
         let cwd = source_root.join("nested/src");
         std::fs::create_dir_all(&cwd).unwrap();
         session.recipe.project_root = cwd.clone();
-        let remote_source = session.recipe.caller_json_policy.clone().unwrap();
+        let remote_source = session.recipe.caller_json_policy.as_ref().unwrap().root();
         let project = session
             .recipe
             .phases
