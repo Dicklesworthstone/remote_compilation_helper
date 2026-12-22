@@ -830,6 +830,7 @@ pub enum WorkerStatus {
     Draining,
     Drained,
     Disabled,
+    PinnedOnly,
 }
 
 /// Circuit breaker state.

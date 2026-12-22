@@ -756,6 +756,7 @@ fn update_state_from_daemon(state: &mut TuiState, response: DaemonFullStatusResp
                 "degraded" => WorkerStatus::Degraded,
                 "draining" => WorkerStatus::Draining,
                 "drained" => WorkerStatus::Drained,
+                "pinned_only" => WorkerStatus::PinnedOnly,
                 "disabled" => WorkerStatus::Disabled,
                 _ => WorkerStatus::Unreachable,
             };
@@ -1779,16 +1780,18 @@ mod tests {
             worker_status("w2", "degraded", "half_open"),
             worker_status("w3", "draining", "open"),
             worker_status("w4", "unknown", "closed"),
+            worker_status("bench", "pinned_only", "closed"),
         ];
         let response = make_response(workers, vec![], vec![]);
         let mut state = TuiState::new();
         update_state_from_daemon(&mut state, response);
         info!("VERIFY: worker_count={}", state.workers.len());
-        assert_eq!(state.workers.len(), 4);
+        assert_eq!(state.workers.len(), 5);
         assert_eq!(state.workers[0].status, WorkerStatus::Healthy);
         assert_eq!(state.workers[1].status, WorkerStatus::Degraded);
         assert_eq!(state.workers[2].status, WorkerStatus::Draining);
         assert_eq!(state.workers[3].status, WorkerStatus::Unreachable);
+        assert_eq!(state.workers[4].status, WorkerStatus::PinnedOnly);
         info!("TEST PASS: test_update_state_worker_status_mapping");
     }
 

@@ -62,7 +62,7 @@ const chk = (name, cond, detail = "") => {
 // ------------------------------------------------------ worker status ranking
 
 // WorkerStatus in rch-common/src/types.rs:
-//   healthy | degraded | unreachable | draining | drained | disabled
+//   healthy | degraded | unreachable | pinned_only | draining | drained | disabled
 // `drained` was absent from the table and fell into the default bucket, ranking
 // it as low as a busy worker — so a worker that had finished draining and was
 // accepting nothing lost the merge against any healthy observation.
@@ -1833,6 +1833,25 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     workers,
     ...over,
   });
+
+  for (const [other, expected] of [
+    ["healthy", "pinned_only"],
+    ["degraded", "pinned_only"],
+    ["draining", "draining"],
+    ["drained", "drained"],
+    ["disabled", "disabled"],
+    ["unreachable", "unreachable"],
+  ]) {
+    const pinned = md("dev-a", [mw("bench", 2, 8, { status: "pinned_only" })]);
+    const peer = md("dev-b", [mw("bench", 0, 8, { status: other })]);
+    for (const pair of [[pinned, peer], [peer, pinned]]) {
+      const [worker] = mergeWorkers(pair);
+      chk(
+        `pinned_only merged with ${other}, ${pair[0].id} first, preserves policy and occupancy`,
+        worker.status === expected && worker.used_slots === 2 && worker.total_slots === 8,
+      );
+    }
+  }
 
   // Three machines, a shared pool, and deliberate disagreement about it.
   const dispatchers = [

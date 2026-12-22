@@ -516,11 +516,8 @@ function lastSuccessfulProbe(worker, metrics) {
 }
 
 /** Higher = more alarming, so a max() merge keeps the worst observation. */
-// The real vocabulary is WorkerStatus in rch-common/src/types.rs:
-// healthy | degraded | unreachable | draining | drained | disabled.
-// `drained` was missing entirely and fell into the default bucket, so a worker
-// that had finished draining and was accepting nothing ranked as merely "busy"
-// and lost every merge against a healthy observation.
+// rchd overlays pinned_only on the worker's health in /status. A reservation
+// restricts automatic placement but still accepts a single explicit pin.
 export function statusRank(s) {
   switch ((s ?? "").toLowerCase()) {
     case "healthy":
@@ -529,15 +526,17 @@ export function statusRank(s) {
       return 1; // not emitted by rch, kept for tolerance
     case "degraded":
       return 2; // responding slowly, but still serving
+    case "pinned_only":
+      return 3;
     case "draining":
-      return 3; // finishing current jobs
+      return 4; // finishing current jobs
     case "drained":
-      return 4; // idle and accepting nothing
+      return 5; // idle and accepting nothing
     case "disabled":
-      return 5;
+      return 6;
     case "unreachable":
     case "down":
-      return 6;
+      return 7;
     default:
       return s ? 1 : -1; // unknown label beats "no reading at all"
   }

@@ -855,7 +855,10 @@ to probe scheduling and slot release with `rustc --version`. A pinned run
 cannot measure how the scheduler distributes work across the fleet. Use
 `rch self-test --load --all` for that check. It skips reserved workers.
 
-`rch status --workers` shows `pinned only` (`pinned_only` in JSON).
+`rch status --workers`, `rch -v queue` and the TUI label reserved workers
+`pinned only` (`pinned_only` in worker status JSON). In `rch queue --json`,
+`workers_pinned_only` counts the reserved workers included in
+`workers_blocked`. Their idle slots are unavailable for automatic placement.
 The restriction survives daemon restarts. Run `rch workers enable <id>`
 to restore automatic placement. Clear all pinned-only drains before
 downgrading the daemon. While any are active the administrative state uses

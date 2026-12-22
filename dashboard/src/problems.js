@@ -155,8 +155,8 @@ export const PROBLEM_KINDS = {
   "worker.warn": {
     severity: "warn",
     meaning:
-      "Pressure warning, disk ≥88%, load ≥2× cores, recent failures, half-open circuit, drained, or stale telemetry.",
-    fix: "See the action column; usually disk reclaim or wait for the next telemetry poll.",
+      "Pressure warning, disk ≥88%, load ≥2× cores, recent failures, half-open circuit, a drain or pinned-only reservation, or stale telemetry.",
+    fix: "Check the reported cause. A pinned-only worker requires a single explicit worker pin. Leave intentional reservations in place.",
   },
   "worker.convergence_drift": {
     severity: "warn",

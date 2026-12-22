@@ -32,6 +32,8 @@ struct QueueCapacity {
     busy: usize,
     offline: usize,
     blocked: usize,
+    /// Reservations are a subset of workers blocked for automatic placement.
+    pinned_only: usize,
 }
 
 /// A recent daemon observation includes network and selection policy that
@@ -66,9 +68,11 @@ fn queue_capacity(status: &DaemonFullStatusResponse) -> QueueCapacity {
     };
     let mut busy = 0;
     let mut offline = 0;
+    let mut pinned_only = 0;
     for worker in &status.workers {
         match worker.status.as_str() {
             "unreachable" | "drained" | "disabled" => offline += 1,
+            "pinned_only" => pinned_only += 1,
             "healthy" | "degraded"
                 if worker.total_slots > 0 && worker.used_slots >= worker.total_slots =>
             {
@@ -83,6 +87,7 @@ fn queue_capacity(status: &DaemonFullStatusResponse) -> QueueCapacity {
         slots,
         busy,
         offline,
+        pinned_only,
         blocked: status
             .workers
             .len()
@@ -119,6 +124,7 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
                 "workers_busy": capacity.busy,
                 "workers_offline": capacity.offline,
                 "workers_blocked": capacity.blocked,
+                "workers_pinned_only": capacity.pinned_only,
                 "workers_total": status.daemon.workers_total,
                 "workers_healthy": status.daemon.workers_healthy,
                 "slots_available": capacity.slots,
@@ -273,6 +279,15 @@ pub async fn queue_status(watch: bool, follow: bool, ctx: &OutputContext) -> Res
             capacity.offline,
             capacity.blocked
         );
+        if capacity.pinned_only > 0 {
+            println!(
+                "  {}",
+                style.info(&format!(
+                    "{} pinned only (excluded from automatic placement)",
+                    capacity.pinned_only
+                ))
+            );
+        }
         if matches!(
             capacity.posture,
             SystemPosture::AdmissionClosed | SystemPosture::ReadinessUnknown
@@ -353,6 +368,7 @@ fn render_worker_availability_verbose_line(worker: &WorkerStatusFromApi, style: 
         "degraded" => style.warning("●"),
         "draining" => style.warning("◐"),
         "drained" => style.info("○"),
+        "pinned_only" => style.info("pinned only"),
         "unreachable" => style.error("○"),
         "disabled" => style.muted("⊘"),
         _ => style.muted("?"),
@@ -905,6 +921,22 @@ mod tests {
         let legacy = queue_capacity(&status);
         assert_eq!((legacy.available, legacy.slots), (2, 7));
         assert_eq!((legacy.busy, legacy.offline, legacy.blocked), (1, 1, 3));
+        assert_eq!(legacy.pinned_only, 0);
+
+        // Reserving a healthy worker removes it from automatic placement,
+        // even on legacy status responses without a readiness sample.
+        status.workers[0].status = "pinned_only".into();
+        let reserved = queue_capacity(&status);
+        assert_eq!((reserved.available, reserved.slots), (1, 3));
+        assert_eq!(
+            (reserved.busy, reserved.offline, reserved.blocked),
+            (1, 1, 4)
+        );
+        assert_eq!(reserved.pinned_only, 1);
+        let style = Theme::new(false, true, false);
+        let line = render_worker_availability_verbose_line(&status.workers[0], &style);
+        assert!(line.contains("pinned only") && line.contains("one [0/4]"));
+        status.workers[0].status = "healthy".into();
 
         let mut gate = admission_test_snapshot(false);
         gate.status = "open".into();

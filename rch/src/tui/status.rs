@@ -37,7 +37,7 @@ pub fn worker_indicator(status: &WorkerStatus) -> StatusIndicator {
         WorkerStatus::Degraded => StatusIndicator::Warning,
         WorkerStatus::Unreachable => StatusIndicator::Error,
         WorkerStatus::Draining => StatusIndicator::InProgress,
-        WorkerStatus::Drained => StatusIndicator::Info,
+        WorkerStatus::Drained | WorkerStatus::PinnedOnly => StatusIndicator::Info,
         WorkerStatus::Disabled => StatusIndicator::Pending,
     }
 }
@@ -50,6 +50,7 @@ pub fn worker_symbol(status: &WorkerStatus) -> &'static str {
         WorkerStatus::Unreachable => StatusIndicator::Pending.unicode_symbol(), // ○
         WorkerStatus::Draining => Symbols::UNICODE.draining,             // ◑
         WorkerStatus::Drained => StatusIndicator::Pending.unicode_symbol(), // ○ (empty)
+        WorkerStatus::PinnedOnly => StatusIndicator::Info.unicode_symbol(),
         WorkerStatus::Disabled => StatusIndicator::Disabled.unicode_symbol(), // ⊘ (disabled)
     }
 }

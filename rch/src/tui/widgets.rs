@@ -431,6 +431,10 @@ fn render_workers_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors:
                     SYMBOLS.bullet_empty,
                     indicator_color(StatusIndicator::Info, colors),
                 ),
+                WorkerStatus::PinnedOnly => (
+                    SYMBOLS.bullet_filled,
+                    indicator_color(StatusIndicator::Info, colors),
+                ),
                 WorkerStatus::Disabled => (
                     SYMBOLS.bullet_empty,
                     indicator_color(StatusIndicator::Pending, colors),
@@ -458,6 +462,14 @@ fn render_workers_panel(frame: &mut Frame, area: Rect, state: &TuiState, colors:
                     Style::new().fg(colors.muted),
                 ),
                 Span::raw(circuit_icon),
+                Span::styled(
+                    if w.status == WorkerStatus::PinnedOnly {
+                        " pinned only"
+                    } else {
+                        ""
+                    },
+                    Style::new().fg(status_color),
+                ),
                 Span::styled(
                     format!(" seen {}", contact_age(now, w.last_seen)),
                     Style::new().fg(colors.muted),
@@ -2095,6 +2107,7 @@ mod tests {
                     CircuitState::Closed,
                 ),
                 sample_worker("draining-w", WorkerStatus::Draining, CircuitState::Closed),
+                sample_worker("bench", WorkerStatus::PinnedOnly, CircuitState::Closed),
             ],
             ..Default::default()
         };
@@ -2107,6 +2120,11 @@ mod tests {
         assert!(content.contains("degraded-w"));
         assert!(content.contains("unreachable-w"));
         assert!(content.contains("draining-w"));
+        assert!(
+            content
+                .lines()
+                .any(|line| line.contains("bench") && line.contains("pinned only"))
+        );
         info!("TEST PASS: test_render_worker_all_status_icons");
     }
 

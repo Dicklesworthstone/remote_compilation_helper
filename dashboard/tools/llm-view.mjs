@@ -129,6 +129,11 @@ export function classifyWorker(w, snapshotMs) {
     reason = `${w.used_slots}/${w.total_slots} slots in use`;
   }
 
+  if (st === "pinned_only") {
+    const policy = "pinned only (automatic placement paused)";
+    reason = health === "healthy" ? policy : `${reason} · ${policy}`;
+    if (health === "healthy" || health === "busy") health = "warn";
+  }
   return { health, reason, diskUsedPct, loadPerCore };
 }
 
