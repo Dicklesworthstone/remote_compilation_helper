@@ -5787,6 +5787,7 @@ mod tests {
             min_success_rate: 0.8,
             fallback_min_success_rate: 0.5,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: vec![rch_common::WorkerSelectionDiagnostic {
                 worker_id: rch_common::WorkerId::new("busy"),
                 status: "healthy".to_string(),
@@ -5873,6 +5874,7 @@ mod tests {
                 min_success_rate: 0.8,
                 fallback_min_success_rate: 0.5,
                 active_project_exclusion_count: 0,
+                full_queue_limit: None,
                 workers: vec![
                     diagnostic("small", 1, 1, "slots.request_exceeds_capacity"),
                     diagnostic("busy", 8, 0, "slots.insufficient"),
@@ -5925,6 +5927,7 @@ mod tests {
             min_success_rate: 0.8,
             fallback_min_success_rate: 0.5,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: vec![
                 worker("chosen", Decision::Allow, "eligible", &[]),
                 worker("runner-up", Decision::Allow, "eligible", &[]),
@@ -7528,6 +7531,7 @@ output_flag = "--output"
             min_success_rate: 0.8,
             fallback_min_success_rate: 0.5,
             active_project_exclusion_count,
+            full_queue_limit: None,
             workers,
         }
     }
@@ -7781,6 +7785,7 @@ output_flag = "--output"
             min_success_rate: 0.7,
             fallback_min_success_rate: 0.5,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers,
         };
         let inventory = build_worker_inventory(

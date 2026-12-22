@@ -1212,6 +1212,11 @@ pub struct SelectionDiagnostics {
     pub fallback_min_success_rate: f64,
     /// Count of workers excluded because they already run this project.
     pub active_project_exclusion_count: usize,
+    /// The daemon's queue limit (`[queue] max_depth`), set when so many builds
+    /// waited already that this request could not. Its reason stays
+    /// `all_workers_busy`, which older clients know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_queue_limit: Option<usize>,
     /// One diagnostic entry per configured worker.
     pub workers: Vec<WorkerSelectionDiagnostic>,
 }
@@ -6682,6 +6687,7 @@ retry_max = 2
                 min_success_rate: 0.8,
                 fallback_min_success_rate: 0.5,
                 active_project_exclusion_count: 0,
+                full_queue_limit: None,
                 workers: vec![WorkerSelectionDiagnostic {
                     worker_id: WorkerId::new("fixture-worker"),
                     status: "healthy".to_string(),

@@ -1493,9 +1493,16 @@ fn source_topology_selection_refusal(response: &SelectionResponse) -> Option<Str
 /// of disk, memory or a Rust target. Workers this request could never use are
 /// left out. The refusal of a `pinned` request already names its cause, except
 /// after a timeout. An older daemon sends no diagnostics with a timeout.
+/// Workers did not stop a request that found the wait queue full (bd-spkom).
 fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<String> {
     use rch_common::WorkerSelectionDiagnosticDecision;
     const WORKERS_NAMED: usize = 8;
+    let diagnostics = response.diagnostics.as_ref()?;
+    if let Some(limit) = diagnostics.full_queue_limit {
+        return Some(format!(
+            "this build asked to wait, but the daemon's wait queue is full (`[queue] max_depth` is {limit})"
+        ));
+    }
     let lead = match &response.reason {
         SelectionReason::SelectionError(tag) if tag == "queue_timeout" => {
             "blocked when the queue wait ended"
@@ -1505,7 +1512,7 @@ fn selection_blockers(response: &SelectionResponse, pinned: bool) -> Option<Stri
     };
     let mut groups = std::collections::BTreeMap::<String, Vec<&str>>::new();
     let mut target_missing = false;
-    for worker in &response.diagnostics.as_ref()?.workers {
+    for worker in &diagnostics.workers {
         let Some(code) = worker.reason_codes.first() else {
             continue;
         };
@@ -9565,6 +9572,7 @@ mod requested_worker_retry_tests {
                 min_success_rate: 0.5,
                 fallback_min_success_rate: 0.3,
                 active_project_exclusion_count: 0,
+                full_queue_limit: None,
                 workers,
             }),
         }
@@ -9621,6 +9629,21 @@ mod requested_worker_retry_tests {
                  slots.insufficient (w0, w1, w2, w3, w4, w5, w6, w7 and 2 more)"
             )
         );
+    }
+
+    #[test]
+    fn a_full_wait_queue_is_named() {
+        let mut reply = response(SelectionReason::AllWorkersBusy, vec![]);
+        reply.diagnostics.as_mut().unwrap().full_queue_limit = Some(100);
+        for pinned in [true, false] {
+            assert_eq!(
+                selection_blockers(&reply, pinned).as_deref(),
+                Some(
+                    "this build asked to wait, but the daemon's wait queue is full \
+                     (`[queue] max_depth` is 100)"
+                )
+            );
+        }
     }
 
     /// The row used to hold only the requested set, so 1,242 refusals in 28
@@ -9850,6 +9873,7 @@ mod requested_worker_retry_tests {
             min_success_rate: 0.5,
             fallback_min_success_rate: 0.3,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: Vec::new(),
         });
         let refusal = requested_worker_refusal(&requested, &response).unwrap();

@@ -1393,6 +1393,7 @@ mod tests {
                 min_success_rate: 0.8,
                 fallback_min_success_rate: 0.5,
                 active_project_exclusion_count: 0,
+                full_queue_limit: None,
                 workers: vec![WorkerSelectionDiagnostic {
                     worker_id: WorkerId::new("fixture-worker"),
                     status: "healthy".to_string(),

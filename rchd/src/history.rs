@@ -2992,8 +2992,8 @@ impl BuildHistory {
 
         // Check queue depth limit
         if self.max_queue_depth > 0 && queue.len() >= self.max_queue_depth {
-            debug!(
-                "Queue full ({}/{}), rejecting build for {}",
+            warn!(
+                "Wait queue full ({} builds, `[queue] max_depth` is {}), refusing build for {}",
                 queue.len(),
                 self.max_queue_depth,
                 project_id
@@ -3275,6 +3275,12 @@ impl BuildHistory {
     /// Get the current queue depth.
     pub fn queue_depth(&self) -> usize {
         self.queued.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// The queue limit, if the queue has reached it.
+    pub fn full_queue_limit(&self) -> Option<usize> {
+        let limit = self.max_queue_depth;
+        (limit > 0 && self.queue_depth() >= limit).then_some(limit)
     }
 
     /// Check if the queue is empty.
@@ -13304,6 +13310,7 @@ mod tests {
         );
 
         // Third should fail
+        assert_eq!(history.full_queue_limit(), Some(2));
         assert!(
             history
                 .enqueue_build("proj-c".into(), "build".into(), 3, 4, None)
@@ -13312,6 +13319,7 @@ mod tests {
 
         // Dequeue one, then third should succeed
         history.dequeue_build();
+        assert_eq!(history.full_queue_limit(), None);
         assert!(
             history
                 .enqueue_build("proj-c".into(), "build".into(), 3, 4, None)
@@ -13418,6 +13426,7 @@ mod tests {
         }
 
         assert_eq!(history.queue_depth(), 1000);
+        assert_eq!(history.full_queue_limit(), None);
     }
 
     // =========================================================================

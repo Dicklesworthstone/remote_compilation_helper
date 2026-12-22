@@ -4181,7 +4181,7 @@ async fn handle_select_worker_request_inner(
     }
 
     let mut queue_candidates = std::collections::HashSet::new();
-    let initial = if resumed.is_some() {
+    let mut initial = if resumed.is_some() {
         SelectionResponse {
             worker: None,
             reason: SelectionReason::AllWorkersBusy,
@@ -4268,7 +4268,11 @@ async fn handle_select_worker_request_inner(
                 .is_some_and(|id| ctx.history.has_queued_wrapper(id)),
             "wrapper already owns a queued selection"
         );
-        // Queue full - fall back to the normal busy response.
+        // Queue full - fall back to the normal busy response. Free slots do not
+        // help this request, so say what does.
+        if let Some(diagnostics) = initial.diagnostics.as_mut() {
+            diagnostics.full_queue_limit = ctx.history.full_queue_limit();
+        }
         return Ok((initial, Some("queue_full")));
     };
 
@@ -12357,6 +12361,43 @@ mod tests {
         assert_eq!(selected.id.as_str(), "requested");
     }
 
+    /// bd-spkom: one dispatcher refused 216 builds in an hour as "all workers at
+    /// capacity" while 13 of its slots were free. Its wait queue was full.
+    #[tokio::test]
+    async fn a_build_that_a_full_wait_queue_turns_away_learns_the_limit() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("busy", 4)).await;
+        let worker = pool.get(&WorkerId::new("busy")).await.unwrap();
+        assert!(worker.reserve_slots(3).await);
+        let mut ctx = make_test_context(pool);
+        replace_test_history(&mut ctx, BuildHistory::new(10).with_max_queue_depth(1));
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "late",
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+        let ask = async |wait: bool| {
+            let response = handle_select_worker(&ctx, request.clone(), wait, Some(1))
+                .await
+                .unwrap();
+            assert!(response.worker.is_none());
+            (
+                response.reason,
+                response.diagnostics.unwrap().full_queue_limit,
+            )
+        };
+
+        assert!(
+            ctx.history
+                .enqueue_build("waiting".into(), "build".into(), 1, 4, None)
+                .is_some()
+        );
+        assert_eq!(ask(true).await, (SelectionReason::AllWorkersBusy, Some(1)));
+        // This one did not ask to wait, so the queue did not turn it away.
+        assert_eq!(ask(false).await, (SelectionReason::AllWorkersBusy, None));
+        assert_eq!(ctx.history.queue_depth(), 1);
+    }
+
     #[tokio::test]
     async fn a_build_that_asks_a_just_started_daemon_waits_for_the_first_report() {
         let pool = WorkerPool::new()
@@ -15830,6 +15871,7 @@ mod tests {
             min_success_rate: 0.0,
             fallback_min_success_rate: 0.0,
             active_project_exclusion_count: 1,
+            full_queue_limit: None,
             workers: vec![
                 hold_diagnostic("busy-a", 1, 3, &["slots.insufficient"]),
                 hold_diagnostic("busy-b", 2, 3, &["slots.insufficient"]),
@@ -15872,6 +15914,7 @@ mod tests {
             min_success_rate: 0.0,
             fallback_min_success_rate: 0.0,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: vec![
                 hold_diagnostic("small", 0, 3, &["slots.request_exceeds_capacity"]),
                 hold_diagnostic("free", 1, 3, &["slots.request_exceeds_capacity"]),
@@ -15919,6 +15962,7 @@ mod tests {
             min_success_rate: 0.0,
             fallback_min_success_rate: 0.0,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: vec![
                 hold_diagnostic("small", 2, 3, &["disk_headroom_reserved"]),
                 hold_diagnostic("full-size", 0, 8, &["slots.insufficient"]),
@@ -15959,6 +16003,7 @@ mod tests {
             min_success_rate: 0.0,
             fallback_min_success_rate: 0.0,
             active_project_exclusion_count: 0,
+            full_queue_limit: None,
             workers: vec![hold_diagnostic("disk", 7, 8, &["disk_headroom_reserved"])],
         };
         let checked = std::collections::HashSet::from(["disk".into()]);

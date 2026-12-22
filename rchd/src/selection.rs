@@ -2605,6 +2605,7 @@ impl WorkerSelector {
             min_success_rate: self.config.min_success_rate,
             fallback_min_success_rate: self.config.affinity.fallback_min_success_rate,
             active_project_exclusion_count,
+            full_queue_limit: None,
             workers: diagnostics,
         }
     }

@@ -401,8 +401,10 @@ cause: a launch also checks filesystems that they do not cover, for example a
 Cargo cache on its own drive. The first such report still ends the hold. If a
 build placed there in the 10 minutes after it is refused too, and the report
 after that refusal again shows room, later reports no longer end the hold: it
-lasts 10 minutes from the last refusal. A refusal that the ledger explains ends
-the hold and starts this count again.
+lasts 10 minutes from the last refusal that renewed it. A refusal with a
+shortfall renews the hold if that shortfall is at least as large as the space
+held, or if its build was placed in those 10 minutes after the first report. If
+the ledger explains that refusal, the hold ends and this count starts again.
 
 ## Runtime enforcement and failure handling
 
