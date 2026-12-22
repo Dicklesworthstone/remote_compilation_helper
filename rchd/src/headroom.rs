@@ -1428,6 +1428,14 @@ impl FootprintBook {
             .reduce(f64::max)
     }
 
+    /// `estimate_gib` for a key whose sample window is full of unexpired
+    /// samples. Fewer are too few to replace the cold estimate.
+    pub fn full_window_estimate_gib(&self, key: &str, now_unix: i64) -> Option<f64> {
+        let samples = self.entries.get(key)?;
+        let valid = samples.iter().filter(|sample| sample.valid_at(now_unix));
+        (valid.count() >= FOOTPRINT_SAMPLES).then(|| self.estimate_gib(key, now_unix))?
+    }
+
     pub fn has_complete_observation(&self, key: &str, now_unix: i64) -> bool {
         self.entries.get(key).is_some_and(|samples| {
             samples

@@ -97,11 +97,17 @@ footprint book is stored beside the history log as `history.footprints.json`.
 A missing, expired, or unreadable book falls back to the conservative defaults.
 
 Cold history learns attributed growth. A verified retained target pool is
-excluded from the starting output charged to the command. Only a successful
-measurement from an empty baseline on an unshared disk can establish a cold
-estimate below the default. Failed builds, measurements with a nonempty
-baseline, broader family samples and unshared free-space deltas can raise
-the estimate. A total output size alone cannot establish growth.
+excluded from the starting output charged to the command. A single command gets
+an estimate below the default only from a successful measurement with an empty
+baseline on an unshared disk. Failed builds, measurements with a nonempty
+baseline and unshared free-space deltas can raise the estimate. A total output
+size alone cannot establish growth.
+
+The default stops applying once the project has eight unexpired measurements of
+the same command kind and scope. If the largest of them is below the default,
+the estimate is that largest growth, or the command's own if that is larger.
+A command that hits its budget gets the default back for its next run, and so
+does its package set.
 
 Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`

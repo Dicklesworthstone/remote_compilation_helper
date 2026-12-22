@@ -3290,9 +3290,12 @@ The daemon also learns disk allocation for each project and exact command,
 with separate compilation families and narrow/workspace scopes. Valid worker
 observations attribute newly allocated bytes to a build; existing output in a
 shared target directory is not charged again as that build's entire footprint.
-Only a successful measurement from an empty output baseline can establish a
-smaller cold estimate. Incomplete measurements and unshared filesystem deltas
-can raise the conservative default. A warm allowance additionally requires
+For a single command, only a successful measurement from an empty output
+baseline can establish a smaller cold estimate. Incomplete measurements and
+unshared filesystem deltas can raise the conservative default. Once a project
+has eight unexpired measurements of the same command kind and scope, the largest
+of them replaces a larger default. A command that hits its budget gets the
+default back for its next run. A warm allowance additionally requires
 qualified evidence for the exact command, endpoint, and retained output pool.
 The resulting growth allowance includes at least 2 GiB or 25% above the estimate;
 worker reserve floors and active reservations are accounted for separately.

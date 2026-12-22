@@ -1535,8 +1535,11 @@ impl BuildHistory {
     }
 
     /// Exact successful empty-baseline output can establish a small requirement.
-    /// Broader families, warmed runs and legacy df deltas may raise the cold
-    /// prior, never lower it without a separate retained-pool condition.
+    /// Warmed runs and legacy df deltas may raise the cold prior, never lower
+    /// it without a separate retained-pool condition. A project family with a
+    /// full window of samples replaces a larger cold prior with its own
+    /// high-water (bd-e4yxe), except for a command or package set the worker
+    /// stopped at its budget.
     /// An unclassified job measured under its exact command is funded from
     /// that history, never below the cold prior: its family pools unrelated
     /// jobs. While its largest sample is the worker stopping it at its budget,
@@ -1572,6 +1575,21 @@ impl BuildHistory {
         // raised to its family's, until a larger unstopped sample replaces it.
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
+        let package_key = package_family_footprint_key(project_id, command);
+        let stopped = exact_stopped
+            || package_key
+                .as_ref()
+                .is_some_and(|key| book.high_water_budget_stopped(key, now));
+        // The cold prior guesses for a project nobody has measured. A narrow
+        // `cargo test` reserved 30 GiB for builds that grew 1 to 2 GiB, because
+        // on a busy worker no sample is ever complete. A stop is never replayed,
+        // so the stopped work gets the prior back at once.
+        let floor = if stopped || unclassified_footprint_command(command) {
+            cold
+        } else {
+            book.full_window_estimate_gib(&family_key, now)
+                .map_or(cold, |largest| largest.min(cold))
+        };
         // A smaller successful build cannot tell us how much the stopped
         // run would have needed. Both exact shortcuts must respect the stop.
         let estimate = exact
@@ -1579,8 +1597,8 @@ impl BuildHistory {
             .or_else(|| {
                 // Narrow Cargo requests use their own package set (bd-e4yxe)
                 // unless it is unmeasured or either high-water is a stop.
-                let package_family = package_family_footprint_key(project_id, command)
-                    .filter(|key| !exact_stopped && !book.high_water_budget_stopped(key, now))
+                let package_family = package_key
+                    .filter(|_| !stopped)
                     .and_then(|key| book.estimate_gib(&key, now));
                 let mut family = package_family.or_else(|| book.estimate_gib(&family_key, now));
                 if rch_common::BuildDiskBudget::has_wide_scope(command) {
@@ -1594,11 +1612,11 @@ impl BuildHistory {
                 }
                 // A warmed or partial exact observation is only a lower bound.
                 // It cannot overrule larger applicable family evidence.
-                exact
+                book.estimate_gib(&exact_key, now)
                     .into_iter()
                     .chain(family)
                     .reduce(f64::max)
-                    .map(|growth| growth.max(cold))
+                    .map(|growth| growth.max(floor))
             });
         let legacy = book
             .estimate_gib(&legacy_key, now)
@@ -1736,8 +1754,9 @@ impl BuildHistory {
 
     /// Attribute allocations to this invocation, never to the retained pool's
     /// entire history. Only a successful observation with an empty baseline
-    /// establishes complete cold evidence; warmed runs retain the cold prior
-    /// unless a separate, exact retained-pool proof qualifies a warm allowance.
+    /// establishes complete cold evidence; a warmed run alone retains the cold
+    /// prior unless a separate, exact retained-pool proof qualifies a warm
+    /// allowance.
     /// Total-only receipts cannot establish either kind of evidence. Settled
     /// supervisor failures and eligible unshared filesystem deltas remain
     /// incomplete lower bounds; neither can prove a successful cold footprint.
@@ -6673,6 +6692,73 @@ mod tests {
             false,
         );
         assert_eq!(learned(&stopped, small), Some(22.0));
+    }
+
+    /// bd-e4yxe: on 2026-12-22 every narrow frankenos test reserved 30 GiB (the
+    /// 24 GiB prior and its margin). The project's largest had grown 2.01 GiB.
+    #[test]
+    fn eight_measured_builds_replace_a_larger_cold_prior() {
+        let project = "frankenos-6cbad566";
+        let test = "cargo test -j 1 --locked --manifest-path crates/services/depotd/Cargo.toml";
+        let packaged = "cargo test -p fos-boot";
+        let family = family_footprint_key(project, test);
+        let now = Utc::now().timestamp();
+        let cold = cold_build_footprint_gib(test).unwrap();
+        let packaged_cold = cold_build_footprint_gib(packaged).unwrap();
+        assert_eq!((cold, packaged_cold), (24.0, 10.0));
+        let learned_at = |book: &FootprintBook, command: &str, at: i64| {
+            BuildHistory::learned_footprint_from_book(book, project, command, at)
+        };
+        let learned = |book: &FootprintBook, command: &str| learned_at(book, command, now);
+
+        // Seven are too few.
+        let mut book = FootprintBook::default();
+        for age in (1..=6).rev() {
+            book.record(&family, 1.0, now - age * 60, false);
+        }
+        book.record(&family, 2.01, now - 30, false);
+        assert_eq!(learned(&book, test), Some(cold));
+
+        // The eighth lets the project's largest build stand in for the prior,
+        // also for a package set that itself measured less.
+        book.record(&family, 1.0, now - 20, false);
+        book.record(
+            &package_family_footprint_key(project, packaged).unwrap(),
+            1.0,
+            now - 20,
+            false,
+        );
+        assert_eq!(learned(&book, test), Some(2.01));
+        assert_eq!(learned(&book, packaged), Some(2.01));
+        // It ends with the oldest of the eight, 30 days after that build.
+        let expiry = now - 6 * 60 + 30 * 24 * 60 * 60;
+        assert_eq!(learned_at(&book, test, expiry), Some(2.01));
+        assert_eq!(learned_at(&book, test, expiry + 1), Some(cold));
+        // Other kinds and scopes have not been measured.
+        assert_eq!(learned(&book, "cargo test --workspace"), None);
+        assert_eq!(learned(&book, "cargo build"), None);
+
+        // Its own larger growth still counts, and so does a larger build of the
+        // project. A family above the prior never lifts a package set to it.
+        let mut larger = book.clone();
+        larger.record(&footprint_key(project, test), 6.0, now - 10, false);
+        assert_eq!(learned(&larger, test), Some(6.0));
+        larger.record(&family, 40.0, now - 5, false);
+        assert_eq!(learned(&larger, test), Some(40.0));
+        assert_eq!(learned(&larger, packaged), Some(packaged_cold));
+
+        // A stop at the smaller budget brings the prior back at once, for the
+        // stopped command or for every command of the stopped package set.
+        let mut stopped = book.clone();
+        stopped.record_budget_stop(&footprint_key(project, test), 5.0, now - 10);
+        assert_eq!(learned(&stopped, test), Some(cold));
+        assert_eq!(learned(&stopped, packaged), Some(2.01));
+        stopped.record_budget_stop(
+            &package_family_footprint_key(project, packaged).unwrap(),
+            5.0,
+            now - 10,
+        );
+        assert_eq!(learned(&stopped, packaged), Some(packaged_cold));
     }
 
     #[test]
