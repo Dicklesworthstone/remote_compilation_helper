@@ -119,8 +119,8 @@ fn check_mixed_outcomes(base: &std::path::Path, valid: &serde_json::Value) {
     assert_eq!(outcomes["exit_codes"], json!({"0": 1, "102": 1, "137": 1}));
     assert_eq!(outcomes["deadlines"], 1);
     assert_eq!(outcomes["collection_errors"], 1);
-    assert_eq!(report["replay_eligibility"]["replayable"], 3);
-    assert_eq!(report["replay_eligibility"]["unreconstructable"], 4);
+    assert_eq!(report["replay_eligibility"]["replayable"], 2);
+    assert_eq!(report["replay_eligibility"]["unreconstructable"], 5);
     assert_eq!(report["intent_to_green"]["completed_loops"], 0);
     assert_eq!(report["intent_to_green"]["unresolved_loops"], 7);
     assert_eq!(report["concurrency"]["peak_overlap"], 7);
@@ -136,18 +136,18 @@ fn check_mixed_outcomes(base: &std::path::Path, valid: &serde_json::Value) {
         let selection: Value = serde_json::from_slice(&output.stdout).unwrap();
         if extra.is_empty() {
             assert_eq!(selection["selected_indexes"], json!([0, 1, 2, 3, 4, 5, 6]));
-            assert_eq!(selection["selected_incomparable"], 4);
+            assert_eq!(selection["selected_incomparable"], 5);
             assert_eq!(selection["excluded_unreplayable"], 0);
         } else {
-            assert_eq!(selection["selected_indexes"], json!([4, 5, 6]));
+            assert_eq!(selection["selected_indexes"], json!([4, 6]));
             assert_eq!(selection["selected_incomparable"], 0);
-            assert_eq!(selection["excluded_unreplayable"], 4);
+            assert_eq!(selection["excluded_unreplayable"], 5);
         }
         assert_eq!(
             selection["benchmark_report"]["baseline_latency"]["samples"],
-            3
+            2
         );
-        assert_eq!(selection["benchmark_report"]["divergence"]["skipped"], 4);
+        assert_eq!(selection["benchmark_report"]["divergence"]["skipped"], 5);
     }
 }
 

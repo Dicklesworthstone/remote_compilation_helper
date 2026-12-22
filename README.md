@@ -1835,8 +1835,10 @@ wrapper's decision. A child can be a shell that exits 137 after a nested
 tool dies. Only an observed signal on the child itself counts as
 `signaled`. A worker without wait evidence contributes a `shell_status`
 under `wait_scope: "unobserved"`. The reader also treats version 1 signal
-records, exits above 128 and exit 102 as ambiguous. Check
-`outcomes.shell_statuses` in the inspection report for these counts.
+records, exits above 128 and exit 102 as ambiguous, and in version 2 exits
+129 to 192, which a shell also reports for a killed tool. The inspection
+report counts the first group in `outcomes.shell_statuses`, the second in
+`outcomes.exit_codes`.
 
 If a compiler exits zero and required artifacts fail to arrive, the record
 keeps the zero alongside `delivery: "collection_error"` and
