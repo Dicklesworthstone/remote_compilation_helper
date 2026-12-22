@@ -8907,6 +8907,21 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         .context("compose selected Git archives")?
     }
 
+    /// Unpack the uploaded Git base into its own source root, run `publish` (the archive cache's
+    /// step, or nothing) and drop the archive. Nothing reads it afterwards, and a source copy that
+    /// is kept as evidence stays on the worker for days: the archive was half of its size. A step
+    /// that fails stops the script with the archive in place, so the next attempt can resume it.
+    fn clean_overlay_unpack_script(remote_path: &str, publish: &str) -> String {
+        let archive = format!("{remote_path}/.rch-clean-overlay-base.tar");
+        format!(
+            "set -eu\n{guard} || exit 73\numask 0022\nmkdir -p {path}\n\
+             TAR_OPTIONS='' tar -xf {archive} -C {path}\n{publish}\nrm -f -- {archive}",
+            guard = live_checkout_sync_guard(remote_path),
+            path = escape(Cow::from(remote_path)),
+            archive = escape(Cow::from(archive.as_str())),
+        )
+    }
+
     /// Materialize an immutable Git commit directly into this pipeline's fresh
     /// remote project root without creating a local branch, worktree, clone, or
     /// staging directory. Windows streams the archive to tar over SSH; POSIX
@@ -8974,15 +8989,9 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         // to this execution. Keeping this filename stable across attempts is
         // what allows rsync to validate and continue the partial payload.
         let remote_archive_path = format!("{remote_path}/.rch-clean-overlay-base.tar");
-        let escaped_remote_archive = escape(Cow::from(remote_archive_path.as_str()));
         let destination = self.rsync_remote_spec(worker, &remote_archive_path);
         let ssh_command = self.build_rsync_ssh_command(worker);
-        let extraction_script = format!(
-            "set -eu\n{guard} || exit 73\numask 0022\nmkdir -p {path}\nTAR_OPTIONS='' tar -xf {archive} -C {path}",
-            guard = live_checkout_sync_guard(&remote_path),
-            path = escaped_remote_path,
-            archive = escaped_remote_archive
-        );
+        let extraction_script = Self::clean_overlay_unpack_script(&remote_path, "");
         let cache_scripts = if self.clean_overlay_archive_cache.is_some() && payload_bytes < 1 << 30
         {
             let digest = Self::git_archive_sha256(&archive_path).await?;
@@ -8992,13 +9001,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                     &digest,
                     payload_bytes,
                 )?,
-                format!(
-                    "{extraction_script}\n{}",
-                    self.git_archive_cache_script(
+                Self::clean_overlay_unpack_script(
+                    &remote_path,
+                    &self.git_archive_cache_script(
                         GitArchiveCacheOperation::Publish,
                         &digest,
                         payload_bytes,
-                    )?
+                    )?,
                 ),
             ))
         } else {
@@ -13307,6 +13316,113 @@ mod tests {
         );
         assert_eq!(std::fs::read(archive).unwrap(), payload);
         assert_eq!(std::fs::read_dir(source).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpacking_a_clean_overlay_base_drops_the_archive_only_after_every_step_worked() {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::Builder::new()
+            .prefix("rch-archive-unpack-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+            .unwrap()
+            .keep();
+        let source = root.join("source ' $literal α");
+        let target = root.join("target");
+        let archive = source.join(".rch-clean-overlay-base.tar");
+        let remote_path = source.to_str().unwrap();
+        let pipeline = TransferPipeline::new(
+            root.clone(),
+            "repo".into(),
+            "abcd".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(remote_path)
+        .with_remote_cargo_target_dir_override(target.to_str().unwrap())
+        .with_source_authority("ab12".into())
+        .unwrap()
+        .with_clean_overlay_archive_cache(Some(0))
+        .unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(5);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "src/lib.rs", &b"// ok"[..])
+            .unwrap();
+        let payload = builder.into_inner().unwrap();
+        let digest: String = Sha256::digest(&payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let cache_step = |operation| {
+            pipeline
+                .git_archive_cache_script(operation, &digest, payload.len() as u64)
+                .unwrap()
+        };
+        let run = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", script])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
+                .output()
+                .unwrap()
+        };
+        let upload = |bytes: &[u8]| {
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(&archive, bytes).unwrap();
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let publish = TransferPipeline::clean_overlay_unpack_script(
+            remote_path,
+            &cache_step(GitArchiveCacheOperation::Publish),
+        );
+
+        // A truncated upload and a refused cache step both leave the archive for the next attempt.
+        upload(&payload[..514]);
+        assert!(!run(&publish).status.success());
+        assert_eq!(std::fs::read(&archive).unwrap(), payload[..514]);
+        upload(&payload);
+        let refused = TransferPipeline::clean_overlay_unpack_script(remote_path, "exit 74");
+        assert_eq!(run(&refused).status.code(), Some(74));
+        assert_eq!(std::fs::read(&archive).unwrap(), payload);
+
+        // The cache keeps its own copy, so the archive in the source root can go.
+        let output = run(&publish);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            GitArchiveCacheStatus::parse(
+                GitArchiveCacheOperation::Publish,
+                &output.stdout,
+                &output.stderr
+            )
+            .unwrap(),
+            GitArchiveCacheStatus::Published
+        );
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read(source.join("src/lib.rs")).unwrap(), b"// ok");
+
+        // The next build of the pair restores that copy into a new root and unpacks it.
+        std::fs::rename(&source, root.join("kept-source")).unwrap();
+        let output = run(&cache_step(GitArchiveCacheOperation::Restore));
+        assert_eq!(
+            GitArchiveCacheStatus::parse(
+                GitArchiveCacheOperation::Restore,
+                &output.stdout,
+                &output.stderr
+            )
+            .unwrap(),
+            GitArchiveCacheStatus::Hit
+        );
+        let output = run(&TransferPipeline::clean_overlay_unpack_script(
+            remote_path,
+            "",
+        ));
+        assert!(output.status.success(), "{output:?}");
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read(source.join("src/lib.rs")).unwrap(), b"// ok");
     }
 
     #[cfg(unix)]
