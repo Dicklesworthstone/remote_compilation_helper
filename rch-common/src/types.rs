@@ -4070,26 +4070,29 @@ impl CompilationConfig {
     /// - Test commands get the longer test_timeout
     /// - All other commands (builds, checks, clippy) get the build_timeout
     pub fn timeout_for_kind(&self, kind: Option<CompilationKind>) -> std::time::Duration {
-        let secs = match kind {
+        std::time::Duration::from_secs(self.time_limit_for_kind(kind).1)
+    }
+
+    /// The limit in seconds for this kind, with the setting it comes from.
+    pub fn time_limit_for_kind(&self, kind: Option<CompilationKind>) -> (&'static str, u64) {
+        let test = ("test_timeout_sec", self.test_timeout_sec);
+        match kind {
             // Bun has known issues where internal timeout doesn't work for CPU hangs
             Some(CompilationKind::BunTest) | Some(CompilationKind::BunTypecheck) => {
-                self.bun_timeout_sec
+                ("bun_timeout_sec", self.bun_timeout_sec)
             }
             // Other test commands use the standard test timeout
-            Some(CompilationKind::CargoTest) | Some(CompilationKind::CargoNextest) => {
-                self.test_timeout_sec
-            }
+            Some(CompilationKind::CargoTest) | Some(CompilationKind::CargoNextest) => test,
             // Nix derivation builds can take a long time (fetch + compile large
             // closures); give them the generous test-timeout bucket rather than
             // the short build timeout so legitimate builds are not killed early.
-            Some(CompilationKind::NixBuild) => self.test_timeout_sec,
+            Some(CompilationKind::NixBuild) => test,
             // Go test suites are long-running like cargo test; give them the
             // test bucket rather than the short build timeout.
-            Some(CompilationKind::GoTest) => self.test_timeout_sec,
+            Some(CompilationKind::GoTest) => test,
             // Builds, checks, clippy, and unknown use build timeout
-            _ => self.build_timeout_sec,
-        };
-        std::time::Duration::from_secs(secs)
+            _ => ("build_timeout_sec", self.build_timeout_sec),
+        }
     }
 
     /// Returns whether external timeout wrapping is enabled.

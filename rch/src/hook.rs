@@ -891,10 +891,41 @@ fn remote_pipeline_failure_summary(worker_id: &WorkerId, error: &anyhow::Error) 
 fn ssh_timeout_with_unverified_cleanup(
     error: &anyhow::Error,
 ) -> Option<&crate::transfer::SshCommandTimedOut> {
+    ssh_command_timeout(error)
+        .filter(|timeout| timeout.cleanup == crate::transfer::RemoteTimeoutCleanup::Unverified)
+}
+
+fn ssh_command_timeout(error: &anyhow::Error) -> Option<&crate::transfer::SshCommandTimedOut> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::transfer::SshCommandTimedOut>())
-        .filter(|timeout| timeout.cleanup == crate::transfer::RemoteTimeoutCleanup::Unverified)
+}
+
+/// Says which limit stopped a build and how to raise it (bd-6b9j5).
+fn time_limit_advice(
+    config: &rch_common::CompilationConfig,
+    kind: Option<CompilationKind>,
+) -> String {
+    let (setting, secs) = config.time_limit_for_kind(kind);
+    format!(
+        "The limit for this command is {secs} s. If it needs longer, raise `{setting}` under \
+         [compilation] in the project's .rch/config.toml, or set RCH_{} for one `rch exec`",
+        setting.to_ascii_uppercase()
+    )
+}
+
+/// The failure summary, plus the limit when the client stopped the build at it.
+fn remote_failure_summary_with_limit(
+    worker_id: &WorkerId,
+    error: &anyhow::Error,
+    config: &rch_common::CompilationConfig,
+    kind: Option<CompilationKind>,
+) -> String {
+    let summary = remote_pipeline_failure_summary(worker_id, error);
+    if ssh_command_timeout(error).is_none() {
+        return summary;
+    }
+    format!("{summary}. {}", time_limit_advice(config, kind))
 }
 
 /// Issue #62: after an E104 SSH-timeout failure whose remote cleanup could not
@@ -7117,9 +7148,13 @@ pub async fn run_exec(
                 // before ordinary failure reporting and otherwise finish below
                 // with their exact exit status and already-collected outputs.
                 } else if result.deadline_triggered {
-                    reporter.summary(&format!(
-                        "[RCH] remote {} exceeded its configured deadline (exit {}); not retrying",
-                        worker.id, result.exit_code
+                    // Exit 137 alone reads like an out-of-memory kill, so this
+                    // line must reach the agent even at stock visibility.
+                    reporter.summary_critical(&format!(
+                        "[RCH] remote {} exceeded its configured deadline (exit {}); not retrying. {}",
+                        worker.id,
+                        result.exit_code,
+                        time_limit_advice(&config.compilation, classification.kind)
                     ));
                     if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
                     {
@@ -7440,7 +7475,12 @@ pub async fn run_exec(
                     .await;
                     // Fail-closed refusal: the line explaining the non-zero exit must
                     // reach the agent even at stock visibility (rch#31).
-                    let mut summary = remote_pipeline_failure_summary(&worker.id, &e);
+                    let mut summary = remote_failure_summary_with_limit(
+                        &worker.id,
+                        &e,
+                        &config.compilation,
+                        classification.kind,
+                    );
                     if is_remote_execution_unconfirmed(&e) {
                         summary.push_str(". ");
                         summary.push_str(&unconfirmed_attempt_hint(
@@ -8642,8 +8682,9 @@ async fn handle_selection_response(
                     worker.id, result.exit_code
                 ));
                 HookOutput::deny(format!(
-                    "Remote compilation exceeded its configured deadline (exit {}). Do not rerun locally. Inspect the original job and verify its outputs.",
-                    result.exit_code
+                    "Remote compilation exceeded its configured deadline (exit {}). Do not rerun locally. Inspect the original job and verify its outputs. {}.",
+                    result.exit_code,
+                    time_limit_advice(&config.compilation, classification_kind)
                 ))
             } else if is_toolchain_failure(&result.stderr, result.exit_code)
                 && compiler_retry_allowed(classification_kind, command)
@@ -8820,7 +8861,12 @@ async fn handle_selection_response(
                     reporter,
                 )
                 .await;
-                reporter.summary_critical(&remote_pipeline_failure_summary(&worker.id, &e));
+                reporter.summary_critical(&remote_failure_summary_with_limit(
+                    &worker.id,
+                    &e,
+                    &config.compilation,
+                    classification_kind,
+                ));
                 return HookOutput::allow_with_modified_command(format!(
                     "exit {}",
                     EXIT_BUILD_ERROR

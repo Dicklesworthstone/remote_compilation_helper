@@ -21703,6 +21703,67 @@ fn ssh_timeout_unverified_cleanup_detection() {
 }
 
 #[test]
+fn a_build_stopped_at_its_limit_says_which_setting_raises_it() {
+    use crate::transfer::{RemoteExecutionUnconfirmed, RemoteTimeoutCleanup, SshCommandTimedOut};
+
+    let worker = WorkerId::new("worker-a");
+    let config = rch_common::CompilationConfig {
+        build_timeout_sec: 300,
+        test_timeout_sec: 1800,
+        bun_timeout_sec: 600,
+        ..Default::default()
+    };
+    // The shape the pipeline returns once the command may have started.
+    let stopped = anyhow::Error::from(SshCommandTimedOut {
+        timeout: std::time::Duration::from_secs(1800),
+        cleanup: RemoteTimeoutCleanup::Verified,
+        detail: "remote process group SIGKILLed and verified dead".to_string(),
+        evidence: None,
+    })
+    .context(RemoteExecutionUnconfirmed);
+    for (kind, secs, setting, env) in [
+        (
+            CompilationKind::CargoTest,
+            "1800 s",
+            "`test_timeout_sec`",
+            "RCH_TEST_TIMEOUT_SEC",
+        ),
+        (
+            CompilationKind::CargoBuild,
+            "300 s",
+            "`build_timeout_sec`",
+            "RCH_BUILD_TIMEOUT_SEC",
+        ),
+        (
+            CompilationKind::Job,
+            "300 s",
+            "`build_timeout_sec`",
+            "RCH_BUILD_TIMEOUT_SEC",
+        ),
+        (
+            CompilationKind::BunTest,
+            "600 s",
+            "`bun_timeout_sec`",
+            "RCH_BUN_TIMEOUT_SEC",
+        ),
+    ] {
+        let summary = remote_failure_summary_with_limit(&worker, &stopped, &config, Some(kind));
+        assert!(summary.contains("completion unconfirmed"), "{summary}");
+        for text in [secs, setting, env, ".rch/config.toml"] {
+            assert!(summary.contains(text), "{kind:?} lacks {text}: {summary}");
+        }
+    }
+
+    // Any other lost completion has nothing to do with the limit.
+    let lost = anyhow::anyhow!("SSH exit has no exact durable completion evidence")
+        .context(RemoteExecutionUnconfirmed);
+    assert_eq!(
+        remote_failure_summary_with_limit(&worker, &lost, &config, Some(CompilationKind::Job)),
+        remote_pipeline_failure_summary(&worker, &lost)
+    );
+}
+
+#[test]
 fn project_topology_local_reason_admits_projects_under_the_canonical_root_only() {
     let root = tempfile::tempdir().unwrap();
     let canonical = root.path().canonicalize().unwrap();

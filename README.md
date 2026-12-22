@@ -3254,6 +3254,11 @@ worker or fall back locally. Machine-mode `rch exec` reports
 `outcome: "deadline_exceeded"`. This classification requires evidence from the
 launcher. Exit 137 or elapsed time alone does not establish a timeout.
 
+The message names the limit and the setting behind it. A build that needs longer
+can raise `build_timeout_sec`, `test_timeout_sec` or `bun_timeout_sec` under
+`[compilation]` in the project's `.rch/config.toml`. For one `rch exec`, set
+`RCH_BUILD_TIMEOUT_SEC`, `RCH_TEST_TIMEOUT_SEC` or `RCH_BUN_TIMEOUT_SEC`.
+
 The same numeric exit can come from an ordinary return or a signal.
 RCH preserves the number and requires separate evidence for signal recovery
 on compiler commands. A supervisor can report the signal it observed, and
