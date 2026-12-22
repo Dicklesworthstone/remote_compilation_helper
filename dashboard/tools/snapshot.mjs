@@ -44,7 +44,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
-import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild } from "../src/problems.js";
+import { compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, placementHold } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -501,6 +501,97 @@ function parseMetrics(res) {
 
 function num(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
+// Mirror rch_common::DiskMount::is_valid. Paths are measured labels only,
+// never command arguments. Keep only the two fields in the wire contract.
+function diskMount(value) {
+  const path = value?.mount_point;
+  const fs = value?.fs_type;
+  if (typeof path !== "string" || !path.startsWith("/") || Buffer.byteLength(path) > 4096 ||
+    /[\p{Cc}\p{Cs}]/u.test(path) || path.split("/").some((part) => part === "." || part === "..")) {
+    return null;
+  }
+  if (fs == null) return { mount_point: path };
+  if (typeof fs !== "string" || !/^[a-zA-Z0-9_.+-]{1,64}$/.test(fs)) return null;
+  return { mount_point: path, fs_type: fs };
+}
+
+function pressureMounts(raw) {
+  if (!raw) return undefined;
+  const mounts = {};
+  for (const role of ["trigger", "build", "tightest"]) {
+    const mount = diskMount(raw[role]);
+    if (mount) mounts[role] = mount;
+  }
+  return Object.keys(mounts).length ? mounts : undefined;
+}
+
+function validCount(n) {
+  return Number.isSafeInteger(n) && n >= 0;
+}
+
+// Match TestRunReason and worker_refusal_label in rch-telemetry/src/protocol.rs.
+// Never expose arbitrary diagnostics or paths as keys in the agent response.
+const failureReasons = new Set([
+  "tests_failed", "build_failed", "worker_refused", "timed_out", "killed", "failed",
+]);
+const sourceRefusals = new Set([
+  "RCH_SOURCE_ACTIVITY_LIVENESS_UNAVAILABLE",
+  "RCH_SOURCE_ADMISSION_CLOCK_UNAVAILABLE",
+  "RCH_SOURCE_CLAIM_LINK_FAILED",
+  "RCH_SOURCE_CLAIM_ROOTS_UNAVAILABLE",
+  "RCH_SOURCE_CLAIM_WRITE_FAILED",
+  "RCH_SOURCE_CONTENT_ERROR",
+  "RCH_SOURCE_FRESHNESS_UNAVAILABLE",
+  "RCH_SOURCE_LOCK_LIVENESS_UNAVAILABLE",
+  "RCH_SOURCE_LOCK_PROTOCOL_ERROR",
+  "RCH_SOURCE_LOCK_UNAVAILABLE",
+  "RCH_SOURCE_NAMESPACE_INVALID",
+  "RCH_SOURCE_NAMESPACE_METADATA_LOCK_BUSY",
+  "RCH_SOURCE_NAMESPACE_METADATA_LOCK_INVALID",
+  "RCH_SOURCE_NAMESPACE_OBSERVER_UNAVAILABLE",
+  "RCH_SOURCE_NAMESPACE_PRE_ADMISSION_FAILED",
+  "RCH_SOURCE_REGISTRY_PRESSURE",
+  "RCH_SOURCE_RETENTION_REFUSED",
+  "RCH_SOURCE_SETTLEMENT_LOCK_BUSY",
+]);
+
+function completeBreakdown(raw, expected, known) {
+  if (!expected || !raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const counts = {};
+  let remaining = expected;
+  for (const [label, n] of Object.entries(raw)) {
+    if (!validCount(n) || n > remaining) return null;
+    if (n === 0) continue;
+    remaining -= n;
+    const key = known(label) ? label : "unknown";
+    counts[key] = (counts[key] ?? 0) + n;
+  }
+  return remaining === 0 ? counts : null;
+}
+
+function testCommandStats(raw) {
+  if (!raw) return null;
+  const { total_runs: runs, passed_runs: passed, failed_runs: failed, scope } = raw;
+  if (![runs, passed, failed].every(validCount) || passed + failed !== runs) return null;
+  const tests = { runs, passed, failed, scope: { source: "unknown" } };
+  if (scope?.source === "stored_history") {
+    tests.scope = { source: "stored_history" };
+  } else if (scope?.source === "recent_memory" && validCount(scope.max_records) && scope.max_records >= runs) {
+    tests.scope = { source: "recent_memory", max_records: scope.max_records };
+  }
+
+  const reasons = completeBreakdown(raw.failures_by_reason, failed, (key) => failureReasons.has(key));
+  if (reasons) {
+    tests.failures_by_reason = reasons;
+    // Codes subdivide worker refusals only. Neither dimension can be inferred
+    // from the exit status or from the other counters on an older daemon.
+    const codes = completeBreakdown(raw.worker_refusals_by_code, reasons.worker_refused,
+      (key) => /^RCH-E3[0-9]{2}$/.test(key) || sourceRefusals.has(key));
+    if (codes) tests.worker_refusals_by_code = codes;
+  }
+  return tests;
 }
 
 // A worker ID can point to a different endpoint after a reload. Only fall
@@ -1141,17 +1232,26 @@ export function dispatcherFromProbe(host, probe) {
   const configDegraded = Boolean(listRes.error);
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
-  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w.capabilities ?? {}]));
+  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
   const cfgById = new Map((list?.workers ?? []).map((w) => [w.id, w]));
 
   const workers = statusWorkers.map((w) => {
-    const c = capsById.get(w.id) ?? {};
+    // Status and capabilities are separate requests. A config reload can
+    // reassign an ID between them. Older responses only identify the ID.
+    const observation = capsById.get(w.id);
+    const sameEndpoint = observation &&
+      (observation.host == null || observation.host === w.host) &&
+      (observation.user == null || observation.user === w.user);
+    const c = sameEndpoint ? observation.capabilities ?? {} : {};
     const cfg = cfgById.get(w.id) ?? {};
     // Match rchd's capacity_disk(): use the build sample as one pair, never
     // pair its free space with a different filesystem's total. Legacy pressure
     // telemetry names the tightest mount, which is not necessarily /tmp.
     const buildFree = num(w.pressure_build_disk_free_gb);
     const buildDisk = buildFree !== null;
+    const tightestFree = num(w.pressure_disk_free_gb);
+    const tightestTotal = num(w.pressure_disk_total_gb);
+    const hasTightest = tightestFree !== null || tightestTotal !== null;
     return {
       id: w.id,
       host: w.host ?? null,
@@ -1185,11 +1285,12 @@ export function dispatcherFromProbe(host, probe) {
         // telemetry vs reclaim disk).
         confidence: w.pressure_confidence ?? null,
         policy_rule: w.pressure_policy_rule ?? null,
-        disk_source: buildDisk ? "build" : "tightest",
-        disk_free_gb: buildDisk ? buildFree : num(w.pressure_disk_free_gb),
-        disk_total_gb: buildDisk ? num(w.pressure_build_disk_total_gb) : num(w.pressure_disk_total_gb),
-        tightest_disk_free_gb: num(w.pressure_disk_free_gb),
-        tightest_disk_total_gb: num(w.pressure_disk_total_gb),
+        mounts_v1: pressureMounts(w.pressure_mounts_v1),
+        disk_source: buildDisk ? "build" : hasTightest ? "tightest" : undefined,
+        disk_free_gb: buildDisk ? buildFree : tightestFree,
+        disk_total_gb: buildDisk ? num(w.pressure_build_disk_total_gb) : tightestTotal,
+        tightest_disk_free_gb: tightestFree,
+        tightest_disk_total_gb: tightestTotal,
         disk_io_util_pct: num(w.pressure_disk_io_util_pct),
         memory_pressure: num(w.pressure_memory_pressure),
         telemetry_age_secs: num(w.pressure_telemetry_age_secs),
@@ -1211,6 +1312,7 @@ export function dispatcherFromProbe(host, probe) {
         projects_root_ok: c.projects_root_ok ?? null,
         tmp_disk_free_gb: num(c.tmp_disk_free_gb),
         tmp_disk_total_gb: num(c.tmp_disk_total_gb),
+        tmp_disk_mount: diskMount(c.disk_mounts_v1?.tmp) ?? undefined,
       },
       tags: Array.isArray(cfg.tags) ? cfg.tags : [],
       priority: num(cfg.priority),
@@ -1218,7 +1320,6 @@ export function dispatcherFromProbe(host, probe) {
   });
 
   const stats = status?.daemon?.stats ?? null;
-  const validCount = (n) => Number.isSafeInteger(n) && n >= 0;
   const str = (v, max = 240) => (typeof v === "string" ? v.slice(0, max) : null);
   // Only real records: an older daemon (and one test fixture) puts bare
   // numbers in these arrays, and a row of fourteen nulls is not an alert.
@@ -1387,25 +1488,6 @@ export function dispatcherFromProbe(host, probe) {
       }
     : null;
 
-  const ts = status?.daemon?.test_stats ?? null;
-  const reportedTestScope = ts?.scope;
-  let testScope = { source: "unknown" };
-  if (
-    reportedTestScope &&
-    typeof reportedTestScope === "object" &&
-    !Array.isArray(reportedTestScope)
-  ) {
-    if (reportedTestScope.source === "stored_history") {
-      testScope = { source: "stored_history" };
-    } else if (
-      reportedTestScope.source === "recent_memory" &&
-      Number.isSafeInteger(reportedTestScope.max_records) &&
-      reportedTestScope.max_records >= 0
-    ) {
-      testScope = { source: "recent_memory", max_records: reportedTestScope.max_records };
-    }
-  }
-
   const full = status?.daemon;
   const [posture, description] = full?.daemon?.workers_total != null || full?.admission || full?.readiness
     ? postureFromDaemonStatus(full)
@@ -1495,14 +1577,7 @@ export function dispatcherFromProbe(host, probe) {
     doctor,
     shim,
     hook,
-    tests: ts
-      ? {
-          runs: num(ts.total_runs) ?? 0,
-          passed: num(ts.passed_runs) ?? 0,
-          failed: num(ts.failed_runs) ?? 0,
-          scope: testScope,
-        }
-      : null,
+    tests: testCommandStats(full?.test_stats),
     workers,
   };
 }
@@ -1573,7 +1648,7 @@ export function mergeWorkers(dispatchers) {
         prev.recovery_in_secs = w.recovery_in_secs;
       if ((prev.tags?.length ?? 0) === 0 && w.tags?.length) prev.tags = [...w.tags];
       for (const k of Object.keys(w.caps)) {
-        if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb") continue;
+        if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb" || k === "tmp_disk_mount") continue;
         if (prev.caps[k] == null && w.caps[k] != null) prev.caps[k] = w.caps[k];
       }
       // Keep /tmp's numerator and denominator from one capability probe.
@@ -1585,11 +1660,11 @@ export function mergeWorkers(dispatchers) {
       if (incomingTmpKnown && (previousTmpMissing || (previousTmpPartial && incomingTmpComplete))) {
         prev.caps.tmp_disk_free_gb = w.caps.tmp_disk_free_gb ?? null;
         prev.caps.tmp_disk_total_gb = w.caps.tmp_disk_total_gb ?? null;
+        prev.caps.tmp_disk_mount = w.caps.tmp_disk_mount;
       }
 
-      // Take the pressure block WHOLE from the freshest observer. Merging it
-      // field by field could pair disk_free_gb from one dispatcher with
-      // disk_total_gb from another and compute a nonsense percentage.
+      // Take the pressure block WHOLE from the winning observer. Never pair
+      // one dispatcher's free space or mount with another's pressure verdict.
       if (pressureIsBetter(w.pressure, prev.pressure)) prev.pressure = { ...w.pressure };
 
       if (!prev.failure_history.length && w.failure_history.length)
@@ -1654,8 +1729,9 @@ export function computeTotals(workers, dispatchers) {
  * re-downloaded whole on every 5-minute refresh. All of it was redundant:
  * every descriptive field (host, user, caps, pressure, tags, latency,
  * failure_history, ...) is already in the merged `workers[]`, folded worst-wins
- * across observers. The only genuinely per-dispatcher fact is the DERATED SLOT
- * READING, and this is the one place it survives.
+ * across observers. Keep each dispatcher's slot readings and its sparse set
+ * of administrative holds. Two dispatchers can report the same slots while
+ * only one requires a pin for the worker.
  *
  * THE (DISPATCHER x WORKER) MATRIX, AND WHY IT IS EMITTED EXACTLY ONCE
  *
@@ -1706,17 +1782,29 @@ export function projectDispatchers(dispatchers, workers) {
   const indexOfWorker = new Map(workers.map((w, i) => [w.id, i]));
   return dispatchers.map(({ workers: seen, ...rest }) => {
     const row = new Array(workers.length).fill(null);
+    const holds = Object.create(null);
+    const expected = rest.daemon?.workers_total;
+    let known = rest.reachable && (expected == null ? seen.length > 0 : seen.length === expected);
     for (const w of seen) {
       const i = indexOfWorker.get(w.id);
       // `undefined`, not a falsy check: index 0 is a real worker.
-      if (i !== undefined) row[i] = [w.used_slots, w.total_slots];
+      if (i === undefined || row[i] !== null || typeof w.id !== "string" || !w.id ||
+          typeof w.status !== "string" || !w.status) known = false;
+      if (i === undefined) continue;
+      row[i] = [w.used_slots, w.total_slots];
+      const hold = placementHold(w.status);
+      if (hold) holds[w.id] = hold;
     }
     // Trailing nulls carry nothing. A dispatcher that only has the first few
     // workers of a large fleet would otherwise pay 5 bytes per absent worker
     // for the privilege of saying nothing about it.
     let end = row.length;
     while (end > 0 && row[end - 1] === null) end--;
-    return { ...rest, pool_slots: end === row.length ? row : row.slice(0, end) };
+    return {
+      ...rest,
+      pool_slots: end === row.length ? row : row.slice(0, end),
+      pool_holds_v1: known ? holds : undefined,
+    };
   });
 }
 

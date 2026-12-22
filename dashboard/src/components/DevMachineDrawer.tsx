@@ -25,6 +25,77 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
   );
 }
 
+const failureLabels: Record<string, string> = {
+  tests_failed: "Test failures",
+  build_failed: "Build failures",
+  worker_refused: "Worker refusals",
+  timed_out: "Timeouts",
+  killed: "Killed",
+  failed: "Unclassified failures",
+  unknown: "Unknown cause",
+};
+
+function rankedCounts(counts?: Record<string, number>) {
+  return Object.entries(counts ?? {}).sort(([a, x], [b, y]) => y - x || a.localeCompare(b, "en"));
+}
+
+function TestCommands({ tests }: { tests: NonNullable<DispatcherView["tests"]> }) {
+  const { runs, passed, failed, scope } = tests;
+  const windowLabel = scope?.source === "stored_history"
+    ? "all stored records"
+    : scope?.source === "recent_memory" &&
+        Number.isSafeInteger(scope.max_records) && scope.max_records >= runs
+      ? `recent memory up to ${scope.max_records}`
+      : "scope unknown";
+  const failures = rankedCounts(tests.failures_by_reason);
+  const codes = rankedCounts(tests.worker_refusals_by_code).map(([code, count]) => (
+    <div key={code} className="kv">
+      <dt>
+        {code === "unknown" ? "Unknown code" : (
+          <code style={{ overflowWrap: "anywhere" }}>
+            {code.split("_").map((part, i) => (
+              <span key={i}>{i > 0 && <>_<wbr /></>}{part}</span>
+            ))}
+          </code>
+        )}
+      </dt>
+      <dd>{count}</dd>
+    </div>
+  ));
+  return (
+    <div className="kv-group">
+      <h4>Test commands ({windowLabel})</h4>
+      <dl style={{ margin: 0 }}>
+        <Row
+          k="Outcomes"
+          v={<>{runs} total · {passed} succeeded · <span style={{ whiteSpace: "nowrap" }}>{failed} failed</span></>}
+        />
+        {failed > 0 && failures.length === 0 && <Row k="Failure reasons" v="Unavailable" />}
+        {failures.map(([reason, count]) => (
+          <Row key={reason} k={failureLabels[reason] ?? "Unknown cause"} v={count} />
+        ))}
+        {!!tests.failures_by_reason?.worker_refused && codes.length === 0 && (
+          <Row k="Worker refusal codes" v="Unavailable" />
+        )}
+      </dl>
+      {codes.length > 0 && (
+        <>
+          <h4 style={{ marginTop: 12 }}>Worker refusals by code</h4>
+          <dl style={{ margin: 0 }}>{codes.slice(0, 3)}</dl>
+          {codes.length > 3 && (
+            <details>
+              <summary style={{ cursor: "pointer", fontSize: 13 }}>
+                {codes.length - 3} more {codes.length === 4 ? "code" : "codes"}
+              </summary>
+              <dl style={{ margin: 0 }}>{codes.slice(3)}</dl>
+            </details>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
 export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fleetWorkerIds }: Props) {
   const { ref, onCancel, onClick, onKeyDown } = useDialog(d != null, onClose);
   const [copied, setCopied] = useState(false);
@@ -72,7 +143,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
     const ws = d?.workers ?? [];
     const total = ws.reduce((n, w) => n + (w.total_slots ?? 0), 0);
     const used = ws.reduce((n, w) => n + (w.used_slots ?? 0), 0);
-    const zero = ws.filter((w) => (w.total_slots ?? 0) === 0).length;
+    const zero = ws.filter((w) => w.total_slots === 0).length;
     return { count: ws.length, total, used, zero };
   }, [d?.workers]);
 
@@ -82,6 +153,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
   // A closed native dialog stays in the DOM (display:none), and tests plus the
   // padding-click guard assert on its removal — early return keeps them honest.
   if (!d) return null;
+  const pinned = d.workers_pinned_only;
   const survey = compilerSurvey(d, now);
   const last = survey.last_success;
   const poolTime = d.readiness?.observed_unix_ms;
@@ -174,7 +246,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
             v={`${d.daemon?.workers_healthy ?? "—"} / ${d.daemon?.workers_total ?? "—"}`}
           />
           <Row
-            k="Slots free"
+            k="Reported free slots"
             v={`${d.daemon?.slots_available ?? "—"} / ${d.daemon?.slots_total ?? "—"}`}
           />
           <Row k="Active / queued" v={`${d.active_builds} / ${d.queued_builds}`} />
@@ -294,22 +366,10 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
               v={`${d.convergence.status} · ${d.convergence.ready} ready · ${d.convergence.drifting} drifting · ${d.convergence.failed} failed`}
             />
           )}
-          {d.tests && d.tests.runs > 0 && (
-            <Row
-              k={`Test commands (${
-                d.tests.scope?.source === "stored_history"
-                  ? "all stored records"
-                  : d.tests.scope?.source === "recent_memory" &&
-                      Number.isSafeInteger(d.tests.scope.max_records) &&
-                      d.tests.scope.max_records >= 0
-                    ? `recent memory up to ${d.tests.scope.max_records}`
-                    : "scope unknown"
-              })`}
-              v={`${d.tests.runs} · ${d.tests.passed} succeeded · ${d.tests.failed} failed`}
-            />
-          )}
         </dl>
       </div>
+
+      {d.tests && d.tests.runs > 0 && <TestCommands tests={d.tests} />}
 
       {(d.active_builds > 0 || d.active_records.length > 0 || d.queued_records.length > 0) && (
         <div className="kv-group">
@@ -431,15 +491,27 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
       <div className="kv-group">
         <h4>This machine's view of the pool</h4>
         <p className="note">
-          rchd derates every worker from live RAM/disk telemetry, independently on each dispatcher.
-          A worker derated to <code>0</code> slots is invisible to any build — the root cause of a
-          machine quietly going local.
+          Slot counts include reserved capacity. Each dispatcher can restrict placement independently.
         </p>
         <dl style={{ margin: 0 }}>
           <Row k="Workers seen" v={pool.count} />
           <Row k="Derated slots" v={`${pool.used} used / ${pool.total} total`} />
           <Row k="Zero-slot workers" v={pool.zero > 0 ? `${pool.zero} of ${pool.count}` : "none"} />
+          <Row k="Pinned only" v={pinned ?? "Unknown"} />
+          {d.worker_holds?.map(({ worker, hold }) => (
+            <Row key={worker} k={hold === "pinned_only" ? "Requires pin" : hold} v={
+              fleetWorkerIds.has(worker)
+                ? <button className="link" onClick={() => onOpenWorker(worker)}>{worker}</button>
+                : worker
+            } />
+          ))}
         </dl>
+        {pinned != null && pinned > 0 && (
+          <p className="note">
+            Use <code style={{ whiteSpace: "nowrap" }}>--worker &lt;id&gt;</code> to select one reserved worker.
+            Health, disk and slot checks still apply. A full drain also blocks pinned jobs.
+          </p>
+        )}
         {pool.zero > 0 && (
           <p className="warn-note">
             {pool.zero} worker{pool.zero === 1 ? "" : "s"} derated to 0 slots — invisible to any

@@ -32,6 +32,88 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// Administrative restrictions are local to the dispatching daemon. Neither
+// a positive slot count nor the fleet-wide status establishes local policy.
+export function placementHold(status) {
+  const normalized = typeof status === "string" ? status.toLowerCase() : null;
+  switch (normalized) {
+    case "pinned_only":
+    case "draining":
+    case "drained":
+    case "disabled":
+      return normalized;
+    default:
+      return null;
+  }
+}
+
+function poolHolds(d) {
+  const holds = d?.pool_holds_v1;
+  if (!d?.reachable || !holds || typeof holds !== "object" || Array.isArray(holds)) return null;
+  const rows = [];
+  for (const [worker, value] of Object.entries(holds)) {
+    const hold = placementHold(value);
+    if (!worker || !hold) return null;
+    rows.push({ worker, hold });
+  }
+  return rows;
+}
+
+export function poolPolicy(d) {
+  const worker_holds = poolHolds(d);
+  const workers_pinned_only = worker_holds?.filter(({ hold }) => hold === "pinned_only").length ?? null;
+  // A local-only verdict can also come from build history. Only explain it
+  // as a reservation when the whole pool matches the same observation.
+  const total = d.daemon?.workers_total;
+  const reserved = d.posture === "local_only" && total > 0 && d.daemon.workers_healthy === 0 &&
+    d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
+  return {
+    worker_holds,
+    workers_pinned_only,
+    reservationReason: reserved ? "All workers are reserved for pinned jobs. Automatic placement is unavailable." : null,
+  };
+}
+
+export function holdsByWorker(dispatchers) {
+  const index = new Map();
+  for (const d of dispatchers ?? []) {
+    for (const { worker, hold } of poolHolds(d) ?? []) {
+      if (!index.has(worker)) index.set(worker, new Map());
+      index.get(worker).set(d.id, hold);
+    }
+  }
+  return index;
+}
+
+export function pinReason(status, holds) {
+  const observers = [];
+  for (const [dev, hold] of holds ?? []) {
+    if (hold === "pinned_only") observers.push(dev);
+  }
+  if (observers.length) {
+    const first = observers.slice(0, 3).join(", ");
+    const more = observers.length > 3 ? ` and ${observers.length - 3} more` : "";
+    return `pinned only on ${first}${more} (automatic placement paused)`;
+  }
+  return status === "pinned_only" ? "pinned only (automatic placement paused)" : null;
+}
+
+export function mountLabel(mount) {
+  if (!mount?.mount_point) return null;
+  return mount.fs_type ? `${mount.mount_point} (${mount.fs_type})` : mount.mount_point;
+}
+
+// Only the legacy percentage-based classifier knows the capacity disk
+// caused the verdict. The daemon can also flag /tmp, memory or disk IO.
+export function pressureReason(pressure, diskUsedPct, fallback) {
+  const reason = pressure.reason ? `pressure: ${pressure.reason}` : null;
+  if (!pressure.state && diskUsedPct != null) {
+    return reason ?? `disk ${diskUsedPct.toFixed(0)}% full`;
+  }
+  const trigger = mountLabel(pressure.mounts_v1?.trigger);
+  return trigger ? `${reason ?? fallback} on ${trigger}` : reason ?? fallback;
+}
+
 /** A cancellation target must be an exact decimal u64, never a rounded JSON
  * number. Large strings from old active-build snapshots also lack provenance:
  * their collectors used String(number), which cannot restore lost digits. */
@@ -76,8 +158,8 @@ export const PROBLEM_KINDS = {
   "dev.local-only": {
     severity: "critical",
     meaning:
-      "This dev machine is compiling on itself: posture local_only, or under half of its recent builds went to the pool.",
-    fix: "`rch doctor` on the box, then act on what it names.",
+      "Automatic placement is unavailable, or under half of this machine's recent builds went to the pool.",
+    fix: "Check reservations with `rch status --workers`. A pinned-only pool still accepts a single explicit pin subject to normal checks. Use `rch doctor` to investigate other failures.",
   },
   "dev.degraded": {
     severity: "warn",
@@ -150,7 +232,7 @@ export const PROBLEM_KINDS = {
     severity: "critical",
     meaning:
       "Critical pressure (disk ≥95% or the daemon's pressure policy fired). Admission is refused; every dev machine derates it to 0 slots.",
-    fix: "Free disk on the worker (`rch gc --workers <id>`, `rch cache clean --workers <id>`), then `rch workers capabilities --refresh`.",
+    fix: "Check the pressure reason in `rch status --workers`. For disk space, check the reported trigger mount with `df -h` on the worker.",
   },
   "worker.warn": {
     severity: "warn",
@@ -506,13 +588,13 @@ export function buildProblems({
   // The workers that can actually put a dev machine into a degraded posture:
   // rch derives that posture from workers it counts as unhealthy or
   // pressure-blocked, never from a mere warning (high load, a half-open
-  // circuit). Blaming warn-level workers for a fleet-wide symptom sends an
-  // agent to fix the wrong box.
+  // circuit). A planned reservation or drain alone calls for no repair.
+  // Independent evidence of a fault on the same worker still counts.
   const rootCauseWorkers = workers.filter(
     (w) =>
       w.health === "critical" ||
       w.health === "offline" ||
-      (w.status && !["healthy", "busy"].includes(String(w.status).toLowerCase())),
+      (w.status && !placementHold(w.status) && !["healthy", "busy"].includes(String(w.status).toLowerCase())),
   );
   for (const w of workers) {
     if (w.health !== "critical" && w.health !== "offline" && w.health !== "warn") continue;
@@ -581,7 +663,9 @@ export function buildProblems({
       );
     } else if (d.level === "local-only") {
       problems.push(
-        row("critical", "dev.local-only", d.id, dReason(d), { action: "rch doctor", on: d.id }),
+        row("critical", "dev.local-only", d.id, dReason(d), {
+          action: d.reservationReason ? "rch status --workers" : "rch doctor", on: d.id,
+        }),
       );
     } else if (d.level === "degraded" && !collapseDegraded) {
       problems.push(

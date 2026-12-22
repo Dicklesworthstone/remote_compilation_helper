@@ -17,7 +17,11 @@
  */
 
 import { encode as toonEncode } from "@toon-format/toon";
-import { activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild, PROBLEM_KINDS, recordLocation, retainedCoverage } from "../src/problems.js";
+import {
+  activeCounts, buildProblems, buildWindow, compilerSurvey, compilerTotals, exactBuildId,
+  holdsByWorker, isHookDead, isStalledBuild, pinReason, poolPolicy, pressureReason,
+  PROBLEM_KINDS, recordLocation, retainedCoverage,
+} from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
 
@@ -51,7 +55,7 @@ function fmtAgeBare(seconds) {
 }
 
 /** Mirror of `classify()` in src/derive.ts — keep in sync. */
-export function classifyWorker(w, snapshotMs) {
+export function classifyWorker(w, snapshotMs, holds) {
   const p = w.pressure ?? {};
   const diskUsedPct =
     p.disk_total_gb && p.disk_free_gb != null && p.disk_total_gb > 0
@@ -67,15 +71,6 @@ export function classifyWorker(w, snapshotMs) {
   let health = "healthy";
   let reason = "healthy";
 
-  // A pressure event does not always carry a disk number; falling back to the
-  // percentage unconditionally rendered the literal "disk undefined% full".
-  const pressureReason = (fallback) =>
-    p.reason
-      ? `pressure: ${p.reason}`
-      : diskUsedPct != null
-        ? `disk ${diskUsedPct.toFixed(0)}% full`
-        : fallback;
-
   if (st === "disabled") {
     health = "disabled";
     reason = "manually disabled";
@@ -87,7 +82,7 @@ export function classifyWorker(w, snapshotMs) {
     reason = `not seen for ${Math.round(staleSeconds / 60)}m`;
   } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
-    reason = pressureReason("critical pressure");
+    reason = pressureReason(p, diskUsedPct, "critical pressure");
   } else if (st === "draining") {
     health = "warn";
     reason = "draining (finishing current jobs)";
@@ -96,7 +91,7 @@ export function classifyWorker(w, snapshotMs) {
     reason = "drained — accepting no new jobs";
   } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
-    reason = pressureReason("pressure warning");
+    reason = pressureReason(p, diskUsedPct, "pressure warning");
   } else if (p.state === "telemetry_gap") {
     health = "warn";
     reason = p.reason ? `pressure: ${p.reason}` : "no pressure telemetry";
@@ -129,8 +124,8 @@ export function classifyWorker(w, snapshotMs) {
     reason = `${w.used_slots}/${w.total_slots} slots in use`;
   }
 
-  if (st === "pinned_only") {
-    const policy = "pinned only (automatic placement paused)";
+  const policy = pinReason(st, holds);
+  if (policy) {
     reason = health === "healthy" ? policy : `${reason} · ${policy}`;
     if (health === "healthy" || health === "busy") health = "warn";
   }
@@ -140,6 +135,7 @@ export function classifyWorker(w, snapshotMs) {
 /** Mirror of `classifyDispatcher()` in src/derive.ts — keep in sync. */
 export function classifyDev(d) {
   const records = buildWindow(d);
+  const policy = poolPolicy(d);
   const { remotePct, remote, total, scope } = records;
 
   let level, reason;
@@ -152,7 +148,7 @@ export function classifyDev(d) {
     reason = d.posture_description ?? "Daemon admission is closed; new remote builds are waiting or refused";
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
-    reason = d.posture_description ?? d.posture;
+    reason = policy.reservationReason ?? d.posture_description ?? d.posture;
   } else if (!scope) {
     level = "idle";
     reason = "Build history unavailable";
@@ -169,6 +165,7 @@ export function classifyDev(d) {
   return {
     level,
     reason,
+    ...policy,
     remotePct,
     records,
     remoteBasis: total === 0 ? null : scope === "recent" ? "recent" : "lifetime",
@@ -367,6 +364,8 @@ export function helpView() {
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
     build_history:
       "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record, so offload_pct stays null without command identities.",
+    test_commands:
+      "Dev detail tests.scope identifies the reporting window. failures_by_reason splits failed commands. worker_refusals_by_code splits only worker_refused. Missing breakdowns are unavailable. A failed command does not always mean a test failed.",
     start_here:
       "GET ?view=problems — up to 40 problems with severity, target, since, action and WHERE to run it (`on`). Check problems_total and problems_omitted even if problems[] is empty. Inspect rch queue --json for missing build details.",
     auth: "Authorization: Bearer <passphrase> (or X-Fleet-Key header, or ?key=). The passphrase is the AES key; a wrong one is a 401.",
@@ -385,6 +384,10 @@ export function helpView() {
       on: "where to run `action`: a dev machine id (ssh there, or you are there), `collector` (the box that publishes this dashboard), or empty when informational",
       since: "ISO time the daemon first raised the underlying alert, when known",
     },
+    placement:
+      "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
+    worker_disks:
+      "disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown worker disk readings are null.",
     next_actions:
       "problems folded into distinct commands, grouped by machine, most severe first. `fixes` lists the targets each command addresses.",
     kinds: Object.entries(PROBLEM_KINDS).map(([kind, k]) => ({
@@ -454,7 +457,8 @@ export function buildLlmView(snap, opts = {}) {
   const ageSeconds = timestampValid
     ? Math.round((now - snapshotMs) / 1000)
     : Number.POSITIVE_INFINITY;
-  const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs) }));
+  const holds = holdsByWorker(snap.dispatchers);
+  const workers = snap.workers.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs, holds.get(w.id)) }));
   const retained = retainedCoverage(snap.dispatchers);
   const devs = snap.dispatchers.map((d) => ({
     ...d,
@@ -512,8 +516,9 @@ export function buildLlmView(snap, opts = {}) {
     slots_used: t.slots_used ?? 0,
     slots_total: t.slots ?? 0,
     cores: t.cores ?? 0,
-    disk_free_gb: Math.round(t.disk_free_gb ?? 0),
-    disk_used_pct: t.disk_total_gb
+    disk_reporting_workers: t.disk_reporting_workers ?? null,
+    disk_free_gb: t.disk_total_gb > 0 ? r1(t.disk_free_gb) : null,
+    disk_used_pct: t.disk_total_gb > 0 && t.disk_free_gb != null
       ? r1(((t.disk_total_gb - t.disk_free_gb) / t.disk_total_gb) * 100)
       : null,
     dev_machines: t.dispatchers_total ?? devs.length,
@@ -595,6 +600,7 @@ export function buildLlmView(snap, opts = {}) {
     // How this row was collected: `api` (rchd tailnet API, live) or `ssh`.
     via: d.transport ?? "",
     workers_healthy: d.daemon?.workers_healthy ?? null,
+    workers_pinned_only: d.workers_pinned_only,
     workers_total: d.daemon?.workers_total ?? null,
     slots_free: d.daemon?.slots_available ?? null,
     slots_total: d.daemon?.slots_total ?? null,
@@ -613,7 +619,7 @@ export function buildLlmView(snap, opts = {}) {
     total: w.total_slots ?? 0,
     cores: w.caps?.num_cpus ?? null,
     load: r1(w.caps?.load_avg_1),
-    disk_free_gb: Math.round(w.pressure?.disk_free_gb ?? 0),
+    disk_free_gb: r1(w.pressure?.disk_free_gb),
     disk_source: w.pressure?.disk_source ?? "",
     tmp_disk_free_gb: r1(w.caps?.tmp_disk_free_gb),
     disk_pct: r1(w.diskUsedPct),
@@ -636,6 +642,7 @@ export function buildLlmView(snap, opts = {}) {
 
   const devDetail = (d) => ({
     id: d.id,
+    worker_holds: d.worker_holds,
     reason: d.reason,
     posture_description: d.posture_description ?? "",
     collection_errors: d.collection_errors ?? [],
@@ -733,10 +740,15 @@ export function buildLlmView(snap, opts = {}) {
     // This worker's derated slot reading on EVERY dev machine that has it —
     // rchd derates independently, so "0 slots on dev-a, 8 on dev-b" is a real
     // and diagnosable state.
-    const slotsBy = {};
+    const slotsBy = Object.create(null);
+    const heldBy = [];
+    const restrictions = holds.get(w.id);
     for (const d of snap.dispatchers) {
       const pair = d?.pool_slots?.[i];
-      if (Array.isArray(pair)) slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
+      if (!Array.isArray(pair)) continue;
+      slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
+      const hold = restrictions?.get(d.id);
+      if (hold) heldBy.push(`${d.id}=${hold}`);
     }
     return {
       id: w.id,
@@ -751,7 +763,18 @@ export function buildLlmView(snap, opts = {}) {
       pressure_confidence: w.pressure?.confidence ?? "",
       pressure_rule: w.pressure?.policy_rule ?? "",
       telemetry_age_s: w.pressure?.telemetry_age_secs ?? null,
-      disk_total_gb: Math.round(w.pressure?.disk_total_gb ?? 0),
+      pressure_trigger_mount: w.pressure?.mounts_v1?.trigger?.mount_point ?? "",
+      pressure_trigger_fs_type: w.pressure?.mounts_v1?.trigger?.fs_type ?? "",
+      disk_total_gb: r1(w.pressure?.disk_total_gb),
+      build_disk_mount: w.pressure?.mounts_v1?.build?.mount_point ?? "",
+      build_disk_fs_type: w.pressure?.mounts_v1?.build?.fs_type ?? "",
+      tightest_disk_mount: w.pressure?.mounts_v1?.tightest?.mount_point ?? "",
+      tightest_disk_fs_type: w.pressure?.mounts_v1?.tightest?.fs_type ?? "",
+      tightest_disk_free_gb: r1(w.pressure?.tightest_disk_free_gb),
+      tightest_disk_total_gb: r1(w.pressure?.tightest_disk_total_gb),
+      tmp_disk_mount: w.caps?.tmp_disk_mount?.mount_point ?? "",
+      tmp_disk_fs_type: w.caps?.tmp_disk_mount?.fs_type ?? "",
+      tmp_disk_total_gb: r1(w.caps?.tmp_disk_total_gb),
       disk_io_pct: r1(w.pressure?.disk_io_util_pct),
       mem_pressure: r1(w.pressure?.memory_pressure),
       latency_ms: r1(w.latency_ms),
@@ -763,6 +786,7 @@ export function buildLlmView(snap, opts = {}) {
       load_15: r1(w.caps?.load_avg_15),
       priority: w.priority ?? null,
       seen_by: seenBy.join("|"),
+      holds_by_dev: heldBy.join("|"),
       slots_by_dev: Object.entries(slotsBy)
         .map(([k, v]) => `${k}=${v}`)
         .join("|"),
@@ -787,6 +811,7 @@ export function buildLlmView(snap, opts = {}) {
           pool.push({
             worker: workers[i].id,
             health: workers[i].health,
+            hold: holds.get(workers[i].id)?.get(d.id) ?? null,
             used: row[i][0] ?? null,
             total: row[i][1] ?? null,
           });

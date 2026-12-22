@@ -78,7 +78,7 @@ function SlotMatrix({
               {used} active build{used === 1 ? "" : "s"}
             </span>
           ) : (
-            <span className="slot-idle-label">{total} slots available</span>
+            <span className="slot-idle-label">{total} idle slot{total === 1 ? "" : "s"}</span>
           )}
         </span>
         <span className="slot-matrix-pct">{utilPct}% utilized</span>
@@ -190,7 +190,7 @@ export function WorkerCard({ w, onOpen, totalFleetSlots, weightedSizing = true }
       </div>
 
       {w.health !== "healthy" && (
-        <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-dim)" }}>
+        <div style={{ marginTop: 10, fontSize: 12, color: "var(--text-dim)", overflowWrap: "anywhere" }}>
           {w.healthReason}
         </div>
       )}

@@ -13,6 +13,7 @@ import type {
   InternedString,
   Issue,
   IssueTuple,
+  PlacementHold,
   QueuedBuild,
   QueuedBuildTuple,
   RecentBuild,
@@ -22,7 +23,7 @@ import type {
   WorkerSlotPair,
   WorkerView,
 } from "./types";
-import { buildWindow, exactBuildId } from "./problems";
+import { buildWindow, exactBuildId, holdsByWorker, pinReason, poolPolicy, pressureReason } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
 export const STALE_WARN_SECONDS = 15 * 60;
@@ -75,7 +76,7 @@ export function fmtDuration(ms: number | null): string {
  * the snapshot's own age was being charged to each worker. Snapshot staleness
  * is surfaced separately by the header indicator and the stale banner.
  */
-export function classify(w: Worker, snapshotMs: number): WorkerView {
+export function classify(w: Worker, snapshotMs: number, holds?: ReadonlyMap<string, PlacementHold>): WorkerView {
   const p = w.pressure;
   const diskUsedPct =
     p.disk_total_gb && p.disk_free_gb != null && p.disk_total_gb > 0
@@ -91,16 +92,6 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
   let health: HealthLevel = "healthy";
   let healthReason = "healthy";
 
-  // A pressure event does not always carry a disk number (memory pressure, or a
-  // telemetry gap). Falling back to the raw percentage unconditionally rendered
-  // the literal string "disk undefined% full" on those workers.
-  const pressureReason = (fallback: string) =>
-    p.reason
-      ? `pressure: ${p.reason}`
-      : diskUsedPct != null
-        ? `disk ${diskUsedPct.toFixed(0)}% full`
-        : fallback;
-
   if (st === "disabled") {
     health = "disabled";
     healthReason = "manually disabled";
@@ -113,7 +104,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     healthReason = `not seen for ${Math.round(staleSeconds / 60)}m`;
   } else if (p.state === "critical" || (!p.state && diskUsedPct != null && diskUsedPct >= 95)) {
     health = "critical";
-    healthReason = pressureReason("critical pressure");
+    healthReason = pressureReason(p, diskUsedPct, "critical pressure");
   } else if (st === "draining") {
     health = "warn";
     healthReason = "draining (finishing current jobs)";
@@ -124,7 +115,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
     healthReason = "drained — accepting no new jobs";
   } else if (p.state === "warning" || (!p.state && diskUsedPct != null && diskUsedPct >= 88)) {
     health = "warn";
-    healthReason = pressureReason("pressure warning");
+    healthReason = pressureReason(p, diskUsedPct, "pressure warning");
   } else if (p.state === "telemetry_gap") {
     // rch's own fourth pressure state. Treating it as healthy meant "I have no
     // idea how this worker is doing" rendered green.
@@ -166,8 +157,8 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
 
   // A reservation is a placement restriction. Keep independent evidence
   // of pressure, circuit failures and occupied slots in the same view.
-  if (st === "pinned_only") {
-    const policy = "pinned only (automatic placement paused)";
+  const policy = pinReason(st, holds);
+  if (policy) {
     healthReason = health === "healthy" ? policy : `${healthReason} · ${policy}`;
     if (health === "healthy" || health === "busy") health = "warn";
   }
@@ -208,7 +199,7 @@ export function classify(w: Worker, snapshotMs: number): WorkerView {
  * DIFFERENT index space and deriving columns from them would attribute
  * readings to the wrong machines.
  */
-function attachSlotColumns(snap: Snapshot, views: WorkerView[]): void {
+function attachSlotColumns(snap: Snapshot, views: WorkerView[], holds: ReturnType<typeof holdsByWorker>): void {
   const dispatchers = snap?.dispatchers;
   if (!Array.isArray(dispatchers) || dispatchers.length === 0) return;
   if (views.some((v) => Array.isArray(v.seen_by))) return;
@@ -240,11 +231,13 @@ function attachSlotColumns(snap: Snapshot, views: WorkerView[]): void {
       configurable: true,
       enumerable: true,
       get() {
-        const built: Record<string, { used: number | null; total: number | null }> = {};
+        const built: NonNullable<WorkerView["slots_by_dispatcher"]> = Object.create(null);
+        const restrictions = holds.get(view.id);
         for (const d of dispatchers) {
           const pair = d?.pool_slots?.[i];
           if (!Array.isArray(pair)) continue;
-          built[d.id] = { used: pair[0] ?? null, total: pair[1] ?? null };
+          const hold = restrictions?.get(d.id);
+          built[d.id] = { used: pair[0] ?? null, total: pair[1] ?? null, ...(hold ? { hold } : {}) };
         }
         Object.defineProperty(view, "slots_by_dispatcher", {
           value: built,
@@ -261,8 +254,9 @@ function attachSlotColumns(snap: Snapshot, views: WorkerView[]): void {
 export function classifyAll(snap: Snapshot, _nowMs?: number): WorkerView[] {
   // Deliberately ignores the caller's clock — see classify().
   const snapshotMs = new Date(snap.generated_at).getTime();
-  const views = snap.workers.map((w) => classify(w, snapshotMs));
-  attachSlotColumns(snap, views);
+  const holds = holdsByWorker(snap.dispatchers);
+  const views = snap.workers.map((w) => classify(w, snapshotMs, holds.get(w.id)));
+  attachSlotColumns(snap, views, holds);
   return views;
 }
 
@@ -513,6 +507,7 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     : undefined;
   const recent = expandBuilds(d.builds, table);
   const records = buildWindow(d);
+  const policy = poolPolicy(d);
   const { remotePct, remote, total, scope } = records;
 
   let level: DevLevel;
@@ -529,7 +524,7 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     levelReason = d.posture_description ?? "Daemon admission is closed; new remote builds are waiting or refused";
   } else if (d.posture && d.posture !== "remote_ready") {
     level = d.posture.includes("local") ? "local-only" : "degraded";
-    levelReason = d.posture_description ?? d.posture;
+    levelReason = policy.reservationReason ?? d.posture_description ?? d.posture;
   } else if (!scope) {
     level = "idle";
     levelReason = "Build history unavailable";
@@ -547,6 +542,7 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
   return {
     ...d,
     workers: expandWorkerSlots(d),
+    ...policy,
     // Expanded once here, not per component: the drawer renders these rows and
     // the card counts the hints, and both must see exactly the objects the
     // collector used to send.
