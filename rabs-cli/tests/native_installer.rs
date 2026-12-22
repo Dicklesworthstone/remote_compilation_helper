@@ -109,6 +109,9 @@ impl Fixture {
         let path = self.temporary.path().join("native-release.tar.gz");
         let encoder = GzEncoder::new(fs::File::create(&path).unwrap(), Compression::default());
         let mut archive = tar::Builder::new(encoder);
+        // A freshly linked program can have holes. The installer refuses the
+        // GNU sparse entries this library would write for them; releases have none.
+        archive.sparse(false);
         for name in TOOLS {
             archive
                 .append_path_with_name(Self::tool(&self.build, name), name)
