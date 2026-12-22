@@ -76,10 +76,18 @@ static EVENT_OUTPUT: Mutex<()> = Mutex::new(());
 /// Never wait on the process-wide stdio lock or queue behind another notice.
 pub(super) fn report_event(line: &str, stopped: &AtomicBool) -> bool {
     #[cfg(target_os = "linux")]
+    let Ok(_writer) = EVENT_OUTPUT.try_lock() else {
+        return false;
+    };
+    write_event(line, stopped)
+}
+
+/// One NDJSON record on the daemon's stdout within a fixed budget, for a record
+/// that must not be dropped because another notice is being written. A record
+/// of ordinary length reaches a pipe in one atomic write.
+pub(crate) fn write_event(line: &str, stopped: &AtomicBool) -> bool {
+    #[cfg(target_os = "linux")]
     {
-        let Ok(_writer) = EVENT_OUTPUT.try_lock() else {
-            return false;
-        };
         let Ok(mut output) = crate::controlled_output::ControlledOutput::new(
             &std::io::stdout(),
             stopped,

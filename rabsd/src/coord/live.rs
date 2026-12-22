@@ -5890,23 +5890,23 @@ pub fn coord_work(
                 return Err("lab: coord region down (RABS_LAB_COORD_DOWN)".to_string());
             }
             coord.mark_up();
-            match coord.acquire_boot_authority(&cluster_id()) {
-                Ok(authority) => println!(
-                    "{{\"v\":1,\"kind\":\"coord-authority-acquired\",\"cluster_id\":\"{}\",\
-                     \"credential_generation\":{},\"term\":{},\"incarnation\":\"{}\",\
-                     \"digest\":\"{}\",\"prior_generations_closed\":{}}}",
-                    authority.cluster_id.0,
-                    authority.credential_generation,
-                    authority.term,
-                    authority.incarnation_id.0,
-                    digest_key(&authority_digest(&authority)),
-                    coord.closed_prior_generations(),
-                ),
-                Err(reason) => println!(
-                    "{{\"v\":1,\"kind\":\"coord-authority-refused\",\"reason\":\"{}\"}}",
-                    reason.replace('"', "'")
-                ),
-            }
+            let record = match coord.acquire_boot_authority(&cluster_id()) {
+                Ok(authority) => serde_json::json!({
+                    "v": 1, "kind": "coord-authority-acquired",
+                    "cluster_id": authority.cluster_id.0,
+                    "credential_generation": authority.credential_generation,
+                    "term": authority.term,
+                    "incarnation": authority.incarnation_id.0.to_string(),
+                    "digest": digest_key(&authority_digest(&authority)),
+                    "prior_generations_closed": coord.closed_prior_generations(),
+                }),
+                Err(reason) => serde_json::json!({
+                    "v": 1, "kind": "coord-authority-refused", "reason": reason,
+                }),
+            };
+            // This runs on the daemon's only reactor thread: a plain print
+            // into a full pipe would stop every region, shutdown included.
+            crate::janitor::write_event(&record.to_string(), &AtomicBool::new(false));
             cx.trace("coord region up: leases + arbiter + singleflight mounted");
             shutdown.wait().await;
             coord.mark_down();

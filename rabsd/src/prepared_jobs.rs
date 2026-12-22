@@ -320,9 +320,9 @@ impl Drop for Drivers {
         // path awaits above; RAII cannot leave live OS threads detached.
         let failure = self.stop();
         if let Err(error) = self.join(failure) {
-            eprintln!(
-                "{}",
-                json!({"kind":"prepared-executor-shutdown-error", "detail":error})
+            rabsd::edge::server::log_line(
+                "prepared-executor-shutdown-error",
+                &[("detail", &error)],
             );
         }
     }
