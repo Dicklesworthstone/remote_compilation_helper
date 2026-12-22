@@ -133,6 +133,8 @@ mod unix {
     const POLL: Duration = Duration::from_millis(250);
     const TASK_POLL: Duration = Duration::from_millis(25);
     const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+    const MAX_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+    const WALK_REST_FACTOR: u32 = 20;
 
     #[derive(Clone)]
     struct Invocation {
@@ -211,6 +213,22 @@ mod unix {
             } else {
                 self.scan
             }
+        }
+    }
+
+    /// How long to wait after an output walk that took `walk` before the next.
+    ///
+    /// A walk visits every file of the build's output, so a large target kept
+    /// one CPU a third busy for the whole build (bd-o9wqe). While free space
+    /// shows that this build is within its budget (the rule that also lets a
+    /// walk answer late), walks take at most about 1/20 of the time. Without
+    /// that evidence only a walk can find the overrun, so the first rate holds.
+    fn walk_pause(walk: Duration, within_budget: bool) -> Duration {
+        if within_budget {
+            walk.saturating_mul(WALK_REST_FACTOR)
+                .clamp(SCAN_INTERVAL, MAX_SCAN_INTERVAL)
+        } else {
+            SCAN_INTERVAL
         }
     }
 
@@ -1273,12 +1291,15 @@ mod unix {
                 Pending::spawn(
                     timing.scan_allowance(accounting),
                     "output scan deadline",
-                    move || scanner.scan(),
+                    move || {
+                        let began = Instant::now();
+                        scanner.scan().map(|walk| (walk, began.elapsed()))
+                    },
                 )
             };
             let mut free = sample(accounting)?;
             let mut output = Some(scan(&mut *accounting)?);
-            let mut next_scan = Instant::now() + SCAN_INTERVAL;
+            let mut last_walk = (Instant::now(), Duration::ZERO);
             let status = loop {
                 if let Some(status) = child.try_wait()? {
                     break status;
@@ -1303,14 +1324,23 @@ mod unix {
                 if let Some(pending) = output.as_mut() {
                     // Each newer free-space sample decides this again.
                     pending.allow(timing.scan_allowance(accounting));
-                    if let Some(observation) = pending.ready()? {
+                    if let Some((observation, took)) = pending.ready()? {
                         accounting.observe_output(observation)?;
                         output = None;
+                        last_walk = (Instant::now(), took);
                     }
                 }
-                if output.is_none() && Instant::now() >= next_scan {
+                // Each newer free-space sample decides this again, too: a
+                // build that may be over its budget is walked at once.
+                if output.is_none()
+                    && last_walk.0.elapsed()
+                        >= walk_pause(
+                            last_walk.1,
+                            accounting.free_drop_within_budget()
+                                || accounting.growth_since_walk_within_budget(),
+                        )
+                {
                     output = Some(scan(&mut *accounting)?);
-                    next_scan = Instant::now() + SCAN_INTERVAL;
                 }
                 thread::sleep(POLL);
             };
@@ -1324,9 +1354,9 @@ mod unix {
             accounting.observe_free(samples, at)?;
             if let Some(mut output) = output {
                 output.allow(timing.scan_allowance(accounting));
-                accounting.observe_output(output.wait(heartbeat, signals)?)?;
+                accounting.observe_output(output.wait(heartbeat, signals)?.0)?;
             }
-            let last_walk = scan(&mut *accounting)?.wait(heartbeat, signals)?;
+            let (last_walk, _) = scan(&mut *accounting)?.wait(heartbeat, signals)?;
             accounting.observe_output(last_walk)?;
             // Only a new probe AFTER stopped writers and the final scan can
             // attest the terminal filesystem floor.
@@ -1404,6 +1434,23 @@ mod unix {
 
         fn plan() -> Value {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
+        }
+
+        /// bd-o9wqe: a slow walk rests longer, but only while free space shows
+        /// that the build is within its budget.
+        #[test]
+        fn slow_output_walks_rest_longer_only_within_the_budget() {
+            let millis = Duration::from_millis;
+            for (walk, pause) in [
+                (Duration::ZERO, SCAN_INTERVAL),
+                (millis(100), SCAN_INTERVAL),
+                (millis(700), millis(14_000)),
+                (millis(1_500), MAX_SCAN_INTERVAL),
+                (Duration::MAX, MAX_SCAN_INTERVAL),
+            ] {
+                assert_eq!(walk_pause(walk, true), pause, "{walk:?}");
+                assert_eq!(walk_pause(walk, false), SCAN_INTERVAL, "{walk:?}");
+            }
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]
