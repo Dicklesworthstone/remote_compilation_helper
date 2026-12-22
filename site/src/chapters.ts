@@ -110,7 +110,7 @@ export const chapters: Chapter[] = [
     icon: "download",
     colour: "var(--amber)",
     title: "One line *to install*.",
-    thesis: "Puts `rch` and `rchd` in `~/.local/bin`, registers the Claude Code hook and adds the `rch` skill for Claude Code and Codex.",
+    thesis: "Puts `rch`, `rchd`, `rch-hook` and `rch-wkr` in `~/.local/bin`, registers the Claude Code hook and adds the `rch` skill for Claude Code and Codex.",
     index: [["setup", "rch init"], ["needs", "What you need"]],
   },
 ];
