@@ -14,7 +14,7 @@ use std::sync::Arc;
 use rabs_cas::blob_store::{DurabilityPolicy, PutLimits, PutOutcome, put_if_absent};
 use rabs_cas::digest_set::{DigestRequest, digest_set};
 use rabs_cas::metadata_store::{RabsMetadataStore, digest_key};
-use rabs_cas::publication::{OfferPreparedActionResult, PublicationOutcome};
+use rabs_cas::publication::{OfferPreparedActionResult, PublicationOutcome, authority_digest};
 use rabs_cas::serving_state::ServeDecision;
 use rabs_cas::test_support::{
     divergent_offer_with_manifest_bytes, install_admission_world, install_admission_world_with_ids,
@@ -126,6 +126,10 @@ fn matching_comparison(
     };
     install_admission_world_with_ids(&mut *cas.store().lock().unwrap(), &authority, ids);
     let mut comparison = original.clone();
+    comparison
+        .authority
+        .action_generation
+        .created_under_authority_digest = authority_digest(&authority);
     comparison.authority.coordinator = authority;
     comparison.authority.action_generation.generation_id = ActionGenerationId(ids.generation);
     comparison.authority.attempt_id = AttemptId(ids.attempt);
@@ -282,6 +286,22 @@ fn live_replay_budget_is_atomic_and_failed_installation_spends_its_permit() {
     ));
     assert!(!blocked.exists());
     drop(reservation);
+
+    // The reserved destination above never reached installation and spent
+    // nothing. This one gets as far as the rename onto a directory.
+    let occupied = dir.path().join("occupied-output");
+    std::fs::create_dir_all(occupied.join("out/lib.rlib/kept")).unwrap();
+    assert!(matches!(
+        coord.edge_subscriber().serve_action(
+            &sample_action_key(),
+            &occupied,
+            &ExpectedOutputs::WhateverWasCommitted,
+            now_micros(),
+            0,
+        ),
+        Err(ServeError::Materialize(_))
+    ));
+    assert!(occupied.join("out/lib.rlib/kept").is_dir());
 
     let outcomes = std::thread::scope(|scope| {
         let barrier = Arc::new(std::sync::Barrier::new(24));
