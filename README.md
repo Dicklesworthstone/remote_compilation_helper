@@ -3165,7 +3165,7 @@ check_slots = 2
 # Optional additional build-disk headroom for each remote job (GiB).
 # Include expected output growth and a safety margin. Zero disables it.
 # disk_headroom_gib = 80
-build_timeout_sec = 300
+build_timeout_sec = 1800
 test_timeout_sec = 1800
 bun_timeout_sec = 600
 external_timeout_enabled = true

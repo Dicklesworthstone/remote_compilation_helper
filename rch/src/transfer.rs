@@ -8248,7 +8248,7 @@ mkdir -p {} && rm -f {} && {launch}",
     /// CompilationConfig:
     /// - Bun commands: bun_timeout_sec (default 600s = 10 min) - known hang issues
     /// - Test commands: test_timeout_sec (default 1800s = 30 min)
-    /// - Build/other: build_timeout_sec (default 300s = 5 min)
+    /// - Build/other: build_timeout_sec (default 1800s = 30 min)
     ///
     /// The timeout wrapper can be disabled entirely via `external_timeout_enabled`.
     ///
@@ -16444,13 +16444,19 @@ Number of files transferred: 42
             "abc123".to_string(),
             TransferConfig::default(),
         )
-        .with_compilation_kind(Some(CompilationKind::CargoBuild));
+        .with_compilation_kind(Some(CompilationKind::CargoBuild))
+        // The build and test defaults are equal; a distinct value shows which
+        // of the two is used.
+        .with_compilation_config(rch_common::CompilationConfig {
+            build_timeout_sec: 420,
+            ..Default::default()
+        });
 
         let wrapped = pipeline.wrap_with_external_timeout("cargo build");
         assert!(wrapped.contains("timeout"));
         assert!(wrapped.contains("--signal=KILL"));
         assert!(wrapped.contains("--foreground"));
-        assert!(wrapped.contains("300")); // Default build_timeout_sec
+        assert!(wrapped.contains("420")); // build_timeout_sec
         assert!(wrapped.contains("cargo build"));
     }
 
@@ -16463,11 +16469,15 @@ Number of files transferred: 42
             "test-project".to_string(),
             "abc123".to_string(),
             TransferConfig::default(),
-        ); // No with_compilation_kind() call
+        ) // No with_compilation_kind() call
+        .with_compilation_config(rch_common::CompilationConfig {
+            build_timeout_sec: 420,
+            ..Default::default()
+        });
 
         let wrapped = pipeline.wrap_with_external_timeout("some command");
         assert!(wrapped.contains("timeout"));
-        assert!(wrapped.contains("300")); // Default build_timeout_sec
+        assert!(wrapped.contains("420")); // build_timeout_sec
         assert!(wrapped.contains("some command"));
     }
 
