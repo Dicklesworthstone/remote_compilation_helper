@@ -593,7 +593,7 @@ mod tests {
         let temp = rch_common::testing::short_socket_dir();
         let requested = temp.path().join("new.sock");
         let stale = temp.path().join("stale.sock");
-        drop(UnixListener::bind(&stale).unwrap());
+        rch_common::testing::leave_refusing_socket(&stale);
         let mut server = None;
         let launches = AtomicUsize::new(0);
         let result = recover_default_with_paths(
@@ -773,7 +773,7 @@ mod tests {
     async fn stale_record_is_a_hint_not_readiness_evidence() {
         let temp = rch_common::testing::short_socket_dir();
         let stale = temp.path().join("stale.sock");
-        drop(UnixListener::bind(&stale).unwrap());
+        rch_common::testing::leave_refusing_socket(&stale);
         let requested = temp.path().join("current.sock");
         let state = temp.path().join("state");
         let uid = effective_uid().unwrap();

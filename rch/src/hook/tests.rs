@@ -7432,7 +7432,7 @@ async fn queued_selection_preconnect_failure_preserves_recovery() {
     let tmp = rch_common::testing::short_socket_dir();
     let absent = tmp.path().join("missing.sock");
     let refused = tmp.path().join("refused.sock");
-    drop(UnixListener::bind(&refused).unwrap());
+    rch_common::testing::leave_refusing_socket(&refused);
     for socket in [absent, refused] {
         let lease = queued_selection_test_lease(tmp.path().join("lease.json"));
         let wrapper = lease.wrapper_id();

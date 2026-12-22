@@ -2414,7 +2414,7 @@ mod tests {
         assert!(SocketStorageFull::inspect(&absent.join("d.sock")).is_none());
         assert!(!absent.exists());
         let socket = root.path().join("d.sock");
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        rch_common::testing::leave_refusing_socket(&socket);
         let storage = rustix::fs::statvfs(root.path()).unwrap();
         assert!(storage.f_bavail > 0 && (storage.f_files == 0 || storage.f_favail > 0));
         assert!(SocketStorageFull::inspect(&socket).is_none());
