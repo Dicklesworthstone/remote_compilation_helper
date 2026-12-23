@@ -41,12 +41,72 @@ pub enum ToolchainError {
 /// Only an absent Rustup executable permits the standalone file/rustc fallback;
 /// a failed or malformed Rustup query must not select an unrelated compiler.
 pub fn detect_toolchain(project_root: &Path) -> Result<ToolchainInfo, ToolchainError> {
-    let ambient = match std::env::var("RUSTUP_TOOLCHAIN") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(ToolchainError::InvalidFormat),
-    };
-    detect_resolved_toolchain_with(project_root, ambient.as_deref(), "rustup", "rustc")
+    detect_resolved_toolchain_with(
+        project_root,
+        ambient_toolchain()?.as_deref(),
+        "rustup",
+        "rustc",
+    )
+}
+
+/// Detect the toolchain that a clean checkout of `repository_root` would use on
+/// this host, seen from `directory` inside it. For a selected commit without a
+/// toolchain file: one that lies in the checkout is then unselected, and must
+/// not decide (bd-bc6l0). `repository_root` is canonical.
+pub fn detect_clean_checkout_toolchain(
+    directory: &Path,
+    repository_root: &Path,
+) -> Result<ToolchainInfo, ToolchainError> {
+    detect_clean_checkout_toolchain_with(
+        directory,
+        repository_root,
+        ambient_toolchain()?.as_deref(),
+        "rustup",
+        "rustc",
+    )
+}
+
+fn ambient_toolchain() -> Result<Option<String>, ToolchainError> {
+    match std::env::var("RUSTUP_TOOLCHAIN") {
+        Ok(value) => Ok(Some(value).filter(|name| !name.is_empty())),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(ToolchainError::InvalidFormat),
+    }
+}
+
+fn detect_clean_checkout_toolchain_with(
+    directory: &Path,
+    repository_root: &Path,
+    ambient: Option<&str>,
+    rustup: &str,
+    rustc: &str,
+) -> Result<ToolchainInfo, ToolchainError> {
+    let until = Instant::now() + TOOLCHAIN_PROBE_BUDGET;
+    let mut directory = directory.to_path_buf();
+    while ambient.is_none()
+        && let Some(file) =
+            nearest_toolchain_file(&directory)?.filter(|file| file.starts_with(repository_root))
+    {
+        // A directory override of the file's own folder, or of one nearer to
+        // the caller, is the caller's choice and outranks the file. A query that
+        // fails can be the file's fault, so it ends nothing here.
+        if let Ok(Some(output)) =
+            run_toolchain_probe(toolchain_probe(rustup, &["show"], &directory), until)
+            && let Ok(identity) = rustup_show_identity(&output)
+            && !identity.contains(" (overridden by '")
+        {
+            return parse_active_toolchain(&identity);
+        }
+        // Without the file, the search goes on in the folder above it.
+        directory = file
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| {
+                ToolchainError::Resolution("the repository has no parent folder".into())
+            })?
+            .to_path_buf();
+    }
+    detect_resolved_toolchain_until(&directory, ambient, rustup, rustc, until)
 }
 
 /// Also used with explicit executable paths by subprocess-boundary tests.
@@ -56,13 +116,23 @@ fn detect_resolved_toolchain_with(
     rustup: &str,
     rustc: &str,
 ) -> Result<ToolchainInfo, ToolchainError> {
+    let until = Instant::now() + TOOLCHAIN_PROBE_BUDGET;
+    detect_resolved_toolchain_until(project_root, ambient, rustup, rustc, until)
+}
+
+fn detect_resolved_toolchain_until(
+    project_root: &Path,
+    ambient: Option<&str>,
+    rustup: &str,
+    rustc: &str,
+    until: Instant,
+) -> Result<ToolchainInfo, ToolchainError> {
     if let Some(name) = ambient.filter(|name| !name.is_empty()) {
         if name.contains(char::is_whitespace) || name.chars().any(char::is_control) {
             return Err(ToolchainError::InvalidFormat);
         }
         return parse_active_toolchain(name);
     }
-    let until = Instant::now() + TOOLCHAIN_PROBE_BUDGET;
     if let Some(output) =
         run_toolchain_probe(toolchain_probe(rustup, &["show"], project_root), until)?
     {
@@ -1341,6 +1411,74 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// bd-bc6l0. The scripted Rustup answers with the `active` file of the folder
+    /// it is asked in, and fails where there is none.
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_checkout_never_takes_its_toolchain_from_an_unselected_file() {
+        let tmp = TempDir::new().unwrap();
+        let above = tmp.path().canonicalize().unwrap();
+        let repository = above.join("repository");
+        let inner = repository.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let rustup = above.join("rustup-query");
+        script(&rustup, "#!/bin/sh\ncat active\n");
+        let rustup = rustup.to_str().unwrap();
+        let answer = |folder: &Path, name: &str, source: &str| {
+            std::fs::write(folder.join("active"), show_report(name, source, false)).unwrap();
+        };
+        let overridden = |folder: &Path| format!("directory override for '{}'", folder.display());
+        let selected_by = |file: &Path| format!("overridden by '{}'", file.display());
+        let detect = |ambient: Option<&str>, rustup: &str| {
+            detect_clean_checkout_toolchain_with(&inner, &repository, ambient, rustup, rustup)
+                .map(|info| info.rustup_toolchain())
+        };
+
+        // Without any file Rustup's answer in the caller's folder counts.
+        answer(&inner, "1.80.0", "it's the default toolchain");
+        assert_eq!(detect(None, rustup).unwrap(), "1.80.0");
+
+        // The same answer about an unselected file does not. The search goes on
+        // above the file, where an override of the repository still counts.
+        let file = inner.join("rust-toolchain.toml");
+        std::fs::write(&file, "[toolchain]\nchannel='beta'\n").unwrap();
+        answer(&inner, "beta", &selected_by(&file));
+        answer(&repository, "1.81.0", &overridden(&repository));
+        assert_eq!(detect(None, rustup).unwrap(), "1.81.0");
+        // An override in the file's own folder outranks the file as in Rustup.
+        answer(&inner, "1.82.0", &overridden(&inner));
+        assert_eq!(detect(None, rustup).unwrap(), "1.82.0");
+
+        // A second file, at the repository's root, is passed over as well, and so
+        // is one that Rustup cannot read. What lies above the repository would
+        // decide for a clean checkout too.
+        std::fs::write(&file, "broken [[[").unwrap();
+        std::fs::rename(inner.join("active"), inner.join("retired")).unwrap();
+        let root_file = repository.join("rust-toolchain");
+        std::fs::write(&root_file, "beta").unwrap();
+        answer(&repository, "beta", &selected_by(&root_file));
+        answer(&above, "1.83.0", "it's the default toolchain");
+        assert_eq!(detect(None, rustup).unwrap(), "1.83.0");
+        std::fs::write(above.join("rust-toolchain"), "1.84.0").unwrap();
+        answer(
+            &above,
+            "1.84.0",
+            &selected_by(&above.join("rust-toolchain")),
+        );
+        assert_eq!(detect(None, rustup).unwrap(), "1.84.0");
+        let absent = above.join("not-installed");
+        assert_eq!(detect(None, absent.to_str().unwrap()).unwrap(), "1.84.0");
+
+        // RUSTUP_TOOLCHAIN outranks all of it. Without any choice there is none.
+        assert_eq!(detect(Some("1.85.0"), rustup).unwrap(), "1.85.0");
+        std::fs::write(
+            above.join("active"),
+            "active toolchain\n----------------\nno active toolchain\n",
+        )
+        .unwrap();
+        assert!(detect(None, rustup).is_err());
     }
 
     #[cfg(unix)]

@@ -476,6 +476,150 @@ fn clean_overlay_exec_leaves_no_private_copy_behind() {
     assert_eq!(copies(&temporary), Vec::<std::path::PathBuf>::new());
 }
 
+/// bd-bc6l0: a commit without a toolchain file is built with the caller's own
+/// Rustup choice. The `rust-toolchain.toml` in the checkout is not committed, so
+/// it must not decide. Without any choice nobody is asked for a worker.
+#[cfg(unix)]
+#[test]
+fn clean_overlay_of_a_commit_without_a_toolchain_file_asks_for_the_callers_toolchain() {
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-nofile-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "tmp", "bin", "config", "state", "projects/app/src"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    let projects = base.join("projects");
+    let project = projects.join("app");
+    std::os::unix::fs::symlink(&projects, base.join("alias")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"nofile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=RCH Test",
+            "-c",
+            "user.email=rch-test@example.invalid",
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "base",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status();
+        assert!(git.unwrap().success(), "git {args:?}");
+    }
+
+    // Rustup's answer depends on the folder it is asked in.
+    rch_common::testing::write_program(
+        &base.join("bin/rustup"),
+        "#!/bin/sh\n[ \"$*\" = show ] || exit 1\nprintf 'active toolchain\\n----------------\\n'\ncat active\n",
+        0o700,
+    );
+    let uncommitted = project.join("rust-toolchain.toml");
+    std::fs::write(&uncommitted, "[toolchain]\nchannel = \"beta\"\n").unwrap();
+    std::fs::write(
+        project.join("active"),
+        format!(
+            "name: beta-x86_64-unknown-linux-gnu\nactive because: overridden by '{}'\n",
+            uncommitted.display()
+        ),
+    )
+    .unwrap();
+
+    let socket = base.join("d.sock");
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {socket:?}\n[self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {projects:?}\nalias_root = {:?}\n",
+            base.join("alias"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (report, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut line = String::new();
+            let read = std::io::BufReader::new(stream.unwrap()).read_line(&mut line);
+            if read.is_err() || report.send(line).is_err() {
+                return;
+            }
+        }
+    });
+
+    let run = |active: &str| {
+        std::fs::write(projects.join("active"), active).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", base.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", base.join("bin").display()),
+            )
+            .env("TMPDIR", base.join("tmp"))
+            .env("RCH_CONFIG_DIR", base.join("config"))
+            .env("RCH_STATE_HOME", base.join("state"))
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .current_dir(&project)
+            .args(["--no-self-healing", "--json", "exec", "--base", "HEAD"])
+            .args(["--clean-overlay", "--no-overlay", "--", "cargo", "check"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let selections = requests
+            .try_iter()
+            .filter(|request| request.starts_with("GET /select-worker?"))
+            .collect::<Vec<_>>();
+        (output, selections)
+    };
+
+    let (output, selections) =
+        run("name: 1.85.0-x86_64-unknown-linux-gnu\nactive because: it's the default toolchain\n");
+    assert!(!selections.is_empty(), "no selection: {output:?}");
+    for request in selections {
+        let sent = request
+            .split(['?', '&', ' '])
+            .find_map(|field| field.strip_prefix("toolchain="))
+            .unwrap_or_else(|| panic!("no toolchain in {request}"));
+        let toolchain: rch_common::ToolchainInfo =
+            serde_json::from_str(&urlencoding::decode(sent).unwrap()).unwrap();
+        assert_eq!(toolchain.rustup_toolchain(), "1.85.0", "{request}");
+    }
+
+    let (output, selections) = run("no active toolchain\n");
+    assert_eq!(selections, Vec::<String>::new(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains(&stderr, "client_toolchain_unresolved");
+    assert_contains(&stderr, "the selected commit has no rust-toolchain file");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let receipt: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_else(|| panic!("no receipt: {output:?}")),
+    )
+    .unwrap();
+    assert_eq!(receipt["outcome"], "refused", "{receipt}");
+    assert_eq!(receipt["refusal"]["command_started"], false, "{receipt}");
+}
+
 /// Exercise the real CLI and Unix-socket requests against a refusing protocol
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]

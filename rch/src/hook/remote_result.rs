@@ -390,7 +390,7 @@ impl<'a> ExecRefusal<'a> {
         let known_negative = match &response.reason {
             SelectionError(tag) => {
                 evidence.source == RefusalSource::QueueTimeout
-                    || tag == daemon_ipc::CLIENT_TOOLCHAIN_UNRESOLVED
+                    || daemon_ipc::is_client_toolchain_refusal(tag)
             }
             _ => true,
         };
