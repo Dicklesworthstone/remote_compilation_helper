@@ -151,6 +151,34 @@ as they are.
 The live-worker test suite runs again and has a new test that sends one literal command through the hook and the shim
 (`bd-eh0nw.8`, [`b741afaa`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b741afaa253902683cf0b53a686426f0c1856081)).
 
+**Upgrade:** upgrade `rch-wkr` on every worker first, then `rchd`, then `rch`. The CPU slots that other machines hold,
+the result of a macOS build that leaves a process running, the worker's own base folder and the faster search in cleanup
+sweeps need the new `rch-wkr`. The new rchd is needed for the measured disk budgets, for long waits that hold a worker,
+for dead builds that give their slots back sooner and for the reasons in `rch queue`. Most other fixes are in the client.
+Coming from 2.1.47 or older: from its first sweep, the new rchd deletes source copies on workers that are more than three
+days old (`<name>.retained-<identity>`), wherever the pooled-target reaper is on. Copy out anything you still need from
+them first, or put a file named `.sbh-protect` in the folder.
+
+**Restarting a busy rchd:** running builds go on and report to the new rchd. In a test, all four did when it was back
+after 9 seconds. With a gap of 30 seconds, one build that ended in the gap got exit 1 instead of its own exit code.
+Waiting builds ask the new rchd again and lose their place, and those beyond `[queue] max_depth` (100) are refused. So
+restart while the queue is short.
+
+**Known issues:** Except where a number is given above, the effect on a live fleet has not been counted yet. The hook
+leaves a build local when it is not the last command of an `&&` chain or shares a line with `;` or a pipe behind `cd`
+(`bd-ix9g6`, fixed on `main`); the Cargo shim still catches Cargo there. A variable that your shell exports before a
+build does not reach the worker unless `[environment] allowlist` names it, and nothing says so (`bd-vtwdr`); write it in
+front of the build. If the last usable worker misses one health probe, all waiting builds are refused at once
+(`bd-jpfso`). `rch check` can say "ready" while reserved disk leaves no room for a build (`bd-8u95x`). `rch hook install`
+sorts the keys of the settings file if `rch` or `rchd` was built from source one crate at a time; the programs in this
+release keep the order (`bd-eh0nw.33`, fixed on `main`). Slow SSDs in two of our own workers still stall builds for
+seconds to minutes (`bd-idh88`). Windows workers accept builds, but no build has run on a real one. On Linux workers that
+rch logs in to without root, GC frees nothing until the process reader is installed (#181). Ordinary builds on dual-role
+workers still go to the canonical mirror (`bd-p00ha`). `rch jobs` is slow on a machine with tens of thousands of old
+failed jobs (`bd-rqyhi`).
+
+Scope window: `v2.1.48..v2.1.49`.
+
 ## 2.1.48 — 2026-12-22
 
 Fewer builds are lost to a fleet that is only busy or slow. A build now waits when its worker is short of reserved disk
