@@ -292,8 +292,11 @@ impl PreparedArchive {
             &physical_directory,
         )
         .map_err(error)?;
+        // The compiler's runtime is retained in this folder too, and that
+        // refuses a folder the group can write, as umask 002 would make it.
         let staging = tempfile::Builder::new()
             .prefix("rabs-compile-inputs-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(paths.operation_owner().path())
             .map_err(error)?;
         let mut roots = BTreeMap::new();
@@ -1224,6 +1227,9 @@ mod tests {
         let fixture = InventoryFixture::new();
         for flags in [vec![], vec!["-g"]] {
             let prepared = fixture.prepared_with_flags(&flags);
+            // Private on every host, whatever the umask is.
+            let private = std::fs::metadata(prepared.private_inputs.path()).unwrap();
+            assert_eq!(private.mode() & 0o777, 0o700);
             let backing = prepared
                 .input_backings
                 .iter()
