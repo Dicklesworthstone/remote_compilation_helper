@@ -40,6 +40,12 @@ pub struct PinnedWorkerAdmission {
     cas: Arc<LiveCas>,
     worker: String,
     pin: [u8; 32],
+    /// `meta.sqlite`, open for syncing. SQLite's locks on it belong to this
+    /// process, and closing any handle of the file drops them all: another
+    /// program could then take itself for the last user and delete the log.
+    /// So this handle is opened once, and it is the last field, to close after
+    /// the store.
+    metadata: File,
 }
 
 impl std::fmt::Debug for PinnedWorkerAdmission {
@@ -91,11 +97,13 @@ impl PinnedWorkerAdmission {
         coord
             .acquire_boot_authority(&format!("pinned-worker-admission-v1:{namespace}"))
             .map_err(invalid)?;
+        let metadata = File::open(cas.cas_root().join("meta.sqlite"))?;
         Ok(Self {
             coord,
             cas,
             worker: worker.to_owned(),
             pin,
+            metadata,
         })
     }
 
@@ -231,7 +239,8 @@ impl PinnedWorkerAdmission {
     }
 
     fn sync_request_history(&self) -> io::Result<()> {
-        File::open(self.cas.cas_root().join("meta.sqlite"))?.sync_all()?;
+        self.metadata.sync_all()?;
+        // SQLite holds no locks on the log file, so this one may be closed.
         match File::open(self.cas.cas_root().join("meta.sqlite-wal")) {
             Ok(wal) => wal.sync_all()?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -514,6 +523,39 @@ mod tests {
                 vec![SqlValue::Int(3), SqlValue::Text("0000000000000385".into())],
             ]
         );
+    }
+
+    /// Without this lock another program that opens the index for writing takes
+    /// itself for the last user when it closes, and deletes the log.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn syncing_a_request_id_keeps_the_index_locked_against_other_programs() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let admission = open(root.path(), "worker", [1; 32]).unwrap();
+        let index = admission.cas.cas_root().join("meta.sqlite");
+        let inode = format!(":{}", index.metadata().unwrap().ino());
+        let process = std::process::id().to_string();
+        // Fields: number, POSIX, ADVISORY, READ, process, device:inode, range.
+        let locks = || {
+            std::fs::read_to_string("/proc/locks")
+                .unwrap()
+                .lines()
+                .filter(|line| {
+                    let fields = line.split_whitespace().collect::<Vec<_>>();
+                    fields.get(1) == Some(&"POSIX")
+                        && fields.get(4) == Some(&process.as_str())
+                        && fields.get(5).is_some_and(|file| file.ends_with(&inode))
+                })
+                .count()
+        };
+        let before = locks();
+        assert!(before > 0, "the open store holds no lock on {index:?}");
+        admission.allocate_request_id_at(500).unwrap();
+        assert_eq!(locks(), before, "the sync dropped the store's lock");
+        drop(admission);
+        assert_eq!(locks(), 0, "the lock outlived the store");
     }
 
     #[test]
