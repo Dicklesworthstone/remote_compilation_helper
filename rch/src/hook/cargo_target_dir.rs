@@ -1271,11 +1271,13 @@ pub(super) fn bind_build_source_stamp(command: &str, stamp: &str) -> anyhow::Res
         "env.RCH_BUILD_SOURCE.value={}",
         toml::Value::String(stamp.to_owned())
     );
-    if cargo_subcommand_is_nextest(&tokens, cargo_index) {
-        // cargo-nextest deserializes each `--config` as a whole `[env]` entry,
-        // so a lone `force=true` has no `value` and nextest exits 96, and Cargo
-        // refuses the inline-table form. Bind the value alone and give Cargo's
-        // process environment the same stamp, which is all `force` overrides.
+    if cargo_plugin_reads_each_config(&tokens, cargo_index) {
+        // cargo-nextest, and cargo-zigbuild 0.23.3 with `--target`, deserialize
+        // each `--config` as a whole `[env]` entry, so a lone `force=true` has
+        // no `value`: nextest exits 96 and zigbuild fails with "did not match
+        // any variant of untagged enum EnvConfigValue". Cargo refuses the
+        // inline-table form. Bind the value alone and give Cargo's process
+        // environment the same stamp, which is all `force` overrides.
         tokens.splice(end..end, ["--config".to_owned(), value]);
         tokens.splice(
             cargo_index..cargo_index,
@@ -1295,10 +1297,19 @@ pub(super) fn bind_build_source_stamp(command: &str, stamp: &str) -> anyhow::Res
     Ok(join_exec_command(&tokens))
 }
 
-/// Same subcommand rule as the classifier: skip `+toolchain` and global flags,
-/// including the separate value of `--color`, `-Z`, `-C` and `--config`.
-fn cargo_subcommand_is_nextest(tokens: &[String], cargo_index: usize) -> bool {
+/// The standalone `cargo-zigbuild` executable, or `cargo nextest` / `cargo
+/// zigbuild` by the classifier's subcommand rule: skip `+toolchain` and global
+/// flags, including the separate value of `--color`, `-Z`, `-C` and `--config`.
+fn cargo_plugin_reads_each_config(tokens: &[String], cargo_index: usize) -> bool {
     const CARGO_VALUE_FLAGS: &[&str] = &["--color", "-Z", "-C", "--config"];
+    if matches!(
+        Path::new(&tokens[cargo_index])
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("cargo-zigbuild" | "cargo-zigbuild.exe")
+    ) {
+        return true;
+    }
     let mut rest = tokens.iter().skip(cargo_index + 1);
     while let Some(token) = rest.next() {
         if token.starts_with('+') {
@@ -1310,7 +1321,7 @@ fn cargo_subcommand_is_nextest(tokens: &[String], cargo_index: usize) -> bool {
             }
             continue;
         }
-        return token == "nextest";
+        return token == "nextest" || token == "zigbuild";
     }
     false
 }
@@ -2849,9 +2860,6 @@ mod managed_build_dir_tests {
             "env -uCARGO_HOME cargo build",
             "time -f%U cargo build",
             "time -l cargo build",
-            "cargo-zigbuild zigbuild --target x86_64-unknown-linux-gnu",
-            "env -i /opt/bin/cargo-zigbuild build --release",
-            "rustup run nightly cargo-zigbuild zigbuild --locked",
             "cargo-xwin xwin build --release",
             "nice -n 10 cargo build",
             "nice --adjustment=+5 cargo build",
@@ -2918,10 +2926,32 @@ mod managed_build_dir_tests {
         }
     }
 
+    /// Nextest (bd-k90ud) and cargo-zigbuild 0.23.3 with `--target` read each
+    /// `--config` alone and reject a lone `force=true`.
     #[test]
-    fn build_source_stamp_binds_nextest_with_value_config_and_process_env() {
+    fn build_source_stamp_binds_nextest_and_zigbuild_with_value_config_and_process_env() {
         let stamp = format!("{}-dirty", "a".repeat(40));
         for (command, expected) in [
+            (
+                "cargo zigbuild --release --target aarch64-unknown-linux-gnu",
+                "env RCH_BUILD_SOURCE={stamp} cargo zigbuild --release --target aarch64-unknown-linux-gnu --config {value}",
+            ),
+            (
+                "cargo +nightly --locked zigbuild --bin cli",
+                "env RCH_BUILD_SOURCE={stamp} cargo +nightly --locked zigbuild --bin cli --config {value}",
+            ),
+            (
+                "cargo-zigbuild zigbuild --target x86_64-unknown-linux-gnu",
+                "env RCH_BUILD_SOURCE={stamp} cargo-zigbuild zigbuild --target x86_64-unknown-linux-gnu --config {value}",
+            ),
+            (
+                "env -i /opt/bin/cargo-zigbuild build --release",
+                "env -i env RCH_BUILD_SOURCE={stamp} /opt/bin/cargo-zigbuild build --release --config {value}",
+            ),
+            (
+                "rustup run nightly cargo-zigbuild zigbuild --locked",
+                "rustup run nightly env RCH_BUILD_SOURCE={stamp} cargo-zigbuild zigbuild --locked --config {value}",
+            ),
             (
                 "cargo nextest run --workspace",
                 "env RCH_BUILD_SOURCE={stamp} cargo nextest run --workspace --config {value}",
@@ -2956,8 +2986,15 @@ mod managed_build_dir_tests {
             assert_eq!(shell_words::split(&bound).unwrap(), expected, "{command}");
             assert!(!bound.contains("force"), "{command}: {bound}");
         }
-        // Not nextest: a `nextest` package name or test filter keeps the cargo form.
-        for command in ["cargo test nextest", "cargo -C nextest build"] {
+        // Not a plugin: a `nextest` or `zigbuild` package name, test filter or
+        // option value keeps the cargo form.
+        for command in [
+            "cargo test nextest",
+            "cargo -C nextest build",
+            "cargo test zigbuild",
+            "cargo build -p zigbuild",
+            "cargo --config zigbuild build",
+        ] {
             let bound = super::bind_build_source_stamp(command, &stamp).unwrap();
             assert!(
                 bound.contains("env.RCH_BUILD_SOURCE.force=true") && !bound.starts_with("env "),
@@ -3658,8 +3695,11 @@ fn stamp() {
 
     /// Without --target, the real plugin delegates to Cargo without requiring
     /// Zig. This verifies plugin argv/config/output binding, not cross linking.
+    /// On Linux two cases also pass `--target` for the host, which needs Zig:
+    /// only then does cargo-zigbuild 0.23.3 read each `--config` itself, and
+    /// it refused the former lone `force=true` stamp config.
     #[test]
-    #[ignore = "requires real cargo-zigbuild; run explicitly with --ignored"]
+    #[ignore = "requires real cargo-zigbuild (and Zig on Linux); run explicitly with --ignored"]
     fn managed_zigbuild_real_plugin_uses_managed_pool() {
         let (cargo_bin, path) = real_cargo_plugin_path("cargo-zigbuild");
         let root = tempfile::tempdir().unwrap().keep();
@@ -3687,15 +3727,22 @@ fn stamp() {
             "fn main() { assert_eq!(env!(\"RCH_BUILD_SOURCE\"), \"bound\"); println!(\"RCH_MANAGED_ZIGBUILD_EXECUTED\"); }\n",
         )
         .unwrap();
-        for (index, prefix) in [
+        let host = cfg!(target_os = "linux")
+            .then(|| format!("{}-unknown-linux-gnu", std::env::consts::ARCH));
+        let mut cases: Vec<(String, Option<&str>)> = [
             "cargo zigbuild",
             "cargo-zigbuild build",
             "cargo-zigbuild b",
             "cargo-zigbuild zigbuild",
         ]
         .into_iter()
-        .enumerate()
-        {
+        .map(|prefix| (prefix.to_owned(), None))
+        .collect();
+        if let Some(host) = host.as_deref() {
+            cases.push((format!("cargo zigbuild --target {host}"), Some(host)));
+            cases.push((format!("cargo-zigbuild build --target {host}"), Some(host)));
+        }
+        for (index, (prefix, target)) in cases.into_iter().enumerate() {
             let command = format!(
                 "{prefix} --offline --jobs 1 --config {}",
                 shell_words::quote(&format!(
@@ -3743,9 +3790,11 @@ fn stamp() {
                 output.status
             );
             assert!(!outside.exists());
-            let output = std::process::Command::new(pool.join("debug/zigbuild_managed_fixture"))
-                .output()
-                .unwrap();
+            let binary = match target {
+                Some(target) => pool.join(target).join("debug/zigbuild_managed_fixture"),
+                None => pool.join("debug/zigbuild_managed_fixture"),
+            };
+            let output = std::process::Command::new(binary).output().unwrap();
             assert!(output.status.success());
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap().trim(),
