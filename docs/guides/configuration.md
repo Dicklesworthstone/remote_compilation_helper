@@ -328,6 +328,9 @@ hour, oldest first, until the higher of two lines is reached:
 It never takes a directory that a process has open, a running build claims or a
 keep marker covers.
 
+For the lifetime of the surrounding project directory, see
+[Source mirror retention](#source-mirror-retention).
+
 ### `[circuit]`
 
 - `failure_threshold` (u32, default `3`; alias `down_after_failures`) — Consecutive failures to open; consecutive connection failures also mark the worker temporarily offline.
@@ -665,6 +668,47 @@ Parsed for compatibility but not read, so setting them changes nothing:
   `RCH_SOCKET_PATH` (alias `RCH_DAEMON_SOCKET`), else `[general] socket_path`
   in `config.toml`. Set the socket there so the hook and the daemon agree.
 - `max_jobs_per_slot` — admission is one reservation per slot.
+
+### Source mirror retention
+
+**Operators manage retirement of ordinary project mirrors** under
+`[path_topology] canonical_root` (default `/data/projects`). RCH has no
+expiry timer for these directories. Renaming or removing a project on one
+dispatcher leaves its worker mirror in place. Another dispatcher may still
+use it, and the directory may contain work that exists only on that worker.
+Check ownership and active use with the worker's operator before retiring it.
+
+| What occupies the space | Which settings apply |
+|---|---|
+| Cargo targets inside a mirror or under `store_base` | The idle windows and `reaper_max_cache_gb` in `[remediation.pooled_target]` apply to targets. The enclosing project remains. |
+| Worker Cargo caches named `rch-cargo-cache-*` | `gc_cargo_cache_idle_days` controls when `rch gc` may collect these caches. |
+| Staged source trees, including `offroot/<hash>/<project>` | The separate `[cache_cleanup]` section of `daemon.toml` controls the staging sweep. |
+
+Adding `gc_extra_roots` expands the search for recognized runtime directories.
+It gives ordinary project folders no expiry. **Keep the staging root separate
+from your project root.** A worker's `remote_base` takes precedence over
+`cache_cleanup.remote_base` (default `/data/tmp/rch`). Keep the fallback
+aligned with `[transfer] remote_base`.
+
+Staging cleanup defaults to enabled with an hourly sweep (`interval_secs = 3600`).
+Normally a staged directory becomes a candidate after 72 hours
+(`max_cache_age_hours`). When disk space runs low, a scheduled sweep can
+consider younger directories, oldest first. The separate early pressure
+sweep keeps the source age limit.
+Activity, source claims and retention checks can keep a candidate in place.
+Windows workers support inventory only.
+
+For a read-only check, substitute the worker ID for `builder`.
+
+```bash
+rch gc --dry-run --workers builder
+rch workers stale-mirror-state builder --json
+```
+
+The first command previews runtime cleanup. The second measures only
+`.ntm`, `.mtdt` and `.beads-recovery` inside Linux project mirrors. An empty
+report can coexist with large source trees. Neither command establishes that
+a project has been abandoned.
 
 ## Environment Variables (RCH_*)
 

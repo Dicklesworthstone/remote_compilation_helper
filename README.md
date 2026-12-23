@@ -353,6 +353,11 @@ work. A warm Cargo target can avoid invoking a compiler. A served RABS result
 can save a compiler invocation even with a fresh target. None of those
 observations establishes that a test passed.
 
+Operators manage the lifetime of ordinary worker source mirrors. A project
+can remain on a worker after its target cache expires or its dispatcher
+checkout disappears. See [Source mirror retention](docs/guides/configuration.md#source-mirror-retention)
+for the separate staging policy and read-only inventory commands.
+
 ### How the daemon chooses a worker
 
 The [selector](rchd/src/selection.rs) checks eligibility before it scores
@@ -3620,8 +3625,9 @@ A live reload affects new admissions; a running or recoverable job keeps its
 original worker endpoint, source namespace, target paths, and output locations.
 Changing this setting does not relocate existing namespaces or clear topology
 failures recorded for an old root. `rch admit` previews the same placement rule.
-This setting applies to isolated/off-root execution, not canonical shared
-mirrors, Windows staging, or the separate cache-warm and cleanup configurations.
+The worker override also selects the staging root for the daemon's
+`[cache_cleanup]` sweep. Canonical shared mirrors, Windows staging and
+cache warming keep their own configuration.
 Worker capacity telemetry still uses the configured capability roots. Existing
 global disk-pressure and unknown-capacity refusals remain in force, even if a
 different staging volume has space. The native job supervisor checks the actual
