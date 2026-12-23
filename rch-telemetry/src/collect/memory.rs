@@ -6,6 +6,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -274,6 +275,54 @@ impl MemoryPressureStall {
             0.0
         }
     }
+
+    /// `None` when a stall that would hold builds back cannot come from a
+    /// shortage that a new build would share.
+    ///
+    /// PSI adds up the whole host and also counts waits that have nothing to
+    /// do with a shortage. ts1 lost all its slots twice in one evening
+    /// (bd-k7m2w): with 43 GiB free, to one build at its session's own
+    /// `MemoryHigh`; with 112 GiB free, to programs waiting for the kernel to
+    /// assemble huge pages. The kernel reclaims for the whole host only when
+    /// free memory is nearly gone. A new build gets a session of its own, so
+    /// the only limits it shares are those of the user slices. Whatever cannot
+    /// be read keeps the stall.
+    fn if_memory_may_be_short(self, info: &MemoryInfo, cgroups: &Path, uid: u32) -> Option<Self> {
+        const MIN_FREE_KB: u64 = 16 * 1024 * 1024;
+        let users = cgroups.join("user.slice");
+        let own = users.join(format!("user-{uid}.slice"));
+        // A harmless reading stays: it proves that old swap pages are idle.
+        let not_a_shortage = self.stall_pressure() > 0.0
+            && info.free_kb >= MIN_FREE_KB
+            && [users, own]
+                .iter()
+                .all(|slice| below_memory_limits(slice) == Some(true));
+        if not_a_shortage {
+            debug!(psi = ?self, "Memory stall is not a shortage: plenty free, user limits not near");
+            return None;
+        }
+        Some(self)
+    }
+}
+
+/// Whether a cgroup uses less than 90% of its `memory.high` and `memory.max`.
+fn below_memory_limits(cgroup: &Path) -> Option<bool> {
+    let read = |name: &str| std::fs::read_to_string(cgroup.join(name)).ok();
+    let current = read("memory.current")?.trim().parse::<u64>().ok()?;
+    for name in ["memory.high", "memory.max"] {
+        let limit = read(name)?;
+        if limit.trim() != "max" && current >= limit.trim().parse::<u64>().ok()? / 10 * 9 {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// The real user id, whose slice every build of this login shares.
+fn own_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+    ids.split_whitespace().next()?.parse().ok()
 }
 
 /// Aggregated memory telemetry snapshot.
@@ -293,7 +342,8 @@ pub struct MemoryTelemetry {
     pub swap_used_gb: f64,
     /// Dirty pages in MB.
     pub dirty_mb: f64,
-    /// PSI data if available (Linux 4.20+).
+    /// PSI data if available (Linux 4.20+). Absent, too, when a stall cannot
+    /// come from a shortage of memory that a new build would share.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub psi: Option<MemoryPressureStall>,
 }
@@ -376,7 +426,10 @@ impl MemoryTelemetry {
     /// Collect memory telemetry from the system.
     pub fn collect() -> Result<Self, MemoryError> {
         let info = MemoryInfo::read_from_proc()?;
-        let psi = MemoryPressureStall::read_from_proc();
+        let psi = MemoryPressureStall::read_from_proc().and_then(|psi| match own_uid() {
+            Some(uid) => psi.if_memory_may_be_short(&info, Path::new("/sys/fs/cgroup"), uid),
+            None => Some(psi),
+        });
 
         let telemetry = Self {
             timestamp: Utc::now(),
@@ -1225,6 +1278,82 @@ Pages purgeable:                          25000.\n";
                 "some avg10=0 avg60=0 avg300=0 total=12345\nfull avg10=0 avg60=0 avg300=0 total=5678",
             ),
         )
+    }
+
+    /// ts1 on 2026-12-23: one session at its own 48 GiB limit stalled, and the
+    /// whole worker was refused with 43 GiB free (bd-k7m2w).
+    #[test]
+    fn a_session_at_its_own_memory_limit_does_not_hold_back_the_worker() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cgroups = tempfile::tempdir().unwrap();
+        let slice = cgroups.path().join("user.slice/user-1000.slice");
+        std::fs::create_dir_all(&slice).unwrap();
+        let limits = |folder: &Path, current: u64, high: &str, max: &str| {
+            std::fs::write(folder.join("memory.current"), format!("{current}\n")).unwrap();
+            std::fs::write(folder.join("memory.high"), format!("{high}\n")).unwrap();
+            std::fs::write(folder.join("memory.max"), format!("{max}\n")).unwrap();
+        };
+        let users = slice.parent().unwrap().to_owned();
+        limits(&users, 127 * GIB, "max", "max");
+        let user = |current: u64| limits(&slice, current * GIB, "198642237440", "209379655680");
+        user(127);
+        let info = |total: u64, free: u64, available: u64, swap: u64, swap_used: u64| MemoryInfo {
+            total_kb: total * 1024 * 1024,
+            free_kb: free * 1024 * 1024,
+            available_kb: available * 1024 * 1024,
+            buffers_kb: 0,
+            cached_kb: 0,
+            swap_total_kb: swap * 1024 * 1024,
+            swap_free_kb: (swap - swap_used) * 1024 * 1024,
+            dirty_kb: 0,
+            writeback_kb: 0,
+        };
+        let stalled = MemoryPressureStall::parse(
+            "some avg10=63.43 avg60=64.43 avg300=65.10 total=92094475774\n\
+             full avg10=53.95 avg60=57.22 avg300=58.58 total=87557079476",
+        )
+        .unwrap();
+        let pressure = |info: &MemoryInfo, stall: &MemoryPressureStall, uid: u32| {
+            let psi = stall
+                .clone()
+                .if_memory_may_be_short(info, cgroups.path(), uid);
+            MemoryTelemetry::from_info(info, psi).admission_pressure()
+        };
+
+        let ts1 = info(215, 43, 83, 71, 34);
+        assert_eq!(
+            MemoryTelemetry::from_info(&ts1, Some(stalled.clone())).admission_pressure(),
+            92.0,
+            "the host-wide reading alone must reproduce the refusal"
+        );
+        assert!(pressure(&ts1, &stalled, 1000) < 80.0);
+
+        // The user's own slice is near its limit: a new build would stall too.
+        user(170);
+        assert_eq!(pressure(&ts1, &stalled, 1000), 92.0);
+        user(127);
+        // The host itself is short of free memory.
+        assert_eq!(pressure(&info(215, 4, 83, 71, 34), &stalled, 1000), 92.0);
+        // vmi1264463, which really was thrashing, had no 16 GiB free.
+        let thrashing = MemoryPressureStall::parse(
+            "some avg10=30 avg60=25.5 avg300=20 total=0\nfull avg10=14 avg60=12 avg300=9 total=0",
+        )
+        .unwrap();
+        assert_eq!(pressure(&info(30, 1, 12, 11, 11), &thrashing, 1000), 92.0);
+        // No figures for this user, or limits that cannot be read.
+        assert_eq!(pressure(&ts1, &stalled, 1001), 92.0);
+        std::fs::write(slice.join("memory.high"), "unreadable\n").unwrap();
+        assert_eq!(pressure(&ts1, &stalled, 1000), 92.0);
+
+        // A near-zero reading still clears old swap pages (bd-g7r56).
+        user(127);
+        let quiet = MemoryPressureStall::parse(
+            "some avg10=0 avg60=0.02 avg300=0 total=0\nfull avg10=0 avg60=0.01 avg300=0 total=0",
+        )
+        .unwrap();
+        let recovered = info(215, 40, 53, 71, 33);
+        assert!(recovered.pressure_score() > 80.0);
+        assert!(pressure(&recovered, &quiet, 1000) < 80.0);
     }
 
     /// Incident-shaped fixtures, not a live-fleet qualification: the large
