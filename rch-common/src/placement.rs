@@ -39,6 +39,10 @@ use crate::incident::{ControlState, IncidentReasonCode};
 use crate::schema_versions::{SchemaComponent, current_version};
 use crate::types::{WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision};
 
+/// Reason code of a worker that rchd keeps for an older waiting build. For any
+/// other build that is a wait for capacity, never a project conflict.
+pub const HELD_FOR_OLDER_BUILD: &str = "queue.held_for_older_build";
+
 // ---------------------------------------------------------------------------
 // Canonical control vocabulary
 // ---------------------------------------------------------------------------
@@ -538,7 +542,7 @@ impl RequestedWorkerFacts {
                         | "slots.request_exceeds_capacity"
                         | "disk_headroom_reserved"
                         | "disk_headroom_awaiting_probe"
-                        | "queue.held_for_older_build"
+                        | HELD_FOR_OLDER_BUILD
                 )
             });
         let admission_denial_code =
@@ -596,10 +600,10 @@ impl RequestedWorkerFacts {
                             | "slots.request_exceeds_capacity"
                             | "disk_headroom_reserved"
                             | "disk_headroom_awaiting_probe"
-                            | "queue.held_for_older_build"
                             | "disk_headroom_unknown"
                             | "disk_headroom_stale"
                             | "disk_headroom_insufficient"
+                            | HELD_FOR_OLDER_BUILD
                             | "active_project_exclusion"
                             | "project.lanes_full"
                             | "worker.circuit_open"
@@ -1819,7 +1823,7 @@ mod tests {
             "slots.request_exceeds_capacity",
             "disk_headroom_reserved",
             "disk_headroom_awaiting_probe",
-            "queue.held_for_older_build",
+            HELD_FOR_OLDER_BUILD,
         ] {
             for configured in [None, Some(8)] {
                 let mut diagnostic = admissibility_diagnostic();

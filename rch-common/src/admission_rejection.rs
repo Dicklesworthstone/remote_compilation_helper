@@ -164,9 +164,9 @@ impl AdmissionRejectionCategory {
             | "preflight.low_disk"
             | "disk_headroom_insufficient" => Self::CriticalPressure,
             // Other builds hold the slots or the disk; both come back.
-            "slots.insufficient" | "disk_headroom_reserved" | "queue.held_for_older_build" => {
-                Self::InsufficientSlots
-            }
+            "slots.insufficient"
+            | "disk_headroom_reserved"
+            | crate::placement::HELD_FOR_OLDER_BUILD => Self::InsufficientSlots,
             "worker.circuit_open"
             | "worker.half_open_no_probe_budget"
             | "worker.status_not_assignable"

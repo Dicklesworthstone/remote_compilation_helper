@@ -26,6 +26,7 @@ use crate::metrics::{
     self,
     latency::{DecisionTimer, DecisionType},
 };
+use crate::repo_convergence::{ConvergenceDriftState, SelectionConvergenceEvidence};
 use crate::ui::workers::{debug_routing_enabled, log_routing_decision};
 use crate::workers::{
     ToolchainPreflightAdmission, WorkerEndpointSnapshot, WorkerPool, WorkerState,
@@ -2228,54 +2229,6 @@ impl WorkerSelector {
         scores
     }
 
-    /// The two refusals that selection makes before it looks at free slots or
-    /// reserved disk, for the diagnostics.
-    async fn convergence_or_quarantine_refusal(
-        &self,
-        worker: &WorkerState,
-        worker_id: &rch_common::WorkerId,
-    ) -> Option<(&'static str, String)> {
-        use crate::repo_convergence::ConvergenceDriftState;
-        if let Some(convergence_svc) = &self.repo_convergence {
-            let evidence = convergence_svc
-                .evaluate_for_selection(worker_id, self.convergence_scope.as_ref())
-                .await;
-            match evidence.state {
-                ConvergenceDriftState::Converging => {
-                    return Some((
-                        "convergence.in_progress",
-                        "repo convergence is in progress".to_string(),
-                    ));
-                }
-                ConvergenceDriftState::Failed => {
-                    let mut detail = format!("repo convergence failed ({}", evidence.reason_code);
-                    if !evidence.missing_repos.is_empty() {
-                        detail.push_str("; missing: ");
-                        detail.push_str(&evidence.missing_repos.join(", "));
-                    }
-                    detail.push(')');
-                    return Some(("convergence.failed", detail));
-                }
-                ConvergenceDriftState::Ready
-                | ConvergenceDriftState::Drifting
-                | ConvergenceDriftState::Stale => {}
-            }
-        }
-        let agg = self.reliability.as_ref()?;
-        // Diagnostics run after preflight in failed-selection paths. Reusing the
-        // cached assessment keeps the report from consuming a recovery tick.
-        let assessment = match agg.get_assessment(worker_id.as_str()).await {
-            Some(assessment) => assessment,
-            None => agg.evaluate(worker, worker_id.as_str()).await,
-        };
-        assessment.hard_exclude.then(|| {
-            (
-                "reliability.quarantined",
-                format!("reliability quarantined: {}", assessment.health_state),
-            )
-        })
-    }
-
     async fn build_selection_diagnostics(
         &self,
         pool: &WorkerPool,
@@ -2318,6 +2271,15 @@ impl WorkerSelector {
             if active_project_excluded {
                 active_project_exclusion_count += 1;
             }
+
+            let convergence = match self.repo_convergence {
+                Some(ref service) => Some(
+                    service
+                        .evaluate_for_selection(&worker_id, self.convergence_scope.as_ref())
+                        .await,
+                ),
+                None => None,
+            };
 
             let runtime_available = requirements.runtime_available(&capabilities);
 
@@ -2516,17 +2478,19 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     capabilities.topology_preflight_detail(worker_id.as_str()),
                 )
-            // Reserved disk and busy slots pass with time, so they come after
-            // every gate at which selection refuses for good. The caller must
-            // not be told to wait instead.
-            } else if let Some((code, reason)) = self
-                .convergence_or_quarantine_refusal(&worker, &worker_id)
-                .await
+            } else if let Some((reason_code, reason)) =
+                convergence.as_ref().and_then(convergence_refusal)
             {
-                push_reason_code(&mut reason_codes, code);
+                push_reason_code(&mut reason_codes, reason_code);
                 (WorkerSelectionDiagnosticDecision::Deny, reason)
-            // Selection waits for the slots of such a worker, but not for its
-            // disk.
+            } else if let Some(health_state) = self.quarantine_state(&worker, &worker_id).await {
+                push_reason_code(&mut reason_codes, "reliability.quarantined");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!("reliability quarantined: {health_state}"),
+                )
+            // Selection waits for a slot on a worker with a low success rate,
+            // but not for reserved disk.
             } else if disk_availability.rejection().is_some()
                 && success_rate < self.config.min_success_rate
             {
@@ -2534,10 +2498,13 @@ impl WorkerSelector {
                 (
                     WorkerSelectionDiagnosticDecision::Deny,
                     format!(
-                        "success_rate {:.2} < min {:.2}, so no build waits for its reserved disk",
-                        success_rate, self.config.min_success_rate
+                        "success_rate {success_rate:.2} < min {:.2}",
+                        self.config.min_success_rate
                     ),
                 )
+            // Reserved disk and busy slots pass with time, so they come after
+            // every gate at which selection refuses for good. The caller must
+            // not be told to wait instead.
             } else if let Some(failure) = disk_availability.rejection() {
                 let (reason_code, wait) = match disk_availability {
                     DiskHeadroomAvailability::AwaitingProbe(_) => (
@@ -2564,33 +2531,21 @@ impl WorkerSelector {
                     ),
                 )
             } else {
-                if let Some(ref convergence_svc) = self.repo_convergence {
-                    let evidence = convergence_svc
-                        .evaluate_for_selection(&worker_id, self.convergence_scope.as_ref())
-                        .await;
+                if let Some(ref evidence) = convergence {
                     match evidence.state {
-                        crate::repo_convergence::ConvergenceDriftState::Ready => {}
-                        crate::repo_convergence::ConvergenceDriftState::Drifting => {
+                        ConvergenceDriftState::Drifting => {
                             push_reason_code(&mut reason_codes, "convergence.drifting");
                             if evidence.closure_scoped {
-                                let detail = if evidence.missing_repos.is_empty() {
-                                    format!("repo convergence drifting ({})", evidence.reason_code)
-                                } else {
-                                    format!(
-                                        "repo convergence drifting ({}; missing: {})",
-                                        evidence.reason_code,
-                                        evidence.missing_repos.join(", ")
-                                    )
-                                };
-                                soft_reason = Some(detail);
+                                soft_reason = Some(describe_convergence("drifting", evidence));
                             }
                         }
-                        crate::repo_convergence::ConvergenceDriftState::Stale => {
+                        ConvergenceDriftState::Stale => {
                             push_reason_code(&mut reason_codes, "convergence.stale");
                         }
-                        // Refused above.
-                        crate::repo_convergence::ConvergenceDriftState::Converging
-                        | crate::repo_convergence::ConvergenceDriftState::Failed => {}
+                        // `convergence_refusal` denied the last two above.
+                        ConvergenceDriftState::Ready
+                        | ConvergenceDriftState::Converging
+                        | ConvergenceDriftState::Failed => {}
                     }
                 }
 
@@ -2765,6 +2720,23 @@ impl WorkerSelector {
             full_queue_limit: None,
             workers: diagnostics,
         }
+    }
+
+    /// Health state of a worker that reliability excludes, for diagnostics.
+    ///
+    /// Selection has normally assessed the worker just before. Reusing that
+    /// assessment keeps the report from consuming a recovery tick.
+    async fn quarantine_state(
+        &self,
+        worker: &WorkerState,
+        worker_id: &WorkerId,
+    ) -> Option<crate::reliability::WorkerHealthState> {
+        let aggregator = self.reliability.as_ref()?;
+        let assessment = match aggregator.get_assessment(worker_id.as_str()).await {
+            Some(assessment) => assessment,
+            None => aggregator.evaluate(worker, worker_id.as_str()).await,
+        };
+        assessment.hard_exclude.then_some(assessment.health_state)
     }
 
     /// Get eligible workers filtered by health, circuits, slots, and runtime.
@@ -5147,6 +5119,34 @@ pub(crate) fn push_reason_code(reason_codes: &mut Vec<String>, reason_code: &'st
     if !reason_codes.iter().any(|existing| existing.eq(reason_code)) {
         reason_codes.push(reason_code.to_string());
     }
+}
+
+/// Reason code and text when repo convergence excludes a worker, as in
+/// `get_eligible_workers`. The other states never exclude one.
+fn convergence_refusal(evidence: &SelectionConvergenceEvidence) -> Option<(&'static str, String)> {
+    match evidence.state {
+        ConvergenceDriftState::Converging => Some((
+            "convergence.in_progress",
+            "repo convergence is in progress".to_string(),
+        )),
+        ConvergenceDriftState::Failed => Some((
+            "convergence.failed",
+            describe_convergence("failed", evidence),
+        )),
+        ConvergenceDriftState::Ready
+        | ConvergenceDriftState::Drifting
+        | ConvergenceDriftState::Stale => None,
+    }
+}
+
+fn describe_convergence(state: &str, evidence: &SelectionConvergenceEvidence) -> String {
+    let mut text = format!("repo convergence {state} ({}", evidence.reason_code);
+    if !evidence.missing_repos.is_empty() {
+        text.push_str("; missing: ");
+        text.push_str(&evidence.missing_repos.join(", "));
+    }
+    text.push(')');
+    text
 }
 
 /// An explicit worker request is an allow-set, not a preference: a worker
@@ -10812,8 +10812,9 @@ printf 'cargo 1.99.0\n'
                 "critical",
                 "topology",
                 "converging",
+                "convergence failed",
                 "quarantined",
-                "unreliable",
+                "low success rate",
             ] {
                 let case = format!("full={full}, blocker={blocker}");
                 let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
@@ -10859,14 +10860,31 @@ printf 'cargo 1.99.0\n'
                         capabilities.projects_root_ok = Some(false);
                         worker.set_capabilities(capabilities).await;
                     }
-                    "converging" => {
+                    "converging" | "convergence failed" => {
                         let convergence =
                             Arc::new(crate::repo_convergence::RepoConvergenceService::new(
                                 crate::events::EventBus::new(64),
                             ));
-                        convergence
-                            .mark_converging(&WorkerId::new("free-small"))
-                            .await;
+                        let id = WorkerId::new("free-small");
+                        if blocker == "converging" {
+                            convergence.mark_converging(&id).await;
+                        } else {
+                            convergence
+                                .update_required_repos(&id, vec!["repo".into()], vec![])
+                                .await;
+                            for _ in 0..3 {
+                                let _ = convergence
+                                    .record_convergence_attempt(
+                                        &id,
+                                        0,
+                                        1,
+                                        0,
+                                        10_000,
+                                        Some("fixture failure".into()),
+                                    )
+                                    .await;
+                            }
+                        }
                         selector.set_repo_convergence(convergence);
                     }
                     "quarantined" => {
@@ -10880,10 +10898,7 @@ printf 'cargo 1.99.0\n'
                         );
                         selector.set_reliability(Arc::new(reliability));
                     }
-                    "unreliable" => {
-                        selector.config.min_success_rate = 0.8;
-                        worker.record_failure(None).await;
-                    }
+                    "low success rate" => worker.record_failure(None).await,
                     _ => {}
                 }
 
@@ -10891,9 +10906,9 @@ printf 'cargo 1.99.0\n'
                     .select_with_exclusions(&pool, &request, &HashSet::new())
                     .await;
                 assert!(result.worker.is_none(), "{case}");
-                // The slots of an unreliable worker are waited for, its disk
-                // is not.
-                let waits = blocker == "none" || (blocker, full) == ("unreliable", "slots");
+                // A low success rate does not keep a build from waiting for a
+                // slot, so there the slots are the right thing to name.
+                let waits = matches!((blocker, full), ("none", _) | ("low success rate", "slots"));
                 assert_eq!(
                     result.reason == SelectionReason::AllWorkersBusy,
                     waits,
@@ -10910,8 +10925,9 @@ printf 'cargo 1.99.0\n'
                     ("critical", _) => "pressure.critical",
                     ("topology", _) => "topology.preflight_failed",
                     ("converging", _) => "convergence.in_progress",
+                    ("convergence failed", _) => "convergence.failed",
                     ("quarantined", _) => "reliability.quarantined",
-                    ("unreliable", "disk") => "health.below_min_success_rate",
+                    ("low success rate", "disk") => "health.below_min_success_rate",
                     (_, "disk") => "disk_headroom_reserved",
                     _ => "slots.insufficient",
                 };

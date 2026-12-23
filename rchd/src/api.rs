@@ -3856,9 +3856,7 @@ async fn handle_select_worker_request_inner(
             // this request. Steer off it only when selection actually picks it,
             // so a request the worker would refuse anyway keeps its own reason.
             let held_worker = ctx.history.queue_hold_against(waiter);
-            // The hold can begin or move while this request selects, so record
-            // each worker it was turned away from.
-            let mut steered_off: Vec<String> = Vec::new();
+            let mut steered_off_holds = std::collections::HashSet::<String>::new();
 
             loop {
                 // Start anew for every retry and waiter promotion. Only the
@@ -3892,9 +3890,7 @@ async fn handle_select_worker_request_inner(
                 let Some(worker) = result.worker else {
                     if let Some(diagnostics) = selection_diagnostics.as_mut() {
                         describe_project_exclusions(diagnostics, &project_holds);
-                        for held in &steered_off {
-                            describe_held_worker(diagnostics, held);
-                        }
+                        describe_held_workers(diagnostics, &steered_off_holds);
                     }
                     if local_wrapper_id
                         .as_deref()
@@ -3906,7 +3902,7 @@ async fn handle_select_worker_request_inner(
                     return Ok(SelectionResponse {
                         worker: None,
                         // The held worker would have taken it: busy, so it can queue.
-                        reason: if !steered_off.is_empty()
+                        reason: if !steered_off_holds.is_empty()
                             && selection_reason != SelectionReason::SourceTopologyIncompatible
                         {
                             SelectionReason::AllWorkersBusy
@@ -3933,7 +3929,7 @@ async fn handle_select_worker_request_inner(
                     && ctx.history.queue_hold_against(waiter).as_deref()
                         == Some(selected_worker_id.as_str())
                 {
-                    steered_off.push(selected_worker_id.as_str().to_string());
+                    steered_off_holds.insert(selected_worker_id.as_str().to_string());
                     excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
                     continue;
                 }
@@ -4098,7 +4094,7 @@ async fn handle_select_worker_request_inner(
                                 excluded_worker_ids.extend(project_holds.keys().cloned());
                             } else {
                                 if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
-                                    steered_off.push(id.as_str().to_string());
+                                    steered_off_holds.insert(id.as_str().to_string());
                                 } else {
                                     // Another build of this project may have taken the
                                     // lane since this request read the holds. Read them
@@ -6287,29 +6283,27 @@ pub(crate) fn describe_project_exclusions(
     }
 }
 
-/// Selection was told to leave this worker out because an older waiting build
-/// holds it. The row must not blame a build of the same project (bd-zlyrt).
-pub(crate) fn describe_held_worker(
+/// Name the queue hold on workers this request was steered off (bd-zlyrt).
+///
+/// The selector sees only an excluded worker and calls that a build of the
+/// same project. A held worker is kept for an older waiting build of any
+/// project, so for this request it is a wait for capacity. A worker with a
+/// project exclusion of its own keeps that cause.
+pub(crate) fn describe_held_workers(
     diagnostics: &mut rch_common::SelectionDiagnostics,
-    worker_id: &str,
+    held: &std::collections::HashSet<String>,
 ) {
-    let Some(worker) = diagnostics.workers.iter_mut().find(|worker| {
-        worker.worker_id.as_str() == worker_id
-            && worker
-                .reason_codes
-                .iter()
-                .any(|code| code == "active_project_exclusion")
-    }) else {
-        return;
-    };
-    worker
-        .reason_codes
-        .retain(|code| code != "active_project_exclusion");
-    crate::selection::push_reason_code(&mut worker.reason_codes, "queue.held_for_older_build");
-    worker.active_project_excluded = false;
-    worker.final_reason = "kept free for an older build that is waiting for it".into();
-    diagnostics.active_project_exclusion_count =
-        diagnostics.active_project_exclusion_count.saturating_sub(1);
+    for worker in &mut diagnostics.workers {
+        if held.contains(worker.worker_id.as_str())
+            && worker.reason_codes == ["active_project_exclusion"]
+        {
+            worker.reason_codes = vec![rch_common::placement::HELD_FOR_OLDER_BUILD.to_string()];
+            worker.final_reason = "this worker is held for an older waiting build".to_string();
+            worker.active_project_excluded = false;
+            diagnostics.active_project_exclusion_count =
+                diagnostics.active_project_exclusion_count.saturating_sub(1);
+        }
+    }
 }
 
 pub(crate) fn lease_owns_unretired_source(lease: &DurableJobLease) -> bool {
@@ -16943,26 +16937,28 @@ mod tests {
         assert!(blocked.worker.is_none());
         assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
         assert!(ctx.history.active_builds().is_empty());
-        // The answer names the hold, not a build of its own project (bd-zlyrt).
+        // bd-zlyrt: it is told about the hold, not about a build of its own
+        // project, and a build pinned to this worker hears that it may wait.
         let diagnostics = blocked.diagnostics.unwrap();
         assert_eq!(diagnostics.active_project_exclusion_count, 0);
-        let row = &diagnostics.workers[0];
-        assert_eq!(row.reason_codes, ["queue.held_for_older_build"]);
-        assert!(!row.active_project_excluded);
-        let mut pinned = request(2003);
-        pinned.preferred_workers = vec![WorkerId::new("held")];
-        let blocked = handle_select_worker(&ctx, pinned, false, None)
-            .await
-            .unwrap();
-        assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
-        let outcome = rch_common::placement::evaluate_requested_worker(
-            &rch_common::placement::RequestedWorkerFacts::from_diagnostic(
-                "held",
-                &blocked.diagnostics.unwrap().workers[0],
-            ),
+        let held = &diagnostics.workers[0];
+        assert_eq!(
+            held.reason_codes,
+            [rch_common::placement::HELD_FOR_OLDER_BUILD]
         );
-        assert_eq!(outcome.retryable, Some(true));
-        assert!(outcome.next_action.unwrap().contains("RCH_QUEUE_WHEN_BUSY"));
+        assert!(!held.active_project_excluded);
+        assert!(
+            held.final_reason.contains("older waiting build"),
+            "{held:?}"
+        );
+        let pinned = rch_common::placement::evaluate_requested_worker(
+            &rch_common::placement::RequestedWorkerFacts::from_diagnostic("held", held),
+        );
+        assert_eq!(
+            pinned.status,
+            rch_common::placement::RequestedWorkerStatus::NoFreeSlots
+        );
+        assert_eq!(pinned.retryable, Some(true));
 
         // Once the waiter leaves the queue, the worker is selectable again.
         ctx.history.release_queue_hold(queued.id);
