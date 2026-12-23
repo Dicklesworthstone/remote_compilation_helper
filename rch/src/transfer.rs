@@ -1947,14 +1947,38 @@ fi
 /// The worker implements the barrier before starting its async runtime. An
 /// unavailable worker command or failed barrier retains unsettled ownership.
 pub(crate) fn file_fsync_command(paths: &[&str]) -> String {
+    fsync_command(paths, "")
+}
+
+/// Make these directories and their names durable, unless the record that the
+/// worker keeps in `record_directory` says that they already are (bd-uhk9u).
+/// An older worker does not know `confirm`. Then, and after any refusal, the
+/// plain flush decides and reports. It must not follow a flush that failed:
+/// the kernel reports such an error once, and the next flush can succeed.
+pub(crate) fn directory_fsync_command(record_directory: &str, paths: &[&str]) -> String {
+    fsync_command(
+        paths,
+        &format!(
+            "__rch_sync_reply=$(\"$RCH_WKR\" file-sync confirm {} \"$@\" 2>/dev/null) || :; \
+             if [ \"$__rch_sync_reply\" = 'rch-wkr file-sync confirmed v1' ]; then exit 0; fi; \
+             if [ \"$__rch_sync_reply\" = 'rch-wkr file-sync flush failed v1' ]; then \
+             printf '%s\\n' 'RCH_FILE_SYNC_UNCONFIRMED a directory flush failed on this worker' >&2; exit 74; fi; ",
+            escape(Cow::Borrowed(record_directory))
+        ),
+    )
+}
+
+fn fsync_command(paths: &[&str], shortcut: &str) -> String {
     format!(
         "( {locate}\
+         set -- {paths}; \
          if ! rch_wkr_locate; then \
          printf '%s\\n' 'RCH_FILE_SYNC_UNCONFIRMED rch-wkr is not installed on this worker' >&2; exit 74; fi; \
+         {shortcut}\
          if ! __rch_sync_probe=$(\"$RCH_WKR\" file-sync probe 2>/dev/null) \
          || [ \"$__rch_sync_probe\" != 'rch-wkr file-sync v1' ]; then \
          printf '%s\\n' 'RCH_FILE_SYNC_UNCONFIRMED deploy the matching rch-wkr with file-sync support' >&2; exit 74; fi; \
-         exec \"$RCH_WKR\" file-sync sync {paths} )",
+         exec \"$RCH_WKR\" file-sync sync \"$@\" )",
         locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
         paths = paths
             .iter()
@@ -13131,16 +13155,42 @@ mod tests {
                 std::fs::write(&binary, script).unwrap();
                 std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
+            for command in [
+                file_fsync_command(&[]),
+                directory_fsync_command("/unused", &["/."]),
+            ] {
+                let output = std::process::Command::new("sh")
+                    .args(["-c", &command])
+                    .env("RCH_WKR_BIN", &binary)
+                    .output()
+                    .unwrap();
+                assert_eq!(output.status.code(), Some(74), "{case}: {output:?}");
+                assert!(output.stdout.is_empty(), "{case}: {output:?}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("RCH_FILE_SYNC_UNCONFIRMED"),
+                    "{case}: {output:?}"
+                );
+            }
+        }
+
+        // The real worker cannot flush this directory. It says so, and the
+        // plain flush does not get a second try.
+        #[cfg(target_os = "linux")]
+        {
+            let record_directory = directory.path().to_str().unwrap();
             let output = std::process::Command::new("sh")
-                .args(["-c", &file_fsync_command(&[])])
-                .env("RCH_WKR_BIN", binary)
+                .args([
+                    "-c",
+                    &directory_fsync_command(record_directory, &["/proc/."]),
+                ])
+                .env("RCH_WKR_BIN", native_control_worker_for_test())
                 .output()
                 .unwrap();
-            assert_eq!(output.status.code(), Some(74), "{case}: {output:?}");
-            assert!(output.stdout.is_empty(), "{case}: {output:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("RCH_FILE_SYNC_UNCONFIRMED"),
-                "{case}: {output:?}"
+            assert_eq!(output.status.code(), Some(74), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                "RCH_FILE_SYNC_UNCONFIRMED a directory flush failed on this worker\n"
             );
         }
     }

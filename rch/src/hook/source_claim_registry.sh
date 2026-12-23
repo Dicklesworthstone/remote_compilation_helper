@@ -156,22 +156,38 @@ confirm_cancellation_fence() {
 # namespace necessarily durable after a lost acknowledgement. Revalidate and
 # re-establish the barriers on both creation and the already-present fast path,
 # publishing exactly one readiness marker only after all checks succeed.
+# Only the worker's record of a finished confirmation of these very directories
+# replaces the barriers: every build runs this under the worker-wide lock.
 confirm_topology() {
-    sh -c "$1" >/dev/null 2>&1 || refuse 'topology validation failed after initialization'
+    topology_check=$1
+    sh -c "$topology_check" >/dev/null 2>&1 || refuse 'topology validation failed after initialization'
+    set --
     while IFS= read -r topology_root; do
         [ -d "$topology_root" ] || refuse 'topology root is not a directory'
-        # The validated alias can itself be a symlink. Flush its resolved
-        # directory and its containing directory, then revalidate topology.
-        # The latter persists the alias entry; no-follow record opens remain
-        # mandatory everywhere else in the registry.
-        topology_resolved=$(rch_realpath_m "$topology_root") || refuse 'cannot resolve topology root'
-        topology_parent=$(rch_realpath_m "$(dirname -- "$topology_root")") || refuse 'cannot resolve topology parent'
-        sync -d -- "$topology_resolved" && sync -d -- "$topology_parent" \
-            || refuse 'cannot confirm durable topology'
+        set -- "$@" "$topology_root/."
     done <<RCH_TOPOLOGY_ROOTS
 $requested
 RCH_TOPOLOGY_ROOTS
-    sh -c "$1" >/dev/null 2>&1 || refuse 'topology changed during confirmation'
+    topology_reply=
+    if rch_wkr_locate; then
+        topology_reply=$("$RCH_WKR" file-sync confirm "$registry" "$@" 2>/dev/null) || :
+    fi
+    # The kernel reports a failed flush once, and the next one can succeed.
+    [ "$topology_reply" != 'rch-wkr file-sync flush failed v1' ] || refuse 'cannot confirm durable topology'
+    if [ "$topology_reply" != 'rch-wkr file-sync confirmed v1' ]; then
+        for topology_root; do
+            # The validated alias can itself be a symlink. Flush its resolved
+            # directory and its containing directory, then revalidate topology.
+            # The latter persists the alias entry; no-follow record opens remain
+            # mandatory everywhere else in the registry.
+            topology_root=${topology_root%/.}
+            topology_resolved=$(rch_realpath_m "$topology_root") || refuse 'cannot resolve topology root'
+            topology_parent=$(rch_realpath_m "$(dirname -- "$topology_root")") || refuse 'cannot resolve topology parent'
+            sync -d -- "$topology_resolved" && sync -d -- "$topology_parent" \
+                || refuse 'cannot confirm durable topology'
+        done
+    fi
+    sh -c "$topology_check" >/dev/null 2>&1 || refuse 'topology changed during confirmation'
     printf 'RCH_TOPOLOGY_OK\n'
 }
 
