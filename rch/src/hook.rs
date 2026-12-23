@@ -2342,6 +2342,17 @@ impl RetryableRemoteFault {
                 .is_some_and(|refusal| refusal.allow_queue_on_busy)
     }
 
+    /// Nothing of the build ran on the worker, so it is still waiting for its
+    /// turn.
+    fn refused_before_start(&self) -> bool {
+        self.disk_refusal.is_some()
+            || self.placement_refusal.is_some()
+            || matches!(
+                self.on_exhaust,
+                RemoteFaultExhaustAction::RefuseSourceTopology { .. }
+            )
+    }
+
     /// The worker measured that it had no room for the build. It is busy like
     /// any other full worker, so the build may queue for it again. A worker too
     /// slow to measure may be broken, and is left alone.
@@ -2365,6 +2376,8 @@ struct RemoteRetryBudget {
     source_content_receipt: bool,
     /// Tried workers whose latest refusal was a lack of CPU slots or disk.
     full_workers: Vec<WorkerId>,
+    /// Since when the build has been waiting for a worker that runs it.
+    waiting_since: Instant,
     restart: RetryRestartWait,
 }
 
@@ -2514,10 +2527,19 @@ async fn try_retry_on_bigger_worker(
     if fault.worker_was_full() {
         budget.full_workers.push(fault.failed_worker.clone());
     }
+    // A build that a worker refused keeps its age in the queue, or it would
+    // queue behind everything that came after it and lose its hold (bd-4irrn).
+    // A build that ran has had its turn.
+    let waiting_since = if fault.refused_before_start() {
+        Some(budget.waiting_since)
+    } else {
+        budget.waiting_since = Instant::now();
+        None
+    };
     let restart = &budget.restart;
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
-        let mut first_asked = None;
+        let mut first_asked = waiting_since;
         select_for_retry(
             durable_lease,
             released_build,
@@ -6846,6 +6868,7 @@ pub async fn run_exec(
         spare_placements,
         source_content_receipt,
         full_workers: Vec::new(),
+        waiting_since: admission_start,
         restart: RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
@@ -6977,6 +7000,9 @@ pub async fn run_exec(
                 .unwrap_or_else(|| response.reason.to_string());
             if let Some(blockers) = blockers {
                 reason = format!("{reason}; {blockers}");
+            }
+            if let Some(advice) = daemon_ipc::longer_wait_advice(&response.reason, job) {
+                reason = format!("{reason}; {advice}");
             }
             // Issue #63(c): an explicit --job admission with no admissible
             // worker refuses instead of silently compiling locally on the
@@ -7469,7 +7495,6 @@ pub async fn run_exec(
             };
             let released_build = release_acknowledged.then_some(remote_build_id);
             let ask = async |workers: &[WorkerId], wait: bool| {
-                let mut first_asked = None;
                 select_for_retry(
                     &durable_lease,
                     released_build,
@@ -7492,7 +7517,8 @@ pub async fn run_exec(
                             daemon_ipc::WorkerWait {
                                 wait,
                                 remote_only,
-                                waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                                // The build has not started (bd-4irrn).
+                                waited: retry_budget.waiting_since.elapsed(),
                             },
                             workers,
                             classification.kind == Some(CompilationKind::Job),

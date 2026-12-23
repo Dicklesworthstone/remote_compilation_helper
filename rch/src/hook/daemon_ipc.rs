@@ -519,8 +519,9 @@ pub(crate) struct WorkerWait {
     /// not know the key ignore it.
     pub(crate) remote_only: bool,
     /// How long this build had been waiting before this request, if a daemon
-    /// restart sent it back. rchd queues it at that age instead of behind
-    /// everything that came later (bd-qk7wt). Older daemons ignore the key.
+    /// restart or a worker's refusal sent it back. rchd queues it at that age
+    /// instead of behind everything that came later (bd-qk7wt, bd-4irrn). Older
+    /// daemons ignore the key.
     pub(crate) waited: Duration,
 }
 
@@ -1854,6 +1855,41 @@ fn daemon_response_timeout(wait_for_worker: bool, job_mode: bool) -> DaemonRespo
         job_mode,
         global_override.as_deref(),
         wait_override.as_deref(),
+    )
+}
+
+/// How a build whose queue wait ran out keeps its place next time (bd-3v3k1).
+/// Only for a build that waited for the default time: a job waits for hours
+/// anyway, and a general response timeout would override the variable.
+pub(super) fn longer_wait_advice_for(
+    reason: &SelectionReason,
+    job_mode: bool,
+    global_override: Option<&str>,
+    wait_override: Option<&str>,
+) -> Option<&'static str> {
+    let timed_out =
+        matches!(reason, SelectionReason::SelectionError(tag) if tag == "queue_timeout");
+    let chosen = [global_override, wait_override]
+        .into_iter()
+        .flatten()
+        .any(|value| parse_timeout_secs(value).is_some());
+    (timed_out && !job_mode && !chosen).then_some(
+        "asking again starts at the back of the queue, but with \
+         RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS=3600 a build keeps its place for an hour \
+         (allow the command that much time)",
+    )
+}
+
+pub(super) fn longer_wait_advice(reason: &SelectionReason, job_mode: bool) -> Option<&'static str> {
+    longer_wait_advice_for(
+        reason,
+        job_mode,
+        std::env::var("RCH_DAEMON_RESPONSE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+        std::env::var("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
     )
 }
 

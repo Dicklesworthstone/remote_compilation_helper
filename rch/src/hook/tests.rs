@@ -21,7 +21,7 @@ use super::command_parsing::{
 };
 use super::daemon_ipc::{
     DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS, DEFAULT_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS,
-    DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS, daemon_response_timeout_for,
+    DEFAULT_JOB_WAIT_RESPONSE_TIMEOUT_SECS, daemon_response_timeout_for, longer_wait_advice_for,
     queue_when_busy_enabled_from, urlencoding_encode,
 };
 use super::dependency_closure::{
@@ -7300,6 +7300,7 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
         spare_placements: 0,
         source_content_receipt: false,
         full_workers: Vec::new(),
+        waiting_since: Instant::now(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     let fault = retry_budget_test_fault("previous-worker", false);
@@ -7371,6 +7372,7 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
         spare_placements: 0,
         source_content_receipt: false,
         full_workers: Vec::new(),
+        waiting_since: Instant::now(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     for (topology, expected) in [
@@ -7445,6 +7447,7 @@ fn a_build_no_worker_started_outlives_its_attempts() {
         spare_placements: 2,
         source_content_receipt: false,
         full_workers: Vec::new(),
+        waiting_since: Instant::now(),
         restart: RetryRestartWait::new(Duration::from_secs(60), true),
     };
     let ran = retry_budget_test_fault("worker", false);
@@ -7510,7 +7513,8 @@ async fn serve_retry_script(
             request.starts_with(start) && request.contains(rest),
             "{expected}: {request}"
         );
-        // Only a build that a restart sent back claims an age (bd-qk7wt).
+        // These builds ran before, so only a restart that sends them back gives
+        // them an age (bd-qk7wt).
         assert_eq!(
             request.contains(QUEUE_AGE),
             rest == QUEUE_AGE,
@@ -7563,6 +7567,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
     .unwrap();
     let toolchain = ToolchainInfo::new("nightly", Some("2026-10-07".into()), "restart fixture");
     let long = Duration::from_secs(60);
+    let earlier = Duration::from_secs(600);
     // The bound of the wait, whether the caller lets builds queue, the answers,
     // and the admitted build or the workers that remain for a later try. The
     // fault, a lost worker, does not let a retry queue by itself.
@@ -7693,6 +7698,8 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
             spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            // The build ran on the lost worker. Time before that is no age.
+            waiting_since: Instant::now().checked_sub(earlier).unwrap(),
             restart: RetryRestartWait::new(bound, queue),
         };
         let fault = retry_budget_test_fault("previous-worker", false);
@@ -7728,6 +7735,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
         // A connection waits here even if the client has given up on it.
         let extra = timeout(Duration::from_millis(100), listener.accept()).await;
         assert!(extra.is_err(), "{scenario}: request beyond the script");
+        assert!(budget.waiting_since.elapsed() < earlier, "{scenario}");
         match (outcome.unwrap(), expected) {
             (RetryWorkerSelection::Selected { response, .. }, Ok(build)) => {
                 assert_eq!(response.build_id, build, "{scenario}");
@@ -7990,6 +7998,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
             spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            waiting_since: Instant::now(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let mut tried = vec![WorkerId::new("previous-worker")];
@@ -8097,6 +8106,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
             spare_placements: 0,
             source_content_receipt: receipt,
             full_workers: Vec::new(),
+            waiting_since: Instant::now(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let fault = retry_budget_test_fault("previous-worker", topology_refusal);
@@ -11904,6 +11914,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            waiting_since: Instant::now(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
@@ -12052,6 +12063,9 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
 /// bd-skhca: with no other worker left to ask or wait for, a worker that
 /// measured a shortage of CPU slots or disk is waited for itself. One that could
 /// not measure, or whose source was refused, is not.
+///
+/// bd-4irrn: a build that waits after a refusal has not run yet, so it queues
+/// with the time since it first asked.
 #[cfg(unix)]
 #[tokio::test]
 async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
@@ -12504,6 +12518,14 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
                             .join(",")
                     };
                     let wait = if values("wait=") == "1" { " wait" } else { "" };
+                    // Behind younger builds, it would lose its hold on a worker.
+                    // The upper bound only excludes nonsense.
+                    let age = values("queue_waited_secs=").parse::<u64>().ok();
+                    assert_eq!(
+                        age.is_some_and(|age| (100..700).contains(&age)),
+                        !wait.is_empty(),
+                        "{name}: {request}"
+                    );
                     format!("{} cores={}{wait}", values("worker="), values("cores="))
                 };
                 assert_eq!(asked, *expected, "{name}: {request}");
@@ -12553,6 +12575,9 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             spare_placements: case.spare_placements,
             source_content_receipt: false,
             full_workers: case.full.iter().copied().map(WorkerId::new).collect(),
+            waiting_since: Instant::now()
+                .checked_sub(Duration::from_secs(100))
+                .unwrap(),
             restart: RetryRestartWait::new(Duration::from_secs(60), case.queue_when_busy),
         };
         let mut tried = budget.full_workers.clone();
@@ -12669,6 +12694,7 @@ fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence
         spare_placements: 0,
         source_content_receipt: true,
         full_workers: Vec::new(),
+        waiting_since: Instant::now(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     assert_eq!(budget.next_attempt(&fault), None);
@@ -19896,6 +19922,44 @@ fn test_daemon_response_timeout_defaults_and_overrides() {
         daemon_response_timeout_for(false, true, None, None).budget,
         Duration::from_secs(DEFAULT_DAEMON_RESPONSE_TIMEOUT_SECS)
     );
+}
+
+/// A build refused after the default wait asked again from the back of the
+/// queue, up to six times in a row (bd-3v3k1).
+#[test]
+fn only_a_build_that_waited_for_the_default_time_is_told_how_to_wait_longer() {
+    let _guard = test_guard!();
+    let timeout = SelectionReason::SelectionError("queue_timeout".to_owned());
+    let advice = |job, global, wait| longer_wait_advice_for(&timeout, job, global, wait);
+
+    let told = advice(false, None, None).expect("a default wait gets the advice");
+    // The advice must work: a request made that way joins the long queue.
+    let setting = told
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS="))
+        .expect("the advice names the variable with a value");
+    let mut query = String::new();
+    daemon_response_timeout_for(true, false, None, Some(setting)).append_queue_parameters(
+        &mut query,
+        "cargo test",
+        false,
+    );
+    assert_eq!(
+        query,
+        "&wait=1&wait_timeout_secs=3599&queue_wait_class=batch"
+    );
+
+    // An invalid value counts as none, here as for the wait itself.
+    assert_eq!(advice(false, Some("soon"), Some("0")), Some(told));
+    assert_eq!(advice(false, None, Some("900")), None);
+    assert_eq!(advice(false, Some("900"), None), None);
+    assert_eq!(advice(true, None, None), None);
+    for other in [
+        SelectionReason::AllWorkersBusy,
+        SelectionReason::SelectionError("restart_admission_barrier_active".to_owned()),
+    ] {
+        assert_eq!(longer_wait_advice_for(&other, false, None, None), None);
+    }
 }
 
 #[test]
