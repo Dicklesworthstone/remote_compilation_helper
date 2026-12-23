@@ -15,7 +15,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { build } from "esbuild";
 import { decode as decodeToon } from "@toon-format/toon";
-import { dispatcherFromProbe, mergeWorkers, projectDispatchers, sectionsFromApi } from "../tools/snapshot.mjs";
+import {
+  computeTotals, dispatcherFromProbe, historyPoint, mergeWorkers, projectDispatchers, sectionsFromApi,
+} from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
 import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
@@ -1290,6 +1292,55 @@ chk(
   chk("worker detail preserves mount fields in a flat TOON table",
     toon.includes("worker_detail[1]{") && isDeepStrictEqual(full.worker_detail[0], detail) &&
     isDeepStrictEqual(decodeToon(toon).worker_detail[0], detail));
+  // Both dispatchers name the same refusal. One knows the build disk,
+  // the other saw a fuller /tmp in its independent capability probe.
+  const tmpFree = 0.125;
+  const modern = { id: "west", workers: [row] };
+  const legacy = { id: "east", workers: [w({
+    pressure: {
+      ...pressure, disk_source: "tightest", disk_free_gb: 0.1, disk_total_gb: 2,
+      tightest_disk_free_gb: 0.1, tightest_disk_total_gb: 2,
+      mounts_v1: { trigger: pressure.mounts_v1.trigger, tightest: pressure.mounts_v1.trigger },
+    },
+    caps: {
+      ...w().caps, tmp_disk_free_gb: tmpFree, tmp_disk_total_gb: 2,
+      tmp_disk_mount: pressure.mounts_v1.trigger,
+    },
+  })] };
+  for (const pair of [[legacy, modern], [modern, legacy]]) {
+    const workers = mergeWorkers(pair);
+    const totals = computeTotals(workers, pair);
+    const history = [historyPoint(snap.generated_at, totals)];
+    const merged = { ...snap, workers, totals, history };
+    const [ui] = derive.classifyAll(merged, SNAP_MS);
+    const order = `with ${pair[0].id} first`;
+    chk(`browser keeps the build disk and trigger ${order}`,
+      ui?.healthReason === reason && ui.diskUsedPct === 50 &&
+      isDeepStrictEqual(ui.pressure.mounts_v1, pressure.mounts_v1) && historyDiskFree(history[0], merged) === 50);
+    chk(`browser keeps the independent /tmp probe ${order}`,
+      ui?.caps.tmp_disk_free_gb === tmpFree && ui.caps.tmp_disk_total_gb === 2 &&
+      isDeepStrictEqual(ui.caps.tmp_disk_mount, pressure.mounts_v1.trigger));
+    const view = buildLlmView(merged, { view: "full", now: SNAP_MS });
+    for (const format of ["json", "toon"]) {
+      let result;
+      try {
+        const encoded = encodeView(view, format);
+        result = format === "json" ? JSON.parse(encoded) : decodeToon(encoded);
+      } catch (error) {
+        chk(`decode merged disk readings in ${format} ${order}`, false, String(error));
+        continue;
+      }
+      const disk = result.worker_detail?.[0];
+      const worker = result.workers?.[0];
+      chk(`${format} keeps build capacity and history ${order}`,
+        result.summary?.disk_free_gb === 50 && result.summary.disk_reporting_workers === 1 &&
+        worker?.disk_source === "build" && worker.disk_free_gb === 50 &&
+        disk?.build_disk_mount === "/scratch" && result.history?.[0]?.disk_free_gb === 50);
+      chk(`${format} keeps the pressure trigger and independent /tmp probe ${order}`,
+        disk?.pressure_trigger_mount === "/tmp" && disk.tmp_disk_mount === "/tmp" &&
+        disk.tmp_disk_fs_type === "tmpfs" && disk.tmp_disk_total_gb === 2 && worker?.tmp_disk_free_gb === tmpFree);
+    }
+  }
   for (const [patch, expected] of [
     [{ reason: null }, "critical pressure on /tmp (tmpfs)"],
     [{ reason: null, mounts_v1: { build: pressure.mounts_v1.build } }, "critical pressure"],

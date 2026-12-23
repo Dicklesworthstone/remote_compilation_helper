@@ -587,6 +587,17 @@ while `/scratch` still has 50 GiB for builds and `/data` has the lowest free
 percentage. The separate `/tmp` capability probe may have run at a different
 time. Older workers can omit mount names.
 
+When dispatchers disagree about a worker, the dashboard keeps one complete
+pressure report. It picks the more severe state, then the younger reading.
+At the same age it prefers a report that isn't marked stale, then one that
+names the trigger. If those tie, a valid build-volume reading takes priority
+over the tightest filesystem reported by an older worker.
+
+The dashboard compares separate `/tmp` capability probes independently.
+For both capacity and `/tmp`, it prefers a valid free and total pair over
+partial data. Among comparable readings it shows the higher usage percentage,
+then the smaller amount of free space. Each mount label stays with its probe.
+
 In JSON and TOON, `disk_source` identifies the capacity reading as `build`
 or `tightest` when known. The `full` and `diagnose` views expose
 `pressure_trigger_mount`, `build_disk_mount`, `tightest_disk_mount` and
