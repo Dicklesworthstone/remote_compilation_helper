@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { fmtAge, fmtGb } from "../derive";
+import { fmtAge, fmtGiB } from "../derive";
 import { mountLabel } from "../problems";
 import type { WorkerView } from "../types";
 import { useDialog } from "./useDialog";
@@ -123,17 +123,17 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
           {trigger && <Row k="Pressure trigger" v={trigger} />}
           <Row k="Disk scope" v={p.disk_source === "build" ? "build filesystem" : p.disk_source === "tightest" ? "lowest free ratio" : "not reported"} />
           {capacity && <Row k="Capacity mount" v={capacity} />}
-          <Row k="Disk free" v={fmtGb(p.disk_free_gb, 1)} />
-          <Row k="Disk total" v={fmtGb(p.disk_total_gb, 1)} />
+          <Row k="Disk free" v={fmtGiB(p.disk_free_gb, 1)} />
+          <Row k="Disk total" v={fmtGiB(p.disk_total_gb, 1)} />
           <Row k="Disk used" v={w.diskUsedPct != null ? `${w.diskUsedPct.toFixed(1)}%` : "—"} />
           {p.disk_source !== "build" && build && <Row k="Build mount" v={build} />}
           {p.disk_source !== "tightest" && tightest && <Row k="Lowest free % on" v={tightest} />}
           {p.disk_source === "build" && (p.tightest_disk_free_gb != null || p.tightest_disk_total_gb != null) && (
-            <Row k="Tightest free / total" v={`${fmtGb(p.tightest_disk_free_gb, 1)} / ${fmtGb(p.tightest_disk_total_gb, 1)}`} />
+            <Row k="Tightest free / total" v={`${fmtGiB(p.tightest_disk_free_gb, 1)} / ${fmtGiB(p.tightest_disk_total_gb, 1)}`} />
           )}
           {tmp && <Row k="/tmp probe mount" v={tmp} />}
           {(c.tmp_disk_free_gb != null || c.tmp_disk_total_gb != null) && (
-            <Row k="/tmp probe free / total" v={`${fmtGb(c.tmp_disk_free_gb, 1)} / ${fmtGb(c.tmp_disk_total_gb, 1)}`} />
+            <Row k="/tmp probe free / total" v={`${fmtGiB(c.tmp_disk_free_gb, 1)} / ${fmtGiB(c.tmp_disk_total_gb, 1)}`} />
           )}
           <Row
             k="Disk IO util"

@@ -35,6 +35,7 @@ import {
   encrypt,
   existingSalt,
   hintsFromIssues,
+  historyPoint,
   internSnapshotStrings,
   isLocalDispatcher,
   mergeWorkers,
@@ -1661,6 +1662,20 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     pressure_mounts_v1: { trigger: { mount_point: "/old" } },
     pressure_build_disk_free_gb: 9, pressure_telemetry_age_secs: 99,
   });
+  const unnamed = diskObserver({
+    pressure_mounts_v1: undefined, pressure_build_disk_free_gb: 41,
+  }, tmpCaps, true);
+  const staleNamed = diskObserver({ pressure_telemetry_fresh: false });
+  for (const pair of [[unnamed, mounted], [mounted, unnamed]]) {
+    const sample = mergeWorkers(pair)[0].pressure;
+    chk("tied SSH and HTTP reports keep the named trigger with its own capacity",
+      sample.mounts_v1?.trigger?.mount_point === "/tmp" && sample.disk_free_gb === 50);
+  }
+  for (const pair of [[unnamed, staleNamed], [staleNamed, unnamed]]) {
+    const sample = mergeWorkers(pair)[0].pressure;
+    chk("a named mount cannot promote a stale pressure reading at the same age",
+      !sample.mounts_v1 && sample.disk_free_gb === 41);
+  }
   for (const observers of [[mounted, stale], [stale, mounted]]) {
     const sample = mergeWorkers(observers)[0].pressure;
     const newer = mergeWorkers([...observers, missing])[0].pressure;
@@ -2173,6 +2188,18 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   );
 
   const totals = computeTotals(workers, dispatchers);
+  const sample = (...pairs) => historyPoint("2026-12-22T00:00:00Z",
+    computeTotals(pairs.map(([disk_free_gb, disk_total_gb]) => ({
+      caps: {}, pressure: { disk_free_gb, disk_total_gb },
+    })), dispatchers));
+  const unknown = sample([null, 100], [10, null], [-1, 100], [101, 100], [0, 0], [1, Infinity]);
+  const full = sample([0, 100]);
+  const partialDisk = sample([1 / 64, 10], [0, 100], [null, 50]);
+  chk("a history sample distinguishes an empty sum from measured zero",
+    unknown.disk_reporting_workers === 0 && full.disk_reporting_workers === 1 &&
+      unknown.disk_free_gb === 0 && full.disk_free_gb === 0);
+  chk("a partial disk sample keeps its reporting count and sub-GiB space",
+    partialDisk.disk_reporting_workers === 2 && partialDisk.workers === 3 && partialDisk.disk_free_gb === 1 / 64);
   chk("totals count distinct workers, not observations", totals.workers === 3, `${totals.workers}`);
   chk("totals sum the merged capacity", totals.slots === 16 + 8 + 4, `${totals.slots}`);
   chk(

@@ -583,7 +583,7 @@ produce multiple records for one command. `offload_coverage` is
 
 Open **Pressure** in a worker's details to see which filesystem triggered a
 warning or refusal. For example, `/tmp` can fall below its free-space floor
-while `/scratch` still has 50 GB for builds and `/data` has the lowest free
+while `/scratch` still has 50 GiB for builds and `/data` has the lowest free
 percentage. The separate `/tmp` capability probe may have run at a different
 time. Older workers can omit mount names.
 
@@ -594,6 +594,14 @@ or `tightest` when known. The `full` and `diagnose` views expose
 empty strings and missing measurements are `null`.
 `summary.disk_reporting_workers` counts workers with both free and total
 space. If none report both, fleet free space and usage are `null`.
+
+Disk fields ending in `_gb` carry GiB. The chart shows MiB below 1 GiB and
+TiB from 1024 GiB. A gap means there was no usable reading. A measured zero
+means the reporting disks were full. Hover over a partial reading to see how
+many workers contributed to the sum. The `full` view includes that count as
+`history[].disk_reporting_workers` for new samples. Older samples rounded to
+whole GiB and lacked a count, so a zero appears as a gap unless the matching
+snapshot still supplies the measurement.
 
 The table lists worker health states in priority order.
 

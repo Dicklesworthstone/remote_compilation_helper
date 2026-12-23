@@ -24,7 +24,7 @@ import type {
   WorkerView,
 } from "./types";
 import {
-  buildTimingFields, buildWindow, canonicalWrapper, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
+  buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
   pressureReason, workerTags,
 } from "./problems";
 
@@ -32,10 +32,12 @@ import {
 export const STALE_WARN_SECONDS = 15 * 60;
 export const STALE_CRIT_SECONDS = 60 * 60;
 
-export function fmtGb(gb: number | null | undefined, digits = 0): string {
-  if (gb == null || !Number.isFinite(gb)) return "—";
-  if (gb >= 1024) return `${(gb / 1024).toFixed(digits === 0 ? 1 : digits)} TB`;
-  return `${gb.toFixed(digits)} GB`;
+/** rch-wkr divides df's KiB by 1024², including for fields named *_gb. */
+export function fmtGiB(gib: number | null | undefined, digits = 0): string {
+  if (gib == null || !Number.isFinite(gib) || gib < 0) return "—";
+  if (gib > 0 && gib < 1) return gib < 1 / 1024 ? "<1 MiB" : `${(gib * 1024).toFixed(digits)} MiB`;
+  if (gib >= 1024) return `${(gib / 1024).toFixed(digits || 1)} TiB`;
+  return `${gib.toFixed(digits)} GiB`;
 }
 
 export function fmtAge(seconds: number | null): string {
@@ -82,10 +84,7 @@ export function fmtDuration(ms: number | null): string {
  */
 export function classify(w: Worker, snapshotMs: number, holds?: ReadonlyMap<string, PlacementHold>): WorkerView {
   const p = w.pressure;
-  const diskUsedPct =
-    p.disk_total_gb && p.disk_free_gb != null && p.disk_total_gb > 0
-      ? ((p.disk_total_gb - p.disk_free_gb) / p.disk_total_gb) * 100
-      : null;
+  const diskUsedPct = diskUsagePct(p);
   const loadPerCore =
     w.caps.load_avg_1 != null && w.caps.num_cpus ? w.caps.load_avg_1 / w.caps.num_cpus : null;
   const staleSeconds = w.last_seen_unix != null ? snapshotMs / 1000 - w.last_seen_unix : null;

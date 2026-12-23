@@ -45,7 +45,7 @@ import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
-  canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild,
+  canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId, isHookDead, isStalledBuild,
   packBuildTiming, placementHold, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
@@ -667,7 +667,14 @@ export function pressureIsBetter(next, cur) {
   if (rn !== rc) return rn > rc;
   const an = next.telemetry_age_secs ?? Number.POSITIVE_INFINITY;
   const ac = cur.telemetry_age_secs ?? Number.POSITIVE_INFINITY;
-  return an < ac;
+  if (an !== ac) return an < ac;
+  // During a rolling upgrade two observers can report the same pressure
+  // event, but only one can name its mount. Keep that entire observation.
+  if (next.state !== cur.state || next.reason !== cur.reason) return false;
+  if ((next.telemetry_fresh === false) !== (cur.telemetry_fresh === false)) {
+    return cur.telemetry_fresh === false;
+  }
+  return Boolean(next.mounts_v1?.trigger && !cur.mounts_v1?.trigger);
 }
 
 /**
@@ -1725,12 +1732,7 @@ export function computeTotals(workers, dispatchers) {
   // independently let a worker with a total but no free reading add to the
   // denominator and nothing to the numerator, inflating fleet "disk used %"
   // with a number no single worker ever reported.
-  const diskWorkers = workers.filter(
-    (w) =>
-      w.pressure.disk_free_gb != null &&
-      w.pressure.disk_total_gb != null &&
-      w.pressure.disk_total_gb > 0,
-  );
+  const diskWorkers = workers.filter((w) => diskUsagePct(w.pressure) != null);
 
   return {
     workers: workers.length,
@@ -1755,6 +1757,22 @@ export function computeTotals(workers, dispatchers) {
     ...compilerTotals(dispatchers),
     // Dev machines whose Claude Code hook is known to be MISSING (null = unknown, not counted).
     dispatchers_hook_missing: reachable.filter((d) => d.hook?.claude_code === false).length,
+  };
+}
+
+// Keep the v2 numeric sum for older readers. The count distinguishes an
+// empty sum from measured zero. Rounding here also used to erase sub-GiB space.
+export function historyPoint(t, totals) {
+  return {
+    t,
+    slots_total: totals.slots,
+    slots_used: totals.slots_used,
+    workers: totals.workers,
+    disk_free_gb: totals.disk_free_gb,
+    disk_reporting_workers: totals.disk_reporting_workers,
+    builds_remote: totals.builds_remote,
+    builds_local: totals.builds_local,
+    dispatchers_remote_ready: totals.dispatchers_remote_ready,
   };
 }
 
@@ -2313,16 +2331,7 @@ async function main() {
   } catch {
     history = [];
   }
-  history.push({
-    t: generated_at,
-    slots_total: totals.slots,
-    slots_used: totals.slots_used,
-    workers: totals.workers,
-    disk_free_gb: Math.round(totals.disk_free_gb),
-    builds_remote: totals.builds_remote,
-    builds_local: totals.builds_local,
-    dispatchers_remote_ready: totals.dispatchers_remote_ready,
-  });
+  history.push(historyPoint(generated_at, totals));
   history = history.slice(-args.historyMax);
 
   // Project the per-dispatcher worker arrays down before they reach the wire —

@@ -1,6 +1,6 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, Issue, PlacementHold, RemediationHint, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RemediationHint, Snapshot, Worker, WorkerPressure } from "./types";
 
 export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
 export function buildTimingFields(slot: unknown): { timing_ms?: BuildTiming };
@@ -18,6 +18,8 @@ export function poolPolicy(d: Dispatcher): {
 export function holdsByWorker(dispatchers: readonly Dispatcher[]): Map<string, Map<string, PlacementHold>>;
 export function pinReason(status: string, holds?: ReadonlyMap<string, PlacementHold>): string | null;
 export function mountLabel(mount?: DiskMount): string | null;
+export function diskUsagePct(sample: Pick<WorkerPressure, "disk_free_gb" | "disk_total_gb">): number | null;
+export function historyDiskFree(point: HistoryPoint, snap: Snapshot): number | null;
 export function pressureReason(pressure: WorkerPressure, diskUsedPct: number | null, fallback: string): string;
 export function recordLocation(value: unknown): "remote" | "local" | "unknown";
 export function buildWindow(d: Dispatcher): BuildWindow;
