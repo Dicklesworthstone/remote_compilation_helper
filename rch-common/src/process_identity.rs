@@ -139,29 +139,40 @@ fn decimal(value: &str) -> Option<u64> {
 /// Only call this with the PID whose identity was recorded in the journal.
 /// The result authorizes observation/recovery, never an unfenced kill(pid).
 pub fn owner_presence(pid: u32, expected: Option<&ProcessIdentity>) -> OwnerPresence {
-    let presence = if pid <= 1 || i32::try_from(pid).is_err() {
-        OwnerPresence::Unknown
-    } else {
-        observed_owner_presence(expected, &observe_process(pid))
-    };
-    if presence != OwnerPresence::Unknown {
-        return presence;
-    }
-    // A different kernel boot proves the recorded owner is gone even if its
-    // old PID now names init or is inaccessible. Obtain the boot witness from
-    // our own verified process identity: foreign or unreadable procfs remains
-    // inconclusive. Normal live/recycled PIDs already resolve in one probe.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if expected.is_some_and(ProcessIdentity::is_valid)
-        && let Some(current) = current_process_identity()
-        && owner_from_previous_boot(expected, Some(&current.boot_id))
-    {
-        return OwnerPresence::Absent;
-    }
-    OwnerPresence::Unknown
+    owner_presence_with(pid, expected, verified_boot(), observe_process)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn owner_presence_with(
+    pid: u32,
+    expected: Option<&ProcessIdentity>,
+    boot: Option<&str>,
+    observe: impl FnOnce(u32) -> ProcessObservation,
+) -> OwnerPresence {
+    // A different kernel boot proves the recorded owner is gone, whatever its
+    // old PID names now, so do not ask the kernel about that PID. A listing
+    // asks this for every retained journal, and on a busy Mac one probe of a
+    // missing PID can take milliseconds.
+    if owner_from_previous_boot(expected, boot) {
+        return OwnerPresence::Absent;
+    }
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return OwnerPresence::Unknown;
+    }
+    observed_owner_presence(expected, &observe(pid))
+}
+
+/// The kernel boot named by our own verified process identity: foreign or
+/// unreadable procfs remains inconclusive. A verified answer holds for as long
+/// as this process runs; a failed inspection is not cached.
+fn verified_boot() -> Option<&'static str> {
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(boot) = BOOT.get() {
+        return Some(boot);
+    }
+    let boot = current_process_identity()?.boot_id;
+    Some(BOOT.get_or_init(|| boot))
+}
+
 fn owner_from_previous_boot(expected: Option<&ProcessIdentity>, boot: Option<&str>) -> bool {
     let (Some(expected), Some(boot)) = (expected, boot) else {
         return false;
@@ -550,6 +561,38 @@ mod tests {
         };
         for pid in [0, 1, u32::MAX] {
             assert_eq!(owner_presence(pid, Some(&previous)), OwnerPresence::Absent);
+        }
+    }
+
+    #[test]
+    fn owner_from_an_earlier_boot_is_absent_without_a_probe() {
+        let owner = ProcessIdentity::from_record(&format!("{BOOT}:123")).unwrap();
+        let next_boot = Some("00000000-0000-0000-0000-000000000001");
+        for pid in [0, 1, 4242, u32::MAX] {
+            assert_eq!(
+                owner_presence_with(pid, Some(&owner), next_boot, |pid| panic!("probed {pid}")),
+                OwnerPresence::Absent
+            );
+        }
+
+        // The same boot, an unknown boot and a missing identity still need the
+        // kernel's answer, and its answer decides.
+        for (expected, boot) in [
+            (Some(&owner), Some(BOOT)),
+            (Some(&owner), None),
+            (None, next_boot),
+        ] {
+            for (observed, presence) in [
+                (ProcessObservation::Absent, OwnerPresence::Absent),
+                (ProcessObservation::Unknown, OwnerPresence::Unknown),
+            ] {
+                let probed = std::cell::Cell::new(None);
+                let answer = owner_presence_with(4242, expected, boot, |pid| {
+                    probed.set(Some(pid));
+                    observed
+                });
+                assert_eq!((answer, probed.get()), (presence, Some(4242)));
+            }
         }
     }
 

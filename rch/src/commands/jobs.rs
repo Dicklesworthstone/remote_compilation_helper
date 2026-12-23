@@ -935,9 +935,121 @@ fn job_journal_error(path: &std::path::Path, error: String) -> Value {
     report
 }
 
+/// How many listed journals are read before they are reported. The daemon
+/// removes finished journals during a scan, and a name that is gone before it
+/// is read makes the listing incomplete, so names must not wait for long.
+#[cfg(unix)]
+const JOURNAL_BATCH: usize = 256;
+#[cfg(unix)]
+const JOURNAL_READERS: usize = 8;
+
+/// One listed name after its journal was read.
+#[cfg(unix)]
+enum JournalVisit {
+    Current(Box<DurableJobLease>),
+    Retained(std::path::PathBuf, Box<RetainedJournalSnapshot>),
+    Unreadable(Value),
+}
+
+#[cfg(unix)]
+fn is_job_journal_name(name: &std::ffi::CStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    rch_common::job_identity::journal::retained_snapshot_kind(name).is_some()
+        || std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes())).extension()
+            == Some(std::ffi::OsStr::new("json"))
+}
+
+#[cfg(unix)]
+fn visit_job_journal(
+    directory: &std::path::Path,
+    descriptor: std::os::fd::BorrowedFd<'_>,
+    file_name: &std::ffi::CStr,
+) -> JournalVisit {
+    use rch_common::job_identity::journal::{read_retained_snapshot_at, retained_snapshot_kind};
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::OsStr::from_bytes(file_name.to_bytes());
+    let path = directory.join(name);
+    if retained_snapshot_kind(file_name).is_some() {
+        return match read_retained_snapshot_at(descriptor, file_name) {
+            Ok(snapshot) => JournalVisit::Retained(path, Box::new(snapshot)),
+            Err(error) => JournalVisit::Unreadable(job_journal_error(&path, format!("{error:#}"))),
+        };
+    }
+    let observed = (|| -> Result<DurableJobLease> {
+        let lease = read_job_journal_at(descriptor, file_name)?;
+        anyhow::ensure!(
+            lease.has_supported_schema(),
+            "unsupported job journal schema or missing daemon ownership"
+        );
+        // Preserve arbitrarily named operator copies in the full
+        // census, but never trust a conflicting wrapper binding.
+        if name
+            .as_bytes()
+            .starts_with(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX.as_bytes())
+        {
+            anyhow::ensure!(
+                path.file_stem() == Some(std::ffi::OsStr::new(&lease.identity.local_wrapper_id)),
+                "durable lease identity does not match the journal name"
+            );
+        }
+        Ok(lease)
+    })();
+    match observed {
+        Ok(lease) => JournalVisit::Current(Box::new(lease)),
+        Err(error) => JournalVisit::Unreadable(job_journal_error(&path, format!("{error:#}"))),
+    }
+}
+
+/// Apply `read` to every name with up to `readers` threads and return the
+/// results in the order of the names. A thread that cannot be started costs
+/// time, not results.
+#[cfg(unix)]
+fn read_in_parallel<T: Send>(
+    names: &[std::ffi::CString],
+    readers: usize,
+    read: impl Fn(&std::ffi::CStr) -> T + Sync,
+) -> Vec<T> {
+    // Too few names to pay for a thread.
+    const MIN_PER_READER: usize = 16;
+
+    let read_all = |names: &[std::ffi::CString]| -> Vec<T> {
+        names.iter().map(|name| read(name.as_c_str())).collect()
+    };
+    let share = names.len().div_ceil(readers.max(1)).max(MIN_PER_READER);
+    if names.len() <= share {
+        return read_all(names);
+    }
+    std::thread::scope(|scope| {
+        let read_all = &read_all;
+        let started: Vec<_> = names
+            .chunks(share)
+            .map(|names| {
+                let reader =
+                    std::thread::Builder::new().spawn_scoped(scope, move || read_all(names));
+                (names, reader)
+            })
+            .collect();
+        started
+            .into_iter()
+            .flat_map(|(names, reader)| match reader {
+                Ok(reader) => reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(_) => read_all(names),
+            })
+            .collect()
+    })
+}
+
 /// Visit each journal while the original directory is open. Even selectors
 /// that discard recovery evidence need to know if any of it was unreadable.
 /// A predecessor is never a current attempt or a source of daemon ownership.
+///
+/// Several threads read, because a dispatcher keeps tens of thousands of
+/// journals and one reader on a loaded host needs minutes for them. The
+/// visitors run on this thread, in directory order.
 #[cfg(unix)]
 fn visit_job_journals(
     directory: &std::path::Path,
@@ -945,10 +1057,8 @@ fn visit_job_journals(
     mut retained: impl FnMut(&std::path::Path, RetainedJournalSnapshot),
 ) -> Result<Vec<Value>> {
     use crate::state::primitives::{JournalReadError, verify_journal_directory};
-    use rch_common::job_identity::journal::{read_retained_snapshot_at, retained_snapshot_kind};
     use rustix::fs::{Dir, Mode, OFlags};
     use std::os::fd::AsFd;
-    use std::os::unix::ffi::OsStrExt;
 
     let mut journal_errors = Vec::new();
     let descriptor = match rustix::fs::open(
@@ -961,54 +1071,35 @@ fn visit_job_journals(
         Err(error) => return Err(JournalReadError::Directory(error).into()),
     };
     if let Some(descriptor) = descriptor {
-        let entries = Dir::read_from(&descriptor).context(JournalReadError::Verification)?;
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
+        let mut entries = Dir::read_from(&descriptor).context(JournalReadError::Verification)?;
+        let mut names = Vec::with_capacity(JOURNAL_BATCH);
+        loop {
+            let entry = entries.next();
+            let listed_all = entry.is_none();
+            match entry {
+                Some(Ok(entry)) if is_job_journal_name(entry.file_name()) => {
+                    names.push(entry.file_name().to_owned());
+                }
+                Some(Ok(_)) | None => {}
+                Some(Err(error)) => {
                     journal_errors.push(job_journal_error(directory, error.to_string()));
-                    continue;
                 }
-            };
-            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
-            let path = directory.join(name);
-            if retained_snapshot_kind(entry.file_name()).is_some() {
-                match read_retained_snapshot_at(descriptor.as_fd(), entry.file_name()) {
-                    Ok(snapshot) => retained(&path, snapshot),
-                    Err(error) => {
-                        journal_errors.push(job_journal_error(&path, format!("{error:#}")));
-                    }
-                }
+            }
+            if names.len() < JOURNAL_BATCH && !listed_all {
                 continue;
             }
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
+            for visit in read_in_parallel(&names, JOURNAL_READERS, |name| {
+                visit_job_journal(directory, descriptor.as_fd(), name)
+            }) {
+                match visit {
+                    JournalVisit::Current(lease) => current(*lease),
+                    JournalVisit::Retained(path, snapshot) => retained(&path, *snapshot),
+                    JournalVisit::Unreadable(error) => journal_errors.push(error),
+                }
             }
-            let observed = (|| -> Result<DurableJobLease> {
-                let lease = read_job_journal_at(descriptor.as_fd(), entry.file_name())?;
-                anyhow::ensure!(
-                    lease.has_supported_schema(),
-                    "unsupported job journal schema or missing daemon ownership"
-                );
-                // Preserve arbitrarily named operator copies in the full
-                // census, but never trust a conflicting wrapper binding.
-                if name
-                    .as_bytes()
-                    .starts_with(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX.as_bytes())
-                {
-                    anyhow::ensure!(
-                        path.file_stem()
-                            == Some(std::ffi::OsStr::new(&lease.identity.local_wrapper_id)),
-                        "durable lease identity does not match the journal name"
-                    );
-                }
-                Ok(lease)
-            })();
-            match observed {
-                Ok(lease) => current(lease),
-                Err(error) => {
-                    journal_errors.push(job_journal_error(&path, format!("{error:#}")));
-                }
+            names.clear();
+            if listed_all {
+                break;
             }
         }
         // Never use an old directory's apparent emptiness or unique owner
@@ -2555,6 +2646,99 @@ mod tests {
         assert_eq!(std::fs::read(valid).unwrap(), valid_bytes);
         assert_eq!(std::fs::read(corrupt).unwrap(), corrupt_bytes);
         assert_eq!(std::fs::read(pending).unwrap(), b"pending evidence");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn journals_are_read_by_several_threads_and_returned_in_order() {
+        use std::sync::{Condvar, Mutex};
+
+        let names: Vec<_> = (0..JOURNAL_BATCH)
+            .map(|index| std::ffi::CString::new(index.to_string()).unwrap())
+            .collect();
+        // Every reader waits until all of them are reading at the same time.
+        let reading = Mutex::new(std::collections::HashSet::new());
+        let changed = Condvar::new();
+        let read = |name: &std::ffi::CStr| {
+            let mut threads = reading.lock().unwrap();
+            threads.insert(std::thread::current().id());
+            changed.notify_all();
+            let (threads, wait) = changed
+                .wait_timeout_while(threads, Duration::from_secs(60), |threads| {
+                    threads.len() < JOURNAL_READERS
+                })
+                .unwrap();
+            assert!(!wait.timed_out(), "only {} reader(s)", threads.len());
+            name.to_owned()
+        };
+        assert_eq!(read_in_parallel(&names, JOURNAL_READERS, read), names);
+
+        // A short listing is not worth a thread.
+        let here = std::thread::current().id();
+        let few = read_in_parallel(&names[..3], JOURNAL_READERS, |_| {
+            std::thread::current().id()
+        });
+        assert_eq!(few, [here; 3]);
+        assert!(read_in_parallel(&names[..0], JOURNAL_READERS, |_| ()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn job_listing_reports_every_journal_of_a_large_history_once() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let mut expected = std::collections::BTreeSet::new();
+        let mut corrupt = std::collections::BTreeSet::new();
+        for index in 0..(2 * JOURNAL_BATCH + 7) {
+            let lease = queued_lease();
+            let id = lease.identity.local_wrapper_id.clone();
+            let path = retained.join(format!("{id}.json"));
+            std::fs::write(retained.join(format!("{id}.lock")), b"").unwrap();
+            if index % 100 == 0 {
+                std::fs::write(&path, b"{\"identity\":").unwrap();
+                corrupt.insert(path.to_string_lossy().into_owned());
+            } else {
+                std::fs::write(&path, serde_json::to_vec(&lease).unwrap()).unwrap();
+                expected.insert(id);
+            }
+        }
+
+        let listed = |listing: &Value, id: &str| -> Vec<String> {
+            let jobs = listing["jobs"].as_array().unwrap().iter();
+            jobs.map(|job| job.pointer(id).unwrap().as_str().unwrap().to_owned())
+                .collect()
+        };
+        let all = read_job_listing(&retained).unwrap();
+        let ids = listed(&all, "/lease/identity/local_wrapper_id");
+        assert_eq!(ids.len(), expected.len());
+        assert_eq!(
+            ids.iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+
+        // Directory order, as with a single reader.
+        let directory_order: Vec<_> =
+            rustix::fs::Dir::read_from(std::fs::File::open(&retained).unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_str().unwrap().to_owned())
+                .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
+                .filter(|id| expected.contains(id))
+                .collect();
+        assert_eq!(ids, directory_order);
+        let pending = read_pending_jobs(&retained).unwrap();
+        assert_eq!(listed(&pending, "/local_wrapper_id"), ids);
+
+        for listing in [&all, &pending] {
+            assert_eq!(listing["complete"], false);
+            let errors = listing["journal_errors"].as_array().unwrap();
+            assert_eq!(errors.len(), corrupt.len());
+            let paths: std::collections::BTreeSet<_> = errors
+                .iter()
+                .map(|error| error["path"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(paths, corrupt);
+        }
     }
 
     #[cfg(unix)]
