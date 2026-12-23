@@ -822,3 +822,71 @@ async fn expired_resume_deadline_does_not_dispatch() {
         "no connect or request is authorized after the original deadline"
     );
 }
+
+/// What rchd answers when its wait queue is full.
+fn full_queue_refusal() -> SelectionResponse {
+    SelectionResponse {
+        worker: None,
+        reason: SelectionReason::AllWorkersBusy,
+        build_id: None,
+        diagnostics: Some(SelectionDiagnostics {
+            required_runtime: RequiredRuntime::None,
+            estimated_cores: 1,
+            min_success_rate: 0.5,
+            fallback_min_success_rate: 0.3,
+            active_project_exclusion_count: 0,
+            full_queue_limit: Some(100),
+            workers: Vec::new(),
+        }),
+    }
+}
+
+/// bd-6me0a: a build that asked to wait keeps asking a full queue within that
+/// wait. Any other answer ends the questions, and so does the end of the wait.
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_is_asked_again_until_the_wait_is_used_up() {
+    let _guard = rch_common::test_guard!();
+    let secs = Duration::from_secs;
+    let busy = SelectionResponse {
+        diagnostics: None,
+        ..full_queue_refusal()
+    };
+    // (answers, the last one repeated; the wait given with each question)
+    for (answers, asked) in [
+        (vec![busy.clone()], vec![330]),
+        (vec![full_queue_refusal(), busy], vec![330, 316]),
+        // Every answer takes 2 s and every pause 12 s.
+        (
+            vec![full_queue_refusal()],
+            (0..24).map(|n| 330 - 14 * n).collect(),
+        ),
+    ] {
+        let started = tokio::time::Instant::now();
+        let mut waits = Vec::new();
+        let response = ask_while_queue_is_full(secs(330), secs(12), async |left| {
+            let answer = answers.get(waits.len()).or(answers.last()).unwrap();
+            waits.push(left.as_secs());
+            tokio::time::sleep(secs(2)).await;
+            Ok(answer.clone())
+        })
+        .await
+        .unwrap();
+        assert_eq!(waits, asked);
+        assert_eq!(response.diagnostics, answers.last().unwrap().diagnostics);
+        assert!(started.elapsed() <= secs(330), "{:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn previews_and_builds_that_do_not_wait_ask_a_full_queue_once() {
+    let _guard = rch_common::test_guard!();
+    let reply = serde_json::to_string(&full_queue_refusal()).unwrap();
+    let reply = format!("HTTP/1.1 200 OK\r\n\r\n{reply}");
+    for (wait, dry_run) in [(false, false), (true, true), (false, true)] {
+        // The fixture answers one request and gives the client three seconds.
+        let response = query_fixture(reply.as_bytes(), wait, dry_run)
+            .await
+            .unwrap();
+        assert_eq!(response.diagnostics, full_queue_refusal().diagnostics);
+    }
+}

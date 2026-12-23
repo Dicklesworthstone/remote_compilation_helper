@@ -1111,6 +1111,21 @@ button.kv-link:hover .kv-v {
 .build-row:last-child {
   border-bottom: none;
 }
+.build-completion {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.build-completion code {
+  font: 11px/1.5 var(--mono);
+}
+.build-completion strong {
+  color: var(--warn);
+}
 .build-timing {
   grid-column: 1 / -1;
   color: var(--text-dim);

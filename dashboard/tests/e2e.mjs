@@ -436,7 +436,14 @@ check(
     );
     const workerLink = page.locator(".drawer .builds.recent .build-row .link").first();
     if ((await workerLink.count()) > 0) {
+      const devId = (await page.locator(".drawer h3").innerText()).trim();
       const linkedId = (await workerLink.innerText()).trim();
+      const historyFor = (id) => page.locator(".drawer .builds.recent .build-row")
+        .filter({ has: page.getByRole("button", { name: id, exact: true }) });
+      const records = (rows) => rows.evaluateAll((els) => els.map((el) =>
+        [".build-proj", ".build-age", ".build-age + .metric-value", ".build-completion", ".build-timing"].map((selector) =>
+          el.querySelector(selector)?.textContent ?? null)));
+      const expected = (await records(historyFor(linkedId))).slice(0, 5);
       await workerLink.click();
       await page.waitForSelector(".drawer", { timeout: 15000 });
       const wTitle = (await page.locator(".drawer h3").innerText()).trim();
@@ -445,6 +452,14 @@ check(
         wTitle === linkedId,
         `${wTitle} (want ${linkedId})`,
       );
+      const fromDev = historyFor(devId);
+      check("worker history keeps the newest five matching rows with their timings and outcomes",
+        expected.length > 0 && isDeepStrictEqual(await records(fromDev), expected));
+      if (await fromDev.count()) {
+        await fromDev.first().locator(".link").click();
+        await page.getByRole("heading", { name: devId, exact: true, level: 3 }).waitFor();
+        check("worker history reopens only the reporting drawer", await page.locator("dialog[open]").count() === 1);
+      }
     }
   }
   await page.keyboard.press("Escape");

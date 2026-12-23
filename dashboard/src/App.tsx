@@ -364,15 +364,13 @@ export default function App() {
   // judged against snapshot time), so this must NOT depend on `now` — it
   // would recompute every tick for an identical result.
   const workers: WorkerView[] = useMemo(() => (snap ? classifyAll(snap) : []), [snap]);
-  const devs: DispatcherView[] = useMemo(
-    () =>
-      snap
-        ? snap.dispatchers
-            .map(classifyDispatcher)
-            .sort((a, b) => devRank(a.level) - devRank(b.level) || a.id.localeCompare(b.id))
-        : [],
-    [snap],
-  );
+  const devs: DispatcherView[] = useMemo(() => {
+    if (!snap) return [];
+    const observed = Date.parse(snap.generated_at);
+    return snap.dispatchers
+      .map((d) => classifyDispatcher(d, undefined, observed))
+      .sort((a, b) => devRank(a.level) - devRank(b.level) || a.id.localeCompare(b.id));
+  }, [snap]);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
@@ -582,6 +580,8 @@ export default function App() {
 
       <WorkerDrawer
         w={workers.find((w) => w.id === openWorker) ?? null}
+        devs={devs}
+        snapshotMs={snapshotMs}
         onClose={() => setOpenWorker(null)}
         onOpenDev={openDevFrom}
       />

@@ -20,7 +20,7 @@
 use anyhow::Context;
 use rch_common::CompilationKind;
 use rch_common::WorkerId;
-use rch_common::classify_command;
+use rch_common::classify_shell_line;
 use rch_common::hook_decision::{ConfigLocalPolicy, RCH_REQUIRE_REMOTE_ENV, env_flag_enabled};
 use rch_common::normalize_project_path_with_policy;
 use rch_common::path_topology::PathTopologyPolicy;
@@ -1402,7 +1402,7 @@ fn words_without_redirections(command: &str) -> Option<Vec<String>> {
     shell_words::split(&kept).ok()
 }
 
-/// Where the shell is when it reaches the last command of an `&&` chain.
+/// Where the shell is when it reaches the last build of a command list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChainDirectory {
     Unchanged,
@@ -1411,10 +1411,11 @@ pub(crate) enum ChainDirectory {
     Unknown,
 }
 
-fn chain_directory(command: &str) -> ChainDirectory {
+/// `before` is the part of the command line that runs before the build.
+fn chain_directory(before: &str) -> ChainDirectory {
     let mut directory = ChainDirectory::Unchanged;
-    let segments = rch_common::split_shell_commands(command);
-    for segment in &segments[..segments.len().saturating_sub(1)] {
+    let commands = rch_common::split_shell_commands(before);
+    for segment in commands.iter().flat_map(|command| command.split('\n')) {
         let words = shell_words::split(segment).unwrap_or_default();
         if words.first().is_none_or(|word| word != "cd") {
             continue;
@@ -1462,7 +1463,7 @@ impl PreviewCommand {
                 hook_runs: None,
             };
         };
-        let classification = classify_command(text);
+        let classification = classify_shell_line(text);
         if !classification.is_compilation {
             return Self {
                 text: text.to_string(),
@@ -1476,11 +1477,8 @@ impl PreviewCommand {
             text: text.to_string(),
             exec: words_without_redirections(last)
                 .map_or_else(|| last.to_string(), |words| join_exec_command(&words)),
-            directory: chain_directory(text),
-            hook_runs: Some(rch_common::hook_decision::offloaded_command(
-                text,
-                &classification,
-            )),
+            directory: chain_directory(classification.command_prefix.as_deref().unwrap_or("")),
+            hook_runs: Some(classification.offloaded_command(text)),
         }
     }
 

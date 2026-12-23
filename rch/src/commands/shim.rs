@@ -101,7 +101,10 @@ use crate::ui::theme::{StatusIndicator, Theme};
 ///
 /// `16` keeps named Cargo JSON requests on the verified delivery path
 /// even when a diagnostic modifier comes before `json` (#97).
-const SHIM_VERSION: &str = "16";
+///
+/// `17` recognizes grouped manifest options such as `-vm` when invoking
+/// Cargo from outside a package, including verified JSON builds (#97).
+const SHIM_VERSION: &str = "17";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -172,10 +175,12 @@ cargo_needs_local_path() {{
         [ "$rch_script_subcommand" = 0 ] || return 1
         shift ;;
       --manifest-path)
+        rch_path_route=explicit
         [ "$#" -ge 2 ] || return 1
         case "$2" in *.rs) return 0 ;; esac
         shift 2 ;;
       --manifest-path=*.rs) return 0 ;;
+      --manifest-path=*) rch_path_route=explicit; shift ;;
       --artifact-dir|--out-dir|--artifact-dir=*|--out-dir=*)
         if [ "$rch_export_build" = 1 ]; then
           rch_local_path_reason="Cargo ${{1%%=*}} requires a caller-local artifact directory"
@@ -185,7 +190,7 @@ cargo_needs_local_path() {{
           *=*) shift ;;
           *) [ "$#" -ge 2 ] || return 1; shift 2 ;;
         esac ;;
-      --color|--config|-Z|-C|-p|--package|--exclude|-F|--features|-j|--jobs|\
+      --color|--config|-p|--package|--exclude|-F|--features|-j|--jobs|\
       --target|--target-dir|--build-dir|--lockfile-path|--message-format|\
       --bin|--example|--test|--bench|--profile|--crate-type|\
       --index|--registry|--token)
@@ -206,6 +211,9 @@ cargo_needs_local_path() {{
         # Stop at a value-taking option: an m inside -F/-p/-Z values is data.
         rch_script_flags=${{1#-}}
         while :; do
+          # Record the hint here, while option operands and the program's
+          # arguments after -- are still distinguishable from Cargo flags.
+          case "$rch_script_flags" in [mCZ]*) rch_path_route=explicit ;; esac
           case "$rch_script_flags" in
             h*)
               rch_local_query=1
@@ -247,12 +255,12 @@ cargo_needs_local_path() {{
   done
   return 1
 }}
-# Inspect argv once. The Cargo shim also needs the subcommand and query
-# decision before it can permit any local fallback.
-rch_local_path=0
-cargo_needs_local_path {command_prefix}"$@" && rch_local_path=1
+# Only implicit manifest lookup can be ruled out by walking the ancestors
+# of the current directory. A local-only path or query takes precedence.
+rch_path_route=implicit
+cargo_needs_local_path {command_prefix}"$@" && rch_path_route=local
 route_local_path() {{
-  [ "$rch_local_path" = 1 ] || return 0
+  [ "$rch_path_route" = local ] || return 0
   # A help or version query compiles nothing: local even under remote-only.
   [ "$rch_local_query" = 0 ] || exec_local "$@"
   # The installation's default remote policy applies only to supported builds.
@@ -631,12 +639,7 @@ find_subcommand() {{
 # (bd-y6jtw). Anything that can point cargo elsewhere (a manifest path, -C, any
 # -Z flag) keeps the RCH route, and argv after `--` belongs to the program.
 manifest_unreachable() {{
-  for a in "$@"; do
-    case "$a" in
-      --) break ;;
-      --manifest-path|--manifest-path=*|-m|-m?*|-C|-C?*|-Z|-Z?*) return 1 ;;
-    esac
-  done
+  [ "$rch_path_route" = implicit ] || return 1
   rch_manifest_dir=$(pwd -P 2>/dev/null) || return 1
   while [ -n "$rch_manifest_dir" ]; do
     [ -e "$rch_manifest_dir/Cargo.toml" ] && return 1
@@ -650,11 +653,11 @@ find_subcommand "$@"
 [ "$rch_local_effect" = 1 ] && exec_local "$@"
 case "$rch_subcommand" in
   build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin)
-    manifest_unreachable "$@" && exec_local "$@"
+    manifest_unreachable && exec_local "$@"
     {offload} ;;
   package|publish)
     [ "$rch_packaging" = 1 ] || exec_local "$@"
-    manifest_unreachable "$@" && exec_local "$@"
+    manifest_unreachable && exec_local "$@"
     {offload} ;;
   *)
     exec_local "$@" ;;
@@ -691,13 +694,18 @@ enum Interception {
     Direct,
     /// `PATH` resolves to a wrapper that delegates to the rch shim.
     Delegated,
+    /// `PATH` resolves to the rustup proxy, and every installed toolchain is
+    /// wrapped. Not covered this way: a direct `cargo-clippy`, a toolchain
+    /// installed later, and one given by path (`path = ` in
+    /// `rust-toolchain.toml`, or a path in `RUSTUP_TOOLCHAIN`).
+    Toolchain,
     /// `PATH` resolves to a real cargo binary — builds run locally.
     None,
 }
 
 impl Interception {
     fn intercepts(self) -> bool {
-        matches!(self, Self::Direct | Self::Delegated)
+        !matches!(self, Self::None)
     }
 }
 
@@ -761,9 +769,36 @@ fn cargo_interception_in(path: &std::ffi::OsStr, shim: &Path, cwd: &Path) -> Int
         if delegates_to_shim(&candidate, shim_executable) {
             return Interception::Delegated;
         }
+        // The toolchain wrapper hands off only to an executable shim.
+        if shim_executable
+            && is_rustup_proxy(&candidate)
+            && !toolchain_cargos().is_empty()
+            && toolchain_wrappers_current()
+        {
+            return Interception::Toolchain;
+        }
         return Interception::None;
     }
     Interception::None
+}
+
+/// rustup installs `cargo` as a link to itself. That program picks a toolchain
+/// and starts its `bin/cargo` by absolute path, which is the file rch wraps.
+fn is_rustup_proxy(cargo: &Path) -> bool {
+    let Ok(resolved) = cargo.canonicalize() else {
+        return false;
+    };
+    if resolved.file_name().is_some_and(|name| name == "rustup") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+        inode(&resolved).is_some_and(|id| inode(&resolved.with_file_name("rustup")) == Some(id))
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +847,10 @@ const TOOLCHAIN_WRAP_VERSION: &str = "5";
 
 /// Marker identifying an rch-managed toolchain wrapper (vs. the real binary).
 const TOOLCHAIN_MARKER: &str = "# rch-toolchain-wrap-version:";
+
+/// What [`Interception::Toolchain`] leaves open, and how to close it.
+const TOOLCHAIN_ROUTE_ADVICE: &str = "Put ~/.rch/shims first on PATH to also cover direct \
+    `cargo-clippy` calls, toolchains installed later and toolchains given by path.";
 
 /// Filename the original toolchain cargo is preserved under.
 const REAL_CARGO_NAME: &str = "cargo-rch-real";
@@ -1117,7 +1156,7 @@ struct ShimStatus {
     /// Kept for compatibility: true when `cargo` resolves to the shim by any
     /// route (directly or via a delegating wrapper).
     on_path_ahead_of_cargo: bool,
-    /// How `cargo` actually resolves: direct / delegated / none.
+    /// How `cargo` actually resolves: direct / delegated / toolchain / none.
     interception: Interception,
     local_builds_running: Option<usize>,
     compiler_survey: CompilerSurvey,
@@ -1290,6 +1329,13 @@ pub fn shim_install(
             "  {} PATH resolves a wrapper that delegates to this shim — cargo is intercepted.",
             StatusIndicator::Info.display(style)
         ),
+        Interception::Toolchain => {
+            println!(
+                "  {} cargo is intercepted through the wrapped rustup toolchains.",
+                StatusIndicator::Info.display(style)
+            );
+            println!("  {TOOLCHAIN_ROUTE_ADVICE}");
+        }
     }
     Ok(())
 }
@@ -1306,8 +1352,14 @@ pub(crate) fn dispatcher_shim_problems() -> Result<Vec<String>> {
             problems.push(format!("{name} shim is stale or unmanaged"));
         }
     }
-    if !cargo_interception(&cargo).intercepts() {
-        problems.push("PATH does not resolve Cargo through the RCH shim".to_string());
+    match cargo_interception(&cargo) {
+        Interception::Direct | Interception::Delegated => {}
+        Interception::Toolchain => problems.push(format!(
+            "Cargo is intercepted only through the wrapped rustup toolchains. {TOOLCHAIN_ROUTE_ADVICE}"
+        )),
+        Interception::None => {
+            problems.push("PATH does not resolve Cargo through the RCH shim".to_string());
+        }
     }
     let (wrapped, total) = toolchain_wrap_counts();
     if wrapped != total {
@@ -1476,8 +1528,13 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     }
     match &clippy_note {
         Some(note) => println!("  {note}"),
-        None if clippy_shim_current => println!(
+        // A direct call finds this shim by PATH alone.
+        None if clippy_shim_current && interception == Interception::Direct => println!(
             "  {} cargo-clippy shim installed — direct clippy calls offload too",
+            StatusIndicator::Success.display(style)
+        ),
+        None if clippy_shim_current => println!(
+            "  {} cargo-clippy shim installed",
             StatusIndicator::Success.display(style)
         ),
         None => {}
@@ -1489,6 +1546,10 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         ),
         Interception::Delegated => println!(
             "  {} PATH resolves a wrapper that delegates to this shim — cargo IS intercepted",
+            StatusIndicator::Info.display(style)
+        ),
+        Interception::Toolchain => println!(
+            "  {} cargo IS intercepted, through the wrapped rustup toolchains. {TOOLCHAIN_ROUTE_ADVICE}",
             StatusIndicator::Info.display(style)
         ),
         Interception::None => println!(
@@ -2126,13 +2187,14 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
     /// Run the standard sandboxed cargo shim from `cwd`; assert success and
     /// return the stub's trimmed stdout ("OFFLOAD ..." or "LOCAL ...").
     #[cfg(unix)]
-    fn run_shim_from(body: &str, args: &[&str], cwd: &Path) -> String {
+    fn run_shim_from(body: &str, args: &[&str], cwd: &Path, extra: &[(&str, &str)]) -> String {
         let dir = shim_sandbox(body, "cargo", args);
         let real = dir.join("real-cargo");
-        let env = [
+        let mut env = vec![
             ("RCH_SHIM_REAL_CARGO", real.to_str().unwrap()),
             ("RCH_SHIM_REAL_CARGO_CLIPPY", real.to_str().unwrap()),
         ];
+        env.extend_from_slice(extra);
         let out = exec_shim_from(&dir, "cargo", args, &env, None, Some(cwd));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -2182,11 +2244,16 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
             &["build"][..],
             &["test", "--workspace"][..],
             &["check", "--message-format=json"][..],
+            // An option value may look like a manifest selector.
+            &["build", "-qFmanifest", "-pmy-package"][..],
+            &["build", "--config", "-msettings.toml"][..],
+            &["check", "-vF", "-vmfeature"][..],
             // Arguments after `--` belong to the program, not to cargo.
             &["test", "--", "--manifest-path", "x/Cargo.toml"][..],
+            &["run", "--", "-qrm", "x/Cargo.toml"][..],
             &["package"][..],
         ] {
-            let out = run_shim_from(&body, args, &cwd);
+            let out = run_shim_from(&body, args, &cwd, &[]);
             assert!(out.starts_with("LOCAL"), "{args:?} from {cwd:?}: {out}");
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -2207,17 +2274,44 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
         for args in [
             &["build", "--manifest-path", "/elsewhere/Cargo.toml"][..],
             &["build", "--manifest-path=/elsewhere/Cargo.toml"][..],
+            &["build", "-vm", "crates/app/Cargo.toml"][..],
+            &["check", "-vvm=crates/an app/Cargo.toml"][..],
+            &["test", "-qmcrates/app/Cargo.toml", "--", "-h"][..],
+            &["build", "-qC", "/elsewhere"][..],
+            &["build", "-vZunstable-options"][..],
             &["-C", "/elsewhere", "build"][..],
             &["-Zunstable-options", "build"][..],
             &["build", "-Z", "build-std"][..],
         ] {
-            let out = run_shim_from(&body, args, &cwd);
+            let out = run_shim_from(&body, args, &cwd, &[]);
             assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
+        }
+        // A grouped -m from a manifestless directory used to take the local
+        // path even for explicit remote policy, refusing verified JSON (#97).
+        for strict in [false, true] {
+            let shim = cargo_shim_body(strict);
+            let args = [
+                "build",
+                "-qrm",
+                "nested crate/雪/Cargo.toml",
+                "--bin",
+                "app",
+                "--message-format=json",
+            ];
+            for json in ["0", "1"] {
+                let env = [("RCH_REQUIRE_REMOTE", "1"), ("RCH_CARGO_JSON_STDOUT", json)];
+                let out = run_shim_from(&shim, &args, &cwd, &env);
+                assert_eq!(
+                    out,
+                    format!("OFFLOAD exec -- cargo {} jobs=unset", args.join(" ")),
+                    "strict={strict}, json={json}"
+                );
+            }
         }
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         let nested = root.join("sub/crates/a");
         std::fs::create_dir_all(&nested).unwrap();
-        let out = run_shim_from(&body, &["build"], &nested);
+        let out = run_shim_from(&body, &["build"], &nested, &[]);
         assert!(out.starts_with("OFFLOAD"), "ancestor manifest: {out}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3340,6 +3434,19 @@ exit "${STUB_RCH_EXIT:-0}"
             (
                 "TrUe",
                 &["+nightly", "--config", "my config", "b", "--example=app"],
+            ),
+            (
+                "1",
+                &[
+                    "+nightly",
+                    "--locked",
+                    "--color",
+                    "never",
+                    "build",
+                    "-qrm",
+                    "nested crate/雪/Cargo.toml",
+                    "--bin=app",
+                ],
             ),
             ("YES", &["test", "--no-run", "--test", "integration"]),
             ("on", &["t", "--test=integration", "--no-run"]),

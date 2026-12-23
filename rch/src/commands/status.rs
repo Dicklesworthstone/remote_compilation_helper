@@ -255,7 +255,7 @@ fn classify_diagnostic_command(
     command: &str,
     config: &rch_common::RchConfig,
 ) -> Result<(rch_common::ClassificationDetails, Option<ConfiguredJobRule>)> {
-    let mut details = rch_common::classify_command_detailed(command);
+    let mut details = rch_common::classify_shell_line_detailed(command);
     let rule = configured_job_rule(command, &details.classification, config)?;
     if let Some(rule) = rule.as_ref() {
         let reason = format!("Configured job rule '{}'", rule.name);
@@ -2809,7 +2809,7 @@ fn prepare_admit_preflight(
     rch_common::admit_preflight::AdmitPreflight,
     Option<ConfiguredJobRule>,
 )> {
-    let classification = rch_common::classify_command_detailed(command).classification;
+    let classification = rch_common::classify_shell_line(command);
     let mut job_rule = match config {
         Some(config) if !explicit_job => configured_job_rule(command, &classification, config)?,
         _ => None,

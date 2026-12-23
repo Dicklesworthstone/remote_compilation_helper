@@ -5,7 +5,7 @@
 //! source-fingerprinted loader so both entry points observe identical policy.
 
 use crate::{
-    CompilationKind, HookInput, HookOutput, OutputVisibility, RchConfig, classify_command,
+    CompilationKind, HookInput, HookOutput, OutputVisibility, RchConfig, classify_shell_line,
     declined_compilation_due_to_structure,
 };
 use std::borrow::Cow;
@@ -241,7 +241,7 @@ pub fn fast_passthrough_allows(
         return true;
     }
     let command = hook_input.tool_input.command.as_ref();
-    if classify_command(command.trim()).is_compilation
+    if classify_shell_line(command.trim()).is_compilation
         || declined_compilation_due_to_structure(command).is_some()
         || requires_remote_build(command)
     {
@@ -342,17 +342,6 @@ pub fn process_hook_command_with_jobs_hint(
     decide_shell_command(command, may_have_job_rules, load_config)
 }
 
-/// What the hook puts in place of a command that it offloads.
-pub fn offloaded_command(command: &str, classification: &crate::Classification) -> String {
-    match (
-        &classification.command_prefix,
-        &classification.extracted_command,
-    ) {
-        (Some(prefix), Some(extracted)) => format!("{prefix}rch exec -- {extracted}"),
-        _ => format!("rch exec -- {command}"),
-    }
-}
-
 fn decide_shell_command(
     command: &str,
     may_have_job_rules: impl FnOnce() -> bool,
@@ -360,7 +349,7 @@ fn decide_shell_command(
 ) -> HookOutput {
     let trimmed = command.trim();
     let classify_start = Instant::now();
-    let classification = classify_command(trimmed);
+    let classification = classify_shell_line(trimmed);
     let classification_duration = classify_start.elapsed();
 
     if !classification.is_compilation {
@@ -497,7 +486,7 @@ fn decide_shell_command(
             ));
         }
     }
-    let modified = offloaded_command(command, &classification);
+    let modified = classification.offloaded_command(command);
     if classification.command_prefix.is_some() {
         HookOutput::rewrite_with_permission_check(modified)
     } else {
@@ -648,7 +637,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let calls = AtomicUsize::new(0);
-        let output = process_hook(request("Bash", "cargo build ; cargo test"), || {
+        let output = process_hook(request("Bash", "cargo build | sh ; cargo clean"), || {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(RchConfig::default())
         });
@@ -701,7 +690,7 @@ mod tests {
         // Structure-declined compilation still loads config once for visibility/force_remote.
         let declined_calls = AtomicUsize::new(0);
         let declined = process_hook_with_jobs_hint(
-            request("Bash", "cargo check || echo failed"),
+            request("Bash", "cargo check | sh || echo failed"),
             || false,
             || {
                 declined_calls.fetch_add(1, Ordering::SeqCst);

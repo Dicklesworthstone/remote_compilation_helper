@@ -238,7 +238,7 @@ log_level = "info"                   # base level; RCH_LOG_LEVEL, --verbose, RUS
 
 [queue]
 enabled = false                      # daemon-side queue; hook-side RCH_QUEUE_WHEN_BUSY is what agents see
-max_depth = 100                      # 0 = unlimited
+max_depth = 100                      # 0 = unlimited; a waiting client asks a full queue again
 timeout_secs = 300                   # cap on a compilation's queue wait; an --job wait may run to 24 h
 
 [cache_cleanup]

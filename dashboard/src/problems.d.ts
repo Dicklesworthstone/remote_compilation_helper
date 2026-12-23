@@ -1,16 +1,19 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildTuple, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RecentBuild, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
 
 export function queueBlockers(value: unknown): SelectionBlocker[];
 export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
 export function buildTimingFields(slot: unknown): { timing_ms?: BuildTiming };
+export function packBuildCompletion(record: unknown): NonNullable<BuildTuple[8]> | null;
+export function buildCompletionFields(slot: unknown): Pick<RecentBuild, "id" | "cancellation">;
 
 export function placementHold(status: unknown): PlacementHold | null;
 export function workerTags(tags: unknown): string[];
 export function validGrowthCap(value: unknown): value is number;
 export function growthCap(d: Dispatcher, worker: string, endpoint?: Pick<Worker, "host" | "user">): GrowthCap | null;
 export function poolPolicy(d: Dispatcher): {
+  worker_conflicts: Worker[];
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
   growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;
@@ -23,6 +26,7 @@ export function diskUsagePct(sample: Pick<WorkerPressure, "disk_free_gb" | "disk
 export function historyDiskFree(point: HistoryPoint, snap: Snapshot): number | null;
 export function pressureReason(pressure: WorkerPressure, diskUsedPct: number | null, fallback: string): string;
 export function recordLocation(value: unknown): "remote" | "local" | "unknown";
+export function recentWorkerBuilds(builds: readonly RecentBuild[], workerId: string): RecentBuild[];
 export function buildWindow(d: Dispatcher): BuildWindow;
 export function retainedCoverage(devs: readonly Dispatcher[]): {
   reporting: number;
@@ -78,7 +82,9 @@ export const SEVERITY_RANK: Record<ProblemSeverity, number>;
 export const PROBLEM_KINDS: Record<string, ProblemKindInfo>;
 export function exactBuildId(value: unknown, exactText?: boolean): string | null;
 export function canonicalWrapper(value: unknown): string | null;
-export function jobInspection(row: { local_wrapper_id?: string | null }): string | null;
+export function orphanStatus(tuple: unknown, exactIds: boolean): ActiveBuild["orphan_status"];
+export function orphanNotice(row: ActiveBuild): string | null;
+export function jobInspection(row: { local_wrapper_id?: string | null; orphan_status?: ActiveBuild["orphan_status"] }): string | null;
 export function jobRecoveryHint(b: ActiveBuild): string | null;
 
 export type ProblemWorker = Worker & { health: string; reason?: string; healthReason?: string };

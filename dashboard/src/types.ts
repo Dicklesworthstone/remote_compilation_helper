@@ -105,8 +105,21 @@ export type BuildTiming = Partial<Record<
   number
 >>;
 
+/** The daemon's cancellation decision is independent of the command exit. */
+export interface BuildCancellation {
+  reason_code: "user" | "timeout" | "stuck_detector" | "queue_eviction" | "phantom_build_forgotten";
+  origin?: string;
+  final_state?: "completed" | "failed" | "forgotten";
+  escalation_stage?: "none" | "term" | "remote_kill" | "sigkill";
+  remote_kill_attempted?: boolean;
+  cleanup_ok?: boolean;
+}
+
 /** One recent build, as `classifyDispatcher()` hands it to the UI. */
 export interface RecentBuild {
+  /** Exact decimal ID scoped to the dispatcher. */
+  id?: string;
+  cancellation?: BuildCancellation;
   project: string | null;
   command: string | null;
   /** "Remote" | "Local" */
@@ -135,8 +148,8 @@ export type InternedString = string | number | null;
 /**
  * The WIRE form of a `RecentBuild`.
  *
- * The first seven slots are stable. The optional tail holds versioned phase
- * measurements in milliseconds. Older readers ignore it. The dev-machine drawer
+ * The first seven slots are stable. Versioned phase timings and completion
+ * evidence follow independently. Older readers ignore them. The dev-machine drawer
  * renders six and uses `command` as the row tooltip, and both classifiers count
  * `location` to decide whether the box is offloading — so none can be dropped.
  * The key names can: 121 builds on a 10-machine fleet repeated the same 84
@@ -157,7 +170,8 @@ export type BuildTuple = [
   duration_ms: number | null,
   exit_code: number | null,
   completed_at: string | null,
-  timing?: [version: 1, ...ms: (number | null)[]],
+  timing?: [version: 1, ...ms: (number | null)[]] | null,
+  completion?: [version: 1, id: string | null, cancellation?: BuildCancellation],
 ];
 
 /** One remediation hint, as `classifyDispatcher()` hands it to the UI. */
@@ -231,8 +245,8 @@ export interface Issue {
  * Wire form of an active build with rchd's stall detectors:
  * `[id, project, worker, command, started_at, heartbeat_age_secs,
  *   progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
- *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?]`.
- * Collectors append the last two fields together for a known journal.
+ *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?,
+ *   orphan_status?]`. A missing journal leaves two nulls before orphan_status.
  */
 export type ActiveBuildTuple = [
   id: string | null,
@@ -249,8 +263,9 @@ export type ActiveBuildTuple = [
   confidence: number | null,
   slots: number | null,
   build_age_secs: number | null,
-  local_wrapper_id?: string,
+  local_wrapper_id?: string | null,
   detector_slots_owned?: number | null,
+  orphan_status?: "orphaned" | "unverified",
 ];
 
 export interface ActiveBuild {
@@ -270,6 +285,8 @@ export interface ActiveBuild {
   build_age_secs: number | null;
   local_wrapper_id: string | null;
   detector_slots_owned: number | null;
+  /** Restart admission evidence for a stopped hook. Absence implies no verdict. */
+  orphan_status: "orphaned" | "unverified" | null;
 }
 
 /** One cause from the waiter's latest selection round, in daemon order. */
@@ -504,6 +521,8 @@ export interface Dispatcher {
    * expands from this row, skipping the nulls.
    */
   pool_slots: (WorkerSlotPair | null)[];
+  /** Local observations whose worker ID has no unambiguous fleet column. */
+  pool_conflicts_v1?: Worker[];
   /** Observed administrative holds by worker ID. Omitted on older or incomplete inventories. */
   pool_holds_v1?: Record<string, PlacementHold>;
   /** Explicit growth limits for this inventory. Absence gives no admission guarantee. */
@@ -619,6 +638,7 @@ export interface DispatcherView extends Dispatcher {
    * Slot readings are independent of administrative restrictions.
    */
   workers: DispatcherWorkerSlots[];
+  worker_conflicts: WorkerView[];
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
   growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;

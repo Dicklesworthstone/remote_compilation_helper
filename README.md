@@ -200,7 +200,8 @@ RCH explicitly does **not** intercept local-mutating or interactive patterns (ex
   `nix profile`, `nix flake update`, `nix store gc`, `nix-env`, `nix-shell`
 - Watch modes, and pipelines, redirects or background jobs that offloading could change.
   Simple forms such as `cargo build > log.txt`, `cargo build | tee log.txt` and
-  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine.
+  `cargo build &` are offloaded; the redirect, pipe or `&` stays on your machine. So are
+  the builds in a list such as `cd app; cargo test || echo failed`.
 
 ### How RCH reads a shell command
 
@@ -218,6 +219,21 @@ reason. The hook can make this decision without probing every worker.
 | `cargo clean` | The caller wants to modify the local target directory. |
 | `cargo check --lib 2>&1 \| head -n 20` | The hook can keep this output filter on the caller and offload the build. |
 | `cat input \| cargo test` | Moving just the test would separate it from its input stream. |
+| `cd app; cargo test \|\| echo failed` | Only `cargo test` goes to a worker. Your shell runs the rest and sees the test's exit status. |
+
+The hook reads a whole list of commands joined by `;`, `&&`, `||`, `&` or line
+breaks. It puts `rch exec -- ` in front of each build that can go to a worker and
+changes nothing else in the line. Four kinds of lines run as they are:
+
+- Lines with a heredoc, a subshell or group, `$(…)`, backquotes, a loop, `if`,
+  `case` or a function. The hook does not follow those.
+- Lines that replace `PATH` before the build, since your shell might then not find `rch`.
+- Lists that export a variable before the build which RCH does not send along, for
+  example `export RUSTFLAGS=-Dwarnings; cargo build`. Write it in front of the build
+  instead (`RUSTFLAGS=-Dwarnings cargo build`), and it goes with it. RCH takes care of
+  `CARGO_TARGET_DIR`, `TMPDIR`, `RUSTUP_TOOLCHAIN`, Cargo's profile settings and its
+  own `RCH_*` variables.
+- Lines that set `RCH_SHIM_LOCAL_IDE=1`, which keeps a build on this machine.
 
 This distinction matters when diagnosing a surprising decision. For example,
 the following prints the classifier's answer alongside the hook's decision.
@@ -3753,7 +3769,7 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
 | Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE`; per call `rch exec --require-remote` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
 | Force remote (fail-open) | `RCH_FORCE_REMOTE` | Always attempt offload (bypass local-time/speedup gating) but still fail open to local. Distinct from `RCH_REQUIRE_REMOTE`. |
-| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts) and refuses more at once. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. |
+| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts). A build that finds the queue full asks again every 10 to 15 seconds, and is refused when its own wait is used up. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |

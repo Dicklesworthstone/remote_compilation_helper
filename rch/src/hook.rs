@@ -750,9 +750,10 @@ async fn readmit_with_full_disk_budget<'a>(
     ask: impl AsyncFn(&[WorkerId], bool) -> anyhow::Result<Option<SelectionResponse>>,
 ) -> anyhow::Result<Option<(SelectionResponse, &'a [WorkerId])>> {
     for (workers, wait) in [(same_worker, false), (allowed_workers, wait_for_worker)] {
-        if let Some(response) = ask(workers, wait).await?
-            && (response.worker.is_some() || selection_cancelled_before_start(&response))
-        {
+        let Some(response) = ask(workers, wait).await? else {
+            continue;
+        };
+        if response.worker.is_some() || selection_cancelled_before_start(&response) {
             return Ok(Some((response, workers)));
         }
     }
@@ -1231,6 +1232,8 @@ fn is_restart_barrier_refusal(response: &SelectionResponse) -> bool {
         )
 }
 
+const RESTART_WAIT_NOTICE: &str = "[RCH] waiting: daemon admission paused; inspect `rch daemon admission status --json` for the cause and recovery deadline";
+
 /// Wait (bounded) while a daemon restart holds admission closed, keeping the
 /// durable lease's heartbeat fresh and telling the caller once why it waits.
 /// `refused`: the daemon has just refused this build because of the barrier.
@@ -1252,7 +1255,7 @@ async fn await_restart_admission(
         std::time::Duration::from_secs(1),
         || {
             if polls == 0 {
-                reporter.summary("[RCH] waiting: daemon admission paused; inspect `rch daemon admission status --json` for the cause and recovery deadline");
+                reporter.summary(RESTART_WAIT_NOTICE);
             }
             if polls.is_multiple_of(10) {
                 durable_lease.heartbeat("restart_admission_wait")?;
@@ -2242,6 +2245,35 @@ struct RemoteRetryBudget {
     source_content_receipt: bool,
     /// Tried workers whose latest refusal was a lack of CPU slots or disk.
     full_workers: Vec<WorkerId>,
+    restart: RetryRestartWait,
+}
+
+/// Waiting for a daemon restart between the attempts of one build.
+struct RetryRestartWait {
+    /// The bound of each wait, and zero once a wait has used it up: a daemon
+    /// that stayed closed for that long is not waited for again.
+    bound: std::cell::Cell<Duration>,
+    /// The caller lets a build queue while all workers are busy.
+    queue_when_busy: bool,
+    /// Admission reopened during one of the waits.
+    reopened: std::cell::Cell<bool>,
+}
+
+impl RetryRestartWait {
+    fn new(bound: Duration, queue_when_busy: bool) -> Self {
+        Self {
+            bound: std::cell::Cell::new(bound),
+            queue_when_busy,
+            reopened: std::cell::Cell::new(false),
+        }
+    }
+
+    /// A restarted daemon calls every worker busy that has not reported to it
+    /// yet. After a restart that answer is no reason to give the build up,
+    /// whatever ended its last attempt.
+    fn may_queue(&self) -> bool {
+        self.queue_when_busy && self.reopened.get()
+    }
 }
 
 impl RemoteRetryBudget {
@@ -2346,36 +2378,44 @@ async fn try_retry_on_bigger_worker(
     if fault.worker_was_full() {
         budget.full_workers.push(fault.failed_worker.clone());
     }
+    let restart = &budget.restart;
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
-        dispatch_retry_selection(durable_lease, released_build, async || {
-            daemon_ipc::query_daemon_with_mode(
-                socket_path,
-                project,
-                daemon_ipc::CoreRequest {
-                    cores,
-                    ..estimated_cores
-                },
-                disk_headroom_gib,
-                remote_command,
-                toolchain,
-                required_runtime,
-                command_priority,
-                None, // the first selection reported the classification time
-                Some(std::process::id()),
-                Some(&wrapper_id),
-                wait_for_worker,
-                preferred,
-                job_mode,
-                required_tools,
-                daemon_ipc::SelectionQueryIntent::Retry {
-                    original_workers: worker_pin,
-                },
-                Some(source_topology),
-                source_mode,
-            )
-            .await
-        })
+        select_for_retry(
+            durable_lease,
+            released_build,
+            socket_path,
+            restart,
+            reporter,
+            async || {
+                daemon_ipc::query_daemon_with_mode(
+                    socket_path,
+                    project,
+                    daemon_ipc::CoreRequest {
+                        cores,
+                        ..estimated_cores
+                    },
+                    disk_headroom_gib,
+                    remote_command,
+                    toolchain,
+                    required_runtime,
+                    command_priority,
+                    None, // the first selection reported the classification time
+                    Some(std::process::id()),
+                    Some(&wrapper_id),
+                    wait_for_worker,
+                    preferred,
+                    job_mode,
+                    required_tools,
+                    daemon_ipc::SelectionQueryIntent::Retry {
+                        original_workers: worker_pin,
+                    },
+                    Some(source_topology),
+                    source_mode,
+                )
+                .await
+            },
+        )
         .await
     };
 
@@ -2437,6 +2477,17 @@ async fn try_retry_on_bigger_worker(
                     worker_id: chosen,
                 });
             }
+            // Every other worker would get the same answer. It says nothing
+            // about this one, so do not report the build as impossible.
+            Some(response) if is_restart_barrier_refusal(&response) => {
+                reporter.summary(
+                    "[RCH] retry: the daemon did not reopen admission in time; not trying another worker",
+                );
+                busy_workers.push(chosen);
+                return Ok(RetryWorkerSelection::TemporarilyUnavailable {
+                    worker_ids: busy_workers,
+                });
+            }
             Some(response) => {
                 if response.reason == SelectionReason::AllWorkersBusy {
                     busy_workers.push(chosen.clone());
@@ -2458,14 +2509,14 @@ async fn try_retry_on_bigger_worker(
     }
     // No idle worker took the build, but untried healthy ones are only busy. If
     // the refusal concerned just the failed worker (its disk, CPU or source
-    // tree) and the caller permits queueing, wait once for those rather than
-    // failing at once with exit 120.
+    // tree) or the daemon has restarted since, and the caller permits queueing,
+    // wait once for those rather than failing at once with exit 120.
     //
     // With none of those left, a build pinned to one worker has nowhere else to
     // go, and that worker may only have been full (bd-skhca). Queue for the
     // full workers again, as the first request would have, had rchd known. The
     // release of a build with a disk budget makes rchd measure them anew.
-    let may_queue = fault.allows_queued_retry_on_busy();
+    let may_queue = fault.allows_queued_retry_on_busy() || restart.may_queue();
     let mut queue_for = busy_workers.clone();
     let mut queue_cores = busy_cores;
     if queue_for.is_empty() && may_queue {
@@ -2540,6 +2591,76 @@ async fn dispatch_retry_selection(
             Ok(None)
         }
     }
+}
+
+/// Ask for a retry's worker, sitting out a daemon restart as a first request
+/// does (bd-99f5u). While a restart holds admission closed, rchd refuses every
+/// selection, so each candidate in turn would look unusable and the build would
+/// end although no worker was asked.
+/// The answer is still the restart refusal if admission did not reopen in time.
+async fn select_for_retry(
+    lease: &DurableLeaseWriter,
+    released_build: Option<u64>,
+    socket_path: &str,
+    restart: &RetryRestartWait,
+    reporter: &HookReporter,
+    mut query: impl AsyncFnMut() -> anyhow::Result<SelectionResponse>,
+) -> anyhow::Result<Option<SelectionResponse>> {
+    for _ in 0..3 {
+        let answer = dispatch_retry_selection(lease, released_build, &mut query).await?;
+        if !answer.as_ref().is_some_and(is_restart_barrier_refusal) {
+            return Ok(answer);
+        }
+        let waited = await_restart_between_attempts(
+            lease,
+            released_build,
+            socket_path,
+            restart.bound.get(),
+            reporter,
+        )
+        .await?;
+        if waited == RestartAdmissionWait::StillClosed {
+            restart.bound.set(Duration::ZERO);
+            break;
+        }
+        restart.reopened.set(true);
+    }
+    // Also after a wait in vain. A cancellation may have come in meanwhile,
+    // and rchd answers that before it looks at the barrier. Without asking,
+    // the build could go on to run locally.
+    dispatch_retry_selection(lease, released_build, query).await
+}
+
+/// The daemon has just refused a retry because of a restart, so nothing is
+/// queued for it. Wait for admission to reopen, then give the lease back to the
+/// released previous attempt, from which the next selection starts.
+async fn await_restart_between_attempts(
+    lease: &DurableLeaseWriter,
+    released_build: Option<u64>,
+    socket_path: &str,
+    restart_wait: std::time::Duration,
+    reporter: &HookReporter,
+) -> anyhow::Result<RestartAdmissionWait> {
+    let mut intent = lease.begin_retry_restart_wait(released_build)?;
+    let mut polls: u32 = 0;
+    let outcome = wait_for_restart_admission(
+        || restart_admission_is_closed(socket_path),
+        true,
+        restart_wait,
+        std::time::Duration::from_secs(1),
+        || {
+            if polls == 0 {
+                reporter.summary(RESTART_WAIT_NOTICE);
+            } else if polls.is_multiple_of(10) {
+                lease.renew_retry_restart_wait(&mut intent)?;
+            }
+            polls = polls.saturating_add(1);
+            Ok(())
+        },
+    )
+    .await?;
+    lease.restore_after_unadmitted_retry(intent)?;
+    Ok(outcome)
 }
 
 // ---------------------------------------------------------------------------
@@ -3282,6 +3403,40 @@ impl DurableLeaseWriter {
         &self,
         released_build: Option<u64>,
     ) -> anyhow::Result<RetrySelectionIntent> {
+        self.set_aside_released_attempt(released_build, "selection_pending")
+    }
+
+    /// The same step for a retry that waits for a daemon restart to finish. No
+    /// query is outstanding, so the lease takes the phase the restart does not
+    /// wait for. With the previous build in it, it would hold up the restart
+    /// that this wrapper is waiting for.
+    fn begin_retry_restart_wait(
+        &self,
+        released_build: Option<u64>,
+    ) -> anyhow::Result<RetrySelectionIntent> {
+        self.set_aside_released_attempt(released_build, "restart_admission_wait")
+    }
+
+    /// Keep a waiting retry's lease fresh. The intent follows it, because the
+    /// previous attempt may only replace exactly the lease it was set aside for.
+    fn renew_retry_restart_wait(&self, intent: &mut RetrySelectionIntent) -> anyhow::Result<()> {
+        let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(
+            *lease == intent.pending,
+            "retry journal changed during the restart wait; retry refused"
+        );
+        let mut next = lease.clone();
+        next.heartbeat("restart_admission_wait", now_unix_ms());
+        self.publish_transition(&mut lease, next.clone())?;
+        intent.pending = next;
+        Ok(())
+    }
+
+    fn set_aside_released_attempt(
+        &self,
+        released_build: Option<u64>,
+        phase: &str,
+    ) -> anyhow::Result<RetrySelectionIntent> {
         let mut lease = self.lease.lock().unwrap_or_else(|p| p.into_inner());
         let released_build = released_build
             .context("previous daemon reservation release is unconfirmed; retry refused")?;
@@ -3320,7 +3475,7 @@ impl DurableLeaseWriter {
         pending.exit_code = None;
         pending.terminal_acknowledged = false;
         pending.state = rch_common::job_identity::JobLifecycleState::Queued;
-        pending.heartbeat("selection_pending", now_unix_ms());
+        pending.heartbeat(phase, now_unix_ms());
         #[cfg(unix)]
         if let Some(writer) = self.current_loaded_writer(&lease)? {
             writer.publish_transition(&mut lease, pending.clone())?;
@@ -3470,9 +3625,14 @@ impl DurableLeaseWriter {
             .lease
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // An aborted heartbeat task of the previous attempt may still write once.
+        let current = if lease.phase == "restart_admission_wait" {
+            matches!(phase, "restart_admission_wait" | "admission")
+        } else {
+            !selection_is_pending(&lease) || phase == "selection_unconfirmed"
+        };
         anyhow::ensure!(
-            !lease.terminal_acknowledged
-                && (!selection_is_pending(&lease) || phase == "selection_unconfirmed"),
+            !lease.terminal_acknowledged && current,
             "selection is pending; stale heartbeat refused"
         );
         let mut next = lease.clone();
@@ -6477,6 +6637,7 @@ pub async fn run_exec(
         },
         source_content_receipt,
         full_workers: Vec::new(),
+        restart: RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
     let mut attempts = Vec::new();
@@ -7093,31 +7254,38 @@ pub async fn run_exec(
             };
             let released_build = release_acknowledged.then_some(remote_build_id);
             let ask = async |workers: &[WorkerId], wait: bool| {
-                dispatch_retry_selection(&durable_lease, released_build, async || {
-                    daemon_ipc::query_daemon_with_mode(
-                        &config.general.socket_path,
-                        &selection_project,
-                        core_request,
-                        cold_gib.max(config.compilation.disk_headroom_gib),
-                        &remote_command,
-                        toolchain.as_ref(),
-                        required_runtime,
-                        command_priority,
-                        None, // the first selection reported the classification time
-                        Some(std::process::id()),
-                        Some(&wrapper_id),
-                        daemon_ipc::WorkerWait { wait, remote_only },
-                        workers,
-                        classification.kind == Some(CompilationKind::Job),
-                        &required_tools,
-                        daemon_ipc::SelectionQueryIntent::Retry {
-                            original_workers: &preferred_workers,
-                        },
-                        Some(&source_topology),
-                        source_mode,
-                    )
-                    .await
-                })
+                select_for_retry(
+                    &durable_lease,
+                    released_build,
+                    &config.general.socket_path,
+                    &retry_budget.restart,
+                    &reporter,
+                    async || {
+                        daemon_ipc::query_daemon_with_mode(
+                            &config.general.socket_path,
+                            &selection_project,
+                            core_request,
+                            cold_gib.max(config.compilation.disk_headroom_gib),
+                            &remote_command,
+                            toolchain.as_ref(),
+                            required_runtime,
+                            command_priority,
+                            None, // the first selection reported the classification time
+                            Some(std::process::id()),
+                            Some(&wrapper_id),
+                            daemon_ipc::WorkerWait { wait, remote_only },
+                            workers,
+                            classification.kind == Some(CompilationKind::Job),
+                            &required_tools,
+                            daemon_ipc::SelectionQueryIntent::Retry {
+                                original_workers: &preferred_workers,
+                            },
+                            Some(&source_topology),
+                            source_mode,
+                        )
+                        .await
+                    },
+                )
                 .await
             };
             if let Some((next_response, workers)) =
@@ -7472,20 +7640,23 @@ pub async fn run_exec(
                             ),
                         },
                     )
-                } else if !job && runtime_signal == Some(RuntimeSignal::CargoChild) {
+                } else if !job
+                    && let Some(RuntimeSignal::CargoChild(signal)) = runtime_signal
+                    && is_runtime_fault_signal(signal)
+                {
                     // Cargo wraps a child's SIGILL as exit 101. Its typed
                     // health report was sent while this build still owned the
                     // endpoint; preserve the existing bounded retry behavior.
                     warn!(
                         "Remote build child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested; retrying elsewhere",
-                        signal_name(4),
+                        signal_name(signal),
                         worker.id,
                         result.exit_code
                     );
                     RetryableRemoteFault::new(
                         format!(
                             "{} observed in Cargo child (exit {}); runtime cause unverified",
-                            signal_name(4),
+                            signal_name(signal),
                             result.exit_code
                         ),
                         worker.id.clone(),
@@ -7495,12 +7666,13 @@ pub async fn run_exec(
                             summary: format!(
                                 "[RCH] remote {} build child killed ({}; cause unverified)",
                                 worker.id,
-                                signal_name(4)
+                                signal_name(signal)
                             ),
                         },
                     )
-                } else if !job && let Some(RuntimeSignal::Supervised(signal)) = runtime_signal {
-                    // The exit code cannot distinguish OOM from an external
+                } else if !job && let Some(signal) = runtime_signal.map(RuntimeSignal::number) {
+                    // Neither the exit code nor Cargo's report of a killed
+                    // compiler (exit 101) can distinguish OOM from an external
                     // kill or SSH/session cleanup. Preserve the retry policy.
                     warn!(
                         "Remote build killed by {} (exit {}) on {} — cause unconfirmed; inspect worker OOM and SSH/session logs; will retry on another worker if available",
@@ -7529,8 +7701,10 @@ pub async fn run_exec(
                     // Genuine build/test failure retains its observed status;
                     // finish the existing ack attempt before exposing state.
                     reporter.summary(&format!(
-                        "[RCH] remote {} failed (exit {})",
-                        worker.id, result.exit_code
+                        "[RCH] remote {} failed (exit {}){}",
+                        worker.id,
+                        result.exit_code,
+                        killed_compiler_note(result.exit_code, &result.stderr)
                     ));
                     if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal()
                     {
@@ -8400,8 +8574,9 @@ use remote_result::{
     RefusalDisposition, RefusalSource, RuntimeSignal, SourceSyncReport, SourceSyncRoot,
     compiler_retry_allowed, detect_cargo_workspace_inheritance_failure,
     detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
-    is_runtime_fault_signal, is_toolchain_failure, machine_output, remote_failure_is_disk_full,
-    remote_failure_is_worker_fault, retryable_runtime_signal, set_machine_output, signal_name,
+    is_runtime_fault_signal, is_toolchain_failure, killed_compiler_note, machine_output,
+    remote_failure_is_disk_full, remote_failure_is_worker_fault, retryable_runtime_signal,
+    set_machine_output, signal_name,
 };
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster
@@ -8966,19 +9141,24 @@ async fn handle_selection_response(
                         worker.id,
                         signal_name(signal)
                     ));
-                } else if runtime_signal == Some(RuntimeSignal::CargoChild) {
+                } else if let Some(RuntimeSignal::CargoChild(signal)) = runtime_signal {
                     // Distinguish Cargo's child signal from an ordinary test
                     // failure without guessing the hardware cause.
                     warn!(
-                        "Remote command's child killed by {} on {} (cargo exit {}); cause unverified, runtime bypass requested",
-                        signal_name(4),
+                        "Remote command's child killed by {} on {} (cargo exit {}); cause unverified{}",
+                        signal_name(signal),
                         worker.id,
-                        exit_code
+                        exit_code,
+                        if is_runtime_fault_signal(signal) {
+                            ", runtime bypass requested"
+                        } else {
+                            ""
+                        }
                     );
                     reporter.summary(&format!(
                         "[RCH] remote {} build child killed ({}; cause unverified)",
                         worker.id,
-                        signal_name(4)
+                        signal_name(signal)
                     ));
                 } else if exit_code == EXIT_TEST_FAILURES {
                     // Cargo test exit 101: tests ran but some failed
@@ -8986,7 +9166,11 @@ async fn handle_selection_response(
                         "Remote tests failed (exit 101) on {}, replacing with exit code for transparency",
                         worker.id
                     );
-                    reporter.summary(&format!("[RCH] remote {} tests failed", worker.id));
+                    reporter.summary(&format!(
+                        "[RCH] remote {} tests failed{}",
+                        worker.id,
+                        killed_compiler_note(exit_code, &result.stderr)
+                    ));
                 } else if exit_code == EXIT_BUILD_ERROR {
                     // Build/compilation error
                     info!(

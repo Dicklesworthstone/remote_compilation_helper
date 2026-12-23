@@ -788,8 +788,10 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same probe through the two ways ordinary builds reach RCH: a command
-/// that the PreToolUse hook rewrote, and a plain `cargo` that finds the shim.
+/// The same probe through the ways ordinary work reaches RCH: a build that the
+/// PreToolUse hook rewrote, alone and inside a shell list; a program that a
+/// configured job rule sends; and a plain `cargo` that finds the shim. Before
+/// each run, `rch admit` must have announced what then happens.
 /// Needs the setup of `strict_remote_delivery`, and `rch-hook` beside `rch`.
 #[test]
 #[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
@@ -797,6 +799,7 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use serde_json::{Value, json};
     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
 
@@ -843,7 +846,53 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
         Ok(rewritten.with_context(|| reply.to_string())?.to_owned())
     };
 
-    for (route, path) in [("hook", &hook_path), ("shim", &shim_path)] {
+    // The job's program leaves a folder behind, so a start on this machine
+    // would show even if its output were lost.
+    let program = project.path().join("probe.sh");
+    std::fs::write(
+        &program,
+        "#!/bin/sh\nmkdir \"started-$2\" || exit 99\nprintf 'rch-probe %s\\n' \"$2\"\n\
+         printf '%s\\n' \"$@\"\nexit \"$3\"\n",
+    )?;
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::create_dir(project.path().join(".rch"))?;
+    std::fs::write(
+        project.path().join(".rch/config.toml"),
+        "[jobs]\nintercept_enabled = true\n\n[[jobs.rules]]\nname = \"probe\"\n\
+         argv_prefix = [\"./probe.sh\"]\n",
+    )?;
+    let preview = |typed: &str, worker: &str| -> anyhow::Result<String> {
+        let output = Command::new(rch)
+            .args(["--json", "admit", "--worker", worker, "--require-remote"])
+            .args(["--", typed])
+            .current_dir(project.path())
+            .output()?;
+        let answer: Value = serde_json::from_slice(&output.stdout)
+            .with_context(|| format!("no preview of {typed}: {output:?}"))?;
+        let recommendation = answer["data"]["recommendation"].as_str();
+        Ok(recommendation
+            .with_context(|| answer.to_string())?
+            .to_owned())
+    };
+    // A new daemon first has to learn what its worker can do. Until then it
+    // announces "queue", even for a worker that does not exist.
+    let asked = Instant::now();
+    while preview("cargo build -j 1", &worker)? != "offload" {
+        ensure!(
+            asked.elapsed().as_secs() < 120,
+            "{worker} would not take a build"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    // "queue": the build would wait for its worker first.
+    let goes_out = |announced: &str| matches!(announced, "offload" | "queue");
+
+    for (route, path) in [
+        ("hook", &hook_path),
+        ("list", &hook_path),
+        ("job", &hook_path),
+        ("shim", &shim_path),
+    ] {
         for exit in [0, 17, 120] {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
             let code = exit.to_string();
@@ -857,14 +906,27 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
                 "toon",
                 "two words",
             ];
-            let typed = format!(
-                "cargo run --quiet --offline -j 1 -- {}",
-                shell_words::join(args)
-            );
-            let line = if route == "hook" {
-                rewrite(&typed)?
-            } else {
+            let words = shell_words::join(args);
+            let build = format!("cargo run --quiet --offline -j 1 -- {words}");
+            let printed = format!("rch-probe {nonce}\nrch-argv {args:?}\n");
+            // What is typed, its exit status, and all of its output.
+            let (typed, status, expected) = match route {
+                "list" => (
+                    format!("echo before; {build}; echo \"after $?\""),
+                    0,
+                    format!("before\n{printed}after {exit}\n"),
+                ),
+                "job" => (
+                    format!("./probe.sh {words}"),
+                    exit,
+                    format!("rch-probe {nonce}\n{}\n", args.join("\n")),
+                ),
+                _ => (build, exit, printed),
+            };
+            let line = if route == "shim" {
                 typed.clone()
+            } else {
+                rewrite(&typed)?
             };
             let run = |worker: &str| {
                 Command::new("sh")
@@ -877,18 +939,28 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
             };
             // Refused first: had it run anyway, its report folder would make
             // the real run below fail.
+            let announced = preview(&typed, "no-such-worker")?;
             let refused = run("no-such-worker")?;
-            ensure!(
+            let shown = String::from_utf8_lossy(&refused.stdout);
+            let failed = if route == "list" {
+                shown.starts_with("before\nafter ") && shown != "before\nafter 0\n"
+            } else {
                 !refused.status.success()
-                    && !String::from_utf8_lossy(&refused.stdout).contains(&nonce),
-                "{route} {exit}: a refused command must not run: {refused:?}"
+            };
+            ensure!(
+                !goes_out(&announced)
+                    && failed
+                    && !shown.contains(&nonce)
+                    && !project.path().join(format!("started-{nonce}")).exists(),
+                "{route} {exit}: announced {announced}, and must not run: {refused:?}"
             );
+            let announced = preview(&typed, &worker)?;
+            ensure!(goes_out(&announced), "{route} {exit}: {announced}");
             let started = Instant::now();
             let output = run(&worker)?;
             let stdout = std::str::from_utf8(&output.stdout)?;
             ensure!(
-                output.status.code() == Some(exit)
-                    && stdout == format!("rch-probe {nonce}\nrch-argv {args:?}\n"),
+                output.status.code() == Some(status) && stdout == expected,
                 "{route} {exit}: {line}: {output:?}"
             );
             eprintln!(

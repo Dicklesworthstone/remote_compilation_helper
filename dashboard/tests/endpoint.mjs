@@ -160,10 +160,13 @@ try {
     const job = { project_id: "demo", command: "cargo test" };
     const status = { ok: true, text: JSON.stringify({
       daemon: dev.daemon, test_stats, workers,
+      admission: { orphaned_build_ids: [42, 43], active_build_ids: [] },
       active_builds: [{
         ...job, worker_id: worker.id, id_text: "42", slots: 3, local_wrapper_id: owner,
         detector_hook_alive: false, detector_heartbeat_stale: true,
         detector_progress_stale: true, detector_slots_owned: 3,
+      }, {
+        ...job, worker_id: worker.id, id_text: "43", slots: 2, detector_hook_alive: false,
       }],
       queued_builds: [{ ...job, id_text: "9223372036854775809", position: 1, local_wrapper_id: waiter }],
     }) };
@@ -374,6 +377,13 @@ if (testDispatcher) {
       active.recovery_hint?.includes(`rch jobs recover ${owner}`) &&
       queued?.local_wrapper_id === waiter && queued.id === "9223372036854775809" &&
       queued.inspect === `rch jobs show ${waiter}` && !queued.recovery_hint,
+  );
+  const missingJournal = detail?.active_builds?.[1];
+  chk(
+    "encrypted snapshot keeps orphan evidence with and without a journal",
+    active?.orphan_status === "orphaned" && missingJournal?.id === "43" &&
+      missingJournal.orphan_status === "orphaned" && missingJournal.slots === 2 &&
+      missingJournal.inspect === "rch daemon admission status --json" && !missingJournal.recovery_hint,
   );
   chk(
     "encrypted snapshot binds a pinned worker to the reporting dispatcher",

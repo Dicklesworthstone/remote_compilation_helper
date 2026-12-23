@@ -350,6 +350,7 @@ closures_overlap() {
 # growth, and checks every owner without building a worker-wide root union.
 # Quarantine and identity validation still precede any overlap verdict.
 check_held_claims() {
+    held_claim_inventory=
     held_claim_names=
     held_batch_count=0
     held_batch_limit=1
@@ -415,7 +416,73 @@ $held"
     fi
 }
 
+# A claim admitted through a name that has since disappeared holds a path that
+# leads nowhere, so another owner may meanwhile hold the same folder through
+# the name that still exists. Adding the link would then put both on one tree.
+# Such a pair waits for one of them; a lone claim below the missing name, even
+# an abandoned one, does not. One pass over all records: every root below $1 is
+# compared as the root below $2 that it becomes.
+refuse_claims_joined_by_link() {
+    [ -n "$held_claim_inventory" ] || return 0
+    held_claim_names=$held_claim_inventory
+    joined_claim=$(
+        {
+            printf '%s\n%s\n' "$1" "$2" &&
+            emit_held_claim_roots physical &&
+            printf 'RCH_ROOTS_END\n'
+        } | LC_ALL=C awk '
+            NR == 1 { from = $0; next }
+            NR == 2 { to = $0; next }
+            $0 == "RCH_HELD_RECORD_BEGIN" { record++; next }
+            $0 == "RCH_HELD_RECORD_END" { next }
+            $0 == "RCH_ROOTS_END" { complete = 1; next }
+            {
+                path = $0
+                moved = (index(path "/", from "/") == 1)
+                if (moved) path = to substr(path, length(from) + 1)
+                roots++
+                root[roots] = path
+                owner[roots] = record
+                below[roots] = moved
+                key = moved SUBSEP path
+                # 0 stands for several owners and so differs from each. Not a
+                # conditional expression: mawk creates held[key] before it
+                # evaluates the right-hand side.
+                if (!(key in held)) held[key] = record
+                else if (held[key] != record) held[key] = 0
+            }
+            END {
+                if (!complete || from == "" || to == "") exit 73
+                for (i = 1; i <= roots; i++) {
+                    path = root[i]
+                    while (path != "") {
+                        key = (1 - below[i]) SUBSEP path
+                        if (key in held && held[key] != owner[i]) {
+                            print owner[i]
+                            exit 0
+                        }
+                        if (!match(path, /\/[^\/]*$/)) break
+                        path = substr(path, 1, RSTART - 1)
+                    }
+                }
+                print "disjoint"
+            }
+        '
+    ) || refuse 'cannot compare claims below the missing name'
+    [ "$joined_claim" != disjoint ] || return 0
+    report_missing_topology
+    held_name=$(printf '%s\n' "$held_claim_inventory" | sed -n "${joined_claim}p")
+    case "$held_name" in
+        /*) held_path=$held_name ;;
+        *) held_path="$registry/$held_name" ;;
+    esac
+    describe_overlap_owner "$held_path" >&2 || :
+    busy 'two source owners would share one tree through the missing name'
+}
+
 check_held_claim_batch() {
+    held_claim_inventory="${held_claim_inventory:+$held_claim_inventory
+}$held_claim_names"
     if closures_overlap "$requested" inventory lexical; then
         describe_cancelling_overlap lexical
         report_overlap_owner lexical
@@ -486,26 +553,32 @@ find_overlap_owner() (
             held_physical=$(physical_roots < "$held_path") || continue
             closures_overlap "$requested_physical" roots "$held_physical" || continue
         fi
-        held_identity=${held_path##*/}
-        held_since=$(date -u -r "$held_path" +%Y-%m-%dT%H:%M:%SZ) || held_since=unknown
-        IFS= read -r held_root < "$held_path" || held_root=unknown
-        printf 'RCH_SOURCE_OVERLAP_OWNER identity=%s held_since=%s root=%s\n' \
-            "${held_identity%%.*}" "$held_since" "$held_root"
+        describe_overlap_owner "$held_path"
         return 0
     done
 )
 
-report_overlap_owner() {
-    # A namespace refusal first says which name is missing. The owner is only
-    # in the way of creating it, and hid that cause for days (bd-v3n8d).
-    if [ "$operation" = topology ]; then
-        while IFS= read -r topology_root; do
-            [ -e "$topology_root" ] || [ -L "$topology_root" ] \
-                || printf 'RCH_SOURCE_TOPOLOGY_MISSING path=%s\n' "$topology_root" >&2
-        done <<RCH_TOPOLOGY_ROOTS
+describe_overlap_owner() {
+    held_identity=${1##*/}
+    held_since=$(date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ) || held_since=unknown
+    IFS= read -r held_root < "$1" || held_root=unknown
+    printf 'RCH_SOURCE_OVERLAP_OWNER identity=%s held_since=%s root=%s\n' \
+        "${held_identity%%.*}" "$held_since" "$held_root"
+}
+
+# A namespace refusal first says which name is missing. The owner is only in
+# the way of creating it, and hid that cause for days (bd-v3n8d).
+report_missing_topology() {
+    while IFS= read -r topology_root; do
+        [ -e "$topology_root" ] || [ -L "$topology_root" ] \
+            || printf 'RCH_SOURCE_TOPOLOGY_MISSING path=%s\n' "$topology_root" >&2
+    done <<RCH_TOPOLOGY_ROOTS
 $topology_roots
 RCH_TOPOLOGY_ROOTS
-    fi
+}
+
+report_overlap_owner() {
+    [ "$operation" != topology ] || report_missing_topology
     overlap_owner=$(find_overlap_owner "$1" 2>/dev/null) || overlap_owner=
     [ -z "$overlap_owner" ] || printf '%s\n' "$overlap_owner" >&2
 }
@@ -1012,10 +1085,13 @@ RCH_TOPOLOGY_ROOTS
     # With one name missing beside an existing directory, the mutator adds a
     # link or refuses. It moves no file, and every later claim resolves its
     # physical roots again under this mutex, so repository owners stay
-    # exclusive through the new name. Only a claim on the missing name itself
-    # or on a parent of it conflicts. A name below it overlaps exactly those.
+    # exclusive through the new name. A claim on the missing name itself or on
+    # a parent of it conflicts; a name below it overlaps exactly those. So do
+    # two claims that the link would put on one tree, checked further down.
+    topology_adds_link=
     if [ -n "$topology_missing" ] && [ -d "$topology_present" ]; then
         requested=$topology_missing/.rch-topology-link
+        topology_adds_link=1
     fi
 fi
 
@@ -1035,6 +1111,12 @@ requested_physical=$(
 check_held_claims
 
 if [ "$operation" = topology ]; then
+    if [ -n "$topology_adds_link" ]; then
+        joined_from=$(rch_realpath_m "$topology_missing") \
+            && joined_to=$(rch_realpath_m "$topology_present") \
+            || refuse 'cannot resolve topology names'
+        refuse_claims_joined_by_link "$joined_from" "$joined_to"
+    fi
     requested=$topology_roots
     # No active or complete pending lexical/physical source owner overlaps
     # what this creates: one link, or the whole tree when no name exists.

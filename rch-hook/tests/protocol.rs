@@ -215,6 +215,14 @@ fn the_websites_demo_answers_like_this_hook() {
         "cargo build &",
         "(cargo build)",
         "echo $(cargo build)",
+        "\n\n  cargo build\n",
+        "\ncd app\n\ncargo build\n",
+        "cd app\ncargo build > log 2>&1\ntail -3 log",
+        "cargo build | sh; cargo test",
+        "for i in 1 2; do cargo test; done",
+        "export PATH=/usr/bin; cargo build",
+        "export RUSTFLAGS=-Dwarnings; cargo build",
+        "RCH_REQUIRE_REMOTE=1 cargo build | sh; cargo test",
         "cargo build --artifact-dir dist",
         "cargo install ripgrep",
         "cargo fmt",
@@ -282,7 +290,14 @@ fn gemini_before_tool_rewrites_once_without_approving_or_executing() {
         json!({"hookSpecificOutput":{"tool_input":input["tool_input"]}})
     );
     assert_plain_allow(run(&input));
-    for command in ["git status", "cargo build ; cargo test"] {
+    let mut list = request("cargo build ; cargo test");
+    let reply = response(&run(&list));
+    list["tool_input"]["command"] = json!("rch exec -- cargo build ; rch exec -- cargo test");
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput":{"tool_input":list["tool_input"]}})
+    );
+    for command in ["git status", "(cargo build)"] {
         assert_plain_allow(run(&request(command)));
     }
     for (field, invalid) in [
@@ -335,6 +350,9 @@ fn compound_rewrites_keep_the_normal_permission_check() {
         "cd /tmp && cargo build",
         "cargo check && cargo test",
         "echo preparing && cargo build",
+        "cd /tmp; cargo build",
+        "cargo test && ./deploy.sh",
+        "cargo build 2>&1 | tail -5\n./run",
     ] {
         let output = response(&fixture.command(command, &[]));
         let decision = &output["hookSpecificOutput"];
@@ -372,6 +390,9 @@ fn inline_strict_policy_survives_local_config_errors_and_unsupported_structure()
         "cd project && RCH_REQUIRE_REMOTE='yes' cargo build --out-dir=dist",
         "env RCH_REQUIRE_REMOTE=ON cargo build --artifact-dir dist && cargo test",
         "RCH_REQUIRE_REMOTE=true cargo build | custom-consumer",
+        "RCH_REQUIRE_REMOTE=true cargo build | custom-consumer; cargo test",
+        "cd project; RCH_REQUIRE_REMOTE=1 cargo build --artifact-dir dist; cargo test",
+        "RCH_REQUIRE_REMOTE=1 cargo build --artifact-dir dist\nls dist",
     ] {
         assert_strict_denial(fixture.command(command, &[]));
     }

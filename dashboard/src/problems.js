@@ -110,6 +110,10 @@ function poolHolds(d) {
 
 export function poolPolicy(d) {
   const worker_holds = poolHolds(d);
+  const worker_conflicts = Array.isArray(d.pool_conflicts_v1)
+    ? d.pool_conflicts_v1.filter((w) => typeof w?.id === "string" && w.id && w.caps && w.pressure &&
+      (w.status == null || typeof w.status === "string"))
+    : [];
   const growth_caps = [];
   for (const worker of Object.keys(d.pool_growth_caps_v1 ?? {})) {
     const cap = growthCap(d, worker);
@@ -122,6 +126,7 @@ export function poolPolicy(d) {
   const reserved = d.posture === "local_only" && total > 0 && d.daemon.workers_healthy === 0 &&
     d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
   return {
+    worker_conflicts,
     worker_holds,
     growth_caps,
     workers_pinned_only,
@@ -204,6 +209,40 @@ export function exactBuildId(value, exactText = false) {
   return value;
 }
 
+// Only retain the bounded fields from BuildCancellationMetadata. The daemon
+// can preserve a confirmed command failure while cancelling the abandoned
+// wrapper, and a bare exit 130 does not establish a cancellation.
+const cancelOrigins = ["user", "timeout", "stuck_detector", "queue_eviction"];
+const cancelReasons = [...cancelOrigins, "phantom_build_forgotten"];
+const forgetOrigins = ["operator", "automatic"];
+function cancellationSummary(c) {
+  if (!c || !cancelReasons.includes(c.reason_code)) return null;
+  const origins = c.reason_code === "phantom_build_forgotten" ? forgetOrigins : cancelOrigins;
+  return {
+    reason_code: c.reason_code,
+    ...(origins.includes(c.origin) && { origin: c.origin }),
+    ...(["completed", "failed", "forgotten"].includes(c.final_state) && { final_state: c.final_state }),
+    ...(["none", "term", "remote_kill", "sigkill"].includes(c.escalation_stage) &&
+      { escalation_stage: c.escalation_stage }),
+    ...(typeof c.remote_kill_attempted === "boolean" && { remote_kill_attempted: c.remote_kill_attempted }),
+    ...(typeof c.cleanup_ok === "boolean" && { cleanup_ok: c.cleanup_ok }),
+  };
+}
+
+export function packBuildCompletion(record) {
+  const id = exactBuildId(record?.id, true);
+  const cancellation = cancellationSummary(record?.cancellation);
+  if (cancellation) return [1, id, cancellation];
+  return id === null ? null : [1, id];
+}
+
+export function buildCompletionFields(slot) {
+  if (!Array.isArray(slot) || slot[0] !== 1) return {};
+  const id = exactBuildId(slot[1], true);
+  const cancellation = cancellationSummary(slot[2]);
+  return { ...(id !== null && { id }), ...(cancellation && { cancellation }) };
+}
+
 // Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
 // truncate or case-fold an identifier used to select a local journal.
 export function canonicalWrapper(value) {
@@ -211,9 +250,26 @@ export function canonicalWrapper(value) {
     /^rchw-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) ? value : null;
 }
 
+export function orphanStatus(tuple, exactIds) {
+  if (!Array.isArray(tuple) || tuple[8] !== false || tuple[16] == null) return null;
+  return tuple[16] === "orphaned" && exactBuildId(tuple[0], exactIds) !== null
+    ? "orphaned" : "unverified";
+}
+
+export function orphanNotice(row) {
+  if (row.orphan_status === "orphaned") {
+    return "The daemon marked this build orphaned. Restart skips it and preserves ownership. The command may still be running on the worker.";
+  }
+  if (row.orphan_status === "unverified") {
+    return "The snapshot could not match this build to restart admission. Check the live daemon.";
+  }
+  return null;
+}
+
 export function jobInspection(row) {
   const id = canonicalWrapper(row?.local_wrapper_id);
-  return id ? `rch jobs show ${id}` : null;
+  if (id) return `rch jobs show ${id}`;
+  return row?.orphan_status ? "rch daemon admission status --json" : null;
 }
 
 // SelectionBlocker groups belong to one queue row. Preserve the daemon's
@@ -334,6 +390,11 @@ export const PROBLEM_KINDS = {
       "The box answered `rch status` but one of the other probes failed (metrics endpoint, workers list, doctor, shim, hook). Some columns for this machine are UNKNOWN, not fine.",
     fix: "`rch doctor` on the box; the detail names the probe that failed.",
   },
+  "dev.worker_conflict": {
+    severity: "warn",
+    meaning: "Dispatchers report different SSH hosts or users for the same worker ID. Fleet totals exclude that ID.",
+    fix: "Compare `rch workers list --json` on the reporting machines. Use a distinct worker ID for each endpoint.",
+  },
   "dev.active_incomplete": {
     severity: "warn",
     meaning: "The active build list or its worker attribution is incomplete. Build counts are lower bounds.",
@@ -367,7 +428,7 @@ export const PROBLEM_KINDS = {
     severity: "critical",
     meaning:
       "The daemon reported a stopped hook for a build it still listed as active.",
-    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch -v queue` for current slot ownership.",
+    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch daemon admission status --json` for orphaned builds and `rch -v queue` for current slot ownership.",
   },
   "build.stalled": {
     severity: "warn",
@@ -490,6 +551,14 @@ export function compilerTotals(devs, now = Date.now()) {
 export function recordLocation(value) {
   const location = typeof value === "string" ? value.toLowerCase() : "";
   return location === "remote" || location === "local" ? location : "unknown";
+}
+
+// One dispatcher's retained history, newest first. Other workers and rows
+// without a confirmed remote location must not consume this worker's slots.
+export function recentWorkerBuilds(builds, workerId) {
+  return builds
+    .filter((b) => b.worker_id === workerId && recordLocation(b.location) === "remote")
+    .slice(0, 5);
 }
 
 // Sum only the retained counters. Each dispatcher can have a different
@@ -875,6 +944,16 @@ export function buildProblems({
         );
       }
     }
+    for (const w of d.worker_conflicts ?? []) {
+      const critical = w.health === "critical" || w.health === "offline";
+      const reason = wReason(w);
+      problems.push(row(
+        critical ? "critical" : "warn", "dev.worker_conflict", d.id,
+        `${w.id} points to ${w.user || "?"}@${w.host || "?"} here and differs on another dispatcher. ` +
+          `Fleet totals exclude this ID. Local status is ${w.health}${reason && reason !== w.health ? ` (${reason})` : ""}.`,
+        { action: "rch workers list --json", on: d.id },
+      ));
+    }
     if (errs.length > 0) {
       problems.push(
         row(
@@ -907,6 +986,7 @@ export function buildProblems({
       const inspect = jobInspection(b);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
       if (isHookDead(b)) {
+        const notice = orphanNotice(b);
         const recovery = jobRecoveryHint(b);
         const held = b.slots != null ? ` (${b.slots} ${b.slots === 1 ? "slot" : "slots"} reported)` : "";
         problems.push(
@@ -915,6 +995,7 @@ export function buildProblems({
             "build.hook_dead",
             `${d.id}:${id ?? b.project ?? "?"}`,
             `${who} had a stopped hook at build age ${fmtSecs(b.build_age_secs)}${held}.` +
+              (notice ? ` ${notice}` : "") +
               (recovery ? ` ${recovery}` : ""),
             {
               since: b.started_at,
