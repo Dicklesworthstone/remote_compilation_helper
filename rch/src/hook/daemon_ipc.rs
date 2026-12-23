@@ -744,6 +744,35 @@ pub(super) async fn query_daemon_with_mode(
     .await
 }
 
+/// Repeat a selection every `pause` while the daemon answers that its wait
+/// queue is full and `budget` lasts. Such an answer took no place and reserved
+/// nothing, so asking again is safe (bd-6me0a). `ask` gets what is left.
+async fn ask_while_queue_is_full(
+    budget: Duration,
+    pause: Duration,
+    mut ask: impl AsyncFnMut(Duration) -> anyhow::Result<SelectionResponse>,
+) -> anyhow::Result<SelectionResponse> {
+    let started = tokio::time::Instant::now();
+    let mut left = budget;
+    loop {
+        let response = ask(left).await?;
+        left = budget.saturating_sub(started.elapsed());
+        match response
+            .diagnostics
+            .as_ref()
+            .and_then(|d| d.full_queue_limit)
+        {
+            Some(limit) if response.worker.is_none() && left > pause => info!(
+                "The daemon's wait queue is full ({limit} builds); asking again for {}s",
+                left.as_secs()
+            ),
+            _ => return Ok(response),
+        }
+        tokio::time::sleep(pause).await;
+        left = budget.saturating_sub(started.elapsed());
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Command routing query wires many independent fields.
 async fn query_daemon_with_mode_excluding(
     socket_path: &str,
@@ -797,25 +826,6 @@ async fn query_daemon_with_mode_excluding(
             diagnostics: None,
         });
     }
-
-    // Check if socket exists
-    if !Path::new(socket_path).exists() {
-        return Err(DaemonError::SocketNotFound {
-            socket_path: socket_path.to_string(),
-        }
-        .into());
-    }
-
-    // Connect to daemon (with timeout to avoid hanging if socket is stuck)
-    let stream = timeout(daemon_io_timeout(), UnixStream::connect(socket_path))
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "Daemon connect timed out after {}ms",
-                daemon_io_timeout().as_millis()
-            )
-        })??;
-    let (reader, mut writer) = stream.into_split();
 
     // Build query string
     let mut query = format!("project={}&cores={}", urlencoding_encode(project), cores);
@@ -884,12 +894,6 @@ async fn query_daemon_with_mode_excluding(
         urlencoding_encode(&command_priority.to_string())
     ));
 
-    // Classification time for AGENTS.md compliance tracking. Every rchd
-    // treats the parameter as optional, so leaving it out records nothing.
-    if let Some(classification_us) = classification_duration_us {
-        query.push_str(&format!("&classification_us={classification_us}"));
-    }
-
     if let Some(pid) = hook_pid {
         query.push_str(&format!("&hook_pid={}", pid));
     }
@@ -917,16 +921,6 @@ async fn query_daemon_with_mode_excluding(
         query.push_str(&format!("&require_tool={}", urlencoding_encode(tool)));
     }
 
-    // When all workers are at capacity, queue the build on the daemon instead of
-    // falling back to a local compilation storm. Disable with RCH_QUEUE_WHEN_BUSY=0.
-    let response_timeout = daemon_response_timeout(wait_for_worker, job_mode);
-    if wait_for_worker {
-        response_timeout.append_queue_parameters(&mut query, command, dry_run);
-        if remote_only {
-            query.push_str("&remote_only=1");
-        }
-    }
-
     if dry_run {
         query.push_str("&dry_run=1");
         for worker in excluded_workers {
@@ -937,57 +931,104 @@ async fn query_daemon_with_mode_excluding(
         }
     }
 
-    // Bound writes independently from the longer, queue-aware response wait.
     let route = selection_route(disk_headroom_gib, false, !required_tools.is_empty());
-    let request = format!("GET {route}?{query}\n");
-    let response_budget = response_timeout.budget;
-    let deadline = tokio::time::Instant::now()
-        .checked_add(response_budget)
-        .context("configured daemon response timeout exceeds the clock range")?;
-    let result = timeout(
-        response_budget,
-        exchange_selection_request(
-            reader,
-            &mut writer,
-            request.as_bytes(),
-            daemon_io_timeout(),
-            response_budget,
-            dry_run,
-        ),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        let error = anyhow::anyhow!("selection exceeded original response deadline");
-        Err(if dry_run {
-            error
-        } else {
-            error.context(SelectionOutcomeUnconfirmed)
-        })
-    });
-    let response = match result {
-        Ok(response) => response,
-        Err(error)
-            if wait_for_worker
-                && !dry_run
-                && hook_pid.is_some_and(|pid| pid > 1)
-                && local_wrapper_id.is_some_and(|id| {
-                    id.starts_with(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX)
-                })
-                && selection_transport_disconnected(&error) =>
-        {
-            // The query is byte-identical, including the original timeout,
-            // worker pins and toolchain/tool constraints. The daemon checks
-            // these against durable queue ownership before selecting.
-            resume_queued_selection(
-                socket_path,
-                &query,
-                deadline,
-                disk_headroom_gib,
-                !required_tools.is_empty(),
-            )
-            .await?
+    let DaemonResponseTimeout { budget, batch_wait } =
+        daemon_response_timeout(wait_for_worker, job_mode);
+    // Classification time for AGENTS.md compliance tracking. Every rchd treats
+    // the parameter as optional, so leaving it out records nothing. Asking
+    // again is not another classification.
+    let mut classification_us = classification_duration_us;
+    let mut ask = async |budget: Duration| -> anyhow::Result<SelectionResponse> {
+        let deadline = tokio::time::Instant::now()
+            .checked_add(budget)
+            .context("configured daemon response timeout exceeds the clock range")?;
+        // Check if socket exists
+        if !Path::new(socket_path).exists() {
+            return Err(DaemonError::SocketNotFound {
+                socket_path: socket_path.to_string(),
+            }
+            .into());
         }
-        Err(error) => return Err(error),
+
+        // Connect to daemon (with timeout to avoid hanging if socket is stuck)
+        let stream = timeout(daemon_io_timeout(), UnixStream::connect(socket_path))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Daemon connect timed out after {}ms",
+                    daemon_io_timeout().as_millis()
+                )
+            })??;
+        let (reader, mut writer) = stream.into_split();
+
+        let mut query = query.clone();
+        if let Some(classification_us) = classification_us.take() {
+            query.push_str(&format!("&classification_us={classification_us}"));
+        }
+        // When all workers are at capacity, queue the build on the daemon instead of
+        // falling back to a local compilation storm. Disable with RCH_QUEUE_WHEN_BUSY=0.
+        if wait_for_worker {
+            DaemonResponseTimeout { budget, batch_wait }
+                .append_queue_parameters(&mut query, command, dry_run);
+            if remote_only {
+                query.push_str("&remote_only=1");
+            }
+        }
+
+        // Bound writes independently from the longer, queue-aware response wait.
+        let request = format!("GET {route}?{query}\n");
+        let result = timeout(
+            budget,
+            exchange_selection_request(
+                reader,
+                &mut writer,
+                request.as_bytes(),
+                daemon_io_timeout(),
+                budget,
+                dry_run,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            let error = anyhow::anyhow!("selection exceeded original response deadline");
+            Err(if dry_run {
+                error
+            } else {
+                error.context(SelectionOutcomeUnconfirmed)
+            })
+        });
+        match result {
+            Err(error)
+                if wait_for_worker
+                    && !dry_run
+                    && hook_pid.is_some_and(|pid| pid > 1)
+                    && local_wrapper_id.is_some_and(|id| {
+                        id.starts_with(rch_common::job_identity::LOCAL_WRAPPER_ID_PREFIX)
+                    })
+                    && selection_transport_disconnected(&error) =>
+            {
+                // The query is byte-identical, including the original timeout,
+                // worker pins and toolchain/tool constraints. The daemon checks
+                // these against durable queue ownership before selecting.
+                resume_queued_selection(
+                    socket_path,
+                    &query,
+                    deadline,
+                    disk_headroom_gib,
+                    !required_tools.is_empty(),
+                )
+                .await
+            }
+            result => result,
+        }
+    };
+    let response = if wait_for_worker && !dry_run {
+        // 10 to 15 seconds, so that builds turned away together do not come
+        // back together.
+        let pause = Duration::from_millis(10_000 + u64::from(std::process::id() % 5_000));
+        ask_while_queue_is_full(budget, pause, ask).await?
+    } else {
+        ask(budget).await?
     };
 
     if let Some(worker) = response.worker.as_ref()
