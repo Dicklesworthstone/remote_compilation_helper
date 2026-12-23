@@ -624,6 +624,61 @@ fn missing_link_is_added_beside_repository_owners_and_keeps_them_exclusive() {
     }
 }
 
+/// While a name is missing, one project can be claimed twice: below the missing
+/// name and below the one that exists. The link would put both owners on one
+/// tree, so it waits until one of them is gone.
+#[test]
+fn missing_link_waits_while_it_would_join_two_owners() {
+    for canonical_missing in [false, true] {
+        // The second owner may hold the same folder, one inside it or one around it.
+        for (old, live) in [("x", "x"), ("x", "x/crate"), ("group/x", "group")] {
+            let f = TopologyProtocolFixture::new();
+            let physical = f.root.path().join("physical");
+            std::fs::create_dir(&physical).unwrap();
+            let (present, missing) = if canonical_missing {
+                (&f.alias, &f.canonical)
+            } else {
+                (&f.canonical, &f.alias)
+            };
+            std::os::unix::fs::symlink(&physical, present).unwrap();
+            let owners = [
+                // Both spellings in one claim are one owner, not two.
+                ("a1", vec![missing.join("both"), present.join("both")]),
+                ("a2", vec![missing.join(old)]),
+                ("a3", vec![present.join(live)]),
+                // A similar name is another project.
+                ("a4", vec![present.join("x2")]),
+            ];
+            for (token, roots) in &owners {
+                assert_accepted(&f.run_op("acquire", token, roots, &[], None), b"");
+            }
+            let before = f.inventory();
+            let refused = f.topology("cc", Some(&f.native_create()), None);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(75), "{old} {live}: {stderr}");
+            assert!(refused.stdout.is_empty());
+            let missing_line = format!("RCH_SOURCE_TOPOLOGY_MISSING path={}\n", missing.display());
+            assert!(stderr.starts_with(&missing_line), "{stderr}");
+            assert!(
+                stderr.contains("RCH_SOURCE_OVERLAP_OWNER identity=a2 ")
+                    || stderr.contains("RCH_SOURCE_OVERLAP_OWNER identity=a3 "),
+                "{stderr}"
+            );
+            assert!(std::fs::symlink_metadata(missing).is_err());
+            assert_eq!(before, f.inventory());
+
+            // The other claim may be abandoned. Alone it holds nothing up.
+            let (token, roots) = &owners[2];
+            assert_accepted(&f.run_op("release", token, roots, &[], None), b"");
+            assert_accepted(
+                &f.topology("cc", Some(&f.native_create()), None),
+                b"RCH_TOPOLOGY_OK\n",
+            );
+            assert_eq!(std::fs::canonicalize(missing).unwrap(), physical);
+        }
+    }
+}
+
 /// A claim on the missing name itself or on its parent is a writer that can
 /// create that name. With both names missing the whole tree is created, so a
 /// claim anywhere below it still comes first.
