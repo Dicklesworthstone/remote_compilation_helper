@@ -7684,6 +7684,21 @@ fn worker_issue(
     None
 }
 
+/// The daemon's start in whole seconds, RFC 3339: the exact clock minus the
+/// exact uptime, with the fraction dropped once at the end. Dropping both
+/// fractions first let two status calls name seconds one apart (bd-60n1u). A
+/// clock before the epoch, or behind the uptime after a backward step, gives
+/// the epoch instead of a panic or a wrapped date.
+fn daemon_started_at(now: std::time::SystemTime, uptime: Duration) -> String {
+    let start = now
+        .checked_sub(uptime)
+        .and_then(|start| start.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    chrono::DateTime::from_timestamp(start.as_secs() as i64, 0)
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339()
+}
+
 /// Full daemon status — the socket `/status` body. Also served over TCP by the
 /// tailnet API (`http_api::create_api_router`), so it is crate-visible.
 pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatus> {
@@ -7838,25 +7853,9 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
     }
 
     // Calculate uptime
-    let uptime_secs = ctx.started_at.elapsed().as_secs();
-
-    // Get started_at as ISO 8601 (approximation using current time - uptime)
-    let started_at = {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        // Use unwrap_or_default to handle edge case of system time before UNIX_EPOCH
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        // `saturating_sub` guards against a wall-clock jump backward (NTP
-        // step) that would make `uptime_secs > now`. Plain subtraction
-        // panics in debug and wraps in release, turning a harmless
-        // displayed start time into a crash or a nonsensical date.
-        let start = now.saturating_sub(uptime_secs);
-        // Format as ISO 8601
-        let dt = chrono::DateTime::from_timestamp(start as i64, 0).unwrap_or_else(chrono::Utc::now);
-        dt.to_rfc3339()
-    };
+    let uptime = ctx.started_at.elapsed();
+    let uptime_secs = uptime.as_secs();
+    let started_at = daemon_started_at(std::time::SystemTime::now(), uptime);
 
     // Get recent and active builds from history.
     let recent_builds = ctx.history.recent(20);
@@ -18183,6 +18182,21 @@ mod tests {
         assert!(json.contains("\"pid\":1234"));
         assert!(json.contains("\"uptime_secs\":3600"));
         assert!(json.contains("\"workers_total\":4"));
+    }
+
+    /// bd-60n1u: a daemon started at 1000.9 s, asked 10.05 s and 10.15 s later.
+    /// Whole seconds of clock minus whole seconds of uptime gave 1000 and then
+    /// 1001; both calls must name 1000.
+    #[test]
+    fn status_calls_name_the_same_start_second() {
+        let at = |secs: f64| std::time::UNIX_EPOCH + Duration::from_secs_f64(secs);
+        let first = daemon_started_at(at(1010.95), Duration::from_secs_f64(10.05));
+        let second = daemon_started_at(at(1011.05), Duration::from_secs_f64(10.15));
+        assert_eq!(first, "1970-01-01T00:16:40+00:00");
+        assert_eq!(second, first);
+        // A clock stepped back behind the uptime gives the epoch.
+        let behind = daemon_started_at(at(5.0), Duration::from_secs(10));
+        assert_eq!(behind, "1970-01-01T00:00:00+00:00");
     }
 
     #[test]
