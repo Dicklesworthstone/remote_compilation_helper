@@ -847,6 +847,7 @@ fn stalled_or_closed_output_does_not_hold_daemon_lifetime() {
     use rustix::io::Errno;
     use rustix::pipe::{PipeFlags, pipe_with};
     use std::fs::{self, File};
+    use std::os::unix::fs::PermissionsExt as _;
 
     struct ChildOwner(Child);
     impl Drop for ChildOwner {
@@ -860,9 +861,11 @@ fn stalled_or_closed_output_does_not_hold_daemon_lifetime() {
 
     for stream in ["stdout", "stderr"] {
         for broken in [false, true] {
-            // Keep sockets short independently of an inherited worker TMPDIR.
+            // Keep sockets short independently of an inherited worker TMPDIR,
+            // and private: the daemon refuses a folder its group can write.
             let root = tempfile::Builder::new()
                 .prefix("rabsd-output-")
+                .permissions(fs::Permissions::from_mode(0o700))
                 .tempdir_in("/tmp")
                 .unwrap()
                 .keep();
