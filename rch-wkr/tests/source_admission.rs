@@ -349,7 +349,11 @@ fn released_contention_execs_once_and_keeps_the_same_metadata_lock() {
     assert!(!fixture.mutation.exists());
     rustix::fs::flock(&held, FlockOperation::Unlock).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
-    while !fixture.mutation.exists() {
+    // The shell creates the file before it writes to it: wait for the contents.
+    while std::fs::read(&fixture.mutation)
+        .unwrap_or_default()
+        .is_empty()
+    {
         assert!(child.child().try_wait().unwrap().is_none());
         assert!(Instant::now() < deadline, "no admission after unlock");
         std::thread::sleep(Duration::from_millis(10));
