@@ -12771,6 +12771,75 @@ mod tests {
         }
     }
 
+    /// bd-bwbpl: a stall of a minute or two on the only worker refused builds
+    /// that had asked to wait, whether they were queued or just arriving.
+    #[tokio::test]
+    async fn a_waiting_build_outlasts_recent_critical_pressure() {
+        for (pressure_secs, remote_only) in [(60, true), (60, false), (1_200, true)] {
+            let waits = remote_only && pressure_secs == 60;
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            set_test_build_disk(&pool, "only", 100.0).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let calm = worker.pressure_assessment().await;
+            worker
+                .set_pressure_assessment(PressureAssessment {
+                    state: PressureState::Critical,
+                    reason_code: "io_stall_critical".to_string(),
+                    ..calm.clone()
+                })
+                .await;
+            worker.backdate_critical_pressure(Some(Duration::from_secs(pressure_secs)));
+            let ctx = make_test_context(pool);
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "patient",
+                "estimated_cores": 2,
+                "preferred_workers": ["only"],
+            }))
+            .unwrap();
+            let stall = async {
+                if waits {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while ctx.history.queue_depth() == 0 {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("the request must queue");
+                    // Longer than one poll of the wait loop.
+                    tokio::time::sleep(Duration::from_millis(1300)).await;
+                    assert_eq!(ctx.history.queue_depth(), 1);
+                    assert_eq!(worker.used_slots(), 0, "not while it lasts");
+                    worker.set_pressure_assessment(calm).await;
+                }
+            };
+            let waiting = handle_select_worker_request_with_convergence(
+                &ctx,
+                request,
+                false,
+                true,
+                Some(30),
+                remote_only,
+                None,
+                false,
+                None,
+            );
+            let (response, ()) = tokio::join!(waiting, stall);
+            let response = response.unwrap();
+            assert_eq!(ctx.history.queue_depth(), 0);
+            if waits {
+                let selected = response.worker.expect("placed after the stall");
+                assert_eq!(selected.id.as_str(), "only");
+            } else {
+                assert!(response.worker.is_none());
+                assert_eq!(
+                    response.reason,
+                    SelectionReason::NoAdmissibleWorkers("critical_pressure=1".into())
+                );
+            }
+        }
+    }
+
     /// A daemon with one worker, which runs a build of `crowded`.
     async fn context_with_own_build_running() -> (DaemonContext, SelectionRequest, u64) {
         let pool = WorkerPool::new();

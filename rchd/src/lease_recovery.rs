@@ -73,6 +73,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// lost its record of them); without an end to the steady phase each of those
 /// would be retried 144 times a day for good.
 const SOURCE_OWNER_STEADY_RETRIES: u32 = 6;
+/// The first tries of a job that keeps slots or source from others often meet
+/// one slow step on a stalled disk, and a try seconds later succeeds. So the
+/// first of them follow after one, two and four minutes.
+const PROMPT_RETRY: Duration = Duration::from_secs(60);
+const PROMPT_RETRIES: u32 = 3;
 /// A finished job that holds nothing and that the worker still does not
 /// confirm after this time is only tried again once per such period. Workers
 /// have lost the record of some of them, and those can never be confirmed:
@@ -1101,6 +1106,10 @@ impl RecoveryQueue {
         if outcome.is_err() {
             let now = Instant::now();
             let failures = self.backoff.record_failure(&candidate.wrapper_id, now);
+            if (candidate.holds_slots || candidate.owns_source) && failures <= PROMPT_RETRIES {
+                let delay = PROMPT_RETRY * (1 << (failures - 1));
+                self.backoff.retry_by(&candidate.wrapper_id, now + delay);
+            }
             // A doubling delay is for a job that costs nothing while it waits.
             // This one keeps worker slots from other builds: a few slow SSH
             // probes in a row left four of them reserved for over five hours.
@@ -5932,13 +5941,13 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_dead_build_that_blocks_others_is_retried_sooner() {
-        // Delay after the 4th, 7th, 8th, 9th and 20th failure, in base delays.
-        let checked = [4, 7, 8, 9, 20];
+        // Minutes until the next try, after these numbers of failures.
+        let checked = [1, 2, 3, 4, 7, 8, 9, 20];
         for (holds_slots, owns_source, delays) in [
-            (true, false, [1, 1, 1, 1, 1]),
-            (true, true, [1, 1, 1, 1, 1]),
-            (false, true, [1, 1, 2, 4, 36]),
-            (false, false, [8, 36, 36, 36, 36]),
+            (true, false, [1, 2, 4, 10, 10, 10, 10, 10]),
+            (true, true, [1, 2, 4, 10, 10, 10, 10, 10]),
+            (false, true, [1, 2, 4, 10, 10, 20, 40, 360]),
+            (false, false, [10, 20, 40, 80, 360, 360, 360, 360]),
         ] {
             let mut job = candidate("dead", "worker");
             job.holds_slots = holds_slots;
@@ -5956,7 +5965,7 @@ mod tests {
                     continue;
                 };
                 let case = format!("slots {holds_slots}, source {owns_source}, try {failures}");
-                let next = Instant::now() + BACKOFF_BASE * delays[index];
+                let next = Instant::now() + Duration::from_secs(60 * delays[index]);
                 assert!(
                     !queue.backoff.ready("dead", next - Duration::from_secs(1)),
                     "{case}"
