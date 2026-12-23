@@ -793,3 +793,107 @@ fn invalidation_absence_is_not_a_confirmed_removal() {
     assert_eq!(result.stdout, b"RCH_SYNC_INVALIDATED absent\n");
     assert_eq!(fs::read_dir(&registry).unwrap().count(), 0);
 }
+
+/// `rch gc --scratch` (bd-8p44a): a preview changes nothing at all, and an
+/// explicit removal takes only entries that pass every scratch rule.
+#[test]
+fn scratch_gc_previews_first_and_removes_only_idle_unprotected_entries() {
+    use rch_common::stale_target_reap::{ScratchFolder, parse_scratch_report};
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap().join("projects");
+    let idle_entry = |scratch: &Path, name: &str, file: &str| {
+        let entry = scratch.join(name);
+        let path = entry.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![1_u8; 8192]).unwrap();
+        for old in path.ancestors().take_while(|old| *old != scratch) {
+            fs::File::open(old)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+    };
+    let plain = base.join("plain/.rch-tmp");
+    let nested = base.join(".worktrees/inner/.rch-tmp");
+    let marked = base.join("marked/.rch-tmp");
+    for scratch in [&plain, &nested, &marked] {
+        idle_entry(scratch, "idle", "deep/artifact");
+        fs::write(scratch.join("fresh"), b"in use today").unwrap();
+    }
+    idle_entry(&plain, "clone", ".git/HEAD");
+    idle_entry(&plain, "rch-cargo-cache-worker", "registry/crate");
+    fs::write(base.join("marked/.sbh-protect"), b"").unwrap();
+
+    let run = |arguments: &[&str]| -> Vec<ScratchFolder> {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .arg("scratch-gc")
+            .args(arguments)
+            .arg("--")
+            .arg(&base)
+            .env("RABS_STATE_DIR", root.path().join("state"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        parse_scratch_report(&String::from_utf8(output.stdout).unwrap()).unwrap()
+    };
+    let kept = || {
+        for path in [
+            plain.join("fresh"),
+            plain.join("clone/.git/HEAD"),
+            plain.join("rch-cargo-cache-worker/registry/crate"),
+            nested.join("fresh"),
+            marked.join("fresh"),
+            marked.join("idle/deep/artifact"),
+        ] {
+            assert!(path.is_file(), "{} must stay", path.display());
+        }
+        assert!(!marked.join(".rch-prune-stamp").exists());
+    };
+
+    let preview = run(&[]);
+    let of = |folders: &[ScratchFolder], scratch: &Path| {
+        folders
+            .iter()
+            .find(|folder| Path::new(&folder.path) == scratch)
+            .unwrap_or_else(|| panic!("{} is missing: {folders:?}", scratch.display()))
+            .clone()
+    };
+    assert_eq!(preview.len(), 3, "{preview:?}");
+    kept();
+    for scratch in [&plain, &nested] {
+        assert!(scratch.join("idle/deep/artifact").is_file());
+        assert!(!scratch.join(".rch-prune-stamp").exists());
+    }
+    assert_eq!(of(&preview, &marked).status, "protected");
+    assert_eq!(of(&preview, &marked).entries, 0);
+
+    // Without the census helper a non-root Linux login cannot rule out other
+    // users' open files, so nothing may count as idle.
+    if of(&preview, &plain).status == "refused" {
+        assert_eq!(std::env::consts::OS, "linux", "{preview:?}");
+        assert!(!Path::new("/usr/local/libexec/rch/gc-proc-references-v1").exists());
+        assert!(run(&["--apply"]).iter().all(|folder| folder.removed == 0));
+        assert!(plain.join("idle/deep/artifact").is_file());
+        kept();
+        return;
+    }
+    let found = of(&preview, &plain);
+    assert_eq!((found.status.as_str(), found.entries), ("ok", 3));
+    assert_eq!((found.idle, found.removed, found.removed_kb), (1, 0, 0));
+    assert!(found.idle_kb >= 8, "{found:?}");
+
+    // An operator's removal does not wait for the hourly upload stamp.
+    for _ in 0..2 {
+        let applied = run(&["--apply"]);
+        for scratch in [&plain, &nested] {
+            let found = of(&applied, scratch);
+            assert_eq!((found.status.as_str(), found.removed), ("ok", 1));
+            assert!(!scratch.join("idle").exists());
+            assert!(scratch.join(".rch-prune-stamp").is_file());
+            idle_entry(scratch, "idle", "deep/artifact");
+        }
+        assert_eq!(of(&applied, &marked).status, "protected");
+        kept();
+    }
+}

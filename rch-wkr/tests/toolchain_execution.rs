@@ -453,6 +453,11 @@ impl Fixture {
     }
 
     fn probe_command(&self, subcommand: &str, mode: &str) -> Command {
+        self.prepare_probes();
+        self.prepared_probe_command(subcommand, mode)
+    }
+
+    fn prepare_probes(&self) {
         self.prepare_managed_cargo();
         executable(&self.path("bin/rustup"), CAPABILITY_RUSTUP);
         executable(
@@ -461,6 +466,9 @@ impl Fixture {
         );
         executable(&self.path("bin/node"), "#!/bin/sh\nprintf 'v20.11.0\\n'\n");
         executable(&self.path("bin/npm"), "#!/bin/sh\nexit 1\n");
+    }
+
+    fn prepared_probe_command(&self, subcommand: &str, mode: &str) -> Command {
         let mut command = self.worker_command();
         command
             .arg(subcommand)
@@ -594,6 +602,100 @@ fn worker_capabilities_require_a_cargo_banner_on_both_routes() {
             route == "toolchain"
         );
     }
+}
+
+/// Every dispatcher asks for a report about every 30 s (bd-cm0j8).
+#[test]
+fn reports_start_an_unchanged_tool_once_and_notice_every_change() {
+    let fixture = Fixture::new("available");
+    fixture.prepare_probes();
+    let tool = |path: &str, name: &str, version: &str, status: u8| {
+        executable(
+            &fixture.path(path),
+            &format!(
+                "#!/bin/sh\nprintf '{name}\\n' >> \"$RCH_TEST_STATE/starts\"\nprintf '{version}\\n'\nexit {status}\n"
+            ),
+        );
+    };
+    fs::create_dir(fixture.path("first")).expect("create a directory earlier in PATH");
+    tool("bin/npm", "npm", "10.1.0", 0);
+    tool("bin/make", "make", "GNU Make 4.4", 0);
+    tool("bin/zig", "zig", "broken", 1);
+    let search = std::env::join_paths([fixture.path("first"), fixture.path("bin")]).unwrap();
+    let report = || -> rch_common::WorkerCapabilities {
+        let mut command = fixture.prepared_probe_command("capabilities", "ok");
+        command.env("PATH", &search);
+        let output = Fixture::collect(command);
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("worker capability JSON")
+    };
+    let starts = |name: &str| {
+        fs::read_to_string(fixture.path("starts"))
+            .expect("read tool starts")
+            .lines()
+            .filter(|line| *line == name)
+            .count()
+    };
+
+    let mut cargo_starts = 0;
+    for reports in 1..=3 {
+        let capabilities = report();
+        assert_eq!(capabilities.npm_version.as_deref(), Some("10.1.0"));
+        assert!(capabilities.native_tools.present.contains(&"make".into()));
+        assert_eq!(capabilities.zig_version, None);
+        assert_eq!(starts("npm"), 1, "after {reports} reports");
+        assert_eq!(starts("make"), 1, "after {reports} reports");
+        // A failure is never kept, and Cargo decides whether Rust builds come.
+        assert_eq!(starts("zig"), reports);
+        assert!(capabilities.rustc_version.is_some(), "{capabilities:?}");
+        let cargo = fixture.cargo_probes().lines().count();
+        assert!(cargo > cargo_starts, "report {reports} did not start Cargo");
+        cargo_starts = cargo;
+    }
+
+    tool("bin/npm", "npm", "10.2.0", 0);
+    assert_eq!(report().npm_version.as_deref(), Some("10.2.0"));
+    assert_eq!(starts("npm"), 2);
+
+    // npm runs on node, so another node can break it.
+    executable(
+        &fixture.path("bin/node"),
+        "#!/bin/sh\nprintf 'v22.12.0\\n'\n",
+    );
+    let capabilities = report();
+    assert_eq!(capabilities.npm_version.as_deref(), Some("10.2.0"));
+    assert!(
+        capabilities
+            .node_version
+            .as_deref()
+            .is_some_and(|version| version.contains("22.12.0")),
+        "{capabilities:?}"
+    );
+    assert_eq!(starts("npm"), 3);
+
+    tool("first/npm", "npm", "11.0.0", 0);
+    assert_eq!(report().npm_version.as_deref(), Some("11.0.0"));
+    fs::remove_file(fixture.path("first/npm")).expect("remove the shadowing npm");
+    assert_eq!(report().npm_version.as_deref(), Some("10.2.0"));
+
+    fs::remove_file(fixture.path("bin/make")).expect("uninstall make");
+    let capabilities = report();
+    assert!(capabilities.native_tools.absent.contains(&"make".into()));
+    assert!(!capabilities.native_tools.present.contains(&"make".into()));
+
+    // A damaged file only costs one start.
+    let before = starts("npm");
+    let kept = fixture.path(if cfg!(target_os = "macos") {
+        "home/Library/Caches/rch/tool-checks.json"
+    } else {
+        "home/.cache/rch/tool-checks.json"
+    });
+    assert!(kept.is_file(), "{}", kept.display());
+    fs::write(&kept, "{\"schema\":1,\"checks\":").expect("damage the kept checks");
+    for _ in 0..2 {
+        assert_eq!(report().npm_version.as_deref(), Some("10.2.0"));
+    }
+    assert_eq!(starts("npm"), before + 1);
 }
 
 #[test]

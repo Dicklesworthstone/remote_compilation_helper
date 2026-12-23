@@ -366,6 +366,116 @@ fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
     assert_eq!(diagnosis["dry_run"]["pipeline_steps"][0]["skipped"], true);
 }
 
+/// bd-epclq: `rch exec` ends through `process::exit`, which drops nothing. Its
+/// private copy of the selected files exists while it asks for a worker (this
+/// daemon only looks and hangs up) and must be gone once it has exited.
+#[cfg(unix)]
+#[test]
+fn clean_overlay_exec_leaves_no_private_copy_behind() {
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-copy-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "tmp", "config", "projects/app/src"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    let project = base.join("projects/app");
+    std::os::unix::fs::symlink(base.join("projects"), base.join("alias")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"copyprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=RCH Test",
+            "-c",
+            "user.email=rch-test@example.invalid",
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "base",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status();
+        assert!(git.unwrap().success(), "git {args:?}");
+    }
+    std::fs::write(project.join("src/lib.rs"), "pub fn selected() {}\n").unwrap();
+    let socket = base.join("d.sock");
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {socket:?}\n[self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
+            base.join("projects"),
+            base.join("alias"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+
+    let copies = |temporary: &std::path::Path| {
+        std::fs::read_dir(temporary)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("rch-clean-overlay-files-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let temporary = base.join("tmp");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (report, seen) = std::sync::mpsc::channel();
+    let watched = temporary.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let text = copies(&watched)
+                .iter()
+                .map(|copy| std::fs::read_to_string(copy.join("source/src/lib.rs")).unwrap())
+                .collect::<Vec<_>>();
+            drop(stream);
+            if report.send(text).is_err() {
+                return;
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .env_clear()
+        .env("HOME", base.join("home"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &temporary)
+        .env("RCH_CONFIG_DIR", base.join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .current_dir(&project)
+        .args(["--no-self-healing", "exec", "--base", "HEAD"])
+        .args(["--clean-overlay", "--overlay-path", "src/lib.rs"])
+        .args(["--", "cargo", "check"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let requests = seen.try_iter().collect::<Vec<_>>();
+    assert!(
+        requests
+            .iter()
+            .any(|copies| copies[..] == ["pub fn selected() {}\n"]),
+        "no private copy while asking for a worker: {requests:?} {output:?}"
+    );
+    assert_eq!(copies(&temporary), Vec::<std::path::PathBuf>::new());
+}
+
 /// Exercise the real CLI and Unix-socket requests against a refusing protocol
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]

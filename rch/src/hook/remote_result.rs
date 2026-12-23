@@ -627,7 +627,7 @@ fn emit_serialized_envelope(env: &impl serde::Serialize, payload_exit: Option<i3
             std::io::stderr().lock(),
             "[RCH] execution result output failed: {error}"
         );
-        std::process::exit(
+        super::exit_process(
             payload_exit
                 .filter(|code| *code != 0)
                 .unwrap_or(super::EXIT_BUILD_ERROR),
