@@ -114,7 +114,7 @@ Human form:
 
 `rch shim status --json` fields (main): `installed`, `path`, `version`,
 `embedded_version`, `up_to_date`, `on_path_ahead_of_cargo` (kept for
-compatibility), `interception` (`direct` | `delegated` | `none`),
+compatibility), `interception` (`direct` | `delegated` | `toolchain` | `none`),
 `local_builds_running`, `toolchains_wrapped`, `toolchains_total`,
 `toolchain_errors[]` (only populated by install/uninstall). The released 1.0.58
 binary emits only `on_path_ahead_of_cargo` (no `interception`, no toolchain
@@ -124,6 +124,13 @@ scripts accept both.
 `interception = delegated` means a *delegating* cargo sits earlier on PATH
 (e.g. a `~/.local/bin/cargo` that execs the shim). Older builds reported that
 as "not intercepted" — it is fine.
+
+`interception = toolchain` means the rustup proxy (`~/.cargo/bin/cargo`) comes
+first on PATH and every installed toolchain is wrapped, so `cargo` still reaches
+the shim. Direct `cargo-clippy` calls, toolchains installed later and toolchains
+given by path (`path = ` in `rust-toolchain.toml`) are not covered; putting
+`~/.rch/shims` first on PATH covers all three. Up to 2.1.49 this case is
+reported as `none`.
 
 ## The Local-Builds Alarm
 

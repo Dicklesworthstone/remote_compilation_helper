@@ -1765,6 +1765,107 @@ fn shim_status_reports_actual_path_interception_and_absolute_toolchain_gap() {
     }
 }
 
+/// `~/.cargo/bin/cargo` is a link to rustup, which starts the `bin/cargo` of a
+/// toolchain. With every toolchain wrapped, that reaches the shim (bd-mdsfe).
+#[cfg(unix)]
+#[test]
+fn shim_status_follows_the_rustup_proxy_into_the_wrapped_toolchains() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let cargo_bin = home.join(".cargo/bin");
+    let toolchains = home.join(".rustup/toolchains");
+    let config_dir = home.join("config");
+    let executable = |path: &std::path::Path, body: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "[general]\nrole = \"dispatcher\"\n[self_healing]\nhook_starts_daemon = false\ndaemon_installs_hooks = false\n",
+    )
+    .unwrap();
+    std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+    executable(&cargo_bin.join("rustup"), "#!/bin/sh\necho rustup\n");
+    let first = toolchains.join("first/bin/cargo");
+    executable(&first, "#!/bin/sh\necho real\n");
+
+    let path = std::env::join_paths([
+        cargo_bin.as_path(),
+        &home.join(".rch/shims"),
+        std::path::Path::new("/usr/bin"),
+        std::path::Path::new("/bin"),
+    ])
+    .unwrap();
+    let rch = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", &path)
+            .env("RCH_CONFIG_DIR", &config_dir)
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("NO_COLOR", "1")
+            .current_dir(home)
+            .arg("--no-self-healing")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let status = || -> (String, bool) {
+        let stdout = rch(&["--json", "--format=json", "shim", "status"]);
+        let envelope: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let data = &envelope["data"];
+        (
+            data["interception"].as_str().unwrap().to_owned(),
+            data["on_path_ahead_of_cargo"].as_bool().unwrap(),
+        )
+    };
+    let advice = "Put ~/.rch/shims first on PATH";
+
+    // rustup installs its proxies as symlinks or as hard links.
+    let proxy = cargo_bin.join("cargo");
+    std::os::unix::fs::symlink("rustup", &proxy).unwrap();
+    assert!(rch(&["shim", "install"]).contains(advice));
+    assert_eq!(status(), ("toolchain".to_owned(), true));
+    let human = rch(&["shim", "status"]);
+    assert!(human.contains("cargo IS intercepted"), "{human}");
+    assert!(human.contains(advice), "{human}");
+    assert!(
+        !human.contains("direct clippy calls offload too"),
+        "{human}"
+    );
+
+    let hard_link = cargo_bin.join("cargo.new");
+    std::fs::hard_link(cargo_bin.join("rustup"), &hard_link).unwrap();
+    std::fs::rename(&hard_link, &proxy).unwrap();
+    assert_eq!(status(), ("toolchain".to_owned(), true));
+
+    // rustup may pick any toolchain, so one that is not wrapped, or not with
+    // the current wrapper, leaves a way around the shim.
+    let second = toolchains.join("second/bin/cargo");
+    executable(&second, "#!/bin/sh\necho real\n");
+    assert_eq!(status(), ("none".to_owned(), false));
+    executable(
+        &second,
+        "#!/bin/sh\n# rch-toolchain-wrap-version: 1\necho old wrapper\n",
+    );
+    executable(&second.with_file_name("cargo-rch-real"), "#!/bin/sh\n");
+    assert_eq!(status(), ("none".to_owned(), false));
+    rch(&["shim", "install"]);
+    assert_eq!(status(), ("toolchain".to_owned(), true));
+
+    // The wrapped toolchains do not stand behind any other cargo.
+    executable(&hard_link, "#!/bin/sh\necho distribution cargo\n");
+    std::fs::rename(&hard_link, &proxy).unwrap();
+    assert_eq!(status(), ("none".to_owned(), false));
+    assert!(rch(&["shim", "status"]).contains("cargo is not being intercepted"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon() {

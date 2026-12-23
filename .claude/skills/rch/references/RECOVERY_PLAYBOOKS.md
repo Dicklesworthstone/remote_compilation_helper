@@ -305,7 +305,7 @@ ps -eo pid,args | grep -E '[r]ustc|[c]argo' | head
 4. `--message-format` builds are rust-analyzer — expected local, ignore.
 5. `bash -lc "cargo …"` builds resolving to a *real* cargo → same PATH problem as 2.
 
-**Verify:** `rch shim status` reports 0 local builds and `direct`/`delegated` interception; the next shimmed `cargo check` prints `[RCH] remote …` (or a refusal, Playbook O — never a local build). Details: `SHIM.md`.
+**Verify:** `rch shim status` reports 0 local builds and `direct`/`delegated`/`toolchain` interception; the next shimmed `cargo check` prints `[RCH] remote …` (or a refusal, Playbook O — never a local build). Details: `SHIM.md`.
 
 ---
 

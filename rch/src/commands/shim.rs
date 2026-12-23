@@ -691,13 +691,18 @@ enum Interception {
     Direct,
     /// `PATH` resolves to a wrapper that delegates to the rch shim.
     Delegated,
+    /// `PATH` resolves to the rustup proxy, and every installed toolchain is
+    /// wrapped. Not covered this way: a direct `cargo-clippy`, a toolchain
+    /// installed later, and one given by path (`path = ` in
+    /// `rust-toolchain.toml`, or a path in `RUSTUP_TOOLCHAIN`).
+    Toolchain,
     /// `PATH` resolves to a real cargo binary — builds run locally.
     None,
 }
 
 impl Interception {
     fn intercepts(self) -> bool {
-        matches!(self, Self::Direct | Self::Delegated)
+        !matches!(self, Self::None)
     }
 }
 
@@ -761,9 +766,36 @@ fn cargo_interception_in(path: &std::ffi::OsStr, shim: &Path, cwd: &Path) -> Int
         if delegates_to_shim(&candidate, shim_executable) {
             return Interception::Delegated;
         }
+        // The toolchain wrapper hands off only to an executable shim.
+        if shim_executable
+            && is_rustup_proxy(&candidate)
+            && !toolchain_cargos().is_empty()
+            && toolchain_wrappers_current()
+        {
+            return Interception::Toolchain;
+        }
         return Interception::None;
     }
     Interception::None
+}
+
+/// rustup installs `cargo` as a link to itself. That program picks a toolchain
+/// and starts its `bin/cargo` by absolute path, which is the file rch wraps.
+fn is_rustup_proxy(cargo: &Path) -> bool {
+    let Ok(resolved) = cargo.canonicalize() else {
+        return false;
+    };
+    if resolved.file_name().is_some_and(|name| name == "rustup") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &Path| path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+        inode(&resolved).is_some_and(|id| inode(&resolved.with_file_name("rustup")) == Some(id))
+    }
+    #[cfg(not(unix))]
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +844,10 @@ const TOOLCHAIN_WRAP_VERSION: &str = "5";
 
 /// Marker identifying an rch-managed toolchain wrapper (vs. the real binary).
 const TOOLCHAIN_MARKER: &str = "# rch-toolchain-wrap-version:";
+
+/// What [`Interception::Toolchain`] leaves open, and how to close it.
+const TOOLCHAIN_ROUTE_ADVICE: &str = "Put ~/.rch/shims first on PATH to also cover direct \
+    `cargo-clippy` calls, toolchains installed later and toolchains given by path.";
 
 /// Filename the original toolchain cargo is preserved under.
 const REAL_CARGO_NAME: &str = "cargo-rch-real";
@@ -1117,7 +1153,7 @@ struct ShimStatus {
     /// Kept for compatibility: true when `cargo` resolves to the shim by any
     /// route (directly or via a delegating wrapper).
     on_path_ahead_of_cargo: bool,
-    /// How `cargo` actually resolves: direct / delegated / none.
+    /// How `cargo` actually resolves: direct / delegated / toolchain / none.
     interception: Interception,
     local_builds_running: Option<usize>,
     compiler_survey: CompilerSurvey,
@@ -1290,6 +1326,13 @@ pub fn shim_install(
             "  {} PATH resolves a wrapper that delegates to this shim — cargo is intercepted.",
             StatusIndicator::Info.display(style)
         ),
+        Interception::Toolchain => {
+            println!(
+                "  {} cargo is intercepted through the wrapped rustup toolchains.",
+                StatusIndicator::Info.display(style)
+            );
+            println!("  {TOOLCHAIN_ROUTE_ADVICE}");
+        }
     }
     Ok(())
 }
@@ -1306,8 +1349,14 @@ pub(crate) fn dispatcher_shim_problems() -> Result<Vec<String>> {
             problems.push(format!("{name} shim is stale or unmanaged"));
         }
     }
-    if !cargo_interception(&cargo).intercepts() {
-        problems.push("PATH does not resolve Cargo through the RCH shim".to_string());
+    match cargo_interception(&cargo) {
+        Interception::Direct | Interception::Delegated => {}
+        Interception::Toolchain => problems.push(format!(
+            "Cargo is intercepted only through the wrapped rustup toolchains. {TOOLCHAIN_ROUTE_ADVICE}"
+        )),
+        Interception::None => {
+            problems.push("PATH does not resolve Cargo through the RCH shim".to_string());
+        }
     }
     let (wrapped, total) = toolchain_wrap_counts();
     if wrapped != total {
@@ -1476,8 +1525,13 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
     }
     match &clippy_note {
         Some(note) => println!("  {note}"),
-        None if clippy_shim_current => println!(
+        // A direct call finds this shim by PATH alone.
+        None if clippy_shim_current && interception == Interception::Direct => println!(
             "  {} cargo-clippy shim installed — direct clippy calls offload too",
+            StatusIndicator::Success.display(style)
+        ),
+        None if clippy_shim_current => println!(
+            "  {} cargo-clippy shim installed",
             StatusIndicator::Success.display(style)
         ),
         None => {}
@@ -1489,6 +1543,10 @@ pub fn shim_status(ctx: &OutputContext) -> Result<()> {
         ),
         Interception::Delegated => println!(
             "  {} PATH resolves a wrapper that delegates to this shim — cargo IS intercepted",
+            StatusIndicator::Info.display(style)
+        ),
+        Interception::Toolchain => println!(
+            "  {} cargo IS intercepted, through the wrapped rustup toolchains. {TOOLCHAIN_ROUTE_ADVICE}",
             StatusIndicator::Info.display(style)
         ),
         Interception::None => println!(
