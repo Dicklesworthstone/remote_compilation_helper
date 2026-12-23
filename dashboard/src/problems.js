@@ -250,9 +250,26 @@ export function canonicalWrapper(value) {
     /^rchw-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value) ? value : null;
 }
 
+export function orphanStatus(tuple, exactIds) {
+  if (!Array.isArray(tuple) || tuple[8] !== false || tuple[16] == null) return null;
+  return tuple[16] === "orphaned" && exactBuildId(tuple[0], exactIds) !== null
+    ? "orphaned" : "unverified";
+}
+
+export function orphanNotice(row) {
+  if (row.orphan_status === "orphaned") {
+    return "The daemon marked this build orphaned. Restart skips it and preserves ownership. The command may still be running on the worker.";
+  }
+  if (row.orphan_status === "unverified") {
+    return "The snapshot could not match this build to restart admission. Check the live daemon.";
+  }
+  return null;
+}
+
 export function jobInspection(row) {
   const id = canonicalWrapper(row?.local_wrapper_id);
-  return id ? `rch jobs show ${id}` : null;
+  if (id) return `rch jobs show ${id}`;
+  return row?.orphan_status ? "rch daemon admission status --json" : null;
 }
 
 // SelectionBlocker groups belong to one queue row. Preserve the daemon's
@@ -411,7 +428,7 @@ export const PROBLEM_KINDS = {
     severity: "critical",
     meaning:
       "The daemon reported a stopped hook for a build it still listed as active.",
-    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch -v queue` for current slot ownership.",
+    fix: "Inspect the local journal with `rch jobs show <wrapper-id>` on the reporting dev machine. Check `rch daemon admission status --json` for orphaned builds and `rch -v queue` for current slot ownership.",
   },
   "build.stalled": {
     severity: "warn",
@@ -534,6 +551,14 @@ export function compilerTotals(devs, now = Date.now()) {
 export function recordLocation(value) {
   const location = typeof value === "string" ? value.toLowerCase() : "";
   return location === "remote" || location === "local" ? location : "unknown";
+}
+
+// One dispatcher's retained history, newest first. Other workers and rows
+// without a confirmed remote location must not consume this worker's slots.
+export function recentWorkerBuilds(builds, workerId) {
+  return builds
+    .filter((b) => b.worker_id === workerId && recordLocation(b.location) === "remote")
+    .slice(0, 5);
 }
 
 // Sum only the retained counters. Each dispatcher can have a different
@@ -961,6 +986,7 @@ export function buildProblems({
       const inspect = jobInspection(b);
       const who = `${b.project ?? "?"} on ${b.worker_id ?? "?"}`;
       if (isHookDead(b)) {
+        const notice = orphanNotice(b);
         const recovery = jobRecoveryHint(b);
         const held = b.slots != null ? ` (${b.slots} ${b.slots === 1 ? "slot" : "slots"} reported)` : "";
         problems.push(
@@ -969,6 +995,7 @@ export function buildProblems({
             "build.hook_dead",
             `${d.id}:${id ?? b.project ?? "?"}`,
             `${who} had a stopped hook at build age ${fmtSecs(b.build_age_secs)}${held}.` +
+              (notice ? ` ${notice}` : "") +
               (recovery ? ` ${recovery}` : ""),
             {
               since: b.started_at,

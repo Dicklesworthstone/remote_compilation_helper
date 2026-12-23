@@ -33,7 +33,7 @@ struct HookReply<'a> {
 /// site reads from rch-common/src/types.rs).
 ///
 /// The wire types, their constructors and `to_hook_json` are rch-common/src/protocol.rs; the verdict
-/// is `classify_command`. The steps between them follow the Unix default-config path shared by
+/// is `classify_shell_line`. The steps between them follow the Unix default-config path shared by
 /// both frontends in rch-common/src/hook_decision.rs. `the_websites_demo_answers_like_this_hook`
 /// (rch-hook/tests/protocol.rs) compiles this file too and compares its answers with the real hook's.
 /// With no configured job rules, empty, unparseable and non-Bash input falls open; a non-compilation command
@@ -61,7 +61,7 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
     let command = &parsed.tool_input.command;
     // Both hook frontends classify the trimmed command and preserve the original for a rewrite.
     let trimmed = command.trim();
-    let classification = patterns::classify_command(trimmed);
+    let classification = patterns::classify_shell_line(trimmed);
     if let Some(unmodelled) = inline_require_remote(command, &classification) {
         return unmodelled;
     }
@@ -81,17 +81,11 @@ pub fn hook(input: &str, confidence_threshold: f64) -> String {
         return reply(input, HookOutput::allow(), stderr, reason, Some(&classification));
     }
 
-    let modified_command = if let (Some(prefix), Some(extracted)) =
-        (&classification.command_prefix, &classification.extracted_command)
-    {
+    let modified_command = classification.offloaded_command(command);
+    let output = if classification.command_prefix.is_some() {
         for segment in patterns::compound_local_compilation_segments(command) {
             stderr.push(format!("[RCH] local (compound segment not offloadable: '{segment}')"));
         }
-        format!("{}rch exec -- {}", prefix, extracted)
-    } else {
-        format!("rch exec -- {}", command)
-    };
-    let output = if classification.command_prefix.is_some() {
         HookOutput::rewrite_with_permission_check(modified_command)
     } else {
         HookOutput::allow_with_modified_command(modified_command)

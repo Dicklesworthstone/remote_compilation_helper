@@ -11,6 +11,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::ops::Range;
 
 // Tier name constants (avoid allocations on hot path).
 const TIER_INSTANT_REJECT: &str = "instant_reject";
@@ -231,6 +232,22 @@ impl Classification {
             extracted_command: Some(extracted),
         }
     }
+
+    /// What the hook puts in place of `command`, which got this classification.
+    pub fn offloaded_command(&self, command: &str) -> String {
+        if let (Some(prefix), Some(extracted)) = (&self.command_prefix, &self.extracted_command) {
+            return format!("{prefix}{EXEC_REWRITE_PREFIX}{extracted}");
+        }
+        // A line break after the marker would end `rch exec --`, and the build
+        // on the next line would run here.
+        let start = command.trim_start();
+        let command = if command[..command.len() - start.len()].contains('\n') {
+            start
+        } else {
+            command
+        };
+        format!("{EXEC_REWRITE_PREFIX}{command}")
+    }
 }
 
 /// Kind of compilation command detected.
@@ -449,9 +466,9 @@ pub fn native_tool_for_command(command: &str) -> Option<&'static str> {
 ///
 /// Returns the structural reason (e.g. "piped command", "subshell execution")
 /// when the leading program token IS a known compilation tool but the command
-/// is declined by Tier 1 structure analysis. Returns `None` otherwise (so the
-/// hint is only surfaced for genuine structure-driven declines, never for
-/// `ls | grep cargo` and friends).
+/// is declined by Tier 1 structure analysis and holds no build that the hook
+/// offloads. Returns `None` otherwise (so the hint is only surfaced for genuine
+/// structure-driven declines, never for `ls | grep cargo` and friends).
 ///
 /// Callers (the hook) can use this to emit an observable hint/warn when running
 /// on an orchestrator with `force_remote = true`, so the silent local fallback
@@ -461,9 +478,9 @@ pub fn declined_compilation_due_to_structure(cmd: &str) -> Option<&'static str> 
     if trimmed.is_empty() {
         return None;
     }
-    // If the full classifier already accepts (and will offload) it, there is no
-    // decline to report.
-    if classify_command(trimmed).is_compilation {
+    // If the hook already accepts (and will offload) it, there is no decline to
+    // report.
+    if classify_shell_line(trimmed).is_compilation {
         return None;
     }
     declined_compilation_due_to_structure_for_non_compilation(trimmed)
@@ -662,20 +679,32 @@ fn try_classify_compound_command(cmd: &str) -> Option<Classification> {
 /// compound classifier and the hook agree byte-for-byte on the wrapped form.
 const EXEC_REWRITE_PREFIX: &str = "rch exec -- ";
 
-/// Segments of an `&&` chain (all but the last) that *look* like a compilation
+/// Commands of a shell list that *look* like a compilation
 /// command but were not classified as one, and therefore stay local when the
-/// chain is rewritten by the hook (issue #50).
+/// list is rewritten by the hook (issue #50).
 ///
 /// Example: `go build -buildmode=plugin ./cmd && cargo test` — native-library
 /// outputs have no complete delivery contract, so the hook rewrites only
 /// `cargo test`; this returns `["go build -buildmode=plugin ./cmd"]` so the hook
 /// can report the local segment.
-/// Returns an empty vector for anything that is not a plain `&&` chain.
+/// Returns an empty vector for anything that is not a plain list.
 pub fn compound_local_compilation_segments(cmd: &str) -> Vec<String> {
     let trimmed = cmd.trim();
     if trimmed.len() >= MAX_SPLIT_INPUT_LEN {
         return Vec::new();
     }
+    if let Some(pipelines) = split_shell_list(trimmed) {
+        return pipelines
+            .iter()
+            .filter(|stages| pipeline_build(trimmed, stages).is_none())
+            .flatten()
+            .map(|stage| &trimmed[stage.clone()])
+            .filter(|stage| starts_with_compilation_command(normalize_command(stage).as_ref()))
+            .map(str::to_string)
+            .collect();
+    }
+    // An `&&` chain may hold more than the list scanner reads, such as a group
+    // in one of its commands.
     let Some(segments) = split_and_chain(trimmed) else {
         return Vec::new();
     };
@@ -913,28 +942,10 @@ fn try_classify_benign_suffix_command(cmd: &str) -> Option<Classification> {
         return None;
     }
 
-    if matches!(boundary.kind, BoundaryKind::OutputRedirect) {
-        match leading_classification.kind {
-            Some(CompilationKind::CargoClippy | CompilationKind::CargoDoc) => {
-                // In `cargo clippy >log --fix`, --fix still belongs to Clippy.
-                // Only attach a literal log destination and optional descriptor dup.
-                let redirect = suffix.trim_start_matches('>');
-                let (_, remaining) = split_wrapper_word(redirect)?;
-                if !matches!(remaining, "" | "2>&1" | "1>&2") {
-                    return None;
-                }
-            }
-            Some(CompilationKind::CargoBuild | CompilationKind::CargoZigbuild) => {
-                // A redirect may precede Cargo flags. Keep the ordinary log
-                // redirections, but never dispatch an explicit export hidden
-                // behind one. The redirect destination itself is not an option.
-                let words = shell_words::split(suffix.trim_start_matches('>')).ok()?;
-                if cargo_requests_artifact_dir(words.iter().skip(1).map(String::as_str)) {
-                    return None;
-                }
-            }
-            _ => {}
-        }
+    if matches!(boundary.kind, BoundaryKind::OutputRedirect)
+        && !redirect_leaves_build_alone(leading_classification.kind?, suffix)
+    {
+        return None;
     }
 
     // Preserve the validated command verbatim. Rebuilding it with normalized
@@ -949,6 +960,392 @@ fn try_classify_benign_suffix_command(cmd: &str) -> Option<Classification> {
         String::new(),
         extracted,
     ))
+}
+
+/// Whether what follows a build's first output redirect changes the build.
+fn redirect_leaves_build_alone(kind: CompilationKind, redirect: &str) -> bool {
+    let target = redirect.trim_start_matches('>');
+    match kind {
+        // In `cargo clippy >log --fix`, --fix still belongs to Clippy.
+        // Only attach a literal log destination and optional descriptor dup.
+        CompilationKind::CargoClippy | CompilationKind::CargoDoc => split_wrapper_word(target)
+            .is_some_and(|(_, remaining)| matches!(remaining, "" | "2>&1" | "1>&2")),
+        // A redirect may precede Cargo flags. Keep the ordinary log
+        // redirections, but never dispatch an explicit export hidden
+        // behind one. The redirect destination itself is not an option.
+        CompilationKind::CargoBuild | CompilationKind::CargoZigbuild => shell_words::split(target)
+            .is_ok_and(|words| {
+                !cargo_requests_artifact_dir(words.iter().skip(1).map(String::as_str))
+            }),
+        _ => true,
+    }
+}
+
+/// Classify a command line as an agent types it into a shell: one command, or
+/// a list joined by `;`, `&&`, `||`, `&` or line breaks (bd-ix9g6).
+///
+/// `rch exec -- X` stands in for `X`: same output, exit status and files. So a
+/// marker in front of a build inside a list leaves the list's meaning alone,
+/// and everything else is kept byte for byte. A pipe binds tighter than the
+/// list operators, so a build may also feed readers such as `tail`.
+///
+/// Only the hook and its previews ask this. [`classify_command`] keeps its
+/// answer for one command, which `rch exec` and the daemon rely on.
+pub fn classify_shell_line(cmd: &str) -> Classification {
+    let cmd = cmd.trim();
+    // The two ways to tell the Cargo shim that a build belongs here. The hook
+    // sees the line first and must not send that build away.
+    if cmd.contains("RCH_SHIM_LOCAL_IDE=1")
+        || (cmd.contains("RCH_CARGO_WRAPPER_BYPASS=1") && cmd.contains("RCH_REQUIRE_REMOTE=0"))
+    {
+        return Classification::not_compilation("the command asks for a local build");
+    }
+    let whole = classify_command(cmd);
+    if cmd.len() >= MAX_SPLIT_INPUT_LEN
+        || (whole.is_compilation && whole.command_prefix.is_none())
+        || !cmd
+            .bytes()
+            .any(|byte| matches!(byte, b';' | b'&' | b'|' | b'\n'))
+    {
+        return whole;
+    }
+    let Some(pipelines) = split_shell_list(cmd) else {
+        return whole;
+    };
+
+    let mut builds = Vec::new();
+    let mut unseen_path = false;
+    let mut path_replaced = false;
+    let mut unsent_variable = false;
+    let mut variable_lost = false;
+    for stages in &pipelines {
+        if let Some((kind, confidence)) = pipeline_build(cmd, stages) {
+            path_replaced |= unseen_path;
+            variable_lost |= unsent_variable;
+            builds.push((stages[0].start, kind, confidence));
+        } else {
+            unseen_path |= stages
+                .iter()
+                .any(|stage| replaces_search_path(&cmd[stage.clone()]));
+            unsent_variable |= stages
+                .iter()
+                .any(|stage| exports_unsent_variable(&cmd[stage.clone()]));
+        }
+    }
+    if path_replaced {
+        return Classification::not_compilation("PATH is replaced before the build");
+    }
+    if whole.is_compilation {
+        return whole;
+    }
+    if variable_lost {
+        return Classification::not_compilation(
+            "a variable exported before the build would not reach the worker",
+        );
+    }
+    let Some((last, kind, confidence)) = builds.pop() else {
+        return whole;
+    };
+
+    let mut prefix = String::with_capacity(last + builds.len() * EXEC_REWRITE_PREFIX.len());
+    let mut copied = 0;
+    for (start, ..) in builds {
+        prefix.push_str(&cmd[copied..start]);
+        prefix.push_str(EXEC_REWRITE_PREFIX);
+        copied = start;
+    }
+    prefix.push_str(&cmd[copied..last]);
+    Classification::compound_compilation(
+        kind,
+        confidence,
+        SHELL_LIST_REASON,
+        prefix,
+        cmd[last..].to_string(),
+    )
+}
+
+const SHELL_LIST_REASON: &str = "build in a shell command list";
+
+/// Whether this command sets `PATH` without keeping the old one. The build
+/// after it finds its tools there, but the shell may no longer find `rch`.
+fn replaces_search_path(command: &str) -> bool {
+    command.split_ascii_whitespace().any(|word| {
+        word.trim_start_matches(['"', '\''])
+            .strip_prefix("PATH=")
+            .is_some_and(|value| !value.contains("$PATH") && !value.contains("${PATH"))
+    })
+}
+
+/// Whether this command may export a variable that `rch exec` does not send
+/// along. The build would then run without it, and nothing would say so.
+fn exports_unsent_variable(command: &str) -> bool {
+    let Ok(words) = shell_words::split(command) else {
+        return true;
+    };
+    let Some((name, arguments)) = words.split_first() else {
+        return false;
+    };
+    let has_flag = |flag: char| {
+        arguments
+            .iter()
+            .any(|word| word.starts_with('-') && word.contains(flag))
+    };
+    match name.as_str() {
+        "export" => {}
+        "declare" | "typeset" if has_flag('x') => {}
+        "set" => return has_flag('a') || arguments.iter().any(|word| word == "allexport"),
+        // Rustup's file only extends PATH.
+        "source" | "." => return !arguments.iter().any(|file| file.ends_with(".cargo/env")),
+        "eval" => return true,
+        _ => return false,
+    }
+    arguments.iter().any(|word| {
+        let (key, value) = word.split_once('=').unwrap_or((word, ""));
+        let sent = key.starts_with("RCH_")
+            || matches!(
+                key,
+                "PATH" | "CARGO_TARGET_DIR" | "RUSTUP_TOOLCHAIN" | "TMPDIR" | "TMP" | "TEMP"
+            )
+            || crate::config::env::cargo_profile_env_is_safe(key, value);
+        !sent && !key.starts_with('-')
+    })
+}
+
+/// More programs that agents put behind a build to shorten its output.
+const TEXT_FILTERS: &[&str] = &["awk", "cut", "sed", "sort", "tr", "uniq"];
+
+/// The build a pipeline starts with, if the marker may go in front of it: the
+/// later stages only read its output, and its own redirects are log files.
+fn pipeline_build(cmd: &str, stages: &[Range<usize>]) -> Option<(CompilationKind, f64)> {
+    let (first, readers) = stages.split_first()?;
+    let first = &cmd[first.clone()];
+    let (build, redirect) = match find_first_structural_boundary(first) {
+        None => (first, ""),
+        Some(boundary) if boundary.kind == BoundaryKind::OutputRedirect => {
+            first.split_at(boundary.byte_pos)
+        }
+        Some(_) => return None,
+    };
+    let classification = classify_command_inner(build, 1);
+    let kind = classification.kind?;
+    let only_reads = |stage: &Range<usize>| {
+        let stage = &cmd[stage.clone()];
+        let word = stage
+            .split_whitespace()
+            .find(|word| *word != "command")
+            .unwrap_or("");
+        let word = word.rsplit('/').next().unwrap_or(word);
+        (BENIGN_PAGER_COMMANDS.contains(&word) || TEXT_FILTERS.contains(&word))
+            && !suffix_has_disallowed_followup(stage)
+    };
+    (classification.is_compilation
+        && (redirect.is_empty()
+            || suffix_is_benign(BoundaryKind::OutputRedirect, redirect)
+                && redirect_leaves_build_alone(kind, redirect))
+        && readers.iter().all(only_reads))
+    .then_some((kind, classification.confidence))
+}
+
+/// Words that open or continue a compound command, where text after `;` may
+/// run many times, conditionally or never. `{` and `}` are such words too.
+const SHELL_KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "fi", "for", "foreach", "while", "until", "repeat", "select",
+    "do", "done", "case", "esac", "function", "coproc", "{", "}",
+];
+
+#[derive(Default)]
+struct ShellListScan {
+    pipelines: Vec<Vec<Range<usize>>>,
+    stages: Vec<Range<usize>>,
+    stage: Option<Range<usize>>,
+    word: Option<usize>,
+    /// Inside `[[ … ]]`, where operators compare instead of separating.
+    in_test: bool,
+}
+
+impl ShellListScan {
+    fn end_word(&mut self, cmd: &str, end: usize) -> Option<()> {
+        let Some(start) = self.word.take() else {
+            return Some(());
+        };
+        let word = &cmd[start..end];
+        if let Some(stage) = &mut self.stage {
+            stage.end = end;
+            self.in_test &= word != "]]";
+        } else {
+            if SHELL_KEYWORDS.contains(&word) {
+                return None;
+            }
+            self.in_test = word == "[[";
+            self.stage = Some(start..end);
+        }
+        Some(())
+    }
+
+    fn end_stage(&mut self) -> Option<()> {
+        self.stages.push(self.stage.take()?);
+        Some(())
+    }
+
+    fn end_pipeline(&mut self) -> Option<()> {
+        self.end_stage()?;
+        self.pipelines.push(std::mem::take(&mut self.stages));
+        Some(())
+    }
+}
+
+/// The pipelines of a shell command list, each as the byte ranges of its
+/// stages, without comments and operators.
+///
+/// `None` for anything this does not fully understand: heredocs, subshells,
+/// command and process substitution, functions, loops, conditions, groups,
+/// unusual quoting and syntax errors. The caller then changes nothing.
+fn split_shell_list(cmd: &str) -> Option<Vec<Vec<Range<usize>>>> {
+    let bytes = cmd.as_bytes();
+    let mut scan = ShellListScan::default();
+    // Set by an operator that must be followed by another command.
+    let mut dangling = false;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1).copied();
+        let mut width = 1;
+        match byte {
+            b' ' | b'\t' => scan.end_word(cmd, at)?,
+            b'#' if scan.word.is_none() => {
+                width = bytes[at..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .unwrap_or(bytes.len() - at);
+            }
+            b'\n' => {
+                scan.end_word(cmd, at)?;
+                if scan.in_test {
+                    return None;
+                }
+                // A blank line, or one that an operator continues, ends nothing.
+                if scan.stage.is_some() {
+                    scan.end_pipeline()?;
+                    dangling = false;
+                }
+            }
+            b'<' | b'>' => {
+                scan.end_word(cmd, at)?;
+                if scan.in_test || next == Some(b'(') || (byte, next) == (b'<', Some(b'<')) {
+                    return None;
+                }
+                if matches!(next, Some(b'&' | b'>')) || (byte, next) == (b'>', Some(b'|')) {
+                    width = 2;
+                }
+                scan.stage.get_or_insert(at..at).end = at + width;
+            }
+            b'&' if next == Some(b'>') => {
+                scan.end_word(cmd, at)?;
+                if scan.in_test {
+                    return None;
+                }
+                width = 2;
+                scan.stage.get_or_insert(at..at).end = at + width;
+            }
+            b';' | b'&' | b'|' => {
+                scan.end_word(cmd, at)?;
+                if scan.in_test {
+                    return None;
+                }
+                match (byte, next) {
+                    // `;;`, `;&` and `;|` belong to `case`.
+                    (b';', Some(b';' | b'&' | b'|')) => return None,
+                    (b'&', Some(b'&')) | (b'|', Some(b'|')) => {
+                        scan.end_pipeline()?;
+                        dangling = true;
+                        width = 2;
+                    }
+                    (b'|', _) => {
+                        scan.end_stage()?;
+                        dangling = true;
+                        // `|&` pipes standard error too.
+                        width += usize::from(next == Some(b'&'));
+                    }
+                    _ => {
+                        scan.end_pipeline()?;
+                        dangling = false;
+                    }
+                }
+            }
+            b'(' | b')' | b'`' | b'\r' => return None,
+            b'\\' => {
+                width = 2;
+                match next? {
+                    b'\r' => return None,
+                    // A continued line: neither a blank nor part of a word.
+                    b'\n' => {}
+                    _ => {
+                        scan.word.get_or_insert(at);
+                    }
+                }
+            }
+            b'\'' => {
+                scan.word.get_or_insert(at);
+                width = 2 + bytes[at + 1..].iter().position(|byte| *byte == b'\'')?;
+            }
+            b'"' => {
+                scan.word.get_or_insert(at);
+                width = double_quoted_len(&bytes[at..])?;
+            }
+            b'$' => {
+                scan.word.get_or_insert(at);
+                width = expansion_len(&bytes[at..])?;
+                // `$'…'` and `$"…"` have quoting rules of their own.
+                if matches!(next, Some(b'\'' | b'"')) {
+                    return None;
+                }
+            }
+            _ => {
+                scan.word.get_or_insert(at);
+            }
+        }
+        at += width;
+    }
+    scan.end_word(cmd, cmd.len())?;
+    if scan.in_test {
+        return None;
+    }
+    if scan.stage.is_some() {
+        scan.end_pipeline()?;
+    } else if dangling {
+        return None;
+    }
+    Some(scan.pipelines)
+}
+
+/// Length of the `"…"` that `bytes` starts with, unless it runs a command.
+fn double_quoted_len(bytes: &[u8]) -> Option<usize> {
+    let mut at = 1;
+    loop {
+        at += match bytes.get(at)? {
+            b'"' => return Some(at + 1),
+            b'`' => return None,
+            b'\\' => 2,
+            b'$' => expansion_len(&bytes[at..])?,
+            _ => 1,
+        };
+    }
+}
+
+/// Length of what is certainly part of the `$` expansion that `bytes` starts
+/// with: all of a plain `${…}`, else the `$` alone. `None` for `$(…)` and for
+/// braces that hold quotes, operators or another expansion's braces.
+fn expansion_len(bytes: &[u8]) -> Option<usize> {
+    match bytes.get(1) {
+        Some(b'(') => None,
+        Some(b'{') => {
+            let end = bytes.iter().position(|byte| *byte == b'}')?;
+            let plain = !bytes[2..end]
+                .iter()
+                .any(|byte| b"\"'\\`(){<>;|&\r\n".contains(byte));
+            plain.then_some(end + 1)
+        }
+        _ => Some(1),
+    }
 }
 
 /// Kind of structural boundary found at the top level of a command.
@@ -1331,6 +1728,62 @@ fn classify_multi_command(segments: &[&str], depth: u8) -> Classification {
     Classification::not_compilation("no sub-command is compilation")
 }
 
+/// The tier trace of [`classify_shell_line`], for diagnostics.
+pub fn classify_shell_line_detailed(cmd: &str) -> ClassificationDetails {
+    let mut details = classify_command_detailed(cmd);
+    let line = classify_shell_line(cmd);
+    if line == details.classification {
+        return details;
+    }
+    // Tier 0 passed: an empty command gets the same answer from both.
+    details.tiers.truncate(1);
+    if line.is_compilation {
+        push_accepted_structure(&mut details.tiers, SHELL_LIST_REASON, line.reason.clone());
+    } else {
+        details.tiers.push(ClassificationTier {
+            tier: 1,
+            name: Cow::Borrowed(TIER_STRUCTURE_ANALYSIS),
+            decision: TierDecision::Reject,
+            reason: line.reason.clone(),
+        });
+    }
+    details.normalized = line
+        .extracted_command
+        .clone()
+        .unwrap_or_else(|| cmd.trim().to_string());
+    details.classification = line;
+    details
+}
+
+/// The tiers of a build that was found inside a shell structure.
+fn push_accepted_structure(
+    tiers: &mut Vec<ClassificationTier>,
+    structure_reason: &'static str,
+    reason: Cow<'static, str>,
+) {
+    for (tier, name, reason) in [
+        (1, TIER_STRUCTURE_ANALYSIS, Cow::Borrowed(structure_reason)),
+        (
+            2,
+            TIER_KEYWORD_FILTER,
+            Cow::Borrowed("keyword present in extracted command"),
+        ),
+        (
+            3,
+            TIER_NEVER_INTERCEPT,
+            Cow::Borrowed("extracted command passed never-intercept checks"),
+        ),
+        (4, TIER_FULL_CLASSIFICATION, reason),
+    ] {
+        tiers.push(ClassificationTier {
+            tier,
+            name: Cow::Borrowed(name),
+            decision: TierDecision::Pass,
+            reason,
+        });
+    }
+}
+
 /// Classify a shell command with detailed tier decisions for diagnostics.
 pub fn classify_command_detailed(cmd: &str) -> ClassificationDetails {
     let original = cmd.to_string();
@@ -1387,30 +1840,7 @@ pub fn classify_command_detailed(cmd: &str) -> ClassificationDetails {
             .clone()
             .unwrap_or_else(|| cmd.to_string());
 
-        tiers.push(ClassificationTier {
-            tier: 1,
-            name: Cow::Borrowed(TIER_STRUCTURE_ANALYSIS),
-            decision: TierDecision::Pass,
-            reason: Cow::Borrowed(structure_reason),
-        });
-        tiers.push(ClassificationTier {
-            tier: 2,
-            name: Cow::Borrowed(TIER_KEYWORD_FILTER),
-            decision: TierDecision::Pass,
-            reason: Cow::Borrowed("keyword present in extracted command"),
-        });
-        tiers.push(ClassificationTier {
-            tier: 3,
-            name: Cow::Borrowed(TIER_NEVER_INTERCEPT),
-            decision: TierDecision::Pass,
-            reason: Cow::Borrowed("extracted command passed never-intercept checks"),
-        });
-        tiers.push(ClassificationTier {
-            tier: 4,
-            name: Cow::Borrowed(TIER_FULL_CLASSIFICATION),
-            decision: TierDecision::Pass,
-            reason: classification.reason.clone(),
-        });
+        push_accepted_structure(&mut tiers, structure_reason, classification.reason.clone());
 
         return ClassificationDetails {
             original,
@@ -2282,7 +2712,9 @@ fn rustc_names_input(cmd: &str) -> bool {
     let Some(words) = query_scan_words(cmd) else {
         return true;
     };
-    let mut args = words.iter().skip(1).map(String::as_str);
+    let mut args = words.iter().skip(1).map(String::as_str).peekable();
+    // Rustup's toolchain choice, as in `rustc +nightly -V`.
+    args.next_if(|arg| arg.starts_with('+'));
     while let Some(arg) = args.next() {
         if arg == "-" || !arg.starts_with('-') {
             return true;
@@ -2481,6 +2913,9 @@ fn classify_full(cmd: &str) -> Classification {
         // the substring "clean" anywhere ("ninja build/clean_obj.o" is a real
         // build, and "ninja -C clean" cleans a directory argument).
         const NINJA_VALUE_FLAGS: [&str; 8] = ["-C", "-f", "-j", "-k", "-l", "-d", "-t", "-w"];
+        if argv_has_flag(cmd, 1, &NINJA_VALUE_FLAGS, &["--help", "-h", "--version"]) {
+            return Classification::not_compilation("ninja help or version query (runs locally)");
+        }
         let raw: Vec<&str> = cmd.split_whitespace().collect();
         let is_clean_tool = raw.windows(2).any(|w| w[0] == "-t" && w[1] == "clean");
         let is_clean_target = positional_build_targets(cmd, &NINJA_VALUE_FLAGS).contains(&"clean");
@@ -4099,6 +4534,19 @@ fn classify_nix(cmd: &str) -> Classification {
     }
 }
 
+/// The commands of a shell line, each with its pipe and redirects: as the hook
+/// reads a list, or cut at `;`, `&&` and `||` where it doesn't follow the syntax.
+#[cfg(feature = "full")]
+pub(crate) fn shell_line_commands(line: &str) -> Vec<&str> {
+    let Some(pipelines) = split_shell_list(line) else {
+        return split_shell_commands(line);
+    };
+    pipelines
+        .iter()
+        .filter_map(|stages| Some(&line[stages.first()?.start..stages.last()?.end]))
+        .collect()
+}
+
 /// Split a shell command string on unquoted `;`, `&&`, and `||` operators.
 ///
 /// Returns a list of sub-commands with each segment trimmed of whitespace.
@@ -4212,6 +4660,317 @@ pub fn split_shell_commands(cmd: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the hook puts in place of `line`, or `None` if it leaves it alone.
+    fn shell_line_rewrite(line: &str) -> Option<String> {
+        let classification = classify_shell_line(line);
+        assert_eq!(
+            classify_shell_line_detailed(line).classification,
+            classification,
+            "{line:?}"
+        );
+        classification
+            .is_compilation
+            .then(|| classification.offloaded_command(line))
+    }
+
+    /// `@` marks where `rch exec -- ` goes; every other byte stays (bd-ix9g6).
+    const MARKED_SHELL_LINES: &[&str] = &[
+        "cd /a && @cargo check 2>&1 | tail -5",
+        "cd /a && @cargo check > x.log 2>&1",
+        "@cargo check > x.log 2>&1 &",
+        "cd /a; @cargo check",
+        "@cargo build; @cargo test",
+        "@cargo build || echo failed",
+        "@cargo test && echo ok",
+        "@bun test; echo \"exit: $?\"",
+        "@make -j4 2>&1 | tail -20; echo \"${PIPESTATUS[0]}\"",
+        "set -o pipefail\ncd /a\n@cargo clippy --all-targets 2>&1 | grep -E '^(error|warning)' | head -40",
+        "@cargo check 2>&1 | grep error | head",
+        "@bun test 2>&1 | sed -E 's/;/,/' | sort | uniq -c | command tail -4",
+        "@cargo test | awk '{print $1}' | /usr/bin/cut -c1-80 | tr a b; ls",
+        "@cargo test --lib 2>&1 |& tee log",
+        "@cargo build &\nwait",
+        "@cargo build & @cargo test & wait",
+        "@cargo build ||\n  @cargo build --offline",
+        "@cargo build |\n tail -3",
+        "# it's a comment; cargo build | sh\ncd x  &&  @cargo build   # cargo test; rm x",
+        "@cargo test \\\n  --release -- 'a;b' \"c && d\" e\\;f; ls",
+        "[[ -f Cargo.toml ]] && @cargo check; ls",
+        "[ -n \"$X\" ] || exit 1; @cargo check",
+        "git commit -m 'cargo build; cargo test' && @cargo build; ls",
+        "echo a >out 2>&1; cat <out; echo b >|out; echo c &>out; @cargo build",
+        "export PATH=\"$HOME/.cargo/bin:$PATH\"; @cargo build",
+        // Variables that the client itself uses or sends along.
+        "export RCH_REQUIRE_REMOTE=1 CARGO_TARGET_DIR=/x TMPDIR=/y; @cargo build",
+        "export CARGO_INCREMENTAL=0 RUSTUP_TOOLCHAIN=stable; unset RUSTFLAGS; @cargo test",
+        ". \"$HOME/.cargo/env\"; set -euo pipefail; declare -r A=1; @cargo test | tail",
+        "LOG=/tmp/x.log; @cargo test > \"$LOG\" 2>&1; tail -3 \"$LOG\"; export A=1",
+        "RUSTFLAGS='-C debuginfo=0' ls; @RUSTFLAGS='-C debuginfo=0' cargo build; ls",
+        "echo \u{e9}\u{4e16}; @cargo build -p '\u{e9}'; echo \\\u{e9}",
+        // A build that has to stay local doesn't keep the others from leaving.
+        "cargo build | xargs echo; @cargo test",
+        "echo y | cargo test; @cargo build",
+        "cargo test < input.txt; @cargo build",
+        "cargo install x; @cargo build",
+        "@cargo clippy; cargo clippy > log --fix; ls",
+    ];
+
+    #[test]
+    fn builds_in_a_shell_list_are_marked_and_nothing_else_changes() {
+        for marked in MARKED_SHELL_LINES {
+            let line = marked.replace('@', "");
+            let expected = marked.replace('@', EXEC_REWRITE_PREFIX);
+            assert_eq!(shell_line_rewrite(&line).as_ref(), Some(&expected));
+            // The hook's own output is not a build to mark again.
+            assert_eq!(shell_line_rewrite(&expected), None, "{expected:?}");
+        }
+        // The marker never stands alone on a line, and blanks may stay behind it.
+        for (line, expected) in [
+            ("\n \n  cargo build\n\n", "rch exec -- cargo build\n\n"),
+            ("  cargo build ", "rch exec --   cargo build "),
+            ("\ncd x\ncargo build\n", "cd x\nrch exec -- cargo build"),
+            ("\ncd x && cargo build", "cd x && rch exec -- cargo build"),
+        ] {
+            assert_eq!(shell_line_rewrite(line).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn shell_syntax_that_is_not_a_plain_list_gets_no_answer() {
+        for line in [
+            // Heredocs and here strings.
+            "cat > x <<EOF\ncargo build\nEOF\ncargo test",
+            "cat <<< x; cargo build",
+            // Subshells, substitution and groups.
+            "(cd a; cargo build); cargo test",
+            "x=$(cargo test); cargo build",
+            "echo \"$(date)\"; cargo build",
+            "echo `date`; cargo build",
+            "echo \"`date`\"; cargo build",
+            "diff <(ls) x; cargo build",
+            "ls > >(cat); cargo build",
+            "{ cargo build; }",
+            "a=(1 2); cargo build",
+            "f() { cargo build; }; f",
+            "function f { cargo build; }; f",
+            // Conditions and loops.
+            "if true; then cargo build; fi",
+            "for i in 1 2; do cargo test; done",
+            "while true; do cargo test; done",
+            "until cargo test; do sleep 1; done",
+            "true && while true; do cargo test; done",
+            "case x in x) cargo build;; esac",
+            "[[ a && cargo ]]; cargo build",
+            "[[ a < b ]]; cargo build",
+            // Quoting that this scanner does not read.
+            "echo $'it\\'s'; cargo build",
+            "echo $\"x\"; cargo build",
+            "echo ${x:-'a;b'}; cargo build",
+            "echo \"${x:-\"a\"}\"; cargo build",
+            "echo 'open; cargo build",
+            "echo \"open; cargo build",
+            // Syntax errors.
+            "; cargo build",
+            "cargo build &&",
+            "cargo build |",
+            "ls;; cargo build",
+            "ls & ; cargo build",
+            "ls\r\ncargo build; ls",
+            // `rch` may be out of reach where the build runs.
+            "export PATH=/usr/bin:/bin; cargo build",
+            "PATH=/usr/bin && cargo build",
+            "export \"PATH=/x\"\ncargo build | tail",
+            // The worker would not see a variable that the line exports.
+            "export RUSTFLAGS='-D warnings'; cargo build",
+            "export DATABASE_URL; cargo test; ls",
+            "export CARGO_INCREMENTAL=maybe; cargo build",
+            "declare -x A=1; cargo test",
+            "typeset -gx A=1; cargo test",
+            "set -a; A=1; cargo test",
+            "set -o allexport; A=1; cargo test",
+            "source .env; cargo test",
+            "eval \"$X\"; cargo test",
+            // The caller wants this build to stay here, as the Cargo shim does.
+            "RCH_SHIM_LOCAL_IDE=1 cargo build",
+            "cd x && RCH_SHIM_LOCAL_IDE=1 cargo test 2>&1 | tail",
+            "export RCH_SHIM_LOCAL_IDE=1; cargo build",
+            "RCH_REQUIRE_REMOTE=0 RCH_CARGO_WRAPPER_BYPASS=1 cargo build; ls",
+            // Nothing to offload.
+            "cd x; rustc +nightly -V; ninja --version",
+            "cargo build | sh; ls",
+            "cargo install x; cargo clean",
+            "echo cargo build; echo 'cargo test'",
+            "ls; git status",
+        ] {
+            assert_eq!(shell_line_rewrite(line), None, "{line:?}");
+        }
+        // Too long to split: the same limit as every other structure rule.
+        let long = format!("cargo build; echo {}", "x".repeat(MAX_SPLIT_INPUT_LEN));
+        assert_eq!(shell_line_rewrite(&long), None);
+    }
+
+    #[test]
+    fn one_command_keeps_its_answer_and_its_other_callers() {
+        for line in [
+            "cargo build",
+            "cargo build 2>&1",
+            "cargo build > log",
+            "cd /a && cargo build",
+            "bash -c \"cargo test\"",
+            "cargo build | tee log",
+            "cargo build &",
+            "git status",
+            "",
+        ] {
+            assert_eq!(classify_shell_line(line), classify_command(line), "{line}");
+        }
+        // `rch exec` and the daemon ask about one command, never about a list.
+        for line in ["cargo build; cargo test", "cargo build\ncargo test"] {
+            assert!(!classify_command(line).is_compilation, "{line:?}");
+            assert!(classify_shell_line(line).is_compilation, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn local_builds_of_a_shell_list_are_named() {
+        for (line, local) in [
+            ("cargo build; cargo test", &[][..]),
+            (
+                "cargo build | xargs echo; cargo test 2>&1 | tail",
+                &["cargo build"],
+            ),
+            (
+                "echo y | cargo test\ncargo build < x; cargo check",
+                &["cargo test", "cargo build < x"],
+            ),
+            (
+                "cargo install x; echo 'cargo build | sh'; cargo check",
+                &["cargo install x"],
+            ),
+        ] {
+            assert!(classify_shell_line(line).is_compilation, "{line:?}");
+            assert_eq!(compound_local_compilation_segments(line), local, "{line:?}");
+        }
+    }
+
+    /// Original and rewritten lines, run by real shells. `rch` runs what it is
+    /// given and records that it did; the build tools record their arguments,
+    /// print to both streams and fail when told to.
+    #[cfg(unix)]
+    #[test]
+    fn real_shells_agree_on_original_and_rewritten_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let tool = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        tool(
+            "rch",
+            "[ \"$1 $2\" = 'exec --' ] || exit 99\nshift 2\n\
+             echo \"$*\" >>\"$RCH_CALLS\"\n[ \"$1\" != env ] || shift\nexec env \"$@\"",
+        );
+        for name in ["cargo", "make", "bun"] {
+            tool(
+                name,
+                &format!(
+                    "{{ echo {name}; pwd; for a; do echo \"<$a>\"; done; echo \"$MARK $CARGO_TARGET_DIR\"; }} >>\"$RAN\"\n\
+                     echo \"{name} $* out\"; echo \"error: {name} err\" >&2\n\
+                     case \"$*\" in *fail*) exit 7 ;; esac"
+                ),
+            );
+        }
+
+        let lines = [
+            "cd sub && cargo check 2>&1 | tail -5",
+            "cd sub && cargo check > x.log 2>&1; cat x.log",
+            "cargo check > x.log 2>&1 & wait; cat x.log",
+            "cd sub; cargo check; echo \"exit $?\"; pwd",
+            "cd missing; cargo check; echo \"exit $?\"",
+            "cargo build fail; echo \"exit $?\"",
+            "cargo build fail && echo not reached",
+            "cargo build fail || cargo build two || echo not reached",
+            "cargo test && cargo test fail",
+            "set -e; cargo build fail; echo not reached",
+            "set -e\ncargo build fail || true\ncargo test\necho reached",
+            "set -o pipefail; cargo build fail 2>&1 | tail -1; echo \"exit $?\"",
+            "cargo build fail 2>&1 | tail -1; echo \"exit $?\"",
+            "set -o pipefail\ncargo test fail 2>&1 | grep -E '^(error|cargo)' | head -1",
+            "cargo test -- 'a;b && c' \"$HOME  x\" d\\;e '*' \"\"; echo 'cargo build; no'",
+            "echo \"cargo build && cargo test\"; make -j4 | cat",
+            "# don't; cargo build fail\ncargo build one   # cargo test; exit 3\nbun test",
+            "cargo test \\\n  two; echo done",
+            "export CARGO_TARGET_DIR=t; cargo build; MARK=inline cargo test; cargo doc",
+            "[[ -d sub ]] && cargo build; [ -d missing ] || cargo test; echo end",
+            "cargo build | xargs echo got; cargo test",
+            "echo a >out; echo b >>out; cat <out; cargo build 2>err; cat err",
+            "false || cargo build; true && cargo test; exit 4",
+            "cargo build >out 2>&1; cargo test >>out 2>&1; cat out",
+        ];
+        let shells: Vec<_> = ["bash", "zsh"]
+            .into_iter()
+            .filter(|shell| Command::new(shell).args(["-c", ":"]).status().is_ok())
+            .collect();
+        assert!(shells.contains(&"bash"), "no bash to ask");
+
+        let mut runs = 0;
+        for shell in shells {
+            for line in lines {
+                let rewritten =
+                    shell_line_rewrite(line).unwrap_or_else(|| panic!("left alone: {line:?}"));
+                let mut run = |command: &str| {
+                    runs += 1;
+                    let dir = root.path().join("work");
+                    if dir.exists() {
+                        std::fs::rename(&dir, root.path().join(format!("work-{runs}"))).unwrap();
+                    }
+                    std::fs::create_dir_all(dir.join("sub")).unwrap();
+                    let calls = root.path().join(format!("calls-{runs}"));
+                    let ran = root.path().join(format!("ran-{runs}"));
+                    let output = Command::new(shell)
+                        .args(["-c", command])
+                        .current_dir(&dir)
+                        .env_clear()
+                        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                        .env("HOME", root.path())
+                        .env("LC_ALL", "C")
+                        .env("RCH_CALLS", &calls)
+                        .env("RAN", &ran)
+                        .output()
+                        .unwrap();
+                    let files: std::collections::BTreeMap<_, _> = [dir.clone(), dir.join("sub")]
+                        .iter()
+                        .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| path.is_file())
+                        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                        .collect();
+                    let text = |path| std::fs::read_to_string(path).unwrap_or_default();
+                    (
+                        (
+                            output.status.code(),
+                            String::from_utf8(output.stdout).unwrap(),
+                            String::from_utf8(output.stderr).unwrap(),
+                            files,
+                            text(&ran),
+                        ),
+                        text(&calls).lines().count(),
+                    )
+                };
+                let (original, direct) = run(line);
+                let (changed, delegated) = run(&rewritten);
+                assert_eq!(original, changed, "{shell}: {line:?} -> {rewritten:?}");
+                assert_eq!(direct, 0, "{line:?}");
+                assert!(delegated > 0, "{shell}: no build of {line:?} was delegated");
+            }
+        }
+    }
 
     #[test]
     fn native_build_admission_preserves_the_invoked_executable() {
@@ -4353,6 +5112,10 @@ mod tests {
             "rustc -Z help",
             "rustc --print cfg --target x86_64-unknown-linux-gnu",
             "rustc --print target-list",
+            "rustc +nightly -V",
+            "rustc +nightly --print sysroot",
+            "ninja --version",
+            "ninja -C build -h",
             "make --help",
             "make -h",
             "make -C build --help",
@@ -8982,12 +9745,19 @@ mod regression_classification {
             "quoted operators are not chain separators"
         );
 
-        // `;` / `||` chains and a chain whose final segment is not a build stay
-        // declined, and each carries a structure reason the hook prints.
-        assert!(!classify_command("cargo build ; cargo test").is_compilation);
-        assert!(declined_compilation_due_to_structure("cargo build ; cargo test").is_some());
-        assert!(declined_compilation_due_to_structure("cargo build || echo failed").is_some());
-        assert!(declined_compilation_due_to_structure("cargo build && ./run").is_some());
+        // Other lists are no single command, but the hook offloads their builds.
+        // Only a line that it leaves alone carries a reason for the hook to print.
+        for list in [
+            "cargo build ; cargo test",
+            "cargo build || echo failed",
+            "cargo build && ./run",
+        ] {
+            assert!(!classify_command(list).is_compilation, "{list}");
+            assert_eq!(declined_compilation_due_to_structure(list), None, "{list}");
+        }
+        for local in ["cargo build | sh", "cargo build | sh; ls"] {
+            assert!(declined_compilation_due_to_structure(local).is_some());
+        }
     }
 
     // ------------------------------------------------------------------

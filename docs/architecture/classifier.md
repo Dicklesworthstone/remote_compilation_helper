@@ -29,23 +29,25 @@ if command.is_empty() {
 ### Tier 1: Structure Analysis
 
 **Latency:** ~0.1ms
-**Purpose:** Reject commands with shell metacharacters that complicate remote execution
+**Purpose:** Find the builds in a shell line that can run on a worker without changing the rest
 
-**Rejects:**
-- Piped commands: `cargo build | grep error`
-- Redirected output: `cargo build > log.txt`
-- Backgrounded: `cargo build &`
-- Command chaining: `cargo build && ./run`
-- Subshell capture: `$(cargo build)`
+`classify_command` answers for one command, including `cd x && cargo build`,
+`bash -c "cargo build"`, a log redirect, `&` and a pipe into a pager such as `tail`.
+`rch exec` and the daemon rely on it. The hook asks `classify_shell_line`, which also reads
+lists joined by `;`, `&&`, `||`, `&` or line breaks and marks each build in them.
 
-```rust
-// Structural patterns that prevent interception
-if command.contains('|') || command.contains('>') || command.contains('<') {
-    return Classification::not_compilation("contains shell metacharacters");
-}
-```
+**Leaves alone:**
+- A build whose output feeds a program that is no plain reader: `cargo build | sh`
+- A build that reads local input: `cargo test < input.txt`, `cat input | cargo test`
+- A whole line with a heredoc, subshell, group, substitution, loop, condition or function
+- A list that replaces `PATH`, or exports a variable that would not reach the worker, before the build
+- A line with `RCH_SHIM_LOCAL_IDE=1`, the Cargo shim's switch for one local build
 
-**Rationale:** These patterns indicate complex shell interactions that don't translate cleanly to remote execution. The agent expects specific local behavior (output redirection, piping to another command).
+**Rationale:** `rch exec -- X` gives the shell the output, exit status and files of `X`, so it can
+stand in for `X` wherever the shell runs `X` as a command of its own. `split_shell_list` reads only
+the syntax it fully understands and returns nothing for the rest, so a line it cannot read is never
+changed. `real_shells_agree_on_original_and_rewritten_lines` runs original and rewritten lines in
+bash and zsh and compares output, exit status, files and the programs that ran.
 
 ### Tier 2: SIMD Keyword Filter
 

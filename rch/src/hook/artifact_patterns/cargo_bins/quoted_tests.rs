@@ -190,6 +190,69 @@ fn quoted_commands_retain_byte_and_word_budgets() {
 }
 
 #[test]
+fn global_options_preserve_named_cargo_json_delivery() {
+    let kind = Some(CompilationKind::CargoBuild);
+    let targets = "-rm 'nested crate/雪/Cargo.toml' -p my-cli --bin app --message-format=json";
+    let expected = format!("cargo build {targets}");
+    let expected_capture = CargoOutputCapture::for_command(kind, &expected).unwrap();
+    assert!(expected_capture.caller_json_supported());
+    let outputs = patterns(kind, Some(&expected)).unwrap();
+    assert!(outputs.contains(&"target/release/app".to_owned()));
+    for globals in [
+        "--locked --offline",
+        "--color never --frozen",
+        "--color=auto",
+        "--quiet",
+    ] {
+        for command in [
+            format!("cargo +nightly {globals} build {targets}"),
+            format!("cargo build {globals} {targets}"),
+        ] {
+            let capture = CargoOutputCapture::for_command(kind, &command).unwrap();
+            assert_eq!(capture, expected_capture, "{command}");
+            assert_eq!(capture.execution_command(&command), command);
+            assert_eq!(patterns(kind, Some(&command)).unwrap(), outputs);
+            assert_eq!(
+                caller_packages(kind, &command).unwrap(),
+                BTreeSet::from(["my-cli".to_owned()])
+            );
+        }
+    }
+}
+
+#[test]
+fn global_options_never_guess_a_verb_or_an_output() {
+    for prefix in [
+        "cargo --color",
+        "cargo --color bad",
+        "cargo --color=",
+        "cargo --locked=true",
+        "cargo --locked --config build.target=foreign",
+        "cargo -C other",
+        "cargo -Zunstable-options",
+        "cargo --unknown",
+        "cargo --",
+        "cargo --offline xwin",
+        "cargo-xwin --offline",
+        "cargo xwin --offline",
+    ] {
+        let command = format!("{prefix} build --bin app --message-format=json");
+        let kind = Some(CompilationKind::CargoBuild);
+        assert!(
+            CargoOutputCapture::for_command(kind, &command).is_none(),
+            "{command}"
+        );
+        assert!(retrieval_selection(kind, &command).is_none(), "{command}");
+    }
+    for command in [
+        "cargo --locked test --test alpha --message-format=json",
+        "cargo --offline test --test alpha --message-format=json -- --no-run",
+    ] {
+        assert!(selection(Some(CompilationKind::CargoTest), command).is_none());
+    }
+}
+
+#[test]
 fn quoted_no_run_capture_survives_serialization_without_widening_its_mode() {
     for (kind, subcommand, selector) in [
         (CompilationKind::CargoTest, "test", "test"),
@@ -200,6 +263,10 @@ fn quoted_no_run_capture_survives_serialization_without_widening_its_mode() {
         );
         let capture = CargoOutputCapture::for_command(Some(kind), &command).unwrap();
         assert!(capture.caller_json_supported());
+        let prefixed = command.replacen("cargo ", "cargo -vv --locked ", 1);
+        let with_globals = CargoOutputCapture::for_command(Some(kind), &prefixed).unwrap();
+        assert_eq!(with_globals, capture);
+        assert_eq!(with_globals.execution_command(&prefixed), prefixed);
         let restored: CargoOutputCapture =
             serde_json::from_slice(&serde_json::to_vec(&capture).unwrap()).unwrap();
         assert_eq!(restored, capture);

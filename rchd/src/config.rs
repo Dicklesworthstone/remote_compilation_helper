@@ -92,7 +92,7 @@ pub struct QueueConfig {
     pub enabled: bool,
 
     /// Maximum number of builds that can be queued (0 = unlimited).
-    /// When the queue is full, new builds fall back to local execution.
+    /// A client that may wait asks a full queue again until its wait is used up.
     #[serde(default = "default_max_queue_depth")]
     pub max_depth: usize,
 

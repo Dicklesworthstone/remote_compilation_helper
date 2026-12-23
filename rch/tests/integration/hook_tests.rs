@@ -140,9 +140,17 @@ fn gemini_before_tool_preserves_arguments_and_applies_project_policy() {
         json!({"hookSpecificOutput":{"tool_input":input["tool_input"]}})
     );
     assert!(run(&input, None).is_empty());
-    for pass in ["ls", "cargo build ; cargo test", "rch exec -- cargo check"] {
+    for pass in ["ls", "(cargo build)", "rch exec -- cargo check"] {
         assert!(run(&request(pass), None).is_empty());
     }
+    // Each build in a shell list goes out; Gemini's other fields stay as sent.
+    let mut list = request("cargo build ; cargo test");
+    let reply: Value = serde_json::from_slice(&run(&list, None)).unwrap();
+    list["tool_input"]["command"] = json!("rch exec -- cargo build ; rch exec -- cargo test");
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput":{"tool_input":list["tool_input"]}})
+    );
     let disabled = Some("[general]\nenabled = false\n");
     assert!(run(&request("cargo test"), disabled).is_empty());
     let strict = run(&request("RCH_REQUIRE_REMOTE=1 cargo check"), disabled);

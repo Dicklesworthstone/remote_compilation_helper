@@ -245,8 +245,8 @@ export interface Issue {
  * Wire form of an active build with rchd's stall detectors:
  * `[id, project, worker, command, started_at, heartbeat_age_secs,
  *   progress_age_secs, phase, hook_alive, heartbeat_stale, progress_stale,
- *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?]`.
- * Collectors append the last two fields together for a known journal.
+ *   confidence, slots, build_age_secs, local_wrapper_id?, detector_slots_owned?,
+ *   orphan_status?]`. A missing journal leaves two nulls before orphan_status.
  */
 export type ActiveBuildTuple = [
   id: string | null,
@@ -263,8 +263,9 @@ export type ActiveBuildTuple = [
   confidence: number | null,
   slots: number | null,
   build_age_secs: number | null,
-  local_wrapper_id?: string,
+  local_wrapper_id?: string | null,
   detector_slots_owned?: number | null,
+  orphan_status?: "orphaned" | "unverified",
 ];
 
 export interface ActiveBuild {
@@ -284,6 +285,8 @@ export interface ActiveBuild {
   build_age_secs: number | null;
   local_wrapper_id: string | null;
   detector_slots_owned: number | null;
+  /** Restart admission evidence for a stopped hook. Absence implies no verdict. */
+  orphan_status: "orphaned" | "unverified" | null;
 }
 
 /** One cause from the waiter's latest selection round, in daemon order. */

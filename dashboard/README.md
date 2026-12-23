@@ -451,11 +451,15 @@ workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free
 # box (dev machine) or what every dev machine says about it (worker)
 ```
 
-To investigate a slow build, open **Recent builds** on its dev machine and
-expand **Phase timings**. A long **Before upload** points to setup and
-preflight. **Before execution** covers verification and launch preparation.
+To investigate a slow build, open **Recent builds** on its worker or dev
+machine and expand **Phase timings**. In the worker drawer, select a dev
+machine name to see that dispatcher's history. A long **Before upload** points
+to setup and preflight. **Before execution** covers verification and launch
+preparation.
 The `full` and `diagnose` views expose the same measurements in `timing_ms`.
-Worker diagnosis shows the newest five matching builds per dispatcher.
+The worker drawer and worker diagnosis show up to five remote builds per
+dispatcher, newest first within each dispatcher's retained sample. Local
+builds and builds with unknown locations stay in the dev machine's history.
 Missing measurements stay absent, and a measured zero stays zero. The
 dispatcher records pipeline total and build duration separately.
 
@@ -488,6 +492,15 @@ views, use the row's `inspect` command (`rch jobs show <local_wrapper_id>`)
 on the reporting dev machine. Worker diagnosis names that machine in `from`.
 The queued row identifies the waiter, which has its own journal even when
 its command matches an active build. Older snapshots can lack these IDs.
+
+**Orphaned builds.** A stopped hook marked `orphaned` matches a build in
+that daemon's `orphaned_build_ids`. A restart skips the build and preserves
+its ownership. The dashboard still counts the active reservation because
+the command may be running on the worker. Other builds and client leases
+can still block a restart. In `full` and `diagnose`, `orphan_status` is
+`unverified` when the collector cannot match the evidence reliably.
+Without a journal ID, use `rch daemon admission status --json` on the
+reporting dev machine to check the current decision.
 
 **Queued builds.** Open the reporting dev machine and look under **Blocked
 by** to see why each worker was unavailable during that request's latest

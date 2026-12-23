@@ -19,7 +19,7 @@ import {
   computeTotals, dispatcherFromProbe, historyPoint, mergeWorkers, projectDispatchers, sectionsFromApi,
 } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
-import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS } from "../src/problems.js";
+import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS, recentWorkerBuilds } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
 import {
   buildLlmView,
@@ -1027,6 +1027,38 @@ chk(
   }
 }
 
+// Worker IDs on their own do not prove execution location. Build IDs are
+// scoped to a dispatcher, including when two machines issue the same ID.
+{
+  const id = "18446744073709551615";
+  const dispatchers = ["dev-a", "dev-b"].map((from, i) => d({
+    id: from,
+    builds: [
+      bt({ location: "Local" }), bt({ location: null }), bt({ worker_id: "elsewhere" }),
+      [...bt({ project: from, location: "remote", exit_code: 101 }),
+        [1, null, null, i * 26300], [1, id, { reason_code: "timeout" }]],
+      ...Array.from({ length: 5 }, (_, j) => bt({ project: `${from}-${j}` })),
+    ],
+  }));
+  const input = { ...snap, dispatchers, workers: [w({ id: "w1" })] };
+  const result = buildLlmView(input, { view: "diagnose", target: "worker:w1", now: SNAP_MS });
+  for (const [i, source] of dispatchers.entries()) {
+    const history = derive.classifyDispatcher(source).recent_builds;
+    const rows = recentWorkerBuilds(history, "w1");
+    chk(`worker drawer selects only remote jobs from ${source.id} without changing dev history`,
+      history.length === 9 && isDeepStrictEqual(rows, history.slice(3, 8)) &&
+      recentWorkerBuilds(history, "missing").length === 0);
+    for (const [format, view] of [["JSON", result], ["TOON", decodeToon(encodeView(result))]]) {
+      const here = view.recent_builds_here.filter((row) => row.from === source.id);
+      chk(`${format} keeps the five rows and timings attributed to ${source.id}`,
+        isDeepStrictEqual(here.map((b) => b.project), rows.map((b) => b.project)) &&
+        here[0].id === id && here[0].timing_ms?.pre_sync === i * 26300 &&
+        here[0].exit === 101 && here[0].cancellation?.reason_code === "timeout" &&
+        !("timing_ms" in here[1]));
+    }
+  }
+}
+
 // A confirmed worker failure and a subsequent daemon cancellation are
 // compatible. Exit 130 on its own says nothing about cancellation.
 {
@@ -1113,6 +1145,37 @@ chk(
   chk("worker diagnosis identifies the dispatcher and owner without borrowing the waiter",
     worker.builds_running_here.some((b) => b.from === "dev-a" && b.local_wrapper_id === owner &&
       b.inspect === inspect) && !JSON.stringify(worker).includes(waiter));
+  const checkAdmission = "rch daemon admission status --json";
+  const orphan = [...active.with(14, null).with(15, null), "orphaned"];
+  const other = { ...source, id: "dev-b", active: [active], active_builds: 1 };
+  const reported = { ...source, active: [orphan, live], active_ids_exact: true };
+  const fleet = { ...snap, dispatchers: [reported, other] };
+  const problem = (result) => result.problems.find((p) => p.kind === "build.hook_dead" && p.target === "dev-a:42");
+  const human = buildProblems({ devs: [derive.classifyDispatcher(reported)], workers: [] });
+  const full = buildLlmView(fleet, { view: "full", now: SNAP_MS });
+  chk("the same id on another dispatcher cannot inherit an orphan verdict or supply its journal",
+    isDeepStrictEqual(problem(human), problem(full)) && problem(full)?.action === checkAdmission &&
+    problem(full).detail.includes("preserves ownership") && !problem(full).detail.includes(recover) &&
+    full.dev_detail.find((d) => d.id === "dev-b").active_builds[0].inspect === inspect);
+  const scoped = buildLlmView(fleet, { view: "diagnose", target: "worker:w", now: SNAP_MS });
+  for (const [format, result] of [["JSON", scoped], ["TOON", decodeToon(encodeView(scoped))]]) {
+    const here = result.builds_running_here.filter((b) => b.id === "42");
+    chk(`${format} worker diagnosis keeps orphan inspection local and read-only`,
+      here.length === 2 && here.some((b) => b.from === "dev-a" && b.orphan_status === "orphaned" &&
+        b.inspect === checkAdmission && !b.recovery_hint) &&
+      here.some((b) => b.from === "dev-b" && b.orphan_status === null && b.inspect === inspect) &&
+      !result.next_actions.some((a) => /rch (cancel|jobs forget)/.test(a.run)));
+  }
+  for (const row of [orphan.with(16, "unverified"), orphan.with(16, "bad"), orphan.with(0, "18446744073709551616")]) {
+    const record = { ...reported, active: [row], active_builds: 1 };
+    const browser = derive.classifyDispatcher(record);
+    const view = buildLlmView({ ...snap, dispatchers: [record] }, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+    chk("uncertain admission evidence cannot claim ownership or suggest cancellation",
+      browser.active_records[0].orphan_status === "unverified" &&
+      view.detail.active_builds[0].orphan_status === "unverified" &&
+      view.problems.some((p) => p.kind === "build.hook_dead" && p.action === checkAdmission &&
+        !p.detail.includes("preserves ownership")));
+  }
   for (const [index, value] of [[9, false], [10, false], [8, true], [8, null], [12, null], [15, null], [15, 2]]) {
     const changed = active.with(index, value);
     const row = { ...source, active_builds: 1, active: [changed] };

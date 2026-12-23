@@ -366,8 +366,9 @@ pub use path_topology::{
 };
 pub use patterns::{
     Classification, ClassificationDetails, ClassificationTier, CompilationKind, TierDecision,
-    classify_command, classify_command_detailed, compound_local_compilation_segments,
-    declined_compilation_due_to_structure, split_shell_commands,
+    classify_command, classify_command_detailed, classify_shell_line, classify_shell_line_detailed,
+    compound_local_compilation_segments, declined_compilation_due_to_structure,
+    split_shell_commands,
 };
 pub use protocol::{HookInput, HookOutput, ToolInput};
 #[cfg(feature = "full")]

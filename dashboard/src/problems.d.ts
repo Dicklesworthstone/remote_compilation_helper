@@ -26,6 +26,7 @@ export function diskUsagePct(sample: Pick<WorkerPressure, "disk_free_gb" | "disk
 export function historyDiskFree(point: HistoryPoint, snap: Snapshot): number | null;
 export function pressureReason(pressure: WorkerPressure, diskUsedPct: number | null, fallback: string): string;
 export function recordLocation(value: unknown): "remote" | "local" | "unknown";
+export function recentWorkerBuilds(builds: readonly RecentBuild[], workerId: string): RecentBuild[];
 export function buildWindow(d: Dispatcher): BuildWindow;
 export function retainedCoverage(devs: readonly Dispatcher[]): {
   reporting: number;
@@ -81,7 +82,9 @@ export const SEVERITY_RANK: Record<ProblemSeverity, number>;
 export const PROBLEM_KINDS: Record<string, ProblemKindInfo>;
 export function exactBuildId(value: unknown, exactText?: boolean): string | null;
 export function canonicalWrapper(value: unknown): string | null;
-export function jobInspection(row: { local_wrapper_id?: string | null }): string | null;
+export function orphanStatus(tuple: unknown, exactIds: boolean): ActiveBuild["orphan_status"];
+export function orphanNotice(row: ActiveBuild): string | null;
+export function jobInspection(row: { local_wrapper_id?: string | null; orphan_status?: ActiveBuild["orphan_status"] }): string | null;
 export function jobRecoveryHint(b: ActiveBuild): string | null;
 
 export type ProblemWorker = Worker & { health: string; reason?: string; healthReason?: string };

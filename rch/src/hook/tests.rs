@@ -3799,6 +3799,28 @@ fn preview_command_names_what_exec_receives_and_where() {
             "cargo build",
             Changed("/b".into()),
         ),
+        // Lists: the last build, where the shell is when it gets there.
+        (
+            "cd app; cargo build 2>&1 | tail -3; cd ..; ls",
+            "cargo build",
+            Changed("app".into()),
+        ),
+        (
+            "set -e\ncd app\ncargo build > log\ncd ../lib\ncargo test -p x &\nwait",
+            "cargo test -p x",
+            Changed("app/../lib".into()),
+        ),
+        (
+            "cargo build || cargo build --offline",
+            "cargo build --offline",
+            Unchanged,
+        ),
+        (
+            "cargo test -- 'a;b'; cd app",
+            "cargo test -- 'a;b'",
+            Unchanged,
+        ),
+        ("cd $DIR; cargo build; ls", "cargo build", Unknown),
     ] {
         let preview = PreviewCommand::new(&[line.to_string()]);
         assert!(preview.hook_runs.is_some(), "{line}");
