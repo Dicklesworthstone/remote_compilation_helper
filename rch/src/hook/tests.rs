@@ -16729,15 +16729,24 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         BuildHeartbeatPhase::SyncUp,
         Some("source_validation".to_string()),
     );
-    let first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
+    let mut first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
         .await
         .expect("initial interval heartbeat")
         .unwrap();
+    // Here, too, the loop's first tick can predate the phase update, which
+    // does count as progress.
+    if first.detail.as_deref() == Some("build_started") {
+        first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
+            .await
+            .expect("heartbeat after the phase update")
+            .unwrap();
+    }
     let next = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
         .await
         .expect("periodic preflight heartbeat")
         .unwrap();
     assert_eq!(first.build_id, 72);
+    assert_eq!(first.detail.as_deref(), Some("source_validation"));
     assert_eq!(next.build_id, first.build_id);
     assert_eq!(next.progress_counter, first.progress_counter);
     assert_eq!(next.detail.as_deref(), Some("source_validation"));
