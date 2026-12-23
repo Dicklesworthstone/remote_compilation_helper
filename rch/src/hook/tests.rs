@@ -7256,6 +7256,223 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
 }
 
 #[cfg(unix)]
+fn retry_restart_refusal() -> SelectionResponse {
+    SelectionResponse {
+        reason: SelectionReason::SelectionError("restart_admission_barrier_active".into()),
+        ..retry_unassigned_response()
+    }
+}
+
+/// Answer one request per line of `script`, in order, and check that the lease
+/// on disk says what the wrapper is doing at that moment. Returns the listener,
+/// so that the caller can look for a request beyond the script.
+#[cfg(unix)]
+async fn serve_retry_script(
+    listener: UnixListener,
+    writer: DurableLeaseWriter,
+    script: Vec<(&'static str, String)>,
+) -> UnixListener {
+    let previous = writer.snapshot();
+    for (expected, body) in script {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut output) = stream.into_split();
+        let mut reader = TokioBufReader::new(reader);
+        let mut request = String::new();
+        reader.read_line(&mut request).await.unwrap();
+        assert!(request.starts_with(expected), "{expected}: {request}");
+        if expected.starts_with("GET /select-worker") {
+            assert_retry_pending(&writer, &previous);
+        } else if expected.starts_with("GET /restart-admission") {
+            // The conditions under which rchd's restart does not wait for this
+            // wrapper (`lease_waits_for_restart_admission`).
+            let lease = read_retry_lease(&writer);
+            assert_eq!(lease.phase, "restart_admission_wait");
+            assert_eq!(
+                lease.state,
+                rch_common::job_identity::JobLifecycleState::Queued
+            );
+            assert!(lease.identity.remote_build_id.is_none() && lease.worker_id.is_none());
+            assert!(lease.recovery.is_none() && lease.exit_code.is_none());
+            assert!(!lease.terminal_acknowledged);
+        }
+        output
+            .write_all(format!("HTTP/1.0 200 OK\r\n\r\n{body}").as_bytes())
+            .await
+            .unwrap();
+        output.shutdown().await.unwrap();
+    }
+    listener
+}
+
+/// bd-99f5u: rchd refuses every selection while a restart holds admission
+/// closed. A retry asked for each candidate in turn, was refused for all of
+/// them at once and ended with exit 120, although no worker had been asked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
+    const SELECT: &str = "GET /select-worker?";
+    const PROBE: &str = "GET /restart-admission?";
+    let closed = r#"{"admission_closed":true}"#.to_string();
+    let open = r#"{"admission_closed":false}"#.to_string();
+    let refused = serde_json::to_string(&retry_restart_refusal()).unwrap();
+    let admitted = serde_json::to_string(&retry_admission(42)).unwrap();
+    let toolchain = ToolchainInfo::new("nightly", Some("2026-10-07".into()), "restart fixture");
+    for (scenario, script, selected) in [
+        (
+            "admission reopens",
+            vec![
+                (SELECT, refused.clone()),
+                (PROBE, closed.clone()),
+                (PROBE, open.clone()),
+                (SELECT, admitted),
+            ],
+            true,
+        ),
+        (
+            // Asking for the second worker would only bring the same answer.
+            "every new request meets another restart",
+            vec![
+                (SELECT, refused.clone()),
+                (PROBE, open.clone()),
+                (SELECT, refused.clone()),
+                (PROBE, open.clone()),
+                (SELECT, refused.clone()),
+                (PROBE, open),
+                (SELECT, refused),
+            ],
+            false,
+        ),
+    ] {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap()
+            .keep();
+        let sockets = rch_common::testing::short_socket_dir();
+        let socket = sockets.path().join("restart.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let status = retry_budget_test_status(&socket, &["next-worker", "second-worker"]);
+        let writer = retry_selection_test_lease(directory.join("lease.json"));
+        let previous = writer.snapshot();
+        let mut script = script;
+        script.insert(0, ("GET /status", status.to_string()));
+        let mut budget = RemoteRetryBudget {
+            attempt: 1,
+            max_attempts: 3,
+            source_content_receipt: false,
+            full_workers: Vec::new(),
+        };
+        let fault = retry_budget_test_fault("previous-worker", false);
+        let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
+        let reporter = HookReporter::new(OutputVisibility::None);
+        let client = try_retry_on_bigger_worker(
+            &mut budget,
+            &fault,
+            socket.to_str().unwrap(),
+            "restart-project",
+            2,
+            0,
+            "cargo test",
+            Some(&toolchain),
+            RequiredRuntime::Rust,
+            CommandPriority::Normal,
+            &[WorkerId::new("previous-worker")],
+            &[],
+            false,
+            &[],
+            &topology,
+            false,
+            &writer,
+            Some(41),
+            &reporter,
+        );
+        let (outcome, listener) = timeout(Duration::from_secs(60), async {
+            tokio::join!(client, serve_retry_script(listener, writer.clone(), script))
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{scenario}: retry did not finish"));
+        // A connection waits here even if the client has given up on it.
+        let extra = timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(extra.is_err(), "{scenario}: request beyond the script");
+        match outcome.unwrap() {
+            RetryWorkerSelection::Selected { response, .. } => {
+                assert!(selected, "{scenario}");
+                assert_eq!(response.build_id, Some(42), "{scenario}");
+                assert_eq!(budget.attempt, 2, "{scenario}");
+                assert_eq!(read_retry_lease(&writer).phase, "selection_pending");
+            }
+            RetryWorkerSelection::Exhausted => {
+                assert!(!selected, "{scenario}");
+                assert_eq!(budget.attempt, 1, "{scenario}");
+                assert_eq!(read_retry_lease(&writer), previous, "{scenario}");
+            }
+            RetryWorkerSelection::TemporarilyUnavailable { .. } => {
+                panic!("{scenario}: a restart is not a busy worker")
+            }
+        }
+    }
+}
+
+/// With no time to wait, a retry keeps the refusal and its previous attempt.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retry_that_may_not_wait_for_a_restart_keeps_its_previous_attempt() {
+    let directory = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap()
+        .keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("closed.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let writer = retry_selection_test_lease(directory.join("lease.json"));
+    let previous = writer.snapshot();
+    let script = vec![(
+        "GET /restart-admission?",
+        r#"{"admission_closed":true}"#.to_string(),
+    )];
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let mut asked = 0;
+    let client = select_for_retry(
+        &writer,
+        Some(41),
+        socket.to_str().unwrap(),
+        Duration::ZERO,
+        &reporter,
+        async || {
+            asked += 1;
+            Ok(retry_restart_refusal())
+        },
+    );
+    let (answer, listener) = timeout(Duration::from_secs(60), async {
+        tokio::join!(client, serve_retry_script(listener, writer.clone(), script))
+    })
+    .await
+    .unwrap();
+    let extra = timeout(Duration::from_millis(100), listener.accept()).await;
+    assert!(extra.is_err(), "one look at the daemon is enough");
+    assert!(is_restart_barrier_refusal(&answer.unwrap().unwrap()));
+    assert_eq!(asked, 1);
+    assert_eq!(read_retry_lease(&writer), previous);
+
+    // A long wait renews the lease. The previous attempt still replaces only
+    // the lease it was set aside for.
+    let mut intent = writer.begin_retry_restart_wait(Some(41)).unwrap();
+    writer.renew_retry_restart_wait(&mut intent).unwrap();
+    assert_eq!(read_retry_lease(&writer).phase, "restart_admission_wait");
+    assert!(writer.begin_retry_restart_wait(Some(41)).is_err());
+    writer.restore_after_unadmitted_retry(intent).unwrap();
+    assert_eq!(read_retry_lease(&writer), previous);
+    let mut intent = writer.begin_retry_restart_wait(Some(41)).unwrap();
+    // A late write of the previous attempt changes nothing.
+    assert!(writer.heartbeat("sync_up").is_err());
+    writer.renew_retry_restart_wait(&mut intent).unwrap();
+    writer.heartbeat("admission").unwrap();
+    assert!(writer.renew_retry_restart_wait(&mut intent).is_err());
+    assert!(writer.restore_after_unadmitted_retry(intent).is_err());
+}
+
+#[cfg(unix)]
 fn retry_budget_test_status(socket: &Path, workers: &[&str]) -> serde_json::Value {
     let workers: Vec<_> = workers
         .iter()
@@ -9174,6 +9391,8 @@ fn test_sigill_requires_runtime_recovery_without_a_cpu_diagnosis() {
 fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill() {
     use rch_common::process_identity::SupervisorWait::{Exited, Signaled};
     let wrapped = "process didn't exit successfully: `build-script-build` (signal: 4, SIGILL: illegal instruction)";
+    let killed =
+        "process didn't exit successfully: `rustc --crate-name a` (signal: 9, SIGKILL: kill)";
     for (exit_code, supervisor_wait, stderr, deadline_triggered, expected) in [
         (132, None, "", false, None),
         (132, Some(Exited(132)), "", false, None),
@@ -9184,15 +9403,30 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             false,
             Some(RuntimeSignal::Supervised(4)),
         ),
-        (101, None, wrapped, false, Some(RuntimeSignal::CargoChild)),
+        (
+            101,
+            None,
+            wrapped,
+            false,
+            Some(RuntimeSignal::CargoChild(4)),
+        ),
         (101, Some(Exited(1)), wrapped, false, None),
         (
             101,
             Some(Exited(101)),
             wrapped,
             false,
-            Some(RuntimeSignal::CargoChild),
+            Some(RuntimeSignal::CargoChild(4)),
         ),
+        // bd-fopx5: out of memory on the worker, not a mistake in the code.
+        (
+            101,
+            Some(Exited(101)),
+            killed,
+            false,
+            Some(RuntimeSignal::CargoChild(9)),
+        ),
+        (101, Some(Exited(101)), killed, true, None),
         (0, None, wrapped, false, None),
         (101, None, "test failed", false, None),
         (135, None, "", false, None),
@@ -11910,7 +12144,10 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             Some(41),
             &reporter,
         );
-        let (selection, ()) = timeout(Duration::from_secs(5), async {
+        // Only a guard against hanging. Each step of the lease syncs a file and
+        // its folder, and a loaded host's disk can take seconds for a few of
+        // those (bd-6cex6: 0.7 to 1.0 s of CPU in 7 to 18 s).
+        let (selection, ()) = timeout(Duration::from_secs(60), async {
             tokio::join!(client, server)
         })
         .await
