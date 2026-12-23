@@ -11,37 +11,59 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 const REFUSED: i32 = 73;
 
 #[cfg(unix)]
 pub(crate) fn prune_scratch(root: &std::path::Path) -> anyhow::Result<()> {
     let mut found = rch_common::stale_target_reap::ScratchFolder::default();
-    native::prune_scratch(root, native::Pass::Upload, &mut found)
+    native::prune_scratch(root, native::Pass::Upload, None, &mut found)
+        .map(|_| ())
         .map_err(|_| anyhow::anyhow!("RCH_SCRATCH_PRUNE_REFUSED"))
 }
 
-/// The operator's `rch gc --scratch`: one JSON line for every `.rch-tmp` below
-/// `bases`, then the closing line. Nothing changes without `apply`.
+/// What `scratch-gc` was asked to do with the idle temp folders.
 #[cfg(unix)]
-pub(crate) fn scratch_gc(bases: &[std::path::PathBuf], apply: bool) -> anyhow::Result<()> {
-    let pass = if apply {
-        native::Pass::Apply
-    } else {
-        native::Pass::Preview
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ScratchGc {
+    /// `rch gc --scratch`: list them and change nothing.
+    Preview,
+    /// `rch gc --scratch --apply`: remove them all.
+    Apply,
+    /// The daemon's periodic sweep: remove what this much time allows.
+    Sweep(Duration),
+}
+
+/// One JSON line for every `.rch-tmp` below `bases`, then the closing line.
+/// A sweep also lists the folders its time did not reach, as `later`.
+#[cfg(unix)]
+pub(crate) fn scratch_gc(bases: &[std::path::PathBuf], request: ScratchGc) -> anyhow::Result<()> {
+    let (pass, deadline) = match request {
+        ScratchGc::Preview => (native::Pass::Preview, None),
+        ScratchGc::Apply => (native::Pass::Apply, None),
+        ScratchGc::Sweep(limit) => {
+            let deadline = Instant::now()
+                .checked_add(limit)
+                .ok_or_else(|| anyhow::anyhow!("--sweep-secs is too large"))?;
+            (native::Pass::Sweep, Some(deadline))
+        }
     };
+    let mut folders: Vec<_> = native::scratch_folders(bases)?.into_iter().collect();
+    if deadline.is_some() {
+        folders.sort_by_cached_key(|folder| native::last_pass(folder));
+    }
     let mut out = io::stdout().lock();
-    for path in native::scratch_folders(bases)? {
+    for path in folders {
         let mut found = rch_common::stale_target_reap::ScratchFolder {
             path: path.to_string_lossy().into_owned(),
             ..Default::default()
         };
         let status = if native::protected(&path) {
             "protected"
-        } else if native::prune_scratch(&path, pass, &mut found).is_ok() {
-            "ok"
         } else {
-            "refused"
+            native::prune_scratch(&path, pass, deadline, &mut found).unwrap_or("refused")
         };
         found.status = status.to_string();
         writeln!(out, "{}", serde_json::to_string(&found)?)?;
@@ -526,10 +548,21 @@ mod native {
     pub(super) enum Pass {
         /// An upload to this mirror: removes idle entries, at most hourly.
         Upload,
+        /// The daemon's periodic sweep: the same, for every mirror.
+        Sweep,
         /// An operator's look: writes nothing, not even the stamp or a lock.
         Preview,
         /// An operator's explicit removal, whenever the last pass was.
         Apply,
+    }
+
+    /// When a pass last looked at this folder. `None`, which sorts first, when
+    /// none did.
+    pub(super) fn last_pass(root: &Path) -> Option<SystemTime> {
+        root.join(std::ffi::OsStr::from_bytes(STAMP.to_bytes()))
+            .symlink_metadata()
+            .and_then(|info| info.modified())
+            .ok()
     }
 
     fn directories(parent: &Path) -> io::Result<Vec<PathBuf>> {
@@ -586,12 +619,22 @@ mod native {
         })
     }
 
+    /// One pass over one folder, counted in `found`. Returns `ok` when it
+    /// looked at every entry, `later` when `deadline` came first, and `recent`
+    /// when an hourly pass was not due yet. The deadline is checked between
+    /// entries, so an entry is never left half removed because of it.
     pub(super) fn prune_scratch(
         root: &Path,
         pass: Pass,
+        deadline: Option<Instant>,
         found: &mut rch_common::stale_target_reap::ScratchFolder,
-    ) -> Result<()> {
+    ) -> Result<&'static str> {
         use rustix::fs::{FlockOperation, flock, fstat, open};
+        let out_of_time = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        // Before the stamp, so that the next sweep starts with this folder.
+        if out_of_time() {
+            return Ok("later");
+        }
         let requested = root.to_str().ok_or(Error::Unavailable)?;
         require(
             rch_common::stale_target_reap::is_safe_gc_path(requested)
@@ -655,8 +698,9 @@ mod native {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Unavailable)?
             .as_nanos() as i128;
-        if pass != Pass::Preview && !stamp_pass(&tree, now, pass == Pass::Upload)? {
-            return Ok(());
+        let hourly = matches!(pass, Pass::Upload | Pass::Sweep);
+        if pass != Pass::Preview && !stamp_pass(&tree, now, hourly)? {
+            return Ok("recent");
         }
         // Preserve find -mmin +1440's full extra minute at the boundary.
         let cutoff = now - 24 * HOUR_NS - 60_000_000_000;
@@ -665,6 +709,9 @@ mod native {
         for name in names(&tree.base, &mut remaining)? {
             if name.as_c_str() == STAMP || name.as_bytes().starts_with(b"rch-cargo-cache-") {
                 continue;
+            }
+            if out_of_time() {
+                return Ok("later");
             }
             found.entries += 1;
             let Ok(before) = named(&tree.base, &name) else {
@@ -699,7 +746,7 @@ mod native {
             }
             tree.chain.clear();
         }
-        Ok(())
+        Ok("ok")
     }
 
     fn collect(
