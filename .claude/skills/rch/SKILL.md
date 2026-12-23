@@ -258,7 +258,7 @@ Every name below is read by 1.0.58 code (`references/CONFIGURATION.md` has the f
 | `RCH_WORKER=id[,id]` (alias `RCH_WORKERS`, merged) | Request specific worker(s); inadmissible ⇒ refused with `RCH-Innn` + next action. |
 | `RCH_PRIORITY=low\|normal\|high` | Scheduler hint. |
 | `RCH_ENV_ALLOWLIST=K1,K2` | Forward env vars to the remote build (`RUSTFLAGS`, `RUST_LOG`, …). |
-| `RCH_MAX_REMOTE_ATTEMPTS` | Remote retry budget (default 3). |
+| `RCH_MAX_REMOTE_ATTEMPTS` | Remote retry budget (default 3). When it is used up and the last worker did not start the build, up to five more tries follow (from 2.1.51), unless this is below 3. |
 | `RCH_DISABLE_TARGET_REUSE=1` | Legacy per-job remote target dir instead of the pooled `.rch-target-*-pool-*`. |
 | `RCH_SYNC_TIMEOUT_MS` | Per-attempt source-upload timeout (1000..=3600000); default is payload-aware. |
 | `RCH_COMPRESSION_LEVEL` | Transfer compression (default 3). (`RCH_TRANSFER_ZSTD_LEVEL` is *not* read.) |

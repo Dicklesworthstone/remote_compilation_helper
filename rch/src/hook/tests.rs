@@ -7181,6 +7181,7 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
     let mut budget = RemoteRetryBudget {
         attempt: 1,
         max_attempts: 3,
+        spare_placements: 0,
         source_content_receipt: false,
         full_workers: Vec::new(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
@@ -7251,6 +7252,7 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
     let mut budget = RemoteRetryBudget {
         attempt: 1,
         max_attempts: 3,
+        spare_placements: 0,
         source_content_receipt: false,
         full_workers: Vec::new(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),
@@ -7277,6 +7279,87 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
             .next_attempt(&retry_budget_test_fault("worker", false))
             .is_none()
     );
+}
+
+#[test]
+fn a_build_no_worker_started_outlives_its_attempts() {
+    use rch_common::BuildDiskBudget;
+
+    // A higher limit never means fewer tries.
+    for (configured, limits) in [
+        (None, (3, 5)),
+        (Some("not a number"), (3, 5)),
+        (Some("0"), (1, 0)),
+        (Some(" 2 "), (2, 0)),
+        (Some("3"), (3, 5)),
+        (Some("5"), (5, 5)),
+    ] {
+        assert_eq!(remote_attempt_limits(configured), limits, "{configured:?}");
+    }
+
+    let refused = |waits: bool| {
+        let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
+            worker_id: "full".into(),
+            reason: "admission".into(),
+            started: false,
+            free_bytes: 30 * BuildDiskBudget::GIB,
+            growth_bytes: 0,
+            max_growth_bytes: 10 * BuildDiskBudget::GIB,
+            min_free_bytes: 10 * BuildDiskBudget::GIB,
+            peak_output_bytes: None,
+            required_growth_bytes: None,
+            detail: "free space cannot cover the reservations".into(),
+            roots: Vec::new(),
+            exit_code: Some(120),
+        };
+        let error = anyhow::Error::new(failure.clone());
+        RetryableRemoteFault::disk_refusal(&error, &failure, WorkerId::new("full"), 120, waits)
+    };
+    let (full, unwaited) = (refused(true), refused(false));
+    let slow = RetryableRemoteFault {
+        placement_refusal: PlacementRefusal::from_error(
+            &anyhow::Error::new(crate::transfer::SourceSetupTimedOut("too slow".into())),
+            true,
+        ),
+        ..retry_budget_test_fault("slow", false)
+    };
+    let budget = || RemoteRetryBudget {
+        attempt: 1,
+        max_attempts: 3,
+        spare_placements: 2,
+        source_content_receipt: false,
+        full_workers: Vec::new(),
+        restart: RetryRestartWait::new(Duration::from_secs(60), true),
+    };
+    let ran = retry_budget_test_fault("worker", false);
+    for (name, faults, expected) in [
+        (
+            "refusals",
+            vec![&full, &slow, &slow, &full, &slow],
+            vec![Some(2), Some(3), Some(3), Some(3), None],
+        ),
+        (
+            "a build that ran on the last worker",
+            vec![&slow, &full, &slow, &ran],
+            vec![Some(2), Some(3), Some(3), None],
+        ),
+        (
+            "a caller that does not wait",
+            vec![&unwaited, &unwaited, &unwaited],
+            vec![Some(2), Some(3), None],
+        ),
+    ] {
+        let mut budget = budget();
+        let next = faults
+            .into_iter()
+            .map(|fault| {
+                let next = budget.next_attempt(fault);
+                budget.attempt = next.unwrap_or(budget.attempt);
+                next
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(next, expected, "{name}");
+    }
 }
 
 fn retry_restart_refusal() -> SelectionResponse {
@@ -7479,6 +7562,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
         let mut budget = RemoteRetryBudget {
             attempt: 1,
             max_attempts: 3,
+            spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
             restart: RetryRestartWait::new(bound, queue),
@@ -7775,6 +7859,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
         let mut budget = RemoteRetryBudget {
             attempt: 1,
             max_attempts: 1,
+            spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
@@ -7881,6 +7966,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
         let mut budget = RemoteRetryBudget {
             attempt: 1,
             max_attempts: 1,
+            spare_placements: 0,
             source_content_receipt: receipt,
             full_workers: Vec::new(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
@@ -11687,6 +11773,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
         let mut budget = RemoteRetryBudget {
             attempt: 1,
             max_attempts: 3,
+            spare_placements: 0,
             source_content_receipt: false,
             full_workers: Vec::new(),
             restart: RetryRestartWait::new(Duration::from_secs(60), false),
@@ -11856,6 +11943,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         placed: Option<(&'static str, u32)>,
         /// Status requests that the daemon drops before it answers one.
         dropped_status: u32,
+        spare_placements: u32,
     }
     let _guard = test_guard!();
     let live_checkout = || {
@@ -11921,6 +12009,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         exchanges: &[("b cores=4", "busy"), ("b cores=4 wait", "b")],
         placed: Some(("b", 1)),
         dropped_status: 0,
+        spare_placements: 0,
     };
     let no_room = || disk_refused("admission", "free space cannot cover the reservations");
     // The caller allows only the worker that refused the build.
@@ -11935,6 +12024,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         exchanges: &[],
         placed: None,
         dropped_status: 0,
+        spare_placements: 0,
     };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
@@ -12018,6 +12108,34 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             attempt: 3,
             placed: Some(("b", 3)),
             ..full_worker("live checkout on the last attempt", live_checkout())
+        },
+        Case {
+            attempt: 3,
+            spare_placements: 1,
+            placed: Some(("b", 3)),
+            ..full_worker("no disk room on the last attempt", no_room())
+        },
+        Case {
+            attempt: 3,
+            spare_placements: 1,
+            placed: Some(("b", 3)),
+            ..full_worker(
+                "disk full during the upload on the last attempt",
+                dropped().context(crate::transfer::RemoteUploadDiskFull {
+                    worker_id: "refused-a".into(),
+                    roots: vec!["/data/tmp/rch".into()],
+                }),
+            )
+        },
+        Case {
+            attempt: 3,
+            spare_placements: 1,
+            exchanges: &[("refused-a cores=4 wait", "refused-a")],
+            placed: Some(("refused-a", 3)),
+            ..only_worker(
+                "only worker has no free CPU on the last attempt",
+                cpu_refused("capacity_busy"),
+            )
         },
         Case {
             attempt: 3,
@@ -12304,6 +12422,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         let mut budget = RemoteRetryBudget {
             attempt: case.attempt,
             max_attempts: 3,
+            spare_placements: case.spare_placements,
             source_content_receipt: false,
             full_workers: case.full.iter().copied().map(WorkerId::new).collect(),
             restart: RetryRestartWait::new(Duration::from_secs(60), case.queue_when_busy),
@@ -12416,9 +12535,10 @@ fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence
         placement_refusal: PlacementRefusal::from_error(&error, true),
         ..retry_budget_test_fault(worker.as_str(), false)
     };
-    let budget = RemoteRetryBudget {
+    let mut budget = RemoteRetryBudget {
         attempt: 3,
         max_attempts: 3,
+        spare_placements: 0,
         source_content_receipt: true,
         full_workers: Vec::new(),
         restart: RetryRestartWait::new(Duration::from_secs(60), false),

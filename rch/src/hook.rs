@@ -1945,12 +1945,25 @@ const RCH_MAX_REMOTE_ATTEMPTS_ENV: &str = "RCH_MAX_REMOTE_ATTEMPTS";
 /// Default cap on remote attempts per build (first worker + up to two retries).
 const DEFAULT_MAX_REMOTE_ATTEMPTS: u32 = 3;
 
-fn max_remote_attempts() -> u32 {
-    std::env::var(RCH_MAX_REMOTE_ATTEMPTS_ENV)
-        .ok()
+/// Workers that may still be asked once the attempts are used up, as long as
+/// each one refuses the build before it starts. Three full or slow workers in a
+/// row are no reason to give up a build that nobody has run (bd-xpan4.8). Each
+/// can cost a source upload, hence the limit.
+const DEFAULT_SPARE_PLACEMENTS: u32 = 5;
+
+/// The remote attempts of one build, and its spare placements. A caller that
+/// asks for fewer attempts than the default wants an early end and gets no
+/// spare ones.
+fn remote_attempt_limits(configured: Option<&str>) -> (u32, u32) {
+    let attempts = configured
         .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .map(|value| value.max(1))
-        .unwrap_or(DEFAULT_MAX_REMOTE_ATTEMPTS)
+        .map_or(DEFAULT_MAX_REMOTE_ATTEMPTS, |attempts| attempts.max(1));
+    let spare = if attempts < DEFAULT_MAX_REMOTE_ATTEMPTS {
+        0
+    } else {
+        DEFAULT_SPARE_PLACEMENTS
+    };
+    (attempts, spare)
 }
 
 /// Issue #63(c): whether an exhausted remote admission must surface a typed
@@ -2099,7 +2112,7 @@ struct PrelaunchDiskRefusal {
 struct PlacementRefusal {
     /// A live checkout or an unfinished pair owner rules out this placement
     /// before the build. A full or slow worker, or a lost upload, still spends a
-    /// retry attempt.
+    /// retry attempt, and then one of the spare placements.
     preserve_attempt: bool,
     allow_queue_on_busy: bool,
     /// The worker measured its CPU slots and had too few free.
@@ -2121,6 +2134,9 @@ impl PlacementRefusal {
             || cpu_busy
             || crate::transfer::source_authority_busy(error)
             || error.is::<crate::transfer::SourceSetupTimedOut>()
+            // Not a stalled upload: after three of those in a row this machine
+            // or its network is the likely cause, and each took minutes.
+            || crate::transfer::find_remote_upload_disk_full(error).is_some()
             || crate::transfer::source_upload_lost_transport(error))
         .then_some(Self {
             preserve_attempt: live_checkout || error.is::<crate::transfer::SourcePairOccupied>(),
@@ -2254,6 +2270,8 @@ impl RetryableRemoteFault {
 struct RemoteRetryBudget {
     attempt: u32,
     max_attempts: u32,
+    /// See [`DEFAULT_SPARE_PLACEMENTS`].
+    spare_placements: u32,
     source_content_receipt: bool,
     /// Tried workers whose latest refusal was a lack of CPU slots or disk.
     full_workers: Vec<WorkerId>,
@@ -2297,7 +2315,7 @@ impl RetryRestartWait {
 }
 
 impl RemoteRetryBudget {
-    fn next_attempt(&self, fault: &RetryableRemoteFault) -> Option<u32> {
+    fn next_attempt(&mut self, fault: &RetryableRemoteFault) -> Option<u32> {
         // Receipt mode is tied to one worker and root set, independently of
         // whether that worker reached command execution.
         if self.source_content_receipt {
@@ -2312,9 +2330,17 @@ impl RemoteRetryBudget {
         {
             return Some(self.attempt);
         }
-        self.attempt
+        let next = self
+            .attempt
             .checked_add(1)
-            .filter(|attempt| *attempt <= self.max_attempts)
+            .filter(|attempt| *attempt <= self.max_attempts);
+        if next.is_some() || !fault.allows_queued_retry_on_busy() {
+            return next;
+        }
+        // The worker refused the build before it started, and the caller lets
+        // it wait for another one.
+        self.spare_placements = self.spare_placements.checked_sub(1)?;
+        Some(self.attempt)
     }
 }
 
@@ -6678,13 +6704,15 @@ pub async fn run_exec(
     // A source-content receipt is bound to one selected worker and one remote
     // root set. Retrying on another worker would emit multiple competing proof
     // envelopes for one invocation, so proof mode is deliberately single-shot.
+    let (max_attempts, spare_placements) = if source_content_receipt {
+        (1, 0)
+    } else {
+        remote_attempt_limits(std::env::var(RCH_MAX_REMOTE_ATTEMPTS_ENV).ok().as_deref())
+    };
     let mut retry_budget = RemoteRetryBudget {
         attempt: 1,
-        max_attempts: if source_content_receipt {
-            1
-        } else {
-            max_remote_attempts()
-        },
+        max_attempts,
+        spare_placements,
         source_content_receipt,
         full_workers: Vec::new(),
         restart: RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
@@ -8108,6 +8136,7 @@ pub async fn run_exec(
             .context(crate::transfer::RemoteExecutionUnconfirmed)?;
         // Worker-fault failure: try a bigger/different worker before going terminal.
         admission_start = Instant::now();
+        let spare_before = retry_budget.spare_placements;
         let retry_selection = try_retry_on_bigger_worker(
             &mut retry_budget,
             &fault,
@@ -8135,6 +8164,15 @@ pub async fn run_exec(
                 response: next_response,
                 worker_id: next_worker,
             } => {
+                let spare = retry_budget.spare_placements;
+                let attempt = if spare < spare_before {
+                    format!("extra try, {spare} more left")
+                } else {
+                    format!(
+                        "attempt {}/{}",
+                        retry_budget.attempt, retry_budget.max_attempts
+                    )
+                };
                 if let Some(disk_refusal) = fault.disk_refusal {
                     warn!(
                         failed_worker = %fault.failed_worker,
@@ -8145,37 +8183,24 @@ pub async fn run_exec(
                         budget_bytes = disk_refusal.max_growth_bytes,
                         min_free_bytes = disk_refusal.min_free_bytes,
                         admission_contention = disk_refusal.is_admission_contention,
-                        "Remote build {} on {}; retrying on eligible worker {} (attempt {}/{})",
+                        "Remote build {} on {}; retrying on eligible worker {} ({})",
                         fault.log_reason,
                         fault.failed_worker,
                         next_worker,
-                        retry_budget.attempt,
-                        retry_budget.max_attempts
+                        attempt
                     );
                     reporter.summary(&format!(
-                        "[RCH] retry on eligible worker {} (attempt {}/{}) after {} on {}",
-                        next_worker,
-                        retry_budget.attempt,
-                        retry_budget.max_attempts,
-                        fault.log_reason,
-                        fault.failed_worker
+                        "[RCH] retry on eligible worker {} ({attempt}) after {} on {}",
+                        next_worker, fault.log_reason, fault.failed_worker
                     ));
                 } else {
                     warn!(
-                        "Remote build {} on {}; retrying on worker {} (attempt {}/{})",
-                        fault.log_reason,
-                        fault.failed_worker,
-                        next_worker,
-                        retry_budget.attempt,
-                        retry_budget.max_attempts
+                        "Remote build {} on {}; retrying on worker {} ({})",
+                        fault.log_reason, fault.failed_worker, next_worker, attempt
                     );
                     reporter.summary(&format!(
-                        "[RCH] retry on worker {} (attempt {}/{}) after {} on {}",
-                        next_worker,
-                        retry_budget.attempt,
-                        retry_budget.max_attempts,
-                        fault.log_reason,
-                        fault.failed_worker
+                        "[RCH] retry on worker {} ({attempt}) after {} on {}",
+                        next_worker, fault.log_reason, fault.failed_worker
                     ));
                 }
                 current_query_preferred = vec![next_worker];

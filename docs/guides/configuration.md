@@ -436,8 +436,15 @@ paths. No compiler exit is invented for a command that never started.
 These confirmed preflight refusals do not spend the execution retry budget
 (`RCH_MAX_REMOTE_ATTEMPTS`, default `3`). Each rejected worker is excluded from
 the invocation, so relocation remains bounded by the eligible worker set.
-Actual execution and other pipeline failures still consume attempts, and
-`--source-content-receipt` remains restricted to its single selected worker.
+Actual execution and other pipeline failures still consume attempts. When they
+are used up although the build has not started on the last worker, `rch exec`
+tries up to five more times. This holds when that worker had no free CPU slots
+or disk space, was too slow to prepare or check the source folder, had it in use
+by another build, or lost the connection during the upload. An upload that stalls
+gets no extra try. Each extra try may upload the source once more and wait in
+the queue again. There are none with `RCH_QUEUE_WHEN_BUSY=0`, or with
+`RCH_MAX_REMOTE_ATTEMPTS` below `3`. In any case, `--source-content-receipt`
+remains restricted to its single selected worker.
 
 The daemon saves namespace-initialization refusals across restarts. It excludes only the
 recorded endpoint/mapping pair: another worker, or a different compatible mapping
