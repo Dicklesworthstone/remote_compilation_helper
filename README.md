@@ -831,6 +831,7 @@ rch cancel <id> | --all
 rch footprints show|forget <PROJECT> [--command COMMAND]
 rch gc [--root DIR]... [--workers <id>...]      # PREVIEW stale rch runtime dirs
 rch gc --apply [--root DIR]...                  # ...and actually collect them
+rch gc --scratch [--apply]                      # include idle build temp folders (.rch-tmp)
 rch cache warm|status [--workers <id>...]       # remote source/target caches
 rch cache clean [--older 24h] [--base DIR]... [--execute]  # preview local staging cleanup by default
 rch rabs gc plan|run|history [--cas-root DIR] [--mode normal|emergency]
@@ -923,6 +924,14 @@ to see which PIDs and process names the worker could report. A successful
 before retrying. Scheduled and manual GC keep per-job, per-PID, legacy,
 pooled and Cargo cache directories when either liveness check is unavailable.
 The process reader also protects local staging and upload scratch.
+
+Builds keep their temporary files in `.rch-tmp` inside the worker's copy of the
+project. An upload clears idle entries there, so a project that is no longer
+built keeps its last ones. `rch gc --scratch` lists them on updated Linux
+workers, and `rch gc --scratch --apply` removes them together with everything
+else the preview shows. An entry stays if anything in it changed within
+24 hours, if a process uses it, or if it holds a `.git` or a keep marker. A
+`.sbh-protect` on the project or above it keeps the whole folder.
 
 On an updated Unix worker, `rch-wkr cleanup [--max-age-hours 168] PATH...`
 collects the named absolute target or Cargo cache directories immediately

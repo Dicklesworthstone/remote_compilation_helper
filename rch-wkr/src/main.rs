@@ -94,6 +94,16 @@ enum Commands {
     #[cfg(unix)]
     #[command(hide = true)]
     PruneScratch { root: std::path::PathBuf },
+    /// Internal report behind `rch gc --scratch`: idle build temp folders.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ScratchGc {
+        /// Remove the idle entries instead of only listing them.
+        #[arg(long)]
+        apply: bool,
+        #[arg(required = true)]
+        bases: Vec<std::path::PathBuf>,
+    },
     /// Recheck transfer-discovered targets under the worker GC guards.
     #[cfg(unix)]
     #[command(hide = true)]
@@ -659,6 +669,10 @@ fn main() -> Result<()> {
         return staging_gc::prune_scratch(root);
     }
     #[cfg(unix)]
+    if let Commands::ScratchGc { apply, bases } = &cli.command {
+        return staging_gc::scratch_gc(bases, *apply);
+    }
+    #[cfg(unix)]
     if let Commands::CollectIdleCaches {
         per_job,
         idle_minutes,
@@ -866,6 +880,10 @@ async fn run_worker(cli: Cli) -> Result<()> {
         #[cfg(unix)]
         Commands::PruneScratch { .. } => {
             anyhow::bail!("prune-scratch requires the synchronous worker entry point")
+        }
+        #[cfg(unix)]
+        Commands::ScratchGc { .. } => {
+            anyhow::bail!("scratch-gc requires the synchronous worker entry point")
         }
         #[cfg(unix)]
         Commands::CollectIdleCaches { .. } => {
