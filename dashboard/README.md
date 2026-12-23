@@ -475,6 +475,7 @@ fix, are served by `?view=help`:
 | `dev.shim_missing` / `dev.shim_stale` | warn | cargo shim absent, out of date, or shadowed on PATH |
 | `dev.daemon_version_skew` | warn | this box runs a different rch than the fleet |
 | `dev.collection_error` | warn | one probe failed; those columns are **unknown, not fine** |
+| `dev.worker_conflict` | warn or critical | dispatchers disagree on a worker ID's host or SSH user. An offline or critical local reading raises the severity to critical. |
 | `dev.degraded` | warn | partial remote capability for a reason not shared fleet-wide |
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
 | `worker.offline` / `worker.critical` / `worker.warn` | critical / critical / warn | as before, now with `since`, circuit recovery countdown, bypass code, pressure confidence, and rch's own suggested action |
@@ -559,6 +560,20 @@ completion times. `first_completion_ms` and `last_completion_ms` are their
 UTC bounds in Unix milliseconds. Check `locations_complete` alongside
 `remote_builds`, `local_builds` and `unknown_location`.
 
+The drawer shows the dispatcher's build ID and any recorded cancellation
+beside the exit code. For example, the stuck detector can cancel an abandoned
+wrapper after the worker has already reported exit 101. An exit of 130 alone
+doesn't establish who cancelled a build. A forgotten build can still be
+running on its worker.
+
+In JSON and TOON, check `recent_builds` in dev machine detail or
+`recent_builds_here` in worker diagnosis. Match the reporting dispatcher
+and the exact decimal string `id` together. Collectors whose JSON parser
+cannot recover the original digits omit IDs beyond the safe integer range.
+When available, `cancellation` includes the daemon's `reason_code`, origin,
+final state, escalation stage, remote kill attempt and cleanup result.
+Older snapshots may omit both fields.
+
 The dev machine drawer shows test command outcomes for each dispatcher.
 In the agent API, look under `detail.tests` in a dev machine diagnosis or
 `dev_detail[].tests` in the full view. Check `scope` before comparing machines.
@@ -599,7 +614,19 @@ while `/scratch` still has 50 GiB for builds and `/data` has the lowest free
 percentage. The separate `/tmp` capability probe may have run at a different
 time. Older workers can omit mount names.
 
-When dispatchers disagree about a worker, the dashboard keeps one complete
+**Worker ID conflicts.** When two dispatchers use the same worker ID with
+different SSH hosts or users, open each dev machine's pool details. Compare
+`rch workers list --json` on those machines. Use consistent host and user
+values for a shared worker and distinct IDs for different endpoints.
+
+The dashboard excludes disputed IDs from fleet totals and worker links.
+Each dev machine still shows its own slots, restrictions, disk readings and
+growth caps. The `full` and dev machine `diagnose` views list those observations
+under `worker_conflicts`. The collector compares the reported values literally,
+including SSH aliases. Two legacy reports that both omit host and user can
+still agree by ID.
+
+When dispatchers agree on the endpoint, the dashboard keeps one complete
 pressure report. It picks the more severe state, then the younger reading.
 At the same age it prefers a report that isn't marked stale, then one that
 names the trigger. If those tie, a valid build-volume reading takes priority

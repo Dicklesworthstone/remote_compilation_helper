@@ -272,7 +272,7 @@ else
   shim_total=""
   if [[ "$HAS_JQ" -eq 1 ]]; then
     shim_installed="$(json_jq "$shim_json" '.data.installed // .installed')"
-    # main reports .interception (direct|delegated|none); the 1.0.58 release reports on_path_ahead_of_cargo
+    # main reports .interception (direct|delegated|toolchain|none); the 1.0.58 release reports on_path_ahead_of_cargo
     shim_ahead="$(json_jq "$shim_json" '(.data // .) | (.interception // (if .on_path_ahead_of_cargo == true then "direct" elif .on_path_ahead_of_cargo == false then "none" else empty end))')"
     shim_local="$(json_jq "$shim_json" '(.data // .).local_builds_running')"
     shim_wrapped="$(json_jq "$shim_json" '(.data // .).toolchains_wrapped')"
@@ -286,6 +286,7 @@ else
     pass "cargo shim installed (~/.rch/shims/cargo)"
     case "$shim_ahead" in
       direct|delegated) pass "shim intercepts cargo on PATH ($shim_ahead)" ;;
+      toolchain) pass "cargo is intercepted through the wrapped rustup toolchains"; info "Prepend ~/.rch/shims to PATH to also cover direct cargo-clippy calls and toolchains installed later" ;;
       none) fail "shim is NOT ahead of cargo on PATH"; info "Fix: prepend ~/.rch/shims to PATH in the shell rc the agent harness sources" ;;
       *) warn "Could not determine shim PATH interception" ;;
     esac

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { fmtAge, fmtDuration, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, recordLocation } from "../problems";
-import type { ActiveBuild, BuildTiming, DispatcherView, QueuedBuild } from "../types";
+import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
+import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recordLocation } from "../problems";
+import type { ActiveBuild, BuildCancellation, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
 interface Props {
@@ -54,6 +54,32 @@ function PhaseTimings({ timing }: { timing: BuildTiming }) {
         })}
       </dl>
     </details>
+  );
+}
+
+const cancelLabels: Record<BuildCancellation["reason_code"], string> = {
+  user: "User request",
+  timeout: "Timeout",
+  stuck_detector: "Stuck detector",
+  queue_eviction: "Queue eviction",
+  phantom_build_forgotten: "Phantom build forgotten",
+};
+
+function CancellationDetail({ record }: { record: BuildCancellation }) {
+  const { reason_code, origin, final_state, escalation_stage, cleanup_ok } = record;
+  const forgotten = reason_code === "phantom_build_forgotten" || final_state === "forgotten";
+  return (
+    <span>
+      <strong title={reason_code}>{cancelLabels[reason_code]}</strong>
+      {origin && origin !== reason_code && ` · ${origin}`}
+      {!forgotten && ` · cancellation ${final_state ?? "recorded"}`}
+      {record.remote_kill_attempted && " · remote kill attempted"}
+      {escalation_stage === "term" && " · SIGTERM stage"}
+      {escalation_stage === "sigkill" && " · SIGKILL stage"}
+      {cleanup_ok === false && <span className="fail-mark"> · cleanup failed</span>}
+      {cleanup_ok === true && !forgotten && " · cleanup OK"}
+      {forgotten && " · check worker for remaining processes"}
+    </span>
   );
 }
 
@@ -161,13 +187,13 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
   const buildRows = useMemo(() => {
     const seen = new Map<string, number>();
     return (d?.recent_builds ?? []).map((b) => {
-      const base = `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
+      const base = b.id ?? `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
       const n = (seen.get(base) ?? 0) + 1;
       seen.set(base, n);
       const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
       return {
         ...b,
-        key: n === 1 ? base : `${base}|${n}`,
+        key: `${d?.id}|${base}|${n}`,
         location: recordLocation(b.location),
         knownWorker: b.worker_id != null && fleetWorkerIds.has(b.worker_id),
         // Judged against snapshot time so an old drawer never claims "0s ago".
@@ -566,6 +592,23 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
           <Row k="Derated slots" v={`${pool.used} used / ${pool.total} total`} />
           <Row k="Zero-slot workers" v={pool.zero > 0 ? `${pool.zero} of ${pool.count}` : "none"} />
           <Row k="Pinned only" v={pinned ?? "Unknown"} />
+          {d.worker_conflicts.map((w) => {
+            const p = w.pressure;
+            const trigger = mountLabel(p?.mounts_v1?.trigger);
+            const disk = p?.disk_source && mountLabel(p.mounts_v1?.[p.disk_source]);
+            return (
+              <Row key={`conflict-${w.id}`} k="Worker ID conflict" v={
+                <span style={{ overflowWrap: "anywhere" }}>
+                  <strong>{w.id}</strong> · {w.user || "?"}@{w.host || "?"}
+                  <br />{w.status ?? "unknown"} · {w.used_slots ?? "?"}/{w.total_slots ?? "?"} slots
+                  <br />Pressure {p?.state ?? "unknown"}{trigger && ` on ${trigger}`}
+                  {p?.disk_free_gb != null && (
+                    <><br />{disk ?? "Disk"} · {fmtGiB(p.disk_free_gb, 1)} free</>
+                  )}
+                </span>
+              } />
+            );
+          })}
           {d.worker_holds?.map(({ worker, hold }) => (
             <Row key={worker} k={hold === "pinned_only" ? "Requires pin" : hold} v={
               fleetWorkerIds.has(worker)
@@ -584,6 +627,12 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
             } />
           ))}
         </dl>
+        {d.worker_conflicts.length > 0 && (
+          <p className="note">
+            These IDs have different SSH hosts or users across dispatchers. Their slots count
+            here only. Compare <code>rch workers list --json</code> on each affected machine.
+          </p>
+        )}
         {d.growth_caps.length > 0 && (
           <p className="note">
             Each cap limits disk growth per build.{" "}
@@ -658,6 +707,12 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                   {fmtDuration(b.duration_ms)}
                   {b.failed && <span className="fail-mark"> · exit {b.exit}</span>}
                 </span>
+                {(b.id || b.cancellation) && (
+                  <div className="build-completion">
+                    {b.id && <code title={`Build ID on ${d.id}`}>#{b.id}</code>}
+                    {b.cancellation && <CancellationDetail record={b.cancellation} />}
+                  </div>
+                )}
                 {b.timing_ms && <PhaseTimings timing={b.timing_ms} />}
               </div>
             ))}

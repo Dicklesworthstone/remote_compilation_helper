@@ -46,7 +46,7 @@ import { promisify } from "node:util";
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
   canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId, isHookDead, isStalledBuild,
-  packBuildTiming, placementHold, queueBlockers, validGrowthCap, workerTags,
+  packBuildCompletion, packBuildTiming, placementHold, queueBlockers, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
@@ -431,6 +431,18 @@ async function probeDispatcher(host) {
   return { sections: splitProbeSections(res.stdout), error: res.error ?? null };
 }
 
+// Completed BuildRecord IDs are JSON u64s. Convert them from the original
+// token before the API envelope is re-encoded or the SSH result is packed.
+// Older runtimes without source text can only vouch for safe integers.
+function parseStatus(text) {
+  return JSON.parse(text, function (key, value, context) {
+    if (key === "id" && typeof value === "number" && Object.hasOwn(this, "exit_code")) {
+      return exactBuildId(context?.source ?? value, true);
+    }
+    return value;
+  });
+}
+
 /**
  * Parse an rch subcommand's standard `{data: ...}` JSON envelope.
  * Returns `{data, error}` — `data` is null on every failure and `error` says
@@ -451,7 +463,8 @@ function parseRchJson(subcommand, res) {
     const end = s.lastIndexOf("}");
     if (start === -1 || end <= start)
       return { data: null, error: `${subcommand}: no JSON object in output` };
-    parsed = JSON.parse(s.slice(start, end + 1));
+    const body = s.slice(start, end + 1);
+    parsed = subcommand === "status" ? parseStatus(body) : JSON.parse(body);
   } catch (err) {
     return {
       data: null,
@@ -1013,7 +1026,7 @@ export function sectionsFromApi(r, selfChecks) {
   const parsed = (key, res) => {
     if (res?.ok) {
       try {
-        return JSON.parse(res.text);
+        return key === "s" ? parseStatus(res.text) : JSON.parse(res.text);
       } catch {
         /* fall through */
       }
@@ -1255,6 +1268,16 @@ function activeBuilds(daemon, workers) {
   };
 }
 
+// A duplicate cannot identify which record belongs to the status probe.
+// Keep a null entry so a third copy cannot become authoritative either.
+function uniqueWorkerRows(rows) {
+  const index = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.id) index.set(row.id, index.has(row.id) ? null : row);
+  }
+  return index;
+}
+
 /**
  * Build a dispatcher record from an already-collected probe.
  *
@@ -1302,11 +1325,8 @@ export function dispatcherFromProbe(host, probe) {
   const configDegraded = Boolean(listRes.error);
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
-  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
-  const cfgById = new Map();
-  for (const cfg of Array.isArray(list?.workers) ? list.workers : []) {
-    if (cfg?.id) cfgById.set(cfg.id, cfgById.has(cfg.id) ? null : cfg);
-  }
+  const capsById = uniqueWorkerRows(caps?.workers);
+  const cfgById = uniqueWorkerRows(list?.workers);
   const growthCaps = Object.create(null);
   const seenIds = new Set();
 
@@ -1416,7 +1436,7 @@ export function dispatcherFromProbe(host, probe) {
     (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object").slice(0, max);
   // Positional, not named — see `builds` in the returned object below. Field
   // order is the contract: project, command, location, worker, duration,
-  // exit code, completed_at, optional timing. Both readers use buildTimingFields.
+  // exit code, completed_at, optional timing and completion evidence.
   // rchd sends newest first. Even a damaged row occupies a place in this
   // window, so keep its location unknown rather than promoting an older row.
   const rows = status?.daemon?.recent_builds;
@@ -1431,7 +1451,9 @@ export function dispatcherFromProbe(host, probe) {
       typeof b?.completed_at === "string" ? b.completed_at : null,
     ];
     const timing = packBuildTiming(b?.timing);
-    if (timing) row.push(timing);
+    const completion = packBuildCompletion(b);
+    if (timing || completion) row.push(timing);
+    if (completion) row.push(completion);
     return row;
   });
 
@@ -1636,7 +1658,7 @@ export function dispatcherFromProbe(host, probe) {
     queued_builds: (status?.daemon?.queued_builds ?? []).length,
     /**
      * Recent builds as `[project, command, location, worker_id, duration_ms,
-     * exit_code, completed_at, timing?]` tuples.
+     * exit_code, completed_at, timing?, completion?]` tuples.
      *
      * Every one of the seven base values is consumed — the drawer renders six of
      * them and uses `command` as the row tooltip, and both classifiers count
@@ -1690,7 +1712,9 @@ export function dispatcherFromProbe(host, probe) {
 /**
  * Union the per-dispatcher worker views into ONE fleet-wide worker list.
  *
- * A worker is "known" if any dev machine has it, and runtime facts come from
+ * A worker is shared only when its observers agree on the SSH host and user.
+ * A disputed ID stays local to each dispatcher in projectDispatchers().
+ * Otherwise a worker is known if any dev machine has it, and runtime facts come from
  * whichever machine actually reported them, so one unreachable dispatcher
  * cannot blank the fleet. Slot counts are per-observer (rchd derates
  * independently), so keep the MAX observed capacity here; WHICH observer saw
@@ -1709,6 +1733,8 @@ export function mergeWorkers(dispatchers) {
   for (const d of dispatchers) {
     for (const w of d.workers) {
       const record = merged.get(w.id);
+      // Remember the conflict even if the next observer matches the first.
+      if (record === null) continue;
       if (!record) {
         // Copy the nested objects. A shallow spread aliases `caps`, `pressure`,
         // `tags` and `failure_history` to the FIRST dispatcher's own records,
@@ -1726,6 +1752,12 @@ export function mergeWorkers(dispatchers) {
         continue;
       }
       const prev = record.worker;
+      // Two legacy ID-only reports can still agree. A partial identity cannot
+      // establish that a fully identified peer measured the same machine.
+      if ((prev.host ?? null) !== (w.host ?? null) || (prev.user ?? null) !== (w.user ?? null)) {
+        merged.set(w.id, null);
+        continue;
+      }
       if ((w.total_slots ?? 0) > (prev.total_slots ?? 0)) prev.total_slots = w.total_slots;
       if ((w.used_slots ?? 0) > (prev.used_slots ?? 0)) prev.used_slots = w.used_slots;
 
@@ -1775,7 +1807,11 @@ export function mergeWorkers(dispatchers) {
         prev.failure_history = [...w.failure_history];
     }
   }
-  return Array.from(merged.values(), (record) => record.worker).sort((a, b) => a.id.localeCompare(b.id));
+  const workers = [];
+  for (const record of merged.values()) {
+    if (record) workers.push(record.worker);
+  }
+  return workers.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /**
@@ -1898,17 +1934,35 @@ export function projectDispatchers(dispatchers, workers) {
   return dispatchers.map(({ workers: seen, ...rest }) => {
     const row = new Array(workers.length).fill(null);
     const holds = Object.create(null);
+    const disputed = [];
     const expected = rest.daemon?.workers_total;
     let known = rest.reachable && (expected == null ? seen.length > 0 : seen.length === expected);
     for (const w of seen) {
       const i = indexOfWorker.get(w.id);
       // `undefined`, not a falsy check: index 0 is a real worker.
-      if (i === undefined || row[i] !== null || typeof w.id !== "string" || !w.id ||
+      if (typeof w.id !== "string" || !w.id ||
           typeof w.status !== "string" || !w.status) known = false;
-      if (i === undefined) continue;
-      row[i] = [w.used_slots, w.total_slots];
+      if (i === undefined) {
+        // Only disputed IDs have no fleet column. Keep their observations on
+        // this machine, including the mount that caused a pressure refusal.
+        disputed.push(w);
+      } else {
+        if (row[i] !== null) known = false;
+        row[i] = [w.used_slots, w.total_slots];
+      }
       const hold = placementHold(w.status);
       if (hold) holds[w.id] = hold;
+    }
+    // Two rows for the same ID on one dispatcher cannot establish its local
+    // occupancy or policy either. Count neither and identify the bad inventory.
+    const conflicts = [];
+    const errors = [];
+    for (const [id, worker] of uniqueWorkerRows(disputed)) {
+      if (worker) conflicts.push(worker);
+      else {
+        known = false;
+        errors.push(`status reported multiple endpoints for worker ${id}`);
+      }
     }
     // Trailing nulls carry nothing. A dispatcher that only has the first few
     // workers of a large fleet would otherwise pay 5 bytes per absent worker
@@ -1919,6 +1973,8 @@ export function projectDispatchers(dispatchers, workers) {
       ...rest,
       pool_slots: end === row.length ? row : row.slice(0, end),
       pool_holds_v1: known ? holds : undefined,
+      ...(conflicts.length && { pool_conflicts_v1: conflicts }),
+      ...(errors.length && { collection_errors: [...(rest.collection_errors ?? []), ...errors] }),
     };
   });
 }

@@ -287,7 +287,7 @@ const d = (over = {}) => ({
   queued_builds: 0,
   // The wire shape the collector actually emits: positional tuples, not objects
   // — `worker_slots` as `[used, total]`, `builds` as
-  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at, timing?]`
+  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at, timing?, completion?]`
   // and `hints` as `[worker_id, severity, message, suggested_action, reason_code]`.
   // `issues`/`alerts` are gone entirely: nothing ever read them.
   builds: [],
@@ -1027,6 +1027,51 @@ chk(
   }
 }
 
+// A confirmed worker failure and a subsequent daemon cancellation are
+// compatible. Exit 130 on its own says nothing about cancellation.
+{
+  const cancelled = {
+    reason_code: "stuck_detector", origin: "stuck_detector", final_state: "completed",
+    cleanup_ok: false, escalation_stage: "sigkill", remote_kill_attempted: true,
+  };
+  const forgotten = {
+    reason_code: "phantom_build_forgotten", origin: "automatic", final_state: "forgotten",
+    cleanup_ok: true, escalation_stage: "none", remote_kill_attempted: false,
+  };
+  const builds = [
+    [...bt({ exit_code: 101 }), null, [1, "30123817040871425", cancelled]],
+    [...bt({ exit_code: 101 }), [1, 0], [1, "30123817040871426"]],
+    [...bt({ exit_code: 130 }), null, [1, "18446744073709551615", forgotten]],
+    bt({ exit_code: 130 }),
+    [...bt({ exit_code: 130 }), null, [2, "78", cancelled]],
+    [...bt({ exit_code: 101 }), null, [1, Number.MAX_SAFE_INTEGER + 1, { ...cancelled, origin: "/private/path" }]],
+    [...bt({ exit_code: 101 }), null, [1, "18446744073709551616", { reason_code: "not_known" }]],
+  ];
+  const input = { ...snap, dispatchers: [d({ builds })], workers: [w({ id: "w1" })] };
+  const browser = derive.classifyDispatcher(input.dispatchers[0]).recent_builds;
+  chk("recent history validates identity and cancellation independently on both readers",
+    isDeepStrictEqual(browser, expandBuilds(builds)) &&
+    isDeepStrictEqual(browser[0].cancellation, cancelled) && isDeepStrictEqual(browser[2].cancellation, forgotten) &&
+    [3, 4, 6].every((i) => !("cancellation" in browser[i]) && !("id" in browser[i])) &&
+    browser[5].id === undefined && browser[5].cancellation?.origin === undefined &&
+    browser[5].cancellation?.reason_code === "stuck_detector");
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev:d", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w1", now: SNAP_MS });
+  for (const format of ["json", "toon"]) {
+    const read = (view) => (format === "json" ? JSON.parse : decodeToon)(encodeView(view, format));
+    const rows = read(dev).detail.recent_builds;
+    const here = read(worker).recent_builds_here;
+    chk(`${format} preserves exact IDs, exits and cancellation in full, dev and worker detail`,
+      isDeepStrictEqual(rows, read(full).dev_detail[0].recent_builds) && here.length === 5 &&
+      [rows, here].every(([first, second, third, fourth, fifth]) =>
+        first.id === "30123817040871425" && first.exit === 101 && isDeepStrictEqual(first.cancellation, cancelled) &&
+        second.id === "30123817040871426" && second.exit === 101 && !second.cancellation && second.timing_ms.classify === 0 &&
+        third.id === "18446744073709551615" && third.exit === 130 && isDeepStrictEqual(third.cancellation, forgotten) &&
+        !fourth.cancellation && !fifth.cancellation && !fifth.id));
+  }
+}
+
 // One dispatcher can report two invocations of the very same command. Only
 // the journal on the individual row identifies the build or the waiter.
 {
@@ -1088,6 +1133,65 @@ chk(
   chk("readers reject noncanonical journals even on already collected rows",
     !derive.classifyDispatcher(bad).active_records[0].local_wrapper_id &&
     !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
+}
+
+// Worker names are local to the dispatcher's inventory. A collision can
+// leave no fleet column even though both dev machines still have capacity.
+{
+  const east = w({ id: "builder", host: "east", total_slots: 8, used_slots: 1 });
+  const west = w({
+    id: "builder", host: "west", total_slots: 2, status: "pinned_only",
+    pressure: { state: "critical", disk_source: "build", disk_free_gb: 0.5, disk_total_gb: 30,
+      mounts_v1: { trigger: { mount_point: "/west", fs_type: "xfs" } } },
+  });
+  const observers = [east, west].map((worker) => d({
+    id: "dev-" + worker.host, workers: [worker],
+    daemon: { ...d().daemon, workers_total: 1 },
+    pool_growth_caps_v1: {
+      builder: { host: worker.host, user: worker.user, source: "daemon",
+        max_build_growth_gib: worker === west ? 2 : 20 },
+    },
+  }));
+  const workers = mergeWorkers(observers);
+  const dispatchers = projectDispatchers(observers, workers);
+  const input = { ...snap, workers, dispatchers, totals: computeTotals(workers, observers) };
+  const devs = dispatchers.map((row) => derive.classifyDispatcher(row, undefined, SNAP_MS));
+  const human = buildProblems({ devs, workers: derive.classifyAll(input), now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const conflicts = (p) => p.problems.filter((row) => row.kind === "dev.worker_conflict");
+  chk("endpoint conflicts stay out of fleet totals without hiding the affected machine",
+    full.summary.workers === 0 && full.summary.slots_total === 0 && full.summary.disk_free_gb === null &&
+    isDeepStrictEqual(conflicts(human), conflicts(full)) && conflicts(full).length === 2 &&
+    conflicts(full).some((p) => p.on === "dev-west" && p.severity === "critical" && p.detail.includes("/west")) &&
+    conflicts(full).some((p) => p.on === "dev-east" && p.severity === "warn" && !p.detail.includes("/west")));
+  chk("each dispatcher sees just its own slots, holds and growth limit",
+    devs[0].workers.length === 1 && devs[0].workers[0].total_slots === 8 &&
+    devs[1].workers.length === 1 && devs[1].workers[0].total_slots === 2 &&
+    devs[1].worker_conflicts[0]?.health === "critical" && devs[0].worker_conflicts[0]?.health === "busy" &&
+    devs[1].workers_pinned_only === 1 && devs[0].workers_pinned_only === 0 &&
+    devs[0].growth_caps[0]?.max_build_growth_gib === 20);
+  const diagnosis = buildLlmView(input, { view: "diagnose", target: "dev:dev-west", now: SNAP_MS });
+  for (const format of ["json", "toon"]) {
+    const encoded = encodeView(diagnosis, format);
+    const result = format === "json" ? JSON.parse(encoded) : decodeToon(encoded);
+    const local = result.detail.worker_conflicts?.[0];
+    const slots = result.pool_as_seen_here?.[0];
+    chk(`dev diagnosis names only the local endpoint with its own disk and cap (${format})`,
+      local?.id === "builder" && local.host === "west" && local.pressure_trigger_mount === "/west" &&
+      local.disk_free_gb === 0.5 && slots?.health === "critical" && slots.total === 2 &&
+      slots.hold === "pinned_only" && slots.max_build_growth_gib === 2);
+  }
+  let rejected;
+  try {
+    buildLlmView(input, { view: "diagnose", target: "worker:builder", now: SNAP_MS });
+  } catch (error) {
+    rejected = error;
+  }
+  chk("a disputed name cannot direct a worker diagnosis to an arbitrary host", rejected instanceof UnknownTarget);
+  const stale = { ...dispatchers[0], pool_conflicts_v1: [{ ...east, last_seen_unix: SNAP_S - 3601 }] };
+  chk("both readers use the snapshot time to age a disputed worker",
+    derive.classifyDispatcher(stale, undefined, SNAP_MS).worker_conflicts[0]?.health === "offline" &&
+    classifyDev(stale, SNAP_MS).worker_conflicts[0]?.health === "offline");
 }
 
 // The same command can be queued twice with different placement constraints.

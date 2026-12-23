@@ -1408,6 +1408,43 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     chk(`${label} distinguishes missing retained locations from zero`,
       observed.build_stats.remote === 1 && observed.build_stats.locations_complete === false);
   }
+  // Two neighbouring build IDs round to the same Number. Exercise the
+  // original JSON bytes, including the API-to-CLI envelope conversion.
+  const completed = `{"daemon":${JSON.stringify(FULL.daemon)},"workers":[],"recent_builds":[
+    {"id":30123817040871425,"exit_code":101,"completed_at":"2026-01-01T00:00:28Z",
+     "cancellation":{"reason_code":"stuck_detector","origin":"stuck_detector","final_state":"completed",
+       "cleanup_ok":false,"remote_kill_attempted":true,"escalation_stage":"remote_kill","operation_id":"private detail"}},
+    {"id":30123817040871426,"exit_code":101,"completed_at":"2026-01-01T00:00:28Z","timing":{"exec":0}},
+    {"id":18446744073709551616,"exit_code":130,"completed_at":"2026-01-01T00:00:27Z"},
+    {"id":18,"exit_code":130,"cancellation":{"reason_code":"private detail","decision_path":["private detail"]}},
+    {"id":19,"exit_code":130,"cancellation":{"reason_code":"timeout","cleanup_ok":"no",
+       "origin":"private detail","escalation_stage":"private detail","final_state":"private detail"}}
+  ]}`;
+  const parsedIds = JSON.parse(completed).recent_builds;
+  chk("recent history fixture exercises colliding numeric IDs", parsedIds[0].id === parsedIds[1].id);
+  const supportsSource = JSON.parse("1", (_key, _value, context) => context?.source) === "1";
+  for (const [label, probe] of [
+    ["API", sectionsFromApi({ ...api, status: ok(completed) }, self)],
+    ["SSH", { sections: new Map([
+      ["s", { text: `{"success":true,"data":{"daemon":${completed}}}`, rc: 0 }],
+    ]) }],
+  ]) {
+    const snapshot = internSnapshotStrings([dispatcherFromProbe("dev", probe)]);
+    const packed = snapshot.dispatchers[0].builds;
+    const [a, b, overflow, unrecognized, partial] = expandBuilds(packed, snapshot.strings);
+    chk(`${label} preserves exact completed IDs or withholds them when the parser cannot`,
+      (supportsSource ? a.id === "30123817040871425" && b.id === "30123817040871426" :
+        a.id === undefined && b.id === undefined) && overflow.id === undefined &&
+      unrecognized.id === "18" && partial.id === "19");
+    chk(`${label} retains a confirmed failure alongside cancellation, separate from ordinary exit 101`,
+      a.exit_code === 101 && a.cancellation?.reason_code === "stuck_detector" &&
+      a.cancellation.cleanup_ok === false && a.cancellation.remote_kill_attempted === true &&
+      a.cancellation.escalation_stage === "remote_kill" && !a.timing_ms &&
+      b.exit_code === 101 && b.timing_ms.exec === 0 && !b.cancellation);
+    chk(`${label} never guesses cancellation from exit 130 or publishes free-form metadata`,
+      !overflow.cancellation && !unrecognized.cancellation && partial.cancellation?.reason_code === "timeout" &&
+      partial.cancellation.cleanup_ok == null && !JSON.stringify(packed).includes("private detail"));
+  }
   const stamp = Date.now() - 3_720_000;
   for (const [label, times, expected] of [
     ["success then failure", { last_probe_unix_ms: stamp + 1000, last_success_unix_ms: stamp }, stamp / 1000],
@@ -1731,6 +1768,13 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     unseenDisk.disk_free_gb === null && unseenDisk.disk_total_gb === null);
   const measured = mounted.workers[0];
   const sshWorker = diskObserver({}, tmpCaps, true).workers[0];
+  const ambiguous = dispatcherFromProbe("dev", sectionsFromApi({
+    status: ok({ ...FULL, workers: [mountedWorker] }),
+    caps: ok({ workers: [{ ...tmpCaps, host: "other" }, tmpCaps, tmpCaps] }),
+  }, null)).workers[0];
+  chk("duplicate capability rows never supply a temporary disk observation",
+    ambiguous.caps.tmp_disk_free_gb == null && !ambiguous.caps.tmp_disk_mount &&
+    ambiguous.pressure.mounts_v1?.trigger?.mount_point === "/tmp");
   chk(
     "CLI and API retain the independent trigger, capacity, lowest ratio and temporary probe",
     measured.pressure.mounts_v1?.trigger?.fs_type === "tmpfs" &&
@@ -2252,6 +2296,52 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     workers,
     ...over,
   });
+
+  // The same local worker name can identify two unrelated SSH accounts.
+  // A later matching observer must not bring a disputed ID back into the pool.
+  for (const [label, change] of [
+    ["host", { host: "west" }],
+    ["user", { user: "other" }],
+    ["missing host", { host: null }],
+  ]) {
+    const east = mw("builder", 1, 8, { host: "east" });
+    const west = mw("builder", 0, 0, {
+      host: "east", ...change, status: "pinned_only",
+      pressure: { state: "critical", disk_free_gb: 0.5, disk_total_gb: 30,
+        mounts_v1: { trigger: { mount_point: "/scratch" } } },
+    });
+    const peer = mw("other", 2, 4);
+    const a = md("a", [east, peer]);
+    const b = md("b", [west]);
+    const c = md("c", [east]);
+    for (const observers of [[a, b, c], [c, a, b], [b, c, a]]) {
+      const before = JSON.stringify(observers);
+      const merged = mergeWorkers(observers);
+      const totals = computeTotals(merged, observers);
+      const rows = projectDispatchers(observers, merged);
+      const here = rows.find((row) => row.id === "a");
+      const there = rows.find((row) => row.id === "b");
+      chk(`conflicting ${label} never mixes worker capacity or pressure (${observers.map((d) => d.id)})`,
+        merged.length === 1 && merged[0].id === "other" && totals.slots === 4 &&
+        totals.disk_reporting_workers === 1 && totals.disk_free_gb === 100 &&
+        JSON.stringify(here.pool_slots) === "[[2,4]]" && !there.pool_slots.length &&
+        here.pool_conflicts_v1?.[0]?.host === "east" &&
+        there.pool_conflicts_v1?.[0]?.pressure.mounts_v1.trigger.mount_point === "/scratch" &&
+        there.pool_holds_v1?.builder === "pinned_only" && !here.pool_holds_v1?.builder &&
+        JSON.stringify(observers) === before);
+    }
+  }
+  const legacyA = md("a", [mw("old", 0, 8, { host: null, user: null })]);
+  const legacyB = md("b", [mw("old", 2, 4, { host: null, user: null })]);
+  const legacyWorkers = mergeWorkers([legacyA, legacyB]);
+  chk("two ID-only reports keep legacy aggregation and the compact wire shape",
+    legacyWorkers.length === 1 && legacyWorkers[0].used_slots === 2 &&
+    projectDispatchers([legacyA, legacyB], legacyWorkers).every((row) => !("pool_conflicts_v1" in row)));
+  const repeated = md("dupe", [mw("builder", 1, 8), mw("builder", 2, 8, { host: "other" })]);
+  const [untrusted] = projectDispatchers([repeated], mergeWorkers([repeated]));
+  chk("a conflicting ID repeated in one inventory cannot double its slots or imply a clean policy",
+    !untrusted.pool_slots.length && !untrusted.pool_conflicts_v1 && !untrusted.pool_holds_v1 &&
+    untrusted.collection_errors.some((message) => message.includes("builder")));
 
   for (const [other, expected] of [
     ["healthy", "pinned_only"],

@@ -536,22 +536,76 @@ mod unix_impl {
         fixture.assert_tool(&r2, "member", &[], b"", Some(&workspace));
     }
 
+    fn test_layout_decode_runs_od_once_even_on_refusal() {
+        use rch_common::node_workspace_fs::MAX_ROOT_PARENTS;
+
+        for (depth, proof, status) in [
+            (0, false, 0),
+            (10, false, 0),
+            (MAX_ROOT_PARENTS, false, 0),
+            (0, false, 73),
+            (0, true, 0),
+            (0, true, 10),
+        ] {
+            let mut fixture = Fixture::new();
+            let root = fixture.project.clone();
+            fixture.compiler(&root.join("node_modules/.bin"), "hoisted");
+            for _ in 0..depth {
+                fixture.project.push("d");
+            }
+            fs::create_dir_all(&fixture.project).unwrap();
+            fixture.package();
+            fixture.env.insert(
+                "RCH_TEST_PREPARE_ROOT_PARENTS".to_owned(),
+                depth.to_string(),
+            );
+            fixture
+                .env
+                .insert("RCH_TEST_PREPARE_EXIT".to_owned(), status.to_string());
+            let result = fixture.invoke(&InvokeOpts {
+                // A PATH shim misses shells that run od as a built-in applet.
+                prefix: "od() { printf x >> \"$RCH_TEST_PREPARE_LOG.od\"; command od \"$@\"; }\n",
+                proof_root: proof.then_some(root.as_path()),
+                ..Default::default()
+            });
+            if status == 0 {
+                fixture.assert_tool(&result, "hoisted", &[], b"", None);
+            } else {
+                assert_eq!(result.status.code(), Some(121));
+                assert!(result.stdout.is_empty());
+                assert!(!fixture.root.join("executed").exists());
+            }
+            assert_eq!(
+                fs::read(fixture.root.join("preparation.json.od")).unwrap(),
+                b"x",
+                "depth={depth} proof={proof} status={status}"
+            );
+        }
+    }
+
     fn test_malformed_workspace_selectors_never_authorize_execution() {
         let mut fixture = Fixture::new();
         fixture.package();
         fixture.compiler(&fixture.project.join("node_modules/.bin"), "prepared");
         let mut long_response = b"RCH_PREPARED_NODE_MODULES:0\n".to_vec();
         long_response.extend(std::iter::repeat_n(b'x', 300));
-        let cases: [&[u8]; 7] = [
+        let mut padded_status = b"RCH_PREPARED_NODE_MODULES:0\nRCH_PREPARE_STATUS:0".to_vec();
+        padded_status.resize(300, b'\n');
+        let cases: &[&[u8]] = &[
             b"RCH_PREPARED_NODE_MODULES:65\n",
             b"RCH_PREPARED_NODE_MODULES:-1\n",
             b"RCH_PREPARED_NODE_MODULES:00\n",
+            b"RCH_PREPARED_NODE_MODULES:07\n",
+            b"RCH_PREPARED_NODE_MODULES:1:0\n",
+            b"RCH_PREPARED_NODE_MODULES:1+1\n",
             b"RCH_PREPARED_NODE_MODULES:0\n\n",
             b"RCH_PREPARED_NODE_MODULES:0\x00\n",
+            b"RCH_PREPARED_NODE_MODULES:0\xff\n",
             b"RCH_PREPARED_NODE_MODULES:0\nRCH_PREPARE_STATUS:0",
             &long_response,
+            &padded_status,
         ];
-        for response in cases {
+        for &response in cases {
             fixture.env.insert(
                 "RCH_TEST_PREPARE_RESPONSE_HEX".to_owned(),
                 hex_encode(response),
@@ -846,6 +900,10 @@ mod unix_impl {
             (
                 "normal_workspace_preparation_serves_hoisted_tools_without_changing_cwd",
                 test_normal_workspace_preparation_serves_hoisted_tools_without_changing_cwd,
+            ),
+            (
+                "layout_decode_runs_od_once_even_on_refusal",
+                test_layout_decode_runs_od_once_even_on_refusal,
             ),
             (
                 "malformed_workspace_selectors_never_authorize_execution",

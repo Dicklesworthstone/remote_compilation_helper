@@ -122,7 +122,7 @@ bypassed PATH. The cargo shim is the fix; `rch shim status` shows
 `local_builds_running` and whether the shim is ahead on PATH.
 
 ```bash
-rch shim status                 # installed? interception direct|delegated|none? N/M toolchains wrapped?
+rch shim status                 # installed? interception direct|delegated|toolchain|none? N/M toolchains wrapped?
 rch shim install                # dispatcher boxes only; re-run after every `rustup toolchain install`
 ps -eo pid,args | grep -E '[r]ustc|[c]argo'
 ```

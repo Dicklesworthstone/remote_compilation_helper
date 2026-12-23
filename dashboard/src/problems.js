@@ -110,6 +110,10 @@ function poolHolds(d) {
 
 export function poolPolicy(d) {
   const worker_holds = poolHolds(d);
+  const worker_conflicts = Array.isArray(d.pool_conflicts_v1)
+    ? d.pool_conflicts_v1.filter((w) => typeof w?.id === "string" && w.id && w.caps && w.pressure &&
+      (w.status == null || typeof w.status === "string"))
+    : [];
   const growth_caps = [];
   for (const worker of Object.keys(d.pool_growth_caps_v1 ?? {})) {
     const cap = growthCap(d, worker);
@@ -122,6 +126,7 @@ export function poolPolicy(d) {
   const reserved = d.posture === "local_only" && total > 0 && d.daemon.workers_healthy === 0 &&
     d.daemon.slots_available === 0 && workers_pinned_only === total && worker_holds?.length === total;
   return {
+    worker_conflicts,
     worker_holds,
     growth_caps,
     workers_pinned_only,
@@ -202,6 +207,40 @@ export function exactBuildId(value, exactText = false) {
   const id = BigInt(value);
   if (id > 18446744073709551615n || (!exactText && id > BigInt(Number.MAX_SAFE_INTEGER))) return null;
   return value;
+}
+
+// Only retain the bounded fields from BuildCancellationMetadata. The daemon
+// can preserve a confirmed command failure while cancelling the abandoned
+// wrapper, and a bare exit 130 does not establish a cancellation.
+const cancelOrigins = ["user", "timeout", "stuck_detector", "queue_eviction"];
+const cancelReasons = [...cancelOrigins, "phantom_build_forgotten"];
+const forgetOrigins = ["operator", "automatic"];
+function cancellationSummary(c) {
+  if (!c || !cancelReasons.includes(c.reason_code)) return null;
+  const origins = c.reason_code === "phantom_build_forgotten" ? forgetOrigins : cancelOrigins;
+  return {
+    reason_code: c.reason_code,
+    ...(origins.includes(c.origin) && { origin: c.origin }),
+    ...(["completed", "failed", "forgotten"].includes(c.final_state) && { final_state: c.final_state }),
+    ...(["none", "term", "remote_kill", "sigkill"].includes(c.escalation_stage) &&
+      { escalation_stage: c.escalation_stage }),
+    ...(typeof c.remote_kill_attempted === "boolean" && { remote_kill_attempted: c.remote_kill_attempted }),
+    ...(typeof c.cleanup_ok === "boolean" && { cleanup_ok: c.cleanup_ok }),
+  };
+}
+
+export function packBuildCompletion(record) {
+  const id = exactBuildId(record?.id, true);
+  const cancellation = cancellationSummary(record?.cancellation);
+  if (cancellation) return [1, id, cancellation];
+  return id === null ? null : [1, id];
+}
+
+export function buildCompletionFields(slot) {
+  if (!Array.isArray(slot) || slot[0] !== 1) return {};
+  const id = exactBuildId(slot[1], true);
+  const cancellation = cancellationSummary(slot[2]);
+  return { ...(id !== null && { id }), ...(cancellation && { cancellation }) };
 }
 
 // Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
@@ -333,6 +372,11 @@ export const PROBLEM_KINDS = {
     meaning:
       "The box answered `rch status` but one of the other probes failed (metrics endpoint, workers list, doctor, shim, hook). Some columns for this machine are UNKNOWN, not fine.",
     fix: "`rch doctor` on the box; the detail names the probe that failed.",
+  },
+  "dev.worker_conflict": {
+    severity: "warn",
+    meaning: "Dispatchers report different SSH hosts or users for the same worker ID. Fleet totals exclude that ID.",
+    fix: "Compare `rch workers list --json` on the reporting machines. Use a distinct worker ID for each endpoint.",
   },
   "dev.active_incomplete": {
     severity: "warn",
@@ -874,6 +918,16 @@ export function buildProblems({
           ),
         );
       }
+    }
+    for (const w of d.worker_conflicts ?? []) {
+      const critical = w.health === "critical" || w.health === "offline";
+      const reason = wReason(w);
+      problems.push(row(
+        critical ? "critical" : "warn", "dev.worker_conflict", d.id,
+        `${w.id} points to ${w.user || "?"}@${w.host || "?"} here and differs on another dispatcher. ` +
+          `Fleet totals exclude this ID. Local status is ${w.health}${reason && reason !== w.health ? ` (${reason})` : ""}.`,
+        { action: "rch workers list --json", on: d.id },
+      ));
     }
     if (errs.length > 0) {
       problems.push(

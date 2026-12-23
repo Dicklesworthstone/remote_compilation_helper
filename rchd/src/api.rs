@@ -12817,6 +12817,14 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(1300)).await;
                 assert_eq!(ctx.history.queue_depth(), 1);
                 assert_eq!(ctx.history.active_builds().len(), 1, "one build per lane");
+                let status = handle_status(&ctx).await.unwrap();
+                assert_eq!(
+                    status.queued_builds[0].blocked_by,
+                    [SelectionBlocker {
+                        cause: "project.lanes_full".into(),
+                        workers: vec![WorkerId::new("only")],
+                    }]
+                );
                 ctx.history
                     .finish_active_build(running, 0, Some(5), None, None)
                     .expect("the first build ends");
@@ -17595,9 +17603,15 @@ mod tests {
                         denied.reason,
                         SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
                     );
-                    let detail = denied
-                        .diagnostics
-                        .unwrap()
+                    let diagnostics = denied.diagnostics.unwrap();
+                    assert_eq!(
+                        diagnostics.blockers(),
+                        [SelectionBlocker {
+                            cause: "project.source_fenced".into(),
+                            workers: vec![WorkerId::new("worker1")],
+                        }]
+                    );
+                    let detail = diagnostics
                         .workers
                         .into_iter()
                         .find(|worker| worker.worker_id.as_str() == "worker1")

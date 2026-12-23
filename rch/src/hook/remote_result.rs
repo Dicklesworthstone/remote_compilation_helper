@@ -781,14 +781,13 @@ fn extract_tick_quoted_value(line: &str, prefix: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RuntimeSignal {
     Supervised(i32),
-    CargoChild,
+    CargoChild(i32),
 }
 
 impl RuntimeSignal {
     pub(super) fn number(self) -> i32 {
         match self {
-            Self::Supervised(signal) => signal,
-            Self::CargoChild => 4,
+            Self::Supervised(signal) | Self::CargoChild(signal) => signal,
         }
     }
 }
@@ -862,8 +861,21 @@ pub(super) fn retryable_runtime_signal(
     }
     // Older supervisors can still carry Cargo's specific build-script
     // diagnostic. A bare shell status, including 132, never takes this arm.
-    wrapped_runtime_fault_signal(result.exit_code, &result.stderr)?;
-    cargo_compiles_only(kind, command).then_some(RuntimeSignal::CargoChild)
+    let signal = cargo_child_signal(result.exit_code, &result.stderr)?;
+    cargo_compiles_only(kind, command).then_some(RuntimeSignal::CargoChild(signal))
+}
+
+/// What to add to the summary of a failure that is not repeated. Cargo exits
+/// 101 both for a mistake in the code and for a compiler that the worker's
+/// kernel killed, and the caller must not look for the first (bd-fopx5).
+pub(super) fn killed_compiler_note(exit_code: i32, stderr: &str) -> &'static str {
+    match cargo_child_signal(exit_code, stderr) {
+        Some(9) => {
+            ": a compiler was killed (SIGKILL), usually because the worker ran out of memory; \
+             Cargo reported no compile error"
+        }
+        _ => "",
+    }
 }
 
 /// Format a signal number as a human-readable name.
@@ -893,7 +905,8 @@ pub(super) const fn is_runtime_fault_signal(signal: i32) -> bool {
     signal == 4
 }
 
-/// Detect a Cargo-wrapped SIGILL without asserting a CPU-capability diagnosis.
+/// The signal that killed a compiler or build script under Cargo: SIGILL,
+/// without asserting a CPU-capability diagnosis, or SIGKILL.
 ///
 /// Live verification against ovh-b (2026-08-09) showed the incident-class
 /// fault never reaches the exit-code arm: when a build script or proc-macro
@@ -904,33 +917,52 @@ pub(super) const fn is_runtime_fault_signal(signal: i32) -> bool {
 /// Match a complete Cargo build-script or compiler diagnostic. The caller
 /// also checks the command class before granting any retry or bypass.
 ///
-/// Only SIGILL enters this recovery class, exactly as for the supervised wait
-/// ([`is_runtime_fault_signal`]). SIGBUS means a bad memory access: almost
+/// Only SIGILL asks for runtime recovery, exactly as for the supervised wait
+/// ([`is_runtime_fault_signal`]). A SIGKILL is nearly always the kernel, out
+/// of memory: another worker may finish the build, and this one is healthy.
+/// SIGBUS is left out. It means a bad memory access: almost
 /// always a truncated mmap, a full tmpfs or an I/O error, sometimes a bug in
 /// the project under test. Counting it here quarantined ts1 (which has AVX2)
 /// on 2026-11-08, when a frankensqlite `fsqlite-vfs` lib test died with
 /// SIGBUS and the hook recorded a fixed "build-script SIGILL" reason.
-pub(super) fn wrapped_runtime_fault_signal(exit_code: i32, output: &str) -> Option<i32> {
+pub(super) fn cargo_child_signal(exit_code: i32, output: &str) -> Option<i32> {
     if exit_code != EXIT_TEST_FAILURES {
         return None;
     }
-    output
-        .lines()
-        .any(|line| {
-            let Some(child) = line
-                .trim()
-                .strip_prefix("process didn't exit successfully: `")
-                .and_then(|line| line.strip_suffix("` (signal: 4, SIGILL: illegal instruction)"))
-            else {
-                return false;
-            };
-            let binary = child.split_ascii_whitespace().next().unwrap_or_default();
-            matches!(
-                binary.rsplit('/').next(),
-                Some("build-script-build" | "build_script_build" | "rustc")
+    // The smaller number wins, so a SIGILL is never hidden by a SIGKILL.
+    let signals = output.lines().filter_map(|line| {
+        let line = line
+            .trim()
+            .strip_prefix("process didn't exit successfully: `")?;
+        let (child, signal) = [
+            ("` (signal: 4, SIGILL: illegal instruction)", 4),
+            ("` (signal: 9, SIGKILL: kill)", 9),
+        ]
+        .into_iter()
+        .find_map(|(end, signal)| Some((line.strip_suffix(end)?, signal)))?;
+        let binary = child.split_ascii_whitespace().next().unwrap_or_default();
+        matches!(
+            binary.rsplit('/').next(),
+            Some(
+                "build-script-build" | "build_script_build" | "rustc" | "clippy-driver" | "rustdoc"
             )
-        })
-        .then_some(4)
+        )
+        .then_some(signal)
+    });
+    // Beside a real compile error a SIGKILL changes nothing: the code has to
+    // be fixed first, and another worker would only find the error again.
+    signals
+        .min()
+        .filter(|&signal| signal != 9 || !cargo_reports_compile_error(output))
+}
+
+/// Cargo's closing line for a crate that the compiler rejected. For a killed
+/// compiler it ends before "due to". Color codes may surround the first word.
+fn cargo_reports_compile_error(output: &str) -> bool {
+    output.lines().any(|line| {
+        line.split_once("could not compile `")
+            .is_some_and(|(_, rest)| rest.contains(" due to "))
+    })
 }
 
 /// Whether a completed non-zero remote result blames the WORKER rather than
@@ -1336,16 +1368,13 @@ mod source_sync_output_tests {
 
 #[cfg(test)]
 mod wrapped_signal_tests {
-    use super::wrapped_runtime_fault_signal;
+    use super::{cargo_child_signal, killed_compiler_note};
 
     const CARGO_SIGILL_LINE: &str = "  process didn't exit successfully: `/data/projects/avx2probe/.rch-target-ovh-b-pool-75509f/debug/build/avx2probe/b03d/out/build_script_build` (signal: 4, SIGILL: illegal instruction)";
 
     #[test]
     fn detects_cargo_wrapped_build_script_sigill_at_exit_101() {
-        assert_eq!(
-            wrapped_runtime_fault_signal(101, CARGO_SIGILL_LINE),
-            Some(4)
-        );
+        assert_eq!(cargo_child_signal(101, CARGO_SIGILL_LINE), Some(4));
     }
 
     /// The 2026-11-08 ts1 incident: a lib test died with SIGBUS on a worker
@@ -1353,9 +1382,9 @@ mod wrapped_signal_tests {
     #[test]
     fn cargo_wrapped_sigbus_is_not_a_cpu_capability_fault() {
         let test_binary = "process didn't exit successfully: `/data/projects/frankensqlite/.rch-target-ts1-pool-1f2e/debug/deps/fsqlite_vfs-0c1d2e3f4a5b6c7d` (signal: 7, SIGBUS: access to undefined memory)";
-        assert_eq!(wrapped_runtime_fault_signal(101, test_binary), None);
+        assert_eq!(cargo_child_signal(101, test_binary), None);
         let build_script = "  process didn't exit successfully: `/data/projects/p/target/debug/build/p-1a2b/build-script-build` (signal: 7, SIGBUS: access to undefined memory)";
-        assert_eq!(wrapped_runtime_fault_signal(101, build_script), None);
+        assert_eq!(cargo_child_signal(101, build_script), None);
         assert!(
             !super::remote_failure_is_worker_fault(test_binary, 101),
             "SIGBUS alone is not a CPU-capability worker fault"
@@ -1367,22 +1396,22 @@ mod wrapped_signal_tests {
         let output = format!(
             "process didn't exit successfully: `t` (signal: 7, SIGBUS: access to undefined memory)\n{CARGO_SIGILL_LINE}"
         );
-        assert_eq!(wrapped_runtime_fault_signal(101, &output), Some(4));
+        assert_eq!(cargo_child_signal(101, &output), Some(4));
         assert!(!super::remote_failure_is_worker_fault(&output, 101));
         for text in [
             format!("assertion failed: {CARGO_SIGILL_LINE}"),
             CARGO_SIGILL_LINE.replace("build_script_build", "test-binary"),
             format!("{CARGO_SIGILL_LINE} (example)"),
         ] {
-            assert_eq!(wrapped_runtime_fault_signal(101, &text), None);
+            assert_eq!(cargo_child_signal(101, &text), None);
         }
     }
 
     #[test]
     fn zero_exit_never_classifies_even_with_marker() {
-        assert_eq!(wrapped_runtime_fault_signal(0, CARGO_SIGILL_LINE), None);
-        assert_eq!(wrapped_runtime_fault_signal(137, CARGO_SIGILL_LINE), None);
-        assert_eq!(wrapped_runtime_fault_signal(1, CARGO_SIGILL_LINE), None);
+        assert_eq!(cargo_child_signal(0, CARGO_SIGILL_LINE), None);
+        assert_eq!(cargo_child_signal(137, CARGO_SIGILL_LINE), None);
+        assert_eq!(cargo_child_signal(1, CARGO_SIGILL_LINE), None);
     }
 
     #[test]
@@ -1391,19 +1420,65 @@ mod wrapped_signal_tests {
         // mentions the signal marker without cargo's process-death prefix.
         let output =
             "left: `didn't exit successfully`\nright: `(signal: 4, SIGILL: illegal instruction)`";
-        assert_eq!(wrapped_runtime_fault_signal(101, output), None);
+        assert_eq!(cargo_child_signal(101, output), None);
+    }
+
+    #[test]
+    fn a_killed_compiler_is_told_apart_from_a_compile_error() {
+        let killed = |program: &str| {
+            format!(
+                "error: could not compile `serde` (lib)\n\nCaused by:\n  process didn't exit \
+                 successfully: `{program} --crate-name serde` (signal: 9, SIGKILL: kill)"
+            )
+        };
+        for program in [
+            "/home/u/.rustup/toolchains/nightly/bin/rustc",
+            "/t/bin/clippy-driver /t/bin/rustc",
+            "rustdoc",
+            "/t/debug/build/x-1/build-script-build",
+        ] {
+            let output = killed(program);
+            assert_eq!(cargo_child_signal(101, &output), Some(9), "{program}");
+            assert!(killed_compiler_note(101, &output).contains("no compile error"));
+            // Cargo and the kernel report a kill of the whole build differently.
+            assert_eq!(cargo_child_signal(137, &output), None);
+            // Another crate has a real error: say nothing that hides it.
+            for real in [
+                "error: could not compile `app` (lib) due to 1 previous error",
+                "\u{1b}[1m\u{1b}[91merror\u{1b}[0m\u{1b}[1m:\u{1b}[0m could not compile `app` \
+                 (bin \"app\") due to 2 previous errors; 1 warning emitted",
+            ] {
+                for both in [format!("{real}\n{output}"), format!("{output}\n{real}")] {
+                    assert_eq!(cargo_child_signal(101, &both), None, "{both}");
+                    assert_eq!(killed_compiler_note(101, &both), "");
+                    let sigill = format!("{both}\n{CARGO_SIGILL_LINE}");
+                    assert_eq!(cargo_child_signal(101, &sigill), Some(4));
+                }
+            }
+        }
+        // A test program that was killed is the project's own business.
+        let test = killed("/t/debug/deps/serde-0123456789abcdef");
+        assert_eq!(cargo_child_signal(101, &test), None);
+        assert_eq!(killed_compiler_note(101, &test), "");
+        assert_eq!(killed_compiler_note(101, CARGO_SIGILL_LINE), "");
+        // The worker still needs its health check after a SIGILL.
+        for both in [
+            format!("{CARGO_SIGILL_LINE}\n{}", killed("rustc")),
+            format!("{}\n{CARGO_SIGILL_LINE}", killed("rustc")),
+        ] {
+            assert_eq!(cargo_child_signal(101, &both), Some(4));
+        }
     }
 
     #[test]
     fn other_signals_in_marker_do_not_classify() {
-        // SIGKILL (OOM) stays with the resource-exhaustion handling.
-        let line = "process didn't exit successfully: `rustc …` (signal: 9, SIGKILL: kill)";
-        assert_eq!(wrapped_runtime_fault_signal(101, line), None);
+        let line = "process didn't exit successfully: `rustc …` (signal: 11, SIGSEGV: invalid memory reference)";
+        assert_eq!(cargo_child_signal(101, line), None);
     }
 
     #[test]
     fn ordinary_build_error_output_does_not_classify() {
         let output = "error[E0308]: mismatched types\n --> src/main.rs:1:1";
-        assert_eq!(wrapped_runtime_fault_signal(101, output), None);
+        assert_eq!(cargo_child_signal(101, output), None);
     }
 }

@@ -24,7 +24,7 @@ import type {
   WorkerView,
 } from "./types";
 import {
-  buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
+  buildCompletionFields, buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
   pressureReason, queueBlockers, workerTags,
 } from "./problems";
 
@@ -345,10 +345,8 @@ function internedStr(v: InternedString | undefined, strings?: readonly string[])
  *
  * Called at the transport boundary (`decryptEnvelope()` in src/crypto.ts)
  * rather than inside `classifyDispatcher()`, because the table is a property of
- * the SNAPSHOT and `classifyDispatcher()` is handed one dispatcher at a time —
- * `App.tsx` calls it as `snap.dispatchers.map(classifyDispatcher)`, so there is
- * no argument through which the table could reach it. Undoing the encoding once
- * where the payload arrives keeps every consumer downstream unaware of it.
+ * the snapshot and `classifyDispatcher()` sees one dispatcher at a time.
+ * Decoding the payload here keeps downstream consumers independent of its encoding.
  *
  * Idempotent: a second call finds strings where the indices were and leaves
  * them alone. A snapshot with no table is returned untouched.
@@ -379,7 +377,7 @@ export function rehydrateStrings(snap: Snapshot): Snapshot {
  * Expand the wire form of a dev machine's recent builds.
  *
  * The collector ships `[project, command, location, worker_id, duration_ms,
- * exit_code, completed_at, timing?]`. At 121 records on a 10-machine fleet the
+ * exit_code, completed_at, timing?, completion?]`. At 121 records on a 10-machine fleet the
  * repeated key names alone were 10.2KB of a 92.3KB payload. Keep the positions
  * in step with `tools/snapshot.mjs` and the mirror in `tools/llm-view.mjs`.
  *
@@ -404,6 +402,7 @@ export function expandBuilds(
     exit_code: Array.isArray(b) ? (b[5] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[6] ?? null) : null,
     ...buildTimingFields(Array.isArray(b) ? b[7] : undefined),
+    ...buildCompletionFields(Array.isArray(b) ? b[8] : undefined),
   }));
 }
 
@@ -505,14 +504,11 @@ export function expandQueued(rows: QueuedBuildTuple[] | undefined): QueuedBuild[
 /**
  * @param strings the snapshot's string table, when the caller has one.
  *
- * Typed `unknown` and guarded rather than `string[]`, because the browser calls
- * this as `snap.dispatchers.map(classifyDispatcher)` — `Array.prototype.map`
- * passes the ELEMENT INDEX as the second argument, and a number quietly
- * standing in for the table would resolve every interned slot to null. The
- * browser path does not need it (src/crypto.ts rehydrates at the transport
- * boundary); direct callers such as tools and tests pass it explicitly.
+ * The browser resolves the table in src/crypto.ts. Tools and tests can
+ * pass it explicitly. Ignore the numeric index supplied by Array.map.
+ * @param snapshotMs Collection time for local observations that lack a fleet column.
  */
-export function classifyDispatcher(d: Dispatcher, strings?: unknown): DispatcherView {
+export function classifyDispatcher(d: Dispatcher, strings?: unknown, snapshotMs = NaN): DispatcherView {
   const table: readonly string[] | undefined = Array.isArray(strings)
     ? (strings as readonly string[])
     : undefined;
@@ -550,10 +546,16 @@ export function classifyDispatcher(d: Dispatcher, strings?: unknown): Dispatcher
     levelReason = `${remote} of ${total} ${scope} build records are remote`;
   }
 
+  const workers = expandWorkerSlots(d);
+  // Local capacity includes workers omitted from the shared fleet matrix.
+  for (const { used_slots, total_slots } of policy.worker_conflicts) {
+    workers.push({ used_slots, total_slots });
+  }
   return {
     ...d,
-    workers: expandWorkerSlots(d),
+    workers,
     ...policy,
+    worker_conflicts: policy.worker_conflicts.map((w) => classify(w, snapshotMs)),
     // Expanded once here, not per component: the drawer renders these rows and
     // the card counts the hints, and both must see exactly the objects the
     // collector used to send.
