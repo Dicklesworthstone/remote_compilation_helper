@@ -438,8 +438,9 @@ dispatcher. The daemon subtracts its own builds that ran there when the probe
 started and treats the rest as others'. A request that does not fit beside them
 and this daemon's builds waits or goes elsewhere. For example, a worker with a
 capacity of 10 reports 9 slots held. This daemon runs a 4-slot build there, so
-others hold 5 and 1 slot is free. If that build were still uploading, others
-would hold all 9 and the worker would be full. A worker filled by others shows
+others hold 5 and 1 slot is free. If that build were still uploading, and the
+worker held no room for it (see below), others would hold all 9 and the worker
+would be full. A worker filled by others shows
 free slots of 0 even when this daemon has nothing there. A build of this
 daemon's that launches during the probe can count twice until the next one. A
 build that is just about to launch can hide the same number of others' slots
@@ -480,6 +481,38 @@ lasts 10 minutes from the last refusal that renewed it. A refusal with a
 shortfall renews the hold if that shortfall is at least as large as the space
 held, or if its build was placed in those 10 minutes after the first report. If
 the ledger explains that refusal, the hold ends and this count starts again.
+
+### Room held during the upload
+
+An upload can take minutes, and a build of another dispatcher could fill the
+worker meanwhile. The worker then refused the launch after the whole upload.
+`rch exec` therefore asks the worker for the build's disk budget and CPU slots
+as soon as it has the source locks, before it uploads anything. The worker makes
+the same checks as at a launch:
+
+- **There is room.** `rch-wkr disk-supervise … hold` writes an ordinary ledger
+  entry and stays connected. At the launch the build's supervisor replaces that
+  entry with its own in one step, so no other build can get in between.
+- **There is not enough room.** The refusal is the same as before a launch, but
+  nothing has been uploaded. The build goes to another worker or waits.
+- **No answer within 20 seconds, or a worker that cannot hold room.** The build
+  uploads as before, and the worker decides at the launch.
+
+The worker frees held room when the client disconnects or is silent for 90
+seconds. The daemon learns from the build's heartbeats that the room is held and
+counts it once. A daemon older than the client counts it twice until the launch,
+so it may let another build wait longer than needed.
+
+What this does not do:
+
+- Other builds cannot use the held slots and space while the source uploads.
+- The upload itself uses disk space, and the budget stays held in full. A worker
+  whose free space covers the budget but not the upload as well can still refuse
+  the launch.
+- A warm budget is reserved by its own upload, as described above. Only the CPU
+  slots are held for it here.
+- Windows workers, `--sync-only` and builds without a disk budget or CPU slots
+  are not covered.
 
 ## Runtime enforcement and failure handling
 

@@ -4435,6 +4435,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: None,
                     remote_pgid_file: Some("/original/owned.pgid".into()),
+                    room_held: false,
                     phase: rch_common::BuildHeartbeatPhase::Execute,
                     detail: None,
                     progress_counter: Some(1),

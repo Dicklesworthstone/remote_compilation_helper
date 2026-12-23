@@ -230,6 +230,7 @@ async fn heartbeat_after_queuing_vetoes_cancellation_at_first_poll() {
             hook_pid: None,
             local_wrapper_id: build.local_wrapper_id.clone(),
             remote_pgid_file: None,
+            room_held: false,
             phase: rch_common::BuildHeartbeatPhase::SyncUp,
             detail: None,
             progress_counter: None,

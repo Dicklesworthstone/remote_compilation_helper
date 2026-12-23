@@ -794,7 +794,141 @@ fn invalidation_absence_is_not_a_confirmed_removal() {
     assert_eq!(fs::read_dir(&registry).unwrap().count(), 0);
 }
 
-/// `rch gc --scratch` (bd-8p44a): a preview changes nothing at all, and an
+/// Put an entry that nothing has changed since 1970 into a scratch folder.
+fn idle_entry(scratch: &Path, name: &str, file: &str) {
+    let path = scratch.join(name).join(file);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, vec![1_u8; 8192]).unwrap();
+    for old in path.ancestors().take_while(|old| *old != scratch) {
+        fs::File::open(old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+}
+
+/// The daemon's periodic sweep (bd-8p44a): the same rules as an upload, for
+/// every mirror, within its time, the longest unchecked folder first.
+#[test]
+fn scratch_sweep_is_bounded_hourly_and_starts_with_the_longest_unchecked_folder() {
+    use std::time::{Duration, SystemTime};
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap().join("projects");
+    let [a, b, marked] = ["a", "b", "marked"].map(|name| base.join(name).join(".rch-tmp"));
+    for scratch in [&a, &b, &marked] {
+        idle_entry(scratch, "idle", "deep/artifact");
+        fs::write(scratch.join("fresh"), b"in use today").unwrap();
+    }
+    idle_entry(&a, "clone", ".git/HEAD");
+    fs::write(base.join("marked/.sbh-protect"), b"").unwrap();
+
+    let run = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rch-wkr"))
+            .arg("scratch-gc")
+            .args(arguments)
+            .arg("--")
+            .arg(&base)
+            .env("RABS_STATE_DIR", root.path().join("state"))
+            .output()
+            .unwrap()
+    };
+    // Every folder in the order of the sweep: its project, status and removals.
+    let sweep = |seconds: &str| -> Vec<(String, String, u64)> {
+        let output = run(&["--sweep-secs", seconds]);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        rch_common::stale_target_reap::parse_scratch_report(&stdout)
+            .unwrap()
+            .into_iter()
+            .map(|folder| {
+                let project = Path::new(&folder.path).parent().unwrap();
+                let project = project.file_name().unwrap().to_str().unwrap();
+                (project.to_string(), folder.status, folder.removed)
+            })
+            .collect()
+    };
+    let row =
+        |project: &str, status: &str, removed| (project.to_string(), status.to_string(), removed);
+    let kept = || {
+        for path in [
+            a.join("fresh"),
+            a.join("clone/.git/HEAD"),
+            b.join("fresh"),
+            marked.join("idle/deep/artifact"),
+        ] {
+            assert!(path.is_file(), "{} must stay", path.display());
+        }
+    };
+
+    // Without time it reports every folder and touches none.
+    assert_eq!(
+        sweep("0"),
+        [
+            row("a", "later", 0),
+            row("b", "later", 0),
+            row("marked", "protected", 0)
+        ]
+    );
+    assert!(!a.join(".rch-prune-stamp").exists());
+    assert!(a.join("idle").exists() && b.join("idle").exists());
+
+    let swept = sweep("600");
+    kept();
+    // As in the operator's removal: this login cannot see all open files.
+    if swept.iter().any(|(_, status, _)| status == "refused") {
+        assert_eq!(std::env::consts::OS, "linux", "{swept:?}");
+        assert!(!Path::new("/usr/local/libexec/rch/gc-proc-references-v1").exists());
+        assert!(a.join("idle").exists() && b.join("idle").exists());
+        return;
+    }
+    assert_eq!(
+        swept,
+        [
+            row("a", "ok", 1),
+            row("b", "ok", 1),
+            row("marked", "protected", 0)
+        ]
+    );
+    assert!(!a.join("idle").exists() && !b.join("idle").exists());
+
+    // Within the hour nothing is checked again. After it, `b` waited longest.
+    for scratch in [&a, &b] {
+        idle_entry(scratch, "idle", "deep/artifact");
+    }
+    let mut again = sweep("600");
+    again.sort();
+    assert_eq!(
+        again,
+        [
+            row("a", "recent", 0),
+            row("b", "recent", 0),
+            row("marked", "protected", 0)
+        ]
+    );
+    assert!(a.join("idle").exists() && b.join("idle").exists());
+    for (scratch, hours) in [(&a, 2), (&b, 3)] {
+        fs::File::open(scratch.join(".rch-prune-stamp"))
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(hours * 3600))
+            .unwrap();
+    }
+    assert_eq!(
+        sweep("600"),
+        [
+            row("marked", "protected", 0),
+            row("b", "ok", 1),
+            row("a", "ok", 1)
+        ]
+    );
+    kept();
+    assert_eq!(
+        run(&["--apply", "--sweep-secs", "1"]).status.code(),
+        Some(2)
+    );
+}
+
+/// `rch gc --scratch` (bd-1qs3l): a preview changes nothing at all, and an
 /// explicit removal takes only entries that pass every scratch rule.
 #[test]
 fn scratch_gc_previews_first_and_removes_only_idle_unprotected_entries() {
@@ -802,18 +936,6 @@ fn scratch_gc_previews_first_and_removes_only_idle_unprotected_entries() {
 
     let root = tempfile::tempdir().unwrap();
     let base = root.path().canonicalize().unwrap().join("projects");
-    let idle_entry = |scratch: &Path, name: &str, file: &str| {
-        let entry = scratch.join(name);
-        let path = entry.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, vec![1_u8; 8192]).unwrap();
-        for old in path.ancestors().take_while(|old| *old != scratch) {
-            fs::File::open(old)
-                .unwrap()
-                .set_modified(std::time::UNIX_EPOCH)
-                .unwrap();
-        }
-    };
     let plain = base.join("plain/.rch-tmp");
     let nested = base.join(".worktrees/inner/.rch-tmp");
     let marked = base.join("marked/.rch-tmp");

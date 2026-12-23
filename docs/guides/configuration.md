@@ -328,6 +328,9 @@ hour, oldest first, until the higher of two lines is reached:
 It never takes a directory that a process has open, a running build claims or a
 keep marker covers.
 
+The sweep also removes entries in the `.rch-tmp` folders of all projects that
+nothing has changed for 24 hours. `rch gc --scratch` previews them.
+
 For the lifetime of the surrounding project directory, see
 [Source mirror retention](#source-mirror-retention).
 

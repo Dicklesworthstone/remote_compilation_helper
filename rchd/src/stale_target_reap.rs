@@ -42,7 +42,7 @@
 use crate::config::StaleTargetReapConfig;
 use crate::workers::{WorkerPool, WorkerState, ensure_posix_gc_worker, staging_gc_base};
 use rch_common::gc_roots::{self, GcRootSet};
-use rch_common::stale_target_reap::{self, RetainedSourceSweep};
+use rch_common::stale_target_reap::{self, RetainedSourceSweep, ScratchFolder};
 use rch_common::{CommandResult, SshClient, SshOptions, WorkerId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -83,6 +83,11 @@ impl ReapCycleStats {
 /// its worker, for up to [`sweep_timeout`] per remote step. One at a time, a few
 /// slow workers stretched a 20-minute interval to 74 minutes (bd-s4yqk).
 const MAX_CONCURRENT_SWEEPS: usize = 8;
+
+/// How long one cycle may remove idle build temp folders on one worker. Some
+/// workers have hundreds of them, and the next cycle continues where this one
+/// stopped. Well below [`sweep_timeout`], so the worker ends the pass itself.
+const SCRATCH_SWEEP_LIMIT: Duration = Duration::from_secs(120);
 
 /// Build the worker-wide sweep script.
 ///
@@ -268,6 +273,58 @@ fn audit_retained_source_sweep(
         );
     }
     Ok(sweep)
+}
+
+/// Log every removal, even from a pass that then failed, and say what is left.
+/// `None` when the worker's `rch-wkr` is too old for this sweep.
+fn audit_scratch_sweep(
+    worker_id: &WorkerId,
+    result: &CommandResult,
+) -> anyhow::Result<Option<ReapMetrics>> {
+    if stale_target_reap::scratch_sweep_unsupported(result.exit_code, &result.stderr) {
+        debug!(worker = %worker_id, "Temp folders not swept: rch-wkr is too old");
+        return Ok(None);
+    }
+    let removals = result
+        .stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<ScratchFolder>(line).ok())
+        .filter(|folder| folder.removed > 0);
+    for folder in removals {
+        info!(
+            worker = %worker_id,
+            removed = folder.removed,
+            kb = folder.removed_kb,
+            path = %folder.path,
+            "Removed idle build temp folders"
+        );
+    }
+    anyhow::ensure!(
+        result.success(),
+        "temp folder sweep exited with code {}: {}",
+        result.exit_code,
+        result.stderr.trim()
+    );
+    let folders =
+        stale_target_reap::parse_scratch_report(&result.stdout).map_err(anyhow::Error::msg)?;
+    let count = |status: &str| folders.iter().filter(|f| f.status == status).count();
+    let (refused, later) = (count("refused"), count("later"));
+    if refused > 0 || later > 0 {
+        info!(
+            worker = %worker_id,
+            folders = folders.len(),
+            refused,
+            later,
+            "Some build temp folders were not swept"
+        );
+    }
+    Ok(Some(ReapMetrics {
+        removed: folders.iter().map(|folder| folder.removed).sum(),
+        freed_bytes: folders
+            .iter()
+            .map(|folder| folder.removed_kb.saturating_mul(1024))
+            .sum(),
+    }))
 }
 
 /// Extend a configured root set only after the complete successful worker
@@ -483,7 +540,45 @@ impl StaleTargetReaper {
             }
         }
 
+        // Last, so that it never holds up the larger target folders.
+        match self.sweep_scratch(worker_state).await {
+            Ok(metrics) => {
+                let metrics = metrics.unwrap_or_default();
+                stats.total_removed += metrics.removed;
+                stats.total_bytes_freed += metrics.freed_bytes;
+            }
+            Err(e) => {
+                warn!(worker = %worker_id, error = %e, "Build temp folder sweep failed");
+                stats.errors += 1;
+            }
+        }
+
         stats
+    }
+
+    /// Remove the temp folders of builds that ended more than 24 hours ago from
+    /// one worker's mirrors (bd-8p44a). An upload does this for its own mirror
+    /// only, so a project that is no longer built kept its last ones for good.
+    async fn sweep_scratch(
+        &self,
+        worker_state: &WorkerState,
+    ) -> anyhow::Result<Option<ReapMetrics>> {
+        let mut admission = worker_state
+            .background_probe()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
+        let config = worker_state.config.read().await.clone();
+        ensure_posix_gc_worker(&config)?;
+        let bases = self.scan_roots_for(Some(&config))?.scan_bases();
+        let command = stale_target_reap::scratch_sweep_command(&bases, SCRATCH_SWEEP_LIMIT)
+            .map_err(anyhow::Error::msg)?;
+        let result = admission
+            .run(self.run_remote(&config, &deprioritized(&command)))
+            .await
+            .ok_or_else(|| {
+                anyhow::anyhow!("temp folder sweep cancelled by worker state change")
+            })??;
+        audit_scratch_sweep(&config.id, &result)
     }
 
     /// Remove one worker's retained source copies past the age limit. Only
@@ -1368,6 +1463,90 @@ mod tests {
         assert!(failed.contains("code 1: registry unavailable"), "{failed}");
         let partial = audit(0, "RCH_REAP_RM 8 retained-source /a\n").unwrap_err();
         assert!(partial.to_string().contains("totals"), "{partial}");
+    }
+
+    /// bd-8p44a: the periodic sweep, as rchd sends it, run by the real worker.
+    #[cfg(unix)]
+    #[test]
+    fn scratch_sweep_removes_idle_temp_folders_of_projects_nobody_builds() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap().join("projects");
+        let scratch = base.join("dormant/.rch-tmp");
+        let entry = scratch.join("old-build");
+        std::fs::create_dir_all(&entry).unwrap();
+        std::fs::write(scratch.join("today"), b"in use").unwrap();
+        std::fs::write(entry.join("object"), vec![1_u8; 8192]).unwrap();
+        for old in [entry.join("object"), entry.clone()] {
+            std::fs::File::open(old)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH)
+                .unwrap();
+        }
+        let bases = [base.to_str().unwrap().to_string()];
+        let command =
+            stale_target_reap::scratch_sweep_command(&bases, SCRATCH_SWEEP_LIMIT).unwrap();
+        let output = run_sweep(&deprioritized(&command), root.path());
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 10,
+        };
+        let metrics = audit_scratch_sweep(&WorkerId::new("test"), &result)
+            .unwrap()
+            .expect("this tree's rch-wkr supports the sweep");
+        assert!(scratch.join("today").is_file());
+        // A login that cannot see other users' open files may remove nothing.
+        if result.stdout.contains(r#""status":"refused""#) {
+            assert!(!std::path::Path::new("/usr/local/libexec/rch/gc-proc-references-v1").exists());
+            assert_eq!((metrics.removed, entry.exists()), (0, true));
+            return;
+        }
+        assert_eq!((metrics.removed, entry.exists()), (1, false), "{result:?}");
+        assert!(metrics.freed_bytes >= 8192, "{metrics:?}");
+    }
+
+    #[test]
+    fn scratch_sweep_counts_only_a_complete_report_and_skips_old_workers() {
+        let folder = |status: &str, removed: u64| {
+            serde_json::to_string(&ScratchFolder {
+                path: "/data/projects/a/.rch-tmp".into(),
+                status: status.into(),
+                removed,
+                removed_kb: removed * 4,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let audit = |exit_code, stdout: &str, stderr: &str| {
+            audit_scratch_sweep(
+                &WorkerId::new("test"),
+                &CommandResult {
+                    exit_code,
+                    stdout: stdout.to_string(),
+                    stderr: stderr.to_string(),
+                    duration_ms: 10,
+                },
+            )
+        };
+        let end = stale_target_reap::SCRATCH_REPORT_END;
+        let report = format!("{}\n{}\n{end}\n", folder("ok", 2), folder("later", 1));
+        let metrics = audit(0, &report, "").unwrap().unwrap();
+        assert_eq!((metrics.removed, metrics.freed_bytes), (3, 12 * 1024));
+
+        let cut_off = audit(0, &folder("ok", 2), "").unwrap_err().to_string();
+        assert!(cut_off.contains("cut off"), "{cut_off}");
+        let failed = audit(1, &report, "disk error").unwrap_err().to_string();
+        assert!(failed.contains("code 1: disk error"), "{failed}");
+
+        // What clap prints on 2.1.50 and on a build with only `--apply`.
+        for stderr in [
+            "error: unrecognized subcommand 'scratch-gc'\n",
+            "error: unexpected argument '--sweep-secs' found\n",
+        ] {
+            assert!(audit(2, "", stderr).unwrap().is_none(), "{stderr}");
+        }
+        assert!(audit(2, "", "sh: syntax error").is_err());
     }
 
     #[test]

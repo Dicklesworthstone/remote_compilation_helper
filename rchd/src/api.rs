@@ -6225,6 +6225,8 @@ const DEAD_WRAPPER_HEARTBEAT_STALE_MS: u64 = 15 * 60 * 1000;
 /// AND its heartbeat is stale past [`DEAD_WRAPPER_HEARTBEAT_STALE_MS`]. A
 /// recycled PID or a previous boot proves that the recorded owner is absent;
 /// the existence of an unrelated process does not keep its lease alive.
+/// A wrapper that only waited for a worker needs no silence period: once its
+/// recorded identity is absent, there is no build it could have left running.
 /// Fresh heartbeats, live owners, and uncertain ownership stay blocking.
 /// Without the absent-wrapper arm, leases
 /// orphaned by killed wrappers accumulate forever and permanently wedge
@@ -6440,15 +6442,23 @@ pub(crate) fn lease_blocks_restart(
     // liveness. Fall back to identity, keeping live/unknown owners conservative.
     let heartbeat_stale = lease.heartbeat_unix_ms > now_unix_ms
         || now_unix_ms.saturating_sub(lease.heartbeat_unix_ms) >= DEAD_WRAPPER_HEARTBEAT_STALE_MS;
-    if !heartbeat_stale {
+    // A wrapper killed while it waited for a worker leaves nothing behind that
+    // could still run, so its recorded birth identity settles it at once. A
+    // bare PID is not enough this early: it keeps the full silence period.
+    let died_waiting = lease_owns_no_execution(lease) && lease.owner_identity().is_some();
+    if !heartbeat_stale && !died_waiting {
         return true;
     }
     wrapper_presence() != OwnerPresence::Absent
 }
 
 fn lease_waits_for_restart_admission(lease: &DurableJobLease) -> bool {
-    lease.phase == "restart_admission_wait"
-        && lease.state == rch_common::job_identity::JobLifecycleState::Queued
+    lease.phase == "restart_admission_wait" && lease_owns_no_execution(lease)
+}
+
+/// No build, worker or source recipe is recorded: the wrapper only waits.
+fn lease_owns_no_execution(lease: &DurableJobLease) -> bool {
+    lease.state == rch_common::job_identity::JobLifecycleState::Queued
         && lease.identity.remote_build_id.is_none()
         && lease.worker_id.is_none()
         && lease.recovery.is_none()
@@ -11539,6 +11549,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: Some(owner.clone()),
                     remote_pgid_file: None,
+                    room_held: false,
                     phase: rch_common::BuildHeartbeatPhase::Execute,
                     detail: None,
                     progress_counter: Some(1),
@@ -13730,13 +13741,15 @@ mod tests {
         assert_eq!(ctx.history.queue_depth(), 0);
 
         // Six slots stay held there. They are all others' while this build
-        // uploads its source. Two are its own while it runs, which frees two
-        // for the next build. They are all others' again once it copies its
-        // results back.
-        for (phase, free) in [
-            (rch_common::BuildHeartbeatPhase::SyncUp, 0),
-            (rch_common::BuildHeartbeatPhase::Execute, 2),
-            (rch_common::BuildHeartbeatPhase::SyncDown, 0),
+        // uploads its source, unless the worker holds its room. Two are its
+        // own from then on or while it runs, which frees two for the next
+        // build. They are all others' again once it copies its results back.
+        for (phase, room_held, free) in [
+            (rch_common::BuildHeartbeatPhase::SyncUp, false, 0),
+            (rch_common::BuildHeartbeatPhase::SyncUp, true, 2),
+            (rch_common::BuildHeartbeatPhase::Execute, true, 2),
+            (rch_common::BuildHeartbeatPhase::Execute, false, 2),
+            (rch_common::BuildHeartbeatPhase::SyncDown, false, 0),
         ] {
             ctx.history
                 .record_build_heartbeat(BuildHeartbeatRequest {
@@ -13745,6 +13758,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: None,
                     remote_pgid_file: None,
+                    room_held,
                     phase: phase.clone(),
                     detail: None,
                     progress_counter: None,
@@ -16299,6 +16313,44 @@ mod tests {
         assert!(lease_blocks_restart(&running, now, || unreachable!()));
     }
 
+    #[test]
+    fn wrapper_killed_while_waiting_stops_blocking_at_once_but_an_owner_does_not() {
+        use rch_common::process_identity::{ProcessIdentity, ProcessStart};
+        let now = 10 * DEAD_WRAPPER_HEARTBEAT_STALE_MS;
+        let mut waiting = make_test_lease(now, 4242);
+        waiting.process_birth = Some(ProcessIdentity {
+            boot_id: "6a5a0649-d23a-4d74-b542-85f5e69de721".into(),
+            start: ProcessStart::Linux { ticks: 10 },
+        });
+        waiting.state = rch_common::job_identity::JobLifecycleState::Queued;
+        waiting.identity.remote_build_id = None;
+        waiting.worker_id = None;
+        waiting.phase = "selection_pending".into();
+        assert!(!lease_blocks_restart(&waiting, now, || {
+            OwnerPresence::Absent
+        }));
+        assert!(lease_blocks_restart(&waiting, now, || OwnerPresence::Live));
+        assert!(lease_blocks_restart(&waiting, now, || {
+            OwnerPresence::Unknown
+        }));
+
+        let mut admitted = waiting.clone();
+        admitted.identity.remote_build_id = Some(42);
+        let mut worker = waiting.clone();
+        worker.worker_id = Some("worker-a".into());
+        let mut source_owner = waiting.clone();
+        source_owner.recovery = Some(serde_json::json!({"source_roots":["/source"]}));
+        let mut running = waiting.clone();
+        running.state = rch_common::job_identity::JobLifecycleState::Running;
+        let mut without_identity = waiting;
+        without_identity.process_birth = None;
+        for lease in [admitted, worker, source_owner, running, without_identity] {
+            assert!(lease_blocks_restart(&lease, now, || unreachable!(
+                "a fresh heartbeat must not probe liveness"
+            )));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn restart_admission_scan_retains_live_waiting_journal_even_with_stale_heartbeat() {
@@ -18337,6 +18389,7 @@ mod tests {
                 // Interrupted metadata publication: cancellation cannot obtain
                 // a worker kill receipt. This path deliberately makes no SSH call.
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -21286,6 +21339,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: Some("owner".into()),
                     remote_pgid_file: None,
+                    room_held: false,
                     phase: rch_common::BuildHeartbeatPhase::Execute,
                     detail: None,
                     progress_counter: Some(1),
@@ -22360,6 +22414,7 @@ mod tests {
                 local_wrapper_id: Some("owner".into()),
                 hook_pid: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: None,
@@ -22890,6 +22945,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: state.local_wrapper_id,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23757,6 +23813,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23806,6 +23863,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23925,6 +23983,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -24018,6 +24077,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -24168,6 +24228,7 @@ mod tests {
                 hook_pid: Some(43210),
                 local_wrapper_id: Some("rchw-test".to_string()),
                 remote_pgid_file: Some("/tmp/rch/test-project/hash/.rch-run/99.pgid".to_string()),
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: Some("Compiling".to_string()),
                 progress_counter: Some(4),
@@ -24214,6 +24275,7 @@ mod tests {
                 hook_pid: Some(5555),
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: Some("Mismatch".to_string()),
                 progress_counter: Some(2),
