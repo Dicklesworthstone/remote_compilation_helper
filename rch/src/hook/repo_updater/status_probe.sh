@@ -6,42 +6,55 @@ set -f
 LC_ALL=C
 export LC_ALL
 
-# Relative Git environment overrides can make two invocations below one
-# toplevel inspect different indexes/object stores. Batch their transport, but
-# do not reuse an observation across roots under any inherited Git override.
-environment=$(env) || exit 73
-memoize=true
-case "
-$environment" in *'
-GIT_'*) memoize=false ;; esac
-
 refuse() {
     printf 'RCH: incomplete repository status census\n' >&2
     exit 73
 }
 
-IFS= read -r header || refuse
-[ "$header" = RCH_REPO_STATUS_REQUEST_V1 ] || refuse
-printf 'RCH_REPO_STATUS_V1\n'
-index=0
-memo='
-'
+# The sender caps a batch at 64 encoded paths of 81920 bytes each. Read the
+# complete request before Git or a helper can consume the next root.
+# Shell read can silently discard NULs, so map them to a forbidden byte first.
+# The final dot preserves trailing newlines and proves the footer ended in LF.
+unset frame roots
+frame=$(tr '\000' '!' && printf '.') || refuse
 newline='
 '
-complete=false
-while IFS= read -r encoded; do
-    if [ "$encoded" = RCH_REPO_STATUS_REQUEST_END ]; then
-        complete=true
-        break
-    fi
-    [ "$index" -lt 64 ] && [ "${#encoded}" -le 81920 ] || refuse
-    # Never evaluate incoming text as shell. %b sees only complete, non-NUL
-    # byte escapes and an absolute path, not arbitrary escape instructions.
-    printf '%s\n' "$encoded" | awk '
-        NR != 1 || $0 !~ /^(\\0[0-3][0-7][0-7])+$/ ||
-        substr($0, 1, 5) != "\\0057" || index($0, "\\0000") { bad = 1 }
-        END { if (bad || NR != 1) exit 1 }
-    ' || refuse
+header=RCH_REPO_STATUS_REQUEST_V1$newline
+footer=RCH_REPO_STATUS_REQUEST_END$newline.
+case "$frame" in "$header"*"$footer") ;; *) refuse ;; esac
+roots=${frame#"$header"}
+roots=${roots%"$footer"}
+unset frame
+# One validator for the batch. Check the original byte count as well as the
+# encoding so a short pipeline write cannot validate a prefix of a path.
+count=$(printf '%s' "$roots" | awk -v bytes="${#roots}" '
+    NR > 64 || length($0) > 81920 || $0 !~ /^(\\0[0-3][0-7][0-7])+$/ ||
+    substr($0, 1, 5) != "\\0057" || index($0, "\\0000") { exit 1 }
+    { seen += length($0) + 1 }
+    END { if (seen + 0 != bytes) exit 1; print NR }
+') || refuse
+case "$count" in ''|*[!0-9]*) refuse ;; esac
+[ "$count" -le 64 ] || refuse
+
+# No cache is needed for one root. Relative Git overrides can make two
+# invocations below one toplevel inspect different indexes/object stores.
+memoize=false
+if [ "$count" -gt 1 ]; then
+    environment=$(env) || refuse
+    case "$newline$environment" in
+        *"${newline}GIT_"*) ;;
+        *) memoize=true ;;
+    esac
+fi
+
+# Only literal octal escapes and LF remain. Split before decoding, with
+# globbing disabled, so even newlines in the original paths survive.
+printf 'RCH_REPO_STATUS_V1\n'
+index=0
+memo=$newline
+key_top=
+unset IFS
+for encoded in $roots; do
     root=$(printf '%b.' "$encoded") || refuse
     root=${root%.}
     state=unavailable
@@ -51,17 +64,20 @@ while IFS= read -r encoded; do
         top=${top%.}
         case "$top" in *"$newline") top=${top%"$newline"} ;; *) refuse ;; esac
         case "$top" in /*) ;; *) refuse ;; esac
-        # Canonical hex is an unambiguous in-memory memo key, not a filename.
-        # Check od's status and exact byte count; partial output cannot alias a
-        # previously clean worktree. printf is the only pipeline producer.
-        octets=$(printf '%s' "$top" | od -An -v -tx1) || refuse
-        key=
-        for byte in $octets; do
-            case "$byte" in [0-9a-f][0-9a-f]) key=$key$byte ;; *) refuse ;; esac
-        done
-        [ "${#key}" -eq "$((${#top} * 2))" ] || refuse
         cached=false
         if [ "$memoize" = true ]; then
+            # Adjacent members often resolve to the same exact Git root.
+            # Reuse its validated hex key. A failed or partial encoding must
+            # never alias a previously clean worktree.
+            if [ "$top" != "$key_top" ]; then
+                octets=$(printf '%s' "$top" | od -An -v -tx1) || refuse
+                key=
+                for byte in $octets; do
+                    case "$byte" in [0-9a-f][0-9a-f]) key=$key$byte ;; *) refuse ;; esac
+                done
+                [ "${#key}" -eq "$((${#top} * 2))" ] || refuse
+                key_top=$top
+            fi
             case "$memo" in
                 *"$newline$key clean$newline"*) state=clean; cached=true ;;
                 *"$newline$key dirty$newline"*) state=dirty; cached=true ;;
@@ -95,7 +111,7 @@ while IFS= read -r encoded; do
             case "$state" in clean|dirty|unavailable) ;; *) refuse ;; esac
             # Failures are not memoized. No later root gets a cached assertion
             # that its repository was inspected after a failed Git invocation.
-            if [ "$state" != unavailable ]; then
+            if [ "$memoize" = true ] && [ "$state" != unavailable ]; then
                 memo="$memo$key $state$newline"
             fi
         fi
@@ -103,9 +119,5 @@ while IFS= read -r encoded; do
     printf '%s %s\n' "$index" "$state"
     index=$((index + 1))
 done
-[ "$complete" = true ] || refuse
-# EOF is part of the request frame, including a non-newline-terminated suffix.
-if IFS= read -r extra || [ -n "$extra" ]; then
-    refuse
-fi
+[ "$index" -eq "$count" ] || refuse
 printf 'RCH_REPO_STATUS_END %s\n' "$index"
