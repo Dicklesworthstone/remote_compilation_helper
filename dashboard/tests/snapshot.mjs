@@ -1905,6 +1905,16 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
       readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
         workers_available: false, status: "not_ready", reason: "no_workers_available" },
     }, "local_only"],
+    ["disk reserved by running builds", {
+      daemon: { ...usable.daemon, slots_available: 0 },
+      readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
+        workers_available: false, status: "not_ready", reason: "disk_reserved" },
+    }, "local_only"],
+    ["a reason this collector does not know", {
+      daemon: { ...usable.daemon, slots_available: 0 },
+      readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
+        workers_available: false, status: "not_ready", reason: "private-reason" },
+    }, "readiness_unknown"],
   ]) {
     const full = { ...usable, ...over };
     const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
@@ -1918,6 +1928,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         ssh.posture_description === http.posture_description &&
         JSON.stringify(ssh.readiness) === JSON.stringify(http.readiness) &&
         http.readiness.slots === (expected === "degraded" ? 8 : expected === "readiness_unknown" ? null : 0) &&
+        (expected !== "local_only" || http.readiness.reason === over.readiness.reason) &&
         computeTotals(http.workers, [http]).dispatchers_remote_ready === 0);
   }
   const ownerToken = crypto.randomUUID();

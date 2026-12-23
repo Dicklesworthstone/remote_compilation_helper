@@ -854,7 +854,8 @@ export function postureFromDaemonStatus(full, now = Date.now()) {
     available = r.available_workers > 0;
     if (r.workers_available !== available || (available
       ? r.status !== "ready" || r.reason != null
-      : r.status !== "not_ready" || r.reason !== "no_workers_available" || r.total_available_slots !== 0
+      : r.status !== "not_ready" || !["no_workers_available", "disk_reserved"].includes(r.reason) ||
+        r.total_available_slots !== 0
     )) return unknown;
   } else {
     // A legacy summary can lack slot counts, circuit details, or the whole gate.
@@ -898,7 +899,8 @@ function poolObservation(full, posture) {
     reason = "readiness_unknown";
   } else if (paired) {
     slots = r.total_available_slots;
-    if (slots === 0) reason = "no_workers_available";
+    // Free slots, but running builds have reserved the disk (bd-8u95x).
+    if (slots === 0) reason = r.reason === "disk_reserved" ? "disk_reserved" : "no_workers_available";
   } else return null;
   return {
     observed_unix_ms: paired && Number.isSafeInteger(observed) && observed > 0 && observed <= 8.64e15
