@@ -97,7 +97,8 @@ impl Fixture {
     }
 
     fn with_blocked_stderr(blocked: bool) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let socket = root.path().join("edge.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();

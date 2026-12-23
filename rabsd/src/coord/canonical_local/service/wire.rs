@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn native_connect_checks_peer_and_bounds_a_full_listener_backlog() {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_util::private_tempdir();
         let path = root.path().join("service.sock");
         let listener = rustix::net::socket_with(
             AddressFamily::UNIX,

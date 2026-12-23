@@ -204,8 +204,11 @@ impl PreparedArchive {
         // Copy only the explicit input files. The private source image is a
         // sparse projection, never a whole mutable OUT_DIR that would change
         // merely because this action creates its declared archive.
+        // The runtime is retained in this folder too, and that refuses a folder
+        // the group can write, as umask 002 would make it.
         let staging = tempfile::Builder::new()
             .prefix("rabs-native-inputs-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(paths.operation_owner().path())
             .map_err(error)?;
         let mut roots = BTreeMap::<String, PathBuf>::new();
@@ -1520,6 +1523,9 @@ mod tests {
         let fixture = Fixture::new();
         let request = fixture.prepared();
         assert_eq!(request.mappings.len(), 2);
+        // Private on every host, whatever the umask is.
+        let private = std::fs::metadata(request.private_inputs.path()).unwrap();
+        assert_eq!(private.mode() & 0o777, 0o700);
         let submitted = ActionSubmission::from_snapshot(
             request.key.descriptor.clone(),
             &request.inputs,

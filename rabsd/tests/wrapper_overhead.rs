@@ -69,7 +69,8 @@ fn wrapper_overhead_p95_is_under_the_10ms_slo() {
 
     // Component 2: UDS round trip (connect/write/read/close per
     // invocation) against a live echo server.
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let socket_path = dir.path().join("rabs-bench.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
     let server = std::thread::spawn(move || {

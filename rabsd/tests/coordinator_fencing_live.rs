@@ -113,7 +113,8 @@ fn assert_nothing_published(cas: &LiveCas) {
 
 #[test]
 fn stale_attempt_result_rejected() {
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let state_dir = dir.path().to_path_buf();
     let cas_root = state_dir.join("cas");
 
@@ -229,7 +230,7 @@ fn coordinator_dies_after_prepare_before_commit() {
 
 #[test]
 fn coordinator_recovers_released_authority_without_reusing_term() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let cas_root = dir.path().join("cas");
     {
         let cas = Arc::new(mount_and_reconcile(&cas_root).unwrap());

@@ -13,7 +13,8 @@ fn rabsd() -> Command {
 
 #[test]
 fn doctor_is_green_against_a_live_daemon() {
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket = dir.path().join("rabsd.sock");
@@ -141,7 +142,7 @@ fn fresh_daemon_and_doctor_state_is_private_under_permissive_umasks() {
         for doctor in [false, true] {
             let owner = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir()
+                .tempdir_in("/tmp")
                 .unwrap();
             let state = owner.path().join("new-parent/state");
             run_state_startup(owner.path(), &state, doctor, mask);
@@ -162,7 +163,7 @@ fn daemon_and_doctor_preserve_existing_state_permissions_and_contents() {
         for doctor in [false, true] {
             let owner = tempfile::Builder::new()
                 .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir()
+                .tempdir_in("/tmp")
                 .unwrap();
             let state = owner.path().join("state");
             std::fs::create_dir(&state).unwrap();

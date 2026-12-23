@@ -3771,6 +3771,7 @@ async fn handle_select_worker_request_inner(
     convergence_scope: Option<&SelectionConvergenceScope>,
     mut queue_obs: Option<&mut SelectionQueueObservation>,
 ) -> Result<(SelectionResponse, Option<&'static str>)> {
+    let arrived = Instant::now();
     if let Some(obs) = queue_obs.as_deref_mut() {
         obs.queue_depth = u32::try_from(ctx.history.queue_depth()).unwrap_or(u32::MAX);
     }
@@ -4339,9 +4340,8 @@ async fn handle_select_worker_request_inner(
 
     // Counted from the row's age. A build that a restart sent back still gets
     // the full wait it asks for now, not only what was left of the earlier one.
-    let effective_queue_timeout_secs =
-        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs)
-            .saturating_add(waited.as_secs());
+    let granted_secs = queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+    let effective_queue_timeout_secs = granted_secs.saturating_add(waited.as_secs());
     let selection_digest =
         queue_selection_digest_with_convergence(&request, wait, convergence_scope)?;
     recover_restart_admission(ctx).await;
@@ -4363,6 +4363,12 @@ async fn handle_select_worker_request_inner(
             None,
         ));
     }
+    // A resumed row is older than this request, so its age covers the time.
+    let before_queue = if resume_queued {
+        Duration::ZERO
+    } else {
+        arrived.elapsed()
+    };
     let queued_result = resumed.or_else(|| {
         ctx.history.enqueue_selection_build(
             request.project.clone(),
@@ -4444,7 +4450,8 @@ async fn handle_select_worker_request_inner(
             .expect("selection queue has a contract")
             .timeout_secs
             .min(effective_queue_timeout_secs),
-    );
+    )
+    .saturating_sub(wait.answer_lead(granted_secs, before_queue));
     // Every exit from the wait, including errors and a dropped future, ends what
     // the daemon keeps for this waiter: the hold it took and its latest blockers.
     let _wait_end = QueueWaitEnd {
@@ -4478,7 +4485,7 @@ async fn handle_select_worker_request_inner(
             return Ok((cancelled_selection(), None));
         }
         // Check if the queue wait has timed out
-        if queued.queued_at_mono.elapsed() > queue_timeout {
+        if queued.queued_at_mono.elapsed() >= queue_timeout {
             if ctx
                 .history
                 .finish_queued_build(queued.id, local_wrapper_id.as_deref())?
@@ -4684,7 +4691,8 @@ async fn handle_select_worker_request_inner(
             last_diagnostics = Some(latest);
         }
 
-        tokio::time::sleep(QUEUE_POLL_INTERVAL).await;
+        let left = queue_timeout.saturating_sub(queued.queued_at_mono.elapsed());
+        tokio::time::sleep(QUEUE_POLL_INTERVAL.min(left)).await;
     }
 }
 
@@ -4712,6 +4720,27 @@ impl QueueWait {
     /// that asked for a long wait (bd-vk03b).
     fn may_hold_worker(self, job_mode: bool) -> bool {
         job_mode || matches!(self, Self::Batch { .. })
+    }
+
+    /// How much sooner than the granted time a wait has to end, so that its
+    /// answer still reaches the client (bd-qu9ag). A client that misses it keeps
+    /// the build as unconfirmed, although nothing started.
+    ///
+    /// The client counts from its request and listens one second longer than the
+    /// wait it asks for. The daemon counts from the queue row, which follows a
+    /// whole selection round. A loaded daemon also needs more than that second
+    /// to write down the end of a wait, so one percent of a long wait, at most
+    /// ten seconds, is kept for the answer. A daemon limit that ends the wait
+    /// sooner anyway leaves that time by itself.
+    fn answer_lead(self, granted_secs: u64, before_queue: Duration) -> Duration {
+        let asked_secs = match self {
+            Self::Standard(None | Some(0)) => return Duration::ZERO,
+            Self::Standard(Some(secs)) => secs,
+            Self::Batch { batch_wait_secs } => batch_wait_secs,
+        };
+        before_queue
+            .saturating_add(Duration::from_secs((asked_secs / 100).min(10)))
+            .saturating_sub(Duration::from_secs(asked_secs.saturating_sub(granted_secs)))
     }
 }
 
@@ -17187,6 +17216,75 @@ mod tests {
         // A capped wait ends in minutes, so it never keeps newer builds away.
         assert!(!QueueWait::Standard(Some(21_599)).may_hold_worker(false));
         assert!(QueueWait::Standard(None).may_hold_worker(true));
+    }
+
+    #[test]
+    fn a_wait_ends_early_enough_for_its_answer() {
+        let lead = |wait: QueueWait, granted, before_ms| {
+            wait.answer_lead(granted, Duration::from_millis(before_ms))
+        };
+        let batch = |batch_wait_secs| QueueWait::Batch { batch_wait_secs };
+        // The daemon's own 300 s end 29 s before the client stops listening.
+        assert_eq!(lead(Some(329).into(), 300, 400), Duration::ZERO);
+        // A first round that used up those 29 s and two more still counts.
+        assert_eq!(
+            lead(Some(329).into(), 300, 31_000),
+            Duration::from_secs(5),
+            "31 s before the queue and 3 s for the answer, less 29 s"
+        );
+        // The client's own limit: what passed before the queue, and the margin.
+        assert_eq!(
+            lead(Some(14).into(), 14, 200),
+            Duration::from_millis(200),
+            "a short wait gives nothing away"
+        );
+        assert_eq!(lead(batch(3_599), 3_599, 500).as_millis(), 10_500);
+        assert_eq!(lead(Some(21_599).into(), 21_599, 0).as_secs(), 10);
+        // A wait above the daemon's ceiling, and a client that names no limit.
+        assert_eq!(lead(batch(u64::MAX), 86_400, 500), Duration::ZERO);
+        assert_eq!(lead(None.into(), 300, 500), Duration::ZERO);
+        assert_eq!(lead(Some(0).into(), 300, 500), Duration::ZERO);
+    }
+
+    /// The client counts from its request and listens one second longer than
+    /// the wait it asked for. Time spent before the build is queued, here on a
+    /// held admission lock, must not push the answer past that (bd-qu9ag).
+    #[tokio::test]
+    async fn a_wait_that_runs_out_answers_while_the_client_still_listens() {
+        let _guard = test_guard!();
+        let (_tmp, ctx, request, _owner_id) = disk_contention_fixture().await;
+        let held = ctx.admission_barrier.clone();
+        let held = held.write().await;
+        let sent = Instant::now();
+        let waiting_ctx = ctx.clone();
+        let waiter = tokio::spawn(async move {
+            handle_select_worker_mode(
+                &waiting_ctx,
+                request,
+                true,
+                Some(4),
+                Some("rchw-late-answer".into()),
+                false,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(held);
+        let response = waiter.await.unwrap().unwrap();
+        let answered = sent.elapsed();
+        assert_eq!(
+            response.reason,
+            SelectionReason::SelectionError("queue_timeout".into())
+        );
+        assert!(
+            answered >= Duration::from_secs(3),
+            "the wait must not be cut short: {answered:?}"
+        );
+        assert!(
+            answered < Duration::from_secs(5),
+            "the client has stopped listening: {answered:?}"
+        );
+        assert_eq!(ctx.history.queue_depth(), 0);
     }
 
     #[tokio::test]
