@@ -6186,9 +6186,9 @@ pub async fn run_exec(
         );
         let classified = classify_command(&command);
         anyhow::ensure!(
-            cargo_output_contract::CargoOutputCapture::for_command(classified.kind, &command)
-                .is_some_and(|capture| capture.caller_json_supported()),
-            "RCH_CARGO_JSON_STDOUT requires cargo build --bin/--example, cargo test --no-run --test, or cargo bench --no-run --bench with literal named targets and an explicit JSON message format"
+            cargo_output_contract::CargoOutputCapture::for_caller_json(classified.kind, &command)
+                .is_some(),
+            "RCH_CARGO_JSON_STDOUT requires cargo build --bin/--example or --lib with -p PACKAGE, cargo test --no-run --test, or cargo bench --no-run --bench with literal named targets and an explicit JSON message format"
         );
         artifact_patterns::cargo_bins::caller_packages(classified.kind, &command)?;
     }

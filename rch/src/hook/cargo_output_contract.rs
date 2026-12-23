@@ -31,6 +31,9 @@ enum TargetKind {
     Example,
     Test,
     Bench,
+    /// The library of a package. A client without this kind cannot read the
+    /// recipe and refuses to recover the job.
+    Library,
 }
 
 impl TargetKind {
@@ -40,6 +43,7 @@ impl TargetKind {
             Self::Example => "example",
             Self::Test => "test",
             Self::Bench => "bench",
+            Self::Library => "library of package",
         }
     }
 }
@@ -47,7 +51,40 @@ impl TargetKind {
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 struct SelectedTarget {
     kind: TargetKind,
+    /// The target's name, but for a library the name of its package: `--lib`
+    /// does not say what the crate is called, and a manifest can rename it.
     name: String,
+}
+
+impl SelectedTarget {
+    fn matches(&self, name: &str, kinds: &[&str], package_id: Option<&str>) -> bool {
+        if self.kind == TargetKind::Library {
+            return !kinds.is_empty()
+                && kinds.iter().all(|kind| is_library_kind(kind))
+                && package_id.and_then(package_name) == Some(self.name.as_str());
+        }
+        self.name == name && kinds.contains(&self.kind.as_str())
+    }
+}
+
+fn is_library_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+    )
+}
+
+/// The package a Cargo package ID names, for a package from source on disk:
+/// `<url>#name@version`, or `<url>/name#version` where the directory has the
+/// package's name. A registry dependency can share the name of the selected
+/// package and is not it. This only finds the record; `caller_package_ids`
+/// checks the whole ID against the caller's manifest.
+fn package_name(id: &str) -> Option<&str> {
+    let (url, fragment) = id.strip_prefix("path+")?.rsplit_once('#')?;
+    match fragment.split_once('@') {
+        Some((name, _)) => Some(name),
+        None => url.rsplit('/').next(),
+    }
 }
 
 /// Persist before execution so a replacement collector knows which Cargo
@@ -74,6 +111,8 @@ pub(super) struct CargoOutputCapture {
     broad_targets: bool,
     /// Earlier recipes never admitted examples to caller JSON. Only an
     /// explicit, literal JSON command can grant this mode on resumption.
+    /// Set for the library of a package too: like a library example, it is
+    /// delivered by its `filenames` and has no executable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     named_example_json: bool,
 }
@@ -137,6 +176,7 @@ struct ArtifactTarget {
 
 #[derive(Deserialize)]
 struct CompilerArtifact {
+    package_id: Option<String>,
     target: ArtifactTarget,
     filenames: Vec<String>,
     executable: Option<String>,
@@ -146,8 +186,9 @@ struct CompilerArtifact {
 }
 
 impl CargoOutputCapture {
-    /// Build selections may combine named binaries and examples. A test or
-    /// benchmark selection must be homogeneous and use Cargo's --no-run mode.
+    /// Build selections may combine named binaries, examples and the libraries
+    /// of named packages. A test or benchmark selection must be homogeneous
+    /// and use Cargo's --no-run mode.
     /// Restored human-output recipes cannot opt into caller JSON.
     pub(super) fn caller_json_supported(&self) -> bool {
         let Some(first) = self.selected.first() else {
@@ -156,18 +197,16 @@ impl CargoOutputCapture {
         if self.instrumented || self.broad_targets {
             return false;
         }
+        let by_filenames =
+            |kind: TargetKind| matches!(kind, TargetKind::Example | TargetKind::Library);
         if self.named_example_json {
-            return self
-                .selected
-                .iter()
-                .any(|target| target.kind == TargetKind::Example)
+            return self.selected.iter().any(|target| by_filenames(target.kind))
                 && self
                     .selected
                     .iter()
-                    .all(|target| matches!(target.kind, TargetKind::Bin | TargetKind::Example));
+                    .all(|target| target.kind == TargetKind::Bin || by_filenames(target.kind));
         }
-        first.kind != TargetKind::Example
-            && self.selected.iter().all(|target| target.kind == first.kind)
+        !by_filenames(first.kind) && self.selected.iter().all(|target| target.kind == first.kind)
     }
 
     /// Share target/mode validation between pre-publication checks and the
@@ -189,16 +228,22 @@ impl CargoOutputCapture {
             .pointer("/target/kind")
             .and_then(serde_json::Value::as_array)
             .context("Cargo target kinds are not an array")?;
-        let Some(target) = self.selected.iter().find(|target| {
-            target.name == name
-                && kinds
-                    .iter()
-                    .any(|kind| kind.as_str() == Some(target.kind.as_str()))
-        }) else {
+        // A kind that is not a string matches nothing.
+        let kinds: Vec<_> = kinds
+            .iter()
+            .map(|kind| kind.as_str().unwrap_or_default())
+            .collect();
+        let package_id = value.get("package_id").and_then(serde_json::Value::as_str);
+        let Some(target) = self
+            .selected
+            .iter()
+            .find(|target| target.matches(name, &kinds, package_id))
+        else {
             return Ok(None);
         };
         anyhow::ensure!(
-            kinds.len() == 1
+            // Cargo lists one kind for each crate type of a library.
+            (kinds.len() == 1 || target.kind == TargetKind::Library)
                 && value.get("executable").is_some()
                 && value
                     .pointer("/profile/test")
@@ -209,7 +254,24 @@ impl CargoOutputCapture {
         Ok(Some(target))
     }
 
+    /// Named targets of an ordinary command. The library of a package is not
+    /// among them: such a build keeps its broad transfer and is never refused
+    /// because Cargo left the library in a build directory of its own.
     pub(super) fn for_command(kind: Option<CompilationKind>, command: &str) -> Option<Self> {
+        Self::for_selection(kind, command).filter(|capture| {
+            capture
+                .selected
+                .iter()
+                .all(|target| target.kind != TargetKind::Library)
+        })
+    }
+
+    /// What a caller gets who asks for Cargo's JSON with its own paths.
+    pub(super) fn for_caller_json(kind: Option<CompilationKind>, command: &str) -> Option<Self> {
+        Self::for_selection(kind, command).filter(Self::caller_json_supported)
+    }
+
+    fn for_selection(kind: Option<CompilationKind>, command: &str) -> Option<Self> {
         let selection = cargo_bins::selection(kind, command)?;
         let instrumented = match selection.message_formats.as_slice() {
             [] => true,
@@ -218,13 +280,16 @@ impl CargoOutputCapture {
             // or resolve conflicting repeated options on Cargo's behalf.
             _ => return None,
         };
-        let named_example_json = !selection.examples.is_empty();
+        let libraries = selection.library_packages()?;
+        let named_example_json = !selection.examples.is_empty() || !libraries.is_empty();
         if named_example_json && instrumented {
             // Human-output examples already use the complete retrieval baseline,
             // including library examples that Cargo reports without an executable.
+            // So do the libraries of `--lib`.
             return None;
         }
         let selected = [
+            (TargetKind::Library, libraries),
             (TargetKind::Bin, selection.bins),
             (TargetKind::Example, selection.examples),
             (TargetKind::Test, selection.tests),
@@ -292,13 +357,14 @@ impl CargoOutputCapture {
                 "transfer.cargo_retrieval_exclude_dirs cannot establish complete outputs with this Cargo --message-format"
             ),
         };
-        anyhow::ensure!(
-            instrumented
-                || Self::for_command(kind, command)
-                    .is_some_and(|capture| capture.caller_json_supported()),
-            "Cargo retrieval exclusions require human output for a full build; caller JSON projection requires named build outputs or --no-run executables"
-        );
-        let named_example_json = !instrumented && !selection.examples.is_empty();
+        if !instrumented {
+            let capture = Self::for_caller_json(kind, command)
+                .context("Cargo retrieval exclusions require human output for a full build; caller JSON projection requires named build outputs, --lib with -p PACKAGE, or --no-run executables")?;
+            return Ok(Some(Self {
+                retrieval_baseline: Some(baseline.to_vec()),
+                ..capture
+            }));
+        }
         let selected = [
             (TargetKind::Bin, selection.bins),
             (TargetKind::Example, selection.examples),
@@ -318,7 +384,7 @@ impl CargoOutputCapture {
             retrieval_baseline: Some(baseline.to_vec()),
             automatic_complete_outputs,
             broad_targets: selection.broad_targets,
-            named_example_json,
+            named_example_json: false,
         }))
     }
 
@@ -463,28 +529,32 @@ impl CargoOutputCapture {
                         !artifact.target.name.is_empty() && !artifact.target.kind.is_empty(),
                         "Cargo compiler-artifact has no target identity"
                     );
+                    let kinds: Vec<_> = artifact.target.kind.iter().map(String::as_str).collect();
                     let matched: Vec<_> = self
                         .selected
                         .iter()
                         .filter(|target| {
-                            target.name == artifact.target.name
-                                && artifact
-                                    .target
-                                    .kind
-                                    .iter()
-                                    .any(|kind| kind == target.kind.as_str())
+                            target.matches(
+                                &artifact.target.name,
+                                &kinds,
+                                artifact.package_id.as_deref(),
+                            )
                         })
                         .collect();
-                    let named_example = self.named_example_json
-                        && matched
-                            .iter()
-                            .any(|target| target.kind == TargetKind::Example);
+                    let named_library = matched
+                        .iter()
+                        .any(|target| target.kind == TargetKind::Library);
+                    let named_example = named_library
+                        || self.named_example_json
+                            && matched
+                                .iter()
+                                .any(|target| target.kind == TargetKind::Example);
                     if named_example {
                         validate_named_example(&artifact)?;
                         for filename in &artifact.filenames {
                             anyhow::ensure!(
                                 !filename.chars().any(char::is_control),
-                                "Cargo example filename contains a control character"
+                                "Cargo example or library filename contains a control character"
                             );
                             let relative = relative_output_path(filename, remote_phase_roots)?;
                             if relative.extension().is_some_and(|ext| ext == "dSYM") {
@@ -560,17 +630,7 @@ impl CargoOutputCapture {
                                     .insert(relative_output_path(executable, remote_phase_roots)?);
                             }
                             let library_intermediate = artifact.executable.is_none()
-                                && artifact.target.kind.iter().all(|kind| {
-                                    matches!(
-                                        kind.as_str(),
-                                        "lib"
-                                            | "rlib"
-                                            | "dylib"
-                                            | "cdylib"
-                                            | "staticlib"
-                                            | "proc-macro"
-                                    )
-                                });
+                                && kinds.iter().all(|kind| is_library_kind(kind));
                             let relevant = artifact.executable.is_some()
                                 || self.broad_targets
                                 || self.selected.is_empty()
@@ -639,7 +699,11 @@ impl CargoOutputCapture {
                                 // A sidecar-only glob such as `*.dSYM/**`
                                 // selects the bundle contents without matching
                                 // its bare root, which is what Cargo reports.
-                                let admitted = artifact.executable.as_ref() == Some(filename)
+                                // A library requested by its package is wanted
+                                // where Cargo reports it, in the cache too. It
+                                // became an exact required file above.
+                                let admitted = named_library
+                                    || artifact.executable.as_ref() == Some(filename)
                                     || filters.selects(name)
                                     || (directory && filters.selects(&format!("{name}/")));
                                 let metadata = path.extension().is_some_and(|extension| {
@@ -1206,11 +1270,19 @@ fn caller_workspace_version(
 
 /// Cargo examples can be binaries or libraries. A JSON null executable is
 /// meaningful only for a declared library with its primary output present.
+/// The library of a package follows the same rule and never has an executable.
 fn validate_named_example(artifact: &CompilerArtifact) -> Result<()> {
     let types = &artifact.target.crate_types;
+    let library = artifact
+        .target
+        .kind
+        .iter()
+        .all(|kind| is_library_kind(kind));
     anyhow::ensure!(
-        artifact.target.kind.as_slice() == ["example"] && !types.is_empty(),
-        "selected Cargo example has no unambiguous crate type"
+        (artifact.target.kind.as_slice() == ["example"]
+            || library && artifact.executable.is_none())
+            && !types.is_empty(),
+        "selected Cargo example or library has no unambiguous crate type"
     );
     if let Some(executable) = &artifact.executable {
         anyhow::ensure!(
@@ -1240,7 +1312,7 @@ fn validate_named_example(artifact: &CompilerArtifact) -> Result<()> {
                         .is_some_and(|ext| extensions.contains(&ext))
                         && !(kind == "staticlib" && import_archive)
                 }),
-                "Cargo library example is missing its {kind} output"
+                "Cargo library or library example is missing its {kind} output"
             );
         }
     }
@@ -1429,10 +1501,35 @@ mod tests {
             ),
             ("cargo xwin build --bins --message-format=json", false),
             ("cargo xwin check --bin cli --message-format=json", false),
+            ("cargo build --lib -p core --message-format=json", true),
+            (
+                "cargo b -pcore --package=extra --lib --message-format=json",
+                true,
+            ),
+            (
+                "cargo build --lib -p core --bin cli --example demo --message-format=json",
+                true,
+            ),
+            // `--lib` alone does not say whose library is wanted.
+            ("cargo build --lib --message-format=json", false),
+            ("cargo build --lib --workspace --message-format=json", false),
+            (
+                "cargo build --lib --workspace -p core --message-format=json",
+                false,
+            ),
+            ("cargo build --lib -p 'core*' --message-format=json", false),
+            ("cargo build --lib -p core@1 --message-format=json", false),
+            ("cargo build --bin cli --lib --message-format=json", false),
+            (
+                "cargo build --lib=core -p core --message-format=json",
+                false,
+            ),
+            ("cargo build --lib -p core --message-format=human", false),
+            ("cargo build --lib -p core", false),
         ] {
             assert_eq!(
-                CargoOutputCapture::for_command(Some(CompilationKind::CargoBuild), command)
-                    .is_some_and(|capture| capture.caller_json_supported()),
+                CargoOutputCapture::for_caller_json(Some(CompilationKind::CargoBuild), command)
+                    .is_some(),
                 expected,
                 "{command}"
             );
@@ -1452,11 +1549,11 @@ mod tests {
                 ("--no-run --message-format=human", false),
                 ("--message-format=json -- --no-run", false),
                 ("--no-run --all-targets --message-format=json", false),
+                ("--no-run --lib -p core --message-format=json", false),
             ] {
                 let command = format!("cargo {selector} --{selector} integration {arguments}");
                 assert_eq!(
-                    CargoOutputCapture::for_command(Some(kind), &command)
-                        .is_some_and(|capture| capture.caller_json_supported()),
+                    CargoOutputCapture::for_caller_json(Some(kind), &command).is_some(),
                     expected,
                     "{command}"
                 );
@@ -2387,6 +2484,128 @@ mod tests {
                 .parse_receipt(&receipt(&[cached_library("/target")]), Path::new("/target"))
                 .is_err()
         );
+    }
+
+    /// bd-bwjhf: the caller asks for the library of a package, whose crate can
+    /// have another name, and Cargo reports it only in its build cache.
+    #[test]
+    fn caller_json_delivers_the_library_of_a_package_from_cargos_cache() {
+        let caller = tempfile::tempdir().unwrap();
+        let local = caller.path().canonicalize().unwrap();
+        for package in ["kit", "other"] {
+            std::fs::create_dir(local.join(package)).unwrap();
+            std::fs::write(
+                local.join(package).join("Cargo.toml"),
+                format!("[package]\nname='{package}'\nversion='1.2.3'\n[lib]\nname='core'\n"),
+            )
+            .unwrap();
+        }
+        let command = "cargo build --lib -p kit --message-format=json";
+        let kind = Some(CompilationKind::CargoBuild);
+        assert!(CargoOutputCapture::for_command(kind, command).is_none());
+        let capture = CargoOutputCapture::for_caller_json(kind, command).unwrap();
+        let packages = cargo_bins::caller_packages(kind, command).unwrap();
+        let from = |package: &str, id: &str, manifest: &str| {
+            let mut record = cached_library("/target");
+            record["target"]["crate_types"] = json!(["lib"]);
+            record["profile"] = json!({"test":false});
+            record["package_id"] = json!(id);
+            record["manifest_path"] = json!(manifest);
+            for filename in record["filenames"].as_array_mut().unwrap() {
+                *filename = json!(filename.as_str().unwrap().replace("core/", package));
+            }
+            record
+        };
+        let library = from("kit/", "path+file:///src/kit#1.2.3", "/src/kit/Cargo.toml");
+        // The same crate name from another package, and a registry package with
+        // the selected name. Neither is the library the caller asked for.
+        let other = from(
+            "other/",
+            "path+file:///src/other#1.2.3",
+            "/src/other/Cargo.toml",
+        );
+        let registry = from(
+            "registry/",
+            "registry+https://github.com/rust-lang/crates.io-index#kit@0.9.0",
+            "/cargo/registry/src/kit-0.9.0/Cargo.toml",
+        );
+        let files = ["rlib", "rmeta"].map(|extension| {
+            PathBuf::from(format!(
+                "debug/build/kit/af8f42529ad65965/out/libcore-af8f42529ad65965.{extension}"
+            ))
+        });
+        let published: BTreeMap<_, _> = files
+            .iter()
+            .map(|file| (file.clone(), format!("digest of {}", file.display())))
+            .collect();
+        let binding = json!({"wrapper_id":"package-library"});
+        let target = local.join("delivered");
+        let project = |capture: &CargoOutputCapture, records: &[serde_json::Value]| {
+            capture.caller_json(
+                &receipt(records),
+                &CargoCallerPaths {
+                    remote_output_roots: &[Path::new("/target")],
+                    local_output_root: &target,
+                    remote_project_roots: &[Path::new("/src")],
+                    local_project_root: &local,
+                    packages: Some(&packages),
+                    published: &published,
+                    receipt_binding: &binding,
+                },
+            )
+        };
+        let restored: CargoOutputCapture =
+            serde_json::from_value(serde_json::to_value(&capture).unwrap()).unwrap();
+        // The complete contract of configured retrieval exclusions agrees.
+        for capture in [&capture, &restored, &retrieval_capture(command)] {
+            let records = [other.clone(), registry.clone(), library.clone()];
+            let contract = capture
+                .parse_receipt(&receipt(&records), Path::new("/target"))
+                .unwrap();
+            assert_eq!(contract.required_files, BTreeSet::from(files.clone()));
+            assert!(!contract.only_private_libraries);
+            let output = project(capture, &records).unwrap();
+            assert_eq!(output.files, BTreeSet::from(files.clone()));
+            let lines: Vec<serde_json::Value> = std::str::from_utf8(&output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(&lines[..2], &records[..2]);
+            let record = &lines[2];
+            assert_eq!(record["rch"]["worker_record"], library);
+            assert_eq!(
+                record["filenames"],
+                json!(files.each_ref().map(|file| target.join(file)))
+            );
+            assert_eq!(record["manifest_path"], json!(local.join("kit/Cargo.toml")));
+            assert!(record["executable"].is_null());
+            assert_eq!(record["rch"]["file_blake3"], json!(published));
+        }
+
+        let missing = project(&capture, &[other, registry]).err().unwrap();
+        assert!(
+            format!("{missing:#}").contains("library of package kit"),
+            "{missing:#}"
+        );
+        let mut native = library.clone();
+        native["target"]["kind"] = json!(["cdylib", "rlib"]);
+        native["target"]["crate_types"] = json!(["cdylib", "rlib"]);
+        assert!(project(&capture, &[native]).is_err(), "no cdylib reported");
+        for (field, value) in [
+            ("package_id", json!("path+file:///src/kit#1.2.4")),
+            ("package_id", json!("path+file:///elsewhere/kit#1.2.3")),
+            ("package_id", json!(null)),
+            ("manifest_path", json!("/src/other/Cargo.toml")),
+            ("executable", library["filenames"][0].clone()),
+            ("filenames", json!(["/cache/libcore.rlib"])),
+            ("filenames", json!([library["filenames"][1]])),
+            ("profile", json!({"test":true})),
+        ] {
+            let mut bad = library.clone();
+            bad[field] = value;
+            assert!(project(&capture, &[bad]).is_err(), "{field}");
+        }
     }
 
     #[test]
@@ -3695,6 +3914,133 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn real_cargo_json_delivers_the_library_of_a_named_package() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let source = root.join("producer");
+        let consumer = root.join("consumer");
+        for project in [&source, &consumer] {
+            for package in ["kit", "helper"] {
+                std::fs::create_dir_all(project.join(package).join("src")).unwrap();
+            }
+            std::fs::write(
+                project.join("Cargo.toml"),
+                "[workspace]\nmembers=['kit','helper']\nresolver='3'\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("kit/Cargo.toml"),
+                concat!(
+                    "[package]\nname='kit'\nversion='0.1.0'\nedition='2024'\n",
+                    "[lib]\nname='renamed'\ncrate-type=['rlib','cdylib']\n",
+                    "[dependencies]\nhelper={path='../helper'}\n",
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("kit/src/lib.rs"),
+                "pub fn value() -> u8 { helper::value() }",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("helper/Cargo.toml"),
+                "[package]\nname='helper'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("helper/src/lib.rs"),
+                "pub fn value() -> u8 { 2 }",
+            )
+            .unwrap();
+        }
+        let command = "cargo build --offline --lib -p kit --message-format=json";
+        let kind = Some(CompilationKind::CargoBuild);
+        let packages = cargo_bins::caller_packages(kind, command).unwrap();
+        let capture = CargoOutputCapture::for_caller_json(kind, command).unwrap();
+        // Current Cargo, and the build directory that newer Cargo uses.
+        for new_layout in ["false", "true"] {
+            let target = root.join(format!("target-{new_layout}"));
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                tokio::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .current_dir(&source)
+                    .args(command.split_ascii_whitespace().skip(1))
+                    .env("CARGO_TARGET_DIR", &target)
+                    .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                    .env("CARGO_HOME", root.join("cargo-home"))
+                    .env("CARGO_UNSTABLE_BUILD_DIR_NEW_LAYOUT", new_layout)
+                    .env_remove("CARGO_BUILD_TARGET")
+                    .env_remove("CARGO_BUILD_BUILD_DIR")
+                    .env_remove("RUSTC_WRAPPER")
+                    .env_remove("RUSTC_WORKSPACE_WRAPPER")
+                    .env_remove("RUSTFLAGS")
+                    .env_remove("CARGO_ENCODED_RUSTFLAGS")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let contract = capture.parse_receipt(&output.stdout, &target).unwrap();
+            contract.verify_staged(&target).unwrap();
+            let extensions: BTreeSet<_> = contract
+                .required_files
+                .iter()
+                .map(|file| file.extension().unwrap().to_str().unwrap())
+                .collect();
+            assert!(extensions.is_superset(&BTreeSet::from(["rlib", "so"])));
+            let published: BTreeMap<_, _> = contract
+                .required_files
+                .iter()
+                .map(|file| {
+                    let bytes = std::fs::read(target.join(file)).unwrap();
+                    (file.clone(), blake3::hash(&bytes).to_hex().to_string())
+                })
+                .collect();
+            let binding = json!({"wrapper_id":"named-library"});
+            let projected = capture
+                .caller_json(
+                    &output.stdout,
+                    &CargoCallerPaths {
+                        remote_output_roots: &[&target],
+                        local_output_root: &consumer,
+                        remote_project_roots: &[&source],
+                        local_project_root: &consumer,
+                        packages: Some(&packages),
+                        published: &published,
+                        receipt_binding: &binding,
+                    },
+                )
+                .unwrap();
+            let delivered: Vec<serde_json::Value> = std::str::from_utf8(&projected.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .filter(|value: &serde_json::Value| value.get("rch").is_some())
+                .collect();
+            let [record] = delivered.as_slice() else {
+                panic!("only the library of kit is delivered: {delivered:?}");
+            };
+            assert_eq!(record["target"]["name"], "renamed");
+            assert_eq!(
+                record["manifest_path"],
+                json!(consumer.join("kit/Cargo.toml"))
+            );
+            assert_eq!(record["rch"]["file_blake3"], json!(published));
+            assert_eq!(
+                record["filenames"].as_array().unwrap().len(),
+                published.len()
+            );
         }
     }
 
