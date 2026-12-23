@@ -2094,8 +2094,8 @@ notice a tool that ran without leaving a record.
 
 ### Named Cargo JSON for installer consumers
 
-An installer can request caller-visible Cargo JSON when building named binaries
-and examples through the canonical Cargo shim.
+An installer can request caller-visible Cargo JSON when building named binaries,
+examples and the libraries of named packages through the canonical Cargo shim.
 
 ```bash
 RCH_CARGO_JSON_STDOUT=1 RCH_REQUIRE_REMOTE=1 cargo build --locked --release \
@@ -2127,6 +2127,10 @@ an `executable_blake3` fingerprint. Use `--example NAME` for an executable or
 library example, including alongside `--bin NAME`. A library example retains
 Cargo's `null` executable. Its `filenames` refer to the delivered files, and
 `rch.file_blake3` maps their output-relative paths to verified fingerprints.
+`cargo build --lib` needs a literal `-p PACKAGE` for each library, because
+`--lib` does not say which crate it means. The record then names every file of
+that library, also when Cargo keeps an `rlib` only in its build directory, as
+it does since 1.102. The libraries of dependencies are not delivered.
 Unselected dependency records keep their worker
 metadata and do not assert local delivery of intermediates. Diagnostics stay on
 stderr. Compiler failure stdout comes from the same invocation's immutable

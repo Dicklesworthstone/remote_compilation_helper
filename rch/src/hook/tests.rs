@@ -17377,6 +17377,7 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
     };
     assert!(layer0_env_for_lane(&layer0, true, None).is_empty());
     let layer0_env = layer0_env_for_lane(&layer0, false, None);
+    let toolchain = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "executed command");
     let result = Box::pin(execute_remote_compilation(
         &worker,
         "cargo test",
@@ -17385,7 +17386,7 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
         true,
         None,
         &rch_common::CompilationConfig::default(),
-        None,
+        Some(&toolchain),
         Some(CompilationKind::CargoTest),
         &reporter,
         &socket_path,
@@ -17429,6 +17430,13 @@ async fn test_layer0_pack_and_remote_test_threads_reach_executed_command() {
     assert!(
         unquoted.contains("RUST_TEST_THREADS=4; export RUST_TEST_THREADS;"),
         "the admitted grant must reach the executed command: {execute_command}"
+    );
+    // The selected toolchain used to stop at the managed cache's shell, and
+    // the worker built with its own default (bd-wr7tc).
+    let handover = unquoted.find("rch_tc=nightly-2026-08-31;");
+    assert!(
+        handover.is_some() && handover < unquoted.find(" rch-cargo-cache "),
+        "the selected toolchain must reach the executed command: {execute_command}"
     );
     for assignment in [
         "CARGO_PROFILE_DEV_DEBUG=line-tables-only",

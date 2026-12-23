@@ -103,7 +103,7 @@ mod unix {
     const SETTLE_BUDGET: Duration = Duration::from_secs(10);
     const SETTLE_PAUSE: Duration = Duration::from_millis(250);
 
-    /// Another build touched the registry during the scan or held its lock.
+    /// Another build changed the claims during the scan or held the lock.
     /// Nothing is wrong with the records, so a later complete scan can succeed.
     #[derive(Debug)]
     struct RegistryBusy(&'static str);
@@ -362,6 +362,15 @@ mod unix {
         add_roots(&bytes, released, roots, budget)
     }
 
+    /// Whether a registry entry says who uses a source. Most entries do not:
+    /// builds keep their own lock files there and add one every second or two
+    /// on a busy worker, without the metadata lock (bd-lvebw). A claim that is
+    /// still being written matters only to the job census.
+    fn names_a_claim(name: &CStr, census: bool) -> bool {
+        let name = name.to_bytes();
+        name.ends_with(b".claim") || (census && name.ends_with(b".pending"))
+    }
+
     fn scan_directory(
         directory: &OwnedFd,
         path: &Path,
@@ -370,11 +379,16 @@ mod unix {
         after_read: &mut impl FnMut(&Path),
     ) -> Result<()> {
         let before = rustix::fs::fstat(directory)?;
+        let census = budget.job_holds.is_some();
+        let mut claims = BTreeSet::new();
         for entry in Dir::read_from(directory)? {
             let entry = entry?;
             let name = entry.file_name();
             if matches!(name.to_bytes(), b"." | b"..") {
                 continue;
+            }
+            if names_a_claim(name, census) {
+                claims.insert((name.to_owned(), entry.ino()));
             }
             budget.entries = budget
                 .entries
@@ -398,7 +412,19 @@ mod unix {
                 )?;
             }
         }
-        if !same_record(&before, &rustix::fs::fstat(directory)?) {
+        if same_record(&before, &rustix::fs::fstat(directory)?) {
+            return Ok(());
+        }
+        // Something came or went during the scan. The result still stands if
+        // the folder holds the same claims now.
+        let mut now = BTreeSet::new();
+        for entry in Dir::read_from(directory)? {
+            let entry = entry?;
+            if names_a_claim(entry.file_name(), census) {
+                now.insert((entry.file_name().to_owned(), entry.ino()));
+            }
+        }
+        if now != claims {
             return Err(RegistryBusy("directory changed during enumeration").into());
         }
         Ok(())
@@ -470,8 +496,12 @@ mod unix {
             "source-claim inventory parent changed"
         );
         let named_lock = rustix::fs::statat(&registry, "metadata.lock", AtFlags::SYMLINK_NOFOLLOW)?;
+        // A build opens the lock for writing before it waits for it, and that
+        // moves the file's times. Only another file under this name would mean
+        // that our lock keeps nobody out.
+        private(&named_lock, false)?;
         ensure!(
-            same_record(&lock_before, &named_lock),
+            same_inode(&lock_before, &named_lock) && named_lock.st_nlink == 1,
             "source-claim inventory metadata lock changed"
         );
         Ok(())
@@ -645,11 +675,13 @@ mod unix {
         fn a_busy_registry_is_scanned_again_and_a_damaged_record_is_not() {
             let fixture = Fixture::new();
             fixture.claim("", "ab01", &[&fixture.source]);
-            // What a starting build does: a lock file appears during the scan.
-            // The wait keeps it apart from the claim on a coarse file clock.
+            // A claim arrives during the scan. The wait keeps it apart from the
+            // first claim on a coarse file clock.
+            let late = fixture.source.join("late");
+            fs::create_dir(&late).unwrap();
             let interrupt = |scan: usize| {
                 std::thread::sleep(Duration::from_millis(20));
-                fs::write(fixture.registry.join(format!("{scan}.lock")), []).unwrap();
+                fixture.claim("", &format!("c{scan}"), &[&late]);
             };
 
             let mut scans = 0;
@@ -664,7 +696,10 @@ mod unix {
             })
             .unwrap();
             assert_eq!(scans, 3);
-            assert_eq!(settled_inventory.roots, [fixture.source.to_str().unwrap()]);
+            assert_eq!(
+                settled_inventory.roots,
+                [fixture.source.to_str().unwrap(), late.to_str().unwrap()]
+            );
 
             // The wait is bounded, and then nothing is returned.
             let error = settled(Duration::ZERO, || fixture.scan(|_| interrupt(9))).unwrap_err();
@@ -678,6 +713,63 @@ mod unix {
             })
             .unwrap_err();
             assert!(format!("{error:#}").contains("record changed"), "{error:#}");
+            assert_eq!(scans, 1);
+        }
+
+        #[test]
+        fn lock_files_of_starting_builds_do_not_spoil_a_scan() {
+            let fixture = Fixture::new();
+            fixture.claim("", "ab01", &[&fixture.source]);
+            fixture.claim("released", "ab02", &[&fixture.source]);
+            let lock = fixture.registry.join("metadata.lock");
+            let times = || {
+                [&fixture.registry, &fixture.registry.join("released"), &lock]
+                    .map(|path| fs::metadata(path).unwrap().modified().unwrap())
+            };
+
+            // What a starting build does while the scan holds the lock: it adds
+            // its own lock file and opens the metadata lock for writing.
+            let before = times();
+            let inventory = fixture
+                .scan(|record| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    fs::write(record.with_file_name("0f.activity.lock"), []).unwrap();
+                    fs::write(&lock, []).unwrap();
+                })
+                .unwrap();
+            assert_eq!(inventory.roots, [fixture.source.to_str().unwrap()]);
+            let after = times();
+            assert!((0..3).all(|index| before[index] != after[index]));
+
+            // The job census also has to notice a claim that is being written.
+            let mut budget = Budget {
+                job_holds: Some(BTreeSet::new()),
+                ..Budget::default()
+            };
+            let error = scan_registry(
+                fixture.registry.to_str().unwrap(),
+                &mut BTreeSet::new(),
+                &mut budget,
+                &mut |_| {
+                    std::thread::sleep(Duration::from_millis(20));
+                    fs::write(fixture.registry.join("0e.pending"), []).unwrap();
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("changed during enumeration"));
+
+            // Another file in place of the metadata lock is not contention.
+            let mut scans = 0;
+            let error = settled(Duration::from_secs(60), || {
+                scans += 1;
+                fixture.scan(|_| {
+                    fs::rename(&lock, lock.with_extension("old")).unwrap();
+                    fs::write(&lock, []).unwrap();
+                    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+                })
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("metadata lock changed"));
             assert_eq!(scans, 1);
         }
 

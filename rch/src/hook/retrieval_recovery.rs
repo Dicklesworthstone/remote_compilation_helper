@@ -3005,6 +3005,36 @@ impl RecoverySession {
                 .any(|phase| phase.output_gate && phase.cargo_outputs.is_none())
     }
 
+    /// Attach what an ordinary command does not capture: the library of a
+    /// package. The recipe was prepared without knowing that the caller asked
+    /// for Cargo's JSON with its own paths.
+    pub(in crate::hook) fn capture_for_caller_json(
+        &mut self,
+        kind: Option<CompilationKind>,
+        command: &str,
+    ) -> anyhow::Result<()> {
+        if self.recipe.cargo_output_capture.is_some() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !self.recipe.execution_started
+                && self
+                    .recipe
+                    .phases
+                    .iter()
+                    .filter(|phase| phase.output_gate)
+                    .count()
+                    == 1,
+            "caller Cargo JSON requires a fresh build with exactly one artifact output root"
+        );
+        let mut next_recipe = self.recipe.clone();
+        next_recipe.cargo_output_capture = Some(
+            CargoOutputCapture::for_caller_json(kind, command)
+                .context("caller Cargo JSON does not support this command")?,
+        );
+        self.persist_next_recipe(next_recipe)
+    }
+
     pub(crate) fn request_caller_json(
         &mut self,
         pipeline: &TransferPipeline,
@@ -7376,6 +7406,109 @@ mod tests {
             assert_eq!(session.recipe.program_run, expected, "{command}");
             assert_eq!(restored.program_run, expected, "{command}");
         }
+    }
+
+    /// bd-bwjhf: only a caller who asks for Cargo's JSON with its own paths
+    /// gets the library of a package, and then from wherever Cargo keeps it.
+    #[cfg(unix)]
+    #[test]
+    fn caller_json_attaches_the_library_capture_an_ordinary_build_does_not_have() {
+        let (directory, writer, worker) = preparation_fixture();
+        std::fs::write(
+            directory.path().join("Cargo.toml"),
+            "[package]\nname='kit'\nversion='0.1.0'\n[lib]\nname='renamed'\n",
+        )
+        .unwrap();
+        let source = "/data/projects/source-recovery";
+        let target = "/data/projects/source-recovery/target";
+        let pipeline = TransferPipeline::new(
+            directory.path().to_owned(),
+            "caller-library".into(),
+            "caller-library".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(source)
+        .with_remote_cargo_target_dir_override(target)
+        .with_disk_budget(Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 4096,
+            min_free_bytes: 1024,
+            uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
+            warm_policy: None,
+        }));
+        let kind = Some(CompilationKind::CargoBuild);
+        let command = "cargo build --lib -p kit --message-format=json";
+        let mut session = RecoverySession::prepare(
+            &writer,
+            &worker,
+            &pipeline,
+            vec![source.into()],
+            None,
+            None,
+            None,
+            TransferConfig::default(),
+            directory.path().to_owned(),
+            Some(&directory.path().join("target")),
+            kind,
+            command,
+            &[],
+            "abc123".into(),
+        )
+        .unwrap();
+        assert!(session.cargo_output_capture().is_none());
+        let packages = cargo_bins::caller_packages(kind, command).unwrap();
+        let request = |session: &mut RecoverySession| {
+            session.request_caller_json(
+                &pipeline,
+                Path::new(source),
+                directory.path(),
+                packages.clone(),
+            )
+        };
+        assert!(request(&mut session).is_err(), "nothing was captured");
+        assert!(
+            session
+                .capture_for_caller_json(kind, "cargo build --lib --message-format=json")
+                .is_err(),
+            "the package is not named"
+        );
+        session.capture_for_caller_json(kind, command).unwrap();
+        request(&mut session).unwrap();
+        session.starting_execution().unwrap();
+        session.completed(0).unwrap();
+
+        let mut session = reload_publication(&session);
+        assert!(session.needs_cargo_artifact_evidence());
+        let library = "debug/build/kit/af8f42529ad65965/out/librenamed-af8f42529ad65965.rlib";
+        let record = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": format!("path+file://{source}#kit@0.1.0"),
+            "manifest_path": format!("{source}/Cargo.toml"),
+            "target": {"name": "renamed", "kind": ["lib"], "crate_types": ["lib"]},
+            "profile": {"test": false},
+            "filenames": [format!("{target}/{library}")],
+            "executable": null,
+            "fresh": false,
+        });
+        session
+            .install_complete_cargo_evidence(&crate::transfer::CargoArtifactEvidence {
+                stdout: format!("{record}\n{{\"reason\":\"build-finished\",\"success\":true}}\n")
+                    .into_bytes(),
+                remote_root: target.into(),
+                remote_project_root: Some(source.into()),
+            })
+            .unwrap();
+        let session = reload_publication(&session);
+        assert_eq!(
+            session.cargo_output_contract(true).unwrap().required_files,
+            BTreeSet::from([PathBuf::from(library)])
+        );
+        assert!(
+            session
+                .cargo_artifact_patterns("target")
+                .unwrap()
+                .contains(&format!("+ {library}"))
+        );
     }
 
     fn fresh_results_receipt(
