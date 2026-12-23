@@ -323,18 +323,10 @@ static DIAGNOSTIC_OUTPUT: Mutex<()> = Mutex::new(());
 
 /// The longest one notice may hold up its caller, waiting for its turn included.
 #[cfg(target_os = "linux")]
-const LOG_LINE_BUDGET: Duration = Duration::from_millis(100);
+pub(crate) const LOG_LINE_BUDGET: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
 pub(crate) fn write_bounded_log_line(
-    output: &impl std::os::fd::AsFd,
-    line: &str,
-) -> std::io::Result<()> {
-    write_log_line_by(output, line, std::time::Instant::now() + LOG_LINE_BUDGET)
-}
-
-#[cfg(target_os = "linux")]
-fn write_log_line_by(
     output: &impl std::os::fd::AsFd,
     line: &str,
     deadline: std::time::Instant,
@@ -367,7 +359,7 @@ fn report_log_line_to(
             Err(TryLockError::WouldBlock) => return,
         }
     };
-    let _ = write_log_line_by(output, line, deadline);
+    let _ = write_bounded_log_line(output, line, deadline);
 }
 
 /// On Linux, a stopped pipe/socket log consumer cannot retain an admission,
@@ -2615,7 +2607,9 @@ mod edge_liveness_tests {
         let legacy = collect(|output, line| writeln!(output, "{line}"));
         assert!(legacy.is_empty());
         #[cfg(target_os = "linux")]
-        let current = collect(|output, line| write_bounded_log_line(output, line));
+        let current = collect(|output, line| {
+            write_bounded_log_line(output, line, Instant::now() + LOG_LINE_BUDGET)
+        });
         #[cfg(not(target_os = "linux"))]
         let current = collect(|output, line| write_log_line(output, line));
         assert_eq!(current.len(), RECORDS);
