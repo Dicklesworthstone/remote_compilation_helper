@@ -886,6 +886,73 @@ impl BuildDiskWarmPolicy {
     }
 }
 
+/// What sizing a build needs to know about its command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommandShape {
+    kind: Option<CompilationKind>,
+    wide: bool,
+    single_package: bool,
+    packages: Option<Vec<String>>,
+}
+
+impl CommandShape {
+    /// Read the shape of `command`. Each thread keeps the last one: the daemon
+    /// asks dozens of times per worker for every queued build, once a second,
+    /// and parsing the command each time was most of that work (bd-27vpy). The
+    /// shape depends on the text alone, so a kept one is never out of date.
+    fn of<T>(command: &str, read: impl FnOnce(&Self) -> T) -> T {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(String, CommandShape)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|last| {
+            if last.as_ref().is_some_and(|(known, _)| known != command) {
+                *last = None;
+            }
+            let (_, shape) = last.get_or_insert_with(|| (command.to_owned(), Self::parse(command)));
+            read(shape)
+        })
+    }
+
+    fn parse(command: &str) -> Self {
+        #[cfg(test)]
+        tests::COMMANDS_PARSED.with(|parsed| parsed.set(parsed.get() + 1));
+        let classification = crate::classify_command(command);
+        if classification
+            .kind
+            .is_some_and(|kind| kind.command_base() == "cargo")
+        {
+            // The classifier owns shell-wrapper and compound-command extraction.
+            // Only Cargo's build options determine its family and cold prior.
+            let cargo = classification
+                .extracted_command
+                .as_deref()
+                .unwrap_or(command);
+            return Self {
+                kind: classification.kind,
+                wide: crate::patterns::cargo_build_scope_is_wide(cargo),
+                single_package: matches!(
+                    crate::patterns::cargo_build_scope(cargo),
+                    crate::patterns::CargoBuildScope::SinglePackage
+                ),
+                packages: crate::patterns::cargo_package_set(cargo),
+            };
+        }
+        Self {
+            kind: classification.kind,
+            // Preserve existing family scope for non-Cargo and unclassified jobs.
+            wide: command.split_whitespace().any(|arg| {
+                matches!(
+                    arg,
+                    "--workspace" | "--all" | "--all-targets" | "--all-features"
+                )
+            }),
+            single_package: false,
+            packages: None,
+        }
+    }
+}
+
 /// A job's additional allocation allowance and the worker's protected reserve.
 ///
 /// The daemon reserves growth atomically; the worker enforces these byte limits
@@ -980,67 +1047,25 @@ impl BuildDiskBudget {
     /// Keep learned command families aligned with the cold estimator's scope.
     /// Workspace/all-target builds must not set a narrow package's prior.
     pub fn has_wide_scope(command: &str) -> bool {
-        let classification = crate::classify_command(command);
-        if classification
-            .kind
-            .is_some_and(|kind| kind.command_base() == "cargo")
-        {
-            // The classifier owns shell-wrapper and compound-command extraction.
-            // Only Cargo's build options determine its family and cold prior.
-            return crate::patterns::cargo_build_scope_is_wide(
-                classification
-                    .extracted_command
-                    .as_deref()
-                    .unwrap_or(command),
-            );
-        }
-        // Preserve existing family scope for non-Cargo and unclassified jobs.
-        command.split_whitespace().any(|arg| {
-            matches!(
-                arg,
-                "--workspace" | "--all" | "--all-targets" | "--all-features"
-            )
-        })
+        CommandShape::of(command, |shape| shape.wide)
+    }
+
+    /// The classifier's kind for this command, `None` if it has none.
+    pub fn command_kind(command: &str) -> Option<CompilationKind> {
+        CommandShape::of(command, |shape| shape.kind)
     }
 
     /// Whether this Cargo command explicitly targets a single literal package
     /// (`-p <pkg>` / `--package <pkg>`) without wide workspace/all-target flags.
     pub fn has_single_package_scope(command: &str) -> bool {
-        let classification = crate::classify_command(command);
-        if classification
-            .kind
-            .is_some_and(|kind| kind.command_base() == "cargo")
-        {
-            return matches!(
-                crate::patterns::cargo_build_scope(
-                    classification
-                        .extracted_command
-                        .as_deref()
-                        .unwrap_or(command),
-                ),
-                crate::patterns::CargoBuildScope::SinglePackage
-            );
-        }
-        false
+        CommandShape::of(command, |shape| shape.single_package)
     }
 
     /// The literal `-p` package set of a narrow Cargo command, sorted and
     /// de-duplicated, which keys its package footprint family. `None` for
     /// wide, package-less, `--exclude`, non-Cargo and unclassified commands.
     pub fn package_scope(command: &str) -> Option<Vec<String>> {
-        let classification = crate::classify_command(command);
-        if !classification
-            .kind
-            .is_some_and(|kind| kind.command_base() == "cargo")
-        {
-            return None;
-        }
-        crate::patterns::cargo_package_set(
-            classification
-                .extracted_command
-                .as_deref()
-                .unwrap_or(command),
-        )
+        CommandShape::of(command, |shape| shape.packages.clone())
     }
 
     /// What a build is expected to write before this project has measurements.
@@ -1054,7 +1079,7 @@ impl BuildDiskBudget {
     pub fn cold_growth_gib(command: &str) -> Option<u32> {
         let wide = Self::has_wide_scope(command);
         let single_package = !wide && Self::has_single_package_scope(command);
-        Some(match crate::classify_command(command).kind? {
+        Some(match Self::command_kind(command)? {
             CompilationKind::CargoTest
             | CompilationKind::CargoNextest
             | CompilationKind::CargoBench => {
@@ -7263,6 +7288,74 @@ retry_max = 2
                 expected,
                 "package scope for {command:?}"
             );
+        }
+    }
+
+    thread_local! {
+        /// How many commands this test's thread had to parse for their size.
+        pub(super) static COMMANDS_PARSED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn sizing_a_build_parses_its_command_once() {
+        let parsed = || COMMANDS_PARSED.with(std::cell::Cell::get);
+        let facts = |command: &str| {
+            (
+                BuildDiskBudget::command_kind(command),
+                BuildDiskBudget::has_wide_scope(command),
+                BuildDiskBudget::has_single_package_scope(command),
+                BuildDiskBudget::package_scope(command),
+                BuildDiskBudget::cold_growth_gib(command),
+            )
+        };
+        let one = "cargo test -p rch-common";
+        let expected = (
+            Some(CompilationKind::CargoTest),
+            false,
+            true,
+            Some(vec!["rch-common".to_owned()]),
+            Some(10),
+        );
+
+        // Twenty workers, one command.
+        let before = parsed();
+        for _ in 0..20 {
+            assert_eq!(facts(one), expected);
+        }
+        assert_eq!(parsed() - before, 1);
+
+        // Another command never gets this one's answer, however alike they are,
+        // and this one's is right again afterwards.
+        for (command, kind, wide, gib) in [
+            (
+                "cargo test -p rch-common --workspace",
+                Some(CompilationKind::CargoTest),
+                true,
+                Some(16),
+            ),
+            (
+                "cargo check -p rch-common",
+                Some(CompilationKind::CargoCheck),
+                false,
+                Some(6),
+            ),
+            (
+                "make -p rch-common",
+                Some(CompilationKind::Make),
+                false,
+                Some(16),
+            ),
+            ("bash gate.sh --workspace", None, true, None),
+            ("", None, false, None),
+        ] {
+            let (found_kind, found_wide, _, _, found_gib) = facts(command);
+            assert_eq!(
+                (found_kind, found_wide, found_gib),
+                (kind, wide, gib),
+                "{command:?}"
+            );
+            assert_eq!(facts(one), expected, "after {command:?}");
         }
     }
 
