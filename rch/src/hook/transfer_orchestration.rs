@@ -6662,7 +6662,9 @@ mod tests {
                 None,
                 64 * 1024,
                 64 * 1024,
-                tokio::time::Instant::now() + Duration::from_secs(20),
+                // Only stops a hang. On a busy worker 20 s was too short for
+                // these real tools (bd-hlz1y).
+                tokio::time::Instant::now() + Duration::from_secs(120),
             )
             .await
             .expect("real Git, rsync, Make and GCC must complete the native source regression")
