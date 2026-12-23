@@ -84,6 +84,8 @@ rch --json workers probe --all | jq '.data.results[] | {id, status, error_code, 
 rch status --fleet                     # probes green but "unreachable"? → workers are temporarily BYPASSED
 ```
 
+A single missed probe does not cause this: until `[circuit] failure_threshold` probes in a row have failed, a build that may use the worker waits (`all_workers_busy`). A build that already waits also sits out an outage, until 10 minutes after the worker's last good probe, if it cannot run locally or asked for a long wait. Daemons up to 2.1.49 refuse after the first miss, so with one usable worker just run the build again.
+
 **Fix attempts (per failing worker):**
 
 0. If probes are green but the daemon still says unreachable, the workers are in temporary bypass and will auto-rejoin after 2 healthy probes + a canary build; `rch workers enable <id>` forces it. Don't restart the daemon for this.

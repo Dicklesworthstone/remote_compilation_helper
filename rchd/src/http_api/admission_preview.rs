@@ -205,10 +205,13 @@ fn refused(reason: &str) -> PreviewResponse {
 /// anything. Admission chooses again under its ownership lock. Counts alone
 /// cannot identify a lane: lane one can remain owned after lane zero retires.
 fn available_project_lane(ctx: &DaemonContext, project: &str, worker: &str) -> Option<u32> {
+    use crate::history::{project_lane_limit, shares_project_lanes};
     let active = ctx.history.active_builds();
-    (0..ctx.pool.project_lanes(worker)).find(|lane| {
+    (0..project_lane_limit(project, ctx.pool.project_lanes(worker))).find(|lane| {
         !active.iter().any(|build| {
-            build.project_id == project && build.worker_id == worker && build.project_lane == *lane
+            shares_project_lanes(&build.project_id, project)
+                && build.worker_id == worker
+                && build.project_lane == *lane
         })
     })
 }

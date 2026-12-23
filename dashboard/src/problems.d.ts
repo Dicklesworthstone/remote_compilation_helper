@@ -1,7 +1,8 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RemediationHint, Snapshot, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
 
+export function queueBlockers(value: unknown): SelectionBlocker[];
 export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
 export function buildTimingFields(slot: unknown): { timing_ms?: BuildTiming };
 

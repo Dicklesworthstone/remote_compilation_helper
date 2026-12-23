@@ -359,6 +359,20 @@ pub(super) fn remote_cargo_pooled_target_dir_name(
     toolchain: Option<&ToolchainInfo>,
     command: &str,
 ) -> String {
+    let key = pooled_target_key(normalized_project_root, toolchain, command);
+    let safe_worker_id = sanitize_cargo_home_token(worker_id.as_str());
+    // Flatten `.rch-pool/<key>` to a single, slash-free segment while keeping the
+    // reaper-recognized `.rch-target-…-pool-…` shape. The key is lowercase hex and
+    // the worker id is sanitized, so the result is filesystem- and reaper-safe.
+    format!(".rch-target-{safe_worker_id}-pool-{}", key.as_str())
+}
+
+/// The part of the pooled name that is the same on every worker.
+pub(super) fn pooled_target_key(
+    normalized_project_root: &Path,
+    toolchain: Option<&ToolchainInfo>,
+    command: &str,
+) -> rch_common::pooled_target_key::PooledTargetKey {
     let toolchain_id = toolchain
         .map(ToolchainInfo::rustup_toolchain)
         .unwrap_or_else(|| "unknown".to_string());
@@ -373,12 +387,7 @@ pub(super) fn remote_cargo_pooled_target_dir_name(
     )
     .with_features(feature_set_for_command(command));
 
-    let key = rch_common::pooled_target_key::PooledTargetKey::derive(&dims);
-    let safe_worker_id = sanitize_cargo_home_token(worker_id.as_str());
-    // Flatten `.rch-pool/<key>` to a single, slash-free segment while keeping the
-    // reaper-recognized `.rch-target-…-pool-…` shape. The key is lowercase hex and
-    // the worker id is sanitized, so the result is filesystem- and reaper-safe.
-    format!(".rch-target-{safe_worker_id}-pool-{}", key.as_str())
+    rch_common::pooled_target_key::PooledTargetKey::derive(&dims)
 }
 
 /// Idle threshold (hours) after which an abandoned per-job remote target dir is

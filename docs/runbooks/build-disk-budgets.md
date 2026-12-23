@@ -22,10 +22,18 @@ Without usable history, RCH starts with these cold footprint estimates.
 
 | Command family | One literal package (`-p` or `--package`) | Other narrow commands | Broad build |
 | --- | ---: | ---: | ---: |
-| Cargo test, nextest, bench | 10 GiB | 24 GiB | 32 GiB |
-| Cargo build, zigbuild | 4 GiB | 8 GiB | 16 GiB |
-| Cargo check, clippy | 2 GiB | 2 GiB | 8 GiB |
+| Cargo test, nextest, bench | 10 GiB | 12 GiB | 16 GiB |
+| Cargo build, zigbuild | 8 GiB | 8 GiB | 12 GiB |
+| Cargo check, clippy | 6 GiB | 6 GiB | 10 GiB |
 | Cargo doc | 8 GiB | 8 GiB | 8 GiB |
+
+The first three rows come from the footprint books of three dispatchers, read on
+2026-12-22. They held 3,666 successful Cargo builds measured from an empty
+output folder. The budgets below cover 93.4% of those builds, and 98.7% of them
+grew by 24 GiB or less. The measurements include some space that other builds
+used on the same disk, so the real share is higher. Few projects are behind the
+numbers and none of them was built on a Mac. A build that needs more is stopped
+once and then gets [at least twice the budget](#learning-from-completed-builds).
 
 The broad flags are `--workspace`, `--all`, `--all-targets`, and `--all-features`.
 These are command-based estimates, not a dependency graph or a prediction of
@@ -70,12 +78,13 @@ The preview reserves no space. A failed disk preflight returns `defer`.
 If the request fits after competing reservations retire, the daemon can
 report a busy worker and recommend `queue`.
 
-For example, a cold workspace build starts at 16 GiB. Its 25% margin adds
-4 GiB, giving the 20 GiB budget seen in [#154](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/154).
-With `[selection] min_free_gb = 10.0` and no other reservations, that requires
-30 GiB free. The daemon rounds the floor up to whole GiB. A worker reporting
+For example, a cold workspace build starts at 12 GiB. Its 25% margin adds
+3 GiB, giving a 15 GiB budget. Releases up to 2.1.49 started at 16 GiB, which gave
+the 20 GiB budget seen in [#154](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/154).
+With `[selection] min_free_gb = 10.0` and no other reservations, 15 GiB requires
+25 GiB free. The daemon rounds the floor up to whole GiB. A worker reporting
 decimal GB displays the 10 GiB floor as 10.7 GB. `disk_gb_per_slot` controls
-slot capacity independently of the 20 GiB calculation.
+slot capacity independently of this calculation.
 
 If measurements support a smaller limit, set `max_build_growth_gib = 12`
 in that worker's `[[workers]]` entry in `workers.toml`, then run
@@ -107,8 +116,8 @@ size alone cannot establish growth.
 The default stops applying once the project has eight unexpired measurements of
 the same command kind and scope. If the largest of them is below the default,
 the estimate is that largest growth, or the command's own if that is larger.
-A command that hits its budget gets the default back for its next run, and so
-does its package set.
+A command that hits its budget gets the default back for its next run, or twice
+the growth it was stopped at if that is more. So does its package set.
 
 Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`
@@ -122,10 +131,14 @@ any missing package family from the measurements it already holds for that
 package set's exact commands.
 
 If a command hits its budget at the largest observed growth, its next cold
-estimate includes the project family and the default prior, even after an
-earlier success. For example, a 2 GiB cold success gets a 4 GiB allowance.
+estimate is the largest of the project family, the default prior and 1.6 times
+the growth it was stopped at, even after an earlier success. With the 25%
+margin, 1.6 times makes the next budget twice that growth. For example, a
+2 GiB cold success gets a 4 GiB allowance.
 If the next run stops at 5 GiB and the project family measured 32 GiB,
-the next allowance is 40 GiB before worker limits. A tie at 5 GiB retains
+the next allowance is 40 GiB before worker limits. In a project without
+measurements, a `cargo test` stopped at its 15 GiB budget gets 30 GiB next,
+then 60 GiB. A tie at 5 GiB retains
 the stop. The fallback ends when a larger measurement supersedes the stop
 or the stop expires. Hitting a growth limit does not trigger an automatic
 retry.
@@ -241,11 +254,12 @@ With the default 10 GiB floor and no other active reservations:
 
 | Available evidence | Growth budget | Required free space | Disk-budget decision with 33 GiB free |
 | --- | ---: | ---: | --- |
-| No history for `cargo test` | 30 GiB | 40 GiB | Refuse this worker |
-| Workspace test with only a failed 21 GiB partial output | 40 GiB | 50 GiB | Refuse this worker; retain the 32 GiB workspace estimate |
+| No history for `cargo test` | 15 GiB | 25 GiB | Admit if the other worker guards pass |
+| Workspace test with only a failed 21 GiB partial output | 27 GiB | 37 GiB | Refuse this worker |
+| Workspace test stopped by its budget at 21 GiB | 42 GiB | 52 GiB | Refuse this worker |
 | Hypothetical successful exact-command measurement of 21 GiB | 27 GiB | 37 GiB | Refuse this worker |
 | Successful exact-command measurement of 2 GiB | 4 GiB | 14 GiB | Admit if the other worker guards pass |
-| Cold ordinary `cargo check` | 4 GiB | 14 GiB | Admit if the other worker guards pass |
+| Cold ordinary `cargo check` | 8 GiB | 18 GiB | Admit if the other worker guards pass |
 
 The small control does not require pretending the reported failed build
 succeeded. It uses separate, successful output evidence. These rows describe the

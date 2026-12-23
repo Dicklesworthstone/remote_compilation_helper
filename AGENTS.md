@@ -254,10 +254,11 @@ cargo test --workspace -- --nocapture
 
 # Run tests for a specific crate. The tests of rch, rchd and rch-common run the
 # rch-wkr binary of this tree, so name that crate too: alone they fail with
-# "worker protocol tests require the current rch-wkr build".
+# "worker protocol tests require the current rch-wkr build". The daemon's recovery
+# tests also start the rch binary, so test rchd together with rch.
 cargo test -p rch -p rch-wkr
 cargo test -p rch-hook
-cargo test -p rchd -p rch-wkr
+cargo test -p rchd -p rch -p rch-wkr
 cargo test -p rch-common -p rch-wkr
 cargo test -p rch-wkr
 cargo test -p rch-telemetry

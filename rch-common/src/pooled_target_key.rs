@@ -161,9 +161,107 @@ impl PooledTargetKey {
     }
 }
 
+const OVERLAY_BUILD_MARKER: &str = "::clean-overlay::";
+const OVERLAY_BUILD_DIGITS: usize = 16;
+const OVERLAY_POOL_DIGITS: usize = 8;
+
+/// The project identity a clean-overlay build gives the daemon: the project,
+/// eight hex digits for the build's target pool, and eight for this invocation.
+///
+/// A worker keeps one source and one target per pool, so it runs builds of one
+/// pool one after another. The daemon has to see that two builds share a pool,
+/// or it sends the second one to a worker where it can only wait (bd-ufkoa).
+/// `pool` must name the repository too: `project` is the directory a build was
+/// started from, and two directories of one repository can share a pool.
+/// Without a pool, and from clients that predate this, all sixteen digits
+/// belong to the invocation, so no two builds appear to share one.
+#[must_use]
+pub fn overlay_build_identity(
+    project: &str,
+    pool: Option<&str>,
+    invocation: &blake3::Hash,
+) -> String {
+    let own = invocation.to_hex();
+    let Some(pool) = pool else {
+        return format!(
+            "{project}{OVERLAY_BUILD_MARKER}{}",
+            &own[..OVERLAY_BUILD_DIGITS]
+        );
+    };
+    let mut hasher = Hasher::new();
+    absorb(&mut hasher, "overlay-pool", pool);
+    let pool = hasher.finalize().to_hex();
+    format!(
+        "{project}{OVERLAY_BUILD_MARKER}{}{}",
+        &pool[..OVERLAY_POOL_DIGITS],
+        &own[..OVERLAY_BUILD_DIGITS - OVERLAY_POOL_DIGITS]
+    )
+}
+
+/// The project behind an identity from [`overlay_build_identity`].
+#[must_use]
+pub fn overlay_build_project(identity: &str) -> Option<&str> {
+    let (project, digits) = identity.rsplit_once(OVERLAY_BUILD_MARKER)?;
+    (!project.is_empty()
+        && digits.len() == OVERLAY_BUILD_DIGITS
+        && digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(project)
+}
+
+/// The digits that the identities of all overlay builds of one target pool have
+/// in common. Of two builds without a pool, one pair in four billion agrees.
+#[must_use]
+pub fn overlay_build_pool(identity: &str) -> Option<&str> {
+    let project = overlay_build_project(identity)?;
+    let digits = &identity[project.len() + OVERLAY_BUILD_MARKER.len()..];
+    Some(&digits[..OVERLAY_POOL_DIGITS])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_identity_shows_the_pool_and_keeps_invocations_apart() {
+        let id = |project, pool, invocation: &str| {
+            overlay_build_identity(project, pool, &blake3::hash(invocation.as_bytes()))
+        };
+        let first = id("app", Some("dev"), "1");
+        let second = id("app", Some("dev"), "2");
+        assert_ne!(first, second);
+        assert_eq!(overlay_build_pool(&first), overlay_build_pool(&second));
+        // Started from a folder of the same repository.
+        let from_folder = id("app-core", Some("dev"), "3");
+        assert_eq!(overlay_build_pool(&first), overlay_build_pool(&from_folder));
+        assert_eq!(overlay_build_project(&from_folder), Some("app-core"));
+        // Another pool, or no pool: nothing in common.
+        for other in [
+            id("app", Some("release"), "1"),
+            id("app", None, "1"),
+            id("app", None, "2"),
+        ] {
+            assert_eq!(other.rsplit_once("::").unwrap().1.len(), 16, "{other}");
+            assert!(overlay_build_pool(&other).is_some(), "{other}");
+            assert_ne!(overlay_build_pool(&first), overlay_build_pool(&other));
+        }
+        assert_ne!(
+            overlay_build_pool(&id("app", None, "1")),
+            overlay_build_pool(&id("app", None, "2"))
+        );
+        assert_eq!(overlay_build_project(&first), Some("app"));
+        for ordinary in [
+            "app",
+            "::clean-overlay::0123456789abcdef",
+            "app::clean-overlay::0123456789abcde",
+            "app::clean-overlay::0123456789abcdeF",
+            "app::clean-overlay::0123456789abcdef-extra",
+        ] {
+            assert_eq!(overlay_build_project(ordinary), None, "{ordinary}");
+            assert_eq!(overlay_build_pool(ordinary), None, "{ordinary}");
+        }
+    }
 
     fn base() -> PooledTargetDimensions {
         PooledTargetDimensions::new(

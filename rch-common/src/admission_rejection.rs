@@ -49,6 +49,10 @@ impl RejectionClass {
     }
 }
 
+/// How `rchd` opens its explanation when workers for the required OS exist but
+/// none is available. The client tells an outage from a missing OS by it.
+pub const OS_WORKERS_UNAVAILABLE: &str = "every worker that declares";
+
 /// The stable, exhaustive vocabulary of admission-rejection reasons. Ordered for
 /// deterministic aggregation output. Distinguishes missing runtime / toolchain /
 /// Rust target (which the coarse [`IncidentReasonCode::MissingRuntimeToolchainTarget`]
@@ -146,6 +150,57 @@ impl AdmissionRejectionCategory {
                 IncidentReasonCode::ActiveProjectExclusion
             }
         }
+    }
+
+    /// The category of a reason code that `rchd` puts on a worker in its
+    /// selection diagnostics. `None` for an unknown code, and for
+    /// `selection.not_requested` and `worker.pinned_only`: such a worker was
+    /// never a candidate, so it says nothing about the command.
+    #[must_use]
+    pub fn from_selection_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "pressure.critical"
+            | "pressure.disk_floor"
+            | "preflight.low_disk"
+            | "disk_headroom_insufficient" => Self::CriticalPressure,
+            // Other builds hold the slots or the disk; both come back.
+            "slots.insufficient"
+            | "disk_headroom_reserved"
+            | crate::placement::HELD_FOR_OLDER_BUILD => Self::InsufficientSlots,
+            "worker.circuit_open"
+            | "worker.half_open_no_probe_budget"
+            | "worker.status_not_assignable"
+            | "reliability.quarantined"
+            | "admission.rejected"
+            | "health.below_min_success_rate"
+            | "health.below_fallback_min_success_rate" => Self::CircuitOpen,
+            "disk_headroom_awaiting_probe" | "disk_headroom_stale" | "disk_headroom_unknown" => {
+                Self::TelemetryStale
+            }
+            "slots.request_exceeds_capacity"
+            | "preflight.high_load"
+            | "topology.preflight_failed"
+            | "topology.source_incompatible"
+            | "convergence.drifting"
+            | "convergence.stale"
+            | "convergence.in_progress"
+            | "convergence.failed" => Self::HardPreflight,
+            "runtime.unavailable" => Self::MissingRuntime,
+            "toolchain.component_missing"
+            | "toolchain.preflight_failed"
+            | "tool.required_missing" => Self::MissingToolchain,
+            "os.declared_mismatch" => Self::OsArchMismatch,
+            "active_project_exclusion"
+            | "project.lanes_full"
+            | "project.source_fenced"
+            | "project.source_busy_fenced"
+            | "project.preview_excluded" => Self::ActiveProjectExclusion,
+            // The worker's own checkout of the project: no wait clears it.
+            "project.live_checkout_fenced" | "project.live_checkout_refused" => {
+                Self::ProjectExcluded
+            }
+            _ => return None,
+        })
     }
 
     /// Map an existing incident reason code to a category where it is

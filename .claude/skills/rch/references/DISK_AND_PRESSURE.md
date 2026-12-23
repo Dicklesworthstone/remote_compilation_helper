@@ -122,7 +122,7 @@ Known bug on 1.0.58 (`bd-rch-gc-all-workers-hang-wm7ep`, P1): `rch gc` with **no
   `min_free_gb = 10`, under `remote_base`. Between hourly runs, an idle (or
   disk-critical) worker whose build disk is at or below 40 GiB free (the
   largest of `min_free_gb`, the 25 GiB warning floor, and `[selection]
-  min_free_gb` + a cold `cargo test`'s 30 GiB budget) gets the same 72 h
+  min_free_gb` + a large build's 30 GiB budget) gets the same 72 h
   age-only sweep, at most every 5 min, so cleanup starts before admission
   refuses test jobs.
 - **Clean-overlay roots** are reaped at teardown after retrieval.

@@ -764,8 +764,8 @@ async fn clean_overlay_subdirectory_keeps_full_root_and_literal_manifest_semanti
     .unwrap();
     assert_eq!(root_spec.overlay_fingerprint(), spec.overlay_fingerprint());
     assert_ne!(
-        selection_project_for_execution("app", Some(&root_spec), uuid::Uuid::from_u128(1)),
-        selection_project_for_execution("app", Some(&spec), uuid::Uuid::from_u128(1)),
+        selection_project_for_execution("app", Some(&root_spec), uuid::Uuid::from_u128(1), None),
+        selection_project_for_execution("app", Some(&spec), uuid::Uuid::from_u128(1), None),
         "execution identity includes cwd even for identical source bytes"
     );
 }
@@ -1286,13 +1286,13 @@ fn clean_overlay_selection_identity_is_source_bound_and_per_job() {
         dependencies: Vec::new(),
         primary_directory: None,
     };
-    let plain = selection_project_for_execution("fixture-project", None, uuid::Uuid::from_u128(1));
-    assert_eq!(plain, "fixture-project");
+    let identity = |spec: Option<&CleanOverlaySpec>, job: u128, pool: Option<&str>| {
+        selection_project_for_execution("fixture-project", spec, uuid::Uuid::from_u128(job), pool)
+    };
+    assert_eq!(identity(None, 1, None), "fixture-project");
 
-    let first =
-        selection_project_for_execution("fixture-project", Some(&spec), uuid::Uuid::from_u128(2));
-    let second_job =
-        selection_project_for_execution("fixture-project", Some(&spec), uuid::Uuid::from_u128(3));
+    let first = identity(Some(&spec), 2, None);
+    let second_job = identity(Some(&spec), 3, None);
     let different_base = CleanOverlaySpec {
         base_commit: "fedcba9876543210fedcba9876543210fedcba98".to_string(),
         ..spec.clone()
@@ -1308,22 +1308,66 @@ fn clean_overlay_selection_identity_is_source_bound_and_per_job() {
     );
     assert_ne!(
         first,
-        selection_project_for_execution(
-            "fixture-project",
-            Some(&different_base),
-            uuid::Uuid::from_u128(2),
-        ),
+        identity(Some(&different_base), 2, None),
         "the immutable base must bind the selection identity"
     );
     assert_ne!(
         first,
-        selection_project_for_execution(
-            "fixture-project",
-            Some(&different_overlay),
-            uuid::Uuid::from_u128(2),
-        ),
+        identity(Some(&different_overlay), 2, None),
         "the dirty overlay fingerprint must bind the selection identity"
     );
+
+    // bd-ufkoa: the daemon can tell which builds use one source/target pair,
+    // even from different commits. That is what decides the pair's directory.
+    let worker = WorkerId::new("worker");
+    let pair = |command: &str| {
+        remote_cargo_pooled_target_dir_name(&worker, &spec.repository_root, None, command)
+    };
+    let shared_from = |project: &str, spec: &CleanOverlaySpec, job: u128, command: &str| {
+        let pool = clean_overlay_pool(spec, None, command, true).expect("a pooled build");
+        let job = uuid::Uuid::from_u128(job);
+        let identity = selection_project_for_execution(project, Some(spec), job, Some(&pool));
+        rch_common::pooled_target_key::overlay_build_pool(&identity)
+            .expect("an overlay identity")
+            .to_owned()
+    };
+    let shared = |spec: &CleanOverlaySpec, job: u128, command: &str| {
+        shared_from("fixture-project", spec, job, command)
+    };
+    let check = "cargo check -p app";
+    for (command, same) in [
+        ("cargo test -p lib", true),
+        ("cargo clippy --workspace", true),
+        ("cargo check -p app --release", false),
+        ("cargo check -p app --features extra", false),
+    ] {
+        assert_eq!(pair(command) == pair(check), same, "{command}");
+        assert_eq!(
+            shared(&different_base, 5, command) == shared(&spec, 4, check),
+            same,
+            "{command}"
+        );
+    }
+    // Started from a folder of the repository, a build has another project name
+    // but the same pair: the pair belongs to the Git root.
+    let from_folder = CleanOverlaySpec {
+        invocation_directory: PathBuf::from("crates/app"),
+        ..spec.clone()
+    };
+    assert_eq!(
+        shared_from("app", &from_folder, 7, check),
+        shared(&spec, 4, check)
+    );
+    // These get a source and target of their own and must not be held back.
+    assert_eq!(clean_overlay_pool(&spec, None, check, false), None);
+    let windows = "cargo build --target x86_64-pc-windows-msvc";
+    assert_eq!(clean_overlay_pool(&spec, None, windows, true), None);
+    // A build from another set of sibling repositories has another pair.
+    let with_sibling = CleanOverlaySpec {
+        dependencies: vec![(PathBuf::from("/data/projects/sibling"), spec.clone())],
+        ..spec.clone()
+    };
+    assert_ne!(shared(&with_sibling, 6, check), shared(&spec, 4, check));
 }
 
 #[tokio::test]
@@ -9218,6 +9262,50 @@ fn test_exit_code_constants() {
     assert_eq!(EXIT_SIGNAL_BASE, 128);
 }
 
+/// bd-vtwdr: name what stays behind, and nothing that travels or is not read.
+#[test]
+fn unsent_build_settings_are_named_only_when_the_build_would_read_them() {
+    let clippy = Some(CompilationKind::CargoClippy);
+    let named = |command: &str, kind, allowlist: &[&str], set: &[&str]| {
+        let allowlist: Vec<String> = allowlist.iter().map(ToString::to_string).collect();
+        unsent_build_settings(command, kind, &allowlist, |name| set.contains(&name))
+    };
+    let lint = "cargo clippy --workspace";
+    assert_eq!(named(lint, clippy, &[], &["RUSTFLAGS"]), ["RUSTFLAGS"]);
+    assert_eq!(
+        named(lint, clippy, &[], &["CC", "DATABASE_URL", "RUSTFLAGS"]),
+        ["RUSTFLAGS", "CC"]
+    );
+    assert!(named(lint, clippy, &[], &[]).is_empty());
+    assert!(named(lint, clippy, &[" RUSTFLAGS "], &["RUSTFLAGS"]).is_empty());
+    // The command sets or clears it: the worker gets what the caller wrote.
+    for command in [
+        "RUSTFLAGS=-Dwarnings cargo clippy",
+        "env 'RUSTFLAGS=-Dwarnings' cargo clippy",
+        "env -u RUSTFLAGS cargo clippy",
+        "sh -c 'cd app;RUSTFLAGS=-Dwarnings cargo clippy'",
+    ] {
+        let kept = named(command, clippy, &[], &["RUSTFLAGS"]);
+        assert!(kept.is_empty(), "{command}: {kept:?}");
+    }
+    // A longer name is another variable.
+    assert_eq!(
+        named("CC_x86=clang cargo build", clippy, &[], &["CC"]),
+        ["CC"]
+    );
+    for (kind, reads_them) in [
+        (CompilationKind::CargoZigbuild, true),
+        (CompilationKind::Make, true),
+        (CompilationKind::Job, true),
+        (CompilationKind::BunTest, false),
+        (CompilationKind::Tsc, false),
+        (CompilationKind::Gcc, false),
+    ] {
+        let kept = named("build", Some(kind), &[], &["RUSTFLAGS", "CFLAGS"]);
+        assert_eq!(!kept.is_empty(), reads_them, "{kind:?}: {kept:?}");
+    }
+}
+
 #[test]
 fn cargo_profile_forwarding_binds_settings_and_preserves_shell_precedence() {
     let environment = rch_common::types::EnvironmentConfig::default();
@@ -11309,6 +11397,8 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         exchanges: &'static [(&'static str, &'static str)],
         /// Worker and attempt number, or `None` when the retry gives up.
         placed: Option<(&'static str, u32)>,
+        /// Status requests that the daemon drops before it answers one.
+        dropped_status: u32,
     }
     let _guard = test_guard!();
     let live_checkout = || {
@@ -11373,6 +11463,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         others: &[("b", 8, 8)],
         exchanges: &[("b cores=4", "busy"), ("b cores=4 wait", "b")],
         placed: Some(("b", 1)),
+        dropped_status: 0,
     };
     let no_room = || disk_refused("admission", "free space cannot cover the reservations");
     // The caller allows only the worker that refused the build.
@@ -11386,6 +11477,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
         others: &[("unrequested", 0, 8)],
         exchanges: &[],
         placed: None,
+        dropped_status: 0,
     };
     let toolchain =
         rch_common::ToolchainInfo::new("nightly", Some("2026-08-31".into()), "rustc 1.97.0");
@@ -11563,6 +11655,17 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             )
         },
         Case {
+            dropped_status: RETRY_STATUS_TRIES - 1,
+            placed: Some(("b", 2)),
+            ..full_worker("slow daemon", no_room())
+        },
+        Case {
+            dropped_status: RETRY_STATUS_TRIES,
+            exchanges: &[],
+            placed: None,
+            ..full_worker("daemon that never reports its workers", no_room())
+        },
+        Case {
             placed: Some(("b", 2)),
             ..full_worker(
                 "lost upload",
@@ -11666,6 +11769,18 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             }
         });
         let server = async {
+            for _ in 0..case.dropped_status {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                TokioBufReader::new(stream)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                assert_eq!(request, "GET /status\n", "{name}");
+            }
+            if case.dropped_status == RETRY_STATUS_TRIES {
+                return;
+            }
             for (expected, answer) in std::iter::once(&("status", "")).chain(case.exchanges) {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (reader, mut output) = stream.into_split();

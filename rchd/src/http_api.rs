@@ -702,7 +702,9 @@ mod tests {
             tools: Vec::new(),
             remote_base: None,
         };
+        let id = worker_config.id.to_string();
         pool.add_worker(worker_config).await;
+        crate::set_test_build_disk(&pool, &id, 100.0).await;
 
         let state = crate::test_daemon_context(pool);
         let router = create_router(state);
@@ -751,6 +753,8 @@ mod tests {
                 remote_base: None,
             };
             pool.add_worker(worker_config).await;
+            // Enough for the twelve slots of the largest one.
+            crate::set_test_build_disk(&pool, &format!("worker-{i}"), 180.0).await;
         }
 
         let state = crate::test_daemon_context(pool);
@@ -910,6 +914,7 @@ mod tests {
             remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
+        crate::set_test_build_disk(&pool, "degraded-worker", 100.0).await;
 
         // Set worker status to Degraded
         if let Some(worker) = pool.get(&worker_config.id).await {
@@ -959,6 +964,7 @@ mod tests {
             remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
+        crate::set_test_build_disk(&pool, "unreachable-worker", 100.0).await;
 
         // Set worker status to Unreachable
         if let Some(worker) = pool.get(&worker_config.id).await {
@@ -1023,6 +1029,9 @@ mod tests {
             remote_base: None,
         };
         pool.add_worker(unreachable_config.clone()).await;
+        for id in ["healthy-worker", "unreachable-worker"] {
+            crate::set_test_build_disk(&pool, id, 100.0).await;
+        }
 
         // Set second worker as unreachable
         if let Some(worker) = pool.get(&unreachable_config.id).await {
@@ -1073,6 +1082,7 @@ mod tests {
             remote_base: None,
         };
         pool.add_worker(worker_config.clone()).await;
+        crate::set_test_build_disk(&pool, "busy-worker", 100.0).await;
 
         // Reserve all slots
         if let Some(worker) = pool.get(&worker_config.id).await {

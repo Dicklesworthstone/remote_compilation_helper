@@ -99,6 +99,8 @@ total_timeout_ms = 30000
 [environment]
 allowlist = []              # env RCH_ENV_ALLOWLIST (comma/space separated). CARGO_TARGET_DIR, TMPDIR/TMP/TEMP,
                             # GOCACHE/GOMODCACHE/GOPATH are ALWAYS rewritten to worker-scoped paths regardless
+                            # Exported RUSTFLAGS, CC, CFLAGS, ... stay here unless named; rch exec then says
+                            # "set here but not sent to the worker"
 
 [execution]
 allowlist = ["cargo","rustc","nextest","gcc","g++","clang","clang++","cc","c++","make","cmake","ninja","meson","bun","nix","go","tsc"]

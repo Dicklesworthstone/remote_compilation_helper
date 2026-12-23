@@ -274,6 +274,31 @@ pub(crate) fn test_client_lease_directory() -> std::path::PathBuf {
         .to_owned()
 }
 
+/// Report build disk for a worker, as a probe of it does. A worker without
+/// such a report gets no build.
+#[cfg(test)]
+pub(crate) async fn set_test_build_disk(
+    pool: &workers::WorkerPool,
+    worker_id: &str,
+    free_gib: f64,
+) {
+    let worker = pool
+        .get(&rch_common::WorkerId::new(worker_id))
+        .await
+        .unwrap();
+    let mut capabilities = worker.capabilities().await;
+    capabilities.build_disk_free_gb = Some(free_gib);
+    capabilities.build_disk_total_gb = Some(200.0);
+    // A `remote_base` override is a second required build root. Since
+    // 3de1c974 pressure is Critical until a probe measures it, so a healthy
+    // probe of such a worker reports both filesystems.
+    if let Some(staging) = capabilities.staging_disk.as_mut() {
+        staging.free_gb = Some(free_gib);
+        staging.total_gb = Some(200.0);
+    }
+    worker.set_capabilities(capabilities).await;
+}
+
 /// A minimal `DaemonContext` for unit tests in other modules (the tailnet API
 /// router tests in `http_api`). Mirrors `api::tests::make_test_context`.
 #[cfg(test)]
@@ -1837,6 +1862,22 @@ async fn async_main() -> Result<()> {
         ssh_pool.clone(),
         repo_convergence.clone(),
     ));
+    // Older caches may be gone: the worker sweep removes them after this time.
+    let cache_retention_hours = match rch_config
+        .remediation
+        .pooled_target
+        .reaper_pooled_idle_hours
+    {
+        0 => rch_common::remediation_config::DEFAULT_POOLED_REAPER_POOLED_IDLE_HOURS,
+        hours => hours,
+    };
+    worker_selector
+        .restore_cache_affinity(
+            &worker_pool,
+            &history.all(),
+            std::time::Duration::from_secs(u64::from(cache_retention_hours) * 3600),
+        )
+        .await;
 
     let cancellation_orchestrator = Arc::new(cancellation::CancellationOrchestrator::new(
         cancellation::CancellationConfig::default(),

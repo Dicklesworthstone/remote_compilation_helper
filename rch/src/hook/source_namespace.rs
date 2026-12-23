@@ -2,8 +2,9 @@
 //!
 //! Initialize the namespace under the existing registry metadata mutex BEFORE
 //! persisting a job intent or acquiring a source/pair guard. That transaction
-//! checks unfinished lexical and physical owners but never writes a source
-//! claim. Existing source claims, including legacy broad ones, remain immutable.
+//! waits for the unfinished lexical and physical owners of what it creates, but
+//! never writes a source claim. Existing source claims, including legacy broad
+//! ones, remain immutable.
 
 use super::super::ssh::{
     RemoteSourceAuthorityLock, acquire_remote_source_authority_lock,
@@ -732,7 +733,9 @@ mod tests {
         };
         for overlap in [
             "RCH: durable source ownership: unfinished overlapping physical source owner\n",
-            "RCH: durable source ownership: unfinished overlapping source owner\n",
+            "RCH_SOURCE_TOPOLOGY_MISSING path=/dp\n\
+             RCH_SOURCE_OVERLAP_OWNER identity=a1 held_since=20261210T000000Z root=/dp\n\
+             RCH: durable source ownership: unfinished overlapping source owner\n",
         ] {
             let error = namespace_refusal(&worker, &test_policy(), Some(75), overlap.as_bytes());
             assert!(crate::transfer::source_authority_busy(&error), "{error:#}");

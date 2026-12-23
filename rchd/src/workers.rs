@@ -2087,6 +2087,16 @@ impl WorkerState {
             })
     }
 
+    /// Slots of this worker's total that other dispatchers' builds hold. This
+    /// daemon cannot free them by keeping its own newer builds away.
+    pub(crate) async fn slots_held_elsewhere(&self) -> u32 {
+        let total = self.effective_total_slots().await;
+        let config = self.config.read().await;
+        let pressure = self.pressure_assessment.read().await;
+        let disk = self.disk_capacity_observation.read().await;
+        total.saturating_sub(self.reservable_slots(&config, &pressure, disk.as_ref()))
+    }
+
     /// Hold this worker at zero slots until its first disk capacity sample,
     /// or until `hold` elapses, whichever comes first.
     pub(crate) fn hold_until_capacity_measured(&self, hold: std::time::Duration) {
@@ -2134,6 +2144,54 @@ impl WorkerState {
             && !self.transport_is_down().await
     }
 
+    /// Whether this worker missed its last health probe but too few in a row
+    /// to be declared down. It gets no build until it answers again, and most
+    /// likely it answers the next probe (bd-jpfso).
+    pub(crate) async fn missed_probe_before_outage(&self) -> bool {
+        if self.connection_is_ready()
+            || !matches!(
+                self.status().await,
+                WorkerStatus::Healthy | WorkerStatus::Degraded
+            )
+            || self.circuit_state().await == Some(CircuitState::Open)
+        {
+            return false;
+        }
+        let transport = self.transport();
+        let state = transport.state.lock().await;
+        state.failures > 0 && !state.down
+    }
+
+    /// Whether this worker is out of service, but answered a health probe
+    /// within `grace` (bd-6h6nr). Its connection, its circuit or both may have
+    /// taken it out: a health command that times out opens the circuit of a
+    /// worker that still connects. A half-open circuit counts, because it
+    /// takes one build at a time. A quarantine or an operator's decision does
+    /// not end by itself.
+    pub(crate) async fn out_of_service_briefly(&self, grace: Duration) -> bool {
+        let lifecycle = self.lifecycle().await;
+        let in_service = matches!(
+            lifecycle.eligibility,
+            EligibilityState::Healthy | EligibilityState::Degraded
+        ) && self.connection_is_ready()
+            && self.circuit_state().await == Some(CircuitState::Closed);
+        if in_service
+            || lifecycle.admin != AdminIntent::Active
+            || matches!(
+                lifecycle.eligibility,
+                EligibilityState::TemporaryBypass | EligibilityState::RecoveredPendingCanary
+            )
+        {
+            return false;
+        }
+        self.probe_times()
+            .last_success_unix_ms
+            .and_then(|answered| {
+                u64::try_from(chrono::Utc::now().timestamp_millis() - answered).ok()
+            })
+            .is_some_and(|age| Duration::from_millis(age) <= grace)
+    }
+
     /// Available slots after disk derating, existing reservations, and the
     /// slots other dispatchers' builds hold on the worker.
     pub async fn available_slots(&self) -> u32 {
@@ -2144,19 +2202,19 @@ impl WorkerState {
             .saturating_sub(self.used_slots.load(Ordering::Relaxed))
     }
 
-    /// Free GiB below which this worker refuses an unmeasured `cargo test`,
-    /// using the same reserve floor as slot derating and admission.
-    pub(crate) fn cold_test_admission_free_gib(&self) -> u64 {
-        self.disk_slot_policy.cold_test_admission_free_gib()
+    /// Free GiB below which this worker refuses a large build, using the same
+    /// reserve floor as slot derating and admission.
+    pub(crate) fn large_build_free_gib(&self) -> u64 {
+        self.disk_slot_policy.large_build_free_gib()
     }
 
-    /// Free GiB at which this worker admits one more unmeasured `cargo test`
-    /// beside the builds in its ledger. `None` without a current probe.
-    pub(crate) async fn cold_test_room_gib(&self) -> Option<u64> {
+    /// Free GiB at which this worker admits one more large build beside those
+    /// in its ledger. `None` without a current probe.
+    pub(crate) async fn large_build_room_gib(&self) -> Option<u64> {
         let sample = self.disk_capacity_observation().await?;
         let id = self.config.read().await.id.clone();
         sample.current_free_gib(id.as_str())?;
-        Some(self.disk_slot_policy.cold_test_room_gib(&sample))
+        Some(self.disk_slot_policy.large_build_room_gib(&sample))
     }
 
     /// Continuous disk-headroom credit using the same floor as slot admission.

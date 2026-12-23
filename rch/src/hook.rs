@@ -295,11 +295,13 @@ impl CleanOverlaySpec {
 /// mutable remote root. A clean-overlay job instead owns a fresh remote root,
 /// so its daemon identity includes the verified source inputs and a job nonce.
 /// This permits two isolated snapshots of the same project to consume separate
-/// worker slots without making default-mode syncs concurrent.
+/// worker slots without making default-mode syncs concurrent. Builds of one
+/// target `pool` still take turns on a worker, so the identity shows the pool.
 fn selection_project_for_execution(
     project: &str,
     clean_overlay: Option<&CleanOverlaySpec>,
     job_nonce: uuid::Uuid,
+    pool: Option<&str>,
 ) -> String {
     let Some(spec) = clean_overlay else {
         return project.to_string();
@@ -322,8 +324,33 @@ fn selection_project_for_execution(
     }
     hasher.update(b"\0");
     hasher.update(job_nonce.as_bytes());
-    let suffix = hasher.finalize().to_hex();
-    format!("{project}::clean-overlay::{}", &suffix[..16])
+    rch_common::pooled_target_key::overlay_build_identity(project, pool, &hasher.finalize())
+}
+
+/// Name the source and target pair that a clean-overlay build has to itself on
+/// a worker. The pair's directory (`source_pair_pool` in
+/// `transfer_orchestration`) also depends on the worker, which two builds on
+/// one worker have in common. `None` where every build gets a source and a
+/// target of its own: with `reuse` switched off, and on Windows workers.
+fn clean_overlay_pool(
+    spec: &CleanOverlaySpec,
+    toolchain: Option<&ToolchainInfo>,
+    command: &str,
+    reuse: bool,
+) -> Option<String> {
+    let windows =
+        rch_common::admit_preflight::required_os_for_command(command).as_deref() == Some("windows");
+    if !reuse || windows {
+        return None;
+    }
+    let mut pool = cargo_target_dir::pooled_target_key(&spec.repository_root, toolchain, command)
+        .as_str()
+        .to_owned();
+    for (root, _) in &spec.dependencies {
+        pool.push('/');
+        pool.push_str(&root.file_name().unwrap_or_default().to_string_lossy());
+    }
+    Some(pool)
 }
 
 /// Return a per-job selection identity for a `--source-content-receipt`
@@ -339,8 +366,7 @@ fn selection_project_for_source_content_fmt_check(project: &str, job_nonce: uuid
     hasher.update(project.as_bytes());
     hasher.update(b"\0");
     hasher.update(job_nonce.as_bytes());
-    let suffix = hasher.finalize().to_hex();
-    format!("{project}::clean-overlay::{}", &suffix[..16])
+    rch_common::pooled_target_key::overlay_build_identity(project, None, &hasher.finalize())
 }
 
 static HOOK_MODE_PANIC_FAIL_OPEN: AtomicBool = AtomicBool::new(false);
@@ -1641,6 +1667,66 @@ fn bind_cargo_profile_command(
     format!("{prefix} {command}")
 }
 
+/// Settings that change what a build produces or whether it passes, are set in
+/// this environment, and stay here (bd-vtwdr). The worker sees only what the
+/// command line sets, the Cargo profile settings and `[environment] allowlist`.
+/// `RUSTFLAGS=-Dwarnings cargo clippy` in a script reaches the cargo shim with
+/// the variable in its environment, so the lint used to pass without a word.
+///
+/// They are named, not sent: a value can name a path or a CPU of this host.
+fn unsent_build_settings(
+    command: &str,
+    kind: Option<CompilationKind>,
+    allowlist: &[String],
+    is_set: impl Fn(&str) -> bool,
+) -> Vec<&'static str> {
+    const RUST: [&str; 7] = [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "RUSTDOCFLAGS",
+        "CARGO_ENCODED_RUSTDOCFLAGS",
+        "RUSTC_BOOTSTRAP",
+    ];
+    const NATIVE: [&str; 6] = ["CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"];
+
+    // Build scripts compile C, and a Makefile or a job can run Cargo, so these
+    // read both sets. The other tools read neither, or check them on their own.
+    let reads_them = matches!(
+        required_runtime_for_kind(kind),
+        RequiredRuntime::Rust | RequiredRuntime::Zig
+    ) || matches!(
+        kind,
+        Some(
+            CompilationKind::Job
+                | CompilationKind::Make
+                | CompilationKind::CmakeBuild
+                | CompilationKind::Ninja
+                | CompilationKind::Meson
+        )
+    );
+    if !reads_them {
+        return Vec::new();
+    }
+    // A command that sets or clears the variable itself needs no hint.
+    let named_in_command = |name: &str| {
+        command
+            .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '('))
+            .filter_map(|word| word.strip_prefix(name))
+            .any(|rest| rest.is_empty() || rest.starts_with('='))
+    };
+    RUST.iter()
+        .chain(&NATIVE)
+        .copied()
+        .filter(|name| {
+            is_set(name)
+                && !allowlist.iter().any(|allowed| allowed.trim() == *name)
+                && !named_in_command(name)
+        })
+        .collect()
+}
+
 /// `CARGO_PROFILE_RELEASE_CODEGEN_UNITS` -> ("release", "codegen-units").
 fn cargo_profile_env_setting(key: &str) -> Option<(String, String)> {
     let rest = key.strip_prefix("CARGO_PROFILE_")?;
@@ -2220,6 +2306,9 @@ enum RetryWorkerSelection {
     Exhausted,
 }
 
+/// How often a retry asks the daemon for its workers. Each try waits up to 10 s.
+const RETRY_STATUS_TRIES: u32 = 3;
+
 /// Fetch daemon status, rank the remaining workers by capacity, and re-query the
 /// daemon pinned to each untried worker, biggest first, until one is admitted.
 /// Keep a confirmed capacity refusal separate from incompatible layouts so a
@@ -2290,14 +2379,24 @@ async fn try_retry_on_bigger_worker(
         .await
     };
 
-    let status = match crate::status_display::query_daemon_full_status_at_socket(socket_path).await
-    {
-        Ok(status) => status,
-        Err(e) => {
-            reporter.verbose(&format!(
-                "[RCH] retry: could not fetch worker status ({e}); no bigger worker to try"
-            ));
-            return Ok(RetryWorkerSelection::Exhausted);
+    // A daemon that is slow to answer says nothing about the workers. Ask again
+    // before giving up a build that another worker could run.
+    let mut status_try = 1;
+    let status = loop {
+        match crate::status_display::query_daemon_full_status_at_socket(socket_path).await {
+            Ok(status) => break status,
+            Err(error) if status_try < RETRY_STATUS_TRIES => {
+                warn!(
+                    "Retry could not read the worker status (try {status_try} of {RETRY_STATUS_TRIES}): {error:#}"
+                );
+                status_try += 1;
+            }
+            Err(error) => {
+                reporter.summary(&format!(
+                    "[RCH] retry: the daemon did not report its workers ({error:#}); not trying another one"
+                ));
+                return Ok(RetryWorkerSelection::Exhausted);
+            }
         }
     };
     let snapshots = build_capacity_snapshots(&status);
@@ -6068,11 +6167,6 @@ pub async fn run_exec(
             exit_invalid_job_results(&command, exec_start.elapsed().as_millis() as u64, &error);
         }
     }
-    let selection_project = if clean_overlay_spec.is_none() && clean_overlay_fmt_check {
-        selection_project_for_source_content_fmt_check(&project, uuid::Uuid::new_v4())
-    } else {
-        selection_project_for_execution(&project, clean_overlay_spec.as_ref(), uuid::Uuid::new_v4())
-    };
     // Issue #63: `--job` bypasses classification (kind = Job), so the request
     // used to carry NO toolchain even for a delegated `cargo clippy` — and the
     // daemon's clippy component gate then fail-closed EVERY worker as
@@ -6112,9 +6206,43 @@ pub async fn run_exec(
         std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))),
     );
+    let selection_project = if clean_overlay_spec.is_none() && clean_overlay_fmt_check {
+        selection_project_for_source_content_fmt_check(&project, uuid::Uuid::new_v4())
+    } else {
+        let reuse = forwarded_cargo_target_dir.is_some()
+            && config.remediation.pooled_target.pooling_enabled
+            && !cargo_target_dir::target_reuse_disabled();
+        let pool = clean_overlay_spec
+            .as_ref()
+            .and_then(|spec| clean_overlay_pool(spec, toolchain.as_ref(), &remote_command, reuse));
+        selection_project_for_execution(
+            &project,
+            clean_overlay_spec.as_ref(),
+            uuid::Uuid::new_v4(),
+            pool.as_deref(),
+        )
+    };
+    let mut unsent_settings = if sync_only {
+        Vec::new()
+    } else {
+        unsent_build_settings(
+            &remote_command,
+            classification.kind,
+            &config.environment.allowlist,
+            |name| std::env::var_os(name).is_some(),
+        )
+    };
 
     let command_priority = command_priority_from_env(&reporter);
     let wait_for_worker = queue_when_busy_enabled();
+    let remote_only = remote_failure_local_policy(
+        strict_remote_for_exhausted_admission(require_remote, job),
+        config.compilation.allow_local_fallback,
+    ) != RemoteFailureLocalPolicy::RunLocal;
+    let worker_wait = daemon_ipc::WorkerWait {
+        wait: wait_for_worker,
+        remote_only,
+    };
     // A CLI pin is a singleton admission constraint, never the environment /
     // project preference union. Every retry keeps this same allowed set.
     let preferred_workers =
@@ -6160,7 +6288,7 @@ pub async fn run_exec(
         classification_us,
         Some(std::process::id()),
         Some(&wrapper_id),
-        wait_for_worker,
+        worker_wait,
         &preferred_workers,
         classification.kind == Some(CompilationKind::Job),
         &required_tools,
@@ -6236,7 +6364,7 @@ pub async fn run_exec(
                     classification_us,
                     Some(std::process::id()),
                     Some(&wrapper_id),
-                    wait_for_worker,
+                    worker_wait,
                     &preferred_workers,
                     classification.kind == Some(CompilationKind::Job),
                     &required_tools,
@@ -6387,7 +6515,7 @@ pub async fn run_exec(
             None,
             Some(std::process::id()),
             Some(&wrapper_id),
-            wait_for_worker,
+            worker_wait,
             &preferred_workers,
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
@@ -6641,6 +6769,24 @@ pub async fn run_exec(
         );
 
         tried_workers.push(worker.id.clone());
+        // Only now is it certain that a worker, not this host, runs the build.
+        // A retry on another worker does not repeat it.
+        if !unsent_settings.is_empty() {
+            let names = std::mem::take(&mut unsent_settings);
+            // The variable replaces the configured list, so name that too.
+            let sent: Vec<&str> = config
+                .environment
+                .allowlist
+                .iter()
+                .map(String::as_str)
+                .chain(names.iter().copied())
+                .collect();
+            reporter.summary_critical(&format!(
+                "[RCH] set here but not sent to the worker: {}. If the result depends on it, add it to [environment] allowlist or set RCH_ENV_ALLOWLIST={}",
+                names.join(", "),
+                sent.join(","),
+            ));
+        }
 
         // Execute remote compilation pipeline (topology_policy was built earlier
         // from the loaded config so diagnostics reference configured roots).
@@ -6946,7 +7092,7 @@ pub async fn run_exec(
                 &preferred_workers
             };
             let released_build = release_acknowledged.then_some(remote_build_id);
-            let ask = async |workers: &[WorkerId], wait_for_worker: bool| {
+            let ask = async |workers: &[WorkerId], wait: bool| {
                 dispatch_retry_selection(&durable_lease, released_build, async || {
                     daemon_ipc::query_daemon_with_mode(
                         &config.general.socket_path,
@@ -6960,7 +7106,7 @@ pub async fn run_exec(
                         None, // the first selection reported the classification time
                         Some(std::process::id()),
                         Some(&wrapper_id),
-                        wait_for_worker,
+                        daemon_ipc::WorkerWait { wait, remote_only },
                         workers,
                         classification.kind == Some(CompilationKind::Job),
                         &required_tools,
@@ -7072,9 +7218,13 @@ pub async fn run_exec(
                     // workload after inspecting its diagnostics. Release and
                     // durable acknowledgment precede every stdout byte.
                     if result.exit_code == 0
-                        && let Err(error) =
-                            record_build(&config.general.socket_path, &worker.id, &project, false)
-                                .await
+                        && let Err(error) = record_build(
+                            &config.general.socket_path,
+                            &worker.id,
+                            &selection_project,
+                            false,
+                        )
+                        .await
                     {
                         warn!("Failed to record build: {}", error);
                     }
@@ -7114,9 +7264,15 @@ pub async fn run_exec(
                         .kind
                         .map(|kind| kind.is_test_command())
                         .unwrap_or(false);
-                    if let Err(e) =
-                        record_build(&config.general.socket_path, &worker.id, &project, is_test)
-                            .await
+                    // Under the name the worker was selected with: an overlay
+                    // build warms its own target, not the project's.
+                    if let Err(e) = record_build(
+                        &config.general.socket_path,
+                        &worker.id,
+                        &selection_project,
+                        is_test,
+                    )
+                    .await
                     {
                         warn!("Failed to record build: {}", e);
                     }

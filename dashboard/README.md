@@ -488,6 +488,18 @@ on the reporting dev machine. Worker diagnosis names that machine in `from`.
 The queued row identifies the waiter, which has its own journal even when
 its command matches an active build. Older snapshots can lack these IDs.
 
+**Queued builds.** Open the reporting dev machine and look under **Blocked
+by** to see why each worker was unavailable during that request's latest
+selection round. For example, `disk_headroom_reserved` means disk space is
+reserved for other builds, even if the worker has free slots. Select a
+worker name to inspect its current snapshot.
+
+In `full` and dev machine `diagnose`, each `queued_builds[].blocked_by` group
+has a `cause` and a list of `workers`. A missing field means no cause was
+reported. The collector keeps up to 40 queued rows per dispatcher. Check
+`queued_omitted` on the dev machine row and run `rch queue --json` on that
+machine for the live queue.
+
 An active row can include a conditional `recovery_hint` when the hook has
 stopped, heartbeat and progress are stale, and both slot counts agree on
 a positive reservation. Check the journal for pending delivery before

@@ -216,6 +216,24 @@ export function jobInspection(row) {
   return id ? `rch jobs show ${id}` : null;
 }
 
+// SelectionBlocker groups belong to one queue row. Preserve the daemon's
+// order and exact worker IDs, including workers missing from a later poll.
+// Only copy complete groups and the two public fields into the snapshot.
+function queueLabel(value) {
+  return typeof value === "string" && value.trim() !== "" && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+}
+
+export function queueBlockers(value) {
+  if (!Array.isArray(value)) return [];
+  const groups = [];
+  for (const group of value) {
+    const workers = group?.workers;
+    if (!queueLabel(group?.cause) || !Array.isArray(workers) || !workers.length || !workers.every(queueLabel)) continue;
+    groups.push({ cause: group.cause, workers: [...workers] });
+  }
+  return groups;
+}
+
 // Follow rch queue's stale_slot_warning. A snapshot can suggest checking
 // delivery, but only the local journal can establish that it is pending.
 export function jobRecoveryHint(b) {
