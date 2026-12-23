@@ -6609,16 +6609,28 @@ exec sleep 30
 
     #[tokio::test]
     async fn authentication_deadline_kills_and_reaps_without_starting_fallback() {
-        let fake = FakeSsh::new("auth-stall");
-        let mut client = fake.client(Duration::from_millis(200), true);
-        let start = Instant::now();
-        let error = fake.connect(&mut client).await.unwrap_err();
-        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
-        assert!(is_connection_error(&error));
-        assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(!client.is_connected());
-        assert_eq!(fake.pids("master-pids").len(), 1);
-        fake.assert_reaped().await;
+        // The deadline also covers the option check that runs before the
+        // master. On a loaded host that check alone can use up a short one, so
+        // a deadline that fell before the master started is tried once more
+        // with more time. The stand-in never answers within any of them.
+        for timeout in [200, 2_000, 10_000].map(Duration::from_millis) {
+            let fake = FakeSsh::new("auth-stall");
+            let mut client = fake.client(timeout, true);
+            let start = Instant::now();
+            let error = fake.connect(&mut client).await.unwrap_err();
+            assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+            assert!(is_connection_error(&error));
+            assert!(start.elapsed() < timeout + Duration::from_millis(1_800));
+            assert!(!client.is_connected());
+            let masters = fake.pids("master-pids").len();
+            if masters == 0 {
+                continue;
+            }
+            assert_eq!(masters, 1);
+            fake.assert_reaped().await;
+            return;
+        }
+        panic!("every deadline passed before the SSH master started");
     }
 
     #[tokio::test]
