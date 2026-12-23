@@ -2311,13 +2311,20 @@ mod tests {
             }
         }
         for initially_closed in [false, true] {
-            let (parent, client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (parent, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
             let closed = Arc::new(AtomicBool::new(false));
             let observed = closed.clone();
             let (started, started_rx) = tokio::sync::oneshot::channel();
             let mut parent = Some(parent);
             if initially_closed {
                 drop(parent.take());
+                // A child that a parallel test forked before this drop keeps a
+                // copy of the parent end until it execs. Only EOF proves that
+                // the pipe is closed (bd-hlz1y).
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert_eq!(std::io::Read::read(&mut client, &mut [0]).unwrap(), 0);
             }
             let run = tokio::spawn(async move {
                 run_automatic_recovery(
