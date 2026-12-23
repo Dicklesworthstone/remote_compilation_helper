@@ -7,7 +7,7 @@ use crate::config::load_config;
 use crate::error::{ArtifactRetrievalWarning, DaemonError, TransferError};
 use crate::state::primitives::atomic_write_private;
 use crate::status_types::format_bytes;
-use crate::toolchain::{detect_toolchain, parse_channel_string};
+use crate::toolchain::{detect_clean_checkout_toolchain, detect_toolchain, parse_channel_string};
 use crate::transfer::{
     SyncResult, TransferPipeline, WorkerPlatform, clean_overlay_include_patterns,
     compute_project_hash_with_dependency_roots_and_policy, configure_clean_git_command,
@@ -1230,9 +1230,11 @@ fn rustup_toolchain_from_command_tokens(
 
 /// Keep execution and admission previews on the same Rustup identity. An
 /// explicit command pin outranks the selected source tree, which in turn
-/// outranks the ambient worktree. An opaque command is not evidence that the
-/// ambient toolchain will run, and non-Rust jobs need no Rust preflight.
-/// A floating channel also carries the release installed here (bd-g4ho1).
+/// outranks the ambient worktree. If the selected tree has no toolchain file,
+/// the caller's Rustup decides as for a clean checkout: worker defaults differ,
+/// so they never stand in for the caller's (bd-bc6l0). An opaque command is
+/// not evidence that the ambient toolchain will run, and non-Rust jobs need no
+/// Rust preflight. A floating channel also carries the release installed here (bd-g4ho1).
 pub(crate) async fn resolve_command_toolchain(
     command: &str,
     required_runtime: RequiredRuntime,
@@ -1245,7 +1247,13 @@ pub(crate) async fn resolve_command_toolchain(
     let toolchain = match rch_common::rustup_toolchain_from_command(command) {
         Ok(Some(name)) => parse_channel_string(&name).ok(),
         Ok(None) => match clean_overlay {
-            Some(spec) => detect_clean_overlay_toolchain(&spec.repository_root, spec).await?,
+            Some(spec) => {
+                let selected = detect_clean_overlay_toolchain(&spec.repository_root, spec).await?;
+                selected.or_else(|| {
+                    detect_clean_checkout_toolchain(&spec.invocation_root(), &spec.repository_root)
+                        .ok()
+                })
+            }
             None => project_root.and_then(|root| detect_toolchain(root).ok()),
         },
         Err(_) => None,
@@ -5654,9 +5662,9 @@ async fn detect_clean_overlay_toolchain(
         }
     }
 
-    // No committed override means the remote worker's default toolchain is the
-    // honest analogue. Consulting the ambient worktree here could let an
-    // unselected dirty rust-toolchain file influence the supposedly clean run.
+    // The selected source names no toolchain. The caller then asks Rustup for a
+    // clean checkout; a rust-toolchain file that only lies in the worktree must
+    // not influence the clean run.
     Ok(None)
 }
 
@@ -6272,6 +6280,7 @@ pub async fn run_exec(
     let mut source_mode = daemon_ipc::SourceMode {
         isolated: materialized_source || topology_policy.is_off_root(),
         cold_budget_only: materialized_source,
+        no_toolchain_file: false,
     };
     let source_topology = rch_common::SourceTopology::for_worker_namespace(
         &topology_policy,
@@ -6444,6 +6453,13 @@ pub async fn run_exec(
         clean_overlay_spec.as_ref(),
     )
     .await?;
+    // A toolchain file in the selected source always gives a name or an error.
+    source_mode.no_toolchain_file = toolchain.is_none()
+        && clean_overlay_spec.is_some()
+        && matches!(
+            rch_common::rustup_toolchain_from_command(&command),
+            Ok(None)
+        );
     let forwarded_cargo_target_dir = resolve_forwarded_cargo_target_dir(
         classification.kind,
         project_root.as_deref().unwrap_or_else(|| Path::new(".")),

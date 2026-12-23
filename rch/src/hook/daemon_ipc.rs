@@ -401,11 +401,22 @@ where
     }
 }
 
-/// The one selection error that this client produces itself, before it opens a
-/// socket. Compare the whole text: a daemon's answer never equals it.
-pub(super) const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
+/// The selection errors that this client produces itself, before it opens a
+/// socket. Compare the whole text: a daemon's answer never equals one of them.
+const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: Rust toolchain selection is missing, invalid or did not \
      resolve in time; no worker was requested. Inspect the caller's Rustup selection and \
      project pin (`rustup show`) before retrying; a worker default is not a substitute.";
+/// `rustup show` in the project can look healthy here, because it also reads a
+/// toolchain file that is not committed.
+const COMMIT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolved: the selected commit has no rust-toolchain file, and this \
+     host's Rustup named no toolchain for a clean checkout of it in time; no worker was \
+     requested. Commit a rust-toolchain.toml, set a Rustup default, or name the toolchain in \
+     the command (`cargo +<toolchain> ...`); a worker default is not a substitute.";
+
+/// Whether this client refused by itself, without asking a daemon.
+pub(super) fn is_client_toolchain_refusal(reason: &str) -> bool {
+    reason == CLIENT_TOOLCHAIN_UNRESOLVED || reason == COMMIT_TOOLCHAIN_UNRESOLVED
+}
 
 /// An optional field must not turn a failed client-side Rustup resolution into
 /// permission to use the worker's default compiler. Apply the same preflight to
@@ -416,6 +427,7 @@ pub(super) const CLIENT_TOOLCHAIN_UNRESOLVED: &str = "client_toolchain_unresolve
 fn unresolved_toolchain_refusal(
     toolchain: Option<&ToolchainInfo>,
     required_runtime: RequiredRuntime,
+    no_toolchain_file: bool,
 ) -> Option<SelectionResponse> {
     if !required_runtime.needs_rust_toolchain() {
         return None;
@@ -423,9 +435,14 @@ fn unresolved_toolchain_refusal(
     if toolchain.is_some_and(ToolchainInfo::is_valid_rustup_argument) {
         return None;
     }
+    let reason = if no_toolchain_file {
+        COMMIT_TOOLCHAIN_UNRESOLVED
+    } else {
+        CLIENT_TOOLCHAIN_UNRESOLVED
+    };
     Some(SelectionResponse {
         worker: None,
-        reason: SelectionReason::SelectionError(CLIENT_TOOLCHAIN_UNRESOLVED.to_owned()),
+        reason: SelectionReason::SelectionError(reason.to_owned()),
         build_id: None,
         diagnostics: None,
     })
@@ -527,6 +544,9 @@ pub(crate) struct SourceMode {
     /// worker's disk supervisor starts (`require_guarded_warm_source_mode`),
     /// or it has already refused one and spent its cold retry.
     pub(crate) cold_budget_only: bool,
+    /// The selected commit has no toolchain file, and the caller's Rustup named
+    /// no toolchain for it either. Only the refusal's text depends on this.
+    pub(crate) no_toolchain_file: bool,
 }
 
 impl From<bool> for SourceMode {
@@ -534,6 +554,7 @@ impl From<bool> for SourceMode {
         Self {
             isolated,
             cold_budget_only: false,
+            no_toolchain_file: false,
         }
     }
 }
@@ -817,7 +838,9 @@ async fn query_daemon_with_mode_excluding(
     } else if isolated_source {
         anyhow::bail!("isolated source selection requires an explicit staging topology");
     }
-    if let Some(refusal) = unresolved_toolchain_refusal(toolchain, required_runtime) {
+    if let Some(refusal) =
+        unresolved_toolchain_refusal(toolchain, required_runtime, source_mode.no_toolchain_file)
+    {
         return Ok(refusal);
     }
     // Mock support: RCH_MOCK_CIRCUIT_OPEN simulates all circuits open
@@ -2040,8 +2063,8 @@ mod bounded_ipc_tests {
                     },
                     None,
                     SourceMode {
-                        isolated: false,
                         cold_budget_only: true,
+                        ..false.into()
                     },
                 )
                 .await
@@ -2179,16 +2202,17 @@ mod bounded_ipc_tests {
             RequiredRuntime::Nix,
             RequiredRuntime::Go,
         ] {
-            assert!(unresolved_toolchain_refusal(None, runtime).is_none());
+            assert!(unresolved_toolchain_refusal(None, runtime, false).is_none());
         }
         for name in ["stable", "nightly-2026-08-31", "custom-with-checks"] {
             let info = ToolchainInfo::new(name, None, "diagnostic compiler version");
-            assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust).is_none());
-            assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Zig).is_none());
+            for runtime in [RequiredRuntime::Rust, RequiredRuntime::Zig] {
+                assert!(unresolved_toolchain_refusal(Some(&info), runtime, false).is_none());
+            }
             assert_eq!(info.rustup_toolchain(), name);
         }
         let info = ToolchainInfo::new("nightly", Some("2026-08-31\n".into()), "");
-        assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust).is_some());
+        assert!(unresolved_toolchain_refusal(Some(&info), RequiredRuntime::Rust, false).is_some());
     }
 
     #[tokio::test]
@@ -2796,8 +2820,8 @@ mod bounded_ipc_tests {
             ] {
                 // The last one is a clean overlay or a content receipt.
                 let materialized = SourceMode {
-                    isolated: true,
                     cold_budget_only: true,
+                    ..true.into()
                 };
                 for source_mode in [false.into(), true.into(), materialized] {
                     let response = query_daemon_with_mode(
