@@ -501,6 +501,10 @@ pub(crate) struct WorkerWait {
     /// queues it behind its own project's builds (bd-70vsm). Daemons that do
     /// not know the key ignore it.
     pub(crate) remote_only: bool,
+    /// How long this build had been waiting before this request, if a daemon
+    /// restart sent it back. rchd queues it at that age instead of behind
+    /// everything that came later (bd-qk7wt). Older daemons ignore the key.
+    pub(crate) waited: Duration,
 }
 
 impl From<bool> for WorkerWait {
@@ -508,6 +512,7 @@ impl From<bool> for WorkerWait {
         Self {
             wait,
             remote_only: false,
+            waited: Duration::ZERO,
         }
     }
 }
@@ -789,6 +794,7 @@ async fn query_daemon_with_mode_excluding(
     WorkerWait {
         wait: wait_for_worker,
         remote_only,
+        waited,
     }: WorkerWait,
     preferred_workers: &[WorkerId],
     job_mode: bool,
@@ -938,6 +944,7 @@ async fn query_daemon_with_mode_excluding(
     // the parameter as optional, so leaving it out records nothing. Asking
     // again is not another classification.
     let mut classification_us = classification_duration_us;
+    let mut first_asked = None;
     let mut ask = async |budget: Duration| -> anyhow::Result<SelectionResponse> {
         let deadline = tokio::time::Instant::now()
             .checked_add(budget)
@@ -972,6 +979,12 @@ async fn query_daemon_with_mode_excluding(
                 .append_queue_parameters(&mut query, command, dry_run);
             if remote_only {
                 query.push_str("&remote_only=1");
+            }
+            // Asking again because the queue was full is waiting, too.
+            let asking = first_asked.get_or_insert_with(Instant::now).elapsed();
+            let waited_secs = (waited + asking).as_secs();
+            if waited_secs > 0 {
+                query.push_str(&format!("&queue_waited_secs={waited_secs}"));
             }
         }
 

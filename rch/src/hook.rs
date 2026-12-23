@@ -2419,6 +2419,7 @@ async fn try_retry_on_bigger_worker(
     let restart = &budget.restart;
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
+        let mut first_asked = None;
         select_for_retry(
             durable_lease,
             released_build,
@@ -2441,7 +2442,10 @@ async fn try_retry_on_bigger_worker(
                     None, // the first selection reported the classification time
                     Some(std::process::id()),
                     Some(&wrapper_id),
-                    wait_for_worker,
+                    daemon_ipc::WorkerWait {
+                        waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                        ..wait_for_worker.into()
+                    },
                     preferred,
                     job_mode,
                     required_tools,
@@ -6495,6 +6499,7 @@ pub async fn run_exec(
     let worker_wait = daemon_ipc::WorkerWait {
         wait: wait_for_worker,
         remote_only,
+        waited: Duration::ZERO,
     };
     // A CLI pin is a singleton admission constraint, never the environment /
     // project preference union. Every retry keeps this same allowed set.
@@ -6756,7 +6761,8 @@ pub async fn run_exec(
             break;
         }
         // The refused request carried the classification time; asking again
-        // is not another classification.
+        // is not another classification. It is not another build either, so
+        // it keeps the age it had in the queue (bd-qk7wt).
         response = match query_daemon(
             &config.general.socket_path,
             &selection_project,
@@ -6769,7 +6775,10 @@ pub async fn run_exec(
             None,
             Some(std::process::id()),
             Some(&wrapper_id),
-            worker_wait,
+            daemon_ipc::WorkerWait {
+                waited: admission_start.elapsed(),
+                ..worker_wait
+            },
             &preferred_workers,
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
@@ -7347,6 +7356,7 @@ pub async fn run_exec(
             };
             let released_build = release_acknowledged.then_some(remote_build_id);
             let ask = async |workers: &[WorkerId], wait: bool| {
+                let mut first_asked = None;
                 select_for_retry(
                     &durable_lease,
                     released_build,
@@ -7366,7 +7376,11 @@ pub async fn run_exec(
                             None, // the first selection reported the classification time
                             Some(std::process::id()),
                             Some(&wrapper_id),
-                            daemon_ipc::WorkerWait { wait, remote_only },
+                            daemon_ipc::WorkerWait {
+                                wait,
+                                remote_only,
+                                waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                            },
                             workers,
                             classification.kind == Some(CompilationKind::Job),
                             &required_tools,

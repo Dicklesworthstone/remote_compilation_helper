@@ -7329,6 +7329,9 @@ fn retry_restart_refusal() -> SelectionResponse {
     }
 }
 
+#[cfg(unix)]
+const QUEUE_AGE: &str = "&queue_waited_secs=";
+
 /// Answer one request per line of `script`, in order, and check that the lease
 /// on disk says what the wrapper is doing at that moment. A line names the start
 /// of the request and, after a `*`, what else must be in it. Returns the
@@ -7349,6 +7352,12 @@ async fn serve_retry_script(
         let (start, rest) = expected.split_once('*').unwrap_or((expected, ""));
         assert!(
             request.starts_with(start) && request.contains(rest),
+            "{expected}: {request}"
+        );
+        // Only a build that a restart sent back claims an age (bd-qk7wt).
+        assert_eq!(
+            request.contains(QUEUE_AGE),
+            rest == QUEUE_AGE,
             "{expected}: {request}"
         );
         if expected.starts_with("GET /select-worker") {
@@ -7384,6 +7393,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
     const NEXT: &str = "GET /select-worker?*&worker=next-worker";
     const SECOND: &str = "GET /select-worker?*&worker=second-worker";
     const QUEUE: &str = "GET /select-worker?*&wait=1";
+    const QUEUE_AGAIN: &str = "GET /select-worker?*&queue_waited_secs=";
     const PROBE: &str = "GET /restart-admission?";
     let closed = r#"{"admission_closed":true}"#.to_string();
     let open = r#"{"admission_closed":false}"#.to_string();
@@ -7423,10 +7433,12 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
                 (PROBE, open.clone()),
                 (NEXT, busy.clone()),
                 (SECOND, busy.clone()),
-                // Another restart sends the queued retry back.
+                // Another restart sends the queued retry back. The look at
+                // the closed daemon costs it a second.
                 (QUEUE, refused.clone()),
+                (PROBE, closed.clone()),
                 (PROBE, open.clone()),
-                (QUEUE, admitted.clone()),
+                (QUEUE_AGAIN, admitted.clone()),
             ],
             Ok(Some(42)),
         ),
