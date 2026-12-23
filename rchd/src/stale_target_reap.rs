@@ -569,9 +569,14 @@ impl StaleTargetReaper {
             .ok_or_else(|| anyhow::anyhow!("worker background connections are suspended"))?;
         let config = worker_state.config.read().await.clone();
         ensure_posix_gc_worker(&config)?;
-        let bases = self.scan_roots_for(Some(&config))?.scan_bases();
-        let command = stale_target_reap::scratch_sweep_command(&bases, SCRATCH_SWEEP_LIMIT)
-            .map_err(anyhow::Error::msg)?;
+        let Ok(roots) = self.scan_roots_for(Some(&config)) else {
+            // `sweep_worker` ran first and has reported this invalid setting.
+            // Counting it here again would show one mistake as two errors.
+            return Ok(None);
+        };
+        let command =
+            stale_target_reap::scratch_sweep_command(&roots.scan_bases(), SCRATCH_SWEEP_LIMIT)
+                .map_err(anyhow::Error::msg)?;
         let result = admission
             .run(self.run_remote(&config, &deprioritized(&command)))
             .await
