@@ -295,6 +295,25 @@ fn is_lane_zero(lane: &u32) -> bool {
     *lane == 0
 }
 
+/// Whether two builds compete for the same lanes of a worker. Builds of one
+/// project do. Clean-overlay builds have an identity each, but those of one
+/// target pool also share a source and a target there, and the later one would
+/// wait for the earlier one with its slots and disk reserved (bd-ufkoa).
+pub(crate) fn shares_project_lanes(a: &str, b: &str) -> bool {
+    use rch_common::pooled_target_key::overlay_build_pool;
+    a == b || overlay_build_pool(a).is_some_and(|pool| overlay_build_pool(b) == Some(pool))
+}
+
+/// How many builds that share `project_id`'s lanes a worker may run at once.
+/// Each lane is a mirror of its own; an overlay pool has none to spare.
+pub(crate) fn project_lane_limit(project_id: &str, configured: u32) -> u32 {
+    if rch_common::pooled_target_key::overlay_build_pool(project_id).is_some() {
+        1
+    } else {
+        configured.max(1)
+    }
+}
+
 /// A project's occupancy on one worker, including one owner from the same
 /// snapshot so diagnostics never point to a later occupant of a reused lane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,6 +927,10 @@ impl Drop for ConnectionLoan<'_> {
 /// Default maximum queue depth.
 const DEFAULT_MAX_QUEUE_DEPTH: usize = 100;
 
+/// A stopped build grew to at least its whole budget. This times that growth,
+/// plus the 25% margin of every budget, doubles what the next run may use.
+const STOPPED_GROWTH_FACTOR: f64 = 1.6;
+
 impl BuildHistory {
     /// Create a new build history with the given capacity.
     pub fn new(capacity: usize) -> Self {
@@ -1431,11 +1454,13 @@ impl BuildHistory {
         let used_lanes: Vec<u32> = active
             .values()
             .filter(|existing| {
-                existing.project_id == state.project_id && existing.worker_id == state.worker_id
+                shares_project_lanes(&existing.project_id, &state.project_id)
+                    && existing.worker_id == state.worker_id
             })
             .map(|existing| existing.project_lane)
             .collect();
-        match (0..project_lanes.max(1)).find(|lane| !used_lanes.contains(lane)) {
+        let project_lanes = project_lane_limit(&state.project_id, project_lanes);
+        match (0..project_lanes).find(|lane| !used_lanes.contains(lane)) {
             Some(lane) => state.project_lane = lane,
             None => return Ok(ActiveBuildAdmission::Rejected),
         }
@@ -1608,15 +1633,21 @@ impl BuildHistory {
         let family_key = family_footprint_key(project_id, command);
         let legacy_key = legacy_footprint_key(project_id, command);
         let package_key = package_family_footprint_key(project_id, command);
-        let stopped = exact_stopped
-            || package_key
-                .as_ref()
-                .is_some_and(|key| book.high_water_budget_stopped(key, now));
+        let stopped_at = std::iter::once(&exact_key)
+            .chain(package_key.as_ref())
+            .filter(|key| book.high_water_budget_stopped(key, now))
+            .filter_map(|key| book.estimate_gib(key, now))
+            .reduce(f64::max);
+        let stopped = stopped_at.is_some();
         // The cold prior guesses for a project nobody has measured. A narrow
         // `cargo test` reserved 30 GiB for builds that grew 1 to 2 GiB, because
         // on a busy worker no sample is ever complete. A stop is never replayed,
-        // so the stopped work gets the prior back at once.
-        let floor = if stopped || unclassified_footprint_command(command) {
+        // so the stopped work gets the prior back at once. The prior and the
+        // family can both be as small as the budget that was just too small, so
+        // the next budget is also at least twice that one (bd-xpan4.3).
+        let floor = if let Some(stopped_at) = stopped_at {
+            cold.max(stopped_at * STOPPED_GROWTH_FACTOR)
+        } else if unclassified_footprint_command(command) {
             cold
         } else {
             book.full_window_estimate_gib(&family_key, now)
@@ -2400,7 +2431,7 @@ impl BuildHistory {
             .any(|state| state.project_id == project_id && state.worker_id == worker_id)
     }
 
-    /// Active builds of `project_id` per worker (bd-sgvod lane occupancy).
+    /// Active builds that share `project_id`'s lanes, per worker (bd-sgvod).
     pub(crate) fn project_lane_occupancy(
         &self,
         project_id: &str,
@@ -2411,7 +2442,7 @@ impl BuildHistory {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|state| state.project_id == project_id)
+            .filter(|state| shares_project_lanes(&state.project_id, project_id))
         {
             let wrapper = state
                 .local_wrapper_id
@@ -2613,13 +2644,17 @@ impl BuildHistory {
     /// Clean-overlay jobs have unique ownership IDs but may reuse the same
     /// pair. Another invocation's refusal is only a preference: the toolchain,
     /// features or source layout could select a different pool (bd-d9w5j).
+    /// A job of the same pool uses the same pair even when it was started from
+    /// another folder of the repository, which gives it another project name.
     pub(crate) fn source_busy_overlay_workers(&self, project_id: &str) -> HashSet<String> {
+        use rch_common::pooled_target_key::overlay_build_pool;
         let base = footprint_project(project_id);
-        if base == project_id {
+        let Some(pool) = overlay_build_pool(project_id) else {
             return HashSet::new();
-        }
+        };
         self.source_busy_workers_matching(|project| {
-            project != base && footprint_project(project) == base
+            overlay_build_pool(project)
+                .is_some_and(|other| other == pool || footprint_project(project) == base)
         })
     }
 
@@ -5211,6 +5246,11 @@ mod tests {
             history.source_busy_overlay_workers(next),
             HashSet::from(["occupied".to_owned()])
         );
+        // Started from another folder: only the first eight digits, the pool, agree.
+        assert_eq!(
+            history.source_busy_overlay_workers("app::clean-overlay::01234567aaaaaaaa"),
+            HashSet::from(["occupied".to_owned()])
+        );
         for project in [
             "demo",
             "demo::clean-overlay::short",
@@ -5889,6 +5929,58 @@ mod tests {
         assert!(zero.get("project_lane").is_none(), "lane 0 stays implicit");
         let restored: ActiveBuildState = serde_json::from_value(zero).unwrap();
         assert_eq!(restored.project_lane, 0);
+
+        // bd-ufkoa: overlay builds of one pool take turns on a worker, even
+        // one with several lanes. Another pool, and builds without one, do not.
+        let start = |project: &str, wrapper: &str| {
+            history
+                .try_start_active_build_in_lanes(
+                    project.into(),
+                    "hz5".into(),
+                    "cargo test".into(),
+                    0,
+                    Some(wrapper.into()),
+                    1,
+                    BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission::default(),
+                    None,
+                    None,
+                    3,
+                )
+                .unwrap()
+        };
+        let overlay = |pool: Option<&str>, invocation: &str| {
+            rch_common::pooled_target_key::overlay_build_identity(
+                "mtdt",
+                pool,
+                &blake3::hash(invocation.as_bytes()),
+            )
+        };
+        let ActiveBuildAdmission::Admitted(first) = start(&overlay(Some("dev"), "1"), "o-1") else {
+            panic!("the first build of a pool must start");
+        };
+        assert!(matches!(
+            start(&overlay(Some("dev"), "2"), "o-2"),
+            ActiveBuildAdmission::Rejected
+        ));
+        for (project, wrapper) in [
+            (overlay(Some("release"), "3"), "o-3"),
+            (overlay(None, "4"), "o-4"),
+            (overlay(None, "5"), "o-5"),
+        ] {
+            assert!(
+                matches!(start(&project, wrapper), ActiveBuildAdmission::Admitted(_)),
+                "{project}"
+            );
+        }
+        let owners = history.project_lane_occupancy(&overlay(Some("dev"), "2"));
+        assert_eq!((owners.len(), owners["hz5"].build_id), (1, first.id));
+        history.finish_active_build(first.id, 0, None, None, None);
+        assert!(matches!(
+            start(&overlay(Some("dev"), "2"), "o-2"),
+            ActiveBuildAdmission::Admitted(_)
+        ));
     }
 
     fn disk_budget_completion(exit_code: i32) -> BuildCompletion {
@@ -6708,6 +6800,60 @@ mod tests {
         }
     }
 
+    /// Replayed on three dispatchers, builds were stopped up to five times in
+    /// a row while each budget was only a quarter above the last (bd-xpan4.3).
+    #[test]
+    fn a_new_project_stopped_at_its_estimate_gets_twice_the_budget_each_time() {
+        let project = "new-project";
+        let now = 1_800_000_000;
+        for (command, first_budget) in [
+            ("cargo test", 15),
+            ("cargo test -p core", 13),
+            ("cargo build", 10),
+            ("cargo check", 8),
+            ("bash scripts/gate.sh", 20),
+        ] {
+            let mut book = FootprintBook::default();
+            let mut budget = first_budget;
+            assert_eq!(
+                rch_common::BuildDiskBudget::growth_budget_gib(cold_job_footprint_gib(command)),
+                first_budget,
+                "{command}"
+            );
+            for stop in 1..=3 {
+                // What one completion records for a build stopped at `budget`.
+                let growth = f64::from(budget);
+                book.record_budget_stop(&footprint_key(project, command), growth, now + stop);
+                book.record(
+                    &family_footprint_key(project, command),
+                    growth,
+                    now + stop,
+                    false,
+                );
+                if let Some(package) = package_family_footprint_key(project, command) {
+                    book.record_budget_stop(&package, growth, now + stop);
+                }
+                let next = rch_common::BuildDiskBudget::growth_budget_gib(
+                    BuildHistory::learned_footprint_from_book(&book, project, command, now + stop)
+                        .unwrap(),
+                );
+                assert!(
+                    (budget * 2..=budget * 2 + 3).contains(&next),
+                    "{command}: {budget} then {next}"
+                );
+                budget = next;
+            }
+            // A run that fits ends it: the budget follows that measurement.
+            let grew = f64::from(budget) - 0.5;
+            book.record(&footprint_key(project, command), grew, now + 9, true);
+            assert_eq!(
+                BuildHistory::learned_footprint_from_book(&book, project, command, now + 9),
+                Some(grew),
+                "{command}"
+            );
+        }
+    }
+
     #[test]
     fn a_package_family_funds_its_own_narrow_tests_and_a_budget_stop_widens_again() {
         // bd-e4yxe: a one-crate unit-test filter was charged the heaviest
@@ -6796,7 +6942,8 @@ mod tests {
     }
 
     /// bd-e4yxe: on 2026-12-22 every narrow frankenos test reserved 30 GiB (the
-    /// 24 GiB prior and its margin). The project's largest had grown 2.01 GiB.
+    /// 24 GiB prior of that time and its margin). The project's largest had
+    /// grown 2.01 GiB.
     #[test]
     fn eight_measured_builds_replace_a_larger_cold_prior() {
         let project = "frankenos-6cbad566";
@@ -6806,7 +6953,7 @@ mod tests {
         let now = Utc::now().timestamp();
         let cold = cold_build_footprint_gib(test).unwrap();
         let packaged_cold = cold_build_footprint_gib(packaged).unwrap();
-        assert_eq!((cold, packaged_cold), (24.0, 10.0));
+        assert_eq!((cold, packaged_cold), (12.0, 10.0));
         let learned_at = |book: &FootprintBook, command: &str, at: i64| {
             BuildHistory::learned_footprint_from_book(book, project, command, at)
         };
@@ -6994,7 +7141,7 @@ mod tests {
         );
         assert_eq!(
             history.learned_footprint_gib("df-family", "cargo test --test first"),
-            Some(24.0),
+            cold_build_footprint_gib("cargo test"),
             "a filesystem decline cannot prove a complete cold footprint"
         );
 
@@ -7146,11 +7293,12 @@ mod tests {
             warm_test_complete(&history, active, output_gib, Some(receipt), 0);
         }
         // Both jobs saw the same 80 GiB decline. The small job retains its
-        // cold prior and the large job raises its family's budget from 30 to 98 GiB.
-        assert_eq!(budget(&small).max_growth_bytes, 30 * GIB);
-        assert_eq!(budget(&masked).max_growth_bytes, 30 * GIB);
+        // cold prior and the large job raises its family's budget to 98 GiB.
+        let (_, cold_budget) = warm_test_cold_gib(&small);
+        assert_eq!(budget(&small).max_growth_bytes, cold_budget * GIB);
+        assert_eq!(budget(&masked).max_growth_bytes, cold_budget * GIB);
         let unseen = warm_test_request("small", "cargo test --test two");
-        assert_eq!(budget(&unseen).max_growth_bytes, 30 * GIB);
+        assert_eq!(budget(&unseen).max_growth_bytes, cold_budget * GIB);
         let unseen_large = warm_test_request("large", "cargo test --test two");
         assert_eq!(budget(&unseen_large).max_growth_bytes, 98 * GIB);
 
@@ -7241,10 +7389,15 @@ mod tests {
         let next_budget = selector
             .build_disk_budget_for_endpoint(&next, &endpoint)
             .unwrap();
-        assert_eq!(next_budget.max_growth_bytes, 39 * GIB);
+        // Stopped at 31 GiB: twice that, and nothing from the 80 GiB pool.
+        assert_eq!(next_budget.max_growth_bytes, 62 * GIB);
         assert!(next_budget.warm_policy.is_none());
+        let stopped_command = request.command.as_deref().unwrap();
         assert_eq!(
-            history.learned_footprint_gib("failed-growth", request.command.as_deref().unwrap()),
+            history.footprints.read().unwrap().estimate_gib(
+                &footprint_key("failed-growth", stopped_command),
+                Utc::now().timestamp(),
+            ),
             Some(31.0),
             "a failed invocation teaches its observed allocation, not retained pool totals"
         );
@@ -7271,7 +7424,7 @@ mod tests {
                 .build_disk_budget_for_endpoint(&next, &endpoint)
                 .unwrap()
                 .max_growth_bytes,
-            39 * GIB,
+            62 * GIB,
             "a duplicate terminal report cannot rewrite learned growth"
         );
     }
@@ -7307,8 +7460,9 @@ mod tests {
         )
         .unwrap();
         record_test_execution(&history, &active);
+        // Above the 6 GiB expected of an unmeasured check, which would hide them.
         let completion = |growth| BuildCompletion {
-            disk_peak_output_bytes: Some(3 * GIB),
+            disk_peak_output_bytes: Some(5 * GIB),
             disk_peak_growth_bytes: Some(growth),
             ..disk_budget_completion(137)
         };
@@ -7318,7 +7472,7 @@ mod tests {
                     active.id,
                     &active.worker_id,
                     active.local_wrapper_id.as_deref(),
-                    completion(7 * GIB),
+                    completion(11 * GIB),
                 )
                 .unwrap_err()
                 .kind(),
@@ -7332,17 +7486,17 @@ mod tests {
                 active.id,
                 &active.worker_id,
                 active.local_wrapper_id.as_deref(),
-                completion(5 * GIB),
+                completion(9 * GIB),
             )
             .unwrap()
             .unwrap();
         assert_eq!(
             history.learned_footprint_gib("warm-failure", "cargo check -p second"),
-            Some(5.0)
+            Some(9.0)
         );
         assert_eq!(
             history.learned_footprint_gib("warm-failure", request.command.as_deref().unwrap()),
-            Some(5.0),
+            Some(9.0),
             "the exact estimate includes the supervisor's owned warm accounting charge"
         );
         assert_eq!(
@@ -8061,7 +8215,7 @@ mod tests {
         {
             let mut book = history.footprints.write().unwrap();
             book.record(&footprint_key("engine", command), 81.0, now, false);
-            book.record(&family_footprint_key("engine", command), 17.6, now, false);
+            book.record(&family_footprint_key("engine", command), 7.6, now, false);
             book.record(
                 &serde_json::to_string(&(2_u8, "engine", command)).unwrap(),
                 999.0,
@@ -8127,7 +8281,7 @@ mod tests {
             book.persist(&footprint_path(&path)).unwrap();
         }
         let before = history.footprint_snapshot("engine", Some(command));
-        assert_eq!(before.cold_prior_gib, Some(24.0));
+        assert_eq!(before.cold_prior_gib, Some(12.0));
         assert_eq!(before.learned_gib, Some(81.0));
         assert_eq!(before.growth_budget_gib, Some(102));
         assert_eq!(before.records.len(), 5);
@@ -8153,8 +8307,8 @@ mod tests {
             2,
             "current and retired shared family evidence remains"
         );
-        assert_eq!(after.learned_gib, Some(24.0));
-        assert_eq!(after.growth_budget_gib, Some(30));
+        assert_eq!(after.learned_gib, Some(12.0));
+        assert_eq!(after.growth_budget_gib, Some(15));
         assert_eq!(
             history.learned_footprint_gib("engine", "cargo test --test other"),
             Some(60.0)
@@ -8181,7 +8335,7 @@ mod tests {
         let cold = history.footprint_snapshot("engine", Some(command));
         assert!(cold.records.is_empty());
         assert_eq!(cold.learned_gib, None);
-        assert_eq!(cold.growth_budget_gib, Some(30));
+        assert_eq!(cold.growth_budget_gib, Some(15));
         assert_eq!(
             history.learned_footprint_gib("engine-copy", command),
             Some(90.0)
@@ -8280,7 +8434,7 @@ mod tests {
         assert!(!reset.persisted);
         let snapshot = memory.footprint_snapshot("engine", Some("cargo test"));
         assert!(!snapshot.persistence_enabled);
-        assert_eq!(snapshot.growth_budget_gib, Some(30));
+        assert_eq!(snapshot.growth_budget_gib, Some(15));
     }
 
     #[tokio::test]
@@ -8308,7 +8462,7 @@ mod tests {
             );
             book.record(
                 &family_footprint_key("engine", narrow.command.as_deref().unwrap()),
-                17.6,
+                7.6,
                 now,
                 false,
             );
@@ -8331,7 +8485,7 @@ mod tests {
                 .build_disk_budget_for_endpoint(&narrow, &endpoint)
                 .unwrap()
                 .max_growth_bytes,
-            30 * GIB
+            warm_test_cold_gib(&narrow).1 * GIB
         );
         assert_eq!(
             selector
@@ -8361,7 +8515,7 @@ mod tests {
         let restored = BuildHistory::load_from_file(&path, 10).unwrap();
         assert_eq!(
             restored.learned_footprint_gib("engine", narrow.command.as_deref().unwrap()),
-            Some(24.0)
+            Some(warm_test_cold_gib(&narrow).0)
         );
         assert_eq!(
             restored.learned_footprint_gib("engine", wide.command.as_deref().unwrap()),
@@ -8616,7 +8770,7 @@ mod tests {
         finish_owned(&history, &df_only, 0);
         assert_eq!(
             history.learned_footprint_gib("df-only", "cargo test"),
-            Some(24.0)
+            cold_build_footprint_gib("cargo test")
         );
 
         let first = disk_budget_admit(
@@ -8670,7 +8824,7 @@ mod tests {
         );
         assert_eq!(
             history.learned_footprint_gib("small", "cargo test"),
-            Some(24.0)
+            cold_build_footprint_gib("cargo test")
         );
         assert_eq!(
             history.learned_footprint_gib("neighbour", "cargo test"),
@@ -8680,7 +8834,7 @@ mod tests {
         measured(&failed, 2, 101);
         assert_eq!(
             history.learned_footprint_gib("failed", "cargo test"),
-            Some(24.0)
+            cold_build_footprint_gib("cargo test")
         );
         let zero = disk_budget_admit(&history, "zero", "w", 0, 100.0).unwrap();
         measured(&zero, 0, 0);
@@ -8694,7 +8848,7 @@ mod tests {
         );
         assert_eq!(
             history.learned_footprint_gib("legacy", "cargo test"),
-            Some(24.0)
+            cold_build_footprint_gib("cargo test")
         );
     }
 
@@ -8816,14 +8970,15 @@ mod tests {
         drop(history);
         let restored = BuildHistory::load_from_file(&path, 10).unwrap();
         assert!(restored.active_build(legacy.id).unwrap().recovered);
-        assert_eq!(restored.reserved_disk_headroom_gib("w"), 30);
+        assert_eq!(restored.reserved_disk_headroom_gib("w"), 15);
+        // One GiB short of the recovered job's 15, this job's 4 and the floor.
         let sample = || DiskHeadroomAdmission {
             requested_gib: 4,
             floor_gib: 10,
             warm_policy: None,
             capacity: Some(crate::disk_pressure::DiskCapacityObservation::fixture(
                 "w",
-                40.0,
+                28.0,
                 Duration::ZERO,
             )),
         };

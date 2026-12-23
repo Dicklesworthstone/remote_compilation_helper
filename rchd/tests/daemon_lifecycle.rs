@@ -3417,6 +3417,20 @@ mod maintenance_integration {
                     .active_build_ids
                     .is_empty()
             );
+            // The daemon still knows which worker holds the finished project's
+            // cache. A project it has never built is placed without that.
+            for (project, reason) in [
+                (
+                    "finished-project",
+                    rch_common::SelectionReason::AffinityPinned,
+                ),
+                ("new-project", rch_common::SelectionReason::Success),
+            ] {
+                let wrapper = JobIdentity::new_local().local_wrapper_id;
+                let admitted = selection(&fixture, project, &wrapper, pid);
+                assert_eq!(admitted.reason, reason, "{project}: {admitted:?}");
+                release(&fixture, admitted.build_id.unwrap(), &wrapper, 0);
+            }
         }
 
         /// `rch` and `rchd` installed side by side, with a test-owned daemon

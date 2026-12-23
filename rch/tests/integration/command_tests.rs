@@ -5534,6 +5534,29 @@ fn run_isolated_exec_with_socket(
     exec_args: &[&str],
     daemon_fixture: FallbackDaemonFixture,
 ) -> FallbackGateRun {
+    run_isolated_exec_with_env(
+        general_extra,
+        allow_local_fallback,
+        resolved_toolchain,
+        require_remote,
+        exec_args,
+        daemon_fixture,
+        &[],
+    )
+}
+
+/// [`run_isolated_exec_with_socket`] with variables that the caller's shell
+/// exported.
+#[cfg(unix)]
+fn run_isolated_exec_with_env(
+    general_extra: &str,
+    allow_local_fallback: bool,
+    resolved_toolchain: bool,
+    require_remote: bool,
+    exec_args: &[&str],
+    daemon_fixture: FallbackDaemonFixture,
+    exported: &[(&str, &str)],
+) -> FallbackGateRun {
     use std::os::unix::fs::PermissionsExt;
 
     // Unix socket paths must stay short even when TMPDIR is a synced checkout.
@@ -5624,6 +5647,7 @@ fn run_isolated_exec_with_socket(
         .env("RCH_DISABLE_CONFIG_CACHE", "1")
         .env("RCH_NO_UPDATE_CHECK", "1")
         .env("RCH_RESTART_ADMISSION_WAIT_SECS", "0")
+        .envs(exported.iter().copied())
         .current_dir(&project)
         .stdin(std::process::Stdio::null());
     if let FallbackDaemonFixture::MockCompletedJob { stdout, .. } = daemon_fixture {
@@ -6173,6 +6197,98 @@ fn exec_receipt_build_does_not_invite_a_warm_disk_budget() {
             run.daemon_requests,
             run.stderr
         );
+    }
+}
+
+/// bd-70vsm: rchd lets a build wait for its own project's builds only if the
+/// build cannot run locally instead, so every such caller has to say so.
+#[cfg(unix)]
+#[test]
+fn exec_tells_the_daemon_when_it_has_no_local_fallback() {
+    let make = &["--", "make"][..];
+    let job = &["--job", "--", "make"][..];
+    for (allow_local_fallback, require_remote, args, expected) in [
+        (true, false, make, false),
+        (true, true, make, true),
+        (false, false, make, true),
+        (true, false, job, true),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            allow_local_fallback,
+            true,
+            require_remote,
+            args,
+            FallbackDaemonFixture::UnconfirmedSelection,
+        );
+        let context = format!(
+            "fallback={allow_local_fallback}, remote={require_remote}, {args:?}: {:?}\n{}",
+            run.daemon_requests, run.stderr
+        );
+        let selection = run
+            .daemon_requests
+            .iter()
+            .find(|request| request.starts_with("GET /select-worker"))
+            .unwrap_or_else(|| panic!("no selection: {context}"));
+        assert!(selection.contains("&wait=1"), "{context}");
+        assert_eq!(selection.contains("&remote_only=1"), expected, "{context}");
+    }
+}
+
+/// bd-vtwdr: `RUSTFLAGS=-Dwarnings cargo check` in a script reaches rch with
+/// the variable in the environment only. The worker never sees it, so the
+/// caller has to be told; a build that runs here does see it.
+#[cfg(unix)]
+#[test]
+fn exec_names_a_build_setting_that_stays_on_this_host() {
+    let on_worker = || FallbackDaemonFixture::MockCompletedJob {
+        exit_code: 0,
+        stderr: "",
+        fail_collection: false,
+        reject_test_report: false,
+        full_stderr: false,
+        stdout: MockStdout::Receipt(""),
+        warm_offer_first: false,
+    };
+    let allowed = "[environment]\nallowlist = [\"RUSTFLAGS\"]\n";
+    let other = "[environment]\nallowlist = [\"DATABASE_URL\"]\n";
+    for (config, require_remote, daemon, advice) in [
+        ("", true, on_worker(), Some("RCH_ENV_ALLOWLIST=RUSTFLAGS\n")),
+        // The variable replaces the list, so the advice must not drop a name.
+        (
+            other,
+            true,
+            on_worker(),
+            Some("RCH_ENV_ALLOWLIST=DATABASE_URL,RUSTFLAGS\n"),
+        ),
+        (allowed, true, on_worker(), None),
+        ("", false, FallbackDaemonFixture::Missing, None),
+    ] {
+        let run = run_isolated_exec_with_env(
+            config,
+            !require_remote,
+            true,
+            require_remote,
+            &["--", "cargo", "check"],
+            daemon,
+            &[("RUSTFLAGS", "-Dwarnings")],
+        );
+        let lines = run
+            .stderr
+            .matches("set here but not sent to the worker: RUSTFLAGS.")
+            .count();
+        assert_eq!(
+            lines,
+            usize::from(advice.is_some()),
+            "{config:?}: {}",
+            run.stderr
+        );
+        if let Some(advice) = advice {
+            assert!(run.stderr.contains(advice), "{config:?}: {}", run.stderr);
+        }
+        if require_remote {
+            assert_eq!(run.status.code(), Some(0), "{config:?}: {}", run.stderr);
+        }
     }
 }
 
@@ -9022,7 +9138,7 @@ fn test_diagnose_readiness_split_and_incident_replay_all_scenarios() {
                                 "workers": [
                                     mk_diag("w1", "allow", "healthy", &[]),
                                     mk_diag("w2", "allow", "healthy", &[]),
-                                    mk_diag("w3", "deny", "healthy", &["target.missing"]),
+                                    mk_diag("w3", "deny", "healthy", &["toolchain.preflight_failed"]),
                                 ]
                             }
                         }),
