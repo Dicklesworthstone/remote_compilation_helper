@@ -3560,6 +3560,13 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         "jobs" | "jobs pending" => json!({
             "complete":{"type":"boolean"}, "jobs":{"type":"array"}, "journal_errors":{"type":"array"}
         }),
+        "jobs prune" => json!({
+            "apply":{"type":"boolean"}, "older_than_secs":{"type":"integer","minimum":1},
+            "complete":{"type":"boolean"},
+            "report":{"type":"object","required":["errors","reclaimed"],"properties":{
+                "errors":{"type":"array"}, "reclaimed":{"type":"array"}
+            }}
+        }),
         "admit" => json!({
             "command":{"type":"string"}, "compound":{"type":"array"},
             "is_compilation":{"type":"boolean"}, "observation":{"type":"string"}
@@ -3575,10 +3582,32 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         });
         schema["properties"]["command"] = json!({"const":path});
     }
-    // Load and GC failures can carry both an error and a diagnostic report.
+    // Load, GC and job history failures can carry both an error and a report.
     schema["if"] = json!({"properties":{"success":{"const":true}}});
     schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
     schema["else"] = json!({"required":["error"], "properties":{"error":{"type":"object"}}});
+    if matches!(path, "jobs" | "jobs pending" | "jobs prune") {
+        let history = |complete: bool| {
+            let errors = if complete {
+                json!({"maxItems":0})
+            } else {
+                json!({"minItems":1})
+            };
+            let mut fields = json!({"complete":{"const":complete}});
+            if path == "jobs prune" {
+                fields["report"] = json!({"properties":{"errors":errors}});
+            } else {
+                fields["journal_errors"] = errors;
+            }
+            json!({"properties":fields})
+        };
+        schema["then"]["properties"]["data"] = history(true);
+        // A failure before enumeration can still have no report at all.
+        schema["else"]["if"] = json!({"properties":{"error":{"properties":{
+            "code":{"const":ErrorCode::BuildJobHistoryIncomplete.code_string()}
+        },"required":["code"]}}});
+        schema["else"]["then"] = json!({"required":["data"],"properties":{"data":history(false)}});
+    }
     if matches!(path, "jobs show" | "jobs attach" | "jobs recover") {
         // Optional for older peers and nonterminal reports. Null is an
         // explicit absence of validated job delivery evidence.
