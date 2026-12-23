@@ -3794,7 +3794,9 @@ fn stamp() {
                 Some(target) => pool.join(target).join("debug/zigbuild_managed_fixture"),
                 None => pool.join("debug/zigbuild_managed_fixture"),
             };
-            let output = std::process::Command::new(binary).output().unwrap();
+            let output = std::process::Command::new(binary) // ubs:ignore — the fixture binary this test just built in its own temp dir.
+                .output()
+                .unwrap();
             assert!(output.status.success());
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap().trim(),
