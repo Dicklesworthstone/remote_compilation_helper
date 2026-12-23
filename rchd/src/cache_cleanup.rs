@@ -99,7 +99,8 @@ struct CleanupMetrics {
     removed_dirs: u64,
     freed_bytes: u64,
     free_before_gb: f64,
-    free_after_gb: f64,
+    /// `None` when the disk could not be measured any more after the sweep.
+    free_after_gb: Option<f64>,
     low_disk_mode: bool,
     remove_errors: u64,
     /// Candidates kept because of a `.rch-retention-v1` or `.sbh-protect`
@@ -406,6 +407,9 @@ fn build_cleanup_command_with_source_guard(
          ratio_kb=$((total_kb / 1000 * low_disk_permille)); \
          if [ \"$ratio_kb\" -gt \"$threshold_kb\" ]; then threshold_kb=$ratio_kb; fi; \
          removed=0; freed_kb=0; low_disk=0; remove_errors=0; orphans_killed=0; held=0; \
+         rch_cleanup_report() {{ \
+           printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s held=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$1\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\" \"$held\"; \
+         }}; \
          if [ \"$before_kb\" -lt \"$threshold_kb\" ]; then low_disk=1; fi; \
          run_root={run_root}; \
          if [ -d \"$run_root\" ]; then \
@@ -482,7 +486,8 @@ fn build_cleanup_command_with_source_guard(
            if [ -n \"$recent_active\" ]; then continue; fi; \
            if [ \"$low_disk\" -eq 1 ]; then \
              if ! rch_cleanup_measure_disk; then \
-               rm -f \"$candidates\"; printf 'RCH_CLEANUP_DISK_UNKNOWN eviction\\n' >&2; exit 1; \
+               rm -f \"$candidates\"; rch_cleanup_report unknown; \
+               printf 'RCH_CLEANUP_DISK_UNKNOWN eviction\\n' >&2; exit 1; \
              fi; \
              if [ \"$available_kb\" -ge \"$threshold_kb\" ]; then break; fi; \
            fi; \
@@ -527,9 +532,8 @@ fn build_cleanup_command_with_source_guard(
          if [ -d \"$base/offroot\" ]; then \
            find \"$base/offroot\" -mindepth 1 -maxdepth 1 -type d -empty -exec rmdir -- {{}} + 2>/dev/null || :; \
          fi; \
-         rch_cleanup_measure_disk || {{ printf 'RCH_CLEANUP_DISK_UNKNOWN final\\n' >&2; exit 1; }}; \
-         after_kb=$available_kb; \
-         printf 'RCH_CLEANUP_METRICS removed=%s freed_kb=%s before_kb=%s after_kb=%s low_disk=%s remove_errors=%s orphans_killed=%s held=%s\\n' \"$removed\" \"$freed_kb\" \"$before_kb\" \"$after_kb\" \"$low_disk\" \"$remove_errors\" \"$orphans_killed\" \"$held\"; \
+         rch_cleanup_measure_disk || {{ rch_cleanup_report unknown; printf 'RCH_CLEANUP_DISK_UNKNOWN final\\n' >&2; exit 1; }}; \
+         rch_cleanup_report \"$available_kb\"; \
          if [ \"$remove_errors\" -gt 0 ]; then exit 1; fi",
         timing = rch_common::timing::shell_prefix(),
         scratch = rch_common::recovery_reserve::GC_SHELL_HELPERS,
@@ -584,7 +588,7 @@ fn parse_cleanup_metrics(stdout: &str) -> Option<CleanupMetrics> {
         removed_dirs: removed_dirs.unwrap_or(0),
         freed_bytes: freed_kb.unwrap_or(0).saturating_mul(1024),
         free_before_gb: before_kb.unwrap_or(0) as f64 / (1024.0 * 1024.0),
-        free_after_gb: after_kb.unwrap_or(0) as f64 / (1024.0 * 1024.0),
+        free_after_gb: after_kb.map(|kb| kb as f64 / (1024.0 * 1024.0)),
         low_disk_mode: low_disk.unwrap_or(false),
         remove_errors: remove_errors.unwrap_or(0),
         held_dirs: held_dirs.unwrap_or(0),
@@ -616,7 +620,8 @@ fn audit_admission_pass(
 /// Log what a finished sweep did and turn it into the worker's result. What a
 /// sweep removed before it failed, or before its report turned out incomplete,
 /// is gone all the same, so an error does not hide it (bd-06f7h). Without the
-/// metrics line, as when the disk could not be measured, nothing is known.
+/// metrics line, as when the disk could not be measured at the start, nothing
+/// is known.
 fn settle_cleanup(
     worker_id: WorkerId,
     min_free_gb: u64,
@@ -628,11 +633,12 @@ fn settle_cleanup(
         || "metrics=unavailable".to_string(),
         |m| {
             format!(
-                "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={:.2}, low_disk={}, remove_errors={}, held={}",
+                "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={}, low_disk={}, remove_errors={}, held={}",
                 m.removed_dirs,
                 m.freed_bytes / (1024 * 1024),
                 m.free_before_gb,
-                m.free_after_gb,
+                m.free_after_gb
+                    .map_or_else(|| "unknown".to_string(), |free| format!("{free:.2}")),
                 m.low_disk_mode,
                 m.remove_errors,
                 m.held_dirs
@@ -658,12 +664,11 @@ fn settle_cleanup(
                     metrics.as_ref().map_or(0, |m| m.held_dirs),
                 );
             }
-            if let Some(parsed) = &metrics
-                && parsed.free_after_gb < min_free_gb as f64
+            if let Some(free) = metrics.as_ref().and_then(|m| m.free_after_gb)
+                && free < min_free_gb as f64
             {
                 warn!(
-                    "Worker {worker_id} still below free-space threshold after cleanup: {:.2}GB < {min_free_gb}GB",
-                    parsed.free_after_gb
+                    "Worker {worker_id} still below free-space threshold after cleanup: {free:.2}GB < {min_free_gb}GB"
                 );
             }
         }
@@ -2013,7 +2018,7 @@ mod tests {
         assert_eq!(metrics.removed_dirs, 4);
         assert_eq!(metrics.freed_bytes, 2 * 1024 * 1024);
         assert!((metrics.free_before_gb - (4096.0 / (1024.0 * 1024.0))).abs() < f64::EPSILON);
-        assert!((metrics.free_after_gb - (6144.0 / (1024.0 * 1024.0))).abs() < f64::EPSILON);
+        assert_eq!(metrics.free_after_gb, Some(6144.0 / (1024.0 * 1024.0)));
         assert!(metrics.low_disk_mode);
         assert_eq!(metrics.remove_errors, 2);
     }
@@ -3263,7 +3268,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
                 assert!(audit_admission_pass(&WorkerId::new("test"), &truncated).is_err());
                 assert_eq!(metrics.removed_dirs, 2, "{stdout}");
                 assert_eq!(metrics.held_dirs, 1, "{stdout}");
-                assert!((metrics.free_after_gb - 40.0).abs() < f64::EPSILON);
+                assert_eq!(metrics.free_after_gb, Some(40.0));
                 assert!(!oldest.exists() && !shared.exists());
                 let removed: Vec<_> = stdout
                     .lines()
@@ -3417,8 +3422,83 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
                 stderr.contains(&format!("RCH_CLEANUP_DISK_UNKNOWN {phase}")),
                 "{case}: {stderr}"
             );
-            assert!(!stdout.contains("RCH_CLEANUP_METRICS"), "{case}: {stdout}");
+            // Before the first measurement nothing was done, so nothing is
+            // reported. Afterwards the free space is unknown, and not zero.
+            let metrics = parse_cleanup_metrics(&stdout);
+            assert_eq!(metrics.is_some(), phase != "initial", "{case}: {stdout}");
+            assert!(metrics.is_none_or(|m| m.free_after_gb.is_none() && m.removed_dirs == 0));
             assert_eq!(std::fs::read(&artifact).unwrap(), b"keep this output");
+        }
+    }
+
+    /// The disk was readable until the sweep had removed one of two caches.
+    /// The sweep fails, and that removal still counts (bd-06f7h).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_removal_counts_when_the_disk_cannot_be_measured_any_more() {
+        let _guard = test_guard!();
+        // Under pressure each cache is preceded by a measurement, so the second
+        // one finds the disk gone. Otherwise only the last measurement does.
+        for (phase, free_kb, removed) in [("eviction", 5, 1), ("final", 1_900_000, 2)] {
+            let base = tempfile::tempdir().unwrap();
+            let runs = tempfile::tempdir().unwrap();
+            let bin = tempfile::tempdir().unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(73 * 60 * 60);
+            let caches = ["one", "two"].map(|name| base.path().join("repo").join(name));
+            for cache in &caches {
+                std::fs::create_dir_all(cache).unwrap();
+                let artifact = cache.join("artifact");
+                std::fs::write(&artifact, vec![b'x'; 8192]).unwrap();
+                for path in [&artifact, cache] {
+                    std::fs::File::open(path)
+                        .unwrap()
+                        .set_modified(old)
+                        .unwrap();
+                }
+            }
+            let gone = caches
+                .iter()
+                .map(|cache| format!("[ -d '{}' ]", cache.display()))
+                .collect::<Vec<_>>()
+                .join(" && ");
+            write_shim(
+                bin.path(),
+                "df",
+                &format!(
+                    "#!/bin/sh\n{gone} || exit 1\nprintf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fs 2000000 100 {free_kb} 1% /'\n"
+                ),
+            );
+            let (stdout, stderr, code) = run_sweep_with(
+                base.path(),
+                runs.path(),
+                &[bin.path().to_owned()],
+                72,
+                1,
+                70,
+                None,
+            );
+            assert_eq!(code, Some(1), "{phase}: {stdout}{stderr}");
+            assert!(
+                stderr.contains(&format!("RCH_CLEANUP_DISK_UNKNOWN {phase}")),
+                "{phase}: {stderr}"
+            );
+            let left = caches.iter().filter(|cache| cache.exists()).count() as u64;
+            assert_eq!(left, 2 - removed, "{phase}: {stdout}{stderr}");
+            let result = settle_cleanup(
+                WorkerId::new("w"),
+                1,
+                &rch_common::CommandResult {
+                    exit_code: 1,
+                    stdout,
+                    stderr,
+                    duration_ms: 0,
+                },
+                Duration::ZERO,
+            );
+            assert_eq!(result.dirs_removed, Some(removed), "{phase}: {result:?}");
+            assert!(result.bytes_freed >= Some(removed * 8192), "{result:?}");
+            let error = result.error.unwrap();
+            assert!(error.contains("after_free_gb=unknown"), "{error}");
         }
     }
 
