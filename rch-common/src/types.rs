@@ -1267,8 +1267,8 @@ impl SelectionBlocker {
 }
 
 impl SelectionDiagnostics {
-    /// What stopped each worker in this round, by its first reason, most common first.
-    /// Workers the request could never use are left out.
+    /// Group workers by their first denial, most common first. Use the specific
+    /// project cause when the daemon supplied one. Omit ineligible workers.
     #[must_use]
     pub fn blockers(&self) -> Vec<SelectionBlocker> {
         let mut groups = std::collections::BTreeMap::<String, Vec<WorkerId>>::new();
@@ -1294,6 +1294,14 @@ impl SelectionDiagnostics {
                     "{}{target} missing for {toolchain}",
                     SelectionBlocker::MISSING_TARGET
                 ),
+                // rchd appends the project cause after selection. A full lane
+                // can clear on completion, while a source fence may need recovery.
+                None if code == "active_project_exclusion" => worker
+                    .reason_codes
+                    .iter()
+                    .find(|reason| reason.starts_with("project."))
+                    .unwrap_or(code)
+                    .clone(),
                 None => code.clone(),
             };
             groups
@@ -6822,6 +6830,48 @@ retry_max = 2
             serde_json::to_value(&response).expect("response serializes"),
             &fixture["expected_response"],
             FIXTURE_PATH,
+        );
+    }
+
+    #[test]
+    fn selection_blockers_refine_only_primary_project_exclusions() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/goldens/ft_4tp7g/selection_diagnostics_no_workers_passed_health.json"
+        ))
+        .unwrap();
+        let mut diagnostics: SelectionDiagnostics =
+            serde_json::from_value(fixture["expected_response"]["diagnostics"].clone()).unwrap();
+        let template = diagnostics.workers.pop().unwrap();
+        let excluded = "active_project_exclusion";
+        let denied = |id: &str, codes: &[&str]| WorkerSelectionDiagnostic {
+            worker_id: WorkerId::new(id),
+            active_project_excluded: codes.contains(&excluded),
+            reason_codes: codes.iter().map(|code| (*code).to_string()).collect(),
+            ..template.clone()
+        };
+        diagnostics.workers = vec![
+            denied("legacy", &[excluded]),
+            denied("busy", &[excluded, "project.lanes_full"]),
+            denied("fenced", &[excluded, "project.source_fenced"]),
+            denied("other", &[excluded, "project.lanes_full"]),
+            denied(
+                "disk",
+                &["disk_headroom_reserved", excluded, "project.lanes_full"],
+            ),
+            denied("outside", &["selection.not_requested", excluded]),
+            WorkerSelectionDiagnostic {
+                status: "disabled".into(),
+                ..denied("off", &[excluded, "project.source_fenced"])
+            },
+            denied("unknown", &[]),
+        ];
+        let blockers = diagnostics.blockers();
+        assert_eq!(
+            SelectionBlocker::describe(&blockers).as_deref(),
+            Some(
+                "project.lanes_full (busy, other), active_project_exclusion (legacy), \
+                 disk_headroom_reserved (disk), project.source_fenced (fenced)"
+            )
         );
     }
 
