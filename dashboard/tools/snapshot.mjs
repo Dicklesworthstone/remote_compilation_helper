@@ -1255,6 +1255,16 @@ function activeBuilds(daemon, workers) {
   };
 }
 
+// A duplicate cannot identify which record belongs to the status probe.
+// Keep a null entry so a third copy cannot become authoritative either.
+function uniqueWorkerRows(rows) {
+  const index = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row?.id) index.set(row.id, index.has(row.id) ? null : row);
+  }
+  return index;
+}
+
 /**
  * Build a dispatcher record from an already-collected probe.
  *
@@ -1302,11 +1312,8 @@ export function dispatcherFromProbe(host, probe) {
   const configDegraded = Boolean(listRes.error);
   const d = status?.daemon?.daemon ?? null;
   const statusWorkers = status?.daemon?.workers ?? [];
-  const capsById = new Map((caps?.workers ?? []).map((w) => [w.id, w]));
-  const cfgById = new Map();
-  for (const cfg of Array.isArray(list?.workers) ? list.workers : []) {
-    if (cfg?.id) cfgById.set(cfg.id, cfgById.has(cfg.id) ? null : cfg);
-  }
+  const capsById = uniqueWorkerRows(caps?.workers);
+  const cfgById = uniqueWorkerRows(list?.workers);
   const growthCaps = Object.create(null);
   const seenIds = new Set();
 
@@ -1690,7 +1697,9 @@ export function dispatcherFromProbe(host, probe) {
 /**
  * Union the per-dispatcher worker views into ONE fleet-wide worker list.
  *
- * A worker is "known" if any dev machine has it, and runtime facts come from
+ * A worker is shared only when its observers agree on the SSH host and user.
+ * A disputed ID stays local to each dispatcher in projectDispatchers().
+ * Otherwise a worker is known if any dev machine has it, and runtime facts come from
  * whichever machine actually reported them, so one unreachable dispatcher
  * cannot blank the fleet. Slot counts are per-observer (rchd derates
  * independently), so keep the MAX observed capacity here; WHICH observer saw
@@ -1709,6 +1718,8 @@ export function mergeWorkers(dispatchers) {
   for (const d of dispatchers) {
     for (const w of d.workers) {
       const record = merged.get(w.id);
+      // Remember the conflict even if the next observer matches the first.
+      if (record === null) continue;
       if (!record) {
         // Copy the nested objects. A shallow spread aliases `caps`, `pressure`,
         // `tags` and `failure_history` to the FIRST dispatcher's own records,
@@ -1726,6 +1737,12 @@ export function mergeWorkers(dispatchers) {
         continue;
       }
       const prev = record.worker;
+      // Two legacy ID-only reports can still agree. A partial identity cannot
+      // establish that a fully identified peer measured the same machine.
+      if ((prev.host ?? null) !== (w.host ?? null) || (prev.user ?? null) !== (w.user ?? null)) {
+        merged.set(w.id, null);
+        continue;
+      }
       if ((w.total_slots ?? 0) > (prev.total_slots ?? 0)) prev.total_slots = w.total_slots;
       if ((w.used_slots ?? 0) > (prev.used_slots ?? 0)) prev.used_slots = w.used_slots;
 
@@ -1775,7 +1792,11 @@ export function mergeWorkers(dispatchers) {
         prev.failure_history = [...w.failure_history];
     }
   }
-  return Array.from(merged.values(), (record) => record.worker).sort((a, b) => a.id.localeCompare(b.id));
+  const workers = [];
+  for (const record of merged.values()) {
+    if (record) workers.push(record.worker);
+  }
+  return workers.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /**
@@ -1898,17 +1919,35 @@ export function projectDispatchers(dispatchers, workers) {
   return dispatchers.map(({ workers: seen, ...rest }) => {
     const row = new Array(workers.length).fill(null);
     const holds = Object.create(null);
+    const disputed = [];
     const expected = rest.daemon?.workers_total;
     let known = rest.reachable && (expected == null ? seen.length > 0 : seen.length === expected);
     for (const w of seen) {
       const i = indexOfWorker.get(w.id);
       // `undefined`, not a falsy check: index 0 is a real worker.
-      if (i === undefined || row[i] !== null || typeof w.id !== "string" || !w.id ||
+      if (typeof w.id !== "string" || !w.id ||
           typeof w.status !== "string" || !w.status) known = false;
-      if (i === undefined) continue;
-      row[i] = [w.used_slots, w.total_slots];
+      if (i === undefined) {
+        // Only disputed IDs have no fleet column. Keep their observations on
+        // this machine, including the mount that caused a pressure refusal.
+        disputed.push(w);
+      } else {
+        if (row[i] !== null) known = false;
+        row[i] = [w.used_slots, w.total_slots];
+      }
       const hold = placementHold(w.status);
       if (hold) holds[w.id] = hold;
+    }
+    // Two rows for the same ID on one dispatcher cannot establish its local
+    // occupancy or policy either. Count neither and identify the bad inventory.
+    const conflicts = [];
+    const errors = [];
+    for (const [id, worker] of uniqueWorkerRows(disputed)) {
+      if (worker) conflicts.push(worker);
+      else {
+        known = false;
+        errors.push(`status reported multiple endpoints for worker ${id}`);
+      }
     }
     // Trailing nulls carry nothing. A dispatcher that only has the first few
     // workers of a large fleet would otherwise pay 5 bytes per absent worker
@@ -1919,6 +1958,8 @@ export function projectDispatchers(dispatchers, workers) {
       ...rest,
       pool_slots: end === row.length ? row : row.slice(0, end),
       pool_holds_v1: known ? holds : undefined,
+      ...(conflicts.length && { pool_conflicts_v1: conflicts }),
+      ...(errors.length && { collection_errors: [...(rest.collection_errors ?? []), ...errors] }),
     };
   });
 }

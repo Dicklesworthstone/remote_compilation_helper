@@ -1731,6 +1731,13 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     unseenDisk.disk_free_gb === null && unseenDisk.disk_total_gb === null);
   const measured = mounted.workers[0];
   const sshWorker = diskObserver({}, tmpCaps, true).workers[0];
+  const ambiguous = dispatcherFromProbe("dev", sectionsFromApi({
+    status: ok({ ...FULL, workers: [mountedWorker] }),
+    caps: ok({ workers: [{ ...tmpCaps, host: "other" }, tmpCaps, tmpCaps] }),
+  }, null)).workers[0];
+  chk("duplicate capability rows never supply a temporary disk observation",
+    ambiguous.caps.tmp_disk_free_gb == null && !ambiguous.caps.tmp_disk_mount &&
+    ambiguous.pressure.mounts_v1?.trigger?.mount_point === "/tmp");
   chk(
     "CLI and API retain the independent trigger, capacity, lowest ratio and temporary probe",
     measured.pressure.mounts_v1?.trigger?.fs_type === "tmpfs" &&
@@ -2252,6 +2259,52 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     workers,
     ...over,
   });
+
+  // The same local worker name can identify two unrelated SSH accounts.
+  // A later matching observer must not bring a disputed ID back into the pool.
+  for (const [label, change] of [
+    ["host", { host: "west" }],
+    ["user", { user: "other" }],
+    ["missing host", { host: null }],
+  ]) {
+    const east = mw("builder", 1, 8, { host: "east" });
+    const west = mw("builder", 0, 0, {
+      host: "east", ...change, status: "pinned_only",
+      pressure: { state: "critical", disk_free_gb: 0.5, disk_total_gb: 30,
+        mounts_v1: { trigger: { mount_point: "/scratch" } } },
+    });
+    const peer = mw("other", 2, 4);
+    const a = md("a", [east, peer]);
+    const b = md("b", [west]);
+    const c = md("c", [east]);
+    for (const observers of [[a, b, c], [c, a, b], [b, c, a]]) {
+      const before = JSON.stringify(observers);
+      const merged = mergeWorkers(observers);
+      const totals = computeTotals(merged, observers);
+      const rows = projectDispatchers(observers, merged);
+      const here = rows.find((row) => row.id === "a");
+      const there = rows.find((row) => row.id === "b");
+      chk(`conflicting ${label} never mixes worker capacity or pressure (${observers.map((d) => d.id)})`,
+        merged.length === 1 && merged[0].id === "other" && totals.slots === 4 &&
+        totals.disk_reporting_workers === 1 && totals.disk_free_gb === 100 &&
+        JSON.stringify(here.pool_slots) === "[[2,4]]" && !there.pool_slots.length &&
+        here.pool_conflicts_v1?.[0]?.host === "east" &&
+        there.pool_conflicts_v1?.[0]?.pressure.mounts_v1.trigger.mount_point === "/scratch" &&
+        there.pool_holds_v1?.builder === "pinned_only" && !here.pool_holds_v1?.builder &&
+        JSON.stringify(observers) === before);
+    }
+  }
+  const legacyA = md("a", [mw("old", 0, 8, { host: null, user: null })]);
+  const legacyB = md("b", [mw("old", 2, 4, { host: null, user: null })]);
+  const legacyWorkers = mergeWorkers([legacyA, legacyB]);
+  chk("two ID-only reports keep legacy aggregation and the compact wire shape",
+    legacyWorkers.length === 1 && legacyWorkers[0].used_slots === 2 &&
+    projectDispatchers([legacyA, legacyB], legacyWorkers).every((row) => !("pool_conflicts_v1" in row)));
+  const repeated = md("dupe", [mw("builder", 1, 8), mw("builder", 2, 8, { host: "other" })]);
+  const [untrusted] = projectDispatchers([repeated], mergeWorkers([repeated]));
+  chk("a conflicting ID repeated in one inventory cannot double its slots or imply a clean policy",
+    !untrusted.pool_slots.length && !untrusted.pool_conflicts_v1 && !untrusted.pool_holds_v1 &&
+    untrusted.collection_errors.some((message) => message.includes("builder")));
 
   for (const [other, expected] of [
     ["healthy", "pinned_only"],
