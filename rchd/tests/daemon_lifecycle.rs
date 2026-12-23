@@ -3367,6 +3367,12 @@ mod maintenance_integration {
             let finished = JobIdentity::new_local().local_wrapper_id;
             let admitted = selection(&fixture, "finished-project", &finished, pid);
             let finished_build = admitted.build_id.expect("first build is admitted");
+            // Its command ran. A build that ends before that left no cache.
+            let beat = json!({
+                "build_id": finished_build, "worker_id": WORKER, "phase": "execute",
+                "local_wrapper_id": finished, "hook_pid": pid,
+            });
+            send_request(&fixture.socket, &format!("POST /build-heartbeat\n{beat}")).unwrap();
             release(&fixture, finished_build, &finished, 0);
             let running = JobIdentity::new_local().local_wrapper_id;
             let admitted = selection(&fixture, PROJECT, &running, pid);

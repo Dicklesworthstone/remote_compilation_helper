@@ -23776,10 +23776,10 @@ mod tests {
         pool.add_worker(make_test_worker("drained", 6)).await;
         pool.add_worker(make_test_worker("disabled", 10)).await;
         pool.add_worker(make_test_worker("open-circuit", 5)).await;
-        // A worker whose disk was never measured gets no build. All of these
-        // have room, so only their states can make the difference.
+        // A worker whose disk was never measured gets no build. These disks have
+        // room for every slot, so only the states can make the difference.
         for id in ["healthy", "degraded", "drained", "disabled", "open-circuit"] {
-            set_test_build_disk(&pool, id, 100.0).await;
+            set_test_build_disk(&pool, id, 200.0).await;
         }
 
         let healthy = pool

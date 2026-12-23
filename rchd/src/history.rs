@@ -7496,8 +7496,9 @@ mod tests {
         );
         assert_eq!(
             history.learned_footprint_gib("warm-failure", request.command.as_deref().unwrap()),
-            Some(9.0),
-            "the exact estimate includes the supervisor's owned warm accounting charge"
+            Some(9.0 * STOPPED_GROWTH_FACTOR),
+            "the exact estimate includes the supervisor's owned warm accounting charge, \
+             raised because the worker stopped this command at its budget"
         );
         assert_eq!(
             history.learned_warm_footprint(
