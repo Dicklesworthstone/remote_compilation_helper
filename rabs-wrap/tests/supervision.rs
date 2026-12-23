@@ -84,7 +84,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(body: &str) -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+        let root = tempfile::tempdir_in("/tmp").unwrap();
         let socket = root.path().join("edge.sock");
         let compiler = root.path().join("compiler with spaces");
         std::fs::write(

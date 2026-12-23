@@ -2841,7 +2841,7 @@ mod edge_liveness_tests {
     #[test]
     fn live_frame_reader_expires_a_trickling_peer_without_resetting_its_budget() {
         use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_util::private_tempdir();
         let path = dir.path().join("edge.sock");
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
         rabs_asupersync::daemon_runtime::block_on_top_level(&runtime, async {

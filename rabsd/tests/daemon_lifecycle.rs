@@ -703,7 +703,8 @@ fn hundred_boot_shutdown_cycles_all_obligation_clean() {
     // its authority there, so sharing the default directory would make
     // concurrent daemons fight over one store (and scribble on the
     // developer's own).
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let marker = dir.path().join("rabsd.boot");
@@ -778,7 +779,7 @@ fn wait_for_marker(child: &mut Child, marker: &std::path::Path) {
 
 #[test]
 fn sigterm_exits_clean_within_budget() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let marker = dir.path().join("rabsd.boot");
     let mut child = spawn_daemon(&marker);
     wait_for_marker(&mut child, &marker);
@@ -802,7 +803,7 @@ fn sigterm_exits_clean_within_budget() {
 
 #[test]
 fn kill_nine_leaves_evidence_and_next_boot_reports_recovery() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let marker = dir.path().join("rabsd.boot");
     let mut child = spawn_daemon(&marker);
     wait_for_marker(&mut child, &marker);

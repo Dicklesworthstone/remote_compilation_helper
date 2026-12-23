@@ -197,7 +197,8 @@ impl Fixture {
     /// None means a dropped execution owner; Some(130) with `before_start`
     /// means durable queued cancellation. Neither case manufactures a receipt.
     fn new(exit: Option<u8>, before_start: bool) -> Self {
-        let owner = tempfile::tempdir().unwrap();
+        // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+        let owner = tempfile::tempdir_in("/tmp").unwrap();
         let root = owner.path().canonicalize().unwrap();
         // The daemon refuses a state directory its group can write, which a
         // host umask of 0002 would give it.

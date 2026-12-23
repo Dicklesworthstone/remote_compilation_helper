@@ -590,7 +590,8 @@ fn preparation_cli_reports_malformed_specs_without_publishing_output() {
 fn preparation_cli_refuses_nonregular_specs_before_reading_them() {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
-    let root = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
     let good = preparation_fixture(root.path());
     symlink(&good[2], root.path().join("spec-link")).unwrap();
     let _listener = UnixListener::bind(root.path().join("spec-socket")).unwrap();

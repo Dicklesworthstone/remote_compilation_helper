@@ -194,7 +194,8 @@ fn crash_cycle(state_dir: &Path, offset_ms: u64, marker: &Path) -> KillPhase {
 
 #[test]
 fn t005_repeated_kills_across_boot_phases_never_lose_or_duplicate_state() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let state_dir = dir.path().to_path_buf();
     let marker = state_dir.join("rabsd.boot");
 
@@ -266,7 +267,7 @@ fn t005_a_crashed_daemon_never_blocks_the_next_one_from_starting() {
     // clean up: its socket file and boot marker survive it. The next
     // daemon must take the socket over rather than refuse, or one crash
     // would take the host out until an operator removed a file by hand.
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
     let state_dir = dir.path().to_path_buf();
     let marker = state_dir.join("rabsd.boot");
     let socket = state_dir.join("rabsd.sock");
