@@ -991,12 +991,14 @@ impl BuildDiskBudget {
         )
     }
 
-    /// Conservative cold output estimates until this project and command have
-    /// successful, attributable worker measurements. Test workspaces have much
-    /// larger linker and incremental outputs than metadata-only checks, while
-    /// explicit single-package `-p <pkg>` invocations stay smaller than full
-    /// default-member workspace builds without weakening worker-side active
-    /// growth monitoring or protected floors.
+    /// What a build is expected to write before this project has measurements.
+    ///
+    /// The Cargo values are what most first builds stay under, not the largest
+    /// ever seen (bd-xpan4.3; the figures are in
+    /// `docs/runbooks/build-disk-budgets.md`). A project that needs more is
+    /// stopped once and gets at least twice the budget next time. Higher values
+    /// kept small new projects off workers that had room for them. Lower ones
+    /// stopped a third of all first `cargo check` runs.
     pub fn cold_growth_gib(command: &str) -> Option<u32> {
         let wide = Self::has_wide_scope(command);
         let single_package = !wide && Self::has_single_package_scope(command);
@@ -1005,27 +1007,25 @@ impl BuildDiskBudget {
             | CompilationKind::CargoNextest
             | CompilationKind::CargoBench => {
                 if wide {
-                    32
+                    16
                 } else if single_package {
                     10
                 } else {
-                    24
+                    12
                 }
             }
             CompilationKind::CargoBuild | CompilationKind::CargoZigbuild => {
                 if wide {
-                    16
-                } else if single_package {
-                    4
+                    12
                 } else {
                     8
                 }
             }
             CompilationKind::CargoCheck | CompilationKind::CargoClippy => {
                 if wide {
-                    8
+                    10
                 } else {
-                    2
+                    6
                 }
             }
             CompilationKind::CargoDoc => 8,
@@ -6919,9 +6919,9 @@ retry_max = 2
         assert_eq!(BuildDiskBudget::growth_budget_gib(2.0), 4);
         assert_eq!(
             BuildDiskBudget::cold_growth_gib("cargo test --workspace"),
-            Some(32)
+            Some(16)
         );
-        assert_eq!(BuildDiskBudget::cold_growth_gib("cargo check"), Some(2));
+        assert_eq!(BuildDiskBudget::cold_growth_gib("cargo check"), Some(6));
         assert_eq!(BuildDiskBudget::cold_growth_gib("echo hello"), None);
         for invalid in [f64::NAN, f64::INFINITY, -1.0] {
             assert_eq!(BuildDiskBudget::growth_budget_gib(invalid), u32::MAX);
@@ -6931,20 +6931,20 @@ retry_max = 2
     #[test]
     fn build_disk_budget_cargo_scope_reads_quoted_flags_and_aliases() {
         for (command, expected) in [
-            ("cargo test '--workspace'", 32),
-            (r#"cargo test "--workspace""#, 32),
-            ("cargo test --work'space'", 32),
-            (r"cargo test --work\space", 32),
-            ("cargo t '--all'", 32),
-            ("cargo +nightly t '--all-targets'", 32),
-            ("cargo b '--all-features'", 16),
-            ("cargo c '--workspace'", 8),
-            ("cargo +nightly check '--workspace'", 8),
-            ("cargo clippy '--all-targets'", 8),
-            ("cargo bench '--workspace'", 32),
-            ("cargo nextest run '--workspace'", 32),
-            ("cargo-zigbuild zigbuild '--workspace'", 16),
-            ("cargo-xwin build '--workspace'", 16),
+            ("cargo test '--workspace'", 16),
+            (r#"cargo test "--workspace""#, 16),
+            ("cargo test --work'space'", 16),
+            (r"cargo test --work\space", 16),
+            ("cargo t '--all'", 16),
+            ("cargo +nightly t '--all-targets'", 16),
+            ("cargo b '--all-features'", 12),
+            ("cargo c '--workspace'", 10),
+            ("cargo +nightly check '--workspace'", 10),
+            ("cargo clippy '--all-targets'", 10),
+            ("cargo bench '--workspace'", 16),
+            ("cargo nextest run '--workspace'", 16),
+            ("cargo-zigbuild zigbuild '--workspace'", 12),
+            ("cargo-xwin build '--workspace'", 12),
         ] {
             assert_eq!(
                 BuildDiskBudget::cold_growth_gib(command),
@@ -6957,22 +6957,22 @@ retry_max = 2
     #[test]
     fn build_disk_budget_cargo_scope_consumes_option_operands() {
         for (command, expected) in [
-            ("cargo test --test '--workspace'", 24),
-            ("cargo test --test --workspace", 24),
-            ("cargo test --test=--workspace", 24),
-            ("cargo test --bin '--all'", 24),
-            ("cargo test --bin --all-features", 24),
-            ("cargo test --example=--all-targets", 24),
-            ("cargo test --features '--all-features'", 24),
-            ("cargo test -F '--workspace'", 24),
-            ("cargo test -qF '--workspace'", 24),
-            ("cargo --config 'alias.w=--workspace' test", 24),
-            ("cargo test --test '--workspace' --all-targets", 32),
-            ("cargo nextest run -E '--workspace'", 24),
-            ("cargo nextest run --filterset=--workspace", 24),
-            ("cargo nextest run -P '--workspace'", 24),
+            ("cargo test --test '--workspace'", 12),
+            ("cargo test --test --workspace", 12),
+            ("cargo test --test=--workspace", 12),
+            ("cargo test --bin '--all'", 12),
+            ("cargo test --bin --all-features", 12),
+            ("cargo test --example=--all-targets", 12),
+            ("cargo test --features '--all-features'", 12),
+            ("cargo test -F '--workspace'", 12),
+            ("cargo test -qF '--workspace'", 12),
+            ("cargo --config 'alias.w=--workspace' test", 12),
+            ("cargo test --test '--workspace' --all-targets", 16),
+            ("cargo nextest run -E '--workspace'", 12),
+            ("cargo nextest run --filterset=--workspace", 12),
+            ("cargo nextest run -P '--workspace'", 12),
             ("cargo build --bin '--workspace'", 8),
-            ("cargo check --bin '--all'", 2),
+            ("cargo check --bin '--all'", 6),
         ] {
             assert_eq!(
                 BuildDiskBudget::cold_growth_gib(command),
@@ -6985,13 +6985,13 @@ retry_max = 2
     #[test]
     fn build_disk_budget_cargo_scope_stops_at_program_arguments() {
         for (command, expected) in [
-            ("cargo test -- --workspace", 24),
-            ("cargo test '--' '--all-targets'", 24),
+            ("cargo test -- --workspace", 12),
+            ("cargo test '--' '--all-targets'", 12),
             ("cargo run -- --all-features", 8),
-            ("cargo test -- $FILTER", 24),
+            ("cargo test -- $FILTER", 12),
             ("cargo run -- $OPTIONS", 8),
-            ("cargo test --workspace -- --ignored", 32),
-            ("cargo test --test '--workspace' -- --all-targets", 24),
+            ("cargo test --workspace -- --ignored", 16),
+            ("cargo test --test '--workspace' -- --all-targets", 12),
         ] {
             assert_eq!(
                 BuildDiskBudget::cold_growth_gib(command),
@@ -7004,21 +7004,21 @@ retry_max = 2
     #[test]
     fn build_disk_budget_cargo_scope_follows_extracted_compilation() {
         for (command, expected) in [
-            ("env SCOPE=--workspace cargo test", 24),
-            ("env NOTE='scope --workspace ignored' cargo test", 24),
-            ("SCOPE='--workspace' cargo check", 2),
-            ("env -u SCOPE cargo test '--workspace'", 32),
-            ("time cargo check '--workspace'", 8),
-            ("timeout 30s cargo check", 2),
-            ("bash -c 'cargo test --workspace'", 32),
-            ("sh -c 'cargo test -- --workspace'", 24),
-            ("printf '%s' --workspace && cargo test", 24),
-            ("cargo test --workspace && cargo check", 2),
-            ("cargo check && cargo test '--workspace'", 32),
-            ("bash -c 'cargo test --workspace && cargo check'", 2),
-            ("cargo test | grep -- '--workspace'", 24),
-            ("cargo test | grep -- --workspace", 24),
-            ("cargo test &", 24),
+            ("env SCOPE=--workspace cargo test", 12),
+            ("env NOTE='scope --workspace ignored' cargo test", 12),
+            ("SCOPE='--workspace' cargo check", 6),
+            ("env -u SCOPE cargo test '--workspace'", 16),
+            ("time cargo check '--workspace'", 10),
+            ("timeout 30s cargo check", 6),
+            ("bash -c 'cargo test --workspace'", 16),
+            ("sh -c 'cargo test -- --workspace'", 12),
+            ("printf '%s' --workspace && cargo test", 12),
+            ("cargo test --workspace && cargo check", 6),
+            ("cargo check && cargo test '--workspace'", 16),
+            ("bash -c 'cargo test --workspace && cargo check'", 6),
+            ("cargo test | grep -- '--workspace'", 12),
+            ("cargo test | grep -- --workspace", 12),
+            ("cargo test &", 12),
         ] {
             assert_eq!(
                 BuildDiskBudget::cold_growth_gib(command),
@@ -7031,14 +7031,14 @@ retry_max = 2
     #[test]
     fn build_disk_budget_cargo_scope_keeps_unknown_argv_conservative() {
         for (command, expected) in [
-            ("cargo test $CARGO_SCOPE", 32),
-            ("cargo check --features $FEATURES", 8),
-            ("cargo build --features 'feature*'", 16),
-            ("cargo test --test", 32),
-            ("cargo check >build.log --workspace", 8),
-            ("cargo test --workspace>build.log", 32),
-            ("cargo test --workspace>&2", 32),
-            ("cargo check >build.log", 8),
+            ("cargo test $CARGO_SCOPE", 16),
+            ("cargo check --features $FEATURES", 10),
+            ("cargo build --features 'feature*'", 12),
+            ("cargo test --test", 16),
+            ("cargo check >build.log --workspace", 10),
+            ("cargo test --workspace>build.log", 16),
+            ("cargo test --workspace>&2", 16),
+            ("cargo check >build.log", 10),
         ] {
             assert_eq!(
                 BuildDiskBudget::cold_growth_gib(command),
@@ -7085,11 +7085,11 @@ retry_max = 2
     #[test]
     fn build_disk_budget_shared_scope_preserves_public_family_contract() {
         for (command, expected_scope, expected_prior) in [
-            ("cargo test '--workspace'", true, Some(32)),
-            ("cargo test --test --workspace", false, Some(24)),
-            ("cargo test -- --workspace", false, Some(24)),
-            ("cargo test --workspace && cargo check", false, Some(2)),
-            ("cargo check $SCOPE", true, Some(8)),
+            ("cargo test '--workspace'", true, Some(16)),
+            ("cargo test --test --workspace", false, Some(12)),
+            ("cargo test -- --workspace", false, Some(12)),
+            ("cargo test --workspace && cargo check", false, Some(6)),
+            ("cargo check $SCOPE", true, Some(10)),
             ("cargo doc '--workspace'", true, Some(8)),
             ("cargo doc --bin --workspace", false, Some(8)),
             ("make --all-targets", true, Some(16)),
@@ -7158,24 +7158,24 @@ retry_max = 2
             ("cargo test -qp rch-hook", true, 10),
             ("cargo nextest run -p rch-hook", true, 10),
             ("cargo bench -p rch-common", true, 10),
-            ("cargo build -p rch-hook", true, 4),
-            ("cargo check -p rch-hook", true, 2),
-            ("cargo clippy -p rch-hook", true, 2),
+            ("cargo build -p rch-hook", true, 8),
+            ("cargo check -p rch-hook", true, 6),
+            ("cargo clippy -p rch-hook", true, 6),
             ("cargo test -p rch-hook -- --workspace", true, 10),
             // Multi-package, bare workspace, wide flags, globs, or missing operands stay conservative.
-            ("cargo test -p rch-hook -p rch-common", false, 24),
-            ("cargo test", false, 24),
-            ("cargo test -p rch-hook --all-targets", false, 32),
-            ("cargo test -p rch-hook --workspace", false, 32),
-            ("cargo test -p rch-hook --all-features", false, 32),
-            ("cargo test -p 'rch-*'", false, 32),
-            ("cargo test -p", false, 32),
-            ("cargo test --package=", false, 32),
-            ("cargo test -p rch-hook --exclude rchd", false, 24),
-            ("cargo test -- -p rch-hook", false, 24),
-            ("cargo test --test -p", false, 24),
-            ("cargo build --workspace", false, 16),
-            ("cargo build -p rch-hook --all-targets", false, 16),
+            ("cargo test -p rch-hook -p rch-common", false, 12),
+            ("cargo test", false, 12),
+            ("cargo test -p rch-hook --all-targets", false, 16),
+            ("cargo test -p rch-hook --workspace", false, 16),
+            ("cargo test -p rch-hook --all-features", false, 16),
+            ("cargo test -p 'rch-*'", false, 16),
+            ("cargo test -p", false, 16),
+            ("cargo test --package=", false, 16),
+            ("cargo test -p rch-hook --exclude rchd", false, 12),
+            ("cargo test -- -p rch-hook", false, 12),
+            ("cargo test --test -p", false, 12),
+            ("cargo build --workspace", false, 12),
+            ("cargo build -p rch-hook --all-targets", false, 12),
         ] {
             assert_eq!(
                 BuildDiskBudget::has_single_package_scope(command),
@@ -7188,17 +7188,24 @@ retry_max = 2
                 "cold prior for {command:?}"
             );
         }
-        // Single-package test cold budget (13 GiB) is substantially smaller than
-        // bare workspace default (30 GiB) and --workspace (40 GiB) while keeping
-        // the 10 GiB protected floor intact.
-        let single =
-            BuildDiskBudget::cold_for_command("cargo test --locked -p rch-hook --test protocol")
-                .unwrap();
-        let workspace = BuildDiskBudget::cold_for_command("cargo test --workspace").unwrap();
-        assert_eq!(single.max_growth_bytes, 13 * BuildDiskBudget::GIB);
-        assert_eq!(single.min_free_bytes, 10 * BuildDiskBudget::GIB);
-        assert_eq!(workspace.max_growth_bytes, 40 * BuildDiskBudget::GIB);
-        assert_eq!(workspace.min_free_bytes, 10 * BuildDiskBudget::GIB);
+        // The budgets those estimates fund, each above the same protected floor.
+        // A new project's plain `cargo test` fits a worker with 25 GiB free.
+        for (command, budget_gib) in [
+            ("cargo test --locked -p rch-hook --test protocol", 13),
+            ("cargo test", 15),
+            ("cargo test --workspace", 20),
+            ("cargo build --workspace", 15),
+            ("cargo build", 10),
+            ("cargo clippy --all-targets", 13),
+            ("cargo check", 8),
+        ] {
+            let budget = BuildDiskBudget::cold_for_command(command).unwrap();
+            assert_eq!(
+                (budget.max_growth_bytes, budget.min_free_bytes),
+                (budget_gib * BuildDiskBudget::GIB, 10 * BuildDiskBudget::GIB),
+                "{command}"
+            );
+        }
     }
 
     #[test]

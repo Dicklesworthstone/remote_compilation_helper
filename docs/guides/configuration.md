@@ -320,8 +320,8 @@ On a worker short of space the sweep also evicts target directories idle for an
 hour, oldest first, until the higher of two lines is reached:
 
 - the free-space ratio below which the worker gets no builds;
-- the room for one unmeasured `cargo test` beside the space that running builds
-  have reserved. The sweep evicts for this line only if the idle directories can
+- the room for one large build (a 30 GiB budget) beside the space that running
+  builds have reserved. The sweep evicts for this line only if the idle directories can
   make that much room. Otherwise it keeps them, and the daemon log says how far
   they reached (`Room for another build: avail_kb=… want_kb=… reach_kb=…`).
 
