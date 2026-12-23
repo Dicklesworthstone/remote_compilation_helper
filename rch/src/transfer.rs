@@ -4733,6 +4733,88 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
         })
     }
 
+    /// The local files that an upload takes along and that these artifact
+    /// patterns bring back, whether or not the build changes them (bd-iv12j).
+    /// At most `limit`, those nearest to the project folder first: scripts are
+    /// there, while generated trees are deep. The search itself is bounded too.
+    pub(crate) fn uploaded_files_a_retrieval_returns(
+        &self,
+        artifact_patterns: &[String],
+        limit: usize,
+    ) -> Result<Vec<PathBuf>> {
+        let filters = self.artifact_retrieval_filters(artifact_patterns)?;
+        let (_, includes) = partition_artifact_filters(artifact_patterns);
+        let excludes = self.get_effective_excludes();
+        // `build/` and its like go up only when Git tracks a file in them.
+        let tracked = std::cell::OnceCell::new();
+        let goes_up = |directory: &Path| {
+            let name = directory.file_name().and_then(std::ffi::OsStr::to_str);
+            // `/data/` means only the one at the top, `data/` any of them.
+            let Some(exclude) = excludes.iter().find(|exclude| {
+                let folder = exclude.trim_end_matches('/');
+                match folder.strip_prefix('/') {
+                    Some(folder) => Path::new(folder) == directory,
+                    None => Some(folder) == name,
+                }
+            }) else {
+                return true;
+            };
+            BUILD_OUTPUT_DIR_EXCLUDES.contains(&exclude.as_str())
+                && self.retrieval_reference_root.join(directory).is_dir()
+                && tracked
+                    .get_or_init(|| tracked_input_dir_includes(&self.project_root, &excludes))
+                    .contains(&format!("/{}/", directory.display()))
+        };
+        // Single files at the top, and whole folders such as `bin/`.
+        let mut directories = std::collections::VecDeque::from([PathBuf::new()]);
+        directories.extend(
+            allowed_artifact_roots(&includes)
+                .into_iter()
+                .map(PathBuf::from)
+                .filter(|directory| goes_up(directory)),
+        );
+        let mut entries_left = limit.saturating_mul(16);
+        let mut files = Vec::new();
+        while let Some(directory) = directories.pop_front() {
+            let entries = match std::fs::read_dir(self.retrieval_reference_root.join(&directory)) {
+                Ok(entries) => entries,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let at_the_top = directory.as_os_str().is_empty();
+                if !at_the_top {
+                    if entries_left == 0 {
+                        return Ok(files);
+                    }
+                    entries_left -= 1;
+                }
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let path = directory.join(entry.file_name());
+                if kind.is_dir() {
+                    if !at_the_top && goes_up(&path) {
+                        directories.push_back(path);
+                    }
+                } else if kind.is_file() && path.to_str().is_some_and(|name| filters.selects(name))
+                {
+                    if files.len() == limit {
+                        return Ok(files);
+                    }
+                    files.push(path);
+                }
+            }
+        }
+        Ok(files)
+    }
+
     /// Retained staging bytes may predate the current transfer filters. Check
     /// them again before publication, including any interrupted pending write.
     pub(crate) fn validate_staged_artifact_paths(

@@ -562,6 +562,365 @@ fn prepared_suitability_session_for(
     (directory, session, pipeline)
 }
 
+/// `make` brings all of `bin/` and `out/` back, whether it wrote there or not.
+fn make_patterns() -> Vec<String> {
+    get_project_artifact_patterns(Some(CompilationKind::Make), Some("make tools"), false)
+}
+
+fn write_tree(root: &Path, files: &[(&str, &str)]) {
+    for (relative, text) in files {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_returned_source_does_not_undo_an_edit_made_during_the_build() {
+    let _guard = test_guard!();
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let local = root.path().join("project");
+    write_tree(
+        &local,
+        &[
+            ("bin/app", "app 1"),
+            ("bin/both.sh", "both 1"),
+            ("bin/deleted.sh", "deleted here"),
+            ("bin/edited.sh", "edited 1"),
+            ("bin/late.sh", "late 1"),
+            ("bin/list.txt", "one\ntwo\n"),
+            ("bin/uncommitted.sh", "uncommitted"),
+            ("out/emptied.txt", "text"),
+            ("out/make.err", ""),
+            ("out/make.log", "start\n"),
+        ],
+    );
+    // The shell opened this one for `2>> out/make.err`.
+    let mut errors = OpenOptions::new()
+        .append(true)
+        .open(local.join("out/make.err"))
+        .unwrap();
+    let (_directory, mut session, pipeline) =
+        prepared_suitability_session_for(&local, Some(CompilationKind::Make), "make tools", &[]);
+    let mut uploaded = hash_returning_sources(&pipeline, &local, &make_patterns()).unwrap();
+    assert_eq!(uploaded.len(), 10, "{uploaded:?}");
+    // For these two the build gets another version, that of a commit.
+    for (relative, text) in [
+        ("bin/list.txt", "zero\n"),
+        ("bin/uncommitted.sh", "committed"),
+    ] {
+        *uploaded.get_mut(Path::new(relative)).unwrap() = UploadedFile {
+            hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+            differed_here: true,
+        };
+    }
+    session.keep_edits_to(uploaded).unwrap();
+    assert_acknowledged(&session);
+
+    // While the build runs, somebody works here.
+    std::fs::write(local.join("bin/both.sh"), "both, by hand").unwrap();
+    std::fs::write(local.join("out/emptied.txt"), "text, by hand").unwrap();
+    std::fs::write(local.join("bin/edited.sh"), "edited 2").unwrap();
+    std::fs::write(local.join("out/make.log"), "start\nmiddle\nend\n").unwrap();
+    std::fs::remove_file(local.join("bin/deleted.sh")).unwrap();
+
+    session.starting_execution().unwrap();
+    session.completed(0).unwrap();
+    session.staging_pipeline("project", &pipeline).unwrap();
+    write_tree(
+        &session.stage(0),
+        &[
+            ("bin/app", "app 2"),
+            ("bin/both.sh", "both 2"),
+            ("bin/deleted.sh", "deleted here"),
+            ("bin/edited.sh", "edited 1"),
+            ("bin/late.sh", "late 1"),
+            ("bin/list.txt", "one\n"),
+            ("bin/uncommitted.sh", "committed"),
+            ("out/emptied.txt", ""),
+            ("out/make.err", ""),
+            ("out/make.log", "start\nmiddle\n"),
+            ("out/new.txt", "new"),
+        ],
+    );
+    // `rch jobs recover` has only what the job stored.
+    let mut recovered = reload(&session);
+    let late = local.join("bin/late.sh");
+    recovered
+        .publish_with_observer("project", move |point, destination| {
+            if point == PublicationPoint::BeforeFile && destination == late {
+                std::fs::write(&late, "late 2")?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The last lines of `rch` itself come after the outputs.
+    errors.write_all(b"summary\n").unwrap();
+
+    for (relative, expected) in [
+        ("bin/app", "app 2"),
+        // The build wrote these three too, so its version counts, as before.
+        ("bin/both.sh", "both 2"),
+        ("bin/list.txt", "one\n"),
+        ("out/emptied.txt", ""),
+        ("bin/deleted.sh", "deleted here"),
+        ("bin/edited.sh", "edited 2"),
+        ("bin/late.sh", "late 2"),
+        ("bin/uncommitted.sh", "uncommitted"),
+        ("out/make.err", "summary\n"),
+        ("out/make.log", "start\nmiddle\nend\n"),
+        ("out/new.txt", "new"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(local.join(relative)).unwrap(),
+            expected,
+            "{relative}"
+        );
+    }
+    let phase = &recovered.recipe.phases[0];
+    assert!(phase.complete);
+    assert!(phase.uploaded.is_empty(), "finished records stay small");
+    for kept in [
+        "bin/edited.sh",
+        "bin/late.sh",
+        "bin/uncommitted.sh",
+        "out/make.log",
+    ] {
+        assert!(!phase.published.contains_key(Path::new(kept)), "{kept}");
+    }
+    assert_eq!(phase.published.len(), 7);
+}
+
+/// The client ended between the two records of a file that it left in place.
+#[tokio::test(flavor = "current_thread")]
+async fn a_log_that_grows_after_an_interrupted_publication_does_not_block_recovery() {
+    let _guard = test_guard!();
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let local = root.path().join("project");
+    write_tree(&local, &[("out/make.err", "")]);
+    let (_directory, mut session, pipeline) =
+        prepared_suitability_session_for(&local, Some(CompilationKind::Make), "make tools", &[]);
+    let uploaded = hash_returning_sources(&pipeline, &local, &make_patterns()).unwrap();
+    session.keep_edits_to(uploaded).unwrap();
+    session.starting_execution().unwrap();
+    session.completed(0).unwrap();
+    session.staging_pipeline("project", &pipeline).unwrap();
+    write_tree(
+        &session.stage(0),
+        &[("out/make.err", ""), ("out/new.txt", "new")],
+    );
+    let error = session
+        .publish_with_observer("project", |point, destination| {
+            anyhow::ensure!(
+                point != PublicationPoint::PendingDurable || !destination.ends_with("out/make.err"),
+                "stopped between the records"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped between the records"));
+    std::fs::write(local.join("out/make.err"), "next command\n").unwrap();
+
+    let mut recovered = reload(&session);
+    recovered.publish("project").await.unwrap();
+    for (relative, expected) in [("out/make.err", "next command\n"), ("out/new.txt", "new")] {
+        assert_eq!(
+            std::fs::read_to_string(local.join(relative)).unwrap(),
+            expected,
+            "{relative}"
+        );
+    }
+    assert!(recovered.recipe.phases[0].complete);
+}
+
+/// Two outputs in one folder. The first already has the returned bytes here,
+/// and the client ends at `stop` while it publishes that one.
+async fn interrupted_identical_output(stop: PublicationPoint) -> (PathBuf, RecoverySession) {
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let local = root.path().join("project");
+    write_tree(&local, &[("out/a.o", "same")]);
+    let (_directory, mut session, pipeline) =
+        prepared_suitability_session_for(&local, Some(CompilationKind::Make), "make tools", &[]);
+    session.starting_execution().unwrap();
+    session.completed(0).unwrap();
+    session.staging_pipeline("project", &pipeline).unwrap();
+    write_tree(
+        &session.stage(0),
+        &[("out/a.o", "same"), ("out/b.o", "new")],
+    );
+    let error = session
+        .publish_with_observer("project", move |point, _| {
+            anyhow::ensure!(point != stop, "stopped here");
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("stopped here"), "{error:#}");
+    (local, reload(&session))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_waiting_copy_of_an_identical_output_does_not_block_the_next_one() {
+    let _guard = test_guard!();
+    let (local, mut recovered) =
+        interrupted_identical_output(PublicationPoint::PendingDurable).await;
+    recovered.publish("project").await.unwrap();
+    let mut names: Vec<_> = std::fs::read_dir(local.join("out"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.o", "b.o"]);
+    assert_eq!(std::fs::read(local.join("out/a.o")).unwrap(), b"same");
+    assert_eq!(std::fs::read(local.join("out/b.o")).unwrap(), b"new");
+    assert!(recovered.recipe.phases[0].complete);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_output_that_is_gone_or_changed_after_the_rename_is_not_reported_as_delivered() {
+    let _guard = test_guard!();
+    for replacement in [None, Some("another build's")] {
+        let (local, mut recovered) = interrupted_identical_output(PublicationPoint::Renamed).await;
+        std::fs::rename(local.join("out/a.o"), local.join("moved-away")).unwrap();
+        if let Some(text) = replacement {
+            std::fs::write(local.join("out/a.o"), text).unwrap();
+        }
+        let error = recovered.publish("project").await.unwrap_err();
+        assert!(
+            error.to_string().contains("cannot prove ownership"),
+            "{replacement:?}: {error:#}"
+        );
+        assert!(!recovered.recipe.phases[0].complete);
+        assert!(recovered.stage(0).join("out/a.o").is_file());
+    }
+}
+
+#[test]
+fn a_failed_build_drops_the_list_of_uploaded_files() {
+    let _guard = test_guard!();
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    write_tree(root.path(), &[("bin/tool.sh", "tool")]);
+    let (_directory, mut session, pipeline) = prepared_suitability_session_for(
+        root.path(),
+        Some(CompilationKind::Make),
+        "make tools",
+        &[],
+    );
+    let uploaded = hash_returning_sources(&pipeline, root.path(), &make_patterns()).unwrap();
+    session.keep_edits_to(uploaded).unwrap();
+    session.starting_execution().unwrap();
+    assert_eq!(session.recipe.phases[0].uploaded.len(), 1);
+    session.completed(2).unwrap();
+    assert!(session.recipe.phases[0].uploaded.is_empty());
+}
+
+#[test]
+fn only_uploaded_files_that_come_back_are_hashed() {
+    let root = tempfile::Builder::new()
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    write_tree(
+        root.path(),
+        &[
+            ("Makefile", "all:"),
+            ("bin/deep/er/tool", "deep"),
+            ("bin/tool.sh", "tool"),
+            ("build/version.sh", "version"),
+            ("out/build/not-uploaded.o", "object"),
+            ("out/data/table.txt", "table"),
+            ("out/report.txt", "report"),
+            ("root.o", "object"),
+            ("src/main.c", "int main(void) { return 0; }"),
+        ],
+    );
+    symlink(root.path().join("Makefile"), root.path().join("bin/link")).unwrap();
+    let mut transfer = TransferConfig::default();
+    // Only the folder at the top, not `out/data/`.
+    transfer.exclude_patterns.push("/data/".into());
+    let pipeline = TransferPipeline::new(
+        root.path().to_owned(),
+        "returning-sources".into(),
+        "identity".into(),
+        transfer,
+    );
+    let names = |hashes: &BTreeMap<PathBuf, UploadedFile>| {
+        hashes
+            .keys()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let hashes = hash_returning_sources(&pipeline, root.path(), &make_patterns()).unwrap();
+    assert_eq!(
+        names(&hashes),
+        [
+            "bin/deep/er/tool",
+            "bin/tool.sh",
+            "out/data/table.txt",
+            "out/report.txt",
+            "root.o"
+        ]
+    );
+    assert_eq!(
+        hashes[Path::new("bin/tool.sh")],
+        UploadedFile {
+            hash: blake3::hash(b"tool").to_hex().to_string(),
+            differed_here: false,
+        }
+    );
+    // `build/` goes up only when Git tracks a file in it.
+    // A user's own ignore file may name `build/`, hence `-f`.
+    for args in [&["init", "-q"][..], &["add", "-f", "build/version.sh"][..]] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let tracked = hash_returning_sources(&pipeline, root.path(), &make_patterns()).unwrap();
+    assert_eq!(
+        names(&tracked),
+        [
+            "bin/deep/er/tool",
+            "bin/tool.sh",
+            "build/version.sh",
+            "out/data/table.txt",
+            "out/report.txt",
+            "root.o"
+        ]
+    );
+    // With room for three files, the deepest one is left out.
+    let nearest = pipeline
+        .uploaded_files_a_retrieval_returns(&make_patterns(), 3)
+        .unwrap();
+    assert_eq!(nearest.len(), 3);
+    assert!(!nearest.contains(&PathBuf::from("bin/deep/er/tool")));
+    // An exact output always comes back, even if somebody changed it here.
+    let (_directory, mut session, _) = prepared_suitability_session_for(
+        root.path(),
+        Some(CompilationKind::Gcc),
+        "gcc -c src/main.c -o root.o",
+        &[],
+    );
+    session.keep_edits_to(hashes).unwrap();
+    assert!(session.recipe.phases[0].uploaded.is_empty());
+}
+
 fn prepared_nested_suitability_session(
     local: &Path,
     native: bool,

@@ -66,6 +66,7 @@ fn docs(count: usize) -> (tempfile::TempDir, RecoverySession) {
         pending: None,
         publication_journal: None,
         complete: false,
+        uploaded: BTreeMap::new(),
         missing_result: None,
     });
     let session = RecoverySession { recipe, writer };

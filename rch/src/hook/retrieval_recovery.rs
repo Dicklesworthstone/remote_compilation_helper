@@ -1512,6 +1512,9 @@ struct RecoveryPhase {
     /// view, but compact storage omits them whenever this reference is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     publication_journal: Option<publication_journal::JournalRef>,
+    /// See [`hash_returning_sources`]. Empty for exact outputs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    uploaded: BTreeMap<PathBuf, UploadedFile>,
     complete: bool,
     /// A failed delivery is terminal evidence, not a completed publication.
     #[serde(default)]
@@ -1567,6 +1570,109 @@ fn fingerprint(path: &Path) -> anyhow::Result<Option<String>> {
         hasher.update(&bytes[..count]);
     }
     Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
+/// What a build got of a file that will come back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UploadedFile {
+    pub(crate) hash: String,
+    /// The build got the version of a commit, and the local one was another
+    /// from the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) differed_here: bool,
+}
+
+/// Hash the local files that go up with the sources and that `patterns` bring
+/// back even if the build never touches them, such as a script in `bin/`
+/// (bd-iv12j). Read them right before the upload.
+///
+/// The list is stored with the job and written again with every heartbeat, so
+/// it is bounded. Files beyond the bounds are replaced by the returned copy.
+pub(crate) fn hash_returning_sources(
+    pipeline: &TransferPipeline,
+    root: &Path,
+    patterns: &[String],
+) -> anyhow::Result<BTreeMap<PathBuf, UploadedFile>> {
+    const MAX_FILES: usize = 1024;
+    let mut bytes_left: u64 = 256 * 1024 * 1024;
+    let mut hashes = BTreeMap::new();
+    for relative in pipeline.uploaded_files_a_retrieval_returns(patterns, MAX_FILES)? {
+        let path = root.join(&relative);
+        let Some(metadata) = existing_output_metadata(&path)? else {
+            continue;
+        };
+        let Some(rest) = bytes_left.checked_sub(metadata.len()) else {
+            continue;
+        };
+        bytes_left = rest;
+        if let Some(hash) = fingerprint(&path)? {
+            hashes.insert(
+                relative,
+                UploadedFile {
+                    hash,
+                    differed_here: false,
+                },
+            );
+        }
+    }
+    Ok(hashes)
+}
+
+/// Whether `local` has changes that the upload did not have, while the build
+/// left its own copy, `returned`, alone. A log that the shell or `tee` still
+/// writes here counts too: it went up unfinished, so what comes back is only
+/// its beginning.
+fn has_newer_changes(
+    local: &Path,
+    local_hash: Option<&str>,
+    returned: &Path,
+    returned_hash: &str,
+    uploaded: &UploadedFile,
+) -> anyhow::Result<bool> {
+    match local_hash {
+        Some(local_hash) if local_hash != uploaded.hash && local_hash != returned_hash => {
+            Ok(returned_hash == uploaded.hash
+                || (!uploaded.differed_here && continues(local, returned)?))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Give `destination` the time that a new copy of `source` would have. False
+/// if that is not possible, or if a new copy would have other permissions.
+fn renew_in_place(destination: &Path, source: &Path) -> bool {
+    let renew = || -> std::io::Result<bool> {
+        let file = File::open(destination)?;
+        if file.metadata()?.permissions() != std::fs::metadata(source)?.permissions() {
+            return Ok(false);
+        }
+        file.set_modified(std::time::SystemTime::now())?;
+        Ok(true)
+    };
+    renew().unwrap_or(false)
+}
+
+/// Whether `file` starts with all of `beginning`, which is not empty.
+fn continues(file: &Path, beginning: &Path) -> anyhow::Result<bool> {
+    let mut file = File::open(file)?;
+    let mut beginning = File::open(beginning)?;
+    let mut actual = [0u8; 16384];
+    let mut expected = [0u8; 16384];
+    let mut compared = false;
+    loop {
+        publication_runtime::checkpoint()?;
+        let count = beginning.read(&mut expected)?;
+        if count == 0 {
+            return Ok(compared);
+        }
+        compared = true;
+        match file.read_exact(&mut actual[..count]) {
+            Ok(()) if actual[..count] == expected[..count] => {}
+            Ok(()) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// The caller may choose a symlinked root, but descendants must not redirect
@@ -2476,6 +2582,7 @@ impl RecoverySession {
                 pending: None,
                 publication_journal: None,
                 complete: false,
+                uploaded: BTreeMap::new(),
                 missing_result: None,
             });
         }
@@ -2497,6 +2604,7 @@ impl RecoverySession {
                     pending: None,
                     publication_journal: None,
                     complete: false,
+                    uploaded: BTreeMap::new(),
                     missing_result: None,
                 });
             }
@@ -2517,6 +2625,7 @@ impl RecoverySession {
                 pending: None,
                 publication_journal: None,
                 complete: false,
+                uploaded: BTreeMap::new(),
                 missing_result: None,
             });
         }
@@ -3837,6 +3946,27 @@ impl RecoverySession {
         self.accept_go_coverage(&stderr)
     }
 
+    /// Do not undo local edits to these uploaded files, see
+    /// [`hash_returning_sources`]. Exact outputs are always delivered, so call
+    /// this after the output contracts are known.
+    pub(crate) fn keep_edits_to(
+        &mut self,
+        uploaded: BTreeMap<PathBuf, UploadedFile>,
+    ) -> anyhow::Result<()> {
+        let mut next = self.recipe.clone();
+        let project = next
+            .phases
+            .iter_mut()
+            .find(|phase| phase.name == "project" && phase.native_outputs.is_none());
+        match project {
+            Some(phase) if !uploaded.is_empty() => {
+                phase.uploaded = uploaded;
+                self.persist_next_recipe(next)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Install compiler-resolved Rust/C/C++ outputs before execution. Replacing
     /// broad fallback globs makes every native output and sidecar mandatory,
     /// even if Cargo target settings are present in the caller's environment.
@@ -3934,6 +4064,12 @@ impl RecoverySession {
         );
         let mut next_recipe = self.recipe.clone();
         next_recipe.exit_code = Some(exit);
+        if exit != 0 && next_recipe.go_coverage_capture.is_none() {
+            // A failed command returns no project files, and its record stays.
+            for phase in &mut next_recipe.phases {
+                phase.uploaded.clear();
+            }
+        }
         self.persist_next_recipe(next_recipe)
     }
     /// Short-lived pre-execution suitability check of every local publication
@@ -4593,9 +4729,21 @@ impl RecoverySession {
                 .context("pending output missing parent")?;
             let temporary = parent.join(format!(".rch-return-{}", self.recipe.identity));
             let current = fingerprint(&destination)?;
-            if current.as_ref() != Some(&hash) {
+            let copy_waits = existing_output_metadata(&temporary)?.is_some();
+            let phase = &self.recipe.phases[index];
+            let prior = phase.baseline.get(&relative);
+            // An uploaded file with the right bytes was left in place, without
+            // a copy. A later change to it is somebody's own.
+            let left_in_place = !copy_waits
+                && current.is_some()
+                && prior == Some(&hash)
+                && phase.cargo_outputs.is_none()
+                && phase.uploaded.contains_key(&relative);
+            // Put a waiting copy there even if the same bytes are here already:
+            // it would be in the way of the next file in this folder.
+            if copy_waits || (current.as_ref() != Some(&hash) && !left_in_place) {
                 anyhow::ensure!(
-                    current.as_ref() == self.recipe.phases[index].baseline.get(&relative),
+                    current.as_ref() == prior || current.as_ref() == Some(&hash),
                     "interrupted output publication cannot prove ownership at {}; refusing overwrite",
                     destination.display()
                 );
@@ -4612,6 +4760,7 @@ impl RecoverySession {
         // in the same transaction. A journaled pending rename was reconciled
         // against its ORIGINAL predecessor above, never a refreshed baseline.
         self.persist_publication_baseline(index, &files)?;
+        let mut kept = Vec::new();
         for relative in files {
             publication_runtime::checkpoint()?;
             self.verify_result_destination()?;
@@ -4627,6 +4776,23 @@ impl RecoverySession {
             let source = stage.join(&relative);
             let hash = fingerprint(&source)?.context("staged output disappeared")?;
             let current = fingerprint(&destination)?;
+            // A captured Cargo output must be published to count as delivered.
+            if phase.cargo_outputs.is_none()
+                && let Some(uploaded) = phase.uploaded.get(&relative)
+            {
+                if has_newer_changes(&destination, current.as_deref(), &source, &hash, uploaded)? {
+                    kept.push(relative);
+                    continue;
+                }
+                // The right bytes are here already. A shell may still write
+                // to this file, and a rename would cut it off.
+                if current.as_ref() == Some(&hash) && renew_in_place(&destination, &source) {
+                    self.persist_pending_output(index, Some((relative.clone(), hash.clone())))?;
+                    observe(PublicationPoint::PendingDurable, &destination)?;
+                    self.persist_published_output(index, relative, hash)?;
+                    continue;
+                }
+            }
             anyhow::ensure!(
                 current.as_ref() == phase.baseline.get(&relative),
                 "output ownership changed at {}; refusing to overwrite",
@@ -4655,11 +4821,20 @@ impl RecoverySession {
             self.persist_published_output(index, relative, hash)?;
             observe(PublicationPoint::PublishedDurable, &destination)?;
         }
+        if let Some(first) = kept.first() {
+            warn!(
+                "kept {} local file(s) with changes that this build did not have (such as {})",
+                kept.len(),
+                first.display()
+            );
+        }
         publication_runtime::checkpoint()?;
         self.verify_result_destination()?;
         self.seal_publication(index)?;
         let mut next_recipe = self.recipe.clone();
         next_recipe.phases[index].complete = true;
+        // Finished job records are kept, and nothing reads this list again.
+        next_recipe.phases[index].uploaded.clear();
         self.persist_next_recipe(next_recipe)?;
         // First caller-JSON delivery still needs this invocation's original
         // bytes if another build replaces the shared outputs. Ordinary jobs
@@ -12992,6 +13167,7 @@ func TestValue(t *testing.T) {{
             pending: None,
             publication_journal: None,
             complete: false,
+            uploaded: BTreeMap::new(),
             missing_result: None,
         });
         let session = RecoverySession { recipe, writer };
@@ -15350,6 +15526,7 @@ func TestValue(t *testing.T) {{
                 pending: None,
                 publication_journal: None,
                 complete: true,
+                uploaded: BTreeMap::new(),
                 missing_result: None,
             });
             (
@@ -15401,6 +15578,7 @@ func TestValue(t *testing.T) {{
             pending: None,
             publication_journal: None,
             complete: false,
+            uploaded: BTreeMap::new(),
             missing_result: None,
         });
         session.recipe.prepared = true;
@@ -17755,6 +17933,7 @@ func TestValue(t *testing.T) {{
             pending: None,
             publication_journal: None,
             complete: false,
+            uploaded: BTreeMap::new(),
             missing_result: None,
         });
         (directory, session)
@@ -18491,6 +18670,7 @@ func TestValue(t *testing.T) {{
                 pending: None,
                 publication_journal: None,
                 complete: false,
+                uploaded: BTreeMap::new(),
                 missing_result: None,
             });
             let stage = session.stage(0);
@@ -18630,6 +18810,7 @@ func TestValue(t *testing.T) {{
                 pending: None,
                 publication_journal: None,
                 complete: false,
+                uploaded: BTreeMap::new(),
                 missing_result: None,
             });
         }

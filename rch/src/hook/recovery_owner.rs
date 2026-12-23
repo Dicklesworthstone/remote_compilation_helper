@@ -782,6 +782,7 @@ mod tests {
             published: BTreeMap::new(),
             pending: None,
             complete: true,
+            uploaded: BTreeMap::new(),
             missing_result: None,
         };
         let mut report = project.clone();

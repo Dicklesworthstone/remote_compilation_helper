@@ -502,6 +502,7 @@ mod tests {
             published: Default::default(),
             pending: None,
             complete,
+            uploaded: Default::default(),
             missing_result: None,
         }
     }

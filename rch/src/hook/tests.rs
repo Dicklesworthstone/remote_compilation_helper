@@ -143,6 +143,79 @@ fn init_clean_overlay_test_repo() -> tempfile::TempDir {
     temp
 }
 
+/// bd-iv12j: such a build uploads the committed version of a file, so that is
+/// what comes back, and it must not replace uncommitted work.
+#[tokio::test]
+async fn a_build_from_a_commit_uploads_committed_versions_and_the_overlay() {
+    let _guard = test_guard!();
+    let root = init_clean_overlay_test_repo().keep();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    for name in ["tool.sh", "selected.sh", "same.sh"] {
+        std::fs::write(root.join("bin").join(name), "committed").unwrap();
+    }
+    for args in [
+        vec!["add", "bin"],
+        vec!["commit", "-q", "--no-gpg-sign", "-m", "tools"],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    std::fs::write(root.join("bin/selected.sh"), "in the overlay").unwrap();
+    // Name, content, and whether the build gets something else than is here.
+    let files = |prefix: &str, files: &[(&str, &str, bool)]| {
+        files
+            .iter()
+            .map(|(name, text, differed_here)| {
+                (
+                    PathBuf::from(format!("{prefix}{name}")),
+                    UploadedFile {
+                        hash: blake3::hash(text.as_bytes()).to_hex().to_string(),
+                        differed_here: *differed_here,
+                    },
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let mut spec = prepare_clean_overlay_spec(
+        &root,
+        Some("HEAD".into()),
+        true,
+        vec![PathBuf::from("bin/selected.sh")],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (folder, prefix) in [("", "bin/"), ("bin", "")] {
+        spec.invocation_directory = PathBuf::from(folder);
+        let local = files(
+            prefix,
+            &[
+                ("tool.sh", "uncommitted", false),
+                ("same.sh", "committed", false),
+                ("selected.sh", "in the overlay", false),
+                ("untracked.sh", "untracked", false),
+            ],
+        );
+        assert_eq!(
+            spec.uploaded_hashes(local).await.unwrap(),
+            files(
+                prefix,
+                &[
+                    ("tool.sh", "committed", true),
+                    ("same.sh", "committed", false),
+                    ("selected.sh", "in the overlay", false),
+                ],
+            ),
+            "started in '{folder}'"
+        );
+    }
+}
+
 #[tokio::test]
 async fn clean_overlay_fixture_bytes_are_data_until_the_same_manifest_is_selected() {
     let _guard = test_guard!();

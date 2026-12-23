@@ -2885,6 +2885,35 @@ async fn execute_remote_compilation_inner(
     } else {
         Vec::new()
     };
+    // The wait for the source folder is over, so an edit made from here on is
+    // either uploaded with this build or newer than it (bd-iv12j).
+    let returning_sources = async {
+        if !durable_sources || sync_only {
+            return Ok(Default::default());
+        }
+        let policy = TransferPipeline::new(
+            normalized_invocation_root.clone(),
+            "returning-sources".into(),
+            recovery_identity.clone(),
+            transfer_config.clone(),
+        );
+        let patterns = get_project_artifact_patterns(
+            kind,
+            Some(command),
+            forwarded_cargo_target_dir.is_some(),
+        );
+        let local =
+            recovery::hash_returning_sources(&policy, &normalized_invocation_root, &patterns)?;
+        match clean_overlay {
+            Some(spec) => spec.uploaded_hashes(local).await,
+            None => Ok(local),
+        }
+    }
+    .await
+    .unwrap_or_else(|error: anyhow::Error| {
+        warn!("cannot protect local edits during this build: {error:#}");
+        Default::default()
+    });
     for (root_index, entry) in sync_plan.iter().enumerate() {
         let root_overlay = clean_overlay
             .map(|spec| {
@@ -3773,6 +3802,9 @@ async fn execute_remote_compilation_inner(
         if let Some(contract) = discovery.resolve(&target)? {
             session.require_native_outputs(contract)?;
         }
+    }
+    if let Some(session) = recovery_session.as_mut() {
+        session.keep_edits_to(returning_sources)?;
     }
     let mut pipeline = match recovery_session.as_ref() {
         Some(session) => session.completion_pipeline(pipeline),

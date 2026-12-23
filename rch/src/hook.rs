@@ -215,6 +215,62 @@ impl CleanOverlaySpec {
         self.overlay_paths.is_empty()
     }
 
+    /// Turn hashes of files in the invocation folder into hashes of what this
+    /// build uploads for them: the committed version, unless a file is part of
+    /// the overlay. A file that is not uploaded is left out (bd-iv12j).
+    pub(super) async fn uploaded_hashes(
+        &self,
+        local: std::collections::BTreeMap<PathBuf, UploadedFile>,
+    ) -> anyhow::Result<std::collections::BTreeMap<PathBuf, UploadedFile>> {
+        let mut uploaded = std::collections::BTreeMap::new();
+        if local.is_empty() {
+            return Ok(uploaded);
+        }
+        let tree = git_output_bytes(
+            &self.repository_root,
+            &["ls-tree", "-rz", "--full-tree", &self.base_commit],
+        )
+        .await?;
+        let committed = parse_clean_base_tree(&tree)?
+            .into_iter()
+            .filter(|entry| entry.mode & 0o170000 == 0o100000)
+            .map(|entry| (entry.path, entry.object_id))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut from_commit = Vec::new();
+        for (relative, file) in local {
+            let path = self.invocation_directory.join(&relative);
+            if self
+                .overlay_paths
+                .iter()
+                .any(|overlay| path.starts_with(overlay))
+            {
+                uploaded.insert(relative, file);
+            } else if let Some(object_id) = committed.get(&path) {
+                from_commit.push((relative, file, object_id.clone()));
+            }
+        }
+        let object_ids = from_commit
+            .iter()
+            .map(|(_, _, object_id)| object_id.clone())
+            .collect::<Vec<_>>();
+        let blobs = git_blob_batch(&self.repository_root, &object_ids).await?;
+        for (relative, file, object_id) in from_commit {
+            let blob = blobs
+                .get(&object_id)
+                .with_context(|| format!("Git did not return {}", relative.display()))?;
+            let hash = blake3::hash(blob).to_hex().to_string();
+            let differed_here = hash != file.hash;
+            uploaded.insert(
+                relative,
+                UploadedFile {
+                    hash,
+                    differed_here,
+                },
+            );
+        }
+        Ok(uploaded)
+    }
+
     pub(super) fn overlay_fingerprint(&self) -> &str {
         &self.overlay_fingerprint
     }
@@ -8532,6 +8588,7 @@ mod go_workspace;
 mod node_workspace;
 mod transfer_orchestration;
 use transfer_orchestration::execute_remote_compilation;
+use transfer_orchestration::recovery::UploadedFile;
 #[cfg(unix)]
 pub(crate) use transfer_orchestration::recovery::inspect_result;
 pub(crate) use transfer_orchestration::recovery::{

@@ -362,7 +362,9 @@ Several different mechanisms can save work on the second invocation.
 5. **The caller gets the result for this invocation.** The command's artifact
    policy determines what comes back. The test process can still fail after
    every dependency was reused. An old binary on the caller cannot prove
-   that a requested output arrived.
+   that a requested output arrived. C and C++ builds return whole folders such
+   as `bin/` and `out/`. A file there that you edit during the build keeps
+   your edit, unless the build changed that file too.
 
 These decisions have different scopes. A warm source mirror saves transfer
 work. A warm Cargo target can avoid invoking a compiler. A served RABS result
