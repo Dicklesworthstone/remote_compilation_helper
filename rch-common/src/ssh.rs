@@ -5965,7 +5965,14 @@ exec sleep 30
 
             transport.complete();
             client.disconnect().await.unwrap();
-            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+            let left = std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                // Except on Linux, the guardian's executable stays for the
+                // next master.
+                .filter(|name| cfg!(target_os = "linux") || !name.starts_with("guardian-"))
+                .collect::<Vec<_>>();
+            assert_eq!(left, Vec::<String>::new());
             fake.assert_reaped().await;
         }
     }
