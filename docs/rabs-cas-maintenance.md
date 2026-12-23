@@ -354,7 +354,7 @@ Ambiguous paths, digest collisions, manifest validity, trust decisions
 and action conflicts require separate investigation. Keep those holds in
 place. Never edit the quarantine flags or remove the mount lock by hand.
 
-Versions 2.1.49 and older hold every bundle root they scrub, although its
+Versions 2.1.48 and older hold every bundle root they scrub, although its
 bytes are intact (`rabs.artifact-bundle-root.v1` keys under
 `blobs/bundle-roots/`). Release each held location with the two commands
 above. The next scrub then lifts the hold on the object.
@@ -368,7 +368,7 @@ store refuses to publish the result and leaves the damaged file in place. The
 compiled bytes were verified before that, and they are kept in
 `blobs/quarantine/` as `incoming-<digest>-*`. Copy such a file to the damaged
 one's path with `cp --remove-destination` (stored files are read-only), then
-release both holds as above. Versions 2.1.49 and older put the hold
+release both holds as above. Versions 2.1.48 and older put the hold
 `OBJECT_COLLISION_QUARANTINED` on the object, which these commands don't
 lift.
 
