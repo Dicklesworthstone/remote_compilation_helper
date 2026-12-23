@@ -3397,6 +3397,8 @@ pub struct ScratchFolder {
     pub path: String,
     /// `ok`, `protected` (a `.sbh-protect` on the folder or above it) or
     /// `refused` (a check failed; entries not counted yet were left alone).
+    /// A periodic sweep adds `recent` (another pass was here within the hour)
+    /// and `later` (its time ran out; the counts cover what it still reached).
     pub status: String,
     pub entries: u64,
     pub idle: u64,
@@ -3410,21 +3412,45 @@ pub struct ScratchFolder {
 pub const SCRATCH_REPORT_END: &str = "RCH_SCRATCH_REPORT_END";
 
 /// Ask the worker for the idle temp folders of every mirror under `bases`, and
-/// with `apply` to remove them. Never part of a periodic sweep: only an
-/// operator's `rch gc --scratch` runs it (bd-8p44a).
+/// with `apply` to remove them: the operator's `rch gc --scratch`.
 ///
 /// # Errors
 /// Returns a message when a base is not a safe scan root.
 pub fn scratch_report_command(bases: &[String], apply: bool) -> Result<String, String> {
+    scratch_gc_command(bases, if apply { "--apply " } else { "" })
+}
+
+/// Remove idle temp folders in a periodic sweep, under the same rules and for
+/// at most about `limit`. The owner approved this on 2026-12-23 (bd-8p44a).
+/// The worker skips a folder that any pass checked within the last hour, so
+/// several dispatchers do not repeat each other's work. It starts with the
+/// folder checked longest ago, so that none waits forever.
+///
+/// # Errors
+/// Returns a message when a base is not a safe scan root.
+pub fn scratch_sweep_command(
+    bases: &[String],
+    limit: std::time::Duration,
+) -> Result<String, String> {
+    scratch_gc_command(bases, &format!("--sweep-secs {} ", limit.as_secs()))
+}
+
+/// Whether a failed [`scratch_sweep_command`] only means that the worker's
+/// `rch-wkr` is too old: it has no `scratch-gc`, or none with a time limit.
+#[must_use]
+pub fn scratch_sweep_unsupported(exit_code: i32, stderr: &str) -> bool {
+    exit_code == 2 && (stderr.contains("'scratch-gc'") || stderr.contains("'--sweep-secs'"))
+}
+
+fn scratch_gc_command(bases: &[String], mode: &str) -> Result<String, String> {
     let operands = validate_discovery_roots(bases)?
         .into_iter()
         .map(|base| shell_escape::unix::escape(base.into()))
         .collect::<Vec<_>>()
         .join(" ");
     Ok(format!(
-        "{}\nrch_wkr_locate || {{ echo RCH_SCRATCH_REPORT_UNAVAILABLE >&2; exit 127; }}\n\"$RCH_WKR\" scratch-gc {}-- {operands}",
+        "{}\nrch_wkr_locate || {{ echo RCH_SCRATCH_REPORT_UNAVAILABLE >&2; exit 127; }}\n\"$RCH_WKR\" scratch-gc {mode}-- {operands}",
         crate::wkr_locate::WKR_LOCATE_SHELL,
-        if apply { "--apply " } else { "" },
     ))
 }
 

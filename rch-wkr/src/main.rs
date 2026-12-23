@@ -94,13 +94,17 @@ enum Commands {
     #[cfg(unix)]
     #[command(hide = true)]
     PruneScratch { root: std::path::PathBuf },
-    /// Internal report behind `rch gc --scratch`: idle build temp folders.
+    /// Internal report behind `rch gc --scratch` and the daemon's periodic
+    /// sweep: idle build temp folders.
     #[cfg(unix)]
     #[command(hide = true)]
     ScratchGc {
         /// Remove the idle entries instead of only listing them.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "sweep_secs")]
         apply: bool,
+        /// Remove them as a periodic sweep, for at most about this long.
+        #[arg(long)]
+        sweep_secs: Option<u64>,
         #[arg(required = true)]
         bases: Vec<std::path::PathBuf>,
     },
@@ -669,8 +673,18 @@ fn main() -> Result<()> {
         return staging_gc::prune_scratch(root);
     }
     #[cfg(unix)]
-    if let Commands::ScratchGc { apply, bases } = &cli.command {
-        return staging_gc::scratch_gc(bases, *apply);
+    if let Commands::ScratchGc {
+        apply,
+        sweep_secs,
+        bases,
+    } = &cli.command
+    {
+        let request = match sweep_secs {
+            Some(seconds) => staging_gc::ScratchGc::Sweep(std::time::Duration::from_secs(*seconds)),
+            None if *apply => staging_gc::ScratchGc::Apply,
+            None => staging_gc::ScratchGc::Preview,
+        };
+        return staging_gc::scratch_gc(bases, request);
     }
     #[cfg(unix)]
     if let Commands::CollectIdleCaches {
