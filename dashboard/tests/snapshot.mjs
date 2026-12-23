@@ -1423,6 +1423,59 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   const parsedIds = JSON.parse(completed).recent_builds;
   chk("recent history fixture exercises colliding numeric IDs", parsedIds[0].id === parsedIds[1].id);
   const supportsSource = JSON.parse("1", (_key, _value, context) => context?.source) === "1";
+  // The two large IDs collide as Numbers. Only the second is orphaned.
+  // Admission reports raw u64s, while each active row has its own id_text.
+  const orphanStatus = `{"daemon":${JSON.stringify(FULL.daemon)},"workers":[{"id":"worker-a"}],
+    "admission":{"active_build_ids":[30123817040871425],"orphaned_build_ids":[30123817040871426,42]},
+    "active_builds":[
+      {"id":30123817040871425,"id_text":"30123817040871425","worker_id":"worker-a","detector_hook_alive":false},
+      {"id":30123817040871426,"id_text":"30123817040871426","worker_id":"worker-a","detector_hook_alive":false,"slots":2},
+      {"id":42,"worker_id":"worker-a","detector_hook_alive":false,"slots":3,
+       "local_wrapper_id":"rchw-11111111-2222-4333-8444-555555555555","detector_slots_owned":3}
+    ]}`;
+  for (const [label, input] of [
+    ["API", sectionsFromApi({ ...api, status: ok(orphanStatus) }, self)],
+    ["SSH", { sections: new Map([
+      ["s", { text: `{"success":true,"data":{"daemon":${orphanStatus}}}`, rc: 0 }],
+    ]) }],
+  ]) {
+    const observed = dispatcherFromProbe("dev", input);
+    const [ordinary, orphan, owner] = observed.active;
+    chk(`${label} matches orphaned builds by exact admission ID without dropping active reservations`,
+      observed.active_builds === 3 && observed.active_summary.hook_dead === 3 &&
+      observed.active_summary.by_worker[0]?.[2] === 3 && orphan[12] === 2 &&
+      (supportsSource ? ordinary.length === 14 && orphan[16] === "orphaned"
+        : ordinary[16] === "unverified" && orphan[16] === "unverified") &&
+      orphan[14] === null && orphan[15] === null &&
+      owner[14] === "rchw-11111111-2222-4333-8444-555555555555" && owner[15] === 3 &&
+      owner[16] === (supportsSource ? "orphaned" : "unverified"), JSON.stringify(observed.active));
+  }
+  for (const [label, admission, ids, rawId] of [
+    ["also active", { active_build_ids: [42], orphaned_build_ids: [42] }, ["42"]],
+    ["failed admission", { success: false, orphaned_build_ids: [42] }, ["42"]],
+    ["conflicting active id", { orphaned_build_ids: [42] }, ["42"], 43],
+    ["duplicate admission id", { orphaned_build_ids: [42, 42] }, ["42"]],
+    ["duplicate status row", { orphaned_build_ids: [42] }, ["42", "42"]],
+    ["overflow", { orphaned_build_ids: ["18446744073709551616"] }, ["42"]],
+    ["malformed", { orphaned_build_ids: "42" }, ["42"]],
+    ["missing identity", { orphaned_build_ids: [42] }, [null]],
+  ]) {
+    const full = { ...FULL, admission,
+      active_builds: ids.map((id_text) => ({ id: rawId, id_text, detector_hook_alive: false })) };
+    const row = dispatcherFromProbe("dev", sectionsFromApi({ ...api, status: ok(JSON.stringify(full)) }, self));
+    chk(`ambiguous orphan evidence stays unverified (${label})`,
+      row.active.length === ids.length && row.active.every((b) => b[16] === "unverified"));
+  }
+  if (supportsSource) {
+    const fractional = orphanStatus.replace("426,42]", "426,42.000000000000000001]");
+    const row = dispatcherFromProbe("dev", sectionsFromApi({ ...api, status: ok(fractional) }, self));
+    chk("rounding a fractional token to an integer does not establish orphan ownership",
+      row.active[2][16] === "unverified");
+    const conflict = orphanStatus.replace('"id":30123817040871426', '"id":30123817040871425');
+    const mismatched = dispatcherFromProbe("dev", sectionsFromApi({ ...api, status: ok(conflict) }, self));
+    chk("adjacent but different raw and text ids cannot identify an orphan",
+      mismatched.active[1][16] === "unverified" && mismatched.active[2][16] === "orphaned");
+  }
   for (const [label, probe] of [
     ["API", sectionsFromApi({ ...api, status: ok(completed) }, self)],
     ["SSH", { sections: new Map([

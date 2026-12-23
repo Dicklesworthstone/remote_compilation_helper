@@ -431,13 +431,25 @@ async function probeDispatcher(host) {
   return { sections: splitProbeSections(res.stdout), error: res.error ?? null };
 }
 
-// Completed BuildRecord IDs are JSON u64s. Convert them from the original
-// token before the API envelope is re-encoded or the SSH result is packed.
+// Completed BuildRecord IDs and admission ID lists contain JSON u64s.
+// Preserve the tokens before re-encoding the API envelope or packing SSH.
 // Older runtimes without source text can only vouch for safe integers.
 function parseStatus(text) {
+  // The reviver only learns the name of an array after visiting its entries.
+  // Keep lossy or noncanonical tokens until then without changing other arrays.
+  const tokens = new WeakMap();
   return JSON.parse(text, function (key, value, context) {
-    if (key === "id" && typeof value === "number" && Object.hasOwn(this, "exit_code")) {
+    if (key === "id" && typeof value === "number" &&
+        (Object.hasOwn(this, "exit_code") || typeof this.id_text === "string")) {
       return exactBuildId(context?.source ?? value, true);
+    }
+    if (Array.isArray(this) && typeof value === "number" &&
+        (!Number.isSafeInteger(value) || (context?.source && context.source !== String(value)))) {
+      if (!tokens.has(this)) tokens.set(this, new Map());
+      tokens.get(this).set(key, context?.source ?? null);
+    }
+    if ((key === "orphaned_build_ids" || key === "active_build_ids") && Array.isArray(value)) {
+      for (const [index, source] of tokens.get(value) ?? []) value[index] = source;
     }
     return value;
   });
@@ -1189,6 +1201,54 @@ async function collectDispatcher(spec, opts = {}) {
   return d;
 }
 
+function activeId(b) {
+  return b?.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b?.id);
+}
+
+// Restart admission separately identifies exited wrappers whose ownership
+// survives a restart. Join only within this dispatcher's status. Keep the
+// index bounded by the retained details, even for an enormous admission list.
+function markOrphans(admission, rows, details) {
+  const reported = admission?.orphaned_build_ids;
+  if (reported === undefined || (Array.isArray(reported) && !reported.length)) return;
+  const candidates = new Map();
+  for (const { tuple } of details) {
+    if (tuple[8] === false && tuple[0] !== null) candidates.set(tuple[0], { count: 0 });
+  }
+  for (const row of rows) {
+    const id = activeId(row);
+    const match = candidates.get(id);
+    if (!match) continue;
+    match.count++;
+    if (row.id !== undefined && exactBuildId(row.id, true) !== id) match.conflict = true;
+  }
+  let incomplete = admission.success === false;
+  const { active_build_ids: active = [] } = admission;
+  for (const [key, ids] of [["orphan", reported], ["active", active]]) {
+    if (!Array.isArray(ids)) {
+      incomplete = true;
+      continue;
+    }
+    for (const raw of ids) {
+      const id = exactBuildId(raw, true);
+      if (id === null) incomplete = true;
+      const match = candidates.get(id);
+      if (match) {
+        if (match[key]) match.conflict = true;
+        match[key] = true;
+      }
+    }
+  }
+  for (const { tuple } of details) {
+    if (tuple[8] !== false) continue;
+    const match = candidates.get(tuple[0]);
+    if (match && !match.orphan && !match.conflict && !incomplete) continue;
+    if (tuple.length === 14) tuple.push(null, null);
+    tuple.push(!incomplete && match?.orphan && !match.active && !match.conflict && match.count === 1
+      ? "orphaned" : "unverified");
+  }
+}
+
 // The daemon enumerates a map, not a severity queue. Count every observation
 // and retain only the worst 40 details. Memory is bounded by the existing
 // worker inventory and the detail limit, even for malformed worker IDs.
@@ -1236,7 +1296,7 @@ function activeBuilds(daemon, workers) {
     const wrapper = canonicalWrapper(b.local_wrapper_id);
     const owned = num(b.detector_slots_owned);
     const tuple = [
-      b.id_text != null ? exactBuildId(b.id_text, true) : exactBuildId(b.id),
+      activeId(b),
       text(b.project_id, 240), worker, text(b.command, 120), text(b.started_at, 64),
       num(b.heartbeat_age_secs), num(b.progress_age_secs), text(b.heartbeat_phase, 64),
       detector.hook_alive, detector.heartbeat_stale, detector.progress_stale,
@@ -1257,6 +1317,7 @@ function activeBuilds(daemon, workers) {
       details.pop();
     }
   }
+  markOrphans(daemon?.admission, rows, details);
   return {
     active_builds: total,
     active: details.map((item) => item.tuple),

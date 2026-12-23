@@ -25,7 +25,7 @@ import type {
 } from "./types";
 import {
   buildCompletionFields, buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
-  pressureReason, queueBlockers, workerTags,
+  orphanStatus, pressureReason, queueBlockers, workerTags,
 } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
@@ -475,6 +475,7 @@ export function expandActive(rows: ActiveBuildTuple[] | undefined, exactIds = fa
     build_age_secs: Array.isArray(b) ? (b[13] ?? null) : null,
     local_wrapper_id: Array.isArray(b) ? canonicalWrapper(b[14]) : null,
     detector_slots_owned: Array.isArray(b) ? (b[15] ?? null) : null,
+    orphan_status: orphanStatus(b, exactIds),
   }));
 }
 

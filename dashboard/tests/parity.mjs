@@ -1145,6 +1145,37 @@ chk(
   chk("worker diagnosis identifies the dispatcher and owner without borrowing the waiter",
     worker.builds_running_here.some((b) => b.from === "dev-a" && b.local_wrapper_id === owner &&
       b.inspect === inspect) && !JSON.stringify(worker).includes(waiter));
+  const checkAdmission = "rch daemon admission status --json";
+  const orphan = [...active.with(14, null).with(15, null), "orphaned"];
+  const other = { ...source, id: "dev-b", active: [active], active_builds: 1 };
+  const reported = { ...source, active: [orphan, live], active_ids_exact: true };
+  const fleet = { ...snap, dispatchers: [reported, other] };
+  const problem = (result) => result.problems.find((p) => p.kind === "build.hook_dead" && p.target === "dev-a:42");
+  const human = buildProblems({ devs: [derive.classifyDispatcher(reported)], workers: [] });
+  const full = buildLlmView(fleet, { view: "full", now: SNAP_MS });
+  chk("the same id on another dispatcher cannot inherit an orphan verdict or supply its journal",
+    isDeepStrictEqual(problem(human), problem(full)) && problem(full)?.action === checkAdmission &&
+    problem(full).detail.includes("preserves ownership") && !problem(full).detail.includes(recover) &&
+    full.dev_detail.find((d) => d.id === "dev-b").active_builds[0].inspect === inspect);
+  const scoped = buildLlmView(fleet, { view: "diagnose", target: "worker:w", now: SNAP_MS });
+  for (const [format, result] of [["JSON", scoped], ["TOON", decodeToon(encodeView(scoped))]]) {
+    const here = result.builds_running_here.filter((b) => b.id === "42");
+    chk(`${format} worker diagnosis keeps orphan inspection local and read-only`,
+      here.length === 2 && here.some((b) => b.from === "dev-a" && b.orphan_status === "orphaned" &&
+        b.inspect === checkAdmission && !b.recovery_hint) &&
+      here.some((b) => b.from === "dev-b" && b.orphan_status === null && b.inspect === inspect) &&
+      !result.next_actions.some((a) => /rch (cancel|jobs forget)/.test(a.run)));
+  }
+  for (const row of [orphan.with(16, "unverified"), orphan.with(16, "bad"), orphan.with(0, "18446744073709551616")]) {
+    const record = { ...reported, active: [row], active_builds: 1 };
+    const browser = derive.classifyDispatcher(record);
+    const view = buildLlmView({ ...snap, dispatchers: [record] }, { view: "diagnose", target: "dev-a", now: SNAP_MS });
+    chk("uncertain admission evidence cannot claim ownership or suggest cancellation",
+      browser.active_records[0].orphan_status === "unverified" &&
+      view.detail.active_builds[0].orphan_status === "unverified" &&
+      view.problems.some((p) => p.kind === "build.hook_dead" && p.action === checkAdmission &&
+        !p.detail.includes("preserves ownership")));
+  }
   for (const [index, value] of [[9, false], [10, false], [8, true], [8, null], [12, null], [15, null], [15, 2]]) {
     const changed = active.with(index, value);
     const row = { ...source, active_builds: 1, active: [changed] };

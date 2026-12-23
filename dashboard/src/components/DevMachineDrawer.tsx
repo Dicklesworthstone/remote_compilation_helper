@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recentWorkerBuilds, recordLocation } from "../problems";
+import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, orphanNotice, recentWorkerBuilds, recordLocation } from "../problems";
 import type { ActiveBuild, BuildCancellation, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -87,10 +87,12 @@ function JobJournal({ row, dev }: { row: ActiveBuild | QueuedBuild; dev: string 
   const command = jobInspection(row);
   if (!command) return null;
   const active = "hook_alive" in row;
+  const notice = active && orphanNotice(row);
   const recovery = active && jobRecoveryHint(row);
   return (
     <div className="job-inspection">
-      Inspect {active ? "owner" : "waiter"} on {dev}
+      {notice && <div>{notice}</div>}
+      Inspect {row.local_wrapper_id ? (active ? "owner" : "waiter") : "admission"} on {dev}
       <code>{command}</code>
       {recovery && <span>{recovery}</span>}
     </div>
@@ -445,7 +447,7 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                   title={b.command ?? undefined}
                 >
                   <span className={`pill ${dead ? "critical" : stalled ? "warn" : "busy"}`}>
-                    {dead ? "hook dead" : stalled ? "stalled" : (b.phase ?? "active")}
+                    {b.orphan_status === "orphaned" ? "orphaned" : dead ? "hook dead" : stalled ? "stalled" : (b.phase ?? "active")}
                   </span>
                   <span className="build-proj">{b.project ?? "—"}</span>
                   {b.worker_id && fleetWorkerIds.has(b.worker_id) ? (

@@ -20,7 +20,7 @@ import { encode as toonEncode } from "@toon-format/toon";
 import {
   activeCounts, buildCompletionFields, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
   growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
-  pressureReason, PROBLEM_KINDS, queueBlockers, recentWorkerBuilds, recordLocation, retainedCoverage, workerTags,
+  orphanStatus, pressureReason, PROBLEM_KINDS, queueBlockers, recentWorkerBuilds, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
@@ -306,6 +306,7 @@ export function expandActive(rows, exactIds = false) {
     build_age_secs: Array.isArray(b) ? (b[13] ?? null) : null,
     local_wrapper_id: Array.isArray(b) ? canonicalWrapper(b[14]) : null,
     detector_slots_owned: Array.isArray(b) ? (b[15] ?? null) : null,
+    orphan_status: orphanStatus(b, exactIds),
   }));
 }
 
@@ -671,6 +672,7 @@ export function buildLlmView(snap, opts = {}) {
 
   const activeJobFields = (b) => ({
     local_wrapper_id: b.local_wrapper_id ?? "",
+    orphan_status: b.orphan_status,
     inspect: jobInspection(b) ?? "",
     detector_slots_owned: b.detector_slots_owned ?? null,
     recovery_hint: jobRecoveryHint(b) ?? "",

@@ -493,6 +493,15 @@ on the reporting dev machine. Worker diagnosis names that machine in `from`.
 The queued row identifies the waiter, which has its own journal even when
 its command matches an active build. Older snapshots can lack these IDs.
 
+**Orphaned builds.** A stopped hook marked `orphaned` matches a build in
+that daemon's `orphaned_build_ids`. A restart skips the build and preserves
+its ownership. The dashboard still counts the active reservation because
+the command may be running on the worker. Other builds and client leases
+can still block a restart. In `full` and `diagnose`, `orphan_status` is
+`unverified` when the collector cannot match the evidence reliably.
+Without a journal ID, use `rch daemon admission status --json` on the
+reporting dev machine to check the current decision.
+
 **Queued builds.** Open the reporting dev machine and look under **Blocked
 by** to see why each worker was unavailable during that request's latest
 selection round. For example, `disk_headroom_reserved` means disk space is
