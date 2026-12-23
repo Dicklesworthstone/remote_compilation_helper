@@ -15062,9 +15062,11 @@ esac
         )
         .with_recovery_completion(receipt.to_str().unwrap().to_owned(), "id".to_string());
         // The workload is silent until both followers have passed both steps,
-        // then prints one line and is silent again for a while.
+        // then prints one line and is silent again for a while. Each follower
+        // has its own file; a count over both let a fast one speak for a slow
+        // one that was still in the 0.5 s step (bd-hlz1y).
         let command = pipeline.durable_execution_command(
-            "n=0; while [ \"$(cat \"$RCH_LOOKS\"/* 2>/dev/null | grep -c '^1$')\" -lt 40 ]; do \
+            "n=0; while [ \"$(grep -lx 1 \"$RCH_LOOKS\"/* 2>/dev/null | wc -l)\" -lt 2 ]; do \
              n=$((n + 1)); [ \"$n\" -lt 1200 ] || exit 97; /bin/sleep 0.05; done; \
              echo late-line; /bin/sleep 1; exit 3"
                 .to_string(),

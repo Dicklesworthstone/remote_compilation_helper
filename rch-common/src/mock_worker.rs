@@ -129,6 +129,29 @@ mod tests {
         clear_thread_mock_override();
     }
 
+    /// Without an override of its own thread, `is_mock_enabled` reads state of
+    /// the whole process, and parallel tests of this binary switch that on. A
+    /// test which expects "off" runs in a process of its own (bd-hlz1y).
+    /// Returns whether the caller already is that process.
+    fn runs_alone(test: &str) -> bool {
+        const ALONE: &str = "RCH_TEST_MOCK_WORKER_ALONE";
+        if env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{test}")])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
+        );
+        false
+    }
+
     #[test]
     fn test_default_uri_prefix_and_uniqueness() {
         let server_a = MockWorkerServer::builder().build();
@@ -155,6 +178,9 @@ mod tests {
 
     #[test]
     fn test_start_stop_toggles_mock_enabled() {
+        if !runs_alone("test_start_stop_toggles_mock_enabled") {
+            return;
+        }
         clear_env();
         clear_mock_overrides();
 
@@ -278,6 +304,9 @@ mod tests {
 
     #[test]
     fn test_stop_is_idempotent() {
+        if !runs_alone("test_stop_is_idempotent") {
+            return;
+        }
         clear_env();
         clear_mock_overrides();
 
@@ -294,6 +323,9 @@ mod tests {
 
     #[test]
     fn test_stop_without_start_is_safe() {
+        if !runs_alone("test_stop_without_start_is_safe") {
+            return;
+        }
         clear_env();
         clear_mock_overrides();
 
@@ -311,6 +343,9 @@ mod tests {
 
     #[test]
     fn test_drop_clears_mock_state() {
+        if !runs_alone("test_drop_clears_mock_state") {
+            return;
+        }
         clear_env();
         clear_mock_overrides();
 
