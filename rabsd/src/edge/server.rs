@@ -321,31 +321,66 @@ fn log_json_line(value: &serde_json::Value) {
 #[cfg(target_os = "linux")]
 static DIAGNOSTIC_OUTPUT: Mutex<()> = Mutex::new(());
 
+/// The longest one notice may hold up its caller, waiting for its turn included.
+#[cfg(target_os = "linux")]
+const LOG_LINE_BUDGET: Duration = Duration::from_millis(100);
+
 #[cfg(target_os = "linux")]
 pub(crate) fn write_bounded_log_line(
     output: &impl std::os::fd::AsFd,
     line: &str,
 ) -> std::io::Result<()> {
+    write_log_line_by(output, line, std::time::Instant::now() + LOG_LINE_BUDGET)
+}
+
+#[cfg(target_os = "linux")]
+fn write_log_line_by(
+    output: &impl std::os::fd::AsFd,
+    line: &str,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
     let stopped = std::sync::atomic::AtomicBool::new(false);
-    let output = crate::controlled_output::ControlledOutput::new(
-        output,
-        &stopped,
-        std::time::Instant::now() + Duration::from_millis(100),
-    )?;
+    let output = crate::controlled_output::ControlledOutput::new(output, &stopped, deadline)?;
     write_log_line(output, line)
 }
 
+/// Two crates that Cargo compiles at the same moment log at the same moment, so
+/// a notice waits for its turn. It is lost only if its whole budget runs out.
+#[cfg(target_os = "linux")]
+fn report_log_line_to(
+    output: &impl std::os::fd::AsFd,
+    turn: &Mutex<()>,
+    line: &str,
+    budget: Duration,
+) {
+    use std::sync::TryLockError;
+
+    let deadline = std::time::Instant::now() + budget;
+    let _writer = loop {
+        match turn.try_lock() {
+            Ok(writer) => break writer,
+            // The lock guards no data, so a panic elsewhere left nothing broken.
+            Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            Err(TryLockError::WouldBlock) => return,
+        }
+    };
+    let _ = write_log_line_by(output, line, deadline);
+}
+
 /// On Linux, a stopped pipe/socket log consumer cannot retain an admission,
-/// endpoint lease or runtime worker. Serialize without waiting on stdio or
-/// another notice; the normal framed record is best effort within one budget.
+/// endpoint lease or runtime worker: the normal framed record is best effort
+/// within one budget.
 pub(crate) fn report_log_line(line: &str) {
     #[cfg(target_os = "linux")]
-    {
-        let Ok(_writer) = DIAGNOSTIC_OUTPUT.try_lock() else {
-            return;
-        };
-        let _ = write_bounded_log_line(&std::io::stderr(), line);
-    }
+    report_log_line_to(
+        &std::io::stderr(),
+        &DIAGNOSTIC_OUTPUT,
+        line,
+        LOG_LINE_BUDGET,
+    );
     #[cfg(not(target_os = "linux"))]
     {
         let _ = write_log_line(std::io::stderr().lock(), line);
@@ -2592,6 +2627,44 @@ mod edge_liveness_tests {
                 "quoted \\\"path\\\" and newline\nremain JSON data"
             );
         }
+    }
+
+    /// A decision that is logged while another thread logs used to vanish, so
+    /// the trail showed a commit without its execution.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notice_waits_for_the_one_before_it_but_only_within_its_budget() {
+        use std::io::Read;
+
+        let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let turn = Mutex::new(());
+        let earlier = turn.lock().unwrap();
+        std::thread::scope(|scope| {
+            for line in ["leaf", "side"] {
+                let (writer, turn) = (&writer, &turn);
+                scope.spawn(move || {
+                    report_log_line_to(writer, turn, line, Duration::from_secs(30));
+                });
+            }
+            // Both threads meet the held lock. The old code gave up here.
+            std::thread::sleep(Duration::from_millis(200));
+            drop(earlier);
+        });
+
+        let _stuck = turn.lock().unwrap();
+        let start = Instant::now();
+        report_log_line_to(&writer, &turn, "stalled", Duration::from_millis(20));
+        let waited = start.elapsed();
+
+        drop(writer);
+        let mut text = String::new();
+        std::fs::File::from(reader)
+            .read_to_string(&mut text)
+            .unwrap();
+        let mut lines: Vec<_> = text.lines().filter(|line| !line.is_empty()).collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["leaf", "side"]);
+        assert!(waited >= Duration::from_millis(20), "{waited:?}");
     }
 
     #[test]
