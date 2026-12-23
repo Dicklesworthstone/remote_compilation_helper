@@ -67,7 +67,7 @@ If aggregate slot capacity is the bottleneck, raise `total_slots` on the fastest
 
 If a single worker is hot and others are cold, check runtime gates (`bun`/`go`/`nix` probed capabilities, the `os =` gate) or affinity pinning (`[selection.affinity] pin_minutes = 60`) funneling everyone to one worker — tags never gate.
 
-**Job mode is different.** `rch exec --job` requests that lose every worker to active-same-project exclusion are *queued*, not refused: an N-shard burst larger than the fleet spreads one shard per worker and waits for the rest (affinity fallback is suppressed so a queued shard cannot land on a busy worker). Compilation requests still get immediate `no admissible workers`.
+**Job mode is different.** `rch exec --job` requests that lose every worker to active-same-project exclusion are *queued*, not refused: an N-shard burst larger than the fleet spreads one shard per worker and waits for the rest (affinity fallback is suppressed so a queued shard cannot land on a busy worker). From 2.1.50 a compilation request that must run remotely (`RCH_REQUIRE_REMOTE=1`, clean-overlay) waits the same way. One that may run locally still gets `no admissible workers` at once.
 
 ---
 
@@ -150,8 +150,16 @@ replace a manifest while rustc was still reading the closure.
 Verbose lines: `[RCH] waiting for N remote source-authority lock(s) on <worker>`
 → `acquired` → `released … after Cargo exit`. A build "stuck" there is waiting
 for a peer's Cargo, not hung. Lock loss is fail-closed (the run errors rather
-than proceeding without authority). Clean-overlay and receipt runs use isolated
-roots and don't take these locks.
+than proceeding without authority). Clean-overlay runs don't take these locks.
+
+Clean-overlay builds with the same project, toolchain, target, profile and
+features share one source and one warm target per worker, so a worker runs them
+one after another. From 2.1.50 the daemon sends the next one to another worker,
+or keeps it in the queue, where it holds no slots. If the build ahead takes
+longer than the queue wait (about 5 minutes), the waiting one is refused; set
+`RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` higher to wait for it. Older versions sent
+it to the busy worker, where it sat in `sync_start` for up to an hour. From
+2.1.50 the daemon also prefers the worker that already holds the warm target.
 
 ---
 

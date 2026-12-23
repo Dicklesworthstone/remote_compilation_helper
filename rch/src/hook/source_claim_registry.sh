@@ -464,10 +464,10 @@ describe_cancelling_overlap() (
 )
 
 # Name one owner behind an overlap verdict. Without it a refusal that repeats
-# for days cannot be traced: initializing a missing topology alias needs the
-# whole tree, so a single old repository claim below it fences every project of
-# that dispatcher. Best effort and additive. It never changes the verdict, and
-# it examines only a few records because the registry lock is held here.
+# for days cannot be traced: one old claim on a tree, or on a parent of a
+# missing topology name, fences every project of a dispatcher. Best effort and
+# additive. It never changes the verdict, and it examines only a few records
+# because the registry lock is held here.
 find_overlap_owner() (
     IFS='
 '
@@ -496,6 +496,16 @@ find_overlap_owner() (
 )
 
 report_overlap_owner() {
+    # A namespace refusal first says which name is missing. The owner is only
+    # in the way of creating it, and hid that cause for days (bd-v3n8d).
+    if [ "$operation" = topology ]; then
+        while IFS= read -r topology_root; do
+            [ -e "$topology_root" ] || [ -L "$topology_root" ] \
+                || printf 'RCH_SOURCE_TOPOLOGY_MISSING path=%s\n' "$topology_root" >&2
+        done <<RCH_TOPOLOGY_ROOTS
+$topology_roots
+RCH_TOPOLOGY_ROOTS
+    fi
     overlap_owner=$(find_overlap_owner "$1" 2>/dev/null) || overlap_owner=
     [ -z "$overlap_owner" ] || printf '%s\n' "$overlap_owner" >&2
 }
@@ -987,6 +997,26 @@ if [ "$operation" = topology ]; then
         confirm_topology "$5"
         exit 0
     fi
+    topology_roots=$requested
+    topology_missing=
+    topology_present=
+    while IFS= read -r topology_root; do
+        if [ -e "$topology_root" ] || [ -L "$topology_root" ]; then
+            topology_present=$topology_root
+        else
+            topology_missing=$topology_root
+        fi
+    done <<RCH_TOPOLOGY_ROOTS
+$topology_roots
+RCH_TOPOLOGY_ROOTS
+    # With one name missing beside an existing directory, the mutator adds a
+    # link or refuses. It moves no file, and every later claim resolves its
+    # physical roots again under this mutex, so repository owners stay
+    # exclusive through the new name. Only a claim on the missing name itself
+    # or on a parent of it conflicts. A name below it overlaps exactly those.
+    if [ -n "$topology_missing" ] && [ -d "$topology_present" ]; then
+        requested=$topology_missing/.rch-topology-link
+    fi
 fi
 
 # Preserve lexical roots as immutable identity, but compare physical aliases
@@ -1005,7 +1035,9 @@ requested_physical=$(
 check_held_claims
 
 if [ "$operation" = topology ]; then
-    # No active or complete pending lexical/physical source owner overlaps.
+    requested=$topology_roots
+    # No active or complete pending lexical/physical source owner overlaps
+    # what this creates: one link, or the whole tree when no name exists.
     # Retain the metadata flock through the entire create-only mutation, not
     # just its check. Every source activity needs an active claim; a claimant
     # holding kernel locks but not yet admitted must wait and resolve physical
