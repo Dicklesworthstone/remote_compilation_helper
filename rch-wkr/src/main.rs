@@ -1863,6 +1863,9 @@ async fn probe_capabilities(
                 .probe_warnings
                 .push(format!("build disk reservations unavailable: {error}")),
         }
+        if let Err(problem) = disk_supervisor::slot_limit() {
+            capabilities.probe_warnings.push(problem);
+        }
     }
 
     let (topology_ok, topology_issue) = probe_projects_topology(&canonical_root, &alias_root);

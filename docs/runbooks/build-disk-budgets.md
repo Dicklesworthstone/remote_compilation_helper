@@ -487,30 +487,39 @@ the ledger explains that refusal, the hold ends and this count starts again.
 An upload can take minutes, and a build of another dispatcher could fill the
 worker meanwhile. The worker then refused the launch after the whole upload.
 `rch exec` therefore asks the worker for the build's disk budget and CPU slots
-as soon as it has the source locks, before it uploads anything. The worker makes
-the same checks as at a launch:
+as soon as it has the source locks, before it uploads anything. The worker checks
+its CPU slots and the disks of the source and the target folder:
 
 - **There is room.** `rch-wkr disk-supervise … hold` writes an ordinary ledger
   entry and stays connected. At the launch the build's supervisor replaces that
   entry with its own in one step, so no other build can get in between.
 - **There is not enough room.** The refusal is the same as before a launch, but
-  nothing has been uploaded. The build goes to another worker or waits.
+  nothing has been uploaded. As after a refused launch, the build goes to
+  another worker or waits if it has a try left, and otherwise ends with exit
+  code 120. A build with a source receipt has only one try.
 - **No answer within 20 seconds, or a worker that cannot hold room.** The build
   uploads as before, and the worker decides at the launch.
 
 The worker frees held room when the client disconnects or is silent for 90
-seconds. The daemon learns from the build's heartbeats that the room is held and
-counts it once. A daemon older than the client counts it twice until the launch,
-so it may let another build wait longer than needed.
+seconds. `RCH_TIMING_SCALE` changes both times. The daemon learns from the
+build's heartbeats that the room is held and counts it once. A daemon older than
+the client counts it twice until the launch, so it may let another build wait
+longer than needed.
 
 What this does not do:
 
 - Other builds cannot use the held slots and space while the source uploads.
+- If the worker first installs a build's Node dependencies, that installation
+  takes the room over. The build then asks again at its launch, and another
+  build can come first.
+- The launch also checks disks that hold neither source nor target, such as the
+  one with the Cargo cache. It can still refuse for those.
 - The upload itself uses disk space, and the budget stays held in full. A worker
   whose free space covers the budget but not the upload as well can still refuse
   the launch.
 - A warm budget is reserved by its own upload, as described above. Only the CPU
-  slots are held for it here.
+  slots are held for it here. The upload's own entry adds one slot to them.
+  Workers up to 2.1.49 count each such upload as 8 slots.
 - Windows workers, `--sync-only` and builds without a disk budget or CPU slots
   are not covered.
 

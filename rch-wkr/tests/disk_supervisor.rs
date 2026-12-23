@@ -77,6 +77,8 @@ impl Fixture {
             .arg(&self.target)
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
+            // The login that runs this test may lend fewer slots than it has.
+            .env("HOME", &self.root)
             .current_dir(&self.target)
             .env(REGISTRY_ENV, &self.registry);
         (receipt, plan, command)
@@ -975,13 +977,21 @@ fn extendable(fixture: &Fixture, limit: u64, body: &str) -> (PathBuf, OwnedGroup
     (path, OwnedGroup::spawn(command, None))
 }
 
-/// The budget of every entry in this fixture's ledger, in admission order.
+/// One number of every entry in this fixture's ledger, in admission order.
 #[cfg(debug_assertions)]
-fn budgets(fixture: &Fixture) -> Vec<u64> {
+fn recorded(fixture: &Fixture, field: &str) -> Vec<Option<u64>> {
     let ledger: Value =
         serde_json::from_slice(&fs::read(fixture.registry.join("ledger.json")).unwrap()).unwrap();
     (ledger["entries"].as_array().unwrap().iter())
-        .map(|entry| entry["budget"].as_u64().unwrap())
+        .map(|entry| entry[field].as_u64())
+        .collect()
+}
+
+#[cfg(debug_assertions)]
+fn budgets(fixture: &Fixture) -> Vec<u64> {
+    recorded(fixture, "budget")
+        .into_iter()
+        .map(Option::unwrap)
         .collect()
 }
 
@@ -1522,6 +1532,22 @@ fn held_room_keeps_other_builds_out_until_its_own_build_takes_it() {
     assert_eq!(refusal["reason"], "capacity_busy");
     assert_eq!(refusal["reserved_slots"], all);
 
+    // The upload of a warm budget has an entry of its own. It is no build: it
+    // runs although every slot is held, and takes one and not eight.
+    let (_, mut plan, mut upload) = fixture.invocation(8 * MIB, 0);
+    plan["source_upload"] = json!(true);
+    upload.arg(plan.to_string()).args([
+        "tracked",
+        "/bin/sh",
+        "-c",
+        "echo ready >receiving; while [ ! -f received ]; do sleep 0.1; done",
+    ]);
+    let upload = OwnedGroup::spawn(upload, None);
+    upload.ready(&fixture.target.join("receiving"));
+    assert_eq!(recorded(&fixture, "cpu_slots"), [Some(all as u64), Some(1)]);
+    fs::write(fixture.target.join("received"), b"done").unwrap();
+    assert_eq!(upload.finish().status.code(), Some(0));
+
     let (_, own) = build(
         Some(&hold),
         "echo ready >ready; while [ ! -f done ]; do sleep 0.1; done; exit 7",
@@ -1559,4 +1585,65 @@ fn held_room_is_refused_like_a_build_and_ends_with_its_client() {
     drop(client);
     assert_eq!(first.exit_code(), Some(0));
     Holder::start(&fixture, 0, all).answered("_HOLD:");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn the_owner_of_a_worker_limits_the_slots_it_lends() {
+    let fixture = Fixture::new();
+    let config = fixture.root.join(".config/rch");
+    fs::create_dir_all(&config).unwrap();
+    let file = config.join("worker.toml");
+    let report = || {
+        let output = Command::new(WORKER)
+            .arg("capabilities")
+            .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
+            .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
+            .env(REGISTRY_ENV, &fixture.registry)
+            // Out of reach of rustup, which would fill this empty home.
+            .env("HOME", &fixture.root)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&fixture.root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let caps: rch_common::WorkerCapabilities = serde_json::from_slice(&output.stdout).unwrap();
+        let cpu = caps.build_cpu_reservation_v1.expect("CPU report");
+        let warned = (caps.probe_warnings.iter()).any(|w| w.contains(file.to_str().unwrap()));
+        (cpu.capacity_slots, warned)
+    };
+    let cpus = u32::try_from(thread::available_parallelism().unwrap().get()).unwrap();
+    assert_eq!(report(), (cpus, false), "no file");
+    for (text, slots, warned) in [
+        ("", cpus, false),
+        ("build_slots = 1", 1, false),
+        ("build_slots = 4294967295", cpus, false),
+        // Not what the owner meant: say so, and keep the worker.
+        ("build_slots = 0", cpus, true),
+        ("build_slots = \"1\"", cpus, true),
+        ("build_slot = 1", cpus, true),
+        ("build_slots 1", cpus, true),
+    ] {
+        fs::write(&file, text).unwrap();
+        assert_eq!(report(), (slots, warned), "{text:?}");
+    }
+
+    // The worker itself keeps to it, whatever a dispatcher asks for.
+    fs::write(&file, "build_slots = 1").unwrap();
+    let first = Holder::start(&fixture, 0, 1);
+    first.answered("_HOLD:");
+    let refusal = Holder::start(&fixture, 0, 1).answered("_CPU_BUDGET:");
+    assert_eq!(refusal["reason"], "capacity_busy");
+    assert_eq!(refusal["capacity_slots"], 1);
+    let (path, mut plan, mut command) = fixture.invocation(8 * MIB, 0);
+    plan["cpu_slots"] = json!(1);
+    command
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", "echo ran >other"]);
+    let build = OwnedGroup::spawn(command, None);
+    assert_eq!(build.finish().status.code(), Some(120));
+    assert!(!fixture.target.join("other").exists());
+    let refusal = receipt(&path, &MARKER.replace("_DISK_", "_CPU_"));
+    assert_eq!(refusal["reason"], "capacity_busy");
+    assert_eq!(refusal["capacity_slots"], 1);
 }

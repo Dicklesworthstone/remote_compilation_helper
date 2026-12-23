@@ -925,6 +925,10 @@ impl BuildDiskBudget {
     pub const PROBE_DEADLINE: &str = "disk probe or scan deadline reached";
     pub const LEDGER_LOCK_DEADLINE: &str = "worker reservation lock deadline";
 
+    /// How long a worker holds a build's room without a sign of life from the
+    /// client (bd-xehux.3).
+    pub const HOLD_SILENCE: std::time::Duration = std::time::Duration::from_secs(90);
+
     /// Apply the operator limit last, including to a conditional cold retry.
     /// Once the same allowance funds both cases, the pool scan is unnecessary.
     #[must_use]

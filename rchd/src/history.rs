@@ -462,12 +462,20 @@ impl ActiveBuildState {
             && !matches!(self.heartbeat_phase, BuildHeartbeatPhase::SyncUp)
     }
 
+    /// Whether the worker holds this build's room during the upload. It lets go
+    /// of a build that is silent for this long, which then cannot say so.
+    fn worker_holds_room(&self) -> bool {
+        self.room_held
+            && self.heartbeat_age()
+                < rch_common::timing::scale_duration(rch_common::BuildDiskBudget::HOLD_SILENCE)
+    }
+
     /// Whether the worker's ledger has this build's disk budget. A warm budget
     /// is not in the room a worker holds: the upload reserves it by itself.
     fn disk_budget_in_ledger(&self) -> bool {
         self.remote_command_started()
             || (self.location == BuildLocation::Remote
-                && self.room_held
+                && self.worker_holds_room()
                 && self.disk_warm_policy.is_none())
     }
 
@@ -2026,7 +2034,7 @@ impl BuildHistory {
                 state.location == BuildLocation::Remote
                     && state.worker_id == worker_id
                     && match state.heartbeat_phase {
-                        BuildHeartbeatPhase::SyncUp => state.room_held,
+                        BuildHeartbeatPhase::SyncUp => state.worker_holds_room(),
                         BuildHeartbeatPhase::Execute => true,
                         _ => false,
                     }
@@ -9223,6 +9231,19 @@ mod tests {
             beat(BuildHeartbeatPhase::SyncUp, false);
             assert_eq!(history.running_slots("worker"), 0);
             assert!(!fits(Instant::now()), "a lost hold covers nothing");
+
+            // The worker lets go of a build that has gone silent.
+            beat(BuildHeartbeatPhase::SyncUp, true);
+            history
+                .active
+                .write()
+                .unwrap()
+                .get_mut(&owner.id)
+                .unwrap()
+                .recovered_heartbeat_age_floor =
+                rch_common::timing::scale_duration(rch_common::BuildDiskBudget::HOLD_SILENCE);
+            assert_eq!(history.running_slots("worker"), 0);
+            assert!(!fits(Instant::now()));
 
             beat(BuildHeartbeatPhase::SyncUp, true);
             let during = Instant::now();

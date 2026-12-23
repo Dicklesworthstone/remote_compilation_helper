@@ -386,6 +386,35 @@ Recommended: total_slots = CPU_cores × 0.8
 
 This leaves headroom for system processes and rsync.
 
+### Lending Fewer Slots Than the Machine Has
+
+`total_slots` is one dispatcher's own setting. A worker that several dispatchers
+use, or that people and agents also work on, can set its own limit for all of
+them together. On the worker, as the user that receives the builds, write
+`~/.config/rch/worker.toml`:
+
+```toml
+# At most this many CPU slots for builds, whoever sends them.
+build_slots = 4
+```
+
+The worker reports the smaller of this number and its CPU count, and refuses
+builds beyond it before they start (`capacity_busy`), so dispatchers send them
+elsewhere. Every dispatcher learns the new number with its next capability
+report; `rch workers capabilities --refresh` asks at once. Running builds go on.
+
+- The limit counts slots, not memory: one large `rustc` can still use several GB.
+- Without the file the worker lends one slot for each CPU. A file with a mistake
+  counts as no file, and the capability report then has a warning about it in
+  `probe_warnings`.
+- A build that wants more slots than the worker lends gets what is free there.
+  Only one that names this worker and sets a larger `-j` itself is refused.
+- The smallest limit is 1. To send no builds to a machine, take it out of each
+  dispatcher's `workers.toml`.
+- It needs an `rch-wkr` newer than 2.1.50 on the worker. Dispatchers choose
+  workers by the reported number since 2.1.49; older ones learn it only from the
+  refusal. Windows workers do not read the file.
+
 ### Network Optimization
 
 There are no per-worker SSH or transfer settings: a `[workers.ssh]` or

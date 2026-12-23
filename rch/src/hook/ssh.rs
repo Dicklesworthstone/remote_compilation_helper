@@ -2386,13 +2386,16 @@ pub(crate) async fn await_room_hold(
     let watched = Arc::clone(&held);
     let watch = tokio::spawn(async move {
         // The worker's process says no more. It ends when the build has the
-        // room, and with the connection.
-        let mut nowhere = tokio::io::sink();
+        // room, and with the connection. Something else in the session may
+        // keep stderr open for longer.
+        let ended = async {
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+            watched.store(false, Ordering::Relaxed);
+        };
         let _ = tokio::join!(
-            tokio::io::copy(&mut stdout, &mut nowhere),
+            ended,
             crate::transfer::read_bounded_output_stream(stderr, MAX_SOURCE_LOCK_OUTPUT_BYTES),
         );
-        watched.store(false, Ordering::Relaxed);
     });
     Ok(Some(RoomHold {
         name,

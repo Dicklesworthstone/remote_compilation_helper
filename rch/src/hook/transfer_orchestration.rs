@@ -1434,13 +1434,16 @@ pub(super) async fn execute_remote_compilation(
         // execution may have started, its exact completion must resolve ownership.
         // A post-command receipt failure has a persisted exit. It cannot
         // cancel preparation or be reclassified as a lost completion.
-        if outcome
+        let failed = outcome
             .as_ref()
-            .is_err_and(|error| !error.is::<SourceReceiptFailure>())
+            .err()
+            .filter(|error| !error.is::<SourceReceiptFailure>())
+            .map(super::remote_failure_exit_code);
+        if let Some(exit) = failed
             && let Some(writer) =
                 durable_lease.filter(|writer| writer.snapshot().recovery.is_some())
         {
-            match recovery::cancel_preparation(writer).await {
+            match recovery::cancel_preparation(writer, exit).await {
                 Ok(true) => {}
                 Ok(false) => {
                     return outcome.map_err(|error| {

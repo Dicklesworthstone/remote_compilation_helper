@@ -6159,7 +6159,13 @@ fn load_recipe(writer: &DurableLeaseWriter) -> anyhow::Result<RecoveryRecipe> {
 /// Cancel only preparation. The remote activity fence drains surviving sync
 /// processes and denies late arrivals before any root becomes writable again.
 /// Once execution might have started, only its exact completion can retire it.
-pub(crate) async fn cancel_preparation(writer: &DurableLeaseWriter) -> anyhow::Result<bool> {
+///
+/// `exit` is what the command returns for this. The lease records the same
+/// code, and a lease whose delivery says otherwise is never acknowledged.
+pub(crate) async fn cancel_preparation(
+    writer: &DurableLeaseWriter,
+    exit: i32,
+) -> anyhow::Result<bool> {
     let recipe = load_recipe(writer)?;
     // A complete source-only upload is an independent successful operation.
     // Lost release acknowledgments must retain that checkpoint for exact
@@ -6186,14 +6192,14 @@ pub(crate) async fn cancel_preparation(writer: &DurableLeaseWriter) -> anyhow::R
     let mut next_recipe = session.recipe.clone();
     next_recipe.preparation_cancelled = true;
     session.persist_next_recipe(next_recipe)?;
-    cancel_source_grant(session).await
+    cancel_source_grant(session, exit).await
 }
 
 /// Cancel the job's source grant (and pair), reap its remote tree, and retire
-/// the recipe with a build-error exit. Callers must have proven that nothing
+/// the recipe with the failure `exit`. Callers must have proven that nothing
 /// of the job can still run remotely: execution never started, its exact
 /// completion was read, or `remote_execution_lost` found it gone.
-async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<bool> {
+async fn cancel_source_grant(mut session: RecoverySession, exit: i32) -> anyhow::Result<bool> {
     session.validate_cancellation_pair()?;
     // Preserve the obligation even when SSH loses the cancellation reply or
     // the wrapper dies after worker retirement. Executed-but-lost attempts use
@@ -6280,7 +6286,7 @@ async fn cancel_source_grant(mut session: RecoverySession) -> anyhow::Result<boo
     }
     session.pair_released()?;
     session.sources_released()?;
-    session.returned(EXIT_BUILD_ERROR)?;
+    session.returned(exit)?;
     session.reconcile_source_cancellation().await?;
     session.retired()?;
     Ok(true)
@@ -6791,8 +6797,10 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
         return Ok(0);
     }
     if !session.recipe.execution_started {
-        cancel_preparation(writer).await?;
-        return Ok(EXIT_BUILD_ERROR);
+        // A cancellation that stopped halfway has already recorded its code.
+        let exit = session.recipe.returned.unwrap_or(EXIT_BUILD_ERROR);
+        cancel_preparation(writer, exit).await?;
+        return Ok(exit);
     }
     if let Some(exit) = session.recipe.returned {
         session.retire_returned().await?;
@@ -6840,7 +6848,7 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
                 worker = %worker.id,
                 "remote execution ended without a completion receipt; retiring it as failed"
             );
-            cancel_source_grant(session).await?;
+            cancel_source_grant(session, EXIT_BUILD_ERROR).await?;
             return Ok(EXIT_BUILD_ERROR);
         }
         // This observation is expected when a wrapper dies before its worker
@@ -6868,7 +6876,7 @@ async fn recover_owned_job_until_retired(writer: &DurableLeaseWriter) -> anyhow:
             remote_exit = exit,
             "resuming source cancellation after execution; retiring it as failed without collecting outputs"
         );
-        cancel_source_grant(session).await?;
+        cancel_source_grant(session, EXIT_BUILD_ERROR).await?;
         return Ok(EXIT_BUILD_ERROR);
     }
     if let Some(retired_exit) =
@@ -9382,7 +9390,7 @@ mod tests {
                     // Pre-execution and execution-lost callers can enter
                     // directly. They must reject the same invalid binding
                     // before publishing intent or contacting the worker.
-                    assert!(cancel_source_grant(session).await.is_err(), "{case}");
+                    assert!(cancel_source_grant(session, 1).await.is_err(), "{case}");
                     assert_eq!(std::fs::read(&writer.path).unwrap(), before, "{case}");
                 }
                 assert!(!owned.snapshot().terminal_acknowledged, "{case}");
@@ -18444,7 +18452,7 @@ func TestValue(t *testing.T) {{
         assert!(error.is::<LocalRetirementPending>());
         let before = writer.snapshot();
         let journal = std::fs::read(&writer.path).unwrap();
-        assert!(cancel_preparation(&writer).await.unwrap());
+        assert!(cancel_preparation(&writer, 1).await.unwrap());
         assert_eq!(writer.snapshot(), before);
         assert_eq!(std::fs::read(&writer.path).unwrap(), journal);
         let recipe = load_recipe(&writer).unwrap();
@@ -19394,7 +19402,7 @@ func TestValue(t *testing.T) {{
         let (_directory, mut session, report) = source_sync_fixture();
         session.source_sync_uploaded(&report).unwrap();
         let writer = session.writer.clone();
-        assert!(!cancel_preparation(&writer).await.unwrap());
+        assert!(!cancel_preparation(&writer, 1).await.unwrap());
         let pending = writer.snapshot();
         let calls = std::cell::Cell::new(0);
         assert!(
@@ -19424,7 +19432,7 @@ func TestValue(t *testing.T) {{
             .await
             .unwrap();
         assert_eq!(calls.get(), 2);
-        assert!(!cancel_preparation(&writer).await.unwrap());
+        assert!(!cancel_preparation(&writer, 1).await.unwrap());
         let mut settled = RecoverySession {
             recipe: load_recipe(&writer).unwrap(),
             writer: writer.clone(),
@@ -19643,12 +19651,112 @@ func TestValue(t *testing.T) {{
             .set_recovery(serde_json::to_value(&recipe).unwrap())
             .unwrap();
         let before = std::fs::read(&writer.path).unwrap();
-        assert!(!cancel_preparation(&writer).await.unwrap());
+        assert!(!cancel_preparation(&writer, 1).await.unwrap());
         assert_eq!(
             std::fs::read(&writer.path).unwrap(),
             before,
             "a started attempt cannot contact the worker's cancellation path or rewrite its journal"
         );
+    }
+
+    /// A worker that refuses to hold room ends the build with 120 while its
+    /// source is still being prepared (bd-xehux.3). The settled source grant
+    /// must say 120 too, or the job is never acknowledged. Only the worker's
+    /// answers come from a fixture.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_build_refused_before_its_upload_is_settled_with_its_own_exit_code() {
+        const CHILD: &str = "RCH_TEST_REFUSED_PREPARATION_ROOT";
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_build_refused_before_its_upload_is_settled_with_its_own_exit_code"
+        );
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            let root = tempfile::tempdir().unwrap().keep();
+            rch_common::testing::write_program(
+                &root.join("ssh"),
+                r#"#!/bin/sh
+cat >/dev/null
+case "$*" in
+  *'set -- RCH_SOURCE_AUTHORITY_NAMESPACE'*) echo 'RCH_SOURCE_AUTHORITY_NAMESPACE current' ;;
+  *'set -- RCH_SOURCE_INTENT_CANCEL'*) printf owned ;;
+  *'set -- RCH_SOURCE_INTENT_FINISHED'*) echo RCH_SOURCE_INTENT_FINISHED ;;
+  *'set -- RCH_SOURCE_CANCELLATION_SETTLED'*)
+    if [ -e "$RCH_TEST_REFUSED_PREPARATION_ROOT/lose-answer" ]; then
+      mv "$RCH_TEST_REFUSED_PREPARATION_ROOT/lose-answer" "$RCH_TEST_REFUSED_PREPARATION_ROOT/lost"
+      exit 255
+    fi
+    echo RCH_SOURCE_CANCELLATION_SETTLED ;;
+  *) exit 11 ;;
+esac
+"#,
+                0o755,
+            );
+            let path = std::env::join_paths(std::iter::once(root.clone()).chain(
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+            ))
+            .unwrap();
+            let output = tokio::time::timeout(
+                Duration::from_secs(30),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST.split_once("::").unwrap().1, "--nocapture"])
+                    .env(CHILD, &root)
+                    .env("PATH", path)
+                    .env_remove("RCH_MOCK_SSH")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("bounded cancellation fixture")
+            .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        };
+
+        let refusal = anyhow::Error::new(crate::transfer::RemoteBuildCpuBudgetExceeded {
+            worker_id: "source-recovery".into(),
+            reason: "capacity_busy".into(),
+            requested_slots: 2,
+            capacity_slots: 4,
+            reserved_slots: 4,
+            started: false,
+            detail: "every slot is held".into(),
+        });
+        let exit = crate::hook::remote_failure_exit_code(&refusal);
+        assert_eq!(exit, 120);
+        let acknowledged = |writer: &DurableLeaseWriter| {
+            writer.record_exit(exit).unwrap();
+            writer.acknowledge_terminal().unwrap();
+            assert!(writer.snapshot().terminal_acknowledged);
+        };
+
+        let (_directory, writer, _worker) = preparation_fixture();
+        assert!(cancel_preparation(&writer, exit).await.unwrap());
+        writer.ensure_released_for_retry().unwrap();
+        acknowledged(&writer);
+
+        // The worker's last answer is lost. Recovery ends with the same code.
+        let (_directory, writer, _worker) = preparation_fixture();
+        std::fs::write(root.join("lose-answer"), b"").unwrap();
+        assert!(cancel_preparation(&writer, exit).await.is_err());
+        assert!(root.join("lost").exists());
+        assert!(!load_recipe(&writer).unwrap().retired);
+        // Recovery takes over only from a client that has ended.
+        let mut wrapper = std::process::Command::new("true").spawn().unwrap();
+        wrapper.wait().unwrap();
+        {
+            let mut lease = writer.lease.lock().unwrap();
+            lease.wrapper_pid = wrapper.id();
+            lease.process_start_ticks = None;
+            lease.boot_id = None;
+            lease.process_birth = None;
+        }
+        writer.persist().unwrap();
+        let owned = recovery_owner::claim_journal(&writer).await.unwrap();
+        let recovered = recover_owned_job_until_retired(&owned).await.unwrap();
+        assert_eq!(recovered, exit);
+        acknowledged(&owned);
     }
 
     /// A real local wrapper dies; the isolated SSH-process fixture supplies
@@ -19792,7 +19900,7 @@ esac
             assert_eq!(std::fs::read(&writer.path).unwrap(), journal, "{mode}");
             assert!(!load_recipe(&writer).unwrap().retired);
             assert!(!writer.snapshot().terminal_acknowledged);
-            assert!(!cancel_preparation(&writer).await.unwrap());
+            assert!(!cancel_preparation(&writer, 1).await.unwrap());
             assert!(writer.ensure_released_for_retry().is_err());
             // A pending observation must release the local recovery gate so
             // another bounded attempt can inspect later worker settlement.

@@ -4605,10 +4605,12 @@ impl TransferPipeline {
         let receiver = match warm_budget {
             Some(budget) => {
                 let source = self.remote_path();
+                // Workers up to 2.1.49 ignore `source_upload` and count an
+                // upload as an old build of eight CPU slots.
                 let plan = serde_json::json!({
                     "probe": [&source], "output": [&source],
                     "receipt": null, "warm_policy": null,
-                    "require_incremental_tracking": true,
+                    "require_incremental_tracking": true, "source_upload": true,
                 });
                 let marker = format!("{}_SOURCE_UPLOAD_DISK_BUDGET:", self.deadline_marker);
                 let refusal = format!(
@@ -18964,7 +18966,7 @@ Number of files transferred: 42
         let hold = ask(build()).await.unwrap().expect("an idle worker");
         drop(hold);
         tokio::time::timeout(Duration::from_secs(20), async {
-            while ask(build()).await.is_err() {
+            while !matches!(ask(build()).await, Ok(Some(_))) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -20290,7 +20292,7 @@ Number of files transferred: 42
             let plan: serde_json::Value = serde_json::from_slice(captured[5]).unwrap();
             assert_eq!(
                 plan,
-                serde_json::json!({"probe": [remote], "output": [remote], "receipt": null, "warm_policy": null, "require_incremental_tracking": true})
+                serde_json::json!({"probe": [remote], "output": [remote], "receipt": null, "warm_policy": null, "require_incremental_tracking": true, "source_upload": true})
             );
             assert_eq!(captured[6], b"standalone");
             assert_eq!(captured[7], b"rsync");

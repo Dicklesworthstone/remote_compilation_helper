@@ -11,7 +11,7 @@ use std::ffi::OsString;
 #[cfg(unix)]
 mod ledger;
 #[cfg(unix)]
-pub(super) use ledger::probe_build_reservations;
+pub(super) use ledger::{probe_build_reservations, slot_limit};
 #[cfg(unix)]
 mod scan;
 
@@ -146,6 +146,8 @@ mod unix {
         growth_limit: Option<u64>,
         floor: u64,
         cpu_slots: Option<u32>,
+        /// The command only receives a build's source, and is no build itself.
+        source_upload: bool,
         marker: String,
         target: PathBuf,
         probes: Vec<PathBuf>,
@@ -201,7 +203,7 @@ mod unix {
                 finalization: duration(2),
                 receipt: duration(300),
                 bootstrap: duration(40),
-                hold_silence: duration(90),
+                hold_silence: scale.duration(rch_common::BuildDiskBudget::HOLD_SILENCE),
             })
         }
 
@@ -369,6 +371,7 @@ mod unix {
                 growth_limit,
                 floor: unsigned(floor, false)?,
                 cpu_slots,
+                source_upload: flag(&plan, "source_upload")?,
                 marker: marker.to_owned(),
                 target: absolute(&Value::String(text(target)?.to_owned()))?,
                 probes: path_list(&plan, "probe")?,
@@ -1475,33 +1478,37 @@ mod unix {
                 invocation.warm.as_ref(),
                 invocation.strict,
             )?);
-            let reservation = ledger::Reservation {
+            let mut reservation = ledger::Reservation {
                 boot: owner.boot.clone(),
                 group: owner.group,
                 leader_start: owner.start.clone(),
                 devices: scanner.devices.clone(),
                 budget: invocation.budget,
                 floor: invocation.floor,
-                cpu: invocation
-                    .cpu_slots
-                    .map(ledger::CpuReservation::for_worker)
-                    .transpose()?,
+                cpu: None,
                 takes_over: invocation.hold.clone(),
             };
+            let (cpu_slots, source_upload) = (invocation.cpu_slots, invocation.source_upload);
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
-            let admitted = reservation.clone();
-            let (admission, written) = Pending::spawn(
+            let (admission, written, admitted) = Pending::spawn(
                 timing.admission,
                 rch_common::BuildDiskBudget::PROBE_DEADLINE,
                 move || {
+                    // Reads the worker's own slot limit from a disk that may
+                    // stall, so not on the supervisor's thread.
+                    reservation.cpu = match cpu_slots {
+                        Some(slots) => Some(ledger::CpuReservation::for_worker(slots)?),
+                        None if source_upload => Some(ledger::CpuReservation::for_source_upload()?),
+                        None => None,
+                    };
                     let admission = ledger::Registry::open(timing.reservation_lock)?.admit(
                         &reservation,
                         || admitted_scanner.sample(),
                         || admission_heartbeat.progress(b'H'),
                     )?;
                     let written = ledger::Written::new(&reservation, &admission);
-                    Ok((admission, written))
+                    Ok((admission, written, reservation))
                 },
             )?
             .wait(heartbeat, signals)?;
@@ -1949,6 +1956,7 @@ mod unix {
                 ("receipt_initialized", Value::Null),
                 ("require_incremental_tracking", json!(1)),
                 ("cargo_cache_required", json!("yes")),
+                ("source_upload", json!(1)),
                 ("cpu_slots", Value::Null),
                 ("cpu_slots", json!(0)),
                 ("cpu_slots", json!(-1)),

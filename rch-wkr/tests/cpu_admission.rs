@@ -54,6 +54,8 @@ impl Job {
             ])
             .env("RCH_TIMING_SCALE", "1")
             .env("TOKIO_WORKER_THREADS", "0")
+            // The login that runs this test may lend fewer slots than it has.
+            .env("HOME", &root)
             .env(
                 rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
                 registry,

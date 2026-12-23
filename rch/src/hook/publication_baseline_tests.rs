@@ -1390,7 +1390,7 @@ async fn publication_suitability_refuses_dangling_symlink_prefix_before_executio
     // The refused session is still cancellable preparation: the cancel path
     // journals the cancellation before its remote half, which this fixture's
     // unresolvable worker host must fail.
-    let error = cancel_preparation(&session.writer).await.unwrap_err();
+    let error = cancel_preparation(&session.writer, 1).await.unwrap_err();
     assert!(
         error
             .to_string()

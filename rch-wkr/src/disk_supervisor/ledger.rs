@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
+use std::num::NonZeroU32;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
@@ -99,9 +100,23 @@ impl From<&Reservation> for Hold {
 pub(super) struct CpuReservation {
     pub slots: u32,
     pub capacity: u32,
+    /// Refuse the build when the slots do not fit, instead of only recording
+    /// them.
+    pub required: bool,
 }
 
 impl CpuReservation {
+    /// The one slot of a source upload's receiver. Without it the upload would
+    /// count as an unknown old build and take [`LEGACY_CPU_SLOTS`] from others.
+    /// It is never refused for CPU: the slots its own build needs are asked for
+    /// by the held room and by the launch.
+    pub(super) fn for_source_upload() -> Result<Self> {
+        Ok(Self {
+            required: false,
+            ..Self::for_worker(1)?
+        })
+    }
+
     pub(super) fn for_worker(slots: u32) -> Result<Self> {
         let unavailable = |detail| {
             let mut failure = Failure::unavailable(detail);
@@ -112,15 +127,51 @@ impl CpuReservation {
             });
             failure
         };
-        let capacity = std::thread::available_parallelism()
-            .map_err(|error| unavailable(format!("worker CPU capacity unavailable: {error}")))?;
-        let capacity = u32::try_from(capacity.get())
-            .map_err(|_| unavailable("worker CPU capacity exceeds supported range".to_owned()))?;
+        let capacity = build_slots().map_err(unavailable)?;
         if slots == 0 || capacity == 0 {
             return Err(unavailable("invalid worker CPU reservation".to_owned()));
         }
-        Ok(Self { slots, capacity })
+        Ok(Self {
+            slots,
+            capacity,
+            required: true,
+        })
     }
+}
+
+/// CPU slots that builds may hold here together: one for each CPU, or fewer if
+/// the worker's owner says so.
+fn build_slots() -> std::result::Result<u32, String> {
+    let cpus = std::thread::available_parallelism()
+        .map_err(|error| format!("worker CPU capacity unavailable: {error}"))?;
+    let cpus = u32::try_from(cpus.get())
+        .map_err(|_| "worker CPU capacity exceeds supported range".to_owned())?;
+    // A mistake in the file must not take the worker away. The capability
+    // report shows it.
+    let limit = slot_limit().ok().flatten();
+    Ok(limit.map_or(cpus, |limit| cpus.min(limit.get())))
+}
+
+/// `build_slots` from `~/.config/rch/worker.toml` of the login that receives
+/// the builds (bd-hucur). Each login has its own ledger, and so its own limit.
+pub(crate) fn slot_limit() -> std::result::Result<Option<NonZeroU32>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WorkerFile {
+        build_slots: Option<NonZeroU32>,
+    }
+    let Some(home) = dirs::home_dir() else {
+        return Ok(None);
+    };
+    let path = home.join(".config/rch/worker.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{} is not applied: {error}", path.display())),
+    };
+    toml::from_str::<WorkerFile>(&text)
+        .map(|file| file.build_slots)
+        .map_err(|error| format!("{} is not applied: {}", path.display(), error.message()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -854,9 +905,7 @@ pub(crate) fn probe_build_reservations(paths: &[PathBuf]) -> Result<BuildReserva
         Registry::root_path(),
         paths,
         // The same count CPU admission uses. Without it, report disk alone.
-        std::thread::available_parallelism()
-            .ok()
-            .and_then(|count| u32::try_from(count.get()).ok()),
+        build_slots().ok(),
         Instant::now() + Duration::from_millis(250),
     )
 }
@@ -1016,7 +1065,7 @@ fn fits(records: &[Entry], reservation: &Reservation, free: &Samples) -> bool {
 const LEGACY_CPU_SLOTS: u32 = 8;
 
 fn cpu_admission(records: &[Entry], reservation: &Reservation) -> Option<CpuRefusal> {
-    let cpu = reservation.cpu?;
+    let cpu = reservation.cpu.filter(|cpu| cpu.required)?;
     let (capacity_slots, reserved_slots) = cpu_charges(records, cpu.capacity);
     Some(CpuRefusal {
         requested_slots: cpu.slots,
@@ -1881,9 +1930,60 @@ mod tests {
 
     fn cpu_request(slots: u32, capacity: u32, devices: &[u64]) -> Reservation {
         Reservation {
-            cpu: Some(CpuReservation { slots, capacity }),
+            cpu: Some(CpuReservation {
+                slots,
+                capacity,
+                required: true,
+            }),
             ..request(GIB, 0, devices)
         }
+    }
+
+    #[test]
+    fn a_source_upload_takes_one_slot_and_is_never_refused_for_cpu() {
+        let fixture = Fixture::new();
+        let mut held = Entry::from(&cpu_request(4, 4, &[1]));
+        held.group = 600;
+        fixture.write_entries(vec![held]);
+        let admit = |reservation: &Reservation| {
+            fixture.registry.admit_with(
+                reservation,
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500, 600])),
+            )
+        };
+        // All slots are held for the build whose source this is.
+        let mut upload = cpu_request(1, 4, &[1]);
+        upload.cpu = Some(CpuReservation {
+            capacity: 4,
+            ..CpuReservation::for_source_upload().unwrap()
+        });
+        admit(&upload).unwrap();
+        let (entries, _) = fixture.registry.read().unwrap();
+        assert_eq!(entries[1].cpu_slots, Some(1));
+        assert_eq!(cpu_charges(&entries, 4), (4, 5));
+
+        // Another build is refused, by one slot more and not by eight.
+        let mut other = cpu_request(1, 4, &[1]);
+        other.group = 700;
+        let refusal = admit(&other).err().unwrap();
+        assert_eq!(refusal.cpu.unwrap().reserved_slots, 5);
+
+        // Its disk room is checked as before.
+        let fixture = Fixture::new();
+        upload.budget = 21 * GIB;
+        let refusal = fixture
+            .registry
+            .admit_with(
+                &upload,
+                &mut || Ok((BTreeMap::from([(1, 20 * GIB)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[500])),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(refusal.reason, "admission");
     }
 
     #[test]
@@ -1943,6 +2043,7 @@ mod tests {
             Some(CpuReservation {
                 slots: 4,
                 capacity: 4,
+                required: true,
             }),
         ] {
             for leader_state in ['S', 'Z'] {

@@ -6673,6 +6673,13 @@ struct GcDecision {
     root: String,
 }
 
+/// Reports `rch gc` adds only when asked.
+#[derive(Debug, Clone, Copy)]
+struct GcExtras {
+    retained: bool,
+    scratch: bool,
+}
+
 /// `rch gc` (bead 6dj11, extended): enumerate every root rch writes to, decide
 /// per dir, and — only with `--apply` — collect what cleared every gate.
 ///
@@ -6686,13 +6693,6 @@ struct GcDecision {
 /// removal command re-checks every gate on the worker immediately before each
 /// `rm`, so the enumerate→apply window cannot delete a build that started in
 /// between.
-/// Reports `rch gc` adds only when asked.
-#[derive(Debug, Clone, Copy)]
-struct GcExtras {
-    retained: bool,
-    scratch: bool,
-}
-
 async fn handle_gc(
     dry_run: bool,
     apply: bool,

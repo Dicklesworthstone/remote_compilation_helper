@@ -13,6 +13,10 @@ RCH has three primary configuration surfaces:
 3. **Daemon settings** (`daemon.toml`) for health checks, SSH pooling, the
    build queue, worker cache cleanup, project lanes and the daemon's log level.
 
+These belong to the machine that sends the builds. A worker has one optional
+file of its own, `worker.toml`, which limits
+[the slots it lends](workers.md#lending-fewer-slots-than-the-machine-has).
+
 ## Precedence (Hook/CLI Config)
 
 For `rch` (the hook/CLI), the effective configuration is resolved in this order
