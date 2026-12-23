@@ -3,6 +3,7 @@
 //! Handles incoming shell hook requests, classifies commands,
 //! and routes compilation commands to remote workers.
 
+use crate::command_ledger::CommandResult;
 use crate::config::load_config;
 use crate::error::{ArtifactRetrievalWarning, DaemonError, TransferError};
 use crate::state::primitives::atomic_write_private;
@@ -1869,6 +1870,8 @@ fn exit_with_local_run(
         // Keep stdout exclusive to the receipt, as for a remote payload.
         child.stdout(std::io::stderr());
     }
+    // Before it runs: whoever stops it now stops a local run, not a lost job.
+    crate::command_ledger::end(CommandResult::RanHere, None);
     let started = std::time::Instant::now();
     let status = child.status();
     let duration_ms = timing
@@ -6457,6 +6460,9 @@ pub async fn run_exec(
         config.self_healing.hook_starts_daemon,
     )?;
     let wrapper_id = durable_lease.wrapper_id();
+    if !sync_only {
+        crate::command_ledger::start(&wrapper_id, &project);
+    }
 
     config.general.socket_path =
         durable_lease.bind_daemon_socket(Path::new(&config.general.socket_path))?;
@@ -6744,6 +6750,7 @@ pub async fn run_exec(
         if selection_cancelled_before_start(&response) {
             durable_lease.confirm_selection_cancelled()?;
             reporter.summary("[RCH] cancelled before remote admission");
+            crate::command_ledger::end(CommandResult::Cancelled, Some(130));
             std::process::exit(130);
         }
         let Some(worker) = response.worker.clone() else {
@@ -6882,6 +6889,7 @@ pub async fn run_exec(
                 ExecRefusal::new(RefusalSource::Reservation).with_history(&wrapper_id, &attempts),
             );
         }
+        crate::command_ledger::has_worker();
         if !selected_worker_is_requested(&worker.id, &current_query_preferred) {
             let requested = current_query_preferred
                 .iter()
@@ -7456,6 +7464,14 @@ pub async fn run_exec(
                         );
                         reporter.summary_critical("[RCH] compiler output retained; artifact delivery failed, so caller-local success records were withheld");
                     }
+                    // No envelope is built here to take the result from.
+                    let end = match remote_run_result(&result.stderr, result.exit_code) {
+                        CommandResult::Answered if result.cargo_stdout.is_none() => {
+                            CommandResult::NoResult
+                        }
+                        end => end,
+                    };
+                    crate::command_ledger::end(end, Some(result.exit_code));
                     std::process::exit(result.exit_code);
                 }
                 if result.exit_code == 0 {
@@ -7756,6 +7772,9 @@ pub async fn run_exec(
                             "Failed to persist acknowledged durable lease terminal state: {}",
                             error
                         );
+                    }
+                    if worker_failed_the_command(&result.stderr, result.exit_code) {
+                        crate::command_ledger::end(CommandResult::NoResult, Some(result.exit_code));
                     }
                     emit_exec_envelope(&ExecResultEnvelope {
                         api_version: "1.0",
@@ -8254,6 +8273,9 @@ pub async fn run_exec(
                         strict_remote_for_exhausted_admission(require_remote, job),
                         now_unix_ms(),
                     ));
+                } else {
+                    // Its last worker failed it. The code can still be 101.
+                    crate::command_ledger::end(CommandResult::NoResult, Some(code));
                 }
                 if release_acknowledged && let Err(error) = durable_lease.acknowledge_terminal() {
                     warn!(
@@ -8619,8 +8641,8 @@ use remote_result::{
     compiler_retry_allowed, detect_cargo_workspace_inheritance_failure,
     detect_worker_system_dependency_failure, emit_exec_envelope, emit_source_sync_envelope,
     is_runtime_fault_signal, is_toolchain_failure, killed_compiler_note, machine_output,
-    remote_failure_is_disk_full, remote_failure_is_worker_fault, retryable_runtime_signal,
-    set_machine_output, signal_name,
+    remote_failure_is_disk_full, remote_failure_is_worker_fault, remote_run_result,
+    retryable_runtime_signal, set_machine_output, signal_name, worker_failed_the_command,
 };
 
 // The remote cargo target-dir resolution / naming / command-rewrite cluster

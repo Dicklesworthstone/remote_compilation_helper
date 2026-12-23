@@ -185,10 +185,12 @@ pub async fn force_kill_build(_build_id: &str) -> Result<()> {
 }
 
 /// Render comprehensive status from daemon API response.
+#[allow(clippy::too_many_arguments)]
 pub fn render_full_status(
     status: &DaemonFullStatusResponse,
     show_workers: bool,
     show_jobs: bool,
+    commands: Option<&crate::command_ledger::CommandCounts>,
     convergence: Option<&crate::status_types::RepoConvergenceStatusFromApi>,
     remediation_hints: &[crate::status_types::RemediationHint],
     posture: &crate::status_types::SystemPosture,
@@ -200,6 +202,7 @@ pub fn render_full_status(
         status,
         show_workers,
         show_jobs,
+        commands,
         convergence,
         remediation_hints,
         posture,
@@ -213,6 +216,7 @@ fn render_full_status_to<W: Write>(
     status: &DaemonFullStatusResponse,
     show_workers: bool,
     show_jobs: bool,
+    commands: Option<&crate::command_ledger::CommandCounts>,
     convergence: Option<&crate::status_types::RepoConvergenceStatusFromApi>,
     remediation_hints: &[crate::status_types::RemediationHint],
     posture: &crate::status_types::SystemPosture,
@@ -298,6 +302,17 @@ fn render_full_status_to<W: Write>(
         style.highlight(&status.stats.total_builds.to_string()),
         success_rate
     )?;
+    // The builds above are attempts on workers, from the daemon's history.
+    if let Some(commands) = commands {
+        writeln!(
+            out,
+            "  {} ({}h) {} {}",
+            style.key("Commands"),
+            commands.window_hours,
+            style.muted(":"),
+            commands.summary()
+        )?;
+    }
 
     if let Some(test_stats) = &status.test_stats {
         let scope = match &test_stats.scope {
@@ -1789,6 +1804,12 @@ mod tests {
                 &status,
                 false,
                 false,
+                Some(&crate::command_ledger::CommandCounts {
+                    window_hours: 24,
+                    answered: 1,
+                    refused: 2,
+                    ..Default::default()
+                }),
                 None,
                 &[],
                 &crate::status_types::SystemPosture::RemoteReady,
@@ -1796,6 +1817,9 @@ mod tests {
             )
             .expect("render");
             let output = String::from_utf8(buf).expect("utf8 output");
+            assert!(output.contains(
+                "Commands (24h) : 1 of 3 got their result from a worker (33%), 2 refused\n"
+            ));
             assert!(output.contains(&format!("Test commands ({expected})")));
             assert!(output.contains("3 total, 67% command success rate"));
             assert_eq!(output.contains("build failures 1"), has_reasons);
@@ -1829,12 +1853,15 @@ mod tests {
             false,
             false,
             None,
+            None,
             &[],
             &crate::status_types::SystemPosture::RemoteReady,
             &Theme::new(false, true, false),
         )
         .unwrap();
         let text = String::from_utf8(buf).unwrap();
+        // No command recorded on this machine yet: no line, not a rate of 0%.
+        assert!(!text.contains("Commands ("));
         assert!(text.contains("worker refusals 10"));
         assert!(text.contains(
             "Worker refusal codes  RCH-E330 4, RCH_SOURCE_LOCK_UNAVAILABLE 3, unknown 2, +1 more"
@@ -1880,6 +1907,7 @@ mod tests {
             &status,
             true,
             false,
+            None,
             None,
             &[],
             &crate::status_types::SystemPosture::RemoteReady,
@@ -1952,6 +1980,7 @@ mod tests {
             false,
             true,
             None,
+            None,
             &[],
             &crate::status_types::SystemPosture::RemoteReady,
             &style,
@@ -2010,6 +2039,7 @@ mod tests {
             false,
             true,
             None,
+            None,
             &[],
             &crate::status_types::SystemPosture::RemoteReady,
             &style,
@@ -2035,6 +2065,7 @@ mod tests {
             &status,
             true,
             false,
+            None,
             None,
             &[],
             &crate::status_types::SystemPosture::RemoteReady,

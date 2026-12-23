@@ -1887,6 +1887,24 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
     std::fs::write(config_dir.join("config.toml"),
         "[general]\nrole = \"dispatcher\"\n[self_healing]\nhook_starts_daemon = false\ndaemon_installs_hooks = false\n").unwrap();
     std::fs::write(config_dir.join("workers.toml"), "workers = []\n").unwrap();
+    // The count of commands is in a file too, so it needs no daemon either.
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let row = serde_json::json!({
+        "id": "rchw-counted",
+        "project": "fixture",
+        "started_unix_ms": now,
+        "event": "ended",
+        "ended_unix_ms": now,
+        "result": "answered",
+        "exit_code": 0,
+    });
+    std::fs::write(state_dir.join("commands.jsonl"), format!("{row}\n")).unwrap();
+    let counted = "1 of 1 got their result from a worker (100%)";
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let spawn_cargo = |managed: bool| {
         let cargo_home = temp.path().join(if managed {
@@ -1943,6 +1961,7 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
             .env("XDG_CACHE_HOME", temp.path().join("cache"))
             .env("XDG_CONFIG_HOME", temp.path().join("xdg-config"))
             .env("RCH_CONFIG_DIR", &config_dir)
+            .env("RCH_STATE_HOME", &state_dir)
             .env("RCH_SOCKET_PATH", temp.path().join("absent.sock"))
             .env("RCH_LOG_LEVEL", "warn")
             .env_remove("RUST_LOG")
@@ -1976,6 +1995,7 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
         1,
         "{stderr}"
     );
+    assert_eq!(stderr.matches(counted).count(), 1, "{stderr}");
     for args in [
         vec!["status"],
         vec!["status", "--fleet"],
@@ -1998,6 +2018,8 @@ fn dispatcher_local_build_warning_reaches_status_doctor_and_watch_without_daemon
                 )
             });
         assert_attribution(warning);
+        assert_eq!(value["error"]["context"]["commands_24h"], counted);
+        assert!(!stderr.contains(counted), "{stderr}");
     }
     // A reachable service with a malformed response must preserve the same
     // warning. These sockets test protocol errors, not a healthy real daemon.
@@ -5058,8 +5080,10 @@ struct FallbackGateRun {
     #[cfg(target_os = "linux")]
     only_locked_metadata: bool,
     incidents: Vec<serde_json::Value>,
+    commands: Vec<serde_json::Value>,
     job_leases: Vec<rch_common::job_identity::DurableJobLease>,
     lease_at_local_start: Option<rch_common::job_identity::DurableJobLease>,
+    commands_at_local_start: Vec<serde_json::Value>,
     #[cfg(target_os = "linux")]
     corpus: String,
     #[cfg(target_os = "linux")]
@@ -5532,6 +5556,23 @@ impl FallbackGateRun {
         serde_json::from_str(line).expect("exec envelope is JSON")
     }
 
+    /// `rch status` counts commands from these two rows (bd-xpan4.7).
+    fn assert_counted_as(&self, result: &str) {
+        let [started, ended] = &self.commands[..] else {
+            panic!("{result}: {:?}; stderr={}", self.commands, self.stderr);
+        };
+        assert_eq!(started["event"], "started", "{started}");
+        assert!(started["pid"].is_u64(), "{started}");
+        assert_eq!(ended["event"], "ended", "{ended}");
+        assert_eq!(ended["result"], result, "{ended}; stderr={}", self.stderr);
+        for row in [started, ended] {
+            assert_eq!(
+                row["id"], self.job_leases[0].identity.local_wrapper_id,
+                "{row}"
+            );
+        }
+    }
+
     fn assert_remote_measurements(&self, classified: bool) {
         let parameter = |route: &str, name: &str| {
             self.daemon_requests
@@ -5712,11 +5753,15 @@ fn run_isolated_exec_with_env(
     }
     let sentinel = root.join("local-cargo-ran");
     let local_lease = root.join("lease-at-local-start.json");
+    let local_commands = root.join("commands-at-local-start.jsonl");
     let cargo = bin.join("cargo");
     std::fs::write(
         &cargo,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
+             [ ! -f \"$RCH_STATE_HOME/commands.jsonl\" ] || while IFS= read -r line; do\n\
+                 printf '%s\\n' \"$line\"\n\
+             done < \"$RCH_STATE_HOME/commands.jsonl\" > '{}'\n\
              for lease in \"$RCH_STATE_HOME\"/job-leases/*.json; do\n\
                  [ -f \"$lease\" ] || continue\n\
                  while IFS= read -r line || [ -n \"$line\" ]; do\n\
@@ -5724,6 +5769,7 @@ fn run_isolated_exec_with_env(
                  done < \"$lease\"\n\
              done > '{}'\n",
             sentinel.display(),
+            local_commands.display(),
             local_lease.display(),
         ),
     )
@@ -5844,6 +5890,15 @@ fn run_isolated_exec_with_env(
         .lines()
         .map(|line| serde_json::from_str(line).expect("incident ledger line is JSON"))
         .collect();
+    let command_rows = |path: std::path::PathBuf| {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("command ledger line is JSON"))
+            .collect::<Vec<serde_json::Value>>()
+    };
+    let commands = command_rows(state_dir.join("commands.jsonl"));
+    let commands_at_local_start = command_rows(local_commands);
     let job_leases = match std::fs::read_dir(state_dir.join("job-leases")) {
         Ok(entries) => entries
             .map(|entry| entry.unwrap().path())
@@ -5877,8 +5932,10 @@ fn run_isolated_exec_with_env(
                 )
         }),
         incidents,
+        commands,
         job_leases,
         lease_at_local_start,
+        commands_at_local_start,
         #[cfg(target_os = "linux")]
         corpus: std::fs::read_to_string(home.join(".cache/rch/rabs-corpus/invocations.ndjsonl"))
             .unwrap_or_default(),
@@ -5943,6 +6000,11 @@ fn assert_unavailable_daemon_retires_unadmitted_lease(fixture: FallbackDaemonFix
             lease.exit_code.is_none(),
             "no remote command ran; {context}"
         );
+        run.assert_counted_as(if expected_exit == 0 {
+            "ran_here"
+        } else {
+            "refused"
+        });
         if expected_exit == 0 {
             assert_eq!(
                 run.lease_at_local_start.as_ref(),
@@ -6018,6 +6080,8 @@ fn exec_uncertain_selection_retains_lease_without_local_execution() {
         assert_eq!(error["success"], false, "{error}");
         assert!(error.get("refusal").is_none() && error.get("admission").is_none());
         assert!(error.get("command_started").is_none());
+        // This ends with an RCH error, not with an envelope.
+        run.assert_counted_as("refused");
     }
 }
 
@@ -6154,9 +6218,11 @@ fn exec_transfer_skip_preserves_cancellation_and_unconfirmed_completion() {
             assert!(lease.terminal_acknowledged, "{lease:?}");
             assert_eq!(lease.exit_code, Some(exit_code));
             assert_eq!(run.envelope()["remote_exit_code"], exit_code);
+            run.assert_counted_as("cancelled");
         } else {
             assert!(!lease.terminal_acknowledged, "{lease:?}");
             assert!(lease.exit_code.is_none(), "{lease:?}");
+            run.assert_counted_as("no_result");
         }
     }
 }
@@ -6470,6 +6536,7 @@ fn exec_cargo_child_fault_is_reported_under_the_live_owner_before_release() {
     let record: serde_json::Value = serde_json::from_str(&run.corpus).unwrap();
     assert_eq!(record["outcome_kind"], "shell_status");
     assert_eq!(record["outcome_value"], 101);
+    run.assert_counted_as("no_result");
 }
 
 /// A runner can print a genuine Cargo diagnostic after starting a test or
@@ -6536,6 +6603,8 @@ fn exec_runner_diagnostics_cannot_replay_a_completed_payload() {
             "{args:?}: {:?}",
             run.daemon_requests
         );
+        // Exit 101 or 1, and still the worker's fault and not an answer.
+        run.assert_counted_as("no_result");
     }
 }
 
@@ -6566,6 +6635,7 @@ fn exec_unconfirmed_transport_cannot_produce_a_wait_or_authorize_fallback() {
         assert_eq!(output["outcome"], "transport_error", "{output}");
         assert!(output.get("remote_exit_code").is_none());
         assert_eq!(output["admission"]["terminal_acknowledged"], false);
+        run.assert_counted_as("no_result");
         assert_eq!(run.job_leases.len(), 1);
         assert!(!run.job_leases[0].terminal_acknowledged);
         assert!(run.job_leases[0].exit_code.is_none());
@@ -6885,6 +6955,9 @@ fn exec_allow_local_fallback_true_still_falls_back_locally() {
             .incident("RCH-I011")
             .unwrap_or_else(|| panic!("no RCH-I011 fallback incident: {:?}", run.incidents));
         assert_eq!(fallback["local_fallback_allowed"], true, "{context}");
+        run.assert_counted_as("ran_here");
+        // It counts before it runs, so killing it there leaves no lost job.
+        assert_eq!(run.commands_at_local_start, run.commands, "{context}");
     }
 }
 
@@ -7684,6 +7757,7 @@ fn a_lost_receipt_still_names_its_job() {
             .iter()
             .filter(|request| request.starts_with("GET /select-worker?"));
         assert_eq!(selections.count(), 1, "{context}");
+        run.assert_counted_as("no_result");
     }
 }
 
@@ -7805,6 +7879,13 @@ fn completed_jobs_preserve_signal_exits_and_result_collection_without_replay() {
             envelope["admission"]["terminal_acknowledged"], true,
             "{context}"
         );
+        // A program's own 102, 103 or 120 is its answer. A killed one gave none.
+        run.assert_counted_as(if exit_code < 128 {
+            "answered"
+        } else {
+            "no_result"
+        });
+        assert_eq!(run.commands[1]["exit_code"], exit_code, "{context}");
     }
 }
 

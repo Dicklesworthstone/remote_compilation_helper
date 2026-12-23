@@ -470,7 +470,8 @@ pub use incident::{
 };
 #[cfg(feature = "full")]
 pub use incident_ledger::{
-    IncidentFilter, IncidentLedger, IncidentLedgerConfig, LedgerReadStats, default_ledger_path,
+    IncidentFilter, IncidentLedger, IncidentLedgerConfig, JsonlLedger, LedgerReadStats,
+    default_ledger_path,
 };
 #[cfg(feature = "full")]
 pub use placement::{

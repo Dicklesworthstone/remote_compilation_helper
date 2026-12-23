@@ -643,6 +643,9 @@ pub struct CancelledBuildInfo {
     pub worker_id: String,
     pub project_id: String,
     pub slots_released: u32,
+    /// Its `rch exec` job, so that the caller can count it as cancelled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_wrapper_id: Option<String>,
 }
 
 // ============================================================================
@@ -18861,6 +18864,7 @@ mod tests {
                 worker_id: "w1".to_string(),
                 project_id: "p1".to_string(),
                 slots_released: 4,
+                local_wrapper_id: None,
             }],
             message: None,
         };

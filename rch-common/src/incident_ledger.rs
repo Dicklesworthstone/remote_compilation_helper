@@ -22,7 +22,10 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::incident::{IncidentEvent, IncidentReasonCode};
 
@@ -160,14 +163,16 @@ impl IncidentFilter {
 /// Append-only incident ledger.
 #[derive(Debug, Clone)]
 pub struct IncidentLedger {
-    config: IncidentLedgerConfig,
+    file: JsonlLedger<IncidentEvent>,
 }
 
 impl IncidentLedger {
     /// Construct from explicit config.
     #[must_use]
     pub fn new(config: IncidentLedgerConfig) -> Self {
-        Self { config }
+        Self {
+            file: JsonlLedger::new(config),
+        }
     }
 
     /// Construct for an explicit path with default bounds.
@@ -179,26 +184,83 @@ impl IncidentLedger {
     /// The ledger file path.
     #[must_use]
     pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// Append one event. Free-form `details` values are routed through the
+    /// shared secret redactor at write time (bd-53ga7) so an injected secret
+    /// never reaches the persisted ledger. Incident logging must never break a
+    /// build: callers log a returned failure and go on.
+    pub fn append(&self, event: &IncidentEvent) -> std::io::Result<()> {
+        self.file.append(&event.redacted())
+    }
+
+    /// Read every parseable event, tolerating (and counting) corrupt lines.
+    #[must_use]
+    pub fn read_all(&self) -> Vec<IncidentEvent> {
+        self.read_all_with_stats().0
+    }
+
+    /// Read with parse/skip statistics. A missing file yields an empty result.
+    #[must_use]
+    pub fn read_all_with_stats(&self) -> (Vec<IncidentEvent>, LedgerReadStats) {
+        self.file.read_all_with_stats()
+    }
+
+    /// Read events matching `filter`, newest-last (file order).
+    #[must_use]
+    pub fn query(&self, filter: &IncidentFilter) -> Vec<IncidentEvent> {
+        self.read_all()
+            .into_iter()
+            .filter(|e| filter.matches(e))
+            .collect()
+    }
+
+    /// Compact the ledger to the most-recent `max_entries` parseable events,
+    /// dropping corrupt lines.
+    pub fn compact(&self) -> std::io::Result<()> {
+        self.file.compact()
+    }
+}
+
+/// A bounded JSONL file of `T`, one object per line, that several processes
+/// append to at once.
+#[derive(Debug, Clone)]
+pub struct JsonlLedger<T> {
+    config: IncidentLedgerConfig,
+    row: PhantomData<T>,
+}
+
+impl<T: Serialize + DeserializeOwned> JsonlLedger<T> {
+    /// Construct from explicit config.
+    #[must_use]
+    pub fn new(config: IncidentLedgerConfig) -> Self {
+        Self {
+            config,
+            row: PhantomData,
+        }
+    }
+
+    /// The ledger file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
         &self.config.path
     }
 
-    /// Append one event. Creates the parent directory on first write. Triggers
+    /// Append one row. Creates the parent directory on first write. Triggers
     /// a retention compaction when the file exceeds `max_bytes`.
     ///
     /// Best-effort durability: a write failure is returned, not swallowed, so
-    /// callers on non-critical paths can log-and-continue (incident logging
-    /// must never break a build).
-    pub fn append(&self, event: &IncidentEvent) -> std::io::Result<()> {
+    /// callers on non-critical paths can log-and-continue.
+    pub fn append(&self, row: &T) -> std::io::Result<()> {
         if let Some(parent) = self.config.path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
         }
         // One JSON object per line. serde_json::to_string never embeds a raw
-        // newline, so line framing stays intact. Free-form `details` values are
-        // routed through the shared secret redactor at write time (bd-53ga7) so
-        // an injected secret never reaches the persisted ledger.
-        let mut line = serde_json::to_string(&event.redacted())
+        // newline, so line framing stays intact.
+        let mut line = serde_json::to_string(row)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         line.push('\n');
 
@@ -240,15 +302,10 @@ impl IncidentLedger {
             .open(PathBuf::from(path))
     }
 
-    /// Read every parseable event, tolerating (and counting) corrupt lines.
+    /// Read every parseable row, tolerating (and counting) corrupt lines. A
+    /// missing file yields an empty result.
     #[must_use]
-    pub fn read_all(&self) -> Vec<IncidentEvent> {
-        self.read_all_with_stats().0
-    }
-
-    /// Read with parse/skip statistics. A missing file yields an empty result.
-    #[must_use]
-    pub fn read_all_with_stats(&self) -> (Vec<IncidentEvent>, LedgerReadStats) {
+    pub fn read_all_with_stats(&self) -> (Vec<T>, LedgerReadStats) {
         let mut events = Vec::new();
         let mut stats = LedgerReadStats::default();
         let file = match fs::File::open(&self.config.path) {
@@ -267,7 +324,7 @@ impl IncidentLedger {
             if trimmed.is_empty() {
                 continue;
             }
-            match serde_json::from_slice::<IncidentEvent>(trimmed) {
+            match serde_json::from_slice::<T>(trimmed) {
                 Ok(event) => {
                     events.push(event);
                     stats.parsed += 1;
@@ -278,16 +335,7 @@ impl IncidentLedger {
         (events, stats)
     }
 
-    /// Read events matching `filter`, newest-last (file order).
-    #[must_use]
-    pub fn query(&self, filter: &IncidentFilter) -> Vec<IncidentEvent> {
-        self.read_all()
-            .into_iter()
-            .filter(|e| filter.matches(e))
-            .collect()
-    }
-
-    /// Compact the ledger to the most-recent `max_entries` parseable events,
+    /// Compact the file to the most-recent `max_entries` parseable rows,
     /// dropping corrupt lines. Atomic via temp-file + rename so a reader never
     /// observes a partial file.
     pub fn compact(&self) -> std::io::Result<()> {
@@ -306,7 +354,12 @@ impl IncidentLedger {
 
         let parent = self.config.path.parent().unwrap_or_else(|| Path::new("."));
         // Unique temp name avoids clobbering a concurrent compactor.
-        let tmp = parent.join(format!(".incidents.{}.tmp", std::process::id(),));
+        let name = self.config.path.file_stem().unwrap_or_default();
+        let tmp = parent.join(format!(
+            ".{}.{}.tmp",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
         {
             let mut tmp_file = OpenOptions::new()
                 .create(true)

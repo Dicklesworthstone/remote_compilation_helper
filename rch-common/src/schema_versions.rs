@@ -77,8 +77,8 @@ pub enum SchemaComponent {
 pub const fn current_version(component: SchemaComponent) -> &'static str {
     match component {
         SchemaComponent::DoctorReliability => "1.2.0",
-        // Status worker rows carry endpoint-scoped health probe timestamps.
-        SchemaComponent::Status => "1.3.0",
+        // 1.4.0 adds `commands`: what became of each recent command.
+        SchemaComponent::Status => "1.4.0",
         SchemaComponent::RepoUpdaterContract => "1.0.0",
         SchemaComponent::ProcessTriageContract => "1.0.0",
         SchemaComponent::IncidentLedger => "1.0.0",
@@ -164,7 +164,7 @@ mod tests {
     /// surfaces immediately.
     const PINNED_SNAPSHOT: &[(SchemaComponent, &str)] = &[
         (SchemaComponent::DoctorReliability, "1.2.0"),
-        (SchemaComponent::Status, "1.3.0"),
+        (SchemaComponent::Status, "1.4.0"),
         (SchemaComponent::RepoUpdaterContract, "1.0.0"),
         (SchemaComponent::ProcessTriageContract, "1.0.0"),
         (SchemaComponent::IncidentLedger, "1.0.0"),

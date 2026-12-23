@@ -583,6 +583,30 @@ pub(super) fn machine_output() -> bool {
 /// Never prints otherwise; delivery failures use stderr and a nonzero exit.
 pub(super) fn emit_exec_envelope(env: &ExecResultEnvelope<'_>) {
     emit_serialized_envelope(env, env.remote_exit_code, env.admission.as_ref());
+    crate::command_ledger::end(command_result(env), env.remote_exit_code);
+}
+
+/// Did this command get the answer it was run for? "completed" alone does not
+/// say so: a cancelled command, a killed program and a worker that lacks a tool
+/// complete as well.
+fn command_result(env: &ExecResultEnvelope<'_>) -> CommandResult {
+    match (env.outcome, env.location) {
+        ("refused", _) => CommandResult::Refused,
+        ("cancelled", _) => CommandResult::Cancelled,
+        ("completed", "local") => CommandResult::RanHere,
+        ("completed", _) => match env.remote_exit_code {
+            Some(130) => CommandResult::Cancelled,
+            Some(code)
+                if code < EXIT_SIGNAL_BASE
+                    && env.fallback_reason.is_none()
+                    && env.error_code.is_none() =>
+            {
+                CommandResult::Answered
+            }
+            _ => CommandResult::NoResult,
+        },
+        _ => CommandResult::NoResult,
+    }
 }
 
 /// Preserve remote_exit_code as the status recorded in the job journal.
@@ -603,6 +627,7 @@ pub(super) fn emit_collection_error(env: &ExecResultEnvelope<'_>, payload_exit_c
         env.remote_exit_code,
         env.admission.as_ref(),
     );
+    crate::command_ledger::end(command_result(env), Some(payload_exit_code));
 }
 
 pub(super) fn emit_source_sync_envelope(
@@ -643,6 +668,7 @@ fn emit_serialized_envelope(
             std::io::stderr().lock(),
             "[RCH] execution result output failed: {error}{lookup}"
         );
+        crate::command_ledger::end(CommandResult::NoResult, payload_exit);
         std::process::exit(
             payload_exit
                 .filter(|code| *code != 0)
@@ -891,6 +917,38 @@ pub(super) fn killed_compiler_note(exit_code: i32, stderr: &str) -> &'static str
              Cargo reported no compile error"
         }
         _ => "",
+    }
+}
+
+/// Whether a failure tells about the worker and not about the code: its disk
+/// is full, it lacks a tool, the toolchain or a system library, or a compiler
+/// was killed there. For the count of commands only. Nothing is repeated
+/// because of it, so it does not matter that a test can print such a line too.
+pub(super) fn worker_failed_the_command(stderr: &str, exit_code: i32) -> bool {
+    remote_failure_is_worker_fault(stderr, exit_code)
+        || cargo_child_signal(exit_code, stderr).is_some()
+        // The shell found no such program, for example no `make`.
+        || exit_code == 127
+        // GCC's words for a `cc1` or a linker that the kernel stopped, also
+        // when `rustc` links with it, and Clang's.
+        || (exit_code != 0
+            && [
+                "fatal error: Killed signal terminated program",
+                "ld terminated with signal 9",
+                "unable to execute command: Killed",
+            ]
+            .iter()
+            .any(|killed| stderr.contains(killed)))
+}
+
+/// What a command counts as whose program ended with this code on a worker.
+pub(super) fn remote_run_result(stderr: &str, exit_code: i32) -> CommandResult {
+    if exit_code == 130 {
+        CommandResult::Cancelled
+    } else if exit_code >= EXIT_SIGNAL_BASE || worker_failed_the_command(stderr, exit_code) {
+        CommandResult::NoResult
+    } else {
+        CommandResult::Answered
     }
 }
 
@@ -1380,11 +1438,103 @@ mod source_sync_output_tests {
             "ordinary envelopes retain their existing shape"
         );
     }
+
+    #[test]
+    fn only_a_worker_result_counts_as_an_answer() {
+        let envelope = |outcome, location, remote_exit_code, reason, error_code| {
+            command_result(&ExecResultEnvelope {
+                api_version: "1.0",
+                command: "cargo build",
+                outcome,
+                location,
+                fallback_reason: reason,
+                worker_id: None,
+                remote_exit_code,
+                measurements: ExecMeasurements::default(),
+                result_dirs: None,
+                error_code,
+                admission: None,
+                refusal: None,
+            })
+        };
+        use CommandResult::*;
+        for (outcome, location, code, reason, error, expected) in [
+            ("completed", "remote", Some(0), None, None, Answered),
+            ("completed", "remote", Some(101), None, None, Answered),
+            ("completed", "remote", Some(130), None, None, Cancelled),
+            ("completed", "remote", Some(137), None, None, NoResult),
+            // The worker lacks a tool: that says nothing about the program.
+            (
+                "completed",
+                "remote",
+                Some(1),
+                Some("worker_env_remediation"),
+                None,
+                NoResult,
+            ),
+            (
+                "completed",
+                "remote",
+                Some(1),
+                None,
+                Some("RCH-E330"),
+                NoResult,
+            ),
+            (
+                "completed",
+                "local",
+                Some(0),
+                Some("daemon unavailable"),
+                None,
+                RanHere,
+            ),
+            (
+                "refused",
+                "remote",
+                None,
+                Some("compatible_workers_busy"),
+                None,
+                Refused,
+            ),
+            (
+                "refused",
+                "local",
+                None,
+                Some("queue_timeout"),
+                None,
+                Refused,
+            ),
+            ("cancelled", "remote", Some(130), None, None, Cancelled),
+            (
+                "collection_error",
+                "remote",
+                Some(102),
+                None,
+                None,
+                NoResult,
+            ),
+            (
+                "deadline_exceeded",
+                "remote",
+                Some(137),
+                None,
+                None,
+                NoResult,
+            ),
+            ("transport_error", "remote", None, None, None, NoResult),
+        ] {
+            assert_eq!(
+                envelope(outcome, location, code, reason, error),
+                expected,
+                "{outcome} {location} {code:?} {reason:?} {error:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
 mod wrapped_signal_tests {
-    use super::{cargo_child_signal, killed_compiler_note};
+    use super::{CommandResult, cargo_child_signal, killed_compiler_note, remote_run_result};
 
     const CARGO_SIGILL_LINE: &str = "  process didn't exit successfully: `/data/projects/avx2probe/.rch-target-ovh-b-pool-75509f/debug/build/avx2probe/b03d/out/build_script_build` (signal: 4, SIGILL: illegal instruction)";
 
@@ -1483,6 +1633,69 @@ mod wrapped_signal_tests {
             format!("{}\n{CARGO_SIGILL_LINE}", killed("rustc")),
         ] {
             assert_eq!(cargo_child_signal(101, &both), Some(4));
+        }
+    }
+
+    #[test]
+    fn a_failure_of_the_worker_is_no_answer_about_the_code() {
+        let killed = "  process didn't exit successfully: `rustc --crate-name serde` (signal: 9, SIGKILL: kill)";
+        let library = "The system library `z` required by crate `sample` was not found.";
+        for (exit_code, stderr, expected) in [
+            (101, killed, CommandResult::NoResult),
+            (101, CARGO_SIGILL_LINE, CommandResult::NoResult),
+            (101, library, CommandResult::NoResult),
+            (127, "rustup: command not found", CommandResult::NoResult),
+            (127, "sh: 1: make: not found", CommandResult::NoResult),
+            (
+                101,
+                "error: failed to write lib.rmeta: No space left on device (os error 28)",
+                CommandResult::NoResult,
+            ),
+            (
+                1,
+                "gcc: fatal error: Killed signal terminated program cc1",
+                CommandResult::NoResult,
+            ),
+            (
+                101,
+                "collect2: fatal error: ld terminated with signal 9 [Killed]",
+                CommandResult::NoResult,
+            ),
+            (
+                1,
+                "clang: error: unable to execute command: Killed",
+                CommandResult::NoResult,
+            ),
+            (137, "", CommandResult::NoResult),
+            (130, "", CommandResult::Cancelled),
+            (0, killed, CommandResult::Answered),
+            (0, "No space left on device", CommandResult::Answered),
+            (
+                101,
+                "test result: FAILED. 3 passed; 1 failed",
+                CommandResult::Answered,
+            ),
+            (
+                101,
+                "error: could not compile `app` (lib) due to 1 previous error",
+                CommandResult::Answered,
+            ),
+            (
+                1,
+                "gcc: fatal error: no input files",
+                CommandResult::Answered,
+            ),
+            (
+                1,
+                "error: no such command: `biuld`",
+                CommandResult::Answered,
+            ),
+        ] {
+            assert_eq!(
+                remote_run_result(stderr, exit_code),
+                expected,
+                "{exit_code}: {stderr}"
+            );
         }
     }
 

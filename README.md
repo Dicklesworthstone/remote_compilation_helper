@@ -842,6 +842,18 @@ rch rabs worker reconcile <WORKER>
 another directory. If configuration loading fails, both the preview and
 `--execute` stop before scanning any directory.
 
+The `Commands` line of `rch status` says how many of this machine's `rch exec`
+commands from the last 24 hours got their result from a worker, and what became
+of the others. Unlike `Builds`, which counts every attempt on a worker, it
+counts each command once, also when it never got a worker or its client was
+killed. Commands that were cancelled, or stopped while they waited for a worker,
+are listed but do not lower the percentage. A command whose worker had a full
+disk, lacked a tool or library, or killed the compiler ended without a result,
+whatever its exit code. `rch status --json` has the same counts under
+`data.commands`. While the daemon does not answer, the line itself is in
+`error.context.commands_24h`. Commands that run here because of the
+configuration are not counted.
+
 `rch status --json` reports test command outcomes under `data.daemon.test_stats`.
 Check `scope` for the reporting window. When failures are present, new daemons
 group nonzero exits in `failures_by_reason` using evidence from the worker or

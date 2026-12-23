@@ -83,12 +83,17 @@ async fn cancel_batch(
                 let Ok(_permit) = Arc::clone(&owner.bulk_permits).acquire_owned().await else {
                     return (build_id, None);
                 };
+                // A cancelled build leaves the active list.
+                let wrapper = context
+                    .history
+                    .active_build(build_id)
+                    .and_then(|build| build.local_wrapper_id);
                 // Use the production single-build admission, identity refresh,
                 // termination confirmation and exactly-once cleanup unchanged.
                 let response = owner
                     .cancel_build(&context, build_id, CancelReason::User, force)
                     .await;
-                (build_id, Some(response))
+                (build_id, Some((response, wrapper)))
             });
         }
 
@@ -96,13 +101,16 @@ async fn cancel_batch(
             break;
         };
         match result {
-            Ok((build_id, Some(response))) if response.status == "cancelled" => {
+            Ok((build_id, Some((response, local_wrapper_id))))
+                if response.status == "cancelled" =>
+            {
                 unconfirmed.remove(&build_id);
                 cancelled.push(CancelledBuildInfo {
                     build_id,
                     worker_id: response.worker_id.unwrap_or_default(),
                     project_id: response.project_id.unwrap_or_default(),
                     slots_released: response.slots_released,
+                    local_wrapper_id,
                 });
             }
             Ok(_) => {}
@@ -260,16 +268,21 @@ mod tests {
             let mut retained = Vec::new();
             for index in 0..(MAX_BULK_CANCELLATIONS + 5) {
                 let slots = if index % 3 == 0 { 1 } else { 0 };
-                let build = history.start_active_build(
-                    format!("bulk-{index}"),
-                    "missing-worker".to_owned(),
-                    "fixture".to_owned(),
-                    0,
-                    slots,
-                    BuildLocation::Remote,
-                );
+                let wrapper = (index % 2 == 0).then(|| format!("rchw-{index}"));
+                let build = history
+                    .try_start_active_build_with_wrapper(
+                        format!("bulk-{index}"),
+                        "missing-worker".to_owned(),
+                        "fixture".to_owned(),
+                        0,
+                        wrapper.clone(),
+                        slots,
+                        BuildLocation::Remote,
+                    )
+                    .unwrap()
+                    .unwrap();
                 if slots == 0 {
-                    confirmed.push(build.id);
+                    confirmed.push((build.id, wrapper));
                 } else {
                     retained.push(build.id);
                 }
@@ -284,7 +297,7 @@ mod tests {
                 result
                     .cancelled
                     .iter()
-                    .map(|build| build.build_id)
+                    .map(|build| (build.build_id, build.local_wrapper_id.clone()))
                     .collect::<Vec<_>>(),
                 confirmed
             );

@@ -9,6 +9,9 @@
 pub mod agent;
 mod cache;
 mod cache_gc;
+// The Windows client offloads nothing, so it has nothing to record.
+#[cfg_attr(not(unix), allow(dead_code))]
+mod command_ledger;
 mod commands;
 mod completions;
 mod config;
@@ -2972,27 +2975,26 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 worker,
                 require_remote,
                 command,
-            } => {
-                hook::run_exec(
-                    base,
-                    dependency_base,
-                    clean_overlay,
-                    overlay_path,
-                    no_overlay,
-                    source_content_receipt,
-                    sync_only,
-                    job,
-                    result_dir,
-                    result_dest,
-                    fresh_result_dirs,
-                    require_tool,
-                    worker,
-                    require_remote,
-                    command,
-                    &ctx,
-                )
-                .await
-            }
+            } => hook::run_exec(
+                base,
+                dependency_base,
+                clean_overlay,
+                overlay_path,
+                no_overlay,
+                source_content_receipt,
+                sync_only,
+                job,
+                result_dir,
+                result_dest,
+                fresh_result_dirs,
+                require_tool,
+                worker,
+                require_remote,
+                command,
+                &ctx,
+            )
+            .await
+            .inspect_err(|_| command_ledger::end_with_error()),
             Commands::Hook { action } => handle_hook(action, &ctx).await,
             Commands::Shim { action } => handle_shim(action, &ctx),
             Commands::Agents { action } => handle_agents(action, &ctx).await,

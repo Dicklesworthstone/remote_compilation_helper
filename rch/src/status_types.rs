@@ -980,6 +980,10 @@ pub struct CliStatusResponse {
     pub posture_description: String,
     /// Core daemon and worker status.
     pub daemon: DaemonFullStatusResponse,
+    /// What became of this machine's recent commands. The build statistics under
+    /// `daemon` count attempts instead. None before the first command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<crate::command_ledger::CommandCounts>,
     /// Convergence status (None if endpoint unreachable).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub convergence: Option<RepoConvergenceStatusFromApi>,
@@ -2704,6 +2708,11 @@ mod tests {
             posture: SystemPosture::RemoteReady,
             posture_description: SystemPosture::RemoteReady.description().to_string(),
             daemon: status,
+            commands: Some(crate::command_ledger::CommandCounts {
+                answered: 3,
+                client_lost: 1,
+                ..Default::default()
+            }),
             convergence: None,
             remediation_hints: vec![RemediationHint {
                 reason_code: "test_hint".to_string(),
@@ -2719,6 +2728,8 @@ mod tests {
 
         assert_eq!(parsed["schema_version"], STATUS_SCHEMA_VERSION);
         assert_eq!(parsed["posture"], "remote_ready");
+        assert_eq!(parsed["commands"]["answered"], 3);
+        assert_eq!(parsed["commands"]["client_lost"], 1);
         assert_eq!(parsed["remediation_hints"].as_array().unwrap().len(), 1);
         assert_eq!(parsed["remediation_hints"][0]["reason_code"], "test_hint");
     }
@@ -2726,7 +2737,7 @@ mod tests {
     #[test]
     fn test_cli_status_schema_version_constant() {
         let _guard = test_guard!();
-        assert_eq!(STATUS_SCHEMA_VERSION, "1.3.0");
+        assert_eq!(STATUS_SCHEMA_VERSION, "1.4.0");
     }
 
     #[test]

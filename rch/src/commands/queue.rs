@@ -718,11 +718,13 @@ pub async fn cancel_build(
         )
     };
 
+    let live = crate::command_ledger::live();
     let response = send_daemon_command(&command).await?;
     let json = extract_json_body(&response)
         .ok_or_else(|| anyhow::anyhow!("Invalid response format from daemon"))?;
     let payload: serde_json::Value =
         serde_json::from_str(json).context("Failed to parse cancellation response")?;
+    crate::command_ledger::cancelled(&live, &cancelled_jobs(&payload));
 
     if ctx.is_json() {
         ctx.json(&ApiResponse::ok("cancel", &payload))?;
@@ -780,6 +782,17 @@ pub async fn cancel_build(
     }
 
     Ok(())
+}
+
+/// The jobs that a reply to `rch cancel` confirms as cancelled. Daemons before
+/// 2.1.51 do not name them for a running build.
+fn cancelled_jobs(reply: &serde_json::Value) -> Vec<&str> {
+    let all = reply["cancelled"].as_array().into_iter().flatten();
+    std::iter::once(reply)
+        .filter(|reply| reply["status"] == "cancelled")
+        .chain(all)
+        .filter_map(|build| build["local_wrapper_id"].as_str())
+        .collect()
 }
 
 /// Dry-run mode: preview what builds would be cancelled.
@@ -878,6 +891,36 @@ fn format_build_duration(secs: u64) -> String {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    #[test]
+    fn only_confirmed_cancellations_name_a_job() {
+        use serde_json::json;
+        let _guard = test_guard!();
+        for (reply, jobs) in [
+            (
+                json!({"status": "cancelled", "build_id": 4, "local_wrapper_id": "rchw-a"}),
+                vec!["rchw-a"],
+            ),
+            (
+                json!({"status": "error", "build_id": 4, "local_wrapper_id": "rchw-a"}),
+                vec![],
+            ),
+            (json!({"status": "cancelled", "build_id": 4}), vec![]),
+            (
+                json!({
+                    "status": "ok",
+                    "cancelled": [
+                        {"build_id": 4, "local_wrapper_id": "rchw-a"},
+                        {"build_id": 5},
+                        {"build_id": 6, "local_wrapper_id": "rchw-b"},
+                    ],
+                }),
+                vec!["rchw-a", "rchw-b"],
+            ),
+        ] {
+            assert_eq!(cancelled_jobs(&reply), jobs, "{reply}");
+        }
+    }
 
     #[test]
     fn queue_capacity_respects_pool_holds_and_legacy_worker_limits() {

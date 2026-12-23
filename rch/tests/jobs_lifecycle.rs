@@ -160,6 +160,30 @@ impl Fixture {
             .with_file_name(format!("{}.cancel", self.lease.identity.local_wrapper_id))
     }
 
+    /// Record the start of this job as its client does (bd-xpan4.7).
+    fn count_start(&self, client: u32) {
+        let row = json!({
+            "id": self.lease.identity.local_wrapper_id,
+            "project": "fixture",
+            "started_unix_ms": 1,
+            "event": "started",
+            "pid": client,
+        });
+        fs::write(self.command_rows(), format!("{row}\n")).unwrap();
+    }
+
+    fn command_rows(&self) -> PathBuf {
+        self.root.path().join("state/commands.jsonl")
+    }
+
+    /// What `rch status` counts this job as; `None` while it has no end.
+    fn counted_as(&self) -> Option<String> {
+        let rows = fs::read_to_string(self.command_rows()).unwrap();
+        let last: Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(last["id"], self.lease.identity.local_wrapper_id, "{rows}");
+        last["result"].as_str().map(str::to_owned)
+    }
+
     fn active(&self) -> Value {
         json!({
             "status": "active",
@@ -1033,8 +1057,10 @@ fn cancellation_queries_and_cancels_only_the_recorded_daemon() {
     fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
     write_lease(&fixture.lease_path, &fixture.lease);
     let before = fs::read(&fixture.lease_path).unwrap();
+    fixture.count_start(1);
 
     let output = fixture.spawn("cancel", Some(5)).finish();
+    assert_eq!(fixture.counted_as().as_deref(), Some("cancelled"));
     assert!(foreign().is_empty());
     let result = output_json(&output);
     let requests = owner.join().unwrap();
@@ -1075,8 +1101,10 @@ fn queued_cancellation_uses_the_daemon_that_received_selection() {
     fixture.lease.daemon_socket_path = Some(fs::canonicalize(&owner_socket).unwrap());
     write_lease(&fixture.lease_path, &fixture.lease);
     let foreign = observing_peer(&fixture.socket, json!({"status": "not_found"}));
+    fixture.count_start(1);
 
     let output = fixture.spawn("cancel", Some(5)).finish();
+    assert_eq!(fixture.counted_as().as_deref(), Some("cancelled"));
     assert!(foreign().is_empty());
     let result = output_json(&output);
     assert_eq!(result["status"], "cancelled_before_start");
@@ -1125,8 +1153,10 @@ fn queued_cancellation_cannot_stop_a_job_rebound_to_another_daemon() {
         let old_daemon = peer(&fixture.socket, vec![reply], move |_| {
             write_lease(&path, &latest);
         });
+        fixture.count_start(1);
 
         let output = fixture.spawn("cancel", Some(5)).finish();
+        assert_eq!(fixture.counted_as(), None, "{status}: it still runs");
         assert!(
             !output.status.success(),
             "{status}: {}",
@@ -2207,12 +2237,41 @@ fn foreign_cancellation_receipt_never_requests_a_wrapper_stop() {
         ],
         |_| {},
     );
+    fixture.count_start(1);
     let output = fixture.spawn("cancel", None).finish();
     daemon.join().unwrap();
+    assert_eq!(fixture.counted_as(), None);
     assert!(!output.status.success());
     assert!(output_text(&output).contains("cancellation build/worker mismatch"));
     assert!(!fixture.cancel_receipt().exists());
     assert_eq!(fs::read(&fixture.lease_path).unwrap(), before);
+}
+
+#[test]
+fn a_client_stopped_by_an_unconfirmed_cancellation_counts_as_cancelled() {
+    let fixture = Fixture::new(true);
+    let client = Command::new("sleep").arg("30").spawn().unwrap();
+    fixture.count_start(client.id());
+    let client = std::sync::Mutex::new(client);
+    let daemon = peer(
+        &fixture.socket,
+        vec![
+            fixture.active(),
+            json!({"status": "failed", "build_id": 42, "worker_id": "worker-a"}),
+        ],
+        move |request| {
+            // The daemon stops the client before it tries the remote program.
+            if request == 1 {
+                let mut client = client.lock().unwrap();
+                client.kill().unwrap();
+                client.wait().unwrap();
+            }
+        },
+    );
+    let output = fixture.spawn("cancel", None).finish();
+    daemon.join().unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_eq!(fixture.counted_as().as_deref(), Some("cancelled"));
 }
 
 #[test]

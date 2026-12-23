@@ -4408,33 +4408,42 @@ fn local_fallback_issue_from(
 fn status_error_with_local_builds(
     mut error: anyhow::Error,
     hints: &[crate::status_types::RemediationHint],
+    commands: Option<String>,
 ) -> anyhow::Error {
-    if hints.is_empty() {
-        return error;
-    }
     // The top-level handler emits one machine envelope and preserves typed
     // ApiError context; do not print a second partial JSON document here.
-    let warning = hints
-        .iter()
-        .map(|hint| hint.message.as_str())
-        .collect::<Vec<_>>()
-        .join("; ");
+    let warning = (!hints.is_empty()).then(|| {
+        hints
+            .iter()
+            .map(|hint| hint.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    let fields = [("local_build_warning", warning), ("commands_24h", commands)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_string(), value?)))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        return error;
+    }
     // Keep an existing socket storage diagnosis alongside the local build
     // observations, without wrapping the same typed error twice.
     if let Some(api) = error.downcast_mut::<rch_common::ApiError>() {
-        api.context
-            .fields
-            .insert("local_build_warning".into(), warning);
+        api.context.fields.extend(fields);
         return error;
     }
-    let code = if error.downcast_ref::<serde_json::Error>().is_some() {
-        rch_common::ErrorCode::InternalSerdeError
+    let mut api_error = if hints.is_empty() {
+        // The count alone must not change the code, message or remedy.
+        crate::top_level_api_error(&error)
     } else {
-        rch_common::ErrorCode::InternalDaemonSocket
+        let code = if error.downcast_ref::<serde_json::Error>().is_some() {
+            rch_common::ErrorCode::InternalSerdeError
+        } else {
+            rch_common::ErrorCode::InternalDaemonSocket
+        };
+        rch_common::ApiError::from_code(code).with_details(format!("{error:#}"))
     };
-    let api_error = rch_common::ApiError::from_code(code)
-        .with_details(format!("{error:#}"))
-        .with_context("local_build_warning", warning);
+    api_error.context.fields.extend(fields);
     error.context(api_error)
 }
 
@@ -4493,7 +4502,13 @@ pub async fn status_overview(
                 worker_id: None,
             });
         }
-        status_error_with_local_builds(error, &hints)
+        // The same holds for the count of commands.
+        let commands =
+            crate::command_ledger::CommandCounts::read().map(|commands| commands.summary());
+        if let Some(commands) = &commands {
+            ctx.info(&format!("Commands (24h): {commands}"));
+        }
+        status_error_with_local_builds(error, &hints, commands.filter(|_| ctx.is_json()))
     })?;
     if let Some(issue) = fallback_issue {
         status.issues.push(issue);
@@ -4661,12 +4676,15 @@ pub async fn status_overview(
         SystemPosture::RemoteReady => {}
     }
 
+    let commands = crate::command_ledger::CommandCounts::read();
+
     if ctx.is_json() {
         let cli_status = CliStatusResponse {
             schema_version: STATUS_SCHEMA_VERSION.to_string(),
             posture_description: posture.description().to_string(),
             posture,
             daemon: status,
+            commands,
             convergence,
             remediation_hints,
         };
@@ -4680,6 +4698,7 @@ pub async fn status_overview(
         &status,
         show_workers,
         show_jobs,
+        commands.as_ref(),
         convergence.as_ref(),
         &remediation_hints,
         &posture,
@@ -5830,9 +5849,31 @@ mod tests {
         assert_eq!(hints.len(), 1);
         assert!(hints[0].message.contains("pid=4242"));
         assert!(hints[0].message.contains("cache denied"));
-        let error = status_error_with_local_builds(anyhow::anyhow!("socket absent"), &hints);
+        let error = status_error_with_local_builds(anyhow::anyhow!("socket absent"), &[], None);
+        assert!(error.downcast_ref::<rch_common::ApiError>().is_none());
+        // The count of commands comes along and changes nothing else.
+        for cause in ["socket absent", "TOML parse error at line 1"] {
+            let mut plain =
+                serde_json::to_value(crate::top_level_api_error(&anyhow::anyhow!(cause))).unwrap();
+            let counted = status_error_with_local_builds(
+                anyhow::anyhow!(cause),
+                &[],
+                Some("3 of 4".to_string()),
+            );
+            plain["context"]["commands_24h"] = "3 of 4".into();
+            assert_eq!(
+                serde_json::to_value(crate::top_level_api_error(&counted)).unwrap(),
+                plain
+            );
+        }
+        let error = status_error_with_local_builds(
+            anyhow::anyhow!("socket absent"),
+            &hints,
+            Some("3 of 4".to_string()),
+        );
         let api = error.downcast_ref::<rch_common::ApiError>().unwrap();
         let json = serde_json::to_value(api).unwrap();
+        assert_eq!(json["context"]["commands_24h"], "3 of 4");
         assert!(
             json["context"]["local_build_warning"]
                 .as_str()
@@ -5869,7 +5910,7 @@ mod tests {
             suggested_action: "inspect".into(),
             worker_id: None,
         }];
-        let error = status_error_with_local_builds(error, &hints);
+        let error = status_error_with_local_builds(error, &hints, None);
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::ConnectionRefused

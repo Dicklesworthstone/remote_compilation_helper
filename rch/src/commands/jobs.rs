@@ -1605,6 +1605,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         if cancel && lease.identity.remote_build_id.is_none() {
             // Admission may win after this snapshot. The daemon serializes the
             // decision with registration and cancels that exact active build.
+            let live = crate::command_ledger::live();
             let response = within_job_deadline(deadline, "queued cancellation", async {
                 send_job_daemon_command(
                     &lease,
@@ -1614,8 +1615,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 .await
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))
             })
-            .await?;
-            let mut reply = parse_cancellation_response(&lease, &response)?;
+            .await;
+            crate::command_ledger::cancel_answered(&live, &wrapper_id);
+            let mut reply = parse_cancellation_response(&lease, &response?)?;
             validate_queued_cancellation(&wrapper_id, &reply)
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
             // Before dispatch, self-healing can move this wrapper to another
@@ -1654,6 +1656,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 let path = default_job_lease_directory().join(format!("{wrapper_id}.cancel"));
                 crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&identity)?)
                     .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
+            }
+            if reply["status"] == "cancelled_before_start" || reply["status"] == "cancelled" {
+                crate::command_ledger::cancelled(&live, &[&wrapper_id]);
             }
             emit(ctx, command_name, &reply)?;
             return Ok(());
@@ -1700,6 +1705,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                     ),
                 ));
             }
+            let live = crate::command_ledger::live();
             let response = within_job_deadline(deadline, "admitted cancellation", async {
                 send_job_daemon_command(
                     &lease,
@@ -1709,8 +1715,9 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
                 .await
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))
             })
-            .await?;
-            let reply = parse_cancellation_response(&lease, &response)?;
+            .await;
+            crate::command_ledger::cancel_answered(&live, &wrapper_id);
+            let reply = parse_cancellation_response(&lease, &response?)?;
             if let AdmittedCancellation::AlreadyCompleted(code) =
                 validate_admitted_cancellation(&lease, &reply)?
             {
@@ -1726,6 +1733,7 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             let path = default_job_lease_directory().join(format!("{wrapper_id}.cancel"));
             crate::state::primitives::atomic_write(&path, &serde_json::to_vec(&lease.identity)?)
                 .map_err(|error| cancellation_unconfirmed_error(&lease, error))?;
+            crate::command_ledger::cancelled(&live, &[&wrapper_id]);
             emit(
                 ctx,
                 command_name,
