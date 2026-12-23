@@ -302,7 +302,7 @@ impl TopologyProtocolFixture {
 
     fn barrier_tools(&self, program: &str) -> Vec<(String, String)> {
         let wkr_body = format!(
-            "if [ \"${{1-}}\" = file-sync ] && [ \"${{2-}}\" = sync ]; then\n\
+            "if [ \"${{1-}}\" = file-sync ] && [ \"${{2-}}\" != probe ]; then\n\
                barrier() {{\n{program}\n  }}\n\
                barrier \"$3\" || exit\n\
              fi\n\
@@ -821,15 +821,84 @@ fn durability_failure_refuses_then_additive_setup_can_resume() {
 #[test]
 fn already_present_fast_path_reestablishes_durability() {
     let f = TopologyProtocolFixture::new();
+    // The namespace is visible after the first refusal, but not yet durable.
+    let failing = f.barrier_tools("exit 1");
+    for _ in 0..2 {
+        let result = f.topology("cc", None, Some(&failing));
+        assert_eq!(result.status.code(), Some(73));
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            std::fs::canonicalize(&f.alias).unwrap(),
+            std::fs::canonicalize(&f.canonical).unwrap()
+        );
+    }
+    // A finished confirmation does not make one that fails acceptable.
     f.initialize();
-    let env = f.barrier_tools("exit 1");
+    let result = f.topology("cc", None, Some(&failing));
+    assert_eq!(result.status.code(), Some(73));
+    assert!(result.stdout.is_empty());
+}
+
+/// bd-uhk9u: the plain flushes run only where the worker cannot confirm.
+#[test]
+fn topology_is_confirmed_once_and_an_older_worker_flushes_as_before() {
+    let f = TopologyProtocolFixture::new();
+    let real = quote(f.worker.to_str().unwrap());
+    let log = f.root.path().join("flushed");
+    let worker = |confirm: &str| {
+        f.fault_tools(&[(
+            "rch-wkr",
+            format!(
+                "if [ \"${{1-}}\" = file-sync ]; then case \"${{2-}}\" in\n\
+                 confirm) {confirm} ;;\n\
+                 sync) printf '%s\\n' \"$3\" >> {} ;;\n\
+                 esac; fi\n\
+                 exec {real} \"$@\"",
+                quote(log.to_str().unwrap()),
+            ),
+        )])
+    };
+    let physical = |path: &Path| std::fs::canonicalize(path).unwrap().display().to_string();
+    let records = || {
+        f.inventory()
+            .into_iter()
+            .filter(|(name, _)| name.starts_with("durable-directories-"))
+            .collect::<Vec<_>>()
+    };
+
+    // An older worker refuses the operation. A foreign one may accept it.
+    for confirm in ["exit 74", "exit 0", "echo rch-wkr file-sync v1; exit 0"] {
+        let env = worker(confirm);
+        assert_accepted(&f.topology("cc", None, Some(&env)), b"RCH_TOPOLOGY_OK\n");
+        let canonical = physical(&f.canonical);
+        let expected = [
+            canonical.clone(),
+            physical(f.canonical.parent().unwrap()),
+            canonical,
+            physical(f.alias.parent().unwrap()),
+        ];
+        let flushed = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(flushed.lines().collect::<Vec<_>>(), expected, "{confirm}");
+        assert!(records().is_empty(), "{confirm}");
+        std::fs::write(&log, "").unwrap();
+    }
+
+    // A flush that failed is final: the next one could succeed without cause.
+    let env = worker("echo rch-wkr file-sync flush failed v1; exit 74");
     let result = f.topology("cc", None, Some(&env));
     assert_eq!(result.status.code(), Some(73));
     assert!(result.stdout.is_empty());
-    assert_eq!(
-        std::fs::canonicalize(&f.alias).unwrap(),
-        std::fs::canonicalize(&f.canonical).unwrap()
-    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+
+    let env = worker(":");
+    let mut kept = Vec::new();
+    for _ in 0..2 {
+        assert_accepted(&f.topology("cc", None, Some(&env)), b"RCH_TOPOLOGY_OK\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        kept.push(records());
+    }
+    assert_eq!(kept[0].len(), 1);
+    assert_eq!(kept[0], kept[1]);
 }
 
 #[test]

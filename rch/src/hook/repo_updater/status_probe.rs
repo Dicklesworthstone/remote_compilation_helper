@@ -862,6 +862,10 @@ mod tests {
                 with_suffix.extend_from_slice(b"suffix");
                 let mut with_extra_nl = valid.clone();
                 with_extra_nl.push(b'\n');
+                let mut raw_nul = valid.clone();
+                raw_nul.insert(end_idx - 1, 0);
+                let mut nul_suffix = valid.clone();
+                nul_suffix.push(0);
                 let too_many = encode_paths_request(&vec![repo.as_path(); 65]);
                 let relative = encode_raw_request(&[b"relative"]);
                 let with_nul = encode_raw_request(&[b"/nul\x00path"]);
@@ -874,6 +878,9 @@ mod tests {
                     ("truncated", truncated),
                     ("suffix", with_suffix),
                     ("extra_nl", with_extra_nl),
+                    ("unterminated_footer", valid[..valid.len() - 1].to_vec()),
+                    ("raw_nul", raw_nul),
+                    ("nul_suffix", nul_suffix),
                     ("65_roots", too_many),
                     ("relative", relative),
                     ("nul", with_nul),
@@ -891,7 +898,33 @@ mod tests {
                         !bytes_contains(&result.stdout, b"RCH_REPO_STATUS_END"),
                         "{name}: unexpected completion marker"
                     );
+                    assert_eq!(f.calls(), 0, "{name}: Git status ran before validation");
                 }
+            }
+
+            // A Git helper can read stdin. Neither rev-parse nor status may
+            // consume the next root or the request terminator (#120, #132).
+            {
+                let f = Fixture::new(shell.to_path_buf());
+                let clean = f.repository("clean");
+                let dirty = f.repository("dirty");
+                fs::write(dirty.join("tracked"), b"changed\n").unwrap();
+                f.write_tool(
+                    "git",
+                    &format!(
+                        "#!/bin/sh\nif IFS= read -r line; then exit 65; fi\nexec {} \"$@\"\n",
+                        posix_quote(f.git_bin.to_str().unwrap())
+                    ),
+                );
+                let roots = [clean.as_path(), dirty.as_path(), clean.as_path()];
+                assert_eq!(
+                    parse_probe_response(
+                        &f.probe_paths(&roots, None, "git_stdin"),
+                        roots.len(),
+                        "git_stdin"
+                    ),
+                    [Status::Clean, Status::Dirty, Status::Clean]
+                );
             }
 
             // 11. empty_and_maximum_batches_have_exact_denominators

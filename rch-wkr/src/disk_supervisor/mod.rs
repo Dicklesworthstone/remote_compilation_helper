@@ -219,17 +219,14 @@ mod unix {
     /// How long to wait after an output walk that took `walk` before the next.
     ///
     /// A walk visits every file of the build's output, so a large target kept
-    /// one CPU a third busy for the whole build (bd-o9wqe). While free space
-    /// shows that this build is within its budget (the rule that also lets a
-    /// walk answer late), walks take at most about 1/20 of the time. Without
-    /// that evidence only a walk can find the overrun, so the first rate holds.
-    fn walk_pause(walk: Duration, within_budget: bool) -> Duration {
-        if within_budget {
-            walk.saturating_mul(WALK_REST_FACTOR)
-                .clamp(SCAN_INTERVAL, MAX_SCAN_INTERVAL)
-        } else {
-            SCAN_INTERVAL
-        }
+    /// one CPU a third busy for the whole build (bd-o9wqe). Walks therefore
+    /// take at most about 1/20 of the time, but only for as long as the last
+    /// one covers the build (`cover`, counted from that walk's start). A build
+    /// close to its budget is walked at the first rate.
+    fn walk_pause(walk: Duration, cover: Duration) -> Duration {
+        walk.saturating_mul(WALK_REST_FACTOR)
+            .min(cover.saturating_sub(walk))
+            .clamp(SCAN_INTERVAL, MAX_SCAN_INTERVAL)
     }
 
     fn unsigned(argument: &OsStr, positive: bool) -> Result<u64> {
@@ -1364,12 +1361,7 @@ mod unix {
                 // Each newer free-space sample decides this again, too: a
                 // build that may be over its budget is walked at once.
                 if output.is_none()
-                    && last_walk.0.elapsed()
-                        >= walk_pause(
-                            last_walk.1,
-                            accounting.free_drop_within_budget()
-                                || accounting.growth_since_walk_within_budget(),
-                        )
+                    && last_walk.0.elapsed() >= walk_pause(last_walk.1, accounting.walk_cover())
                 {
                     output = Some(scan(&mut *accounting)?);
                 }
@@ -1467,21 +1459,24 @@ mod unix {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
         }
 
-        /// bd-o9wqe: a slow walk rests longer, but only while free space shows
-        /// that the build is within its budget.
+        /// bd-o9wqe: a slow walk rests longer, but never past the time that the
+        /// last walk covers.
         #[test]
-        fn slow_output_walks_rest_longer_only_within_the_budget() {
+        fn slow_output_walks_rest_longer_only_while_the_last_one_covers_the_build() {
             let millis = Duration::from_millis;
             for (walk, pause) in [
                 (Duration::ZERO, SCAN_INTERVAL),
                 (millis(100), SCAN_INTERVAL),
                 (millis(700), millis(14_000)),
                 (millis(1_500), MAX_SCAN_INTERVAL),
-                (Duration::MAX, MAX_SCAN_INTERVAL),
+                (millis(300_000), MAX_SCAN_INTERVAL),
             ] {
-                assert_eq!(walk_pause(walk, true), pause, "{walk:?}");
-                assert_eq!(walk_pause(walk, false), SCAN_INTERVAL, "{walk:?}");
+                assert_eq!(walk_pause(walk, Duration::MAX), pause, "{walk:?}");
+                assert_eq!(walk_pause(walk, Duration::ZERO), SCAN_INTERVAL, "{walk:?}");
             }
+            // The cover is counted from the start of the walk.
+            assert_eq!(walk_pause(millis(700), millis(9_700)), millis(9_000));
+            assert_eq!(walk_pause(millis(8_000), millis(9_700)), SCAN_INTERVAL);
         }
 
         #[cfg(any(target_os = "linux", target_os = "macos"))]

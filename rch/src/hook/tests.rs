@@ -7279,7 +7279,6 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
     );
 }
 
-#[cfg(unix)]
 fn retry_restart_refusal() -> SelectionResponse {
     SelectionResponse {
         reason: SelectionReason::SelectionError("restart_admission_barrier_active".into()),
@@ -7384,7 +7383,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
                 // Another restart sends the queued retry back.
                 (QUEUE, refused.clone()),
                 (PROBE, open.clone()),
-                (QUEUE, admitted),
+                (QUEUE, admitted.clone()),
             ],
             Ok(Some(42)),
         ),
@@ -7428,12 +7427,33 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
             Duration::ZERO,
             true,
             vec![
-                (NEXT, busy),
+                (NEXT, busy.clone()),
                 (SECOND, refused.clone()),
                 (PROBE, closed.clone()),
                 (SECOND, refused.clone()),
             ],
             Err(vec!["next-worker", "second-worker"]),
+        ),
+        (
+            // It could take another request and never say what became of it.
+            "the daemon stops answering",
+            Duration::ZERO,
+            true,
+            vec![(NEXT, refused.clone()), (PROBE, String::new())],
+            Err(vec!["next-worker"]),
+        ),
+        (
+            "admission reopens just after the last look",
+            Duration::ZERO,
+            true,
+            vec![
+                (NEXT, refused.clone()),
+                (PROBE, closed.clone()),
+                (NEXT, busy.clone()),
+                (SECOND, busy),
+                (QUEUE, admitted),
+            ],
+            Ok(Some(42)),
         ),
         (
             "cancelled during a wait in vain",
@@ -7558,6 +7578,46 @@ async fn a_restart_wait_in_vain_keeps_the_previous_attempt_and_is_not_repeated()
     assert!(restart.bound.get().is_zero() && !restart.may_queue());
     assert_eq!(read_retry_lease(&writer), previous);
 
+    // Admission reopens, but the daemon is gone before the next request, or
+    // before the last one after a wait in vain. The refusal still stands.
+    for (bound, admission) in [(60, "false"), (0, "true")] {
+        let restart = RetryRestartWait::new(Duration::from_secs(bound), true);
+        let script = vec![(
+            "GET /restart-admission?",
+            format!(r#"{{"admission_closed":{admission}}}"#),
+        )];
+        let socket = sockets.path().join(format!("leaves-{bound}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mut asked = 0;
+        let client = select_for_retry(
+            &writer,
+            Some(41),
+            socket.to_str().unwrap(),
+            &restart,
+            &reporter,
+            async || {
+                asked += 1;
+                anyhow::ensure!(asked == 1, "the daemon is gone");
+                Ok(retry_restart_refusal())
+            },
+        );
+        let (answer, _) = timeout(Duration::from_secs(60), async {
+            tokio::join!(client, serve_retry_script(listener, writer.clone(), script))
+        })
+        .await
+        .unwrap();
+        assert!(is_restart_barrier_refusal(&answer.unwrap().unwrap()));
+        assert_eq!(asked, 2);
+        assert_eq!(read_retry_lease(&writer), previous);
+    }
+
+    // Once the new daemon has heard from its workers, busy means busy again.
+    for (age, may_queue) in [(0, true), (110, true), (120, false)] {
+        let at = Instant::now().checked_sub(Duration::from_secs(age));
+        restart.reopened.set(Some(at.unwrap()));
+        assert_eq!(restart.may_queue(), may_queue, "{age}s after the restart");
+    }
+
     // A long wait renews the lease. The previous attempt still replaces only
     // the lease it was set aside for.
     let mut intent = writer.begin_retry_restart_wait(Some(41)).unwrap();
@@ -7573,6 +7633,57 @@ async fn a_restart_wait_in_vain_keeps_the_previous_attempt_and_is_not_repeated()
     writer.heartbeat("admission").unwrap();
     assert!(writer.renew_retry_restart_wait(&mut intent).is_err());
     assert!(writer.restore_after_unadmitted_retry(intent).is_err());
+}
+
+/// The old daemon has removed its socket and no new one comes. Meanwhile the
+/// job's lease cannot be written for a while, as on a full disk. Neither may
+/// cost the build the record of its previous attempt.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_restart_wait_without_a_daemon_survives_failed_lease_renewals() {
+    let root = tempfile::tempdir().unwrap().keep();
+    let leases = root.join("leases");
+    std::fs::create_dir(&leases).unwrap();
+    let writer = retry_selection_test_lease(leases.join("lease.json"));
+    let previous = writer.snapshot();
+    let reporter = HookReporter::new(OutputVisibility::None);
+    let restart = RetryRestartWait::new(Duration::from_secs(40), true);
+    let gone = root.join("gone.sock");
+    let mut asked = 0;
+    let client = select_for_retry(
+        &writer,
+        Some(41),
+        gone.to_str().unwrap(),
+        &restart,
+        &reporter,
+        async || {
+            asked += 1;
+            Ok(retry_restart_refusal())
+        },
+    );
+    // The lease is renewed about every ten seconds.
+    let unwritable = async {
+        // Every write of a lease replaces its file.
+        let waiting_file = || {
+            assert_eq!(read_retry_lease(&writer).phase, "restart_admission_wait");
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&writer.path).unwrap())
+        };
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let first = waiting_file();
+        std::fs::rename(&leases, root.join("aside")).unwrap();
+        std::fs::write(&leases, "not a directory").unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        std::fs::rename(&leases, root.join("obstacle")).unwrap();
+        std::fs::rename(root.join("aside"), &leases).unwrap();
+        assert_eq!(waiting_file(), first, "two renewals failed");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_ne!(waiting_file(), first, "the third one went through");
+    };
+    let (answer, ()) = tokio::join!(client, unwritable);
+    assert!(is_restart_barrier_refusal(&answer.unwrap().unwrap()));
+    assert_eq!(asked, 1, "nobody is there to ask again");
+    assert!(restart.bound.get().is_zero());
+    assert_eq!(read_retry_lease(&writer), previous);
 }
 
 #[cfg(unix)]
@@ -12586,6 +12697,14 @@ async fn full_disk_budget_is_queued_beyond_the_worker_of_the_warm_offer() {
             false,
             vec![busy(), busy()],
             vec![("warm", false), ("", false)],
+            None,
+        ),
+        (
+            "a restart that did not end in time",
+            &[][..],
+            true,
+            vec![Some(retry_restart_refusal())],
+            vec![("warm", false)],
             None,
         ),
         (

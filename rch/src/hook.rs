@@ -756,6 +756,10 @@ async fn readmit_with_full_disk_budget<'a>(
         if response.worker.is_some() || selection_cancelled_before_start(&response) {
             return Ok(Some((response, workers)));
         }
+        // The restart was already waited for, and it refuses every worker.
+        if is_restart_barrier_refusal(&response) {
+            break;
+        }
     }
     Ok(None)
 }
@@ -2255,24 +2259,32 @@ struct RetryRestartWait {
     bound: std::cell::Cell<Duration>,
     /// The caller lets a build queue while all workers are busy.
     queue_when_busy: bool,
-    /// Admission reopened during one of the waits.
-    reopened: std::cell::Cell<bool>,
+    /// When admission last reopened for one of the retries.
+    reopened: std::cell::Cell<Option<Instant>>,
 }
 
 impl RetryRestartWait {
+    /// How long rchd withholds a worker that has not reported to it since the
+    /// restart (`with_unmeasured_capacity_hold` in its `main.rs`).
+    const FIRST_REPORTS: Duration = Duration::from_secs(120);
+
     fn new(bound: Duration, queue_when_busy: bool) -> Self {
         Self {
             bound: std::cell::Cell::new(bound),
             queue_when_busy,
-            reopened: std::cell::Cell::new(false),
+            reopened: std::cell::Cell::new(None),
         }
     }
 
     /// A restarted daemon calls every worker busy that has not reported to it
-    /// yet. After a restart that answer is no reason to give the build up,
-    /// whatever ended its last attempt.
+    /// yet. Right after a restart that answer is no reason to give the build
+    /// up, whatever ended its last attempt. Later the workers really are busy.
     fn may_queue(&self) -> bool {
-        self.queue_when_busy && self.reopened.get()
+        self.queue_when_busy
+            && self
+                .reopened
+                .get()
+                .is_some_and(|at| at.elapsed() < Self::FIRST_REPORTS)
     }
 }
 
@@ -2606,12 +2618,15 @@ async fn select_for_retry(
     reporter: &HookReporter,
     mut query: impl AsyncFnMut() -> anyhow::Result<SelectionResponse>,
 ) -> anyhow::Result<Option<SelectionResponse>> {
+    let mut refusal = None;
     for _ in 0..3 {
         let answer = dispatch_retry_selection(lease, released_build, &mut query).await?;
         if !answer.as_ref().is_some_and(is_restart_barrier_refusal) {
-            return Ok(answer);
+            // No answer after a refusal: the next restart is under way.
+            return Ok(answer.or(refusal));
         }
-        let waited = await_restart_between_attempts(
+        refusal = answer;
+        let (waited, daemon_answers) = await_restart_between_attempts(
             lease,
             released_build,
             socket_path,
@@ -2621,38 +2636,62 @@ async fn select_for_retry(
         .await?;
         if waited == RestartAdmissionWait::StillClosed {
             restart.bound.set(Duration::ZERO);
+            // A request that a silent daemon takes and never answers would
+            // leave open whether it admitted the build. The price: a
+            // cancellation that only this daemon knows of goes unseen.
+            if !daemon_answers {
+                return Ok(refusal);
+            }
             break;
         }
-        restart.reopened.set(true);
+        restart.reopened.set(Some(Instant::now()));
     }
     // Also after a wait in vain. A cancellation may have come in meanwhile,
     // and rchd answers that before it looks at the barrier. Without asking,
     // the build could go on to run locally.
-    dispatch_retry_selection(lease, released_build, query).await
+    let answer = dispatch_retry_selection(lease, released_build, query).await?;
+    if answer
+        .as_ref()
+        .is_some_and(|answer| !is_restart_barrier_refusal(answer))
+    {
+        restart.reopened.set(Some(Instant::now()));
+    }
+    Ok(answer.or(refusal))
 }
 
 /// The daemon has just refused a retry because of a restart, so nothing is
 /// queued for it. Wait for admission to reopen, then give the lease back to the
-/// released previous attempt, from which the next selection starts.
+/// released previous attempt, from which the next selection starts. Also says
+/// whether the daemon answered the last time it was looked at.
 async fn await_restart_between_attempts(
     lease: &DurableLeaseWriter,
     released_build: Option<u64>,
     socket_path: &str,
     restart_wait: std::time::Duration,
     reporter: &HookReporter,
-) -> anyhow::Result<RestartAdmissionWait> {
+) -> anyhow::Result<(RestartAdmissionWait, bool)> {
     let mut intent = lease.begin_retry_restart_wait(released_build)?;
     let mut polls: u32 = 0;
+    let answered = std::cell::Cell::new(false);
     let outcome = wait_for_restart_admission(
-        || restart_admission_is_closed(socket_path),
+        || async {
+            // The bound can cut the last look short, and that says nothing.
+            let closed = restart_admission_is_closed(socket_path).await;
+            answered.set(closed.is_ok());
+            closed
+        },
         true,
         restart_wait,
         std::time::Duration::from_secs(1),
         || {
             if polls == 0 {
                 reporter.summary(RESTART_WAIT_NOTICE);
-            } else if polls.is_multiple_of(10) {
-                lease.renew_retry_restart_wait(&mut intent)?;
+            } else if polls.is_multiple_of(10)
+                && let Err(error) = lease.renew_retry_restart_wait(&mut intent)
+            {
+                // A missed heartbeat is no reason to end the build, least of
+                // all with the previous attempt still set aside.
+                warn!("Could not renew the job lease while waiting for a restart: {error:#}");
             }
             polls = polls.saturating_add(1);
             Ok(())
@@ -2660,7 +2699,7 @@ async fn await_restart_between_attempts(
     )
     .await?;
     lease.restore_after_unadmitted_retry(intent)?;
-    Ok(outcome)
+    Ok((outcome, answered.get()))
 }
 
 // ---------------------------------------------------------------------------

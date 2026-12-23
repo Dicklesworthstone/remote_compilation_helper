@@ -1021,6 +1021,8 @@ pub(super) fn source_registry_setup(registry: &str) -> String {
     // directory entry bottom-up; replacing syncfs must not lose its implicit
     // ancestor barriers. '/.' follows legitimate ancestor aliases such as
     // Darwin's /tmp while the registry and record leaves remain no-follow.
+    // All of this repeats before each claim, release and cancellation, so the
+    // worker flushes only what it has not flushed before.
     let mut paths = ["released", "cancelled", "quarantine"]
         .map(|name| format!("{registry}/{name}"))
         .to_vec();
@@ -1039,7 +1041,7 @@ pub(super) fn source_registry_setup(registry: &str) -> String {
          [ ! -L \"$directory\" ]; mkdir -p -- \"$directory\"; done; \
          [ ! -L \"$registry/metadata.lock\" ]; {sync_registry};\n",
         registry = quote(registry),
-        sync_registry = crate::transfer::file_fsync_command(&borrowed),
+        sync_registry = crate::transfer::directory_fsync_command(registry, &borrowed),
     );
     #[cfg(test)]
     {
@@ -6152,7 +6154,7 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             std::fs::write(
                 bin.join("rch-wkr"),
                 r#"#!/bin/sh
-if [ "$1" = file-sync ] && [ "$2" = sync ]; then
+if [ "$1" = file-sync ] && [ "$2" != probe ]; then
     for path do
         case "$RCH_TEST_FLUSH_MODE:$path" in
             registry:*/registry|pending:*/.record-write.*) exit 86;;
@@ -6195,6 +6197,82 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                 registry.join(format!("ba01.{digest}.claim")).exists(),
                 mode == "ok"
             );
+        }
+    }
+
+    /// bd-uhk9u: with an older worker the setup flushes every directory each
+    /// time. With this one it leaves that to the worker, which does it once.
+    #[cfg(unix)]
+    #[test]
+    fn source_registry_setup_flushes_plainly_only_where_the_worker_cannot_confirm() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = private_tempdir();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        let real = shell_escape::escape(
+            crate::transfer::native_control_worker_for_test()
+                .to_string_lossy()
+                .into_owned()
+                .into(),
+        );
+        let log = root.join("flushed");
+        for (case, confirm) in [
+            ("older", "exit 74"),
+            ("foreign", "exit 0"),
+            ("current", ":"),
+        ] {
+            let registry = root.join(case);
+            let worker = root.join(format!("{case}-worker"));
+            std::fs::write(
+                &worker,
+                format!(
+                    "#!/bin/sh\n\
+                     if [ \"$1\" = file-sync ]; then case \"$2\" in\n\
+                     confirm) {confirm} ;;\n\
+                     sync) shift 2; printf '%s\\n' \"$@\" >> '{}'; set -- file-sync sync \"$@\" ;;\n\
+                     esac; fi\n\
+                     exec {real} \"$@\"\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for round in 0..2 {
+                std::fs::write(&log, "").unwrap();
+                let output = std::process::Command::new("sh")
+                    .args(["-c", &source_registry_setup(registry.to_str().unwrap())])
+                    .env("RCH_WKR_BIN", &worker)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{case} {round}: {output:?}");
+                assert!(output.stderr.is_empty(), "{case} {round}: {output:?}");
+                let flushed = std::fs::read_to_string(&log).unwrap();
+                if case == "current" {
+                    assert_eq!(flushed, "", "{round}");
+                } else {
+                    let first: Vec<_> = flushed.lines().take(5).collect();
+                    let named = |name: &str| format!("{}/{name}", registry.display());
+                    assert_eq!(
+                        first,
+                        [
+                            named("released"),
+                            named("cancelled"),
+                            named("quarantine"),
+                            registry.display().to_string(),
+                            format!("{}/.", root.display()),
+                        ],
+                        "{case} {round}"
+                    );
+                    assert_eq!(flushed.lines().last(), Some("/."), "{case} {round}");
+                }
+            }
+            let records = std::fs::read_dir(&registry)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with("durable-directories-")
+                })
+                .count();
+            assert_eq!(records, usize::from(case == "current"), "{case}");
         }
     }
 

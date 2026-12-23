@@ -1052,6 +1052,8 @@ pub struct WorkerState {
     toolchain_preflight: RwLock<ToolchainPreflightCache>,
     /// Latest daemon-side pressure policy assessment for this worker.
     pressure_assessment: RwLock<PressureAssessment>,
+    /// When the critical pressure of that assessment began.
+    critical_pressure_since: std::sync::Mutex<Option<Instant>>,
     /// Disk budget shared by all workers created by the same daemon pool.
     disk_slot_policy: DiskSlotPolicy,
     /// Until this instant, a worker with no disk capacity sample gets no
@@ -1377,6 +1379,7 @@ impl WorkerState {
             disk_refresh_runner_active: AtomicBool::new(false),
             toolchain_preflight: RwLock::new(ToolchainPreflightCache::default()),
             pressure_assessment: RwLock::new(pressure),
+            critical_pressure_since: std::sync::Mutex::new(None),
             disk_slot_policy,
             unmeasured_capacity_hold_until: std::sync::Mutex::new(None),
             disabled_reason: RwLock::new(None),
@@ -1887,7 +1890,7 @@ impl WorkerState {
             };
             *self.capabilities.write().await = capabilities;
             *self.disk_capacity_observation.write().await = None;
-            *self.pressure_assessment.write().await = pressure;
+            self.set_pressure_assessment(pressure).await;
             self.lifecycle
                 .write()
                 .await
@@ -1930,6 +1933,7 @@ impl WorkerState {
                 &pressure,
                 &DiskPressurePolicyConfig::configured(),
             );
+            self.note_critical_pressure(pressure.state);
             *self.disk_capacity_observation.write().await = None;
         }
 
@@ -2882,6 +2886,7 @@ impl WorkerState {
             // publication's new disk generation paired with old capabilities.
             *disk = observation;
             *cached = capabilities;
+            self.note_critical_pressure(next_pressure.state);
             *pressure = next_pressure;
             if revoke_toolchain_verdicts {
                 preflight.invalidate();
@@ -3199,7 +3204,42 @@ impl WorkerState {
 
     /// Update the latest disk-pressure policy assessment.
     pub async fn set_pressure_assessment(&self, assessment: PressureAssessment) {
-        *self.pressure_assessment.write().await = assessment;
+        let mut pressure = self.pressure_assessment.write().await;
+        self.note_critical_pressure(assessment.state);
+        *pressure = assessment;
+    }
+
+    /// Call while the assessment is locked for writing, so that both agree.
+    fn note_critical_pressure(&self, state: PressureState) {
+        let mut since = self
+            .critical_pressure_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state == PressureState::Critical {
+            since.get_or_insert_with(Instant::now);
+        } else {
+            *since = None;
+        }
+    }
+
+    /// Whether critical pressure has lasted longer than `grace` (bd-bwbpl). A
+    /// stall while something writes or deletes a lot, or one large compile,
+    /// often passes within minutes. It has not lasted if it ended after the
+    /// caller read the assessment.
+    pub(crate) fn critical_pressure_outlasted(&self, grace: Duration) -> bool {
+        self.critical_pressure_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|since| since.elapsed() > grace)
+    }
+
+    /// Make the critical pressure of this worker look `age` old, or as if it
+    /// ended after a caller had read the assessment.
+    #[cfg(test)]
+    pub(crate) fn backdate_critical_pressure(&self, age: Option<Duration>) {
+        let mut since = self.critical_pressure_since.lock().unwrap();
+        assert!(since.is_some(), "no critical pressure to backdate");
+        *since = age.map(|age| Instant::now().checked_sub(age).unwrap());
     }
 
     /// Get the latest disk-pressure policy assessment.

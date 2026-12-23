@@ -673,8 +673,9 @@ pub(crate) struct WaitRules {
     /// probe gap after another build released its disk.
     pub(crate) queued: bool,
     /// It asked to wait and has nowhere else to run, or asked for a long wait.
-    /// It sits out its own project's builds and, once queued, a short outage.
-    /// A build that may run locally does that instead.
+    /// It sits out its own project's builds, recent critical pressure and,
+    /// once queued, a short outage. A build that may run locally does that
+    /// instead.
     pub(crate) patient: bool,
     /// The excluded workers whose lanes this project's own builds fill.
     pub(crate) own_builds: HashSet<String>,
@@ -3049,6 +3050,9 @@ impl WorkerSelector {
         let mut stale_disk_excluded: Vec<Arc<WorkerState>> = Vec::new();
         let mut filtered_by_convergence = 0usize;
         let mut filtered_by_pressure = 0usize;
+        // Workers that only recent critical pressure, or the gate's cooldown
+        // after it, keeps from a request that may wait for them.
+        let mut recovering = 0usize;
         let mut filtered_by_os_gate = 0usize;
         let mut filtered_by_slots = 0usize;
         let mut filtered_by_capacity = 0usize;
@@ -3305,6 +3309,9 @@ impl WorkerSelector {
 
             let mut passes_preflight = true;
             let mut hard_preflight_block = false;
+            let mut critical_pressure = false;
+            let mut below_disk_floor = false;
+            let mut cooling_down = false;
             let mut soft_convergence_drift = false;
 
             // Filter by repo convergence state (bd-vvmd.3.3, bd-t1jah)
@@ -3463,8 +3470,10 @@ impl WorkerSelector {
                                 "critical_pressure",
                             );
                             filtered_by_pressure += 1;
-                            hard_preflight_block = true;
+                            critical_pressure = true;
                         }
+                        below_disk_floor = reason_code == "admission_disk_floor";
+                        cooling_down = reason_code == "admission_hysteresis_cooldown";
                         passes_preflight = false;
                     }
                     AdmissionVerdict::Admit {
@@ -3510,7 +3519,7 @@ impl WorkerSelector {
                         metrics::inc_reliability_error("preflight_pressure", "critical_pressure");
                         passes_preflight = false;
                         filtered_by_pressure += 1;
-                        hard_preflight_block = true;
+                        critical_pressure = true;
                     }
                     PressureState::Warning => {
                         debug!(
@@ -3574,12 +3583,30 @@ impl WorkerSelector {
                 }
             }
 
+            let undersized = total_slots < request.estimated_cores;
+            // It has the slots, or may run the build with fewer.
+            let fits = !undersized || (total_slots > 0 && !has_preferred);
+
             // Critical pressure is a hard preflight exclusion. We do not
             // include these workers in fail-open remote fallback candidates.
-            if hard_preflight_block {
+            if hard_preflight_block || critical_pressure {
                 metrics::inc_reliability_error("selection", "preflight_blocked");
                 filtered_by_hard_preflight += 1;
+                if !hard_preflight_block
+                    && !below_disk_floor
+                    && fits
+                    && self.wait.patient
+                    && !worker.critical_pressure_outlasted(WAITED_OUT_OUTAGE)
+                {
+                    recovering += 1;
+                }
                 continue;
+            }
+            // Afterwards the gate keeps the worker back for a while. A
+            // full-size one stays a fallback, but a smaller one is dropped
+            // below, and the wait would end just as the pressure is gone.
+            if cooling_down && undersized && fits && self.wait.patient {
+                recovering += 1;
             }
 
             if waiting_for_slots {
@@ -3610,7 +3637,6 @@ impl WorkerSelector {
                 // a worker with free disk, and a worker running builds often
                 // has a high load and a reservation at once. The request waits,
                 // as it does for slots, but places no hold on the worker.
-                let undersized = total_slots < request.estimated_cores;
                 if total_slots == 0 || (undersized && (has_preferred || !passes_preflight)) {
                     filtered_by_capacity += 1;
                 } else if self.health_score(&worker).await < self.config.min_success_rate {
@@ -3979,6 +4005,18 @@ impl WorkerSelector {
                  reporting the pool as busy so the request can queue",
                 filtered_by_slots, filtered_by_disk_contention, capacity_degraded_waiters
             );
+            return Ok(Vec::new());
+        }
+
+        // The same goes for a worker under critical pressure for only a few
+        // minutes. Its stall ended waits that had nowhere else to go
+        // (bd-bwbpl). Each poll evaluates the pressure again, and it admits
+        // nothing while it lasts.
+        if recovering > 0
+            && preferred_without_health.is_empty()
+            && eligible_without_health.is_empty()
+        {
+            debug!("Not refusing yet: {recovering} worker(s) had critical pressure only recently");
             return Ok(Vec::new());
         }
 
@@ -15367,6 +15405,215 @@ printf 'cargo 1.99.0\n'
                     let reason = ask(pin, queued, patient).await;
                     assert!(refusals.contains(&reason), "{context}, {pin}: {reason}");
                 }
+            }
+        }
+    }
+
+    /// bd-bwbpl: a stall of a minute or two ended every wait for its worker.
+    #[tokio::test]
+    async fn a_waiter_sits_out_recent_critical_pressure() {
+        const RECENT: Option<Duration> = Some(Duration::from_secs(60));
+        const LASTING: Option<Duration> = Some(Duration::from_secs(1_200));
+        const RUSTC: Option<&str> = Some("1.87.0");
+        for gated in [false, true] {
+            // How long the pressure has lasted, whether the request names the
+            // worker, its cores of the worker's 4, whether it may wait, and
+            // whether it does.
+            for (case, age, pinned, cores, patient, waits) in [
+                ("pinned", RECENT, true, 2, true, true),
+                ("any worker", RECENT, false, 2, true, true),
+                ("runs with fewer cores", RECENT, false, 8, true, true),
+                ("over after the round read it", None, true, 2, true, true),
+                ("pin too small", RECENT, true, 8, true, false),
+                ("may not wait", RECENT, true, 2, false, false),
+                ("may not wait, fewer cores", RECENT, false, 8, false, false),
+                ("lasting pressure", LASTING, true, 2, true, false),
+                ("quarantined", RECENT, true, 2, true, false),
+            ] {
+                let context = format!("{case}, gate {gated}");
+                let pool = WorkerPool::new();
+                let state = make_worker("only", 4, 80.0);
+                prepare_fixture_worker(&state, RUSTC, PressureState::Critical, "io_stall_critical")
+                    .await;
+                pool.add_worker_state(state).await;
+                let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+                let mut selector =
+                    budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+                if gated {
+                    let headroom = crate::headroom::HeadroomEstimator::new(
+                        Arc::new(crate::history::BuildHistory::new(100)),
+                        crate::headroom::HeadroomConfig::default(),
+                    );
+                    selector.set_admission_gate(Arc::new(AdmissionGate::new(
+                        crate::admission::AdmissionConfig {
+                            hysteresis_cooldown: Duration::ZERO,
+                            ..Default::default()
+                        },
+                        Arc::new(headroom),
+                    )));
+                }
+                if case == "quarantined" {
+                    let mut reliability = ReliabilityAggregator::new(ReliabilityConfig {
+                        weights: process_only_weights(),
+                        quarantine_threshold: 0.05,
+                        ..ReliabilityConfig::default()
+                    });
+                    reliability
+                        .set_remediation(seeded_remediation_pipeline("only", &[2001, 2002]).await);
+                    selector.set_reliability(Arc::new(reliability));
+                }
+                worker.backdate_critical_pressure(age);
+
+                let pins: &[&str] = if pinned { &["only"] } else { &[] };
+                let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                    "project": "waiting",
+                    "estimated_cores": cores,
+                    "required_runtime": RequiredRuntime::Rust,
+                    "preferred_workers": pins,
+                }))
+                .unwrap();
+                let ask = async |queued: bool| {
+                    let wait = WaitRules {
+                        queued,
+                        patient,
+                        own_builds: HashSet::new(),
+                    };
+                    let (result, held) = selector
+                        .select_with_queue_candidates_and_convergence(
+                            &pool,
+                            &request,
+                            &HashSet::new(),
+                            wait,
+                            None,
+                        )
+                        .await;
+                    assert!(held.is_empty(), "{context}: a stalled worker is not held");
+                    result
+                };
+                // A first request may wait as well as one in the queue, but
+                // neither gets the worker while the pressure lasts.
+                for queued in [false, true] {
+                    let result = ask(queued).await;
+                    assert!(result.worker.is_none(), "{context}");
+                    if waits {
+                        assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{context}");
+                    } else {
+                        assert!(
+                            matches!(result.reason, SelectionReason::NoAdmissibleWorkers(_)),
+                            "{context}: {}",
+                            result.reason
+                        );
+                    }
+                }
+
+                if !waits && case != "lasting pressure" {
+                    // The gate still keeps the worker back afterwards. That is
+                    // no reason to wait for these requests either.
+                    if gated && cores > 4 {
+                        prepare_fixture_worker(&worker, RUSTC, PressureState::Healthy, "healthy")
+                            .await;
+                        let result = ask(true).await;
+                        assert!(
+                            matches!(result.reason, SelectionReason::NoAdmissibleWorkers(_)),
+                            "{context}: {}",
+                            result.reason
+                        );
+                    }
+                    continue;
+                }
+                prepare_fixture_worker(&worker, RUSTC, PressureState::Healthy, "healthy").await;
+                // The gate wants to see it healthy a few times. Meanwhile it is
+                // a fallback, but only for a build that gets all its cores.
+                let mut waited = 0;
+                let placed = loop {
+                    let result = ask(true).await;
+                    if let Some(placed) = result.worker {
+                        break placed;
+                    }
+                    assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{context}");
+                    waited += 1;
+                    assert!(waited < 5, "{context}: the wait does not end");
+                };
+                assert_eq!(placed.config.read().await.id.as_str(), "only", "{context}");
+                assert_eq!(waited > 0, gated && cores > 4, "{context}: {waited}");
+                // The next stall gets its own ten minutes.
+                prepare_fixture_worker(
+                    &worker,
+                    RUSTC,
+                    PressureState::Critical,
+                    "io_stall_critical",
+                )
+                .await;
+                let result = ask(true).await;
+                assert_eq!(result.reason, SelectionReason::AllWorkersBusy, "{context}");
+            }
+        }
+
+        // A free smaller worker or a loaded one is used, not passed over for
+        // the stalled one. One below the disk floor is not waited for.
+        for (other, slots, load, floor) in [
+            ("small", 2, 1.0, None),
+            ("loaded", 8, 64.0, None),
+            ("full", 8, 1.0, Some(1_000.0)),
+        ] {
+            let pool = WorkerPool::new();
+            let state = make_worker(other, slots, 80.0);
+            prepare_fixture_worker(&state, RUSTC, PressureState::Healthy, "healthy").await;
+            let calm = state.pressure_assessment().await;
+            let mut capabilities = state.capabilities().await;
+            capabilities.load_avg_1 = Some(load);
+            state.set_capabilities(capabilities).await;
+            state.set_pressure_assessment(calm).await;
+            pool.add_worker_state(state).await;
+            let mut selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+            selector.config.max_load_per_core = Some(2.0);
+            if floor.is_some() {
+                let headroom = crate::headroom::HeadroomEstimator::new(
+                    Arc::new(crate::history::BuildHistory::new(100)),
+                    crate::headroom::HeadroomConfig::default(),
+                );
+                selector.set_admission_gate(Arc::new(AdmissionGate::new(
+                    crate::admission::AdmissionConfig {
+                        min_free_gb: floor,
+                        ..Default::default()
+                    },
+                    Arc::new(headroom),
+                )));
+            } else {
+                let stalled = make_worker("stalled", 8, 80.0);
+                prepare_fixture_worker(&stalled, RUSTC, PressureState::Critical, "fixture").await;
+                pool.add_worker_state(stalled).await;
+            }
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "waiting",
+                "estimated_cores": 4,
+                "required_runtime": RequiredRuntime::Rust,
+            }))
+            .unwrap();
+            let wait = WaitRules {
+                queued: false,
+                patient: true,
+                own_builds: HashSet::new(),
+            };
+            let (result, _) = selector
+                .select_with_queue_candidates_and_convergence(
+                    &pool,
+                    &request,
+                    &HashSet::new(),
+                    wait,
+                    None,
+                )
+                .await;
+            if floor.is_some() {
+                assert!(result.worker.is_none(), "{other}");
+                assert!(
+                    matches!(result.reason, SelectionReason::NoAdmissibleWorkers(_)),
+                    "{other}: {}",
+                    result.reason
+                );
+            } else {
+                let chosen = result.worker.expect("the other worker is free");
+                assert_eq!(chosen.config.read().await.id.as_str(), other);
             }
         }
     }
