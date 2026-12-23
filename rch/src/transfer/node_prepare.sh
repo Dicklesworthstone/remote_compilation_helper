@@ -35,7 +35,7 @@ rch_prepare_boundary=
 # A success status alone does not describe how project tools are resolved.
 # Keep the worker's final newline and status in a bounded frame; command
 # substitution must not erase extra blank records or accept truncated output.
-# Hex encoding also preserves NUL bytes that a shell variable cannot hold.
+# Octal encoding also preserves NUL bytes that a shell variable cannot hold.
 # Installer diagnostics already go to stderr and never enter this selector.
 rch_prepare_capture() {
     rch_prepare_output=$(
@@ -47,19 +47,33 @@ rch_prepare_capture() {
             fi
             rch_prepare_status=$?
             printf 'RCH_PREPARE_STATUS:%s' "$rch_prepare_status"
-        } | head -c 256 | od -An -v -tx1
+        } | head -c 256 | od -An -v -to1
     ) || {
         printf 'rch: dependency layout could not be read; the command was not run\n' >&2
         exit 121
     }
-}
-rch_prepare_select_layout() {
-    rch_prepare_node_modules=$(printf '%s\nRCH_PREPARE_STATUS:0' "$1" | od -An -v -tx1) || return 1
-    rch_prepare_yarn_pnp=$(printf '%s\nRCH_PREPARE_STATUS:0' "$2" | od -An -v -tx1) || return 1
-    case "$rch_prepare_output" in
-        "$rch_prepare_node_modules") rch_prepare_layout=node_modules ;;
-        "$rch_prepare_yarn_pnp") rch_prepare_layout=yarn_pnp ;;
-        *) return 1 ;;
+    # Decode once with shell builtins. Encoding every candidate layout at
+    # every possible depth used to start 130 more od processes on failure.
+    # Only ASCII bytes other than NUL can enter the shell string. The final
+    # dot prevents command substitution from trimming a truncated frame.
+    rch_prepare_frame=$(
+        unset IFS
+        set -f
+        rch_prepare_bytes=
+        for rch_prepare_byte in $rch_prepare_output; do
+            case "$rch_prepare_byte" in
+                000) exit 1 ;;
+                [01][0-7][0-7]) rch_prepare_bytes="$rch_prepare_bytes\\0$rch_prepare_byte" ;;
+                *) exit 1 ;;
+            esac
+        done
+        printf '%b.' "$rch_prepare_bytes"
+    ) || rch_prepare_frame=
+    rch_prepare_suffix='
+RCH_PREPARE_STATUS:0.'
+    case "$rch_prepare_frame" in
+        *"$rch_prepare_suffix") rch_prepare_reply=${rch_prepare_frame%"$rch_prepare_suffix"} ;;
+        *) rch_prepare_reply= ;;
     esac
 }
 if [ "${1-}" = --preparation-boundary ]; then
@@ -110,10 +124,12 @@ if [ "${1-}" = --source-proof ]; then
             --expected-attestation-digest "$rch_prepare_attestation" "$@"
     }
     rch_prepare_capture rch_prepare_verify
-    if ! rch_prepare_select_layout RCH_PREPARED_DEPENDENCIES_VERIFIED RCH_PREPARED_DEPENDENCIES_VERIFIED_YARN_PNP; then
-        printf 'rch: prepared dependency verification failed or returned an unknown layout; the command was not run\n' >&2
-        exit 121
-    fi
+    case "$rch_prepare_reply" in
+        RCH_PREPARED_DEPENDENCIES_VERIFIED) rch_prepare_layout=node_modules ;;
+        RCH_PREPARED_DEPENDENCIES_VERIFIED_YARN_PNP) rch_prepare_layout=yarn_pnp ;;
+        *) printf 'rch: prepared dependency verification failed or returned an unknown layout; the command was not run\n' >&2
+           exit 121 ;;
+    esac
     rch_prepare_proved=1
 fi
 if [ "${1-}" = --pnp-tsc ]; then
@@ -148,20 +164,19 @@ if [ "$rch_prepare_proved" = 1 ] || [ -e package.json ] || [ -L package.json ] |
             rch-wkr prepare --project . --runtime "$rch_prepare_runtime" --execution-layout --workspace-root "$@"
         }
         rch_prepare_capture rch_prepare_install
-        # Accept only one of the finite, byte-exact layout/distance frames.
-        # The worker never supplies a pathname for this shell to interpret.
-        # Keep this limit in sync with the worker's MAX_ROOT_PARENTS.
-        rch_prepare_parents=0
-        while [ "$rch_prepare_parents" -le 64 ]; do
-            if rch_prepare_select_layout "RCH_PREPARED_NODE_MODULES:$rch_prepare_parents" "RCH_PREPARED_YARN_PNP:$rch_prepare_parents"; then
-                break
-            fi
-            rch_prepare_parents=$((rch_prepare_parents + 1))
-        done
-        if [ "$rch_prepare_parents" -gt 64 ]; then
-            printf 'rch: remote dependency preparation failed or returned an unknown layout; the command was not run\n' >&2
-            exit 121
-        fi
+        # A layout and a canonical decimal distance, never a pathname.
+        # Match MAX_ROOT_PARENTS before using the count in shell arithmetic.
+        case "$rch_prepare_reply" in
+            RCH_PREPARED_NODE_MODULES:*) rch_prepare_layout=node_modules ;;
+            RCH_PREPARED_YARN_PNP:*) rch_prepare_layout=yarn_pnp ;;
+            *) rch_prepare_reply= ;;
+        esac
+        rch_prepare_parents=${rch_prepare_reply#*:}
+        case "$rch_prepare_parents" in
+            [0-9]|[1-5][0-9]|6[0-4]) ;;
+            *) printf 'rch: remote dependency preparation failed or returned an unknown layout; the command was not run\n' >&2
+               exit 121 ;;
+        esac
         while [ "$rch_prepare_parents" -gt 0 ]; do
             rch_prepare_project="$rch_prepare_project/.."
             rch_prepare_workspace=1
@@ -205,7 +220,7 @@ if [ "$rch_prepare_proved" = 1 ] || [ -e package.json ] || [ -L package.json ] |
         # (or a global one), not the tools whose installation just succeeded.
         # Resolve the prepared bin directory now, independently of PWD/CDPATH.
         # Keep pwd's terminating newline distinct from newlines in the path.
-        rch_prepare_bin=$(CDPATH= cd "$1/node_modules/.bin" && pwd -P && printf x) || {
+        rch_prepare_bin=$(CDPATH='' cd "$1/node_modules/.bin" && pwd -P && printf x) || {
             printf 'rch: prepared tool directory is unavailable; the command was not run\n' >&2
             exit 121
         }
@@ -251,7 +266,7 @@ if [ "$rch_prepare_proved" = 1 ] || [ -e package.json ] || [ -L package.json ] |
     # or tests/. Prepend outer bins first so nearer tools win, without looking
     # above the verified root or changing the workload's directory.
     if [ "$rch_prepare_workspace" = 1 ]; then
-        rch_prepare_root=$(CDPATH= cd "$rch_prepare_project" && pwd -P && printf x) || exit 121
+        rch_prepare_root=$(CDPATH='' cd "$rch_prepare_project" && pwd -P && printf x) || exit 121
         rch_prepare_root=${rch_prepare_root%?}
         rch_prepare_root=${rch_prepare_root%?}
         rch_prepare_cwd=$(pwd -P && printf x) || exit 121
