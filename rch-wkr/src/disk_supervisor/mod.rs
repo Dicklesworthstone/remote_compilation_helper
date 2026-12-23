@@ -135,6 +135,8 @@ mod unix {
     const SCAN_INTERVAL: Duration = Duration::from_secs(2);
     const MAX_SCAN_INTERVAL: Duration = Duration::from_secs(30);
     const WALK_REST_FACTOR: u32 = 20;
+    /// How often held room is checked for a build that has taken it over.
+    const HOLD_POLL: Duration = Duration::from_secs(2);
 
     #[derive(Clone)]
     struct Invocation {
@@ -157,6 +159,10 @@ mod unix {
         strict: bool,
         standalone: bool,
         script_descriptor: bool,
+        /// Only hold the room, for a build that starts later.
+        hold_only: bool,
+        /// The room held for this build until now.
+        hold: Option<ledger::Hold>,
         command: Vec<OsString>,
     }
 
@@ -172,6 +178,8 @@ mod unix {
         finalization: Duration,
         receipt: Duration,
         bootstrap: Duration,
+        /// Held room outlives its client's last sign of life by this much.
+        hold_silence: Duration,
     }
 
     impl Timing {
@@ -193,6 +201,7 @@ mod unix {
                 finalization: duration(2),
                 receipt: duration(300),
                 bootstrap: duration(40),
+                hold_silence: duration(90),
             })
         }
 
@@ -282,19 +291,23 @@ mod unix {
                     "expected budget, floor, marker, target, plan, mode and command",
                 ));
             };
-            let (standalone, script_descriptor) = match text(mode)? {
+            let mode = text(mode)?;
+            // Workers without this mode refuse it below, and the client then
+            // uploads without held room.
+            let hold_only = mode == "hold";
+            let (standalone, script_descriptor) = match mode {
                 "standalone" => (true, false),
-                "tracked" => (false, false),
+                "tracked" | "hold" => (false, false),
                 "standalone-script-v1" => (true, true),
                 "tracked-script-v1" => (false, true),
                 _ => return Err(Failure::unavailable("invalid build supervisor mode")),
             };
-            if script_descriptor && !command.is_empty() {
+            if (script_descriptor || hold_only) && !command.is_empty() {
                 return Err(Failure::unavailable(
-                    "descriptor script mode does not accept an argv command",
+                    "this supervisor mode does not accept an argv command",
                 ));
             }
-            if !script_descriptor && command.is_empty() {
+            if !script_descriptor && !hold_only && command.is_empty() {
                 return Err(Failure::unavailable(
                     "a disk-supervised command is required",
                 ));
@@ -344,6 +357,13 @@ mod unix {
                         .ok_or_else(|| Failure::unavailable("invalid disk growth limit"))
                 })
                 .transpose()?;
+            let hold = plan
+                .get("hold")
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| Failure::unavailable("invalid held room"))
+                })
+                .transpose()?;
             Ok(Self {
                 budget,
                 growth_limit,
@@ -362,6 +382,8 @@ mod unix {
                 strict: flag(&plan, "require_incremental_tracking")?,
                 standalone,
                 script_descriptor,
+                hold_only,
+                hold,
                 command: if script_descriptor {
                     vec![
                         "sh".into(),
@@ -418,7 +440,107 @@ mod unix {
             return supervisor_entry(&arguments[1..], timing);
         }
         let invocation = Invocation::parse(arguments)?;
+        if invocation.hold_only {
+            return hold_room(&invocation, timing);
+        }
         guardian(&invocation, arguments, timing)
+    }
+
+    /// Hold the room for a build whose source is still on its way, so that no
+    /// other build takes it and wastes the upload (bd-xehux.3).
+    ///
+    /// The entry is an ordinary one for this process's own group: every worker
+    /// version counts it for exactly as long as the process lives. The build's
+    /// supervisor names it in its plan and replaces it with its own entry. The
+    /// answer goes to stdout, a refusal in the words of the build's own.
+    fn hold_room(invocation: &Invocation, timing: Timing) -> Result<i32> {
+        let (registry, hold) = match admit_hold(invocation, timing) {
+            Ok(held) => held,
+            Err(refusal) => {
+                let refusal = failure_receipts(invocation, &refusal, false, None, None);
+                io::stdout().lock().write_all(&receipt_text(&refusal)?)?;
+                return Ok(EXIT_BUDGET);
+            }
+        };
+        let (alive, client) = mpsc::channel();
+        thread::Builder::new()
+            .name("rch-hold-client".into())
+            .spawn(move || {
+                let mut bytes = [0; 256];
+                loop {
+                    match io::stdin().lock().read(&mut bytes) {
+                        Ok(count) if count > 0 && alive.send(()).is_ok() => {}
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        // The client has ended the session.
+                        _ => return,
+                    }
+                }
+            })?;
+        let ready = receipt_text(&[(format!("{}_HOLD:", invocation.prefix()), Some(json!(hold)))])?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&ready)?;
+        stdout.flush()?;
+        keep_hold(&client, timing.hold_silence, || {
+            // A read that raced a writer says nothing. The next one will.
+            registry.holds(&hold).unwrap_or(true)
+        });
+        Ok(0)
+    }
+
+    fn admit_hold(
+        invocation: &Invocation,
+        timing: Timing,
+    ) -> Result<(ledger::Registry, ledger::Hold)> {
+        let process = std::process::id();
+        if own_group()? != process {
+            rustix::process::setpgid(None, None)?;
+        }
+        let boot = ledger::boot_identity()?;
+        let snapshot = ledger::process_snapshot(&mut || Ok(()))?;
+        // The upload may be about to create these directories.
+        let probes = invocation
+            .probes
+            .iter()
+            .map(|path| {
+                crate::staging_probe_directory(path)
+                    .ok_or_else(|| Failure::unavailable("no writable directory to hold room in"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let reservation = ledger::Reservation {
+            leader_start: ledger::leader_start(process, &snapshot, &boot)?,
+            boot,
+            group: process,
+            devices: scan::filesystem_sample(&probes)?.into_keys().collect(),
+            budget: invocation.budget,
+            floor: invocation.floor,
+            cpu: invocation
+                .cpu_slots
+                .map(ledger::CpuReservation::for_worker)
+                .transpose()?,
+            takes_over: None,
+        };
+        let registry = ledger::Registry::open(timing.reservation_lock)?;
+        registry.admit(
+            &reservation,
+            || Ok((scan::filesystem_sample(&probes)?, Instant::now())),
+            || Ok(()),
+        )?;
+        Ok((registry, ledger::Hold::from(&reservation)))
+    }
+
+    /// Return once the client is gone or silent, or the build has the room.
+    fn keep_hold(client: &mpsc::Receiver<()>, silence: Duration, held: impl Fn() -> bool) {
+        let mut heard = Instant::now();
+        loop {
+            match client.recv_timeout(HOLD_POLL) {
+                Ok(()) => heard = Instant::now(),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if heard.elapsed() >= silence || !held() {
+                return;
+            }
+        }
     }
 
     struct SignalState {
@@ -1364,6 +1486,7 @@ mod unix {
                     .cpu_slots
                     .map(ledger::CpuReservation::for_worker)
                     .transpose()?,
+                takes_over: invocation.hold.clone(),
             };
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
@@ -1611,6 +1734,40 @@ mod unix {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
         }
 
+        /// bd-xehux.3: a client whose machine or network died sends nothing,
+        /// not even the end of its session.
+        #[test]
+        fn held_room_ends_with_its_client_or_its_purpose() {
+            let kept = |silence, held: bool| {
+                let (alive, client) = mpsc::channel();
+                alive.send(()).unwrap();
+                let since = Instant::now();
+                keep_hold(&client, silence, || held);
+                drop(alive);
+                since.elapsed()
+            };
+            let long = Duration::from_secs(3600);
+            assert!(kept(long, false) < HOLD_POLL, "the build has the room");
+            let silent = Duration::from_millis(100);
+            assert!(kept(silent, true) >= silent);
+            let (alive, client) = mpsc::channel();
+            drop(alive);
+            keep_hold(&client, long, || true);
+        }
+
+        #[test]
+        fn holding_room_takes_the_arguments_of_a_build_without_a_command() {
+            let mut argv = arguments(plan());
+            argv[5] = "hold".into();
+            assert!(Invocation::parse(&argv).is_err(), "it runs no command");
+            argv.pop();
+            let parsed = Invocation::parse(&argv).unwrap();
+            assert!(parsed.hold_only && parsed.command.is_empty());
+            argv[5] = "tracked".into();
+            assert!(Invocation::parse(&argv).is_err());
+            assert!(!Invocation::parse(&arguments(plan())).unwrap().hold_only);
+        }
+
         /// bd-vc7ab: without an answer in time the build is stopped for its
         /// growth, and the message says what was missing.
         #[test]
@@ -1805,6 +1962,12 @@ mod unix {
                 // Not above the budget of 1 MiB.
                 ("growth_limit_bytes", json!(1_048_576)),
                 ("growth_limit_bytes", json!(i64::MAX as u64 + 1)),
+                ("hold", Value::Null),
+                ("hold", json!({"boot": "b", "group": 5})),
+                (
+                    "hold",
+                    json!({"boot": "b", "group": -5, "leader_start": "1"}),
+                ),
             ] {
                 let mut candidate = base.clone();
                 candidate[field] = value;

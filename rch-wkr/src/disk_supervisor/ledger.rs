@@ -62,6 +62,36 @@ pub(super) struct Reservation {
     pub budget: u64,
     pub floor: u64,
     pub cpu: Option<CpuReservation>,
+    /// The room held for this build during its upload, which becomes its own.
+    pub takes_over: Option<Hold>,
+}
+
+/// Names the entry of a process that holds room for a build while the source
+/// is still on its way (bd-xehux.3).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Hold {
+    boot: String,
+    group: u64,
+    leader_start: String,
+}
+
+impl Hold {
+    fn is(&self, entry: &Entry) -> bool {
+        self.boot == entry.boot
+            && self.group == entry.group
+            && self.leader_start == entry.leader_start
+    }
+}
+
+impl From<&Reservation> for Hold {
+    fn from(reservation: &Reservation) -> Self {
+        Self {
+            boot: reservation.boot.clone(),
+            group: u64::from(reservation.group),
+            leader_start: reservation.leader_start.clone(),
+        }
+    }
 }
 
 /// Capacity is observed by the worker, never supplied by a dispatcher.
@@ -661,6 +691,11 @@ impl Registry {
         entry.validate()?;
         let lock = self.locked(heartbeat)?;
         let (mut records, previous) = self.read()?;
+        // Published together with this build's own entry, so nobody can take
+        // the room in between. After a refusal it is still held.
+        if let Some(hold) = &reservation.takes_over {
+            records.retain(|entry| !hold.is(entry));
+        }
         let mut retired = BTreeSet::new();
         let (mut free, mut sampled_at) = sample()?;
         verify_devices(&free, &reservation.devices)?;
@@ -706,6 +741,11 @@ impl Registry {
             floors,
             sampled_at,
         })
+    }
+
+    /// Whether the held room is still in the ledger. Its build takes it out.
+    pub(super) fn holds(&self, hold: &Hold) -> Result<bool> {
+        Ok(self.read()?.0.iter().any(|entry| hold.is(entry)))
     }
 
     /// Raise a running build's budget to `reservation.budget` in its own
@@ -1571,6 +1611,7 @@ mod tests {
             budget,
             floor,
             cpu: None,
+            takes_over: None,
         }
     }
 
@@ -2207,6 +2248,73 @@ mod tests {
             &mut || Ok(()),
             |_| Ok(census(live)),
         )
+    }
+
+    /// bd-xehux.3: held room keeps other builds out, and only the build it was
+    /// held for gets past it, in one step.
+    #[test]
+    fn held_room_becomes_the_entry_of_the_build_it_was_held_for() {
+        let fixture = Fixture::new();
+        let reservation = |group, budget, slots| {
+            let mut reservation = cpu_request(slots, 4, &[1]);
+            reservation.group = group;
+            reservation.budget = budget;
+            reservation.floor = 10 * GIB;
+            reservation
+        };
+        let admit = |reservation: &Reservation, free, live: &[u32]| {
+            fixture.registry.admit_with(
+                reservation,
+                &mut || Ok((Samples::from([(1, free)]), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(live)),
+            )
+        };
+        let groups = || -> Vec<(u64, u64)> {
+            (fixture.registry.read().unwrap().0.iter())
+                .map(|entry| (entry.group, entry.budget))
+                .collect()
+        };
+        let holder = reservation(500, 20 * GIB, 3);
+        let hold = Hold::from(&holder);
+        assert!(!fixture.registry.holds(&hold).unwrap());
+        admit(&holder, 30 * GIB, &[500]).unwrap();
+        assert!(fixture.registry.holds(&hold).unwrap());
+
+        // Another build finds no slots, and with enough slots no space.
+        let refused = |reservation: &Reservation| {
+            let before = fixture.bytes();
+            let refusal = admit(reservation, 30 * GIB, &[500, 600, 700]);
+            assert_eq!(fixture.bytes(), before, "a refusal leaves the room held");
+            refusal.err().unwrap().reason
+        };
+        assert_eq!(refused(&reservation(600, GIB, 2)), "capacity_busy");
+        assert_eq!(refused(&reservation(600, GIB, 1)), "admission");
+        // Naming other room, or that of an earlier process with the same
+        // number, gives a build nothing.
+        let mut other = reservation(600, GIB, 1);
+        other.takes_over = Some(Hold {
+            leader_start: "an earlier process".into(),
+            ..hold.clone()
+        });
+        assert_eq!(refused(&other), "admission");
+
+        // Its own build needs exactly what is held. One that needs more than
+        // there is gets nothing, and the room stays held for a second try.
+        let mut build = reservation(700, 20 * GIB + 1, 3);
+        build.takes_over = Some(hold.clone());
+        assert_eq!(refused(&build), "admission");
+        build.budget = 20 * GIB;
+        admit(&build, 30 * GIB, &[500, 700]).unwrap();
+        assert_eq!(groups(), [(700, 20 * GIB)]);
+        assert!(!fixture.registry.holds(&hold).unwrap());
+
+        // Room that was lost meanwhile gives no claim: the build is admitted
+        // like any other, or refused.
+        build.group = 800;
+        assert_eq!(refused(&build), "capacity_busy");
+        admit(&build, 30 * GIB, &[800]).unwrap();
+        assert_eq!(groups(), [(800, 20 * GIB)]);
     }
 
     /// bd-vc7ab: a build that outgrew its budget may take what nobody else
