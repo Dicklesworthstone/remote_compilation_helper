@@ -216,9 +216,15 @@ struct RecordedOutcome {
 }
 
 impl RecordedOutcome {
+    /// The exact outcome of the tool, if the record establishes one. The
+    /// supervised child is a shell around the tool. It turns a tool's death by
+    /// signal N into its own exit 128+N, a number the tool can also choose.
     fn comparable(self) -> Option<NormalizedOutcome> {
-        self.wait
-            .filter(|_| !self.collection_failed && !self.deadline)
+        self.wait.filter(|wait| {
+            !self.collection_failed
+                && !self.deadline
+                && !matches!(wait, NormalizedOutcome::Exited(129..=192))
+        })
     }
 
     fn green(self) -> bool {
@@ -764,12 +770,24 @@ mod tests {
         use serde_json::Value;
         for outcome in [
             NormalizedOutcome::Exited(102),
-            NormalizedOutcome::Exited(137),
+            NormalizedOutcome::Exited(128),
             NormalizedOutcome::Exited(255),
             NormalizedOutcome::Signaled(9),
         ] {
             let line = observed_line("true", outcome);
             assert_eq!(parse_corpus_line(&line).unwrap().recorded_outcome, outcome);
+        }
+        // The shell's exit is known, but not whether its tool was killed.
+        for status in [129, 137, 143, 192] {
+            let line = observed_line("true", NormalizedOutcome::Exited(status));
+            assert_eq!(
+                parse_corpus_line(&line),
+                Err(ReplaySkip::IncomparableOutcome)
+            );
+            let row: Value = serde_json::from_str(&line).unwrap();
+            let outcome = recorded_outcome(&row).unwrap();
+            assert_eq!(outcome.wait, Some(NormalizedOutcome::Exited(status)));
+            assert!(!outcome.green());
         }
         for (legacy, status) in [
             (NormalizedOutcome::Exited(102), 102),
@@ -911,18 +929,20 @@ mod tests {
         // so the outer shell exits normally with code 137 and that IS the
         // faithful observation of what ran (bd-xbux4 root cause — not a
         // worker regression; verified identical on local + all workers).
-        let nested = [observed_line(
-            "sh -c 'kill -9 $$'; exit $?",
-            NormalizedOutcome::Exited(137),
-        )];
-        let nested_refs: Vec<&str> = nested.iter().map(String::as_str).collect();
-        let mut baseline = StockPath;
-        let nested_invocation = parse_corpus_line(nested_refs[0]).unwrap();
+        // It says nothing certain about the tool inside, so the record
+        // itself is not admitted.
+        let nested = "sh -c 'kill -9 $$'; exit $?";
         assert_eq!(
-            nested_invocation.recorded_outcome,
-            NormalizedOutcome::Exited(137)
+            parse_corpus_line(&observed_line(nested, NormalizedOutcome::Exited(137))),
+            Err(ReplaySkip::IncomparableOutcome)
         );
-        let nested_observation = baseline.execute(&nested_invocation);
+        let nested_observation = baseline.execute(&ReplayCommand {
+            input: ReplayInput::Literal {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), nested.into()],
+            },
+            ..invocation
+        });
         assert_eq!(
             nested_observation.outcome,
             Some(NormalizedOutcome::Exited(137)),

@@ -14,6 +14,9 @@ use std::time::Instant;
 #[derive(Debug, Subcommand)]
 pub enum JobsAction {
     /// List local wrappers without an acknowledged terminal state, omitting recovery data
+    ///
+    /// Incomplete history exits 1 with RCH-E336. Inspect data.journal_errors
+    /// before treating an empty list as evidence of quiescence.
     Pending,
     /// Read one local journal immediately, without waiting or contacting the daemon
     Show {
@@ -52,6 +55,9 @@ pub enum JobsAction {
         job_id: String,
     },
     /// Preview reclaimable terminal job history; pass --apply to remove it
+    ///
+    /// Incomplete reports exit 1 with RCH-E336. Check data.report.errors
+    /// and data.report.reclaimed for partial results.
     Prune {
         /// Minimum heartbeat age, as a positive integer with s, m, h or d
         #[arg(long, default_value = "24h", value_parser = parse_prune_age)]
@@ -938,8 +944,10 @@ fn visit_job_journals(
     mut current: impl FnMut(DurableJobLease),
     mut retained: impl FnMut(&std::path::Path, RetainedJournalSnapshot),
 ) -> Result<Vec<Value>> {
+    use crate::state::primitives::{JournalReadError, verify_journal_directory};
     use rch_common::job_identity::journal::{read_retained_snapshot_at, retained_snapshot_kind};
     use rustix::fs::{Dir, Mode, OFlags};
+    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
 
     let mut journal_errors = Vec::new();
@@ -948,15 +956,13 @@ fn visit_job_journals(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
-        Ok(descriptor) => Some(descriptor),
+        Ok(descriptor) => Some(std::fs::File::from(descriptor)),
         Err(rustix::io::Errno::NOENT) => None,
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(JournalReadError::Directory(error).into()),
     };
     if let Some(descriptor) = descriptor {
-        let mut entries = Dir::new(descriptor)?;
-        // Use Dir's read API so the loop can borrow its descriptor between
-        // entries without a for-loop iterator retaining a mutable borrow.
-        while let Some(entry) = entries.read() {
+        let entries = Dir::read_from(&descriptor).context(JournalReadError::Verification)?;
+        for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
@@ -967,8 +973,7 @@ fn visit_job_journals(
             let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
             let path = directory.join(name);
             if retained_snapshot_kind(entry.file_name()).is_some() {
-                let observed = (|| read_retained_snapshot_at(entries.fd()?, entry.file_name()))();
-                match observed {
+                match read_retained_snapshot_at(descriptor.as_fd(), entry.file_name()) {
                     Ok(snapshot) => retained(&path, snapshot),
                     Err(error) => {
                         journal_errors.push(job_journal_error(&path, format!("{error:#}")));
@@ -980,7 +985,7 @@ fn visit_job_journals(
                 continue;
             }
             let observed = (|| -> Result<DurableJobLease> {
-                let lease = read_job_journal_at(entries.fd()?, entry.file_name())?;
+                let lease = read_job_journal_at(descriptor.as_fd(), entry.file_name())?;
                 anyhow::ensure!(
                     lease.has_supported_schema(),
                     "unsupported job journal schema or missing daemon ownership"
@@ -1006,6 +1011,9 @@ fn visit_job_journals(
                 }
             }
         }
+        // Never use an old directory's apparent emptiness or unique owner
+        // for a listing or a numeric forget after the history root changed.
+        verify_journal_directory(&descriptor, directory)?;
     }
     Ok(journal_errors)
 }
@@ -1241,6 +1249,9 @@ fn parse_forget_response(response: &str) -> Result<Value> {
 
 #[cfg(unix)]
 async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> Result<()> {
+    use crate::state::primitives::JournalReadError;
+    use rustix::io::Errno;
+
     let report = tokio::task::spawn_blocking(move || {
         rch_common::job_identity::journal::prune_job_leases(
             &default_job_lease_directory(),
@@ -1249,41 +1260,73 @@ async fn prune_jobs(older_than: Duration, apply: bool, ctx: &OutputContext) -> R
         )
     })
     .await
-    .context("job history prune task failed")??;
-    let complete = report.errors.is_empty();
-    let report = serde_json::to_value(report).context("encode job history prune report")?;
-    emit(
-        ctx,
-        "jobs prune",
-        &json!({
-            "apply": apply,
-            "older_than_secs": older_than.as_secs(),
-            "complete": complete,
-            "report": report,
-        }),
-    )?;
-    if !complete {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "[RCH] job history prune is incomplete; entries with errors were retained; inspect report.errors"
-        );
-        // The report is already delivered; do not append another JSON document.
-        std::process::exit(1);
+    .context("job history prune task failed")?
+    .map_err(|error| {
+        // Per-entry failures belong to the report. An I/O error escaping
+        // the scan concerns the directory itself. Initial absence already
+        // returned an empty report, so later ENOENT cannot prove absence.
+        match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .map(Errno::from_raw_os_error)
+        {
+            Some(Errno::NOENT) => error.context(JournalReadError::Verification),
+            Some(errno) => error.context(JournalReadError::Directory(errno)),
+            None => error,
+        }
+    })?;
+    let mut data = json!({
+        "apply": apply,
+        "older_than_secs": older_than.as_secs(),
+        "complete": report.errors.is_empty(),
+    });
+    // Move the potentially large candidate and error lists into the response.
+    data["report"] = serde_json::to_value(report).context("encode job history prune report")?;
+    emit_job_history(ctx, "jobs prune", &data)
+}
+
+/// Partial history can contain useful jobs and even completed reclamations.
+/// Preserve that evidence in the same envelope as the failure.
+#[cfg(unix)]
+fn job_history_response<'a>(command: &str, data: &'a Value) -> rch_common::ApiResponse<&'a Value> {
+    let mut response = rch_common::ApiResponse::ok(command, data);
+    if data["complete"] != true {
+        let (errors, detail) = if command == "jobs prune" {
+            (
+                &data["report"]["errors"],
+                "Inspect data.report.errors and data.report.reclaimed before another prune.",
+            )
+        } else {
+            (
+                &data["journal_errors"],
+                "Inspect data.journal_errors before reconciling ownership.",
+            )
+        };
+        let mut error =
+            rch_common::ApiError::from_code(rch_common::ErrorCode::BuildJobHistoryIncomplete)
+                .with_details(detail);
+        if let Some(entries) = errors.as_array() {
+            error = error.with_context("error_count", entries.len().to_string());
+        }
+        response.success = false;
+        response.error = Some(error);
     }
-    Ok(())
+    response
 }
 
 #[cfg(unix)]
-fn emit_job_listing(ctx: &OutputContext, command: &str, listing: &Value) -> Result<()> {
-    emit(ctx, command, listing)?;
-    if listing["complete"] != true {
+fn emit_job_history(ctx: &OutputContext, command: &str, data: &Value) -> Result<()> {
+    let response = job_history_response(command, data);
+    emit_envelope(ctx, &response)?;
+    if let Some(error) = response.error {
         use std::io::Write;
-        // The structured listing was already emitted. Returning Err would
-        // append a second JSON error envelope in async_main.
+        // Returning Err here would append a second envelope in async_main.
         let _ = writeln!(
             std::io::stderr().lock(),
-            "[RCH] job listing is incomplete; inspect journal_errors before reconciling ownership"
+            "[{}] {}. {}",
+            error.code,
+            error.message,
+            error.details.as_deref().unwrap_or_default()
         );
         std::process::exit(1);
     }
@@ -1295,13 +1338,13 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
     use crate::hook::DurableLeaseWriter;
     let Some(action) = action else {
         let listing = read_job_listing(&default_job_lease_directory())?;
-        return emit_job_listing(ctx, "jobs", &listing);
+        return emit_job_history(ctx, "jobs", &listing);
     };
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
         JobsAction::Pending => {
             let listing = read_pending_jobs(&default_job_lease_directory())?;
-            return emit_job_listing(ctx, "jobs pending", &listing);
+            return emit_job_history(ctx, "jobs pending", &listing);
         }
         JobsAction::Show {
             wrapper_id,
@@ -2471,6 +2514,13 @@ mod tests {
         std::fs::write(&pending, b"pending evidence").unwrap();
 
         let listing = read_job_listing(&retained).unwrap();
+        let response = job_history_response("jobs", &listing);
+        assert!(!response.success);
+        assert_eq!(response.data, Some(&listing));
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "RCH-E336");
+        assert_eq!(error.context.fields["error_count"], "1");
+        assert!(error.details.unwrap().contains("data.journal_errors"));
         assert_eq!(listing["complete"], false);
         assert_eq!(listing["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -3088,6 +3138,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn job_listing_rejects_replaced_history_even_after_a_valid_read() {
+        let retained = tempfile::tempdir().unwrap().keep();
+        let directory = retained.join("journals");
+        let original = retained.join("original");
+        std::fs::create_dir(&directory).unwrap();
+        let bytes = serde_json::to_vec(&queued_lease()).unwrap();
+        std::fs::write(directory.join("observed.json"), &bytes).unwrap();
+
+        let error = visit_job_journals(
+            &directory,
+            |_| {
+                assert!(!original.exists());
+                std::fs::rename(&directory, &original).unwrap();
+                std::fs::create_dir(&directory).unwrap();
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+        let api = journal_lookup_error(&error).unwrap();
+        assert_eq!(api.code, "RCH-E333");
+        assert_eq!(api.context.fields["reason"], "directory_unverified");
+        assert_eq!(
+            std::fs::read(original.join("observed.json")).unwrap(),
+            bytes
+        );
+        assert!(std::fs::read_dir(directory).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn job_listing_refuses_a_symlink_root_and_preserves_its_journals() {
         let retained = tempfile::tempdir().unwrap().keep();
         let directory = retained.join("journals");
@@ -3115,6 +3195,12 @@ mod tests {
         let absent = retained.join("no-journals-yet");
         let listing = read_job_listing(&absent).unwrap();
         let pending = read_pending_jobs(&absent).unwrap();
+        for (command, data) in [("jobs", &listing), ("jobs pending", &pending)] {
+            let response = job_history_response(command, data);
+            assert!(response.success);
+            assert!(response.error.is_none());
+            assert_eq!(response.data, Some(data));
+        }
         assert_eq!(pending["complete"], true);
         assert_eq!(pending["jobs"], json!([]));
         assert_eq!(pending["retained_evidence_count"], 0);

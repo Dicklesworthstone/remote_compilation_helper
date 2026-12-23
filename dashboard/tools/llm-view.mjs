@@ -18,8 +18,8 @@
 
 import { encode as toonEncode } from "@toon-format/toon";
 import {
-  activeCounts, buildProblems, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId,
-  growthCap, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
+  activeCounts, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
+  growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
   pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
 
@@ -40,6 +40,8 @@ export class UnknownTarget extends Error {
 }
 
 const r1 = (n) => (typeof n === "number" && Number.isFinite(n) ? Math.round(n * 10) / 10 : null);
+// Keep sub-GiB readings precise. Zero means the filesystem is actually full.
+const diskGiB = (n) => Number.isFinite(n) && n >= 0 ? (n < 1 ? n : r1(n)) : null;
 
 /**
  * Mirror of `fmtAge()` in src/derive.ts with the " ago" suffix dropped. The two
@@ -57,10 +59,7 @@ function fmtAgeBare(seconds) {
 /** Mirror of `classify()` in src/derive.ts — keep in sync. */
 export function classifyWorker(w, snapshotMs, holds) {
   const p = w.pressure ?? {};
-  const diskUsedPct =
-    p.disk_total_gb && p.disk_free_gb != null && p.disk_total_gb > 0
-      ? ((p.disk_total_gb - p.disk_free_gb) / p.disk_total_gb) * 100
-      : null;
+  const diskUsedPct = diskUsagePct(p);
   const loadPerCore =
     w.caps?.load_avg_1 != null && w.caps?.num_cpus ? w.caps.load_avg_1 / w.caps.num_cpus : null;
   // Judged against SNAPSHOT time, not the reader's clock: otherwise an old
@@ -190,7 +189,8 @@ const B_PROJECT = 0,
   B_WORKER = 3,
   B_DURATION = 4,
   B_EXIT = 5,
-  B_COMPLETED = 6;
+  B_COMPLETED = 6,
+  B_TIMING = 7;
 const H_WORKER = 0,
   H_SEVERITY = 1,
   H_MESSAGE = 2,
@@ -231,6 +231,7 @@ export function expandBuilds(rows, strings) {
     duration_ms: Array.isArray(b) ? (b[B_DURATION] ?? null) : null,
     exit_code: Array.isArray(b) ? (b[B_EXIT] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[B_COMPLETED] ?? null) : null,
+    ...buildTimingFields(Array.isArray(b) ? b[B_TIMING] : undefined),
   }));
 }
 
@@ -392,7 +393,7 @@ export function helpView() {
     placement:
       "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
     worker_disks:
-      "disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown worker disk readings are null.",
+      "Disk fields ending in _gb use GiB. disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown readings are null. In full history, disk_reporting_workers counts the workers contributing to each sum when known.",
     growth_caps:
       "max_build_growth_gib limits growth per job. The daemon reports its loaded limit. workers.toml can be newer. Missing values mean no cap was reported. Preview the actual allowance and protected floor with rch admit --worker <id> -- <command> on that dev machine.",
     next_actions:
@@ -482,6 +483,7 @@ export function buildLlmView(snap, opts = {}) {
   for (const w of workers) counts[w.health] = (counts[w.health] ?? 0) + 1;
 
   const t = snap.totals ?? {};
+  const diskUsedPct = diskUsagePct(t);
 
   // Problems first: this is what an agent should act on. Derived by the SAME
   // module the browser uses, so the two surfaces cannot disagree.
@@ -524,10 +526,8 @@ export function buildLlmView(snap, opts = {}) {
     slots_total: t.slots ?? 0,
     cores: t.cores ?? 0,
     disk_reporting_workers: t.disk_reporting_workers ?? null,
-    disk_free_gb: t.disk_total_gb > 0 ? r1(t.disk_free_gb) : null,
-    disk_used_pct: t.disk_total_gb > 0 && t.disk_free_gb != null
-      ? r1(((t.disk_total_gb - t.disk_free_gb) / t.disk_total_gb) * 100)
-      : null,
+    disk_free_gb: diskUsedPct == null ? null : diskGiB(t.disk_free_gb),
+    disk_used_pct: r1(diskUsedPct),
     dev_machines: t.dispatchers_total ?? devs.length,
     dev_reachable: t.dispatchers_reachable ?? devs.filter((d) => d.reachable).length,
     dev_remote_ready: t.dispatchers_remote_ready ?? 0,
@@ -626,9 +626,9 @@ export function buildLlmView(snap, opts = {}) {
     total: w.total_slots ?? 0,
     cores: w.caps?.num_cpus ?? null,
     load: r1(w.caps?.load_avg_1),
-    disk_free_gb: r1(w.pressure?.disk_free_gb),
+    disk_free_gb: diskGiB(w.pressure?.disk_free_gb),
     disk_source: w.pressure?.disk_source ?? "",
-    tmp_disk_free_gb: r1(w.caps?.tmp_disk_free_gb),
+    tmp_disk_free_gb: diskGiB(w.caps?.tmp_disk_free_gb),
     disk_pct: r1(w.diskUsedPct),
     speed: r1(w.speed),
     circuit: w.circuit_state ?? "",
@@ -749,6 +749,7 @@ export function buildLlmView(snap, opts = {}) {
         worker: b.worker_id ?? "",
         ms: b.duration_ms ?? null,
         exit: b.exit_code ?? null,
+        ...(b.timing_ms && { timing_ms: b.timing_ms }),
       })),
   });
   const workerDetail = (w) => {
@@ -782,16 +783,16 @@ export function buildLlmView(snap, opts = {}) {
       telemetry_age_s: w.pressure?.telemetry_age_secs ?? null,
       pressure_trigger_mount: w.pressure?.mounts_v1?.trigger?.mount_point ?? "",
       pressure_trigger_fs_type: w.pressure?.mounts_v1?.trigger?.fs_type ?? "",
-      disk_total_gb: r1(w.pressure?.disk_total_gb),
+      disk_total_gb: diskGiB(w.pressure?.disk_total_gb),
       build_disk_mount: w.pressure?.mounts_v1?.build?.mount_point ?? "",
       build_disk_fs_type: w.pressure?.mounts_v1?.build?.fs_type ?? "",
       tightest_disk_mount: w.pressure?.mounts_v1?.tightest?.mount_point ?? "",
       tightest_disk_fs_type: w.pressure?.mounts_v1?.tightest?.fs_type ?? "",
-      tightest_disk_free_gb: r1(w.pressure?.tightest_disk_free_gb),
-      tightest_disk_total_gb: r1(w.pressure?.tightest_disk_total_gb),
+      tightest_disk_free_gb: diskGiB(w.pressure?.tightest_disk_free_gb),
+      tightest_disk_total_gb: diskGiB(w.pressure?.tightest_disk_total_gb),
       tmp_disk_mount: w.caps?.tmp_disk_mount?.mount_point ?? "",
       tmp_disk_fs_type: w.caps?.tmp_disk_mount?.fs_type ?? "",
-      tmp_disk_total_gb: r1(w.caps?.tmp_disk_total_gb),
+      tmp_disk_total_gb: diskGiB(w.caps?.tmp_disk_total_gb),
       disk_io_pct: r1(w.pressure?.disk_io_util_pct),
       mem_pressure: r1(w.pressure?.memory_pressure),
       latency_ms: r1(w.latency_ms),
@@ -892,13 +893,14 @@ export function buildLlmView(snap, opts = {}) {
       out.recent_builds_here = devs.flatMap((d) =>
         expandBuilds(d.builds, snap.strings)
           .filter((b) => b.worker_id === w.id)
-          .slice(-5)
+          .slice(0, 5)
           .map((b) => ({
             from: d.id,
             project: b.project ?? "",
             ms: b.duration_ms ?? null,
             exit: b.exit_code ?? null,
             at: b.completed_at ?? "",
+            ...(b.timing_ms && { timing_ms: b.timing_ms }),
           })),
       );
     }
@@ -914,7 +916,9 @@ export function buildLlmView(snap, opts = {}) {
     // is O(dispatchers x workers), and the summary view — the one an agent
     // polls — must not pay for a field it does not emit.
     out.worker_detail = shownWorkers.map(workerDetail);
-    out.history = (snap.history ?? []).slice(-24);
+    out.history = (snap.history ?? []).slice(-24).map((point) => ({
+      ...point, disk_free_gb: historyDiskFree(point, snap),
+    }));
   }
 
   return out;

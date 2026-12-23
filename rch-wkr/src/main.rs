@@ -1036,7 +1036,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
             anyhow::bail!("runtime-probe requires the bounded control entry point")
         }
         Commands::Info => {
-            print_system_info();
+            print_system_info().await;
             Ok(())
         }
         Commands::Capabilities {
@@ -1204,7 +1204,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
     }
 }
 
-fn print_system_info() {
+async fn print_system_info() {
     use std::process::Command;
 
     println!("=== System Info ===");
@@ -1233,11 +1233,17 @@ fn print_system_info() {
 
     // Rust toolchain
     println!("\n=== Rust ===");
-    if let Ok(output) = Command::new("rustc").args(["--version"]).output() {
-        println!("rustc: {}", String::from_utf8_lossy(&output.stdout).trim());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let ((rustc, _), cargo) = tokio::join!(
+        probe_runtime_version("rustc", &["--version"], deadline),
+        probe_worker_cargo(),
+    );
+    if let Some(version) = rustc {
+        println!("rustc: {version}");
     }
-    if let Ok(output) = Command::new("cargo").args(["--version"]).output() {
-        println!("cargo: {}", String::from_utf8_lossy(&output.stdout).trim());
+    match cargo {
+        Ok(version) => println!("cargo: {version}"),
+        Err(error) => println!("cargo: unavailable ({error:#})"),
     }
 
     // C/C++ compilers
@@ -2164,7 +2170,7 @@ async fn cached_rustup_inventory(
                         .args(["run", toolchain, "cargo", "--version"])
                         .env("RUSTUP_AUTO_INSTALL", "0")
                         .env("RUSTUP_TOOLCHAIN", toolchain);
-                    bounded_probe_command(command, "toolchain Cargo", deadline, &output_budget)
+                    checked_cargo_version(command, "toolchain Cargo", deadline, &output_budget)
                         .await
                         .with_context(|| {
                             format!("component inventory unavailable ({error:#}); Cargo probe failed")
@@ -2351,10 +2357,22 @@ fn runtime_probe_command(
     command
 }
 
+async fn checked_cargo_version(
+    command: tokio::process::Command,
+    route: &str,
+    deadline: tokio::time::Instant,
+    output_budget: &std::sync::atomic::AtomicUsize,
+) -> Result<String> {
+    let output = bounded_probe_command(command, route, deadline, output_budget).await?;
+    rch_common::exec_policy::cargo_version_line(&output)
+        .map(str::to_owned)
+        .with_context(|| format!("{route} --version returned invalid Cargo version output"))
+}
+
 /// Check Cargo using the same child-environment constructor as real worker
 /// execution. Bound all three commands together so a broken shim cannot hang
 /// the capability refresh or consume unbounded memory with diagnostic output.
-async fn probe_worker_cargo() -> Result<()> {
+async fn probe_worker_cargo() -> Result<String> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let output_budget = std::sync::atomic::AtomicUsize::new(16 * 1024);
     // Unlike inventory discovery, execution must work with the job's actual
@@ -2362,7 +2380,7 @@ async fn probe_worker_cargo() -> Result<()> {
     // PATH entry that would still make every admitted Cargo job fail.
     let mut command = executor::managed_command("cargo");
     command.arg("--version");
-    bounded_probe_command(command, "PATH Cargo", deadline, &output_budget).await?;
+    let version = checked_cargo_version(command, "PATH Cargo", deadline, &output_budget).await?;
 
     // Rustup is only discovering the direct worker-side toolchain path here;
     // its usual service-environment fallback cannot replace the PATH Cargo
@@ -2381,9 +2399,9 @@ async fn probe_worker_cargo() -> Result<()> {
         );
         let mut command = executor::managed_command(selected);
         command.arg("--version");
-        bounded_probe_command(command, "toolchain Cargo", deadline, &output_budget).await?;
+        checked_cargo_version(command, "toolchain Cargo", deadline, &output_budget).await?;
     }
-    Ok(())
+    Ok(version)
 }
 
 /// Retain rustup's environment setup for linked/custom toolchains.
@@ -2721,7 +2739,7 @@ esac
 
     #[tokio::test]
     async fn inventory_custom_toolchain_cargo_change_revokes_cached_runtime() {
-        for mode in ["failed", "timeout"] {
+        for mode in ["failed", "timeout", "wrong_banner"] {
             let fixture = custom_toolchain_fixture();
             let initial = fixture.probe(Duration::from_secs(5)).await.unwrap();
             assert!(initial.1.contains(&"tc-a:cargo".into()));
@@ -2731,10 +2749,12 @@ esac
                 inventory_toolchain_fingerprint(&fixture.home.join("toolchains/tc-a")).unwrap();
             rch_common::testing::write_program(
                 &cargo,
-                if mode == "failed" {
-                    "#!/bin/sh\nprintf 'fixture cargo cannot execute\\n' >&2\nexit 41\n"
-                } else {
-                    "#!/bin/sh\nexec sleep 60\n"
+                match mode {
+                    "failed" => {
+                        "#!/bin/sh\nprintf 'fixture cargo cannot execute\\n' >&2\nexit 41\n"
+                    }
+                    "wrong_banner" => "#!/bin/sh\nprintf 'true (GNU coreutils) 9.7\\n'\n",
+                    _ => "#!/bin/sh\nexec sleep 60\n",
                 },
                 0o700,
             );

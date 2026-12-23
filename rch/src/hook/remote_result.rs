@@ -385,11 +385,16 @@ impl<'a> ExecRefusal<'a> {
         evidence.evidence_conflict = response.worker.is_some()
             || response.build_id.is_some()
             || matches!(response.reason, Success | AffinityPinned | AffinityFallback);
-        // A new/unknown selection error is not proof of a negative answer.
-        evidence.command_started = (!evidence.evidence_conflict
-            && (!matches!(response.reason, SelectionError(_))
-                || evidence.source == RefusalSource::QueueTimeout))
-            .then_some(false);
+        // A new/unknown selection error is not proof of a negative answer. The
+        // client's own refusal is: it asked no daemon.
+        let known_negative = match &response.reason {
+            SelectionError(tag) => {
+                evidence.source == RefusalSource::QueueTimeout
+                    || tag == daemon_ipc::CLIENT_TOOLCHAIN_UNRESOLVED
+            }
+            _ => true,
+        };
+        evidence.command_started = (!evidence.evidence_conflict && known_negative).then_some(false);
         evidence
     }
 
@@ -1046,6 +1051,13 @@ mod refusal_output_tests {
             ),
             (
                 r#"{"worker":null,"reason":{"selection_error":"queue_timeout after deadline"}}"#,
+                "unknown",
+                None,
+                false,
+            ),
+            (
+                // The client's own refusal has a longer text (see the CLI test).
+                r#"{"worker":null,"reason":{"selection_error":"client_toolchain_unresolved: by a daemon"}}"#,
                 "unknown",
                 None,
                 false,

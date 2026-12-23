@@ -45,8 +45,8 @@ import { promisify } from "node:util";
 
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
-  canonicalWrapper, compilerSurvey, compilerTotals, exactBuildId, isHookDead, isStalledBuild,
-  placementHold, validGrowthCap, workerTags,
+  canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId, isHookDead, isStalledBuild,
+  packBuildTiming, placementHold, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
@@ -653,21 +653,82 @@ export function circuitRank(c) {
 // renders as a warning. Omitting it here ranked it -1 — below healthy — so a
 // dispatcher explicitly reporting "I have no telemetry for this worker" lost
 // the merge to any other dispatcher's stale healthy reading.
-const PRESSURE_RANK = { healthy: 0, telemetry_gap: 1, warning: 2, critical: 3 };
+const PRESSURE_RANK = new Map([["healthy", 0], ["telemetry_gap", 1], ["warning", 2], ["critical", 3]]);
+
+function pressureRank(state) {
+  return typeof state === "string" ? PRESSURE_RANK.get(state.toLowerCase()) ?? -1 : -1;
+}
+
+function pressureAge(age) {
+  return Number.isFinite(age) && age >= 0 ? age : Infinity;
+}
+
+function diskRank(sample, usedPct) {
+  // Count a pair only when it would also contribute to computeTotals.
+  // With only one measurement, known free space is more useful than size.
+  if (usedPct != null) return sample.disk_source === "build" ? 5 : 4;
+  if (sample.disk_total_gb == null && Number.isFinite(sample.disk_free_gb) && sample.disk_free_gb >= 0) {
+    return sample.disk_source === "build" ? 3 : 2;
+  }
+  return sample.disk_free_gb == null && Number.isFinite(sample.disk_total_gb) && sample.disk_total_gb > 0 ? 1 : 0;
+}
+
+function preferDisk(next, cur, nextId, curId) {
+  const nextUsed = diskUsagePct(next);
+  const curUsed = diskUsagePct(cur);
+  const nextRank = diskRank(next, nextUsed);
+  const curRank = diskRank(cur, curUsed);
+  if (nextRank !== curRank) return nextRank > curRank;
+  // Keep the more constrained disk when comparable observations disagree.
+  if (nextUsed !== curUsed) return nextUsed > curUsed;
+  if (nextRank >= 2 && next.disk_free_gb !== cur.disk_free_gb) return next.disk_free_gb < cur.disk_free_gb;
+  if (Boolean(next.mount) !== Boolean(cur.mount)) return Boolean(next.mount);
+  if (Boolean(next.mount?.fs_type) !== Boolean(cur.mount?.fs_type)) return Boolean(next.mount?.fs_type);
+  // Keep identical readings with different labels stable across poll orders.
+  return nextId < curId;
+}
+
+function capacityDisk(pressure) {
+  return {
+    disk_free_gb: pressure.disk_free_gb,
+    disk_total_gb: pressure.disk_total_gb,
+    disk_source: pressure.disk_source,
+    mount: pressure.mounts_v1?.[pressure.disk_source],
+  };
+}
+
+function tmpDisk(caps) {
+  return {
+    disk_free_gb: caps.tmp_disk_free_gb,
+    disk_total_gb: caps.tmp_disk_total_gb,
+    mount: caps.tmp_disk_mount,
+  };
+}
 
 /**
  * Prefer the pressure reading that is (a) more alarming, or (b) equally
  * alarming but fresher. A stale "healthy" must never override a live "critical".
  */
-export function pressureIsBetter(next, cur) {
+export function pressureIsBetter(next, cur, nextId = "", curId = "") {
   if (!next) return false;
   if (!cur) return true;
-  const rn = PRESSURE_RANK[(next.state ?? "").toLowerCase()] ?? -1;
-  const rc = PRESSURE_RANK[(cur.state ?? "").toLowerCase()] ?? -1;
-  if (rn !== rc) return rn > rc;
-  const an = next.telemetry_age_secs ?? Number.POSITIVE_INFINITY;
-  const ac = cur.telemetry_age_secs ?? Number.POSITIVE_INFINITY;
-  return an < ac;
+  const nextRank = pressureRank(next.state);
+  const curRank = pressureRank(cur.state);
+  if (nextRank !== curRank) return nextRank > curRank;
+  const nextAge = pressureAge(next.telemetry_age_secs);
+  const curAge = pressureAge(cur.telemetry_age_secs);
+  if (nextAge !== curAge) return nextAge < curAge;
+  if ((next.telemetry_fresh === false) !== (cur.telemetry_fresh === false)) {
+    return cur.telemetry_fresh === false;
+  }
+
+  // Preserve the trigger that explains a refusal. Among equally informative
+  // verdicts, a legacy tightest mount (often /tmp) must not displace a
+  // measured build volume just because its dispatcher was listed first.
+  const nextTrigger = Boolean(next.mounts_v1?.trigger);
+  const curTrigger = Boolean(cur.mounts_v1?.trigger);
+  if (nextTrigger !== curTrigger) return nextTrigger;
+  return preferDisk(capacityDisk(next), capacityDisk(cur), nextId, curId);
 }
 
 /**
@@ -793,7 +854,8 @@ export function postureFromDaemonStatus(full, now = Date.now()) {
     available = r.available_workers > 0;
     if (r.workers_available !== available || (available
       ? r.status !== "ready" || r.reason != null
-      : r.status !== "not_ready" || r.reason !== "no_workers_available" || r.total_available_slots !== 0
+      : r.status !== "not_ready" || !["no_workers_available", "disk_reserved"].includes(r.reason) ||
+        r.total_available_slots !== 0
     )) return unknown;
   } else {
     // A legacy summary can lack slot counts, circuit details, or the whole gate.
@@ -837,7 +899,8 @@ function poolObservation(full, posture) {
     reason = "readiness_unknown";
   } else if (paired) {
     slots = r.total_available_slots;
-    if (slots === 0) reason = "no_workers_available";
+    // Free slots, but running builds have reserved the disk (bd-8u95x).
+    if (slots === 0) reason = r.reason === "disk_reserved" ? "disk_reserved" : "no_workers_available";
   } else return null;
   return {
     observed_unix_ms: paired && Number.isSafeInteger(observed) && observed > 0 && observed <= 8.64e15
@@ -1353,19 +1416,24 @@ export function dispatcherFromProbe(host, probe) {
     (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object").slice(0, max);
   // Positional, not named — see `builds` in the returned object below. Field
   // order is the contract: project, command, location, worker, duration,
-  // exit code, completed_at. `src/derive.ts` and `tools/llm-view.mjs` expand it.
+  // exit code, completed_at, optional timing. Both readers use buildTimingFields.
   // rchd sends newest first. Even a damaged row occupies a place in this
   // window, so keep its location unknown rather than promoting an older row.
   const rows = status?.daemon?.recent_builds;
-  const recent = (Array.isArray(rows) ? rows : []).slice(0, 25).map((b) => [
-    b?.project_id ?? null,
-    str(b?.command, 120),
-    typeof b?.location === "string" ? b.location : null,
-    b?.worker_id ?? null,
-    num(b?.duration_ms),
-    num(b?.exit_code),
-    typeof b?.completed_at === "string" ? b.completed_at : null,
-  ]);
+  const recent = (Array.isArray(rows) ? rows : []).slice(0, 25).map((b) => {
+    const row = [
+      b?.project_id ?? null,
+      str(b?.command, 120),
+      typeof b?.location === "string" ? b.location : null,
+      b?.worker_id ?? null,
+      num(b?.duration_ms),
+      num(b?.exit_code),
+      typeof b?.completed_at === "string" ? b.completed_at : null,
+    ];
+    const timing = packBuildTiming(b?.timing);
+    if (timing) row.push(timing);
+    return row;
+  });
 
   // Hints are capped for the wire, so the cap must keep the WORST ones. A
   // plain `.slice(0, 12)` kept the first twelve in daemon order, which on a box
@@ -1565,9 +1633,9 @@ export function dispatcherFromProbe(host, probe) {
     queued_builds: (status?.daemon?.queued_builds ?? []).length,
     /**
      * Recent builds as `[project, command, location, worker_id, duration_ms,
-     * exit_code, completed_at]` tuples.
+     * exit_code, completed_at, timing?]` tuples.
      *
-     * Every one of those seven values is consumed — the drawer renders six of
+     * Every one of the seven base values is consumed — the drawer renders six of
      * them and uses `command` as the row tooltip, and both classifiers count
      * `location` to decide whether this box is offloading — so nothing can be
      * dropped. What CAN go is the key names: 121 records on a 10-machine fleet
@@ -1637,22 +1705,24 @@ export function mergeWorkers(dispatchers) {
   const merged = new Map();
   for (const d of dispatchers) {
     for (const w of d.workers) {
-      const prev = merged.get(w.id);
-      if (!prev) {
+      const record = merged.get(w.id);
+      if (!record) {
         // Copy the nested objects. A shallow spread aliases `caps`, `pressure`,
         // `tags` and `failure_history` to the FIRST dispatcher's own records,
         // and the merge below then mutates them in place — silently rewriting
         // that dispatcher's private per-worker view with values observed
         // elsewhere.
-        merged.set(w.id, {
+        const worker = {
           ...w,
           caps: { ...w.caps },
           pressure: { ...w.pressure },
           tags: [...(w.tags ?? [])],
           failure_history: [...(w.failure_history ?? [])],
-        });
+        };
+        merged.set(w.id, { worker, pressureSource: d.id, tmpSource: d.id });
         continue;
       }
+      const prev = record.worker;
       if ((w.total_slots ?? 0) > (prev.total_slots ?? 0)) prev.total_slots = w.total_slots;
       if ((w.used_slots ?? 0) > (prev.used_slots ?? 0)) prev.used_slots = w.used_slots;
 
@@ -1683,27 +1753,26 @@ export function mergeWorkers(dispatchers) {
         if (k === "tmp_disk_free_gb" || k === "tmp_disk_total_gb" || k === "tmp_disk_mount") continue;
         if (prev.caps[k] == null && w.caps[k] != null) prev.caps[k] = w.caps[k];
       }
-      // Keep /tmp's numerator and denominator from one capability probe.
-      // Prefer a complete pair over a partial one, without splicing observers.
-      const previousTmpMissing = prev.caps.tmp_disk_free_gb == null && prev.caps.tmp_disk_total_gb == null;
-      const previousTmpPartial = prev.caps.tmp_disk_free_gb == null || prev.caps.tmp_disk_total_gb == null;
-      const incomingTmpComplete = w.caps.tmp_disk_free_gb != null && w.caps.tmp_disk_total_gb != null;
-      const incomingTmpKnown = w.caps.tmp_disk_free_gb != null || w.caps.tmp_disk_total_gb != null;
-      if (incomingTmpKnown && (previousTmpMissing || (previousTmpPartial && incomingTmpComplete))) {
+      // The /tmp capability probe has its own observer, independent of pressure.
+      if (preferDisk(tmpDisk(w.caps), tmpDisk(prev.caps), d.id, record.tmpSource)) {
         prev.caps.tmp_disk_free_gb = w.caps.tmp_disk_free_gb ?? null;
         prev.caps.tmp_disk_total_gb = w.caps.tmp_disk_total_gb ?? null;
         prev.caps.tmp_disk_mount = w.caps.tmp_disk_mount;
+        record.tmpSource = d.id;
       }
 
       // Take the pressure block WHOLE from the winning observer. Never pair
       // one dispatcher's free space or mount with another's pressure verdict.
-      if (pressureIsBetter(w.pressure, prev.pressure)) prev.pressure = { ...w.pressure };
+      if (pressureIsBetter(w.pressure, prev.pressure, d.id, record.pressureSource)) {
+        prev.pressure = { ...w.pressure };
+        record.pressureSource = d.id;
+      }
 
       if (!prev.failure_history.length && w.failure_history.length)
         prev.failure_history = [...w.failure_history];
     }
   }
-  return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id));
+  return Array.from(merged.values(), (record) => record.worker).sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /**
@@ -1720,12 +1789,7 @@ export function computeTotals(workers, dispatchers) {
   // independently let a worker with a total but no free reading add to the
   // denominator and nothing to the numerator, inflating fleet "disk used %"
   // with a number no single worker ever reported.
-  const diskWorkers = workers.filter(
-    (w) =>
-      w.pressure.disk_free_gb != null &&
-      w.pressure.disk_total_gb != null &&
-      w.pressure.disk_total_gb > 0,
-  );
+  const diskWorkers = workers.filter((w) => diskUsagePct(w.pressure) != null);
 
   return {
     workers: workers.length,
@@ -1750,6 +1814,22 @@ export function computeTotals(workers, dispatchers) {
     ...compilerTotals(dispatchers),
     // Dev machines whose Claude Code hook is known to be MISSING (null = unknown, not counted).
     dispatchers_hook_missing: reachable.filter((d) => d.hook?.claude_code === false).length,
+  };
+}
+
+// Keep the v2 numeric sum for older readers. The count distinguishes an
+// empty sum from measured zero. Rounding here also used to erase sub-GiB space.
+export function historyPoint(t, totals) {
+  return {
+    t,
+    slots_total: totals.slots,
+    slots_used: totals.slots_used,
+    workers: totals.workers,
+    disk_free_gb: totals.disk_free_gb,
+    disk_reporting_workers: totals.disk_reporting_workers,
+    builds_remote: totals.builds_remote,
+    builds_local: totals.builds_local,
+    dispatchers_remote_ready: totals.dispatchers_remote_ready,
   };
 }
 
@@ -2308,16 +2388,7 @@ async function main() {
   } catch {
     history = [];
   }
-  history.push({
-    t: generated_at,
-    slots_total: totals.slots,
-    slots_used: totals.slots_used,
-    workers: totals.workers,
-    disk_free_gb: Math.round(totals.disk_free_gb),
-    builds_remote: totals.builds_remote,
-    builds_local: totals.builds_local,
-    dispatchers_remote_ready: totals.dispatchers_remote_ready,
-  });
+  history.push(historyPoint(generated_at, totals));
   history = history.slice(-args.historyMax);
 
   // Project the per-dispatcher worker arrays down before they reach the wire —

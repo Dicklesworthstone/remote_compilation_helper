@@ -17,10 +17,10 @@ use rabs_protocol::input_evidence::{
 };
 use rabs_protocol::raw_bytes::RawBytes;
 use rabs_protocol::result_identity::{ObjectId, TypedDigest};
-use rabsd::coord::live::CoordLive;
+use rabsd::coord::live::{CoordLive, load_manifest};
 use rabsd::coord::live_dependency::{
     CompletionOutcome, CompletionReport, InstallResult, LiveDecision, LiveDependencyLane,
-    LiveDependencyRequest,
+    LiveDependencyRequest, LocalAttempt,
 };
 use rabsd::edge::live_facts::{FactsMiss, LiveFacts};
 use rabsd::janitor::store::{LiveCas, mount_and_reconcile};
@@ -279,6 +279,51 @@ impl NativeInventory {
             .published_manifest_key(key)
             .unwrap()
     }
+
+    /// Run the admitted compile with the environment the lane asked for.
+    fn compile(&self, attempt: &LocalAttempt, argv: &[String]) -> CompletionReport {
+        let output = Command::new(&self.compiler)
+            .args(&argv[1..])
+            .current_dir(&self.source)
+            .env_clear()
+            .envs(
+                attempt
+                    .execution_env()
+                    .iter()
+                    .map(|(name, value)| (name, value)),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        success(&output, "compile admitted consumer");
+        CompletionReport {
+            exit_code: output.status.code(),
+            signal: output.status.signal(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }
+    }
+
+    /// Lose the stored metadata file and its location record, as after a
+    /// reconciliation that found the file missing. Returns the file's path.
+    fn lose_metadata(&self, manifest_key: &str) -> PathBuf {
+        let mut store = self.cas.store().lock().unwrap();
+        let manifest = load_manifest(&mut *store, manifest_key).unwrap();
+        let object = manifest
+            .logical_outputs
+            .iter()
+            .find(|output| output.virtual_path.as_bytes().ends_with(b".rmeta"))
+            .map(|output| output.object.0.clone())
+            .unwrap();
+        let locations = store.object_locations(&object).unwrap();
+        assert_eq!(locations.len(), 1);
+        let path = locations[0].0.clone();
+        std::fs::remove_file(&path).unwrap();
+        let key = rabs_cas::metadata_store::digest_key(&object);
+        assert!(store.remove_location_by_key(&key, &path).unwrap());
+        assert!(!store.object_located(&object).unwrap());
+        PathBuf::from(path)
+    }
 }
 
 fn output_bytes(plan: &DependencyActionPlan) -> BTreeMap<String, Vec<u8>> {
@@ -352,27 +397,8 @@ fn real_compiler_inventory_earns_replay_and_rechecks_exact_archive() {
         let LiveDecision::Execute(attempt) = fixture.lane.decide(request) else {
             panic!("each initial run must be an admitted real execution, not an early hit");
         };
-        let output = Command::new(&fixture.compiler)
-            .args(&argv[1..])
-            .current_dir(&fixture.source)
-            .env_clear()
-            .envs(
-                attempt
-                    .execution_env()
-                    .iter()
-                    .map(|(name, value)| (name, value)),
-            )
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let report = fixture.compile(&attempt, &argv);
         consumer_compiles += 1;
-        success(&output, "compile admitted consumer");
-        let report = CompletionReport {
-            exit_code: output.status.code(),
-            signal: output.status.signal(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        };
         let bytes = output_bytes(&plan);
         let transcript = canonicalize_compiler_transcript(&report.stderr, &plan).unwrap();
         if let Some(expected) = &expected_outputs {
@@ -429,6 +455,28 @@ fn real_compiler_inventory_earns_replay_and_rechecks_exact_archive() {
         expected_transcript
     );
     assert_eq!(fixture.published(&key), published_manifest);
+
+    // A published result whose file is gone is not a hit. The admitted compile
+    // stores the same bytes at the same path, and the result serves again.
+    let lost = fixture.lose_metadata(published_manifest.as_ref().unwrap());
+    let (request, argv) = fixture.request(6);
+    let LiveDecision::Execute(attempt) = fixture.lane.decide(request) else {
+        panic!("a result without a stored copy must run the compiler under observation");
+    };
+    let report = fixture.compile(&attempt, &argv);
+    let captured = attempt.capture(&report).unwrap();
+    assert_eq!(captured.publish().0, CompletionOutcome::Verified);
+    assert!(lost.is_file(), "the lost output was not stored again");
+    assert_eq!(fixture.published(&key), published_manifest);
+    let (request, _) = fixture.request(7);
+    let plan = request.plan.clone();
+    let LiveDecision::Hit(pending) = fixture.lane.decide(request) else {
+        panic!("the restored result must be served again");
+    };
+    let InstallResult::Served { .. } = pending.install() else {
+        panic!("the restored result did not install");
+    };
+    assert_eq!(Some(output_bytes(&plan)), expected_outputs);
 
     let (request, _) = fixture.request(4);
     let output_root = PathBuf::from(&request.plan.out_dir);

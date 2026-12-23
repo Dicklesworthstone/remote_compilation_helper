@@ -3230,6 +3230,63 @@ svg.chart {
 .d-math code {
   color: var(--teal);
 }
+.disk-budget {
+  container-type: inline-size;
+  margin-top: 1rem;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--line-2);
+  color: var(--soft);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+.disk-budget summary {
+  cursor: pointer;
+  color: var(--chapter);
+  font-weight: 650;
+}
+.disk-budget p {
+  margin-top: 0.7rem;
+}
+.budget-inputs {
+  display: none;
+}
+.disk-budget[data-ready] .budget-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+  gap: 0.6rem 0.75rem;
+  margin: 0.9rem 0;
+  font-size: 0.8rem;
+}
+@container (width < 19rem) {
+  .disk-budget[data-ready] .budget-inputs {
+    grid-template-columns: 1fr;
+  }
+}
+.budget-inputs input {
+  display: block;
+  margin-top: 0.25rem;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: 0.4rem;
+  padding: 0.55rem;
+  min-width: 0;
+  width: 100%;
+  color: white;
+  font: 1rem var(--mono);
+}
+.budget-inputs input:invalid {
+  border-color: var(--no);
+}
+.disk-budget output {
+  display: block;
+  margin-top: 0.8rem;
+  padding: 0.75rem;
+  border-left: 2px solid var(--teal);
+  color: var(--teal);
+  background: rgb(36 210 180 / 0.06);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---------- 04 Recovery: one build in three lanes, the link cut mid-build ---------- */
 .rec {

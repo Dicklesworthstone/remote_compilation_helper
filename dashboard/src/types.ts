@@ -98,6 +98,13 @@ export interface Worker {
   }>;
 }
 
+/** Milliseconds observed by the dispatcher. Missing phases stay unknown. */
+export type BuildTiming = Partial<Record<
+  "classify" | "select" | "pre_sync" | "sync_up" | "pre_exec" | "exec" |
+  "confirm" | "sync_down" | "cleanup" | "total",
+  number
+>>;
+
 /** One recent build, as `classifyDispatcher()` hands it to the UI. */
 export interface RecentBuild {
   project: string | null;
@@ -108,6 +115,7 @@ export interface RecentBuild {
   duration_ms: number | null;
   exit_code: number | null;
   completed_at: string | null;
+  timing_ms?: BuildTiming;
 }
 
 /**
@@ -127,7 +135,8 @@ export type InternedString = string | number | null;
 /**
  * The WIRE form of a `RecentBuild`.
  *
- * Positional, not named. All seven values are consumed — the dev-machine drawer
+ * The first seven slots are stable. The optional tail holds versioned phase
+ * measurements in milliseconds. Older readers ignore it. The dev-machine drawer
  * renders six and uses `command` as the row tooltip, and both classifiers count
  * `location` to decide whether the box is offloading — so none can be dropped.
  * The key names can: 121 builds on a 10-machine fleet repeated the same 84
@@ -148,6 +157,7 @@ export type BuildTuple = [
   duration_ms: number | null,
   exit_code: number | null,
   completed_at: string | null,
+  timing?: [version: 1, ...ms: (number | null)[]],
 ];
 
 /** One remediation hint, as `classifyDispatcher()` hands it to the UI. */
@@ -507,6 +517,8 @@ export interface HistoryPoint {
   slots_used: number;
   workers: number;
   disk_free_gb: number;
+  /** Absent on older, whole-GiB samples where zero is ambiguous. */
+  disk_reporting_workers?: number;
   builds_remote: number;
   builds_local: number;
   dispatchers_remote_ready: number;

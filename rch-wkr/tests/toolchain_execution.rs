@@ -406,6 +406,9 @@ if [ "${RCH_CARGO_WRAPPER_BYPASS:-}" != 1 ] || [ "${RCH_CARGO_WRAPPER_ORIGIN:-}"
     exit 91
 fi
 case "${RCH_TEST_PROBE_MODE:-ok}:$route" in
+    empty:PATH) exit 0 ;;
+    wrong:toolchain) printf 'true (GNU coreutils) 9.7\n'; exit 0 ;;
+    noisy:PATH) printf 'cargo 1.99.0\nfixture noise\n'; exit 0 ;;
     path_refusal:PATH|toolchain_refusal:toolchain)
         printf 'fixture: incompatible Cargo wrapper\n' >&2
         exit 1
@@ -449,7 +452,7 @@ impl Fixture {
         fs::read_to_string(self.path("cargo-probes")).expect("read Cargo execution records")
     }
 
-    fn capability_command(&self, mode: &str) -> Command {
+    fn probe_command(&self, subcommand: &str, mode: &str) -> Command {
         self.prepare_managed_cargo();
         executable(&self.path("bin/rustup"), CAPABILITY_RUSTUP);
         executable(
@@ -460,7 +463,7 @@ impl Fixture {
         executable(&self.path("bin/npm"), "#!/bin/sh\nexit 1\n");
         let mut command = self.worker_command();
         command
-            .arg("capabilities")
+            .arg(subcommand)
             .current_dir(self.path("work"))
             .env("RCH_REQUIRE_REMOTE", "1")
             .env("RCH_CARGO_WRAPPER_BYPASS", "0")
@@ -472,7 +475,7 @@ impl Fixture {
     }
 
     fn capabilities(&self, mode: &str) -> (rch_common::WorkerCapabilities, Duration) {
-        let command = self.capability_command(mode);
+        let command = self.probe_command("capabilities", mode);
         let started = Instant::now();
         let output = Self::collect(command);
         assert!(output.status.success(), "{output:?}");
@@ -541,6 +544,59 @@ fn worker_capabilities_execute_path_and_direct_toolchain_cargo() {
 }
 
 #[test]
+fn worker_info_checks_the_same_managed_cargo_routes_as_capabilities() {
+    for (mode, expected) in [
+        ("ok", "cargo: cargo 1.99.0 (fixture)"),
+        (
+            "wrong",
+            "cargo: unavailable (toolchain Cargo --version returned invalid Cargo version output)",
+        ),
+        (
+            "toolchain_refusal",
+            "cargo: unavailable (toolchain Cargo command exited",
+        ),
+    ] {
+        let fixture = Fixture::new("available");
+        let output = Fixture::collect(fixture.probe_command("info", mode));
+        assert!(output.status.success(), "{output:?}");
+        let info = String::from_utf8(output.stdout).unwrap();
+        assert!(info.contains("rustc: rustc 1.99.0 (fixture)"), "{info}");
+        assert!(info.contains("node: v20.11.0"), "{info}");
+        assert!(
+            info.lines().any(|line| line.starts_with(expected)),
+            "{info}"
+        );
+        assert!(!info.contains("GNU coreutils"), "{info}");
+        assert_eq!(
+            fixture.cargo_probes(),
+            "PATH|1|rch|--version\ntoolchain|1|rch|--version\n"
+        );
+    }
+}
+
+#[test]
+fn worker_capabilities_require_a_cargo_banner_on_both_routes() {
+    for (mode, route) in [("empty", "PATH"), ("noisy", "PATH"), ("wrong", "toolchain")] {
+        let fixture = Fixture::new("available");
+        let (capabilities, _) = fixture.capabilities(mode);
+        assert!(!capabilities.has_rust(), "{capabilities:?}");
+        assert!(capabilities.has_node(), "{capabilities:?}");
+        let reason = format!("{route} Cargo --version returned invalid Cargo version output");
+        assert!(
+            capabilities
+                .probe_warnings
+                .iter()
+                .any(|w| w.contains(&reason)),
+            "{capabilities:?}"
+        );
+        assert_eq!(
+            fixture.cargo_probes().contains("toolchain|1|rch|--version"),
+            route == "toolchain"
+        );
+    }
+}
+
+#[test]
 fn declared_tool_probes_stamp_both_markers_for_cargo_descendants() {
     for (bypass, origin) in [
         (None, None),
@@ -550,7 +606,7 @@ fn declared_tool_probes_stamp_both_markers_for_cargo_descendants() {
         (None, Some("rch")),
     ] {
         let fixture = Fixture::new("available");
-        let mut command = fixture.capability_command("ok");
+        let mut command = fixture.probe_command("capabilities", "ok");
         let probes = serde_json::json!([
             {"name": "cargo-path", "command": ["cargo", "--version"]},
             {
@@ -604,7 +660,7 @@ fn declared_tool_probes_stamp_both_markers_for_cargo_descendants() {
 #[test]
 fn declared_tool_probe_deadline_preserves_partial_facts_and_reaps_owned_child() {
     let fixture = Fixture::new("available");
-    let mut command = fixture.capability_command("ok");
+    let mut command = fixture.probe_command("capabilities", "ok");
     // The finite sleeper exceeds the named-probe phase budget but stays below
     // this harness's outer timeout. The old blocking implementation therefore
     // fails this test after naturally reaping its child, without leaking it.
@@ -666,7 +722,7 @@ exec sleep 12
 #[test]
 fn declared_tool_probes_discard_large_non_utf8_output_and_use_exit_status() {
     let fixture = Fixture::new("available");
-    let mut command = fixture.capability_command("ok");
+    let mut command = fixture.probe_command("capabilities", "ok");
     // Named probes are fixed argv judged only by status. Their output is not
     // a version string and must not enter the Cargo/inventory output parser.
     let noisy_probe = r#"set -eu

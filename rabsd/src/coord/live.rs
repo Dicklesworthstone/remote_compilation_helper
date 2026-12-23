@@ -265,6 +265,13 @@ pub enum ReplayRefusal {
     /// One of the result's Rust archives has no current, digest-bound proof
     /// that its packed native payloads contain no deferred external inputs.
     NativeArchive(String),
+    /// The store has no record of any copy of an output, so nothing can be
+    /// served. The admitted run stores the output again. A held copy is not
+    /// reported here: another run can't replace a file under investigation.
+    OutputLost {
+        /// The missing object's digest key.
+        object: String,
+    },
 }
 
 /// Runtime-inspected metadata store provenance returned by [`CoordLive::inspect_metadata_backend`]
@@ -1134,6 +1141,32 @@ fn live_replay_gate_for_install(
         SampleGateDecision::ServeFromCache => Ok(None),
         SampleGateDecision::ExecutePrivately(reason) => Ok(Some(ReplayRefusal::Sampling(reason))),
     }
+}
+
+/// The first output of `manifest` for which the store records no copy at all,
+/// for example after a reconciliation found its file missing. Quarantined
+/// copies and objects count as recorded, because their hold stays in charge.
+fn lost_output(
+    store: &mut dyn RabsMetadataStore,
+    manifest: &CanonicalActionResultManifest,
+) -> Result<Option<String>, StoreError> {
+    for output in &manifest.logical_outputs {
+        let object = digest_key(&output.object.0);
+        if store
+            .query(
+                "SELECT 1 FROM object_locations WHERE object_key = ?1 \
+                 UNION ALL \
+                 SELECT 1 FROM quarantines \
+                 WHERE scope = 'logical-object' AND subject = ?1 \
+                 LIMIT 1",
+                &[SqlValue::Text(object.clone())],
+            )?
+            .is_empty()
+        {
+            return Ok(Some(object));
+        }
+    }
+    Ok(None)
 }
 
 /// A current primary producer bypasses positive sample counts and replay
@@ -5310,6 +5343,15 @@ impl CoordLive {
             return Ok(ServeOutcome::ExecutePrivately(
                 ReplayRefusal::NativeArchive(reason),
             ));
+        }
+        // Offering this result would fail at every install, and the compiler
+        // that then runs is unobserved: its output would never be stored.
+        if let Some(object) = lost_output(&mut *store, &manifest)
+            .map_err(|error| ServeError::Store(format!("{error:?}")))?
+        {
+            return Ok(ServeOutcome::ExecutePrivately(ReplayRefusal::OutputLost {
+                object,
+            }));
         }
         // One complete logical-output map: do not silently discard .rmeta or
         // dep-info. Canonical .d files are verified and derived privately before

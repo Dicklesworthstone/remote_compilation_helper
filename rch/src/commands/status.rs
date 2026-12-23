@@ -1723,7 +1723,12 @@ fn print_diagnose_readiness(
     }
 }
 
-pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Result<()> {
+pub async fn diagnose(
+    preview: &crate::hook::PreviewCommand,
+    dry_run: bool,
+    ctx: &OutputContext,
+) -> Result<()> {
+    let command = preview.exec.as_str();
     let style = ctx.theme();
     let loaded = crate::config::load_config_with_sources()?;
     let mut config = loaded.config;
@@ -1735,7 +1740,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
     // the compiled-in `/data/projects` + `/dp` defaults. See GitHub #9.
     let topology_policy = config.path_topology.to_policy();
 
-    let (details, job_rule) = classify_diagnostic_command(command, &config)?;
+    let (details, job_rule) = classify_diagnostic_command(&preview.text, &config)?;
     let threshold = config.compilation.confidence_threshold;
 
     let value_sources = collect_value_sources(&config, &loaded.sources);
@@ -1746,10 +1751,17 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
         .unwrap_or_else(|| "default".to_string());
 
     let mut decision = build_diagnose_decision_with_config(&details.classification, &config);
+    if preview.directory == crate::hook::ChainDirectory::Unknown {
+        decision.reason.push_str(
+            "; project, configuration and workers are those of the current folder, \
+             because only a shell can tell where this `cd` leads",
+        );
+    }
     let strict = crate::hook::exec_requires_remote()
         || (details.classification.is_compilation
             && crate::hook::role_requires_remote(config.general.role));
-    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some();
+    let inline_strict = rch_common::hook_decision::inline_remote_program(command).is_some()
+        || preview.requires_remote();
     let local_policy = crate::hook::config_local_policy(&config, details.classification.kind);
     let mut refused = !decision.would_intercept
         && (inline_strict
@@ -2168,6 +2180,7 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             tiers: details.tiers.clone(),
             command: details.original.clone(),
             normalized_command: details.normalized.clone(),
+            hook_runs: preview.hook_runs.clone(),
             decision: DiagnoseDecision {
                 would_intercept: decision.would_intercept,
                 reason: decision.reason.clone(),
@@ -2288,6 +2301,9 @@ pub async fn diagnose(command: &str, dry_run: bool, ctx: &OutputContext) -> Resu
             style.key("Normalized:"),
             style.value(details.normalized.trim())
         );
+    }
+    if let Some(runs) = &preview.hook_runs {
+        println!("  {} {}", style.key("Hook runs:"), style.value(runs));
     }
     println!("  {} {}", style.key("Tool:"), style.value("Bash"));
     println!();
@@ -2928,13 +2944,14 @@ fn format_admit_denial(
 }
 
 pub async fn admit(
-    command: &str,
+    preview: &crate::hook::PreviewCommand,
     job: bool,
     require_tool: Vec<String>,
     worker: Option<rch_common::WorkerId>,
     require_remote: bool,
     ctx: &OutputContext,
 ) -> Result<()> {
+    let command = preview.exec.as_str();
     let mut config = crate::config::load_config()?;
     if let Ok(cwd) = std::env::current_dir() {
         crate::config::adopt_automatic_off_root(&mut config, &cwd);
@@ -2942,9 +2959,15 @@ pub async fn admit(
     let caller_strict = require_remote
         || worker.is_some()
         || !require_tool.is_empty()
+        || preview.requires_remote()
         || rch_common::hook_decision::inline_remote_program(command).is_some();
-    let (mut pf, job_rule) =
-        prepare_admit_preflight(command, job, require_tool, Some(&config), caller_strict)?;
+    let (mut pf, job_rule) = prepare_admit_preflight(
+        &preview.text,
+        job,
+        require_tool,
+        Some(&config),
+        caller_strict,
+    )?;
     let job = pf.job_mode;
     let kind = if job {
         Some(rch_common::CompilationKind::Job)
@@ -5134,7 +5157,8 @@ struct WorkersCheckInfo {
     total: usize,
     healthy: usize,
     unhealthy: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    // `default` makes it optional in the published schema too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pinned_only: Vec<String>,
 }
 
@@ -5614,7 +5638,7 @@ mod tests {
                 );
                 // Read-only preview may contact rchd; no compiler, reservation, or worker is run.
                 let result = admit(
-                    "cargo build --release",
+                    &crate::hook::PreviewCommand::new(&["cargo build --release".to_string()]),
                     false,
                     Vec::new(),
                     None,

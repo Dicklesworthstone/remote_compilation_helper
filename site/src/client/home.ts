@@ -6,6 +6,7 @@ const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => vo
   classifier: () => import("../figures/classifier"),
   exchange: () => import("../figures/exchange"),
   selection: () => import("../figures/selection"),
+  "disk-budget": async () => ({ default: (await import("../figures/selection")).mountBudget }),
   trip: () => import("../figures/trip"),
   transfer: () => import("../figures/transfer"),
   failopen: () => import("../figures/failopen"),

@@ -13,7 +13,7 @@
 ## Execution Flow
 
 ```text
-Agent PreToolUse (Bash) -> rch (no subcommand = hook mode, JSON on stdin)
+Agent PreToolUse (Bash) -> rch-hook, or rch without a subcommand (JSON on stdin)
         |
         +-- non-Bash tool / non-compilation -> empty stdout (allow unchanged)
         +-- compilation -> allow with rewritten command: "rch exec -- <original>"
@@ -26,8 +26,8 @@ rch exec runs: daemon selection -> sync -> remote execute -> artifacts back -> e
 
 The hook only *classifies* (sub-ms for non-compilation, low-ms for
 compilation); the remote work happens in the rewritten `rch exec` process.
-Agents without a PreToolUse hook (Codex CLI in some modes, scripts, CI) are
-covered by the cargo shim instead — `SHIM.md`.
+Scripts, CI and agents without an active hook are covered by the cargo shim
+instead (Cargo only) — `SHIM.md`.
 
 ## Installation and Status (per agent)
 
@@ -42,8 +42,8 @@ rch agents uninstall-hook <agent> [--dry-run]
 | Agent (kebab id for `install-hook`) | `kind` / `agent` in JSON | Config path | Hook support |
 |---|---|---|---|
 | `claude-code` | `ClaudeCode` | `~/.claude/settings.json` | Full (PreToolUse) |
-| `gemini-cli` | `GeminiCli` | `~/.gemini/settings.json` | Full |
-| `codex-cli` | `CodexCli` | `~/.codex/config.toml` | Full |
+| `gemini-cli` | `GeminiCli` | `~/.gemini/settings.json` (`BeforeTool`) | Partial: rch registers the hook but can't tell whether Gemini runs it. Check it in Gemini `/hooks`. |
+| `codex-cli` | `CodexCli` | `~/.codex/config.toml` or `hooks.json` | Partial: Codex runs the hook only after the user approves it in Codex `/hooks`; rch never does. `rch agents status codex --verify` shows what Codex 0.179.0 sees. |
 | `continue-dev` | `ContinueDev` | `~/.continue/config.json` | Partial (installable) |
 | `cursor`, `windsurf`, `aider`, `cline` | … | detection only / none | cannot install; use the shim |
 
@@ -55,7 +55,7 @@ Installed Claude Code entry:
 
 ```json
 { "hooks": { "PreToolUse": [ { "matcher": "Bash",
-    "hooks": [ { "type": "command", "command": "/absolute/path/to/rch" } ] } ] } }
+    "hooks": [ { "type": "command", "command": "/absolute/path/to/rch-hook" } ] } ] } }
 ```
 
 `rch hook install` re-resolves the absolute path; re-run it after moving the
@@ -89,7 +89,7 @@ never emitted on the hook path, and diagnostics go to stderr.
 
 ## What Gets Intercepted
 
-Observed against 1.0.58 (`scripts/protocol_test.sh` reproduces):
+Observed against 2.1.48 (`scripts/protocol_test.sh` reproduces):
 
 | Command | Result |
 |---|---|
@@ -98,10 +98,11 @@ Observed against 1.0.58 (`scripts/protocol_test.sh` reproduces):
 | `cd /data/projects/x && cargo check` | `cd … && rch exec -- cargo check` |
 | `cargo build --release 2>&1 \| tee build.log`, `cargo build \| wc -l` | rewritten — a single pipe stage whose consumer is a benign pager (`tee head cat grep less more tail wc rg`); any other consumer, a second stage, `;`, `\|\|`, input redirects or subshells → not intercepted (verified: `cargo build ; cargo test` and `cargo build \|\| echo failed` stay local) |
 | `cargo build &` | rewritten (`rch exec -- cargo build &`) — backgrounding is *not* an exclusion |
-| `cargo build && cargo test` | **only the last `&&` segment is offloaded** (`cargo build && rch exec -- cargo test`); everything before it runs locally — use separate commands |
+| `cargo build && cargo test` | every build in the chain is rewritten |
+| `cargo test && echo ok`, `cd x && cargo check 2>&1 \| tail -5` | **not intercepted**: the last command of an `&&` chain must be a plain build. Use separate commands. The shim still catches `cargo` here, but not `bun`, `go` or `make` |
 | `gcc/g++/clang/clang++`; `make`, `cmake --build`, `ninja`, `meson compile` | rewritten (no runtime requirement) |
 | `bun test`, `bun typecheck`, `tsc` | rewritten; require a worker with Bun / Node — otherwise `rch exec` falls open with `[RCH] local (no workers with Bun installed)` |
-| `go build\|test\|vet`, `nix build\|nix-build\|nix flake check\|nix develop -c …\|nix shell -c …` | classified as compilation (`rch diagnose` says so), but on 1.0.58 the hook left them **unchanged** on this fleet — even with `go.mod`/`flake.nix` present and none of our workers advertising Go/Nix. Verify with `scripts/protocol_test.sh` in your project; if rewritten, the runtime gate applies inside `rch exec` (`no workers with Go installed`) |
+| `go build\|test\|vet`, `nix build\|nix-build\|nix flake check\|nix develop -c …\|nix shell -c …` | rewritten if `execution.allowlist` has the tool. The default list does. A config file written by an older rch can lack `go`, `nix` or `tsc`; the command then runs locally with `[RCH] local (command 'go' not in execution.allowlist)`. Check with `rch config get execution.allowlist`. The runtime gate applies inside `rch exec` (`no workers with Go installed`) |
 | `cargo fmt --check` | not compilation (local); admitted only via `rch exec --clean-overlay` |
 | `cargo install\|clean\|metadata`, `bun install\|add\|remove\|run\|build\|dev\|x`, `nix run\|repl\|profile\|flake update\|store gc`, `nix-env`, `nix-shell` | never intercepted |
 | `sh -c 'cargo …'`, `bash -c "cargo …"` | the inner command is classified and the shell wrapper is **dropped**: rewritten to `rch exec -- cargo …` |

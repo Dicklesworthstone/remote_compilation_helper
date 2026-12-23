@@ -525,7 +525,19 @@ impl DiskHeadroomAdmission {
         }
         // Space other dispatchers hold on the worker counts like this
         // daemon's own active reservations.
-        let required_gib = reserved_gib
+        //
+        // What running builds have written is missing from the free space
+        // already, so their budgets are charged without it. The report does not
+        // say whose builds wrote how much. If it was others', this sum is too
+        // small, but the ledger rows below and the worker's own admission,
+        // which decides, charge each build what it may still write.
+        let gib = u128::from(rch_common::BuildDiskBudget::GIB);
+        let written_gib = (capacity.ledger.iter())
+            .map(|row| row.written_bytes / rch_common::BuildDiskBudget::GIB)
+            .min()
+            .unwrap_or(0)
+            .min(reserved_gib.saturating_sub(pending_gib));
+        let required_gib = (reserved_gib - written_gib)
             .checked_add(u64::from(self.requested_gib))
             .and_then(|required| required.checked_add(self.floor_gib))
             .and_then(|required| required.checked_add(capacity.withheld_gib));
@@ -540,7 +552,6 @@ impl DiskHeadroomAdmission {
         // executing owners and the inferred hold above. Enforce both limits
         // independently, adding only unpublished local growth to the ledger.
         // Compare bytes before rounding so fractional budgets can fit exactly.
-        let gib = u128::from(rch_common::BuildDiskBudget::GIB);
         for row in &capacity.ledger {
             let floor = u128::from(row.floor_bytes).max(u128::from(self.floor_gib) * gib);
             let required = u128::from(row.reserved_bytes)
@@ -622,6 +633,27 @@ impl DiskSlotPolicy {
             rch_common::BuildDiskBudget::growth_budget_gib(f64::from(gib))
         });
         (self.floor_gb.ceil() as u64).saturating_add(u64::from(growth))
+    }
+
+    /// The same line on a worker that already runs builds: admission also
+    /// charges everything the worker's ledger holds, whoever launched it.
+    /// The rows name no filesystem, so with several of them take the lowest
+    /// line. Eviction up to it can then free too little, never too much.
+    pub(crate) fn cold_test_room_gib(&self, sample: &DiskCapacityObservation) -> u64 {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let alone = self.cold_test_admission_free_gib();
+        let floor_gib = self.floor_gb.ceil() as u64;
+        sample
+            .ledger
+            .iter()
+            .map(|row| {
+                row.reserved_bytes
+                    .saturating_add(row.floor_bytes.max(floor_gib.saturating_mul(gib)))
+                    .div_ceil(gib)
+                    .saturating_add(alone.saturating_sub(floor_gib))
+            })
+            .min()
+            .unwrap_or(alone)
     }
 }
 
@@ -1696,6 +1728,54 @@ mod tests {
     use rch_telemetry::collect::memory::{MemoryInfo, MemoryPressureStall, MemoryTelemetry};
     use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
 
+    /// Cleanup must aim at the free space admission asks for, not below it.
+    #[test]
+    fn cold_test_room_is_the_least_free_space_admission_accepts() {
+        use rch_common::types::BuildDiskReservation;
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let policy = DiskSlotPolicy::from(&rch_common::SelectionConfig::default());
+        let mut sample = DiskCapacityObservation::fixture("worker", 500.0, Duration::ZERO);
+        assert_eq!(policy.cold_test_room_gib(&sample), 40);
+        for (reserved_bytes, floor_bytes, room) in [
+            (0, 0, 40),
+            (50 * GIB, 4 * GIB, 90),
+            (25 * GIB + 1, 15 * GIB, 71),
+        ] {
+            let mut row = BuildDiskReservation {
+                free_bytes: room * GIB,
+                reserved_bytes,
+                floor_bytes,
+                written_bytes: 0,
+            };
+            sample.ledger = vec![row];
+            assert_eq!(policy.cold_test_room_gib(&sample), room);
+            let admitted = |row| {
+                let mut capacity = sample.clone();
+                capacity.ledger = vec![row];
+                DiskHeadroomAdmission {
+                    requested_gib: 30,
+                    floor_gib: 10,
+                    capacity: Some(capacity),
+                    warm_policy: None,
+                }
+                .check("worker", 0)
+                .is_ok()
+            };
+            assert!(admitted(row), "{room}");
+            row.free_bytes -= GIB;
+            assert!(!admitted(row), "{room}");
+        }
+        // Which row belongs to the mirrors is unknown, so the lower one counts.
+        sample.ledger.push(BuildDiskReservation {
+            free_bytes: 0,
+            reserved_bytes: 5 * GIB,
+            floor_bytes: 0,
+            written_bytes: 0,
+        });
+        assert_eq!(policy.cold_test_room_gib(&sample), 45);
+    }
+
     #[test]
     fn disk_reservations_bound_each_filesystem_without_inflating_pressure_or_stacking_holds() {
         use rch_common::types::BuildDiskReservation;
@@ -1708,11 +1788,13 @@ mod tests {
                 free_bytes: 42 * GIB,
                 reserved_bytes: 12 * GIB,
                 floor_bytes: 4 * GIB,
+                written_bytes: 0,
             },
             BuildDiskReservation {
                 free_bytes: 60 * GIB + 1,
                 reserved_bytes: 25 * GIB + 1,
                 floor_bytes: 15 * GIB,
+                written_bytes: 0,
             },
         ];
         let request = |sample: &DiskCapacityObservation| DiskHeadroomAdmission {
@@ -1752,6 +1834,48 @@ mod tests {
         assert!(request(&sample).check("worker", 0).is_ok());
         // A legacy probe must still charge the inferred hold in full.
         assert!(request(&sample).check("worker", 1).is_err());
+    }
+
+    /// bd-xpan4.1: a running build with 20 GiB has written 15 of them, so
+    /// 25 of the 40 GiB it started with are free and it may take 5 more.
+    #[test]
+    fn what_running_builds_have_written_is_not_charged_a_second_time() {
+        use rch_common::types::BuildDiskReservation;
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+
+        let row = |written: u64| BuildDiskReservation {
+            free_bytes: 25 * GIB,
+            reserved_bytes: (20 - written) * GIB,
+            floor_bytes: 10 * GIB,
+            written_bytes: written * GIB,
+        };
+        let check = |rows: &[BuildDiskReservation], requested_gib, reserved, pending| {
+            let mut sample = DiskCapacityObservation::fixture("worker", 25.0, Duration::ZERO);
+            sample.ledger = rows.to_vec();
+            DiskHeadroomAdmission {
+                requested_gib,
+                floor_gib: 10,
+                capacity: Some(sample),
+                warm_policy: None,
+            }
+            .check_after_completion("worker", reserved, pending, None)
+        };
+        let short = |required_gib| {
+            Err(DiskHeadroomRejection::Insufficient {
+                free_gib: 25,
+                required_gib,
+            })
+        };
+        assert_eq!(check(&[row(15)], 10, 20, 0), Ok(()));
+        assert_eq!(check(&[row(15)], 11, 20, 0), short(26));
+        // An older worker does not say what was written.
+        assert_eq!(check(&[row(0)], 10, 20, 0), short(40));
+        // This daemon's build has not started, so the bytes are another's.
+        assert_eq!(check(&[row(15)], 10, 20, 20), short(40));
+        // One of its two builds started. The other is charged in full.
+        assert_eq!(check(&[row(15)], 1, 24, 14), short(30));
+        // A second filesystem on which nothing was written.
+        assert_eq!(check(&[row(15), row(0)], 10, 20, 0), short(40));
     }
 
     #[test]

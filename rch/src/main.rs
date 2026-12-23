@@ -1403,7 +1403,7 @@ enum DaemonAction {
     Start,
     /// Stop the daemon (refuses while builds are in flight unless --drain or --force)
     Stop {
-        /// Skip confirmation prompt (does NOT authorise interrupting builds; see --force)
+        /// Skip confirmation prompt (does NOT authorise stopping under running builds; see --force)
         #[arg(short = 'y', long)]
         yes: bool,
         /// Close admission and wait for in-flight builds to finish before stopping
@@ -1416,13 +1416,15 @@ enum DaemonAction {
         /// queued or leased build; admission stays open while waiting (0 = do not wait)
         #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
         wait_idle: u64,
-        /// Interrupt in-flight builds (after the drain window, if --drain is set)
+        /// Stop although builds are in flight (after the drain window, if --drain is set).
+        /// The builds go on, but their slots and results wait for the next daemon
         #[arg(long)]
         force: bool,
     },
-    /// Restart the daemon (refuses while builds are in flight unless --drain or --force)
+    /// Restart the daemon (refuses while builds are in flight unless --handoff, --drain
+    /// or --force)
     Restart {
-        /// Skip confirmation prompt (does NOT authorise interrupting builds; see --force)
+        /// Skip confirmation prompt (does NOT authorise stopping under running builds; see --force)
         #[arg(short = 'y', long)]
         yes: bool,
         /// Close admission and wait for in-flight builds to finish before restarting
@@ -1435,9 +1437,17 @@ enum DaemonAction {
         /// queued or leased build; admission stays open while waiting (0 = do not wait)
         #[arg(long, value_name = "SECONDS", default_value = "0", requires = "drain")]
         wait_idle: u64,
-        /// Interrupt in-flight builds (after the drain window, if --drain is set)
+        /// Restart although builds are in flight (after the drain window, if --drain is
+        /// set), without the checks and the report of --handoff
         #[arg(long)]
         force: bool,
+        /// Restart now and leave the builds in flight to the new daemon: running builds
+        /// go on, waiting ones ask again. Checks first that the new program runs and that
+        /// no build uses an SSH connection of this daemon, puts the old program back if the
+        /// new one does not start, and reports what became of each running build (exit 1
+        /// if one was not heard from again)
+        #[arg(long, conflicts_with_all = ["drain", "force"])]
+        handoff: bool,
     },
     /// Show daemon status (exits 1 when the daemon is not running)
     Status,
@@ -3550,6 +3560,13 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         "jobs" | "jobs pending" => json!({
             "complete":{"type":"boolean"}, "jobs":{"type":"array"}, "journal_errors":{"type":"array"}
         }),
+        "jobs prune" => json!({
+            "apply":{"type":"boolean"}, "older_than_secs":{"type":"integer","minimum":1},
+            "complete":{"type":"boolean"},
+            "report":{"type":"object","required":["errors","reclaimed"],"properties":{
+                "errors":{"type":"array"}, "reclaimed":{"type":"array"}
+            }}
+        }),
         "admit" => json!({
             "command":{"type":"string"}, "compound":{"type":"array"},
             "is_compilation":{"type":"boolean"}, "observation":{"type":"string"}
@@ -3565,10 +3582,32 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
         });
         schema["properties"]["command"] = json!({"const":path});
     }
-    // Load and GC failures can carry both an error and a diagnostic report.
+    // Load, GC and job history failures can carry both an error and a report.
     schema["if"] = json!({"properties":{"success":{"const":true}}});
     schema["then"] = json!({"required":["data"], "properties":{"data":{"not":{"type":"null"}}}});
     schema["else"] = json!({"required":["error"], "properties":{"error":{"type":"object"}}});
+    if matches!(path, "jobs" | "jobs pending" | "jobs prune") {
+        let history = |complete: bool| {
+            let errors = if complete {
+                json!({"maxItems":0})
+            } else {
+                json!({"minItems":1})
+            };
+            let mut fields = json!({"complete":{"const":complete}});
+            if path == "jobs prune" {
+                fields["report"] = json!({"properties":{"errors":errors}});
+            } else {
+                fields["journal_errors"] = errors;
+            }
+            json!({"properties":fields})
+        };
+        schema["then"]["properties"]["data"] = history(true);
+        // A failure before enumeration can still have no report at all.
+        schema["else"]["if"] = json!({"properties":{"error":{"properties":{
+            "code":{"const":ErrorCode::BuildJobHistoryIncomplete.code_string()}
+        },"required":["code"]}}});
+        schema["else"]["then"] = json!({"required":["data"],"properties":{"data":history(false)}});
+    }
     if matches!(path, "jobs show" | "jobs attach" | "jobs recover") {
         // Optional for older peers and nonterminal reports. Null is an
         // explicit absence of validated job delivery evidence.
@@ -5181,6 +5220,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     drain_timeout_secs: drain_timeout,
                     wait_idle_secs: wait_idle,
                     force,
+                    handoff: false,
                 },
                 ctx,
             )
@@ -5192,6 +5232,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             drain_timeout,
             wait_idle,
             force,
+            handoff,
         } => {
             commands::daemon_restart(
                 commands::StopOptions {
@@ -5200,6 +5241,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
                     drain_timeout_secs: drain_timeout,
                     wait_idle_secs: wait_idle,
                     force,
+                    handoff,
                 },
                 ctx,
             )
@@ -5213,7 +5255,7 @@ async fn handle_daemon(action: DaemonAction, ctx: &OutputContext) -> Result<()> 
             DaemonAdmissionAction::Recover => commands::daemon_admission_recover(ctx).await?,
         },
         DaemonAction::Logs { lines } => {
-            commands::daemon_logs(lines, ctx)?;
+            commands::daemon_logs(lines, ctx).await?;
         }
         DaemonAction::Reload => {
             commands::daemon_reload(ctx).await?;
@@ -5379,8 +5421,9 @@ async fn handle_config(action: ConfigAction, ctx: &OutputContext) -> Result<()> 
 }
 
 async fn handle_diagnose(command: Vec<String>, dry_run: bool, ctx: &OutputContext) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::diagnose(&joined, dry_run, ctx).await?;
+    let preview = hook::PreviewCommand::new(&command);
+    preview.enter_directory()?;
+    commands::diagnose(&preview, dry_run, ctx).await?;
     Ok(())
 }
 
@@ -5392,8 +5435,12 @@ async fn handle_admit(
     command: Vec<String>,
     ctx: &OutputContext,
 ) -> Result<()> {
-    let joined = hook::join_exec_command(&command);
-    commands::admit(&joined, job, require_tool, worker, require_remote, ctx).await
+    let preview = hook::PreviewCommand::new(&command);
+    if job && let Some(refusal) = hook::shell_operator_refusal(&command) {
+        anyhow::bail!(refusal);
+    }
+    preview.enter_directory()?;
+    commands::admit(&preview, job, require_tool, worker, require_remote, ctx).await
 }
 
 /// `rch cache warm` per-worker result (br-4zm6u). Emitted in the JSON
@@ -8829,6 +8876,165 @@ fn open_browser(url: &str) -> Result<()> {
 mod tests {
     use super::*;
     use rch_common::test_guard;
+
+    /// The `rch` command lines that a message or guide shows: after an opening
+    /// quote, a shell operator or an assignment, or at the start of a line.
+    fn shown_commands(text: &str) -> Vec<String> {
+        let start = regex::Regex::new(
+            r#"(?:^|\n|[`'"]|[;|&(]\s*|\bdo |\$ |\b[A-Z][A-Z_]*=\S* )[ \t]*rch (\S)"#,
+        )
+        .unwrap();
+        let placeholder = regex::Regex::new(r"<[^<>\n]+>|\$\{?\w+\}?").unwrap();
+        let text: Vec<&str> = (text.lines())
+            .filter(|line| line.contains("rch "))
+            .collect();
+        let text = text.join("\n");
+        let text = placeholder
+            .replace_all(&text, "X")
+            .replace(" 2>", " >")
+            .replace("\\\"", "\"");
+        let mut commands = Vec::new();
+        let mut from = 0;
+        while let Some(found) = start.captures_at(&text, from) {
+            let opening = found[0].chars().next();
+            let at = found.get(1).unwrap().start();
+            from = at;
+            let mut quote = None;
+            let mut end = text.len();
+            for (offset, c) in text[at..].char_indices() {
+                if c == '\n' || (Some(c) == opening && "`'\"".contains(c)) {
+                    end = at + offset;
+                    break;
+                }
+                match quote {
+                    Some((open, _)) if open == c => quote = None,
+                    Some(_) => {}
+                    None if c == '\'' || c == '"' => quote = Some((c, at + offset)),
+                    None if "|&;<>()`#".contains(c) => {
+                        end = at + offset;
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            // An unpaired quote ends the text around the command.
+            let end = quote.map_or(end, |(_, opened)| opened);
+            commands.push(text[at..end].to_string());
+        }
+        commands
+    }
+
+    /// Why the CLI does not take a command that a text shows, if so. Arguments
+    /// may be missing or placeholders; a list such as `rch config get/set` and
+    /// a sentence such as "rch needs rsync" are no commands.
+    fn unknown_to_the_cli(cli: &mut clap::Command, command: &str) -> Option<String> {
+        use clap::error::{ContextKind, ContextValue, ErrorKind};
+        // The words that follow "rch" where a message begins with it.
+        const SENTENCES: &[&str] = &[
+            "binary",
+            "commands",
+            "disabled",
+            "drives",
+            "needs",
+            "prefers",
+            "toolchain",
+            "will",
+        ];
+        let words = shell_words::split(command).ok()?;
+        if SENTENCES.contains(&words.first()?.as_str()) {
+            return None;
+        }
+        let words = (words.iter())
+            .filter(|word| !word.starts_with('[') || word.starts_with("[-"))
+            .map(|word| word.replace(['[', ']', '…'], "").replace("...", ""))
+            .filter(|word| !word.is_empty());
+        let line = std::iter::once("rch".to_string()).chain(words);
+        let error = cli.try_get_matches_from_mut(line).err()?;
+        let named = |kind| match error.get(kind) {
+            Some(ContextValue::String(name)) => name.clone(),
+            _ => String::new(),
+        };
+        let wrong = match error.kind() {
+            ErrorKind::InvalidSubcommand => named(ContextKind::InvalidSubcommand)
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'-'),
+            ErrorKind::UnknownArgument => named(ContextKind::InvalidArg).starts_with('-'),
+            _ => false,
+        };
+        wrong.then(|| error.to_string().lines().next().unwrap().to_string())
+    }
+
+    /// bd-2uap9: an agent follows the commands that messages, runbooks and
+    /// guides show. Each must exist, with the flags it is shown with.
+    #[test]
+    fn every_command_shown_to_a_user_exists() {
+        let _guard = test_guard!();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = root.parent().unwrap();
+        let files = |patterns: &[String]| -> Vec<(String, String)> {
+            (patterns.iter())
+                .flat_map(|pattern| glob::glob(root.join(pattern).to_str().unwrap()).unwrap())
+                .map(|path| {
+                    let path = path.unwrap();
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let place = path.strip_prefix(root).unwrap().display().to_string();
+                    (place, text.replace("\\\n", " "))
+                })
+                .collect()
+        };
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        let mut cli = Cli::command();
+        let mut known = std::collections::HashMap::new();
+        let mut check = |place: &str, text: &str| {
+            for command in shown_commands(text) {
+                checked += 1;
+                let error = (known.entry(command.clone()))
+                    .or_insert_with(|| unknown_to_the_cli(&mut cli, &command));
+                if let Some(error) = error {
+                    wrong.push(format!("{place}: rch {command}\n    {error}"));
+                }
+            }
+        };
+        // Not the changelog and the plans: they tell what was or might be.
+        let guides = ["README.md", "AGENTS.md", "docs/*.md", "docs/*/*.md"].map(String::from);
+        for (place, text) in files(&guides) {
+            // In code blocks every line counts, in prose only code spans. A
+            // line marked UNSUPPORTED names commands that do not exist.
+            let lines = text.lines().filter(|line| !line.contains("UNSUPPORTED"));
+            let text = lines.collect::<Vec<_>>().join("\n");
+            let mut shown = String::new();
+            for (index, part) in text.split("```").enumerate() {
+                if index % 2 == 1 {
+                    shown.push_str(part);
+                } else {
+                    for span in part.split('`').skip(1).step_by(2) {
+                        shown.push_str(&format!("\n{}\n", span.replace('\n', " ")));
+                    }
+                }
+            }
+            check(&place, &shown);
+        }
+        let sources = ["rch", "rch-common", "rchd", "rch-hook", "rch-wkr"]
+            .map(|package| format!("{package}/src/**/*.rs"));
+        for (place, text) in files(&sources) {
+            if place.ends_with("tests.rs") {
+                continue;
+            }
+            let product = text.split("\n#[cfg(test)]\nmod ").next().unwrap();
+            let code: Vec<&str> = (product.lines())
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+            check(&place, &code.join("\n"));
+        }
+        println!("{checked} commands checked");
+        assert!(
+            wrong.is_empty(),
+            "{} of {checked} commands do not exist:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
 
     /// Keep the numeric contract and distinguish program exits from RCH diagnostics.
     #[test]

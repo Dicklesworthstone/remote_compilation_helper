@@ -59,22 +59,22 @@ This document provides a comprehensive reference for all error codes used in the
 **Remediation:**
 1. Check the environment variable value format
 2. Unset the variable to use config file defaults
-3. See `rch help env` for valid environment variables
+3. Run `rch config show --sources` to see which settings come from variables
 
 ### RCH-E006: ConfigProfileNotFound
 **Message:** Profile not found in configuration
 
 **Remediation:**
-1. List available profiles with `rch config profiles`
-2. Create the profile in your configuration file
-3. Check for typos in the profile name
+1. RCH does not read configuration profiles; unset `RCH_PROFILE`
+2. Put the settings in `~/.config/rch/config.toml` or the project's `.rch/config.toml`
+3. Run `rch config show --sources` to see where each setting comes from
 
 ### RCH-E007: ConfigNoWorkers
 **Message:** No workers are configured
 
 **Remediation:**
 1. Add at least one worker to your configuration
-2. Run `rch discover` to find available workers
+2. Run `rch workers discover` to find available workers
 3. Check the `[workers]` section in your config
 
 ### RCH-E008: ConfigInvalidWorker
@@ -292,7 +292,7 @@ This document provides a comprehensive reference for all error codes used in the
 
 **Remediation:**
 1. Configure at least one worker in `config.toml`
-2. Run `rch discover` to find available workers
+2. Run `rch workers discover` to find available workers
 3. Check that configured workers are enabled
 
 ### RCH-E201: WorkerAllUnhealthy

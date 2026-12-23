@@ -37,6 +37,26 @@ const DAEMON_SELF_TEST_RESPONSE_TIMEOUT_CAP: Duration = Duration::from_secs(3600
 #[cfg(unix)]
 const DAEMON_SELF_TEST_DEFAULT_TIMEOUT_SECS: u64 = 300;
 
+/// Ask before an operator action that is hard to undo; "no" is the default.
+///
+/// Agents, CI jobs and scripts have no terminal to answer on. There
+/// `dialoguer` only reports `IO error: not a terminal`, so name the flag that
+/// answers the question. Every command that calls this has `--yes`.
+pub(crate) fn confirm_or_explain_non_interactive(prompt: &str) -> Result<bool> {
+    use std::io::IsTerminal;
+
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!(
+            "'{prompt}' needs an answer, but stdin is not a terminal. Nothing was changed; \
+             re-run with --yes to confirm"
+        );
+    }
+    Ok(dialoguer::Confirm::new()
+        .with_prompt(prompt)
+        .default(false)
+        .interact()?)
+}
+
 // ============================================================================
 // Path helpers
 // ============================================================================

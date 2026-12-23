@@ -75,6 +75,7 @@ import {
 import { buildLlmView, encodeView } from "./llm-view.mjs";
 import {
   computeTotals,
+  historyPoint,
   internSnapshotStrings,
   mergeWorkers,
   projectDispatchers,
@@ -407,16 +408,8 @@ function assembleSnapshot({ totals, dispatchers, workers, strings }) {
     // `historyMax` in tools/snapshot.mjs — a FIXED 96 rows regardless of fleet
     // size, so this block is a constant in n and belongs in the measurement as
     // one: it is the floor every other component is compared against.
-    history: Array.from({ length: 96 }, (_, i) => ({
-      t: new Date(Date.UTC(2026, 7, 20) + i * 3e5).toISOString(),
-      slots_total: totals.slots,
-      slots_used: totals.slots_used,
-      workers: totals.workers,
-      disk_free_gb: Math.round(totals.disk_free_gb),
-      builds_remote: totals.builds_remote,
-      builds_local: totals.builds_local,
-      dispatchers_remote_ready: totals.dispatchers_remote_ready,
-    })),
+    history: Array.from({ length: 96 }, (_, i) =>
+      historyPoint(new Date(Date.UTC(2026, 7, 20) + i * 3e5).toISOString(), totals)),
   };
 }
 

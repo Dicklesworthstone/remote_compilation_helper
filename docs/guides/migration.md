@@ -73,7 +73,7 @@ rch daemon start
 ### Claude Code
 
 ```bash
-rch hook install --agent=claude-code
+rch agents install-hook claude-code
 ```
 
 This adds RCH to Claude Code's PreToolUse hooks.
@@ -94,15 +94,15 @@ Verify commands are classified correctly:
 
 ```bash
 # Should be REMOTE
-rch classify "cargo build --release"
-rch classify "cargo test"
-rch classify "cargo check"
+rch diagnose --dry-run "cargo build --release"
+rch diagnose --dry-run "cargo test"
+rch diagnose --dry-run "cargo check"
 
 # Should be LOCAL
-rch classify "cargo fmt"
-rch classify "cargo install foo"
-rch classify "cargo clean"
-rch classify "git status"
+rch diagnose --dry-run "cargo fmt"
+rch diagnose --dry-run "cargo install foo"
+rch diagnose --dry-run "cargo clean"
+rch diagnose --dry-run "git status"
 ```
 
 ### Test End-to-End
@@ -162,7 +162,7 @@ Run migration only on canary workers first:
 
 ```bash
 # Run bootstrap/enforcement for a single canary worker or a small set.
-rch workers setup --worker <canary-id>
+rch workers setup <canary-id>
 
 # Re-verify health and topology eligibility.
 rch workers probe <canary-id>
@@ -308,7 +308,7 @@ compression_level = 9
 
 1. Check daemon is running: `rch daemon status`
 2. Check hook is installed: `rch hook status`
-3. Check command classification: `rch classify "your command"`
+3. Check command classification: `rch diagnose "your command"`
 4. Check confidence threshold: lower if needed
 
 ### "Build slower than local"

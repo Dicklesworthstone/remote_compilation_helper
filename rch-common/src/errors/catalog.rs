@@ -215,6 +215,8 @@ pub enum ErrorCode {
     BuildJobHistoryInvalid,
     /// An explicit local result check could not confirm a matching publication.
     BuildJobResultUnverified,
+    /// A listing or prune returned partial results with per-entry errors.
+    BuildJobHistoryIncomplete,
 
     // -- Process Triage (E310-E319) --
     /// Process triage adapter binary unavailable or not installed
@@ -396,6 +398,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable => 333,
             Self::BuildJobHistoryInvalid => 334,
             Self::BuildJobResultUnverified => 335,
+            Self::BuildJobHistoryIncomplete => 336,
 
             // Process Triage (310-319)
             Self::ProcessTriageAdapterUnavailable => 310,
@@ -582,6 +585,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable => "Cannot safely read local job history",
             Self::BuildJobHistoryInvalid => "Local job history failed validation",
             Self::BuildJobResultUnverified => "Job result could not be verified",
+            Self::BuildJobHistoryIncomplete => "Local job history report is incomplete",
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => {
@@ -680,16 +684,16 @@ impl ErrorCode {
             Self::ConfigEnvError => &[
                 "Check the environment variable value format",
                 "Unset the variable to use config file defaults",
-                "See 'rch help env' for valid environment variables",
+                "Run 'rch config show --sources' to see which settings come from variables",
             ],
             Self::ConfigProfileNotFound => &[
-                "List available profiles with 'rch config profiles'",
-                "Create the profile in your configuration file",
-                "Check for typos in the profile name",
+                "RCH does not read configuration profiles; unset RCH_PROFILE",
+                "Put the settings in ~/.config/rch/config.toml or the project's .rch/config.toml",
+                "Run 'rch config show --sources' to see where each setting comes from",
             ],
             Self::ConfigNoWorkers => &[
                 "Add at least one worker to your configuration",
-                "Run 'rch discover' to find available workers",
+                "Run 'rch workers discover' to find available workers",
                 "Check the [workers] section in your config",
             ],
             Self::ConfigInvalidWorker => &[
@@ -829,7 +833,7 @@ impl ErrorCode {
             // Worker
             Self::WorkerNoneAvailable => &[
                 "Configure at least one worker in config.toml",
-                "Run 'rch discover' to find available workers",
+                "Run 'rch workers discover' to find available workers",
                 "Check that configured workers are enabled",
             ],
             Self::WorkerAllUnhealthy => &[
@@ -1013,6 +1017,10 @@ impl ErrorCode {
             Self::BuildJobResultUnverified => &[
                 "Check the historical publication and current file observation separately",
                 "Keep the original receipt. A failed check does not authorize replay",
+            ],
+            Self::BuildJobHistoryIncomplete => &[
+                "Inspect the reported entries on the original dispatcher and preserve the journals and locks",
+                "Do not infer that the daemon is idle or a job can be replayed from partial history",
             ],
 
             // Process Triage
@@ -1361,6 +1369,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable,
             Self::BuildJobHistoryInvalid,
             Self::BuildJobResultUnverified,
+            Self::BuildJobHistoryIncomplete,
             // Process Triage
             Self::ProcessTriageAdapterUnavailable,
             Self::ProcessTriageDetectorUncertain,
@@ -1783,6 +1792,7 @@ mod tests {
             (ErrorCode::BuildJobHistoryUnreadable, "RCH-E333"),
             (ErrorCode::BuildJobHistoryInvalid, "RCH-E334"),
             (ErrorCode::BuildJobResultUnverified, "RCH-E335"),
+            (ErrorCode::BuildJobHistoryIncomplete, "RCH-E336"),
         ] {
             assert_eq!(error.code_string(), code);
             assert_eq!(error.category(), ErrorCategory::Build);

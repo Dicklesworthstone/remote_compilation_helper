@@ -41,6 +41,7 @@ mod selection;
 mod self_test;
 mod stale_target_reap;
 mod startup_consistency;
+mod state_mirror;
 mod telemetry;
 mod ui;
 mod workers;
@@ -1626,14 +1627,30 @@ async fn async_main() -> Result<()> {
     }
 
     // Ownership is mandatory. An isolated socket gets isolated default storage.
+    // Default storage in the runtime directory also gets copies on disk.
+    let mirror_directory = match &cli.history_file {
+        Some(_) => None,
+        None => state_mirror::directory(
+            &bound_socket,
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .as_deref(),
+            &rch_common::job_identity::default_state_root(),
+        ),
+    };
     let history_path = cli
         .history_file
         .clone()
         .unwrap_or_else(|| bound_socket.with_extension("history.jsonl"));
+    if let Some(directory) = &mirror_directory {
+        state_mirror::restore_missing(&history_path, directory);
+    }
     let history = Arc::new(
         load_history_quarantining_invalid_ownership(&history_path, cli.history_capacity)?
             .with_max_queue_depth(daemon_config.queue.max_depth),
     );
+    let state_mirror = mirror_directory
+        .and_then(|directory| state_mirror::StateMirror::start(&history_path, &directory));
     worker_pool.set_build_history(Arc::clone(&history));
     for build in history.active_builds() {
         // A durable build can outlive its worker's workers.toml entry (host
@@ -2445,6 +2462,16 @@ async fn async_main() -> Result<()> {
         shutdown_pool(ssh_pool.clone(), "build/telemetry"),
         shutdown_pool(health_ssh_pool.clone(), "health"),
     );
+
+    // Nothing changes the durable state any more. The process must still end
+    // when that disk hangs, so this has a limit.
+    if let Some(mirror) = state_mirror
+        && !mirror.finish(Duration::from_secs(5)).await
+    {
+        warn!(
+            "The last copy of daemon state to disk did not finish; a reboot now would lose the latest changes"
+        );
+    }
 
     // Clean up socket
     if std::path::Path::new(&context.socket_path).exists() {

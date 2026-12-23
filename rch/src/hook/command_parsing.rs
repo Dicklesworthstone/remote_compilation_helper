@@ -17,8 +17,10 @@
 //! specific parent module: it is included verbatim (`#[path]`) by the
 //! non-Unix hook stub (bd-86oa1).
 
+use anyhow::Context;
 use rch_common::CompilationKind;
 use rch_common::WorkerId;
+use rch_common::classify_command;
 use rch_common::hook_decision::{ConfigLocalPolicy, RCH_REQUIRE_REMOTE_ENV, env_flag_enabled};
 use rch_common::normalize_project_path_with_policy;
 use rch_common::path_topology::PathTopologyPolicy;
@@ -1310,6 +1312,196 @@ pub(super) fn normalize_exec_command_parts(command_parts: &[String]) -> Vec<Stri
     }
 
     command_parts.to_vec()
+}
+
+/// The first operator that a shell would act on instead of passing it to the
+/// program, and its position. Quoted text and escaped characters are arguments.
+fn unquoted_shell_operator(command: &str) -> Option<(usize, &str)> {
+    let bytes = command.as_bytes();
+    let (mut single, mut double, mut at) = (false, false, 0);
+    while let Some(&byte) = bytes.get(at) {
+        match byte {
+            b'\\' if !single => at += 1,
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            _ if single || double => {}
+            b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')' | b'`' | b'\n' => {
+                let two = command.get(at..at + 2).filter(|two| {
+                    matches!(*two, "&&" | "||" | ">>" | "<<" | ">&" | "<&" | "&>" | ">|")
+                });
+                return Some((at, two.unwrap_or(&command[at..=at])));
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// One argument that holds a whole shell command line, and its first operator.
+/// Separate arguments never do: the caller's shell has read their operators.
+fn shell_command_line(command_parts: &[String]) -> Option<(&str, &str)> {
+    let [only] = command_parts else {
+        return None;
+    };
+    let text = only.trim();
+    let (_, operator) = unquoted_shell_operator(text)?;
+    (!Path::new(only).is_file()).then_some((text, operator))
+}
+
+/// Why `rch exec` won't run this command line. Splitting it into words would
+/// hand the operator to the compiler as an argument.
+pub(crate) fn shell_operator_refusal(command_parts: &[String]) -> Option<String> {
+    let (_, operator) = shell_command_line(command_parts)?;
+    Some(format!(
+        "refusing `{}` inside a single argument: rch exec starts one program and no shell. \
+         Leave the command unquoted, so that your shell handles the operator, as in \
+         `rch exec -- cargo build 2>&1 | tail`. A --job can run it as `sh -c '...'`",
+        operator.escape_debug()
+    ))
+}
+
+/// The words a shell would pass to the program: up to the first `|` or `&`,
+/// without redirections and their targets.
+fn words_without_redirections(command: &str) -> Option<Vec<String>> {
+    let mut kept = String::new();
+    let mut rest = command;
+    while let Some((at, operator)) = unquoted_shell_operator(rest) {
+        let before = &rest[..at];
+        if !operator.contains(['<', '>']) {
+            rest = before;
+            break;
+        }
+        // The 2 in `2>` names a descriptor; the 2 in `a2>` belongs to the word.
+        let word = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        kept.push_str(if word.is_empty() || word.ends_with(char::is_whitespace) {
+            word
+        } else {
+            before
+        });
+        kept.push(' ');
+        let target = rest[at + operator.len()..].trim_start();
+        let (mut quote, mut escaped) = (None, false);
+        let end = target.find(|c: char| {
+            if std::mem::take(&mut escaped) {
+                return false;
+            }
+            match (quote, c) {
+                (Some(open), _) if open == c => quote = None,
+                (Some('\''), _) => {}
+                (_, '\\') => escaped = true,
+                (Some(_), _) => {}
+                (None, '\'' | '"') => quote = Some(c),
+                (None, _) => return c.is_whitespace() || "|&;<>()".contains(c),
+            }
+            false
+        });
+        rest = &target[end.unwrap_or(target.len())..];
+    }
+    kept.push_str(rest);
+    shell_words::split(&kept).ok()
+}
+
+/// Where the shell is when it reaches the last command of an `&&` chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChainDirectory {
+    Unchanged,
+    Changed(PathBuf),
+    /// `cd` to something that only the shell can expand.
+    Unknown,
+}
+
+fn chain_directory(command: &str) -> ChainDirectory {
+    let mut directory = ChainDirectory::Unchanged;
+    let segments = rch_common::split_shell_commands(command);
+    for segment in &segments[..segments.len().saturating_sub(1)] {
+        let words = shell_words::split(segment).unwrap_or_default();
+        if words.first().is_none_or(|word| word != "cd") {
+            continue;
+        }
+        directory = match (words.as_slice(), directory) {
+            ([_, target], previous)
+                if !target.starts_with(['-', '~'])
+                    && !segment.contains(['$', '`', '*', '?', '[', '{']) =>
+            {
+                match previous {
+                    ChainDirectory::Changed(base) => ChainDirectory::Changed(base.join(target)),
+                    ChainDirectory::Unknown if Path::new(target).is_relative() => {
+                        ChainDirectory::Unknown
+                    }
+                    _ => ChainDirectory::Changed(PathBuf::from(target)),
+                }
+            }
+            _ => ChainDirectory::Unknown,
+        };
+    }
+    directory
+}
+
+/// A command as `rch diagnose` and `rch admit` are asked about it.
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewCommand {
+    /// What the hook classifies.
+    pub(crate) text: String,
+    /// What `rch exec` receives for it, in the spelling of its job records.
+    pub(crate) exec: String,
+    /// Where that `rch exec` runs.
+    pub(crate) directory: ChainDirectory,
+    /// What the hook makes of a command line with shell operators.
+    pub(crate) hook_runs: Option<String>,
+}
+
+impl PreviewCommand {
+    pub(crate) fn new(command_parts: &[String]) -> Self {
+        let Some((text, _)) = shell_command_line(command_parts) else {
+            let joined = join_exec_command(command_parts);
+            return Self {
+                text: joined.clone(),
+                exec: joined,
+                directory: ChainDirectory::Unchanged,
+                hook_runs: None,
+            };
+        };
+        let classification = classify_command(text);
+        if !classification.is_compilation {
+            return Self {
+                text: text.to_string(),
+                exec: text.to_string(),
+                directory: ChainDirectory::Unchanged,
+                hook_runs: None,
+            };
+        }
+        let last = classification.extracted_command.as_deref().unwrap_or(text);
+        Self {
+            text: text.to_string(),
+            exec: words_without_redirections(last)
+                .map_or_else(|| last.to_string(), |words| join_exec_command(&words)),
+            directory: chain_directory(text),
+            hook_runs: Some(rch_common::hook_decision::offloaded_command(
+                text,
+                &classification,
+            )),
+        }
+    }
+
+    /// The hook refuses a build that asks for a worker in a form it can't offload.
+    pub(crate) fn requires_remote(&self) -> bool {
+        self.hook_runs.is_none() && rch_common::hook_decision::requires_remote_build(&self.text)
+    }
+
+    /// Look at the folder that the command changes to first: configuration,
+    /// project and toolchain all depend on it.
+    pub(crate) fn enter_directory(&self) -> anyhow::Result<()> {
+        if let ChainDirectory::Changed(directory) = &self.directory {
+            std::env::set_current_dir(directory).with_context(|| {
+                format!(
+                    "the command first changes to {}, which is not possible",
+                    directory.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// Exact identity shared by the durable job lease and incident replay.

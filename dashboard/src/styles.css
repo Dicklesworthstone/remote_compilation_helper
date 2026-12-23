@@ -1100,7 +1100,7 @@ button.kv-link:hover .kv-v {
 }
 .build-row {
   display: grid;
-  grid-template-columns: auto minmax(60px, 1fr) auto auto auto;
+  grid-template-columns: auto minmax(0, 1fr) fit-content(26%) auto auto;
   gap: 8px;
   align-items: center;
 
@@ -1111,6 +1111,31 @@ button.kv-link:hover .kv-v {
 .build-row:last-child {
   border-bottom: none;
 }
+.build-timing {
+  grid-column: 1 / -1;
+  color: var(--text-dim);
+}
+.build-timing summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--busy);
+}
+.build-timing dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 5px 18px;
+  margin: 8px 0 4px;
+}
+.build-timing dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.build-timing dd {
+  margin: 0;
+  font-family: var(--mono);
+  color: var(--text);
+}
 .build-proj {
   font-family: var(--mono);
   font-size: 11.5px;
@@ -1120,20 +1145,36 @@ button.kv-link:hover .kv-v {
   white-space: nowrap;
 }
 
-.inflight .build-row {
-  grid-template-columns: auto minmax(0, 1fr) fit-content(52%);
-  row-gap: 4px;
-  padding: 8px 0;
-}
+.recent .build-worker,
 .inflight .metric-value,
 .inflight .link {
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: right;
 }
+.inflight .build-row {
+  grid-template-columns: auto minmax(0, 1fr) fit-content(52%);
+  row-gap: 4px;
+  padding: 8px 0;
+}
 .inflight .build-age {
   grid-column: 1 / 3;
   text-align: left;
+}
+@media (max-width: 460px) {
+  .recent .build-row {
+    grid-template-columns: auto minmax(0, 1fr) fit-content(48%);
+    row-gap: 4px;
+    padding: 8px 0;
+  }
+  .recent .build-age {
+    grid-column: 1 / 3;
+  }
+  .recent .build-age + .metric-value {
+    text-align: right;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 .job-inspection {
   grid-column: 1 / -1;
@@ -1198,6 +1239,9 @@ button.kv-link:hover .kv-v {
 
 /* Touch: keep dense desktop metrics but give controls a comfortable target. */
 @media (pointer: coarse) {
+  .build-timing summary {
+    padding: 10px 0;
+  }
   .chip {
     padding: 8px 14px;
     min-height: 44px;

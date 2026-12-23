@@ -27,8 +27,8 @@ sources() {
   case "$1" in
     classifier) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
       rch-common/src/config/env.rs rch-common/src/config/source.rs ;;
-    # The browser models the shared policy with default configuration. HOOK_PATH_DIGEST also checks
-    # each frontend's wiring to it, independently of unrelated changes elsewhere in the CLI.
+    # The browser models the shared policy with default configuration. rch-hook/tests/protocol.rs
+    # compares its answers with the real hook's.
     hook) echo rch-common/src/patterns.rs rch-common/src/ssh_utils.rs rch-common/src/cargo_args.rs \
       rch-common/src/config/env.rs rch-common/src/config/source.rs rch-common/src/protocol.rs \
       rch-common/src/hook_decision.rs ;;

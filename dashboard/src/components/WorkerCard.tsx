@@ -1,4 +1,4 @@
-import { fmtGb, utilClass } from "../derive";
+import { fmtGiB, utilClass } from "../derive";
 import type { WorkerView } from "../types";
 
 interface Props {
@@ -183,8 +183,8 @@ export function WorkerCard({ w, onOpen, totalFleetSlots, weightedSizing = true }
           cls={utilClass(w.diskUsedPct)}
           valueText={
             w.diskUsedPct != null
-              ? `${w.diskUsedPct.toFixed(0)}% · ${fmtGb(w.pressure.disk_free_gb)} free`
-              : `${fmtGb(w.pressure.disk_free_gb)} free`
+              ? `${w.diskUsedPct.toFixed(0)}% · ${fmtGiB(w.pressure.disk_free_gb)} free`
+              : `${fmtGiB(w.pressure.disk_free_gb)} free`
           }
         />
       </div>

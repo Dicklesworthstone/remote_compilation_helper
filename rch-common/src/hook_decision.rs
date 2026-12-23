@@ -342,6 +342,17 @@ pub fn process_hook_command_with_jobs_hint(
     decide_shell_command(command, may_have_job_rules, load_config)
 }
 
+/// What the hook puts in place of a command that it offloads.
+pub fn offloaded_command(command: &str, classification: &crate::Classification) -> String {
+    match (
+        &classification.command_prefix,
+        &classification.extracted_command,
+    ) {
+        (Some(prefix), Some(extracted)) => format!("{prefix}rch exec -- {extracted}"),
+        _ => format!("rch exec -- {command}"),
+    }
+}
+
 fn decide_shell_command(
     command: &str,
     may_have_job_rules: impl FnOnce() -> bool,
@@ -476,10 +487,7 @@ fn decide_shell_command(
 
     debug!("Delegating compilation to rch exec");
     reporter.verbose("[RCH] delegating to rch exec...");
-    let modified = if let (Some(prefix), Some(extracted)) = (
-        &classification.command_prefix,
-        &classification.extracted_command,
-    ) {
+    if classification.command_prefix.is_some() && classification.extracted_command.is_some() {
         for segment in crate::compound_local_compilation_segments(command) {
             if requires_remote_build(&segment) {
                 return local_fallback(&segment);
@@ -488,10 +496,8 @@ fn decide_shell_command(
                 "[RCH] local (compound segment not offloadable: '{segment}')"
             ));
         }
-        format!("{prefix}rch exec -- {extracted}")
-    } else {
-        format!("rch exec -- {command}")
-    };
+    }
+    let modified = offloaded_command(command, &classification);
     if classification.command_prefix.is_some() {
         HookOutput::rewrite_with_permission_check(modified)
     } else {

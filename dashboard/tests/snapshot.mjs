@@ -35,6 +35,7 @@ import {
   encrypt,
   existingSalt,
   hintsFromIssues,
+  historyPoint,
   internSnapshotStrings,
   isLocalDispatcher,
   mergeWorkers,
@@ -1344,6 +1345,13 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   }));
   many[1] = null;
   many[2].location = 1;
+  many[0].timing = {
+    classify: 0, select: 1400, pre_sync: 26300, sync_up: 6700, pre_exec: 4500,
+    exec: 12000, confirm: 153, sync_down: 10000, cleanup: null, total: 61053,
+    unexpected: "unpublished detail",
+  };
+  many[2].timing = { classify: -1, exec: "42", total: 1.5, cleanup: Number.MAX_SAFE_INTEGER + 1 };
+  many[3].timing = { sync_down: 0 };
   const history = { ...FULL, recent_builds: many, stats: { total_builds: 28, remote_count: 1 } };
   for (const [label, probe] of [
     ["API", sectionsFromApi({ ...api, status: ok(history) }, self)],
@@ -1356,6 +1364,12 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
       observed.builds.length === 25 && observed.builds[0][0] === "p28" &&
       observed.builds[24][0] === "p4" && observed.builds[1][2] === null &&
       observed.builds[2][2] === null && observed.builds[0][6] === "2026-01-01T00:00:28.000Z");
+    const packed = internSnapshotStrings([observed]).dispatchers[0].builds;
+    chk(`${label} keeps measured milliseconds in phase order through string interning`,
+      JSON.stringify(packed[0][7]) === "[1,0,1400,26300,6700,4500,12000,153,10000,null,61053]");
+    chk(`${label} omits absent and invalid timings but keeps a lone zero on the right row`,
+      packed[1].length === 7 && packed[2].length === 7 && packed[4].length === 7 &&
+      JSON.stringify(packed[3][7]) === "[1,null,null,null,null,null,null,null,0,null,null]");
     chk(`${label} distinguishes missing retained locations from zero`,
       observed.build_stats.remote === 1 && observed.build_stats.locations_complete === false);
   }
@@ -1564,6 +1578,80 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     return dispatcherFromProbe(ssh ? "ssh-dev" : "api-dev", sample);
   };
   const mounted = diskObserver({});
+  // The same daemon verdict during a rolling upgrade. A legacy observer
+  // only has the tightest filesystem, and a third has no capacity sample.
+  const tmpOnly = diskObserver({
+    pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+    pressure_disk_free_gb: 0.1, pressure_disk_total_gb: 2,
+    pressure_mounts_v1: { trigger: mounts.trigger, tightest: mounts.trigger },
+  }, tmpCaps, true);
+  const noDisk = diskObserver({
+    pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+    pressure_disk_free_gb: null, pressure_disk_total_gb: null,
+    pressure_mounts_v1: { trigger: mounts.trigger },
+  });
+  const third = { ...noDisk, id: "third" };
+  for (const order of [
+    [mounted, tmpOnly, third], [mounted, third, tmpOnly],
+    [tmpOnly, mounted, third], [tmpOnly, third, mounted],
+    [third, mounted, tmpOnly], [third, tmpOnly, mounted],
+  ]) {
+    const merged = mergeWorkers(order);
+    const totals = computeTotals(merged, order);
+    const point = historyPoint("2026-12-01T00:00:00Z", totals);
+    chk(`tied observers keep build capacity and the actual trigger (${order.map((d) => d.id)})`,
+      JSON.stringify(merged[0].pressure) === JSON.stringify(mounted.workers[0].pressure) &&
+      totals.disk_reporting_workers === 1 && totals.disk_free_gb === 50 && totals.disk_total_gb === 100 &&
+      point.disk_reporting_workers === 1 && point.disk_free_gb === 50);
+  }
+  for (const state of ["healthy", null]) {
+    const healthy = { pressure_state: state, pressure_reason_code: null };
+    const build = diskObserver({ ...healthy, pressure_mounts_v1: { build: mounts.build } });
+    const older = diskObserver({
+      ...healthy, pressure_mounts_v1: undefined,
+      pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+      pressure_disk_free_gb: 0.1, pressure_disk_total_gb: 2,
+    }, tmpCaps, true);
+    chk(`a 95%-full tmpfs cannot replace a tied build reading (${state ?? "legacy"})`,
+      [[older, build], [build, older]].every((pair) => {
+        const p = mergeWorkers(pair)[0].pressure;
+        return p.disk_source === "build" && p.disk_free_gb === 50 && p.disk_total_gb === 100;
+      }));
+  }
+  const differentTrigger = diskObserver({
+    pressure_mounts_v1: { ...mounts, trigger: { mount_point: "/other" } },
+  }, tmpCaps, true);
+  chk("exact pressure ties use dispatcher ID without publishing internal source fields",
+    [[mounted, differentTrigger], [differentTrigger, mounted]].every((pair) => {
+      const merged = mergeWorkers(pair)[0];
+      return merged.pressure.mounts_v1?.trigger?.mount_point === "/tmp" &&
+        !("pressureSource" in merged) && !("tmpSource" in merged);
+    }));
+  for (const [label, patch, winner] of [
+    ["no disk pair", {}, mounted],
+    ["partial build sample", { pressure_build_disk_free_gb: 1 }, mounted],
+    ["impossible pair", { pressure_build_disk_free_gb: 101, pressure_build_disk_total_gb: 100 }, mounted],
+    ["explicitly stale, different reason", {
+      pressure_telemetry_fresh: false, pressure_reason_code: "memory_pressure",
+      pressure_build_disk_free_gb: 0, pressure_build_disk_total_gb: 100,
+    }, mounted],
+    ["invalid age", { pressure_telemetry_age_secs: -1 }, mounted],
+    ["newer, tightest only", {
+      pressure_telemetry_age_secs: 1, pressure_disk_free_gb: 0.1, pressure_disk_total_gb: 2,
+    }, null],
+    ["zero free on build disk", { pressure_build_disk_free_gb: 0, pressure_build_disk_total_gb: 100 }, null],
+  ]) {
+    const peer = diskObserver({
+      pressure_build_disk_free_gb: null, pressure_build_disk_total_gb: null,
+      pressure_disk_free_gb: null, pressure_disk_total_gb: null,
+      pressure_mounts_v1: { trigger: mounts.trigger },
+      ...patch,
+    }, tmpCaps, true);
+    const expected = (winner ?? peer).workers[0].pressure;
+    chk(`tied pressure reports select one whole observation with ${label}`,
+      [[peer, mounted], [mounted, peer]].every((pair) =>
+        JSON.stringify(mergeWorkers(pair)[0].pressure) === JSON.stringify(expected)));
+  }
   {
     const config = {
       id: "worker-a", host: "h", user: "u", priority: 125,
@@ -1648,6 +1736,20 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     pressure_mounts_v1: { trigger: { mount_point: "/old" } },
     pressure_build_disk_free_gb: 9, pressure_telemetry_age_secs: 99,
   });
+  const unnamed = diskObserver({
+    pressure_mounts_v1: undefined, pressure_build_disk_free_gb: 41,
+  }, tmpCaps, true);
+  const staleNamed = diskObserver({ pressure_telemetry_fresh: false });
+  for (const pair of [[unnamed, mounted], [mounted, unnamed]]) {
+    const sample = mergeWorkers(pair)[0].pressure;
+    chk("tied SSH and HTTP reports keep the named trigger with its own capacity",
+      sample.mounts_v1?.trigger?.mount_point === "/tmp" && sample.disk_free_gb === 50);
+  }
+  for (const pair of [[unnamed, staleNamed], [staleNamed, unnamed]]) {
+    const sample = mergeWorkers(pair)[0].pressure;
+    chk("a named mount cannot promote a stale pressure reading at the same age",
+      !sample.mounts_v1 && sample.disk_free_gb === 41);
+  }
   for (const observers of [[mounted, stale], [stale, mounted]]) {
     const sample = mergeWorkers(observers)[0].pressure;
     const newer = mergeWorkers([...observers, missing])[0].pressure;
@@ -1663,6 +1765,23 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   const otherTmp = diskObserver({}, {
     ...tmpCaps, capabilities: { tmp_disk_free_gb: 8, tmp_disk_total_gb: 9 },
   });
+  for (const [label, free, total] of [
+    ["invalid pair", 8, 0],
+    ["over capacity", 4, 2],
+    ["missing mount", 1, 2],
+    ["less full", 1.5, 2],
+    ["only total", null, 2],
+  ]) {
+    const peer = diskObserver({}, {
+      ...tmpCaps, capabilities: { tmp_disk_free_gb: free, tmp_disk_total_gb: total },
+    }, true);
+    chk(`/tmp keeps its own matching probe in either order against ${label}`,
+      [[peer, mounted], [mounted, peer]].every((pair) => {
+        const caps = mergeWorkers(pair)[0].caps;
+        return caps.tmp_disk_free_gb === 1 && caps.tmp_disk_total_gb === 2 &&
+          caps.tmp_disk_mount?.mount_point === "/tmp" && caps.tmp_disk_mount?.fs_type === "tmpfs";
+      }));
+  }
   const combined = mergeWorkers([withoutTmpTotal, otherTmp])[0].caps;
   chk("a replacement temporary sample cannot inherit a different probe's mount",
     withoutTmpTotal.workers[0].caps.tmp_disk_mount?.mount_point === "/tmp" &&
@@ -1689,6 +1808,12 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     "complementary partial /tmp samples do not invent a complete reading",
     splitTmp.caps.tmp_disk_free_gb === 1 && splitTmp.caps.tmp_disk_total_gb === null,
   );
+  const reversed = mergeWorkers([
+    { workers: [{ ...completeTmp, caps: { ...completeTmp.caps, tmp_disk_free_gb: null } }] },
+    { workers: [partialTmp] },
+  ])[0];
+  chk("a total-only probe cannot hide known free space",
+    reversed.caps.tmp_disk_free_gb === 1 && reversed.caps.tmp_disk_total_gb === null);
   chk(
     "typed daemon issue identity survives the compact snapshot",
     current.issues[0][3] === "worker-a" && current.hints.some((h) => h[0] === "worker-a" && h[2] === "Typed worker issue"),
@@ -1780,6 +1905,16 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
       readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
         workers_available: false, status: "not_ready", reason: "no_workers_available" },
     }, "local_only"],
+    ["disk reserved by running builds", {
+      daemon: { ...usable.daemon, slots_available: 0 },
+      readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
+        workers_available: false, status: "not_ready", reason: "disk_reserved" },
+    }, "local_only"],
+    ["a reason this collector does not know", {
+      daemon: { ...usable.daemon, slots_available: 0 },
+      readiness: { ...capacity, available_workers: 0, total_available_slots: 0,
+        workers_available: false, status: "not_ready", reason: "private-reason" },
+    }, "readiness_unknown"],
   ]) {
     const full = { ...usable, ...over };
     const probe = sectionsFromApi({ ...api, status: ok(full) }, self);
@@ -1793,6 +1928,7 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         ssh.posture_description === http.posture_description &&
         JSON.stringify(ssh.readiness) === JSON.stringify(http.readiness) &&
         http.readiness.slots === (expected === "degraded" ? 8 : expected === "readiness_unknown" ? null : 0) &&
+        (expected !== "local_only" || http.readiness.reason === over.readiness.reason) &&
         computeTotals(http.workers, [http]).dispatchers_remote_ready === 0);
   }
   const ownerToken = crypto.randomUUID();
@@ -2160,6 +2296,18 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
   );
 
   const totals = computeTotals(workers, dispatchers);
+  const sample = (...pairs) => historyPoint("2026-12-22T00:00:00Z",
+    computeTotals(pairs.map(([disk_free_gb, disk_total_gb]) => ({
+      caps: {}, pressure: { disk_free_gb, disk_total_gb },
+    })), dispatchers));
+  const unknown = sample([null, 100], [10, null], [-1, 100], [101, 100], [0, 0], [1, Infinity]);
+  const full = sample([0, 100]);
+  const partialDisk = sample([1 / 64, 10], [0, 100], [null, 50]);
+  chk("a history sample distinguishes an empty sum from measured zero",
+    unknown.disk_reporting_workers === 0 && full.disk_reporting_workers === 1 &&
+      unknown.disk_free_gb === 0 && full.disk_free_gb === 0);
+  chk("a partial disk sample keeps its reporting count and sub-GiB space",
+    partialDisk.disk_reporting_workers === 2 && partialDisk.workers === 3 && partialDisk.disk_free_gb === 1 / 64);
   chk("totals count distinct workers, not observations", totals.workers === 3, `${totals.workers}`);
   chk("totals sum the merged capacity", totals.slots === 16 + 8 + 4, `${totals.slots}`);
   chk(

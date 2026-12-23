@@ -32,6 +32,30 @@
 
 export const SEVERITY_RANK = { critical: 0, warn: 1, info: 2 };
 
+// CommandTimingBreakdown from rchd. The optional eighth build slot starts
+// with a version so an unfamiliar layout never assigns a time to the wrong
+// phase. Keep the order shared by the collector, browser and agent view.
+const TIMING_V1 = [
+  "classify", "select", "pre_sync", "sync_up", "pre_exec", "exec",
+  "confirm", "sync_down", "cleanup", "total",
+];
+const measuredMs = (v) => Number.isSafeInteger(v) && v >= 0;
+
+export function packBuildTiming(timing) {
+  if (!timing || typeof timing !== "object" || Array.isArray(timing)) return null;
+  const values = TIMING_V1.map((key) => measuredMs(timing[key]) ? timing[key] : null);
+  return values.some(measuredMs) ? [1, ...values] : null;
+}
+
+export function buildTimingFields(slot) {
+  if (!Array.isArray(slot) || slot[0] !== 1) return {};
+  const timing_ms = {};
+  TIMING_V1.forEach((key, i) => {
+    if (measuredMs(slot[i + 1])) timing_ms[key] = slot[i + 1];
+  });
+  return Object.keys(timing_ms).length ? { timing_ms } : {};
+}
+
 // rchd carries its normalized cap in a reserved tag. A merged worker can
 // contain another dispatcher's tags, including in pre-cap snapshots.
 export function workerTags(tags) {
@@ -132,6 +156,28 @@ export function pinReason(status, holds) {
 export function mountLabel(mount) {
   if (!mount?.mount_point) return null;
   return mount.fs_type ? `${mount.mount_point} (${mount.fs_type})` : mount.mount_point;
+}
+
+/** Only complete, physically consistent pairs contribute to fleet capacity. */
+export function diskUsagePct(sample) {
+  const free = sample?.disk_free_gb;
+  const total = sample?.disk_total_gb;
+  if (!Number.isFinite(free) || !Number.isFinite(total) || total <= 0 || free < 0 || free > total) return null;
+  return ((total - free) / total) * 100;
+}
+
+// Old collectors rounded free space to whole GiB and stored zero even if
+// nobody reported. Only a matching snapshot can disambiguate its last point.
+export function historyDiskFree(point, snap) {
+  const free = point?.disk_free_gb;
+  if (!Number.isFinite(free) || free < 0) return null;
+  if (Object.hasOwn(point, "disk_reporting_workers")) {
+    const n = point.disk_reporting_workers;
+    return Number.isSafeInteger(n) && n > 0 && Number.isSafeInteger(point.workers) && n <= point.workers ? free : null;
+  }
+  if (free > 0) return free;
+  return point.t && point.t === snap.generated_at && diskUsagePct(snap.totals) != null
+    ? snap.totals.disk_free_gb : null;
 }
 
 // Only the legacy percentage-based classifier knows the capacity disk
@@ -278,14 +324,14 @@ export const PROBLEM_KINDS = {
   "worker.offline": {
     severity: "critical",
     meaning:
-      "Worker unreachable, circuit breaker open, or not seen for over an hour. Its slots are gone from every dev machine.",
-    fix: "`rch workers probe <id>` from a dev machine; the action column carries rch's own advice when it has one.",
+      "A dispatcher reports the worker unreachable or its circuit open, or no dispatcher has seen it for over an hour. Other dispatchers may still have slots.",
+    fix: "Compare slots by dev machine and run `rch workers probe <id>` from the affected machine.",
   },
   "worker.critical": {
     severity: "critical",
     meaning:
-      "Critical pressure (disk ≥95% or the daemon's pressure policy fired). Admission is refused; every dev machine derates it to 0 slots.",
-    fix: "Check the pressure reason in `rch status --workers`. For disk space, check the reported trigger mount with `df -h` on the worker.",
+      "A dispatcher reported critical pressure, or disk usage reached 95% without a pressure verdict. Dispatchers decide admission independently.",
+    fix: "Compare slots by dev machine and check `rch status --workers` on the affected machine. For disk pressure, check the trigger mount with `df -h` on the worker.",
   },
   "worker.warn": {
     severity: "warn",

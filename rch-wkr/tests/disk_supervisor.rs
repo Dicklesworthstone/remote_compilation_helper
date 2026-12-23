@@ -341,7 +341,8 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     let (rows, cpu_slots) = probe();
     assert_eq!(cpu_slots, 1);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].reserved_bytes, 8 * MIB);
+    // `ready` may already count as written.
+    assert_eq!(rows[0].reserved_bytes + rows[0].written_bytes, 8 * MIB);
     assert_eq!(rows[0].floor_bytes, 3 * MIB);
     assert!(rows[0].free_bytes > 0);
     assert_eq!(fs::read(&ledger).unwrap(), before);
@@ -352,6 +353,74 @@ fn capabilities_report_live_reservations_once_without_pruning_the_ledger() {
     assert!(rows.is_empty());
     assert_eq!(cpu_slots, 0);
     assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+/// bd-xpan4.1: a running build publishes what it has written, and the report
+/// charges that part of its budget no longer. The ledger stays as it was.
+#[cfg(debug_assertions)]
+#[test]
+fn written_output_moves_from_the_reserved_to_the_written_part_of_the_budget() {
+    const BUDGET: u64 = 256 * MIB;
+    const OUTPUT: u64 = 64 * MIB;
+    let fixture = Fixture::new();
+    let (_, build) = fixture.shell(
+        BUDGET,
+        0,
+        "head -c 67108864 /dev/urandom >output; echo ready >ready; \
+         while [ ! -f done ]; do sleep 0.1; done",
+    );
+    build.ready(&fixture.target.join("ready"));
+    let ledger = fixture.registry.join("ledger.json");
+    let before = fs::read(&ledger).unwrap();
+    let entries: Value = serde_json::from_slice(&before).unwrap();
+    let count = fixture
+        .registry
+        .join(format!("written-{}", entries["entries"][0]["group"]));
+    // It takes two walks, and they may start while the output still grows.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let written = loop {
+        let written = (fs::read(&count).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|written| written["bytes"].as_u64().unwrap() >= OUTPUT);
+        if let Some(written) = written {
+            break written;
+        }
+        assert!(!build.exited(), "the build ended");
+        assert!(Instant::now() < deadline, "no count of the output");
+        thread::sleep(Duration::from_millis(50));
+    };
+
+    let free_at_admission = written["free_at_admission"].as_u64().unwrap();
+    loop {
+        let output = Command::new(WORKER)
+            .args(["capabilities", "--staging-root"])
+            .arg(fixture.root.join("future-staging"))
+            .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
+            .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
+            .env(REGISTRY_ENV, &fixture.registry)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let caps: rch_common::WorkerCapabilities = serde_json::from_slice(&output.stdout).unwrap();
+        let [row] = caps.build_disk_reservations_v1[..] else {
+            panic!("{caps:?}");
+        };
+        assert_eq!(row.reserved_bytes + row.written_bytes, BUDGET, "{row:?}");
+        assert_eq!(fs::read(&ledger).unwrap(), before);
+        // Other programs use this disk too. What they free counts against the
+        // written bytes, for good if it is more than this build has taken, and
+        // until the next walk otherwise.
+        let taken = free_at_admission.saturating_sub(row.free_bytes);
+        assert!(row.written_bytes <= taken, "{written} {row:?}");
+        if row.written_bytes >= OUTPUT.min(taken) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{written} {row:?}");
+    }
+
+    fs::write(fixture.target.join("done"), b"done").unwrap();
+    let result = build.finish();
+    assert!(result.status.success(), "{result:?}");
 }
 
 #[test]

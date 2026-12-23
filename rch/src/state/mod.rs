@@ -330,7 +330,7 @@ fn detect_user_config(issues: &mut Vec<StateIssue>) -> Result<ConfigState> {
                             severity: IssueSeverity::Critical,
                             component: "user_config".to_string(),
                             message: format!("Invalid TOML in config.toml: {}", e),
-                            remediation: "Fix the syntax error or run: rch config init --force"
+                            remediation: "Fix the syntax error, or move the file aside and run: rch config init"
                                 .to_string(),
                             exit_code: exit_codes::CONFIG,
                         });

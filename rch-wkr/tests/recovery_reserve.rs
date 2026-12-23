@@ -136,6 +136,7 @@ async fn large_gc_root_inventory_stays_out_of_reserve_and_shell_arguments() {
         Some(MIN_POOLED_IDLE_MINUTES),
         None,
         0,
+        None,
         fixture.registry(),
     )
     .unwrap();

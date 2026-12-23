@@ -3922,6 +3922,163 @@ fn test_diagnose_json_output() {
     crate::test_log!("TEST PASS: test_diagnose_json_output");
 }
 
+/// bd-0uh10: for one shell command line, `diagnose` and `admit` say what the
+/// hook does with it, and `exec` never passes an operator to a program.
+#[cfg(unix)]
+#[test]
+fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    init_test_logging();
+    let home = tempfile::Builder::new()
+        .prefix("rch-lines-")
+        .disable_cleanup(true)
+        .tempdir()
+        .unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(home.path().join("app")).unwrap();
+    for tool in ["cargo", "bun"] {
+        rch_common::testing::write_program(
+            &bin.join(tool),
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/calls\"\nexit 99\n",
+            0o700,
+        );
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let run = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .env("RCH_SOCKET_PATH", home.path().join("no-daemon.sock"))
+            .env("RCH_CANONICAL_PROJECT_ROOT", home.path())
+            .current_dir(home.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let data = |args: &[&str]| -> Value {
+        let output = run(&[&["--no-self-healing", "--json"], args].concat(), "");
+        let document: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {output:?}"));
+        assert_eq!(document["success"], true, "{args:?}: {document}");
+        document["data"].clone()
+    };
+    let hook = |line: &str| -> Value {
+        let request = json!({"tool_name": "Bash", "tool_input": {"command": line}});
+        let output = run(&[], &request.to_string());
+        assert!(output.status.success(), "{line}: {output:?}");
+        if output.stdout.is_empty() {
+            return Value::Null;
+        }
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        answer["hookSpecificOutput"].clone()
+    };
+
+    // The line, whether it goes to a worker, and the operator that keeps
+    // `rch exec` from taking it as one argument.
+    for (line, offloaded, operator) in [
+        // The examples in README, "How RCH reads a shell command".
+        ("printf '%s' 'cargo check'", false, ""),
+        ("RUST_BACKTRACE=1 cargo test --lib", true, ""),
+        ("cargo clean", false, ""),
+        ("cargo check --lib 2>&1 | head -n 20", true, ">&"),
+        ("cat input | cargo test", false, "|"),
+        ("cargo test --lib", true, ""),
+        ("cargo build > log.txt", true, ">"),
+        ("cargo build | tee log.txt", true, "|"),
+        ("cargo build &", true, "&"),
+        // Other output filters and redirects that stay on this machine.
+        ("cargo build 2>&1", true, ">&"),
+        ("cargo build > log.txt 2>&1", true, ">"),
+        ("cargo build 2>&1 | tail -5", true, ">&"),
+        ("cargo build 2>&1 | tee log.txt", true, ">&"),
+        // Chains.
+        ("cd app && cargo build", true, "&&"),
+        ("cargo build && cargo test", true, "&&"),
+        ("bun test && echo done", false, "&&"),
+        // Everything else keeps the whole line local.
+        ("cargo build | xargs rm", false, "|"),
+        ("cargo build | grep warning | wc -l", false, "|"),
+        ("cargo build || true", false, "||"),
+        ("cargo build; echo done", false, ";"),
+        ("cargo test < input.txt", false, "<"),
+        ("(cargo build)", false, "("),
+        ("echo $(cargo build)", false, "("),
+        // A quoted operator is an argument.
+        ("cargo test -- 'a|b'", true, ""),
+        ("cargo test -- \"a && b\"", true, ""),
+    ] {
+        let answer = hook(line);
+        let rewritten = &answer["updatedInput"]["command"];
+        let diagnosis = data(&["diagnose", line]);
+        let admission = data(&["admit", line]);
+        crate::test_log!(
+            "{line:?}: hook={rewritten} normalized={} intercept={} reason={} hook_runs={} admit={} ({})",
+            diagnosis["normalized_command"],
+            diagnosis["decision"]["would_intercept"],
+            diagnosis["classification"]["reason"],
+            diagnosis["hook_runs"],
+            admission["recommendation"],
+            admission["detail"]
+        );
+        assert_eq!(rewritten.is_string(), offloaded, "hook, {line}: {answer}");
+        assert_eq!(
+            diagnosis["decision"]["would_intercept"], offloaded,
+            "diagnose, {line}: {diagnosis}"
+        );
+        assert_eq!(
+            admission["is_compilation"], offloaded,
+            "admit, {line}: {admission}"
+        );
+        if operator.is_empty() {
+            assert_eq!(diagnosis["hook_runs"], Value::Null, "{line}");
+            continue;
+        }
+        assert_eq!(diagnosis["command"], line);
+        assert_eq!(&diagnosis["hook_runs"], rewritten, "{line}");
+
+        let output = run(&["--no-self-healing", "--json", "exec", "--", line], "");
+        assert_eq!(output.status.code(), Some(1), "{line}: {output:?}");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["outcome"], "refused", "{line}: {envelope}");
+        assert_eq!(envelope["error_code"], "RCH-E301", "{line}: {envelope}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            message.contains(&format!("refusing `{operator}`")),
+            "{line}: {message}"
+        );
+    }
+    let calls = std::fs::read_to_string(home.path().join("calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("build") && !calls.contains("test"),
+        "a program was started: {calls}"
+    );
+
+    // The caller's shell has read the operators of separate arguments.
+    let literal = data(&["diagnose", "cargo", "build", "|", "xargs", "rm"]);
+    assert_eq!(literal["command"], "cargo build '|' xargs rm");
+    assert_eq!(literal["decision"]["would_intercept"], true, "{literal}");
+
+    // The hook refuses a build that must run on a worker but can't.
+    let strict = "RCH_REQUIRE_REMOTE=1 cargo build | xargs rm";
+    assert_eq!(hook(strict)["permissionDecision"], "deny");
+    assert_eq!(data(&["admit", strict])["recommendation"], "defer");
+}
+
 // =============================================================================
 // Workers Subcommand Tests
 // =============================================================================
@@ -6438,6 +6595,10 @@ fn exec_allow_local_fallback_false_refuses_every_remote_failure_exit() {
         let envelope = run.envelope();
         assert_eq!(envelope["outcome"], "refused", "{context}");
         assert_eq!(envelope["location"], "local", "{context}");
+        assert_eq!(
+            envelope["refusal"]["command_started"], false,
+            "neither case reached a daemon: {envelope}"
+        );
         let refusal = run
             .incident("RCH-I012")
             .unwrap_or_else(|| panic!("no RCH-I012 refusal incident: {:?}", run.incidents));
@@ -7967,6 +8128,141 @@ fn strict_refusal_keeps_its_receipt_when_stderr_is_full() {
     for (blocked, bad_log) in [(true, false), (false, true), (true, true)] {
         assert_eq!(run(blocked, bad_log), control);
     }
+}
+
+/// The dashboard's machine view against a daemon whose records are known.
+/// Asking again must never look like a new observation.
+#[cfg(unix)]
+#[test]
+fn dashboard_dump_follows_the_daemons_observations() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead as _, Write as _};
+
+    const MIDNIGHT: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
+    let times = |probe: i64, success: i64| json!({"last_probe_unix_ms": probe, "last_success_unix_ms": success});
+    let worker = |id: &str, probe_times: Option<Value>| {
+        let mut row = json!({
+            "id": id, "host": "fixture.invalid", "user": "u", "status": "healthy",
+            "circuit_state": "closed", "used_slots": 0, "total_slots": 4,
+            "speed_score": 80.0, "last_error": null,
+        });
+        if let Some(times) = probe_times {
+            row["probe_times"] = times;
+        }
+        row
+    };
+    let status = |workers: Vec<Value>, recent: Vec<Value>, total: usize| {
+        json!({
+            "daemon": {
+                "pid": 1, "uptime_secs": 60, "version": "9.9.9", "socket_path": "fixture",
+                "started_at": "2025-01-01T00:00:00Z", "workers_total": workers.len(),
+                "workers_healthy": workers.len(), "slots_total": 4, "slots_available": 4,
+            },
+            "workers": workers, "active_builds": [], "recent_builds": recent, "issues": [],
+            "stats": {
+                "total_builds": total, "success_count": total, "failure_count": 0,
+                "remote_count": total, "local_count": 0, "avg_duration_ms": 1,
+            },
+        })
+    };
+    // 25 builds, ten of them on the day before. The daemon lists the last 20.
+    let recent: Vec<Value> = (6..=25_u64)
+        .rev()
+        .map(|id| {
+            let stamp = if id <= 10 {
+                "2024-12-31T23:59:59Z"
+            } else {
+                "2025-01-01T00:00:01Z"
+            };
+            json!({
+                "id": id, "started_at": stamp, "completed_at": stamp, "project_id": "p",
+                "worker_id": if id % 2 == 0 { "slow" } else { "seen" },
+                "command": "cargo check", "exit_code": 0, "duration_ms": 1,
+                "location": "remote", "bytes_transferred": (id != 15).then_some(id),
+            })
+        })
+        .collect();
+    let first = status(
+        vec![
+            worker("seen", Some(times(MIDNIGHT, MIDNIGHT))),
+            worker("slow", Some(times(MIDNIGHT + 5_000, MIDNIGHT - 1_000))),
+        ],
+        recent,
+        25,
+    );
+    let mut probed = first.clone();
+    probed["workers"][0]["probe_times"] = times(MIDNIGHT + 60_000, MIDNIGHT + 60_000);
+    let older_daemon = status(vec![worker("seen", None)], vec![], 0);
+
+    let dir = rch_common::testing::short_socket_dir();
+    let socket = dir.path().join("rch.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let replies = [first.clone(), first, probed, older_daemon];
+    let server = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(&stream)
+                .read_line(&mut request)
+                .unwrap();
+            assert_eq!(request, "GET /status\n");
+            write!(stream, "HTTP/1.1 200 OK\r\n\r\n{reply}").unwrap();
+        }
+    });
+    // The time of the query is separate from every observation.
+    let dump = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("RCH_SOCKET_PATH", &socket)
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_NO_SELF_HEALING", "1")
+            .current_dir(dir.path())
+            .args(["dashboard", "--dump-state"])
+            .output()
+            .unwrap();
+        let mut view: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        let queried = view["daemon"]["refreshed_at"].take();
+        (output.status.code(), queried, view)
+    };
+
+    let (code, queried, view) = dump();
+    assert_eq!(code, Some(0));
+    assert!(queried.is_string());
+    assert_eq!(view["daemon"]["status"], "running");
+    assert_eq!(view["daemon"]["retained_builds"], 25);
+    assert_eq!(view["daemon"]["recent_builds"], 20);
+    assert_eq!(view["daemon"]["transfer_samples"], 19);
+    assert_eq!(view["daemon"]["bytes_transferred"], 295); // 6..=25 except 15
+    assert_eq!(view["workers"][0]["builds_completed"], 10);
+    assert_eq!(view["workers"][0]["last_seen"], "2025-01-01T00:00:00Z");
+    assert_eq!(view["workers"][1]["last_probe"], "2025-01-01T00:00:05Z");
+    assert_eq!(view["workers"][1]["last_seen"], "2024-12-31T23:59:59Z");
+
+    let (_, queried_again, again) = dump();
+    assert_ne!(queried_again, queried);
+    assert_eq!(again, view, "nothing was observed between the two queries");
+
+    let (_, _, mut newer) = dump();
+    for field in ["last_seen", "last_probe"] {
+        assert_eq!(newer["workers"][0][field], "2025-01-01T00:01:00Z");
+        newer["workers"][0][field] = view["workers"][0][field].clone();
+    }
+    assert_eq!(newer, view, "only the probed worker changed");
+
+    let (_, _, older) = dump();
+    server.join().unwrap();
+    assert!(older["workers"][0]["last_seen"].is_null());
+    assert!(older["workers"][0]["last_probe"].is_null());
+    assert!(older["daemon"]["bytes_transferred"].is_null());
+
+    // The listener is gone: no row and no time may survive from before.
+    let (_, queried, stopped) = dump();
+    assert_eq!(stopped["daemon"]["status"], "stopped");
+    assert!(queried.is_null(), "{queried}");
+    assert_eq!(stopped["workers"], json!([]));
+    assert!(stopped["error"].is_string());
 }
 
 #[cfg(target_os = "linux")]

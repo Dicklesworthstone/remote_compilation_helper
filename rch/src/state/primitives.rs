@@ -54,7 +54,6 @@ pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags};
     use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
 
     let parent = path
         .parent()
@@ -80,6 +79,16 @@ pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
     // Verify the parent even on ENOENT. A miss in a detached directory
     // cannot establish absence from the caller's current namespace.
     let bytes = read_regular_file_at(directory.as_fd(), &name);
+    verify_journal_directory(&directory, parent)?;
+    bytes
+}
+
+/// A completed read or scan is authoritative only while the held directory
+/// still names the dispatcher's current history.
+#[cfg(unix)]
+pub(crate) fn verify_journal_directory(directory: &File, parent: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
     let held = directory
         .metadata()
         .context(JournalReadError::Verification)?;
@@ -88,7 +97,7 @@ pub(crate) fn read_regular_file(path: &Path) -> Result<Vec<u8>> {
         named.is_dir() && held.dev() == named.dev() && held.ino() == named.ino(),
         JournalReadError::Changed
     );
-    bytes
+    Ok(())
 }
 
 /// Result of an idempotent operation.

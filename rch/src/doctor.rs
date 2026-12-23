@@ -942,6 +942,7 @@ pub async fn run_doctor(ctx: &OutputContext, options: DoctorOptions) -> Result<(
     check_hooks(&mut checks, ctx, &options, &mut fixes_applied);
     check_daemon(&mut checks, ctx, &options, &mut fixes_applied);
     let admission = check_admission_health(&mut checks, ctx).await;
+    check_daemon_log(&mut checks, ctx).await;
     check_cancellation_health(&mut checks, ctx).await;
     check_workers(&mut checks, ctx, &options).await;
     check_telemetry_database(&mut checks, ctx, &options);
@@ -6052,6 +6053,35 @@ async fn check_admission_health(
     print_check_result(&check, ctx);
     checks.push(check);
     admission
+}
+
+/// An operator who can't read the running daemon's log learns it here, not
+/// while repairing something (bd-60n1u).
+async fn check_daemon_log(checks: &mut Vec<CheckResult>, ctx: &OutputContext) {
+    let Some(log) = crate::commands::daemon::running_daemon_log().await else {
+        return;
+    };
+    let (status, message, details) = match log {
+        Ok(source) => (CheckStatus::Pass, "Daemon log is readable", source),
+        Err(problem) => (
+            CheckStatus::Warning,
+            "No log of the running daemon can be read",
+            problem,
+        ),
+    };
+    let check = CheckResult {
+        category: "daemon".into(),
+        name: "daemon_log".into(),
+        status,
+        message: message.into(),
+        details: Some(details),
+        suggestion: None,
+        fixable: false,
+        fix_applied: false,
+        fix_message: None,
+    };
+    print_check_result(&check, ctx);
+    checks.push(check);
 }
 
 async fn check_cancellation_health(checks: &mut Vec<CheckResult>, ctx: &OutputContext) {

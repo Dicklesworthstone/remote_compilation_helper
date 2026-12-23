@@ -451,6 +451,14 @@ workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free
 # box (dev machine) or what every dev machine says about it (worker)
 ```
 
+To investigate a slow build, open **Recent builds** on its dev machine and
+expand **Phase timings**. A long **Before upload** points to setup and
+preflight. **Before execution** covers verification and launch preparation.
+The `full` and `diagnose` views expose the same measurements in `timing_ms`.
+Worker diagnosis shows the newest five matching builds per dispatcher.
+Missing measurements stay absent, and a measured zero stays zero. The
+dispatcher records pipeline total and build duration separately.
+
 Every `problems[]` row carries **`action`** (the command to run) and **`on`**
 (where to run it: a dev machine id, `collector` for the box that publishes the
 dashboard, or empty when informational), and `since` when the daemon's own
@@ -575,9 +583,20 @@ produce multiple records for one command. `offload_coverage` is
 
 Open **Pressure** in a worker's details to see which filesystem triggered a
 warning or refusal. For example, `/tmp` can fall below its free-space floor
-while `/scratch` still has 50 GB for builds and `/data` has the lowest free
+while `/scratch` still has 50 GiB for builds and `/data` has the lowest free
 percentage. The separate `/tmp` capability probe may have run at a different
 time. Older workers can omit mount names.
+
+When dispatchers disagree about a worker, the dashboard keeps one complete
+pressure report. It picks the more severe state, then the younger reading.
+At the same age it prefers a report that isn't marked stale, then one that
+names the trigger. If those tie, a valid build-volume reading takes priority
+over the tightest filesystem reported by an older worker.
+
+The dashboard compares separate `/tmp` capability probes independently.
+For both capacity and `/tmp`, it prefers a valid free and total pair over
+partial data. Among comparable readings it shows the higher usage percentage,
+then the smaller amount of free space. Each mount label stays with its probe.
 
 In JSON and TOON, `disk_source` identifies the capacity reading as `build`
 or `tightest` when known. The `full` and `diagnose` views expose
@@ -586,6 +605,14 @@ or `tightest` when known. The `full` and `diagnose` views expose
 empty strings and missing measurements are `null`.
 `summary.disk_reporting_workers` counts workers with both free and total
 space. If none report both, fleet free space and usage are `null`.
+
+Disk fields ending in `_gb` carry GiB. The chart shows MiB below 1 GiB and
+TiB from 1024 GiB. A gap means there was no usable reading. A measured zero
+means the reporting disks were full. Hover over a partial reading to see how
+many workers contributed to the sum. The `full` view includes that count as
+`history[].disk_reporting_workers` for new samples. Older samples rounded to
+whole GiB and lacked a count, so a zero appears as a gap unless the matching
+snapshot still supplies the measurement.
 
 The table lists worker health states in priority order.
 

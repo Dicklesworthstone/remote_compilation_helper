@@ -11,18 +11,21 @@
 //! command installs the ONE canonical wrapper, so every agent offloads.
 //!
 //! The shim is deliberately conservative:
-//! - loop-safe: honors `RCH_CARGO_WRAPPER_BYPASS=1` (rch's own re-exec) → real cargo;
-//! - fail-open: if `rch` is not on `PATH`, run the real cargo unchanged;
+//! - loop-safe: honors the paired bypass and origin markers on rch's own re-exec;
+//! - fail-open: if `rch` is not on `PATH`, run the real cargo unchanged,
+//!   except when the caller requires verified Cargo JSON delivery;
 //! - IDE-safe: rust-analyzer's `--message-format=json-diagnostic-{rendered-ansi,short}`
 //!   → real cargo, local. A plain `--message-format=json` (scripts, CI, lint
 //!   gates) still offloads; treating every `--message-format` as an IDE was the bug
-//!   that silently kept script-driven builds on the dev box;
+//!   that silently kept script-driven builds on the dev box. Explicit
+//!   `RCH_CARGO_JSON_STDOUT` on build, test and bench takes precedence over
+//!   this heuristic, including `xwin build`;
 //! - wrapper-safe: a caller-set `RUSTC_WORKSPACE_WRAPPER` (how `cargo clippy`
 //!   drives its inner `cargo check`) → real cargo, local, so the wrapper is
 //!   never dropped by offloading the inner invocation;
-//! - escape hatch: `RCH_SHIM_LOCAL_IDE=1` forces any single build local, with
-//!   the real cargo resolved in tiers (`resolve_real` in the generated body)
-//!   so a renamed toolchain cargo still works;
+//! - escape hatch: `RCH_SHIM_LOCAL_IDE=1` forces local Cargo, unless that
+//!   conflicts with verified delivery. The real cargo is resolved in tiers
+//!   (`resolve_real` in the generated body) so a renamed toolchain still works;
 //! - only the artifact/test subcommands are offloaded; everything else is local.
 //!
 //! A companion `cargo-clippy` shim catches direct invocations of that binary,
@@ -95,7 +98,10 @@ use crate::ui::theme::{StatusIndicator, Theme};
 ///
 /// `15` runs Cargo help and version queries locally, even under a remote-only
 /// policy, as the shared classifier does (bd-eh0nw.24).
-const SHIM_VERSION: &str = "15";
+///
+/// `16` keeps named Cargo JSON requests on the verified delivery path
+/// even when a diagnostic modifier comes before `json` (#97).
+const SHIM_VERSION: &str = "16";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -241,7 +247,12 @@ cargo_needs_local_path() {{
   done
   return 1
 }}
-if cargo_needs_local_path {command_prefix}"$@"; then
+# Inspect argv once. The Cargo shim also needs the subcommand and query
+# decision before it can permit any local fallback.
+rch_local_path=0
+cargo_needs_local_path {command_prefix}"$@" && rch_local_path=1
+route_local_path() {{
+  [ "$rch_local_path" = 1 ] || return 0
   # A help or version query compiles nothing: local even under remote-only.
   [ "$rch_local_query" = 0 ] || exec_local "$@"
   # The installation's default remote policy applies only to supported builds.
@@ -252,7 +263,7 @@ if cargo_needs_local_path {command_prefix}"$@"; then
       echo "rch shim: $rch_local_path_reason; refusing local execution while RCH_REQUIRE_REMOTE is enabled" >&2
       exit 1 ;;
   esac
-fi
+}}
 "#
     )
 }
@@ -350,6 +361,7 @@ if [ "${{1:-}}" = "clippy" ]; then
   exec_local "$@"
 fi
 {script_routing}
+route_local_path "$@"
 if cargo_needs_local_effect clippy "$@"; then
   # cargo-clippy consumes argv[1] as the Cargo subcommand, including when
   # the executable was invoked directly and needs that word supplied.
@@ -383,7 +395,7 @@ fn cargo_shim_body(require_remote: bool) -> String {
 # Harness-agnostic build offload: any agent (codex/scripts/CI, not only Claude
 # Code) that runs `cargo build|test|check|...` is routed through `rch exec` to
 # the worker fleet instead of compiling locally on this box. See `rch shim`.
-# Every LOCAL path (RCH_SHIM_LOCAL_IDE=1, wrapper bypass, IDE diagnostics, the
+# Every permitted LOCAL path (RCH_SHIM_LOCAL_IDE=1, wrapper bypass, IDE diagnostics, the
 # catch-all arm) must exec a WORKING real cargo. On hosts where the active
 # toolchain's cargo was renamed to `cargo-rch-real` (rch toolchain wrapping, or
 # a rustup update over it), the rustup proxy at ~/.cargo/bin/cargo can no
@@ -433,6 +445,10 @@ resolve_real() {{
 # here is the only reliable cap. An explicitly-set CARGO_BUILD_JOBS always wins;
 # tune the default with RCH_LOCAL_MAX_JOBS.
 exec_local() {{
+  if [ "$rch_json_required" = 1 ]; then
+    echo "rch shim: RCH_CARGO_JSON_STDOUT requires rch exec and verified remote artifacts. Refusing local Cargo." >&2
+    exit 1
+  fi
   if [ -z "${{CARGO_BUILD_JOBS:-}}" ]; then
     CARGO_BUILD_JOBS="${{RCH_LOCAL_MAX_JOBS:-8}}"
     export CARGO_BUILD_JOBS
@@ -471,15 +487,27 @@ exec_local() {{
   esac
   exec "$REAL" "$@"
 }}
-# Loop-break: rch sets RCH_CARGO_WRAPPER_BYPASS=1 + RCH_CARGO_WRAPPER_ORIGIN=rch
-# on its own local-fallback exec. Also fail open if rch is unavailable.
+# A managed child must never re-enter rch, including on dual-role workers.
+rch_json_required=0
+if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = 1 ] && [ "${{RCH_CARGO_WRAPPER_ORIGIN:-}}" = rch ]; then
+  exec_local "$@"
+fi
+{script_routing}
+# Match env_flag_enabled. Only rch exec can validate the target selectors,
+# JSON modifiers and delivery receipt. Keep help and version queries local.
+case "${{RCH_CARGO_JSON_STDOUT:-}}" in
+  1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]|[Oo][Nn])
+    if [ "$rch_local_query" = 0 ]; then
+      case "$rch_subcommand" in
+        build|b|test|t|bench) rch_json_required=1 ;;
+        xwin) rch_json_required=$rch_export_build ;;
+      esac
+    fi ;;
+esac
 if ! command -v rch >/dev/null 2>&1; then
   exec_local "$@"
 fi
 if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ]; then
-  if [ "${{RCH_CARGO_WRAPPER_ORIGIN:-}}" = "rch" ]; then
-    exec_local "$@"
-  fi
   case "${{RCH_REQUIRE_REMOTE-{default_require_remote}}}" in
     ""|0|false|FALSE|no|NO|off|OFF)
       exec_local "$@" ;;
@@ -488,7 +516,7 @@ if [ "${{RCH_CARGO_WRAPPER_BYPASS:-}}" = "1" ]; then
       exit 1 ;;
   esac
 fi
-# Explicit operator escape hatch: force this one build local.
+# Caller-local overrides are incompatible with verified JSON delivery.
 if [ "${{RCH_SHIM_LOCAL_IDE:-}}" = "1" ]; then
   exec_local "$@"
 fi
@@ -500,28 +528,32 @@ fi
 if [ -n "${{RUSTC_WORKSPACE_WRAPPER:-}}" ]; then
   exec_local "$@"
 fi
-{script_routing}
+route_local_path "$@"
 # rust-analyzer must stay local (streaming JSON + local state). It is identified
 # by its distinctive rendered-ansi/short diagnostic formats. A PLAIN
 # `--message-format=json` is what scripts, CI and build tooling pass, and those
 # must still offload — treating every --message-format as an IDE was the bug
 # that silently kept script-driven builds on the dev box.
-format_value=0
-for a in "$@"; do
-  if [ "$format_value" = "1" ]; then
+# An explicit delivery request overrides the IDE heuristic for every ordering
+# of modifiers, including --message-format=json-diagnostic-short,json.
+if [ "$rch_json_required" = 0 ]; then
+  format_value=0
+  for a in "$@"; do
+    if [ "$format_value" = "1" ]; then
+      case "$a" in
+        json-diagnostic-rendered-ansi*|json-diagnostic-short*) exec_local "$@" ;;
+      esac
+      format_value=0
+      continue
+    fi
     case "$a" in
-      json-diagnostic-rendered-ansi*|json-diagnostic-short*) exec_local "$@" ;;
+      --) break ;;
+      --message-format) format_value=1 ;;
+      --message-format=json-diagnostic-rendered-ansi*|--message-format=json-diagnostic-short*)
+        exec_local "$@" ;;
     esac
-    format_value=0
-    continue
-  fi
-  case "$a" in
-    --) break ;;
-    --message-format) format_value=1 ;;
-    --message-format=json-diagnostic-rendered-ansi*|--message-format=json-diagnostic-short*)
-      exec_local "$@" ;;
-  esac
-done
+  done
+fi
 # Package verification builds are already supported by RCH, but skipping them
 # here runs rustc on the dispatcher before RCH ever gets a placement decision.
 # This is only an argv routing prefilter; RCH's classifier and source/archive
@@ -2049,6 +2081,7 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
             .env_remove("RCH_CARGO_WRAPPER_BYPASS")
             .env_remove("RCH_CARGO_WRAPPER_ORIGIN")
             .env_remove("RCH_SHIM_LOCAL_IDE")
+            .env_remove("RCH_CARGO_JSON_STDOUT")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")
             .env_remove("RCH_REAL_CARGO")
             .env_remove("RCH_SHIM_REAL_CARGO")
@@ -3297,6 +3330,140 @@ exit "${STUB_RCH_EXIT:-0}"
             &[],
         );
         assert_eq!(recorded_fields(&output)[0], b"RCH");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_json_precedes_ide_routing_and_preserves_cargo_argv() {
+        let cases: &[(&str, &[&str])] = &[
+            ("1", &["build", "--bin", "app"]),
+            (
+                "TrUe",
+                &["+nightly", "--config", "my config", "b", "--example=app"],
+            ),
+            ("YES", &["test", "--no-run", "--test", "integration"]),
+            ("on", &["t", "--test=integration", "--no-run"]),
+            ("1", &["bench", "--no-run", "--bench", "perf"]),
+            ("1", &["xwin", "build", "--bin=app"]),
+            // RCH must also see unsupported selections to explain the refusal.
+            ("1", &["build", "--bins"]),
+        ];
+        for strict in [false, true] {
+            let body = cargo_shim_body(strict);
+            for &(value, prefix) in cases {
+                for format in [
+                    ["--message-format=json-diagnostic-short,json"].as_slice(),
+                    &["--message-format", "json-diagnostic-rendered-ansi,json"],
+                    &["--message-format=json,json-diagnostic-short"],
+                ] {
+                    let args = [prefix, format].concat();
+                    let output = record_shim(
+                        &body,
+                        &argv_bytes(&args),
+                        &[("RCH_CARGO_JSON_STDOUT", value), ("STUB_RCH_EXIT", "101")],
+                    );
+                    assert_eq!(output.status.code(), Some(101), "{args:?}: {output:?}");
+                    assert!(output.stderr.is_empty());
+                    let fields = recorded_fields(&output);
+                    let policy = if strict { b"1".as_slice() } else { b"unset" };
+                    assert_eq!(&fields[..4], &[b"RCH".as_slice(), policy, policy, b"unset"]);
+                    let mut expected = vec![b"exec".as_slice(), b"--", b"cargo"];
+                    expected.extend(args.iter().map(|arg| arg.as_bytes()));
+                    assert_eq!(&fields[4..], expected);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_json_forwards_opt_in_and_keeps_streams_separate() {
+        let output = record_shim_with_stub(
+            &cargo_shim_body(true),
+            &argv_bytes(&[
+                "build",
+                "--locked",
+                "--release",
+                "--bin",
+                "tool",
+                "--bin",
+                "alias",
+                "--message-format=json-diagnostic-short,json",
+                "-p",
+                "tool-cli",
+            ]),
+            &[("RCH_CARGO_JSON_STDOUT", "1"), ("RCH_REQUIRE_REMOTE", "1")],
+            r#"#!/bin/sh
+[ "$RCH_CARGO_JSON_STDOUT" = 1 ] && [ "$RCH_REQUIRE_REMOTE" = 1 ] || exit 91
+echo 'worker diagnostic' >&2
+echo '{"reason":"build-finished","success":true}'
+"#,
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            b"{\"reason\":\"build-finished\",\"success\":true}\n"
+        );
+        assert_eq!(output.stderr, b"worker diagnostic\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_json_refuses_unverified_local_fallback_without_stdout() {
+        let args = argv_bytes(&["build", "--bin", "app", "--message-format=json"]);
+        for strict in [false, true] {
+            for conflict in [
+                ("PATH", "/dev/null"),
+                ("RCH_SHIM_LOCAL_IDE", "1"),
+                ("RUSTC_WORKSPACE_WRAPPER", "my-wrapper"),
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+            ] {
+                let output = record_shim(
+                    &cargo_shim_body(strict),
+                    &args,
+                    &[
+                        ("RCH_CARGO_JSON_STDOUT", "1"),
+                        ("RCH_REQUIRE_REMOTE", "0"),
+                        conflict,
+                    ],
+                );
+                assert_eq!(output.status.code(), Some(1), "{conflict:?}: {output:?}");
+                assert!(output.stdout.is_empty());
+                assert!(String::from_utf8_lossy(&output.stderr).contains("RCH_CARGO_JSON_STDOUT"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_json_preserves_managed_children_queries_and_ordinary_ide_calls() {
+        let body = cargo_shim_body(true);
+        let format = "--message-format=json-diagnostic-short,json";
+        let build = argv_bytes(&["build", "--bin", "app", format]);
+        for value in ["", "0", "false", " true ", "off"] {
+            let output = record_shim(&body, &build, &[("RCH_CARGO_JSON_STDOUT", value)]);
+            assert_eq!(recorded_fields(&output)[0], b"LOCAL");
+        }
+        let opt_in = ("RCH_CARGO_JSON_STDOUT", "1");
+        for args in [
+            argv_bytes(&["--version"]),
+            argv_bytes(&["build", "--help"]),
+            argv_bytes(&["check", format]),
+            argv_bytes(&["xwin", "check", format]),
+        ] {
+            let output = record_shim(&body, &args, &[opt_in]);
+            assert_eq!(recorded_fields(&output)[0], b"LOCAL", "{args:?}");
+        }
+        let child = record_shim(
+            &body,
+            &build,
+            &[
+                opt_in,
+                ("RCH_CARGO_WRAPPER_BYPASS", "1"),
+                ("RCH_CARGO_WRAPPER_ORIGIN", "rch"),
+            ],
+        );
+        assert_eq!(recorded_fields(&child)[0], b"LOCAL");
     }
 
     #[cfg(unix)]

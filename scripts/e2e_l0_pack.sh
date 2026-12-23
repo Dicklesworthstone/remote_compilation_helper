@@ -14,8 +14,8 @@
 #      format so link-time numbers land in the same shape as every other
 #      Layer-0 measurement.
 #
-# Run it on a worker, not the dispatcher:
-#   rch exec --job --result-dir l0-proof -- ./scripts/e2e_l0_pack.sh
+# Run it on a worker:
+#   rch exec --require-remote --job --result-dir l0-proof -- ./scripts/e2e_l0_pack.sh
 #
 # Everything it writes lands in ./l0-proof (repo-relative so job mode can
 # return it). It never edits tracked files and never installs anything.
@@ -33,6 +33,20 @@ command -v jq >/dev/null 2>&1 || { log "jq is required by $0"; exit 2; }
   echo "uname: $(uname -srm)"
   echo "host-date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   rustc -vV
+  # On a dual-role worker, a shim refusal here would otherwise look like
+  # missing cargo-hakari. Keep the shim's stderr and identify the failed step.
+  if ! cargo_version=$(cargo --version | head -c 16385); then
+    log "FAIL: cargo --version failed before rendering. Check the worker's Cargo installation and rch-wkr version."
+    exit 2
+  fi
+  # Match the numeric core accepted by rch_common::exec_policy::cargo_version_line.
+  cargo_version=${cargo_version%$'\r'}
+  cargo_banner='^cargo [0-9]+\.[0-9]+(\.[0-9]+)?([-+ ]|$)'
+  if [[ ${#cargo_version} -gt 16384 || $cargo_version == *[[:cntrl:]]* || ! $cargo_version =~ $cargo_banner ]]; then
+    log "FAIL: cargo --version returned an invalid banner. Check the worker's Cargo shim."
+    exit 2
+  fi
+  printf '%s\n' "$cargo_version"
   for tool in clang wild ld.lld lld sccache; do
     if command -v "$tool" >/dev/null 2>&1; then
       printf '%s: %s\n' "$tool" "$("$tool" --version 2>&1 | head -1)"
@@ -152,8 +166,10 @@ build_once() { # variant iteration -> duration in $DURATION
   local code=0 start end
   local -a extra=()
   [ "$variant" = layer0 ] && extra=(--config "$PWD/$OUT/layer0.toml")
+  # Use the same routing as the renderer. Only the worker should supply
+  # the paired Cargo shim markers (#133).
   start=$(now_ms)
-  CARGO_TARGET_DIR=$target CARGO_INCREMENTAL=0 RCH_CARGO_WRAPPER_BYPASS=1 \
+  CARGO_TARGET_DIR=$target CARGO_INCREMENTAL=0 \
     cargo build --manifest-path "$SCRATCH/subject/Cargo.toml" --verbose "${extra[@]}" \
     >"$OUT/cargo-$variant-$iteration.stdout" 2>"$OUT/cargo-$variant-$iteration.stderr" || code=$?
   end=$(now_ms)

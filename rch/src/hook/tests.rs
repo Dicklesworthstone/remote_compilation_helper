@@ -3709,6 +3709,106 @@ fn join_exec_command_empty_input() {
 }
 
 #[test]
+fn preview_command_names_what_exec_receives_and_where() {
+    let _guard = test_guard!();
+    use ChainDirectory::{Changed, Unchanged, Unknown};
+    for (line, exec, directory) in [
+        ("cargo build 2>&1", "cargo build", Unchanged),
+        ("cargo build > 'my log' 2>&1", "cargo build", Unchanged),
+        (
+            "cargo build --release &",
+            "cargo build --release",
+            Unchanged,
+        ),
+        (
+            "cargo build -j 8 | tee 'a|b'",
+            "cargo build -j 8",
+            Unchanged,
+        ),
+        ("cargo test a2>log.txt", "cargo test a2", Unchanged),
+        (
+            "RUST_LOG=x cargo test | tail",
+            "env 'RUST_LOG=x' cargo test",
+            Unchanged,
+        ),
+        (
+            "cd app && cargo build",
+            "cargo build",
+            Changed("app".into()),
+        ),
+        (
+            "cd app && cd ../lib && cargo test 2>&1",
+            "cargo test",
+            Changed("app/../lib".into()),
+        ),
+        (
+            "cd a && cd /b && cargo build",
+            "cargo build",
+            Changed("/b".into()),
+        ),
+        ("cd $DIR && cargo build", "cargo build", Unknown),
+        ("cd ~/app && cargo build", "cargo build", Unknown),
+        ("cd - && cargo build", "cargo build", Unknown),
+        ("cd $DIR && cd app && cargo build", "cargo build", Unknown),
+        (
+            "cd $DIR && cd /b && cargo build",
+            "cargo build",
+            Changed("/b".into()),
+        ),
+    ] {
+        let preview = PreviewCommand::new(&[line.to_string()]);
+        assert!(preview.hook_runs.is_some(), "{line}");
+        assert_eq!(preview.text, line);
+        assert_eq!(preview.exec, exec, "{line}");
+        assert_eq!(preview.directory, directory, "{line}");
+    }
+}
+
+#[test]
+fn only_an_unquoted_operator_in_a_single_argument_is_refused() {
+    let _guard = test_guard!();
+    for (line, operator) in [
+        ("cargo build | xargs rm", "`|`"),
+        ("bun test && echo done", "`&&`"),
+        ("cargo build || true", "`||`"),
+        ("cargo build; echo done", "`;`"),
+        ("cargo build &", "`&`"),
+        ("cargo build 2>&1", "`>&`"),
+        ("cargo build >> log.txt", "`>>`"),
+        ("cargo test < input.txt", "`<`"),
+        ("(cargo build)", "`(`"),
+        ("cargo test -- `date`", "```"),
+        ("cargo build\ncargo test", "`\\n`"),
+        ("cargo test -- 'a|b' é | tail", "`|`"),
+    ] {
+        let refusal = shell_operator_refusal(&[line.to_string()]).expect(line);
+        assert!(refusal.contains(operator), "{line}: {refusal}");
+        assert!(refusal.contains("rch exec -- cargo build 2>&1 | tail"));
+    }
+    let separate = ["cargo", "test", "--", "a|b", "|", "&&"].map(String::from);
+    for accepted in [
+        separate.as_slice(),
+        &["cargo test -- 'a|b'".to_string()],
+        &[r#"cargo test -- "a && b" c\;d"#.to_string()],
+        &["cargo build --release\n".to_string()],
+        &["make".to_string()],
+        &[],
+    ] {
+        assert_eq!(shell_operator_refusal(accepted), None, "{accepted:?}");
+        let preview = PreviewCommand::new(accepted);
+        assert_eq!(preview.text, join_exec_command(accepted));
+        assert_eq!(preview.exec, preview.text);
+        assert_eq!(preview.hook_runs, None);
+    }
+    let program = tempfile::Builder::new()
+        .prefix("tool (1)&")
+        .tempfile()
+        .unwrap();
+    let program = program.path().to_str().unwrap().to_string();
+    assert_eq!(shell_operator_refusal(&[program]), None);
+}
+
+#[test]
 fn local_fallback_command_bypasses_cargo_wrapper() {
     let _guard = test_guard!();
     let command = local_fallback_command("cargo test -p rch");
@@ -21990,6 +22090,7 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         Duration::from_secs(10),
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &lease,
             &HookReporter::new(OutputVisibility::None),
         ),
@@ -22005,6 +22106,62 @@ async fn a_finished_restart_admission_wait_hands_the_lease_back_to_admission() {
         snapshot.heartbeat_unix_ms > 0,
         "the hand-back is a heartbeat"
     );
+}
+
+#[tokio::test]
+async fn a_refused_build_waits_while_the_restarting_daemon_has_no_socket() {
+    // The old daemon refuses a waiting build and removes its socket; the new
+    // one needs about 0.1 s to create its own. A build that looked in between
+    // took the missing socket for "no restart" and ended with exit 1.
+    let retained = tempfile::tempdir().unwrap().keep();
+    let sockets = rch_common::testing::short_socket_dir();
+    let socket = sockets.path().join("rchd.sock");
+    let lease = queued_selection_test_lease(retained.join("lease.json"));
+    let waiting_lease = lease.clone();
+    let waiting_socket = socket.to_str().unwrap().to_owned();
+    let waiting = tokio::spawn(async move {
+        await_restart_admission(
+            &waiting_socket,
+            true,
+            &waiting_lease,
+            &HookReporter::new(OutputVisibility::None),
+        )
+        .await
+    });
+    // The first probe, right after this phase is published, finds nothing.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while lease.snapshot().phase != "restart_admission_wait" {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the wait must be published");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "a missing socket is the restart");
+
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut request = String::new();
+        TokioBufReader::new(reader)
+            .read_line(&mut request)
+            .await
+            .unwrap();
+        assert!(request.starts_with("GET /restart-admission"), "{request}");
+        writer
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"admission_closed\":false}")
+            .await
+            .unwrap();
+    });
+    let outcome = tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("the new daemon answers the next probe")
+        .unwrap()
+        .expect("wait ownership must be durable");
+    server.await.unwrap();
+    assert_eq!(outcome, RestartAdmissionWait::Open);
+    assert_eq!(lease.snapshot().phase, "admission");
 }
 
 #[tokio::test]
@@ -22026,6 +22183,7 @@ async fn restart_admission_wait_publication_failure_prevents_the_first_probe() {
     assert!(
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &lease,
             &HookReporter::new(OutputVisibility::None),
         )
@@ -22071,6 +22229,7 @@ async fn restart_admission_open_probe_cannot_bypass_a_failed_durable_phase_hando
     });
     let result = await_restart_admission(
         socket.to_str().unwrap(),
+        false,
         &lease,
         &HookReporter::new(OutputVisibility::None),
     )
@@ -22098,6 +22257,7 @@ async fn an_interrupted_restart_admission_probe_keeps_only_preadmission_wait_own
     let waiting = tokio::spawn(async move {
         await_restart_admission(
             socket.to_str().unwrap(),
+            false,
             &waiting_lease,
             &HookReporter::new(OutputVisibility::None),
         )

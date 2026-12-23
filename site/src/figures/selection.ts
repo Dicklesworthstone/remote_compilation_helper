@@ -42,6 +42,65 @@ export const GB_PER_SLOT = 10;
 /** DiskSlotPolicy::effective_slots: a worker's slots shrink as its disk fills. */
 export const usable = (w: Worker) => Math.min(w.slots, Math.floor(Math.max(0, w.freeGb - FLOOR_GB) / GB_PER_SLOT));
 
+interface GrowthPolicy {
+  marginRatio: number;
+  minMarginGib: number;
+}
+
+/** The cold path in rchd's build_disk_budget_for_endpoint, with no active reservations. */
+export function diskBudget(policy: GrowthPolicy, estimate: number, floor: number, requested: number, cap: number | null) {
+  const margin = Math.max(estimate * policy.marginRatio, policy.minMarginGib);
+  const guarded = Math.min(0xffffffff, Math.ceil(estimate + margin));
+  const uncapped = Math.max(guarded, requested);
+  const growth = cap === null ? uncapped : Math.min(uncapped, cap);
+  const reserve = Math.ceil(floor);
+  return { guarded, uncapped, growth, reserve, required: growth + reserve };
+}
+
+function budgetReading(b: ReturnType<typeof diskBudget>) {
+  const raised = b.uncapped > b.guarded ? ` → ${b.uncapped} GiB requested` : "";
+  const limited = b.growth < b.uncapped ? ` → ${b.growth} GiB capped` : "";
+  const decimal = (gib: number) => (gib * 2 ** 30 / 1e9).toFixed(1);
+  return `${b.guarded} GiB with margin${raised}${limited}. ${b.growth} GiB growth + ${b.reserve} GiB floor (${decimal(b.reserve)} GB) = ${b.required} GiB free (${decimal(b.required)} GB).`;
+}
+
+/** Keep the worked example useful before the figure mounts and without JavaScript. */
+export function budgetPanel(policy: GrowthPolicy & { jobGib: number; floorGb: number }) {
+  const { jobGib, floorGb, marginRatio, minMarginGib } = policy;
+  const example = diskBudget(policy, jobGib, floorGb, 0, null);
+  return `<details class="disk-budget" id="fig-disk-budget" data-fig="disk-budget" data-ratio="${marginRatio}" data-margin="${minMarginGib}">
+<summary>How much space does one build need?</summary>
+<p>For a script with no build history on an idle worker, RCH starts at ${jobGib} GiB. Add ${marginRatio * 100}% or ${minMarginGib} GiB, whichever is larger, then round up. A request can raise the minimum with <code>disk_headroom_gib</code>. The worker cap applies last.</p>
+<div class="budget-inputs">
+<label>Estimate (GiB)<input name="estimate" type="number" min="0" max="4294967295" step="any" required value="${jobGib}"></label>
+<label>Floor (GiB)<input name="floor" type="number" min="0" max="4294967295" step="any" required value="${floorGb}"></label>
+<label>Minimum (GiB)<input name="minimum" type="number" min="0" max="4294967295" required value="0"></label>
+<label>Worker cap (GiB)<input name="cap" type="number" min="1" max="4294967295" placeholder="No cap"></label>
+</div>
+<output aria-live="polite">${budgetReading(example)}</output>
+<p>The floor comes from <code>min_free_gb</code>. Set <code>max_build_growth_gib</code> in a worker’s <code>[[workers]]</code> entry only after measuring. Exceeding it can stop a build with <code>RCH-E330</code>.</p>
+<p>Preview a job with current reservations using <code>rch admit --job -- ./run.sh</code>.</p>
+</details>`;
+}
+
+export function mountBudget(root: HTMLElement) {
+  const policy = { marginRatio: Number(root.dataset.ratio), minMarginGib: Number(root.dataset.margin) };
+  const input = (name: string) => root.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+  const estimate = input("estimate"), floor = input("floor"), minimum = input("minimum"), cap = input("cap");
+  const output = root.querySelector("output")!;
+  const update = () => {
+    const invalid = [estimate, floor, minimum, cap].find((field) => !field.validity.valid);
+    if (invalid) {
+      output.value = `${invalid.labels?.[0]?.textContent} — ${invalid.validationMessage}`;
+      return;
+    }
+    output.value = budgetReading(diskBudget(policy, estimate.valueAsNumber, floor.valueAsNumber,
+      minimum.valueAsNumber, cap.value === "" ? null : cap.valueAsNumber));
+  };
+  root.oninput = update;
+  update();
+}
+
 /** CacheTracker::warmth_from_instant. */
 export function warmth(hours: number) {
   if (hours < 1) return 1;
@@ -143,7 +202,7 @@ export function row(s: Scored, picked: boolean, W: Weights) {
     w.halfOpen ? `half-open ×${W.halfOpen}` : "",
     w.preV3 ? `no AVX2 ×${1 - W.preV3}` : "",
   ].filter(Boolean);
-  return `<li class="worker${picked ? " picked" : ""}${s.excluded ? " out" : ""}" data-worker="${w.name}"><div class="who"><b>${w.name}${flags.map((f) => `<i class="flag">${f}</i>`).join("")}</b><span>${w.used} of ${u} slots busy · ${w.latencyMs} ms</span><span>built here ${ago(w.builtHoursAgo)} · ${w.freeGb} GB free</span></div><div class="meter" role="img" aria-label="${w.name}: score ${s.total.toFixed(2)}${s.excluded ? `, excluded: ${s.excluded}` : ""}${picked ? ", picked" : ""}"><span class="segs">${segs}${lost > 0.0005 ? `<i class="lost" style="width:${scale(lost)}"></i>` : ""}<i class="t-disk" style="width:${scale(s.disk)}"></i></span></div><div class="total"><b class="num">${s.total.toFixed(2)}</b>${picked ? '<span class="badge">picked</span>' : s.excluded ? `<span class="badge out">${s.excluded}</span>` : ""}</div></li>`;
+  return `<li class="worker${picked ? " picked" : ""}${s.excluded ? " out" : ""}" data-worker="${w.name}"><div class="who"><b>${w.name}${flags.map((f) => `<i class="flag">${f}</i>`).join("")}</b><span>${w.used} of ${u} slots busy · ${w.latencyMs} ms</span><span>built here ${ago(w.builtHoursAgo)} · ${w.freeGb} GiB free</span></div><div class="meter" role="img" aria-label="${w.name}: score ${s.total.toFixed(2)}${s.excluded ? `, excluded: ${s.excluded}` : ""}${picked ? ", picked" : ""}"><span class="segs">${segs}${lost > 0.0005 ? `<i class="lost" style="width:${scale(lost)}"></i>` : ""}<i class="t-disk" style="width:${scale(s.disk)}"></i></span></div><div class="total"><b class="num">${s.total.toFixed(2)}</b>${picked ? '<span class="badge">picked</span>' : s.excluded ? `<span class="badge out">${s.excluded}</span>` : ""}</div></li>`;
 }
 
 /* ---------- The figure ---------- */
