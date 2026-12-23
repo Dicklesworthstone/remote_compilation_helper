@@ -7442,6 +7442,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
             restart: RetryRestartWait::new(bound, queue),
         };
         let fault = retry_budget_test_fault("previous-worker", false);
+        let tried = [WorkerId::new("previous-worker")];
         let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
         let reporter = HookReporter::new(OutputVisibility::None);
         let client = try_retry_on_bigger_worker(
@@ -7455,7 +7456,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
             Some(&toolchain),
             RequiredRuntime::Rust,
             CommandPriority::Normal,
-            &[WorkerId::new("previous-worker")],
+            &tried,
             &[],
             false,
             &[],
