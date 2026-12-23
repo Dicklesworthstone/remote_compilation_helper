@@ -167,9 +167,7 @@ NoWorkersConfigured, R004 DaemonStatusUnavailable, R006 AllWorkersUnhealthy,
 R007 PartialWorkerCapacity, R009 WorkerCircuitOpen, R010 WorkerUnreachable,
 R101 WorkerDiskPressureCritical, R301 RepoConvergenceFailed, R401 HelperMissing,
 R504 ConfigLoadFailed; 2.0.0 adds R701 WorkerMirrorOwnershipDrift. Render one
-with `rch doctor --runbook RCH-R006` (no probes run). Note: the R002 runbook
-text still says `rch workers add <hostname>`, a command that does not exist —
-use `rch workers init` / `rch workers discover --add`.
+with `rch doctor --runbook RCH-R006` (no probes run).
 
 ## Exit Codes
 

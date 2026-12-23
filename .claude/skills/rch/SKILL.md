@@ -182,7 +182,7 @@ Hand-tuned priorities silently invert. A real example from this fleet: the two h
 ### The correct sequence
 
 ```bash
-rch workers benchmark --all --force     # measure
+rch workers benchmark --all             # measure
 rch workers list --speedscore           # confirm scores persisted and DIFFER
 rch workers compare <id> <id> <id>      # side-by-side
 rch speedscore <worker>                 # per-worker detail + components

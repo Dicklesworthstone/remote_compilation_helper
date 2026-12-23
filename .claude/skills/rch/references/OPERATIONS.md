@@ -132,7 +132,7 @@ rch workers setup --all
 ```bash
 rch workers list --speedscore
 rch workers capabilities --refresh
-rch workers benchmark --all --force
+rch workers benchmark --all
 rch workers compare <id> <id>
 rch status --fleet                     # desired vs live (bypassed / disabled / unreachable / missing)
 rch workers drain <worker> -y

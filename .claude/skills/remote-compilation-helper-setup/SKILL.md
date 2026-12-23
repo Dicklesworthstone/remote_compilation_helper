@@ -44,8 +44,8 @@ tags = ["rust"]    # Optional capability tags
 
 **Discover from SSH config**:
 ```bash
-rch workers discover --from-ssh-config --dry-run  # Preview
-rch workers discover --from-ssh-config            # Add to config
+rch workers discover        # Preview
+rch workers discover --add  # Choose hosts to add to workers.toml
 ```
 
 **Verify workers**:
@@ -61,7 +61,7 @@ rch workers capabilities             # Show detected toolchains/targets
 |---------|-----|
 | SSH fails | `eval $(ssh-agent) && ssh-add ~/.ssh/your_key` |
 | Daemon down / stale socket | `rch daemon restart` — never `rm` the socket by hand |
-| Hook missing | `rch hook install` (`--force` only after `rch hook status`) |
+| Hook missing | `rch hook status`, then `rch hook install` (`--dry-run` shows the change first) |
 | No workers | `rch status --fleet` + `rch admit "cargo build"` — find the real cause; **do not** edit `workers.toml` for transient illness |
 
 **Test the hook**:

@@ -68,32 +68,24 @@ tags = ["bun", "typescript"]
 ## SSH Config Discovery
 
 ```bash
-rch workers discover --from-ssh-config --dry-run   # Preview
-rch workers discover --from-ssh-config             # Add to config
-rch workers discover --from-ssh-config --filter "build*"  # Filter by pattern
+rch workers discover               # List hosts from the SSH config and shell aliases
+rch workers discover --probe       # Also test the SSH connection to each
+rch workers discover --add         # Choose hosts to append to workers.toml
+rch workers discover --add --yes   # Append every discovered host without asking
 ```
 
-**Required SSH config fields**: `Host`, `HostName`, `User`, `IdentityFile`
-
-**Optional RCH hints** (in SSH config comments):
-```
-Host build-server
-    HostName 192.168.1.100
-    User ubuntu
-    IdentityFile ~/.ssh/build_key
-    # rch-slots: 16
-    # rch-priority: 90
-    # rch-tags: rust,bun
-```
+**SSH config fields that are read**: `Host`, `HostName` (default: the `Host`
+alias), `User` (default: your login name), `IdentityFile` and `Port`. Comments
+are ignored. Set slots, priority and tags in `workers.toml`.
 
 ## Probing & Monitoring
 
 ```bash
 rch workers probe worker1 --verbose  # Test connectivity + detect toolchains
 rch workers probe --all              # Probe all workers
-rch workers status                   # Current state
-rch workers status --json            # For monitoring tools
-watch -n 5 'rch workers status'      # Continuous monitoring
+rch status --workers                 # Current state
+rch status --workers --json          # For monitoring tools
+watch -n 5 'rch status --workers'    # Continuous monitoring
 ```
 
 Probe output shows: SSH connectivity, detected toolchains (rustc, cargo, bun, gcc), disk space, load.

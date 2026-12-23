@@ -188,7 +188,7 @@ operators can jump straight to it from any terminal:
 rch config set dashboard.url https://<your-project>.vercel.app
 rch web                     # opens the configured dashboard URL in your browser
 rch web --url https://...   # open a one-off URL without modifying config
-rch web --print-only        # print the resolved URL (useful over SSH / scripts)
+rch web --no-open           # print the resolved URL (useful over SSH / scripts)
 ```
 
 For clean-checkout verification without a live snapshot or production secrets,
