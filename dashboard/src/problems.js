@@ -324,14 +324,14 @@ export const PROBLEM_KINDS = {
   "worker.offline": {
     severity: "critical",
     meaning:
-      "Worker unreachable, circuit breaker open, or not seen for over an hour. Its slots are gone from every dev machine.",
-    fix: "`rch workers probe <id>` from a dev machine; the action column carries rch's own advice when it has one.",
+      "A dispatcher reports the worker unreachable or its circuit open, or no dispatcher has seen it for over an hour. Other dispatchers may still have slots.",
+    fix: "Compare slots by dev machine and run `rch workers probe <id>` from the affected machine.",
   },
   "worker.critical": {
     severity: "critical",
     meaning:
-      "Critical pressure (disk ≥95% or the daemon's pressure policy fired). Admission is refused; every dev machine derates it to 0 slots.",
-    fix: "Check the pressure reason in `rch status --workers`. For disk space, check the reported trigger mount with `df -h` on the worker.",
+      "A dispatcher reported critical pressure, or disk usage reached 95% without a pressure verdict. Dispatchers decide admission independently.",
+    fix: "Compare slots by dev machine and check `rch status --workers` on the affected machine. For disk pressure, check the trigger mount with `df -h` on the worker.",
   },
   "worker.warn": {
     severity: "warn",

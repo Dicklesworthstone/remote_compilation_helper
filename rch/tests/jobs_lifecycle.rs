@@ -70,6 +70,10 @@ impl Fixture {
     }
 
     fn jobs_command(&self) -> Command {
+        self.jobs_command_with_format("--json")
+    }
+
+    fn jobs_command_with_format(&self, format: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
         command
             .env_clear()
@@ -80,7 +84,7 @@ impl Fixture {
             .env("RCH_LOG_LEVEL", "error")
             .env("NO_COLOR", "1")
             .current_dir(self.root.path())
-            .args(["--json", "jobs"])
+            .args([format, "jobs"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -780,16 +784,20 @@ fn prune_reports_errors_once_and_preserves_unknown_or_unsafe_evidence() {
     std::os::unix::fs::symlink(&outside, &alias).unwrap();
 
     let output = fixture.prune(&["--older-than", "1h", "--apply"]);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     // from_slice rejects trailing content, including a second error envelope.
     let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let result = envelope.get("data").unwrap_or(&envelope);
+    assert_eq!(envelope["success"], false);
+    assert_eq!(envelope["error"]["code"], "RCH-E336");
+    let result = &envelope["data"];
     assert_eq!(result["complete"], false);
-    assert!(result["report"]["errors"].as_array().unwrap().len() >= 2);
+    let error_count = result["report"]["errors"].as_array().unwrap().len();
+    assert!(error_count >= 2);
     assert_eq!(
-        result["report"]["retained_by_reason"]["error"],
-        result["report"]["errors"].as_array().unwrap().len()
+        envelope["error"]["context"]["error_count"],
+        error_count.to_string()
     );
+    assert_eq!(result["report"]["retained_by_reason"]["error"], error_count);
     assert_eq!(
         result["report"]["reclaimed"],
         json!([fixture.lease.identity.local_wrapper_id])
@@ -1288,7 +1296,7 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
                 let data = if format == "--json" {
                     if action == "show" {
                         let mut report: Value = serde_json::from_slice(&output.stdout).unwrap();
-                        let validator = jobs_show_validator(&fixture);
+                        let validator = jobs_validator(&fixture, Some("show"));
                         validator.validate(&report).unwrap();
                         report["data"]["job_result"]["delivery"] = json!("unknown-state");
                         assert!(!validator.is_valid(&report));
@@ -1309,11 +1317,12 @@ fn terminal_job_readers_distinguish_payload_102_from_a_lost_delivery() {
     }
 }
 
-fn jobs_show_validator(fixture: &Fixture) -> jsonschema::Validator {
+fn jobs_validator(fixture: &Fixture, action: Option<&str>) -> jsonschema::Validator {
     let schema = Command::new(env!("CARGO_BIN_EXE_rch"))
         .env_clear()
         .env("HOME", fixture.root.path())
-        .args(["--schema", "jobs", "show"])
+        .args(["--schema", "jobs"])
+        .args(action)
         .output()
         .unwrap();
     assert!(schema.status.success(), "{schema:?}");
@@ -1422,7 +1431,7 @@ fn verify_result_only_succeeds_for_the_exact_published_file_across_formats() {
     use std::os::unix::fs::symlink;
     let fixture = published_report_fixture();
     let wrapper = &fixture.lease.identity.local_wrapper_id;
-    let validator = jobs_show_validator(&fixture);
+    let validator = jobs_validator(&fixture, Some("show"));
     let help = Command::new(env!("CARGO_BIN_EXE_rch"))
         .env_clear()
         .env("HOME", fixture.root.path())
@@ -1551,7 +1560,7 @@ fn missing_job_history_is_an_observation_on_the_original_dispatcher_only() {
     let before = fs::read(&fixture.lease_path).unwrap();
     let daemon = observing_peer(&fixture.socket, json!({"status":"not_found"}));
     let absent = JobIdentity::new_local().local_wrapper_id;
-    let validator = jobs_show_validator(&fixture);
+    let validator = jobs_validator(&fixture, Some("show"));
     for action in ["show", "attach", "recover", "cancel", "forget"] {
         let output = fixture
             .jobs_command()
@@ -1836,6 +1845,87 @@ fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease
 }
 
 #[test]
+fn history_reports_agree_with_exit_status_in_both_machine_formats() {
+    let fixture = Fixture::new(false);
+    let empty = fixture.root.path().join("no-state");
+    let partial = fixture.root.path().join("partial");
+    let journals = partial.join("job-leases");
+    fs::create_dir_all(&journals).unwrap();
+    let malformed = journals.join("rchw-broken.json");
+    fs::write(&malformed, b"{").unwrap();
+    let invalid = fixture.root.path().join("invalid");
+    fs::create_dir(&invalid).unwrap();
+    fs::write(invalid.join("job-leases"), b"not a directory").unwrap();
+
+    for action in [None, Some("pending"), Some("prune")] {
+        let validator = jobs_validator(&fixture, action);
+        // Failure to open the directory supplies no census, even partial.
+        let failed = fixture
+            .jobs_command()
+            .args(action)
+            .env("RCH_STATE_HOME", &invalid)
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(1));
+        let envelope: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        validator.validate(&envelope).unwrap();
+        assert_eq!(envelope["success"], false);
+        assert_eq!(envelope["error"]["code"], "RCH-E333");
+        assert_eq!(envelope["error"]["context"]["reason"], "unsafe_directory");
+        assert!(envelope.get("data").is_none());
+
+        let errors = if action == Some("prune") {
+            "/data/report/errors"
+        } else {
+            "/data/journal_errors"
+        };
+        for format in ["--json", "--format=toon"] {
+            for (root, complete) in [(&empty, true), (&partial, false)] {
+                let output = fixture
+                    .jobs_command_with_format(format)
+                    .args(action)
+                    .env("RCH_STATE_HOME", root)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(i32::from(!complete)),
+                    "{output:?}"
+                );
+                let text = std::str::from_utf8(&output.stdout).unwrap();
+                let mut envelope: Value = if format == "--format=toon" {
+                    serde_json::from_str(&toon_rust::toon_to_json(text).unwrap()).unwrap()
+                } else {
+                    serde_json::from_str(text).unwrap()
+                };
+                rch_common::testing::normalize_toon_integral_floats(&mut envelope);
+                validator.validate(&envelope).unwrap();
+                assert_eq!(envelope["success"], complete);
+                assert_eq!(envelope["data"]["complete"], complete);
+                let entries = envelope.pointer(errors).unwrap().as_array().unwrap();
+                if complete {
+                    assert!(entries.is_empty());
+                    assert!(envelope["error"].is_null());
+                } else {
+                    assert_eq!(entries.len(), 1);
+                    assert_eq!(entries[0]["path"], json!(malformed));
+                    assert_eq!(envelope["error"]["code"], "RCH-E336");
+                    assert_eq!(envelope["error"]["context"]["error_count"], "1");
+                    assert!(String::from_utf8_lossy(&output.stderr).contains("RCH-E336"));
+                    // The former success envelope must fail validation.
+                    envelope["success"] = json!(true);
+                    envelope.as_object_mut().unwrap().remove("error");
+                    assert!(!validator.is_valid(&envelope));
+                }
+            }
+        }
+    }
+    assert!(!empty.exists());
+    assert_eq!(fs::read(malformed).unwrap(), b"{");
+    assert_eq!(fs::read_dir(journals).unwrap().count(), 1);
+}
+
+#[test]
 fn jobs_pending_and_numeric_forget_preserve_incomplete_census_evidence() {
     for case in ["schema", "identity", "retained", "corrupt"] {
         let fixture = Fixture::new(true);
@@ -1865,6 +1955,8 @@ fn jobs_pending_and_numeric_forget_preserve_incomplete_census_evidence() {
             let output = fixture.jobs_command().args(action).output().unwrap();
             assert_eq!(output.status.code(), Some(1), "{case}");
             let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(envelope["success"], false);
+            assert_eq!(envelope["error"]["code"], "RCH-E336");
             let report = &envelope["data"];
             assert_eq!(report["complete"], false);
             assert_eq!(report["journal_errors"].as_array().unwrap().len(), 1);

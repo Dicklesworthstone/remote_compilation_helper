@@ -215,6 +215,8 @@ pub enum ErrorCode {
     BuildJobHistoryInvalid,
     /// An explicit local result check could not confirm a matching publication.
     BuildJobResultUnverified,
+    /// A listing or prune returned partial results with per-entry errors.
+    BuildJobHistoryIncomplete,
 
     // -- Process Triage (E310-E319) --
     /// Process triage adapter binary unavailable or not installed
@@ -396,6 +398,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable => 333,
             Self::BuildJobHistoryInvalid => 334,
             Self::BuildJobResultUnverified => 335,
+            Self::BuildJobHistoryIncomplete => 336,
 
             // Process Triage (310-319)
             Self::ProcessTriageAdapterUnavailable => 310,
@@ -582,6 +585,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable => "Cannot safely read local job history",
             Self::BuildJobHistoryInvalid => "Local job history failed validation",
             Self::BuildJobResultUnverified => "Job result could not be verified",
+            Self::BuildJobHistoryIncomplete => "Local job history report is incomplete",
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => {
@@ -1014,6 +1018,10 @@ impl ErrorCode {
                 "Check the historical publication and current file observation separately",
                 "Keep the original receipt. A failed check does not authorize replay",
             ],
+            Self::BuildJobHistoryIncomplete => &[
+                "Inspect the reported entries on the original dispatcher and preserve the journals and locks",
+                "Do not infer that the daemon is idle or a job can be replayed from partial history",
+            ],
 
             // Process Triage
             Self::ProcessTriageAdapterUnavailable => &[
@@ -1361,6 +1369,7 @@ impl ErrorCode {
             Self::BuildJobHistoryUnreadable,
             Self::BuildJobHistoryInvalid,
             Self::BuildJobResultUnverified,
+            Self::BuildJobHistoryIncomplete,
             // Process Triage
             Self::ProcessTriageAdapterUnavailable,
             Self::ProcessTriageDetectorUncertain,
@@ -1783,6 +1792,7 @@ mod tests {
             (ErrorCode::BuildJobHistoryUnreadable, "RCH-E333"),
             (ErrorCode::BuildJobHistoryInvalid, "RCH-E334"),
             (ErrorCode::BuildJobResultUnverified, "RCH-E335"),
+            (ErrorCode::BuildJobHistoryIncomplete, "RCH-E336"),
         ] {
             assert_eq!(error.code_string(), code);
             assert_eq!(error.category(), ErrorCategory::Build);
