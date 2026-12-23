@@ -19,7 +19,7 @@ import {
   computeTotals, dispatcherFromProbe, historyPoint, mergeWorkers, projectDispatchers, sectionsFromApi,
 } from "../tools/snapshot.mjs";
 import { reportScaling } from "../tools/scaling.mjs";
-import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS } from "../src/problems.js";
+import { buildProblems, compilerSurvey, compilerTotals, historyDiskFree, PROBLEM_KINDS, recentWorkerBuilds } from "../src/problems.js";
 import { PROBLEMS_RENDER_CAP, verifyProblemCountConsistency } from "./prod-check.mjs";
 import {
   buildLlmView,
@@ -1024,6 +1024,38 @@ chk(
       rows.map((row) => row.project).join(",") === "p8,p6,p5,p4,p3" &&
       isDeepStrictEqual(rows[0].timing_ms, expected) &&
       !("timing_ms" in rows[1]) && isDeepStrictEqual(rows[2].timing_ms, { exec: 0 }));
+  }
+}
+
+// Worker IDs on their own do not prove execution location. Build IDs are
+// scoped to a dispatcher, including when two machines issue the same ID.
+{
+  const id = "18446744073709551615";
+  const dispatchers = ["dev-a", "dev-b"].map((from, i) => d({
+    id: from,
+    builds: [
+      bt({ location: "Local" }), bt({ location: null }), bt({ worker_id: "elsewhere" }),
+      [...bt({ project: from, location: "remote", exit_code: 101 }),
+        [1, null, null, i * 26300], [1, id, { reason_code: "timeout" }]],
+      ...Array.from({ length: 5 }, (_, j) => bt({ project: `${from}-${j}` })),
+    ],
+  }));
+  const input = { ...snap, dispatchers, workers: [w({ id: "w1" })] };
+  const result = buildLlmView(input, { view: "diagnose", target: "worker:w1", now: SNAP_MS });
+  for (const [i, source] of dispatchers.entries()) {
+    const history = derive.classifyDispatcher(source).recent_builds;
+    const rows = recentWorkerBuilds(history, "w1");
+    chk(`worker drawer selects only remote jobs from ${source.id} without changing dev history`,
+      history.length === 9 && isDeepStrictEqual(rows, history.slice(3, 8)) &&
+      recentWorkerBuilds(history, "missing").length === 0);
+    for (const [format, view] of [["JSON", result], ["TOON", decodeToon(encodeView(result))]]) {
+      const here = view.recent_builds_here.filter((row) => row.from === source.id);
+      chk(`${format} keeps the five rows and timings attributed to ${source.id}`,
+        isDeepStrictEqual(here.map((b) => b.project), rows.map((b) => b.project)) &&
+        here[0].id === id && here[0].timing_ms?.pre_sync === i * 26300 &&
+        here[0].exit === 101 && here[0].cancellation?.reason_code === "timeout" &&
+        !("timing_ms" in here[1]));
+    }
   }
 }
 

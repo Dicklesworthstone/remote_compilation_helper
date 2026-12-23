@@ -20,7 +20,7 @@ import { encode as toonEncode } from "@toon-format/toon";
 import {
   activeCounts, buildCompletionFields, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
   growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
-  pressureReason, PROBLEM_KINDS, queueBlockers, recordLocation, retainedCoverage, workerTags,
+  pressureReason, PROBLEM_KINDS, queueBlockers, recentWorkerBuilds, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
@@ -927,9 +927,7 @@ export function buildLlmView(snap, opts = {}) {
       ).slice(0, 40);
       out.builds_running_here_omitted = out.builds_running_here_total - out.builds_running_here.length;
       out.recent_builds_here = devs.flatMap((d) =>
-        expandBuilds(d.builds, snap.strings)
-          .filter((b) => b.worker_id === w.id)
-          .slice(0, 5)
+        recentWorkerBuilds(expandBuilds(d.builds, snap.strings), w.id)
           .map((b) => ({
             from: d.id,
             ...recentBuildFields(b),

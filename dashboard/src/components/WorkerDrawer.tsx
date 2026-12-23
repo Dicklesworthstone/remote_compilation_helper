@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { fmtAge, fmtGiB } from "../derive";
 import { mountLabel } from "../problems";
-import type { WorkerView } from "../types";
+import type { DispatcherView, WorkerView } from "../types";
+import { RecentBuilds } from "./DevMachineDrawer";
 import { useDialog } from "./useDialog";
 
 interface Props {
   w: WorkerView | null;
+  devs: DispatcherView[];
+  snapshotMs: number;
   onClose: () => void;
   /** Cross-link: open the named dev machine's drawer. */
   onOpenDev: (id: string) => void;
@@ -20,7 +23,7 @@ function Row({ k, v }: { k: string; v: React.ReactNode }) {
   );
 }
 
-export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
+export function WorkerDrawer({ w, devs, snapshotMs, onClose, onOpenDev }: Props) {
   const { ref, onCancel, onClick, onKeyDown } = useDialog(w != null, onClose);
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -211,6 +214,8 @@ export function WorkerDrawer({ w, onClose, onOpenDev }: Props) {
           <Row k="zig" v={c.zig_version ?? "—"} />
         </dl>
       </div>
+
+      <RecentBuilds workerId={w.id} devs={devs} snapshotMs={snapshotMs} onOpen={onOpenDev} />
     </dialog>
   );
 }

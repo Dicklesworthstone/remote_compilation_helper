@@ -451,11 +451,15 @@ workers[]{id,health,used,total,cores,load,disk_free_gb,disk_source,tmp_disk_free
 # box (dev machine) or what every dev machine says about it (worker)
 ```
 
-To investigate a slow build, open **Recent builds** on its dev machine and
-expand **Phase timings**. A long **Before upload** points to setup and
-preflight. **Before execution** covers verification and launch preparation.
+To investigate a slow build, open **Recent builds** on its worker or dev
+machine and expand **Phase timings**. In the worker drawer, select a dev
+machine name to see that dispatcher's history. A long **Before upload** points
+to setup and preflight. **Before execution** covers verification and launch
+preparation.
 The `full` and `diagnose` views expose the same measurements in `timing_ms`.
-Worker diagnosis shows the newest five matching builds per dispatcher.
+The worker drawer and worker diagnosis show up to five remote builds per
+dispatcher, newest first within each dispatcher's retained sample. Local
+builds and builds with unknown locations stay in the dev machine's history.
 Missing measurements stay absent, and a measured zero stays zero. The
 dispatcher records pipeline total and build duration separately.
 

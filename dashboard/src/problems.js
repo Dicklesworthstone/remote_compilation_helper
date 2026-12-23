@@ -536,6 +536,14 @@ export function recordLocation(value) {
   return location === "remote" || location === "local" ? location : "unknown";
 }
 
+// One dispatcher's retained history, newest first. Other workers and rows
+// without a confirmed remote location must not consume this worker's slots.
+export function recentWorkerBuilds(builds, workerId) {
+  return builds
+    .filter((b) => b.worker_id === workerId && recordLocation(b.location) === "remote")
+    .slice(0, 5);
+}
+
 // Sum only the retained counters. Each dispatcher can have a different
 // oldest completion, so this sum has no common elapsed-time denominator.
 export function retainedCoverage(devs) {

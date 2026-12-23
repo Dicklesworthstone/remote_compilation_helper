@@ -580,6 +580,8 @@ export default function App() {
 
       <WorkerDrawer
         w={workers.find((w) => w.id === openWorker) ?? null}
+        devs={devs}
+        snapshotMs={snapshotMs}
         onClose={() => setOpenWorker(null)}
         onOpenDev={openDevFrom}
       />

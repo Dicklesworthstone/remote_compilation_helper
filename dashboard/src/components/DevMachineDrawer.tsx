@@ -1,6 +1,6 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recordLocation } from "../problems";
+import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recentWorkerBuilds, recordLocation } from "../problems";
 import type { ActiveBuild, BuildCancellation, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -183,26 +183,6 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
       return { ...h, key: n === 1 ? base : `${base}|${n}` };
     });
   }, [d?.remediation_hints]);
-
-  const buildRows = useMemo(() => {
-    const seen = new Map<string, number>();
-    return (d?.recent_builds ?? []).map((b) => {
-      const base = b.id ?? `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
-      const n = (seen.get(base) ?? 0) + 1;
-      seen.set(base, n);
-      const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
-      return {
-        ...b,
-        key: `${d?.id}|${base}|${n}`,
-        location: recordLocation(b.location),
-        knownWorker: b.worker_id != null && fleetWorkerIds.has(b.worker_id),
-        // Judged against snapshot time so an old drawer never claims "0s ago".
-        ago: Number.isFinite(completedMs) ? fmtAge((snapshotMs - completedMs) / 1000) : null,
-        failed: b.exit_code != null && b.exit_code !== 0,
-        exit: b.exit_code,
-      };
-    });
-  }, [d?.recent_builds, fleetWorkerIds, snapshotMs]);
 
   // This dispatcher's OWN derated view of the pool — the thing no other
   // surface shows. rchd derates each worker from live telemetry independently
@@ -673,52 +653,94 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
         </div>
       )}
 
-      <div className="kv-group">
-        <h4>Recent builds ({buildRows.length})</h4>
-        {buildRows.length === 0 ? (
-          <div className="empty" style={{ padding: 16 }}>
-            no builds recorded
-          </div>
-        ) : (
-          <div className="builds recent">
-            {buildRows.map((b) => (
-              <div key={b.key} className="build-row">
-                <span className={`pill ${b.location === "remote" ? "healthy" : b.location === "local" ? "warn" : "idle"}`}>
-                  {b.location}
-                </span>
-                <span className="build-proj" title={b.command ?? undefined}>
-                  {b.project ?? "—"}
-                </span>
-                {b.knownWorker ? (
-                  <button
-                    className="link build-worker"
-                    onClick={() => onOpenWorker(b.worker_id as string)}
-                    title={`Open worker ${b.worker_id}`}
-                  >
-                    {b.worker_id}
-                  </button>
-                ) : (
-                  <span className="metric-value build-worker">{b.worker_id ?? (b.location === "remote" ? "?" : "—")}</span>
-                )}
-                <span className="metric-value build-age" title="when the build finished (snapshot time)">
-                  {b.ago ?? "—"}
-                </span>
-                <span className="metric-value" title={b.duration_ms == null ? undefined : `${b.duration_ms} ms`}>
-                  {fmtDuration(b.duration_ms)}
-                  {b.failed && <span className="fail-mark"> · exit {b.exit}</span>}
-                </span>
-                {(b.id || b.cancellation) && (
-                  <div className="build-completion">
-                    {b.id && <code title={`Build ID on ${d.id}`}>#{b.id}</code>}
-                    {b.cancellation && <CancellationDetail record={b.cancellation} />}
-                  </div>
-                )}
-                {b.timing_ms && <PhaseTimings timing={b.timing_ms} />}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      <RecentBuilds dev={d} fleetWorkerIds={fleetWorkerIds} snapshotMs={snapshotMs} onOpen={onOpenWorker} />
     </dialog>
   );
 }
+
+type RecentBuildProps = {
+  snapshotMs: number;
+  onOpen: (id: string) => void;
+} & (
+  | { dev: DispatcherView; fleetWorkerIds: ReadonlySet<string> }
+  | { workerId: string; devs: DispatcherView[] }
+);
+
+export const RecentBuilds = memo(function RecentBuilds(props: RecentBuildProps) {
+  const byWorker = "workerId" in props;
+  const devs = byWorker ? props.devs : [props.dev];
+  const rows = devs.flatMap((d) => {
+    const builds = byWorker ? recentWorkerBuilds(d.recent_builds, props.workerId) : d.recent_builds;
+    const seen = new Map<string, number>();
+    return builds.map((b) => {
+      // Build IDs are local to the dispatcher. Older rows may have no ID.
+      const base = JSON.stringify([d.id, b.id ?? [b.completed_at, b.project, b.worker_id, b.duration_ms, b.exit_code]]);
+      const n = (seen.get(base) ?? 0) + 1;
+      seen.set(base, n);
+      const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
+      const location = recordLocation(b.location);
+      const peer = byWorker ? d.id : b.worker_id;
+      return {
+        ...b,
+        key: `${base}|${n}`,
+        from: d.id,
+        peer,
+        openPeer: peer != null && location === "remote" && (byWorker || props.fleetWorkerIds.has(peer))
+          ? () => props.onOpen(peer) : null,
+        location,
+        ago: fmtAge((props.snapshotMs - completedMs) / 1000),
+      };
+    });
+  });
+  return (
+    <div className="kv-group">
+      <h4>Recent builds ({rows.length})</h4>
+      {byWorker && rows.length > 0 && (
+        <p className="note">Up to five remote builds per dev machine, newest first on each.</p>
+      )}
+      {rows.length === 0 ? (
+        <div className="empty" style={{ padding: 16 }}>
+          {byWorker ? "No matching builds in recent history" : "no builds recorded"}
+        </div>
+      ) : (
+        <div className="builds recent">
+          {rows.map((b) => (
+            <div key={b.key} className="build-row">
+              <span className={`pill ${b.location === "remote" ? "healthy" : b.location === "local" ? "warn" : "idle"}`}>
+                {b.location}
+              </span>
+              <span className="build-proj" title={b.command ?? undefined}>
+                {b.project ?? "—"}
+              </span>
+              {b.openPeer ? (
+                <button
+                  className="link build-worker"
+                  onClick={b.openPeer}
+                  title={`Open ${byWorker ? "dev machine" : "worker"} ${b.peer}`}
+                >
+                  {b.peer}
+                </button>
+              ) : (
+                <span className="metric-value build-worker">{b.peer ?? (b.location === "remote" ? "?" : "—")}</span>
+              )}
+              <span className="metric-value build-age" title="when the build finished (snapshot time)">
+                {b.ago}
+              </span>
+              <span className="metric-value" title={b.duration_ms == null ? undefined : `${b.duration_ms} ms`}>
+                {fmtDuration(b.duration_ms)}
+                {b.exit_code != null && b.exit_code !== 0 && <span className="fail-mark"> · exit {b.exit_code}</span>}
+              </span>
+              {(b.id || b.cancellation) && (
+                <div className="build-completion">
+                  {b.id && <code title={`Build ID on ${b.from}`}>#{b.id}</code>}
+                  {b.cancellation && <CancellationDetail record={b.cancellation} />}
+                </div>
+              )}
+              {b.timing_ms && <PhaseTimings timing={b.timing_ms} />}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});

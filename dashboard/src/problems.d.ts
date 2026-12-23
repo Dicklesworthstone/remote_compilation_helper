@@ -26,6 +26,7 @@ export function diskUsagePct(sample: Pick<WorkerPressure, "disk_free_gb" | "disk
 export function historyDiskFree(point: HistoryPoint, snap: Snapshot): number | null;
 export function pressureReason(pressure: WorkerPressure, diskUsedPct: number | null, fallback: string): string;
 export function recordLocation(value: unknown): "remote" | "local" | "unknown";
+export function recentWorkerBuilds(builds: readonly RecentBuild[], workerId: string): RecentBuild[];
 export function buildWindow(d: Dispatcher): BuildWindow;
 export function retainedCoverage(devs: readonly Dispatcher[]): {
   reporting: number;
