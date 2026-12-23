@@ -30,8 +30,9 @@ pub struct WorkerProbeTimes {
     pub last_success_unix_ms: Option<i64>,
 }
 
-/// One observation of the daemon's capacity for new work. Project requirements,
-/// local hook policy and reservations are outside the scope of this probe.
+/// One observation of the daemon's capacity for new work. A worker counts if
+/// it has a free slot and disk for the smallest build there is. What a project
+/// needs beyond that, and local hook policy, are outside the scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PoolReadiness {
@@ -48,6 +49,9 @@ pub struct PoolReadiness {
 }
 
 impl PoolReadiness {
+    /// The `reason` when free slots exist, but none with room for a build.
+    pub const DISK_RESERVED: &str = "disk_reserved";
+
     /// Project the gate onto sampled worker capacity without publishing the
     /// maintenance owner's identity, token or internal ownership errors.
     #[must_use]
@@ -89,23 +93,37 @@ impl PoolReadiness {
         }
     }
 
+    /// Say that running builds' disk reservations are what keeps an empty pool
+    /// empty. A pool with room, or one that admits nothing, stays as it is.
+    /// Clients from before this reason report the pool as unknown.
+    #[must_use]
+    pub fn with_disk_reserved(mut self) -> Self {
+        if self.reason.as_deref() == Some("no_workers_available") {
+            self.reason = Some(Self::DISK_RESERVED.into());
+        }
+        self
+    }
+
     /// Reject a stale, future-dated or internally inconsistent status sample.
     /// Recompute from the accompanying gate so even a recent green observation
     /// cannot override a newer hold.
     #[must_use]
     pub fn is_current(&self, admission: &RestartAdmissionResponse, now_ms: u64) -> bool {
+        let mut expected = Self::observe(
+            admission,
+            self.available_workers,
+            self.total_available_slots,
+            self.observed_unix_ms,
+        );
+        if self.reason.as_deref() == Some(Self::DISK_RESERVED) {
+            expected = expected.with_disk_reserved();
+        }
         self.observed_unix_ms != 0
             && self.observed_unix_ms.abs_diff(now_ms) <= 30_000
             && !self.daemon_incarnation.is_empty()
             && self.available_workers <= self.total_available_slots as usize
             && self.reason.as_deref() != Some("admission_unknown")
-            && *self
-                == Self::observe(
-                    admission,
-                    self.available_workers,
-                    self.total_available_slots,
-                    self.observed_unix_ms,
-                )
+            && *self == expected
     }
 }
 
@@ -136,8 +154,11 @@ pub enum DecisiveBlocker {
     ProofRefused,
     /// No workers are configured/desired in the fleet.
     NoDesiredFleet,
-    /// Workers are desired but none are live and healthy.
+    /// None of the workers this command may use is live and healthy.
     NoHealthyWorkers,
+    /// Healthy workers could run this command, but other builds hold their
+    /// slots, their disk or this project's place on them. Waiting helps.
+    WorkersBusy,
     /// Healthy workers exist but none can run THIS command (capability gap).
     NoCommandCapability,
     /// Admissibility blocked by critical resource pressure.
@@ -156,6 +177,7 @@ impl DecisiveBlocker {
             DecisiveBlocker::ProofRefused => "proof_refused",
             DecisiveBlocker::NoDesiredFleet => "no_desired_fleet",
             DecisiveBlocker::NoHealthyWorkers => "no_healthy_workers",
+            DecisiveBlocker::WorkersBusy => "workers_busy",
             DecisiveBlocker::NoCommandCapability => "no_command_capability",
             DecisiveBlocker::PressureBlocked => "pressure_blocked",
             DecisiveBlocker::ArtifactMissed => "artifact_missed",
@@ -236,10 +258,16 @@ pub fn assess_readiness(inputs: &ReadinessInputs) -> ReadinessReport {
     } else if s.live_healthy_workers == 0 {
         DecisiveBlocker::NoHealthyWorkers
     } else if s.command_admissible_workers == 0 {
-        if inputs.dominant_rejection == Some(AdmissionRejectionCategory::CriticalPressure) {
-            DecisiveBlocker::PressureBlocked
-        } else {
-            DecisiveBlocker::NoCommandCapability
+        use AdmissionRejectionCategory as Category;
+        match inputs.dominant_rejection {
+            Some(Category::CriticalPressure) => DecisiveBlocker::PressureBlocked,
+            Some(Category::InsufficientSlots | Category::ActiveProjectExclusion) => {
+                DecisiveBlocker::WorkersBusy
+            }
+            Some(Category::CircuitOpen | Category::TelemetryStale) => {
+                DecisiveBlocker::NoHealthyWorkers
+            }
+            _ => DecisiveBlocker::NoCommandCapability,
         }
     } else if inputs
         .recent_incidents
@@ -257,12 +285,20 @@ pub fn assess_readiness(inputs: &ReadinessInputs) -> ReadinessReport {
         DecisiveBlocker::DaemonDown => "daemon socket unreachable".to_string(),
         DecisiveBlocker::ProofRefused => "proof mode refused before execution".to_string(),
         DecisiveBlocker::NoDesiredFleet => "no workers configured in the fleet".to_string(),
+        DecisiveBlocker::NoHealthyWorkers if s.live_healthy_workers > 0 => format!(
+            "{} healthy worker(s), but the workers this command may use are not",
+            s.live_healthy_workers
+        ),
         DecisiveBlocker::NoHealthyWorkers => {
             format!(
                 "{} desired worker(s) but none live/healthy",
                 s.desired_fleet_workers
             )
         }
+        DecisiveBlocker::WorkersBusy => format!(
+            "{} healthy worker(s), but other builds hold every one this command may use",
+            s.live_healthy_workers
+        ),
         DecisiveBlocker::NoCommandCapability => format!(
             "{} healthy worker(s) but none admissible for this command",
             s.live_healthy_workers
@@ -310,6 +346,26 @@ mod tests {
                 (0, 0)
             );
         }
+        // Reserved disk can explain an empty pool, never contradict a full one
+        // or hide a hold.
+        let reserved = PoolReadiness::observe(&gate, 0, 0, 90_000).with_disk_reserved();
+        assert_eq!(reserved.reason.as_deref(), Some("disk_reserved"));
+        assert!(!reserved.workers_available);
+        assert!(reserved.is_current(&gate, 90_000));
+        assert_eq!(ready.clone().with_disk_reserved(), ready);
+        let mut contradicts = ready.clone();
+        contradicts.reason = Some("disk_reserved".into());
+        assert!(!contradicts.is_current(&gate, 90_000));
+        let mut held = gate.clone();
+        held.maintenance_closed = true;
+        assert!(!reserved.is_current(&held, 90_000));
+        assert_eq!(
+            PoolReadiness::observe(&held, 0, 0, 90_000)
+                .with_disk_reserved()
+                .reason
+                .as_deref(),
+            Some("restart_admission_barrier_active")
+        );
         let mut invalid = ready.clone();
         invalid.schema_version += 1;
         assert!(!invalid.is_current(&gate, 90_000));
@@ -467,6 +523,44 @@ mod tests {
             assess_readiness(&inputs(split(true, 3, 3, 0))).blocker,
             DecisiveBlocker::NoCommandCapability
         );
+    }
+
+    /// A busy or unreachable worker is not one that lacks a capability: an
+    /// agent waits for the first two and gives up on the third.
+    #[test]
+    fn the_dominant_rejection_decides_why_healthy_workers_refuse() {
+        let table = [
+            ("critical_pressure", DecisiveBlocker::PressureBlocked),
+            ("insufficient_slots", DecisiveBlocker::WorkersBusy),
+            ("active_project_exclusion", DecisiveBlocker::WorkersBusy),
+            ("circuit_open", DecisiveBlocker::NoHealthyWorkers),
+            ("telemetry_stale", DecisiveBlocker::NoHealthyWorkers),
+            ("hard_preflight", DecisiveBlocker::NoCommandCapability),
+            ("missing_runtime", DecisiveBlocker::NoCommandCapability),
+            ("missing_toolchain", DecisiveBlocker::NoCommandCapability),
+            ("missing_rust_target", DecisiveBlocker::NoCommandCapability),
+            ("os_arch_mismatch", DecisiveBlocker::NoCommandCapability),
+            (
+                "classifier_local_drift",
+                DecisiveBlocker::NoCommandCapability,
+            ),
+            ("project_excluded", DecisiveBlocker::NoCommandCapability),
+        ];
+        assert_eq!(table.len(), AdmissionRejectionCategory::ALL.len());
+        for (name, expected) in table {
+            let category: AdmissionRejectionCategory =
+                serde_json::from_value(serde_json::json!(name)).unwrap();
+            let mut i = inputs(split(true, 3, 2, 0));
+            i.dominant_rejection = Some(category);
+            let report = assess_readiness(&i);
+            assert_eq!(report.blocker, expected, "{category:?}");
+            assert!(!report.remote_ready && report.invariant_holds());
+            // The text must not deny the healthy workers the split counts.
+            assert!(!report.detail.contains("none live"), "{}", report.detail);
+            // An admissible worker makes the refusals of the others moot.
+            i.split.command_admissible_workers = 1;
+            assert_eq!(assess_readiness(&i).blocker, DecisiveBlocker::None);
+        }
     }
 
     #[test]

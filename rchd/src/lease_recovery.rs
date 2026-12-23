@@ -73,6 +73,11 @@ const BACKOFF_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// lost its record of them); without an end to the steady phase each of those
 /// would be retried 144 times a day for good.
 const SOURCE_OWNER_STEADY_RETRIES: u32 = 6;
+/// A finished job that holds nothing and that the worker still does not
+/// confirm after this time is only tried again once per such period. Workers
+/// have lost the record of some of them, and those can never be confirmed:
+/// they made 93% of one dispatcher's recovery warnings (bd-vvlq8).
+const FINISHED_LONG_AGO: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Snapshot one policy and deadline before admission. Every later phase,
 /// including the child CLI, consumes this window instead of renewing it.
@@ -808,6 +813,9 @@ struct RecoveryCandidate {
     /// project's other builds there. Like `holds_slots`, this only sets how
     /// soon a failed recovery is retried.
     owns_source: bool,
+    /// Only the worker's confirmation of a cancellation is missing, and has
+    /// been for `FINISHED_LONG_AGO`. Sets how soon it is retried, no more.
+    finished_long_ago: bool,
     readiness: RecoveryReadiness,
 }
 
@@ -918,6 +926,9 @@ fn recoverable_candidates(
             Some(RecoveryCandidate {
                 holds_slots,
                 owns_source: lease_owns_unretired_source(&lease),
+                finished_long_ago: terminal_cancellation_unsettled(&lease)
+                    && u128::from(now_unix_ms.saturating_sub(lease.heartbeat_unix_ms))
+                        >= FINISHED_LONG_AGO.as_millis(),
                 wrapper_id: lease.identity.local_wrapper_id,
                 daemon_socket_path: lease.daemon_socket_path,
                 case,
@@ -965,6 +976,13 @@ impl Backoff {
     fn retry_by(&mut self, id: &str, latest: Instant) {
         if let Some((_, next)) = self.failures.get_mut(id) {
             *next = (*next).min(latest);
+        }
+    }
+
+    /// Put a scheduled retry off until `earliest`, never forward.
+    fn retry_not_before(&mut self, id: &str, earliest: Instant) {
+        if let Some((_, next)) = self.failures.get_mut(id) {
+            *next = (*next).max(earliest);
         }
     }
 
@@ -1092,6 +1110,9 @@ impl RecoveryQueue {
             } else if candidate.owns_source {
                 let delay = backoff_after(failures.saturating_sub(SOURCE_OWNER_STEADY_RETRIES));
                 self.backoff.retry_by(&candidate.wrapper_id, now + delay);
+            } else if candidate.finished_long_ago {
+                self.backoff
+                    .retry_not_before(&candidate.wrapper_id, now + FINISHED_LONG_AGO);
             }
         } else if outcome == Ok(RecoveryOutcome::Recovered) {
             self.backoff.failures.remove(&candidate.wrapper_id);
@@ -2378,6 +2399,7 @@ mod tests {
             terminal_exit: None,
             holds_slots: false,
             owns_source: false,
+            finished_long_ago: false,
             readiness: RecoveryReadiness::Network(None),
         }
     }
@@ -5942,6 +5964,59 @@ mod tests {
                 assert!(queue.backoff.ready("dead", next), "{case}");
             }
         }
+    }
+
+    /// bd-vvlq8: 114 jobs that finished in October were tried about eleven
+    /// times each in 36 hours, and a worker without a record of them can never
+    /// confirm one.
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_finished_long_ago_is_retried_once_a_week() {
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let now_ms = 100 * DAY_MS;
+        for (days_ago, first_retry) in [
+            (6, BACKOFF_BASE),
+            (7, FINISHED_LONG_AGO),
+            (60, FINISHED_LONG_AGO),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let job = terminal_cancellation_lease(now_ms - days_ago * DAY_MS, 11);
+            persist_recovery_fixture(directory.path(), &job);
+            let scan = || {
+                recoverable_candidates(
+                    directory.path(),
+                    Path::new("/tmp/test.sock"),
+                    now_ms,
+                    |_| OwnerPresence::Absent,
+                    None,
+                )
+            };
+            let mut queue = RecoveryQueue::default();
+            // The first try is not put off, so a restart still tries at once.
+            queue.refresh(scan());
+            queue.start_ready(Instant::now(), |_| async {
+                Err("0 registries contain identity".into())
+            });
+            queue.next_completed().await.unwrap().1.unwrap_err();
+            let id = &job.identity.local_wrapper_id;
+            let next = Instant::now() + first_retry;
+            assert!(
+                !queue.backoff.ready(id, next - Duration::from_secs(1)),
+                "{days_ago} days"
+            );
+            assert!(queue.backoff.ready(id, next), "{days_ago} days");
+            // It stays on the list: nothing is settled or forgotten.
+            queue.refresh(scan());
+            assert_eq!(queue.pending.len(), 1);
+        }
+        // A job that still blocks others keeps its short delay at any age.
+        let mut blocking = candidate("dead", "worker");
+        blocking.holds_slots = true;
+        blocking.finished_long_ago = true;
+        let mut queue = RecoveryQueue::default();
+        queue.refresh(vec![blocking]);
+        queue.start_ready(Instant::now(), |_| async { Err("no answer".into()) });
+        queue.next_completed().await.unwrap().1.unwrap_err();
+        assert!(queue.backoff.ready("dead", Instant::now() + BACKOFF_BASE));
     }
 
     #[test]

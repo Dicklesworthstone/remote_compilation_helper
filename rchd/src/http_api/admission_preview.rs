@@ -205,10 +205,13 @@ fn refused(reason: &str) -> PreviewResponse {
 /// anything. Admission chooses again under its ownership lock. Counts alone
 /// cannot identify a lane: lane one can remain owned after lane zero retires.
 fn available_project_lane(ctx: &DaemonContext, project: &str, worker: &str) -> Option<u32> {
+    use crate::history::{project_lane_limit, shares_project_lanes};
     let active = ctx.history.active_builds();
-    (0..ctx.pool.project_lanes(worker)).find(|lane| {
+    (0..project_lane_limit(project, ctx.pool.project_lanes(worker))).find(|lane| {
         !active.iter().any(|build| {
-            build.project_id == project && build.worker_id == worker && build.project_lane == *lane
+            shares_project_lanes(&build.project_id, project)
+                && build.worker_id == worker
+                && build.project_lane == *lane
         })
     })
 }
@@ -320,6 +323,9 @@ async fn observe(
         };
         if let Some(diagnostics) = &mut result.diagnostics {
             crate::api::describe_project_exclusions(diagnostics, &causes);
+            if steered_off_hold && let Some(held) = &held_worker {
+                crate::api::describe_held_worker(diagnostics, held);
+            }
         }
         let response = PreviewResponse {
             protocol_version: PROTOCOL_VERSION,
@@ -960,6 +966,29 @@ mod tests {
             );
             assert_unowned(&ctx, 4).await;
         }
+        // A worker kept for an older build is busy for this one, and the row
+        // says why instead of naming a build of the same project (bd-zlyrt).
+        assert!(
+            ctx.history
+                .claim_queue_hold(1, std::time::Instant::now(), "requested".into())
+        );
+        let held = router
+            .clone()
+            .oneshot(http_request(&input(), true, Some("fixture-token")))
+            .await
+            .unwrap();
+        let held = decoded(held).await.selection;
+        assert_eq!(held.reason, SelectionReason::AllWorkersBusy);
+        let diagnostics = held.diagnostics.unwrap();
+        assert_eq!(diagnostics.active_project_exclusion_count, 0);
+        let row = diagnostics
+            .workers
+            .iter()
+            .find(|row| row.worker_id.as_str() == "requested")
+            .unwrap();
+        assert_eq!(row.reason_codes, ["queue.held_for_older_build"]);
+        ctx.history.release_queue_hold(1);
+
         let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
         assert!(worker.reserve_slots(4).await);
         let response = router

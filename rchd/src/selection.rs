@@ -36,10 +36,10 @@ use rch_common::WorkerCapabilities;
 use rch_common::timing::{MAX_CONTROL_TIMEOUT, scale_duration};
 use rch_common::types::CircuitSelectionPermit;
 use rch_common::{
-    CircuitBreakerConfig, CircuitState, CommandPriority, RequiredRuntime, SelectionConfig,
-    SelectionDiagnostics, SelectionReason, SelectionRequest, SelectionStrategy,
-    SelectionWeightConfig, SshClient, SshOptions, WorkerId, WorkerSelectionDiagnostic,
-    WorkerSelectionDiagnosticDecision, WorkerStatus, classify_command,
+    BuildLocation, BuildRecord, CircuitBreakerConfig, CircuitState, CommandPriority,
+    RequiredRuntime, SelectionConfig, SelectionDiagnostics, SelectionReason, SelectionRequest,
+    SelectionStrategy, SelectionWeightConfig, SshClient, SshOptions, WorkerId,
+    WorkerSelectionDiagnostic, WorkerSelectionDiagnosticDecision, WorkerStatus, classify_command,
 };
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -73,6 +73,10 @@ const TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// only candidate (the reactive SIGILL quarantine handles actual faults).
 const PRE_V3_MICROARCH_PENALTY: f64 = 0.5;
 const TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long after a worker's last good health probe a waiting build still
+/// counts on it (bd-6h6nr). Of 136 outages on one dispatcher, half were over
+/// within 85 s and the longest took 591 s.
+const WAITED_OUT_OUTAGE: Duration = Duration::from_secs(600);
 
 /// Weights for the selection scoring algorithm (legacy compatibility).
 #[derive(Debug, Clone)]
@@ -179,20 +183,38 @@ impl CacheTracker {
         }
     }
 
+    /// What a build leaves warm on a worker belongs to its project or, for an
+    /// overlay build, to its target pool. An overlay build's own identity is
+    /// new every time, so nothing recorded under it is ever found again.
+    fn cache_key(project_id: &str) -> &str {
+        rch_common::pooled_target_key::overlay_build_pool(project_id).unwrap_or(project_id)
+    }
+
     /// Record a build completion on a worker for a project.
     pub fn record_build(&mut self, worker_id: &str, project_id: &str, cache_use: CacheUse) {
+        self.record_build_at(worker_id, project_id, cache_use, Instant::now());
+    }
+
+    fn record_build_at(
+        &mut self,
+        worker_id: &str,
+        project_id: &str,
+        cache_use: CacheUse,
+        at: Instant,
+    ) {
         let cache = self.workers.entry(worker_id.to_string()).or_default();
-        let state = cache.entry(project_id.to_string()).or_default();
-        let now = Instant::now();
+        let state = cache
+            .entry(Self::cache_key(project_id).to_string())
+            .or_default();
 
         match cache_use {
             CacheUse::Build => {
-                state.last_build = Some(now);
+                state.last_build = Some(at);
             }
             CacheUse::Test => {
-                state.last_test = Some(now);
+                state.last_test = Some(at);
                 // Tests also produce build artifacts, so treat as a build too.
-                state.last_build = Some(now);
+                state.last_build = Some(at);
             }
         }
 
@@ -219,7 +241,7 @@ impl CacheTracker {
     pub fn estimate_warmth(&self, worker_id: &str, project_id: &str, cache_use: CacheUse) -> f64 {
         self.workers
             .get(worker_id)
-            .and_then(|c| c.get(project_id))
+            .and_then(|c| c.get(Self::cache_key(project_id)))
             .map(|state| match cache_use {
                 CacheUse::Build => state
                     .last_activity()
@@ -251,7 +273,7 @@ impl CacheTracker {
     ) -> bool {
         self.workers
             .get(worker_id)
-            .and_then(|c| c.get(project_id))
+            .and_then(|c| c.get(Self::cache_key(project_id)))
             .map(|state| match cache_use {
                 CacheUse::Build => state
                     .last_activity()
@@ -298,15 +320,18 @@ impl CacheTracker {
     /// Only called when exit_code == 0. Updates both per-worker cache state
     /// and the global last-success-by-project map.
     pub fn record_success(&mut self, worker_id: &str, project_id: &str) {
-        let now = Instant::now();
+        self.record_success_at(worker_id, project_id, Instant::now());
+    }
 
+    fn record_success_at(&mut self, worker_id: &str, project_id: &str, at: Instant) {
+        let project_id = Self::cache_key(project_id);
         // Update per-worker cache state. A successful run always implies a
         // usable build cache, even if record_build was skipped on this path.
         {
             let cache = self.workers.entry(worker_id.to_string()).or_default();
             let state = cache.entry(project_id.to_string()).or_default();
-            state.last_build = Some(now);
-            state.last_success = Some(now);
+            state.last_build = Some(at);
+            state.last_success = Some(at);
 
             while cache.len() > self.max_projects_per_worker {
                 let oldest = cache
@@ -324,7 +349,7 @@ impl CacheTracker {
             project_id.to_string(),
             LastSuccessEntry {
                 worker_id: worker_id.to_string(),
-                timestamp: now,
+                timestamp: at,
             },
         );
 
@@ -341,6 +366,53 @@ impl CacheTracker {
         }
     }
 
+    /// Take over the warm caches that finished builds left on `workers`
+    /// (bd-9is9v). `builds` is newest first, as [`BuildHistory::all`] returns
+    /// it. Returns how many builds counted.
+    ///
+    /// The history does not say whether a failed build started. Exit 101 is
+    /// Cargo's own answer. After any other failure the worker may have nothing.
+    ///
+    /// [`BuildHistory::all`]: crate::history::BuildHistory::all
+    fn restore(
+        &mut self,
+        builds: &[BuildRecord],
+        workers: &HashSet<String>,
+        max_age: Duration,
+    ) -> usize {
+        let (now, wall_now) = (Instant::now(), chrono::Utc::now());
+        let mut restored = 0;
+        for build in builds.iter().rev() {
+            let Some(worker_id) = build
+                .worker_id
+                .as_deref()
+                .filter(|id| build.location == BuildLocation::Remote && workers.contains(*id))
+            else {
+                continue;
+            };
+            let Some(at) = chrono::DateTime::parse_from_rfc3339(&build.completed_at)
+                .ok()
+                .and_then(|completed| wall_now.signed_duration_since(completed).to_std().ok())
+                .filter(|age| *age <= max_age)
+                .and_then(|age| now.checked_sub(age))
+            else {
+                continue;
+            };
+            match build.exit_code {
+                0 => self.record_success_at(worker_id, &build.project_id, at),
+                101 => self.record_build_at(
+                    worker_id,
+                    &build.project_id,
+                    cache_use_for_command(&build.command),
+                    at,
+                ),
+                _ => continue,
+            }
+            restored += 1;
+        }
+        restored
+    }
+
     /// Check if a project is pinned to a specific worker within the pin window.
     ///
     /// Returns Some(worker_id) if:
@@ -348,7 +420,7 @@ impl CacheTracker {
     /// - The success occurred within `pin_window`
     pub fn get_pinned_worker(&self, project_id: &str, pin_window: Duration) -> Option<&str> {
         self.last_success_by_project
-            .get(project_id)
+            .get(Self::cache_key(project_id))
             .filter(|entry| entry.timestamp.elapsed() < pin_window)
             .map(|entry| entry.worker_id.as_str())
     }
@@ -358,14 +430,15 @@ impl CacheTracker {
     /// Unlike `get_pinned_worker`, this doesn't check the pin window.
     /// Used when all workers fail selection criteria.
     pub fn get_last_success_worker(&self, project_id: &str) -> Option<&LastSuccessEntry> {
-        self.last_success_by_project.get(project_id)
+        self.last_success_by_project
+            .get(Self::cache_key(project_id))
     }
 
     /// Check if a worker has had a recent successful build for a project.
     pub fn has_recent_success(&self, worker_id: &str, project_id: &str, max_age: Duration) -> bool {
         self.workers
             .get(worker_id)
-            .and_then(|c| c.get(project_id))
+            .and_then(|c| c.get(Self::cache_key(project_id)))
             .and_then(|state| state.last_success)
             .map(|instant| instant.elapsed() < max_age)
             .unwrap_or(false)
@@ -591,6 +664,21 @@ impl SelectionAuditLog {
 // Worker Selection Context
 // ============================================================================
 
+/// How far the API lets a request wait, which decides what a round reports as
+/// busy instead of refusing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WaitRules {
+    /// The request holds a place in the durable queue. It may bridge the
+    /// probe gap after another build released its disk.
+    pub(crate) queued: bool,
+    /// It asked to wait and has nowhere else to run, or asked for a long wait.
+    /// It sits out its own project's builds and, once queued, a short outage.
+    /// A build that may run locally does that instead.
+    pub(crate) patient: bool,
+    /// The excluded workers whose lanes this project's own builds fill.
+    pub(crate) own_builds: HashSet<String>,
+}
+
 /// Context for strategy-based worker selection.
 #[derive(Clone)]
 pub struct WorkerSelector {
@@ -626,9 +714,8 @@ pub struct WorkerSelector {
     /// successful choice spends no half-open probe slot, fairness record,
     /// audit entry or selection metric.
     preview: bool,
-    /// Internal round state, never a caller-controlled selection field. An
-    /// existing durable waiter may bridge a just-completed owner's probe gap.
-    queued_disk_wait: bool,
+    /// Internal round state, never a caller-controlled selection field.
+    wait: WaitRules,
     /// Workers that passed this round's suitability gates and are waiting
     /// only for resources. Never shared between selection requests: a queue
     /// hold must not rely on a diagnostic that stopped at an earlier gate.
@@ -685,7 +772,7 @@ impl WorkerSelector {
             reliability: None,
             ssh_pool: None,
             preview: false,
-            queued_disk_wait: false,
+            wait: WaitRules::default(),
             queue_candidates: Arc::default(),
         }
     }
@@ -706,7 +793,7 @@ impl WorkerSelector {
             reliability: None,
             ssh_pool: None,
             preview: false,
-            queued_disk_wait: false,
+            wait: WaitRules::default(),
             queue_candidates: Arc::default(),
         }
     }
@@ -778,18 +865,41 @@ impl WorkerSelector {
             .map(rch_common::BuildDiskBudget::growth_budget_gib)
             .unwrap_or(0)
             .max(request.disk_headroom_gib);
-        let floor_gib = match self.config.min_free_gb {
+        Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: u64::from(growth_gib) * rch_common::BuildDiskBudget::GIB,
+            uncapped_growth_bytes: None,
+            min_free_bytes: self
+                .disk_floor_gib()
+                .saturating_mul(rch_common::BuildDiskBudget::GIB),
+            warm_policy: None,
+        })
+    }
+
+    fn disk_floor_gib(&self) -> u64 {
+        match self.config.min_free_gb {
             None => 0,
             Some(floor) if floor.is_finite() && floor >= 0.0 => floor.ceil() as u64,
             // Invalid configuration cannot silently remove the reserve floor.
             Some(_) => u64::MAX,
-        };
-        Some(rch_common::BuildDiskBudget {
-            max_growth_bytes: u64::from(growth_gib) * rch_common::BuildDiskBudget::GIB,
+        }
+    }
+
+    /// Whether this worker has disk for a build with the smallest budget there
+    /// is. No other build can fit where that one does not (bd-8u95x).
+    pub(crate) async fn smallest_build_disk(
+        &self,
+        worker: &WorkerState,
+        worker_id: &str,
+    ) -> DiskHeadroomAvailability {
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let budget = rch_common::BuildDiskBudget {
+            max_growth_bytes: u64::from(rch_common::BuildDiskBudget::growth_budget_gib(0.0)) * gib,
             uncapped_growth_bytes: None,
-            min_free_bytes: floor_gib.saturating_mul(rch_common::BuildDiskBudget::GIB),
+            min_free_bytes: self.disk_floor_gib().saturating_mul(gib),
             warm_policy: None,
-        })
+        };
+        self.budget_disk_availability(worker, worker_id, budget)
+            .await
     }
 
     /// A warm allowance is specific to this endpoint and remains conditional
@@ -869,6 +979,16 @@ impl WorkerSelector {
         let Some(budget) = self.build_disk_budget_for_endpoint(request, &endpoint) else {
             return DiskHeadroomAvailability::Available;
         };
+        self.budget_disk_availability(worker, worker_id, budget)
+            .await
+    }
+
+    async fn budget_disk_availability(
+        &self,
+        worker: &WorkerState,
+        worker_id: &str,
+        budget: rch_common::BuildDiskBudget,
+    ) -> DiskHeadroomAvailability {
         let Some(history) = &self.build_history else {
             return DiskHeadroomAvailability::Unavailable(DiskHeadroomRejection::Unknown);
         };
@@ -1023,11 +1143,15 @@ impl WorkerSelector {
         excluded_worker_ids: &'a HashSet<String>,
         existing_waiter: bool,
     ) -> impl std::future::Future<Output = (SelectionResult, HashSet<String>)> + Send + 'a {
+        let wait = WaitRules {
+            queued: existing_waiter,
+            ..WaitRules::default()
+        };
         self.select_with_queue_candidates_and_convergence(
             pool,
             request,
             excluded_worker_ids,
-            existing_waiter,
+            wait,
             None,
         )
     }
@@ -1039,7 +1163,7 @@ impl WorkerSelector {
         pool: &'a WorkerPool,
         request: &'a SelectionRequest,
         excluded_worker_ids: &'a HashSet<String>,
-        existing_waiter: bool,
+        wait: WaitRules,
         convergence_scope: Option<&'a rch_common::SelectionConvergenceScope>,
     ) -> impl std::future::Future<Output = (SelectionResult, HashSet<String>)> + Send + 'a {
         async fn select_round(
@@ -1047,14 +1171,14 @@ impl WorkerSelector {
             pool: &WorkerPool,
             request: &SelectionRequest,
             excluded_worker_ids: &HashSet<String>,
-            existing_waiter: bool,
+            wait: WaitRules,
             convergence_scope: Option<&rch_common::SelectionConvergenceScope>,
         ) -> (SelectionResult, HashSet<String>) {
             // Scoring, diagnostics, and audit must see this request's verdicts.
             // A shared cache lets concurrent requests erase one another's disk
             // decisions. Recovery hysteresis stays shared inside the forked gate.
             let mut round = selector.clone();
-            round.queued_disk_wait = existing_waiter;
+            round.wait = wait;
             round.queue_candidates = Arc::default();
             round.convergence_scope = convergence_scope.cloned();
             round.admission_gate = selector
@@ -1077,7 +1201,7 @@ impl WorkerSelector {
             pool,
             request,
             excluded_worker_ids,
-            existing_waiter,
+            wait,
             convergence_scope,
         )
     }
@@ -1095,7 +1219,7 @@ impl WorkerSelector {
             pool,
             request,
             &excluded,
-            false,
+            WaitRules::default(),
             convergence_scope,
         )
         .await
@@ -1579,6 +1703,31 @@ impl WorkerSelector {
         } else if remote_command_started {
             cache.record_build(worker_id, project_id, cache_use_for_command(command));
         }
+    }
+
+    /// Start with the cache placement that the previous daemon knew (bd-9is9v).
+    /// Without it, the first build of every project after a restart may go to a
+    /// worker that has to compile everything again.
+    pub(crate) async fn restore_cache_affinity(
+        &self,
+        pool: &WorkerPool,
+        builds: &[BuildRecord],
+        max_age: Duration,
+    ) {
+        let mut workers = HashSet::new();
+        for worker in pool.all_workers().await {
+            workers.insert(worker.config.read().await.id.to_string());
+        }
+        let restored = self
+            .cache_tracker
+            .write()
+            .await
+            .restore(builds, &workers, max_age);
+        info!(
+            restored,
+            recorded = builds.len(),
+            "Cache affinity restored from finished builds"
+        );
     }
 
     #[cfg(test)]
@@ -2079,6 +2228,54 @@ impl WorkerSelector {
         scores
     }
 
+    /// The two refusals that selection makes before it looks at free slots or
+    /// reserved disk, for the diagnostics.
+    async fn convergence_or_quarantine_refusal(
+        &self,
+        worker: &WorkerState,
+        worker_id: &rch_common::WorkerId,
+    ) -> Option<(&'static str, String)> {
+        use crate::repo_convergence::ConvergenceDriftState;
+        if let Some(convergence_svc) = &self.repo_convergence {
+            let evidence = convergence_svc
+                .evaluate_for_selection(worker_id, self.convergence_scope.as_ref())
+                .await;
+            match evidence.state {
+                ConvergenceDriftState::Converging => {
+                    return Some((
+                        "convergence.in_progress",
+                        "repo convergence is in progress".to_string(),
+                    ));
+                }
+                ConvergenceDriftState::Failed => {
+                    let mut detail = format!("repo convergence failed ({}", evidence.reason_code);
+                    if !evidence.missing_repos.is_empty() {
+                        detail.push_str("; missing: ");
+                        detail.push_str(&evidence.missing_repos.join(", "));
+                    }
+                    detail.push(')');
+                    return Some(("convergence.failed", detail));
+                }
+                ConvergenceDriftState::Ready
+                | ConvergenceDriftState::Drifting
+                | ConvergenceDriftState::Stale => {}
+            }
+        }
+        let agg = self.reliability.as_ref()?;
+        // Diagnostics run after preflight in failed-selection paths. Reusing the
+        // cached assessment keeps the report from consuming a recovery tick.
+        let assessment = match agg.get_assessment(worker_id.as_str()).await {
+            Some(assessment) => assessment,
+            None => agg.evaluate(worker, worker_id.as_str()).await,
+        };
+        assessment.hard_exclude.then(|| {
+            (
+                "reliability.quarantined",
+                format!("reliability quarantined: {}", assessment.health_state),
+            )
+        })
+    }
+
     async fn build_selection_diagnostics(
         &self,
         pool: &WorkerPool,
@@ -2225,7 +2422,7 @@ impl WorkerSelector {
                     WorkerSelectionDiagnosticDecision::Deny,
                     "worker already has an active build for this project".to_string(),
                 )
-            } else if !disk_availability.can_wait(self.queued_disk_wait)
+            } else if !disk_availability.can_wait(self.wait.queued)
                 && let Some(failure) = disk_availability.rejection()
             {
                 push_reason_code(&mut reason_codes, failure.reason_code());
@@ -2320,8 +2517,27 @@ impl WorkerSelector {
                     capabilities.topology_preflight_detail(worker_id.as_str()),
                 )
             // Reserved disk and busy slots pass with time, so they come after
-            // the gates above. Selection refuses for good at those, and the
-            // caller must not be told to wait instead.
+            // every gate at which selection refuses for good. The caller must
+            // not be told to wait instead.
+            } else if let Some((code, reason)) = self
+                .convergence_or_quarantine_refusal(&worker, &worker_id)
+                .await
+            {
+                push_reason_code(&mut reason_codes, code);
+                (WorkerSelectionDiagnosticDecision::Deny, reason)
+            // Selection waits for the slots of such a worker, but not for its
+            // disk.
+            } else if disk_availability.rejection().is_some()
+                && success_rate < self.config.min_success_rate
+            {
+                push_reason_code(&mut reason_codes, "health.below_min_success_rate");
+                (
+                    WorkerSelectionDiagnosticDecision::Deny,
+                    format!(
+                        "success_rate {:.2} < min {:.2}, so no build waits for its reserved disk",
+                        success_rate, self.config.min_success_rate
+                    ),
+                )
             } else if let Some(failure) = disk_availability.rejection() {
                 let (reason_code, wait) = match disk_availability {
                     DiskHeadroomAvailability::AwaitingProbe(_) => (
@@ -2348,7 +2564,6 @@ impl WorkerSelector {
                     ),
                 )
             } else {
-                let mut hard_decision = None;
                 if let Some(ref convergence_svc) = self.repo_convergence {
                     let evidence = convergence_svc
                         .evaluate_for_selection(&worker_id, self.convergence_scope.as_ref())
@@ -2373,31 +2588,13 @@ impl WorkerSelector {
                         crate::repo_convergence::ConvergenceDriftState::Stale => {
                             push_reason_code(&mut reason_codes, "convergence.stale");
                         }
-                        crate::repo_convergence::ConvergenceDriftState::Converging => {
-                            push_reason_code(&mut reason_codes, "convergence.in_progress");
-                            hard_decision = Some((
-                                WorkerSelectionDiagnosticDecision::Deny,
-                                "repo convergence is in progress".to_string(),
-                            ));
-                        }
-                        crate::repo_convergence::ConvergenceDriftState::Failed => {
-                            push_reason_code(&mut reason_codes, "convergence.failed");
-                            let detail = if evidence.missing_repos.is_empty() {
-                                format!("repo convergence failed ({})", evidence.reason_code)
-                            } else {
-                                format!(
-                                    "repo convergence failed ({}; missing: {})",
-                                    evidence.reason_code,
-                                    evidence.missing_repos.join(", ")
-                                )
-                            };
-                            hard_decision = Some((WorkerSelectionDiagnosticDecision::Deny, detail));
-                        }
+                        // Refused above.
+                        crate::repo_convergence::ConvergenceDriftState::Converging
+                        | crate::repo_convergence::ConvergenceDriftState::Failed => {}
                     }
                 }
 
-                if hard_decision.is_none()
-                    && let Some(max_load) = self.config.max_load_per_core
+                if let Some(max_load) = self.config.max_load_per_core
                     && let Some(true) = capabilities.is_high_load(max_load)
                 {
                     let load_per_core = capabilities.load_per_core().unwrap_or(0.0);
@@ -2499,57 +2696,9 @@ impl WorkerSelector {
                     None
                 };
 
-                if let Some(decision) = hard_decision {
-                    decision
-                } else if let Some((decision, reason, code)) = admission_decision {
+                if let Some((decision, reason, code)) = admission_decision {
                     push_reason_code(&mut reason_codes, code);
                     (decision, reason)
-                } else if let Some(ref agg) = self.reliability {
-                    // Diagnostics run after preflight in failed-selection paths. Reusing the
-                    // cached assessment keeps the report from consuming a recovery tick.
-                    let assessment = match agg.get_assessment(worker_id.as_str()).await {
-                        Some(assessment) => assessment,
-                        None => agg.evaluate(worker.as_ref(), worker_id.as_str()).await,
-                    };
-                    if assessment.hard_exclude {
-                        push_reason_code(&mut reason_codes, "reliability.quarantined");
-                        (
-                            WorkerSelectionDiagnosticDecision::Deny,
-                            format!("reliability quarantined: {}", assessment.health_state),
-                        )
-                    } else if success_rate < self.config.min_success_rate {
-                        push_reason_code(&mut reason_codes, "health.below_min_success_rate");
-                        if success_rate >= self.config.affinity.fallback_min_success_rate {
-                            (
-                                WorkerSelectionDiagnosticDecision::FallbackCandidate,
-                                format!(
-                                    "success_rate {:.2} < min {:.2} but >= fallback {:.2}",
-                                    success_rate,
-                                    self.config.min_success_rate,
-                                    self.config.affinity.fallback_min_success_rate
-                                ),
-                            )
-                        } else {
-                            push_reason_code(
-                                &mut reason_codes,
-                                "health.below_fallback_min_success_rate",
-                            );
-                            (
-                                WorkerSelectionDiagnosticDecision::Deny,
-                                format!(
-                                    "success_rate {:.2} < fallback {:.2}",
-                                    success_rate, self.config.affinity.fallback_min_success_rate
-                                ),
-                            )
-                        }
-                    } else if let Some(reason) = soft_reason {
-                        (WorkerSelectionDiagnosticDecision::FallbackCandidate, reason)
-                    } else {
-                        (
-                            WorkerSelectionDiagnosticDecision::Allow,
-                            "eligible".to_string(),
-                        )
-                    }
                 } else if success_rate < self.config.min_success_rate {
                     push_reason_code(&mut reason_codes, "health.below_min_success_rate");
                     if success_rate >= self.config.affinity.fallback_min_success_rate {
@@ -2625,6 +2774,11 @@ impl WorkerSelector {
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> Result<Vec<(Arc<WorkerState>, CircuitState)>, SelectionReason> {
+        // Ask before the round too. A worker that comes back while the round
+        // runs is missing from its list, and reads as in service afterwards.
+        let awaited = self
+            .awaits_worker_report(pool, request, excluded_worker_ids)
+            .await;
         let verdict = self
             .get_eligible_workers_with_refresh(pool, request, excluded_worker_ids, true)
             .await;
@@ -2632,30 +2786,75 @@ impl WorkerSelector {
         // heartbeat and capability report. Every request that asked meanwhile
         // was refused for good ("all workers unreachable", "no workers with
         // runtime"), and a restart sends the whole build queue back to ask in
-        // that moment: 8 of 8 waiting builds were lost that way. Report busy,
-        // so they queue; each poll reruns full admission.
+        // that moment: 8 of 8 waiting builds were lost that way. One missed
+        // health probe of the only usable worker did the same to 80 waiting
+        // builds. Report busy, so they queue; each poll reruns full admission.
         if let Err(
             reason @ (SelectionReason::AllWorkersUnreachable
+            | SelectionReason::AllCircuitsOpen
             | SelectionReason::NoMatchingWorkers
             | SelectionReason::NoWorkersWithRuntime(_)
             | SelectionReason::NoAdmissibleWorkers(_)),
         ) = &verdict
+            && (awaited
+                || self
+                    .awaits_worker_report(pool, request, excluded_worker_ids)
+                    .await)
+        {
+            debug!("Not refusing yet ({reason}): a candidate worker is about to report");
+            return Err(SelectionReason::AllWorkersBusy);
+        }
+        // Decided here, before the round is counted: each poll of the wait
+        // would otherwise count as an offload that found no worker.
+        if let Err(reason) = &verdict
+            && self.wait.patient
             && self
-                .awaits_first_report(pool, request, excluded_worker_ids)
+                .only_own_builds_block(pool, request, excluded_worker_ids)
                 .await
         {
-            debug!(
-                "Not refusing yet ({reason}): a candidate worker has not reported since it joined"
-            );
+            debug!("Not refusing yet ({reason}): this project's own builds hold the lanes");
             return Err(SelectionReason::AllWorkersBusy);
         }
         verdict
     }
 
+    /// Whether the request could be placed, or wait for a worker, once this
+    /// project's own builds give their lanes back (bd-70vsm). Eligibility
+    /// skips such a worker before it looks at tools, target and OS, so this
+    /// repeats it as if the lanes were free. The other exclusions can last
+    /// until an operator acts, and stay in force. Every poll of a waiting
+    /// build can come here, so this refreshes no capability, writes no audit
+    /// entry and moves no worker towards recovery.
+    async fn only_own_builds_block(
+        &self,
+        pool: &WorkerPool,
+        request: &SelectionRequest,
+        excluded_worker_ids: &HashSet<String>,
+    ) -> bool {
+        if self.wait.own_builds.is_empty() {
+            return false;
+        }
+        let lasting: HashSet<String> = excluded_worker_ids
+            .difference(&self.wait.own_builds)
+            .cloned()
+            .collect();
+        let mut round = self.preview_round_with_convergence(self.convergence_scope.as_ref());
+        // The build ahead frees disk when it ends, and that needs a new probe.
+        round.wait.queued = true;
+        round
+            .get_eligible_workers_with_refresh(pool, request, &lasting, false)
+            .await
+            .is_ok()
+            || self.awaits_worker_report(pool, request, &lasting).await
+    }
+
     /// Whether a worker this request may use has yet to report for the first
-    /// time. Checks only what configuration already settles: the requested
-    /// set, pinned-only drains, exclusions and the OS gate.
-    async fn awaits_first_report(
+    /// time, or missed a probe without being declared down. A queued request
+    /// with nowhere else to run also sits out a short outage. Checks what
+    /// configuration already settles: the requested set, pinned-only drains,
+    /// exclusions and the OS gate. A worker that has reported before is also
+    /// held to the tools it reported.
+    async fn awaits_worker_report(
         &self,
         pool: &WorkerPool,
         request: &SelectionRequest,
@@ -2664,7 +2863,13 @@ impl WorkerSelector {
         let required_os = required_os_for_request(request);
         let requirements = ExecutionRequirements::new(request);
         for worker in pool.all_workers().await {
-            if !worker.awaiting_first_report().await {
+            let first_report = worker.awaiting_first_report().await;
+            if !first_report
+                && !worker.missed_probe_before_outage().await
+                && !(self.wait.queued
+                    && self.wait.patient
+                    && worker.out_of_service_briefly(WAITED_OUT_OUTAGE).await)
+            {
                 continue;
             }
             let (id, declared_os) = {
@@ -2675,6 +2880,8 @@ impl WorkerSelector {
                 && !excluded_worker_ids.contains(id.as_str())
                 && (!worker.pinned_only() || requirements.pins(&id))
                 && os_gate_admits(declared_os.as_deref(), required_os.as_deref())
+                && (first_report
+                    || requirements.capabilities_satisfied(&worker.capabilities().await))
             {
                 return true;
             }
@@ -2764,7 +2971,7 @@ impl WorkerSelector {
         request: &SelectionRequest,
         stale: &[Arc<WorkerState>],
     ) -> bool {
-        if self.ssh_pool.is_none() || self.queued_disk_wait {
+        if self.ssh_pool.is_none() || self.wait.queued {
             return false;
         }
         let deadline =
@@ -2858,6 +3065,7 @@ impl WorkerSelector {
         // Keep these separate from full-size waiters: they must not prevent
         // using another undersized worker that already has free capacity.
         let mut capacity_degraded_waiters = 0usize;
+        let mut undersized_candidates: Vec<String> = Vec::new();
         let mut filtered_by_health = 0usize;
         let mut filtered_by_hard_preflight = 0usize;
         let mut filtered_by_disk_headroom = 0usize;
@@ -2966,7 +3174,7 @@ impl WorkerSelector {
             let disk_availability = self
                 .disk_headroom_availability(&worker, worker_id.as_str(), request)
                 .await;
-            let disk_waiting = disk_availability.can_wait(self.queued_disk_wait);
+            let disk_waiting = disk_availability.can_wait(self.wait.queued);
             if let Some(failure) = disk_availability.rejection() {
                 if failure == DiskHeadroomRejection::Stale {
                     // Waiting across a completion fence must also drive the
@@ -3359,7 +3567,18 @@ impl WorkerSelector {
             // pass through with their penalty applied later in scoring.
             if let Some(ref agg) = self.reliability {
                 let reliability_start = Instant::now();
-                let assessment = agg.evaluate(worker.as_ref(), worker_id.as_str()).await;
+                // Evaluating a quarantined worker counts towards its recovery.
+                // `only_own_builds_block` (the only preview for a queued
+                // request) repeats every second, so it reads the last verdict.
+                let known = if self.preview && self.wait.queued {
+                    agg.get_assessment(worker_id.as_str()).await
+                } else {
+                    None
+                };
+                let assessment = match known {
+                    Some(assessment) => assessment,
+                    None => agg.evaluate(worker.as_ref(), worker_id.as_str()).await,
+                };
                 let reliability_outcome = if assessment.hard_exclude {
                     "quarantined"
                 } else if assessment.penalty > 0.0 {
@@ -3426,10 +3645,12 @@ impl WorkerSelector {
                     filtered_by_health += 1;
                 } else {
                     if undersized {
+                        // It passed the preflight, or it was dropped above.
                         capacity_degraded_waiters += 1;
-                    } else {
-                        filtered_by_disk_contention += 1;
+                        undersized_candidates.push(worker_id.as_str().to_owned());
+                        continue;
                     }
+                    filtered_by_disk_contention += 1;
                     if passes_preflight {
                         self.queue_candidates
                             .lock()
@@ -3496,10 +3717,7 @@ impl WorkerSelector {
             // too-small worker stays terminal.
             if undersized_capacity && available_slots == 0 {
                 capacity_degraded_waiters += 1;
-                self.queue_candidates
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(worker_id.as_str().to_owned());
+                undersized_candidates.push(worker_id.as_str().to_owned());
                 continue;
             }
             if undersized_capacity {
@@ -3572,7 +3790,8 @@ impl WorkerSelector {
                     } else {
                         format!(
                             "os_gate_excluded={filtered_by_os_gate} required_os={os} \
-                             (every worker that declares `os = \"{os}\"` is unavailable: {})",
+                             ({} `os = \"{os}\"` is unavailable: {})",
+                            rch_common::admission_rejection::OS_WORKERS_UNAVAILABLE,
                             unavailable.join(", ")
                         )
                     }
@@ -3594,10 +3813,19 @@ impl WorkerSelector {
             )));
         }
 
-        let can_degrade_capacity = !has_preferred
-            && filtered_by_slots == 0
-            && filtered_by_disk_contention == 0
-            && !capacity_degraded.is_empty();
+        // While a full-size worker is busy, the request waits for that one and
+        // takes no smaller worker, so it must not hold a smaller one either
+        // (bd-j8p0d). That includes a busy worker it cannot hold itself, such
+        // as one with a high load.
+        let awaits_full_size = filtered_by_slots > 0 || filtered_by_disk_contention > 0;
+        if !awaits_full_size {
+            self.queue_candidates
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extend(undersized_candidates);
+        }
+        let can_degrade_capacity =
+            !has_preferred && !awaits_full_size && !capacity_degraded.is_empty();
 
         // A peer's busy slots or active project must not hide a free worker
         // whose disk observation was invalidated by a completed build. Probe
@@ -4903,7 +5131,19 @@ fn circuit_state_label(state: CircuitState) -> &'static str {
     }
 }
 
-fn push_reason_code(reason_codes: &mut Vec<String>, reason_code: &'static str) {
+pub(crate) fn push_reason_code(reason_codes: &mut Vec<String>, reason_code: &'static str) {
+    // `rch diagnose` names the blocker from these codes. A code it does not
+    // know turns into a wrong answer there, so the tests stop on one here.
+    debug_assert!(
+        matches!(
+            reason_code,
+            "selection.not_requested" | "worker.pinned_only"
+        ) || rch_common::admission_rejection::AdmissionRejectionCategory::from_selection_code(
+            reason_code
+        )
+        .is_some(),
+        "no rejection category for selection code {reason_code}"
+    );
     if !reason_codes.iter().any(|existing| existing.eq(reason_code)) {
         reason_codes.push(reason_code.to_string());
     }
@@ -7332,6 +7572,200 @@ printf 'cargo 1.99.0\n'
             CacheUse::Test,
             Duration::from_secs(60)
         ));
+    }
+
+    fn finished_build(
+        id: u64,
+        project: &str,
+        worker: &str,
+        command: &str,
+        exit_code: i32,
+        age: chrono::Duration,
+    ) -> BuildRecord {
+        let completed = (chrono::Utc::now() - age).to_rfc3339();
+        BuildRecord {
+            id,
+            started_at: completed.clone(),
+            completed_at: completed,
+            project_id: project.into(),
+            worker_id: Some(worker.into()),
+            command: command.into(),
+            exit_code,
+            duration_ms: 60_000,
+            location: BuildLocation::Remote,
+            bytes_transferred: None,
+            timing: None,
+            cancellation: None,
+        }
+    }
+
+    const CACHE_RETENTION: Duration = Duration::from_secs(168 * 3600);
+
+    #[tokio::test]
+    async fn the_first_build_after_a_restart_returns_to_the_warm_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.jsonl");
+        let before = crate::history::BuildHistory::new(100).with_persistence(path.clone());
+        let written = before.record(finished_build(
+            1,
+            "app",
+            "warm",
+            "cargo build",
+            0,
+            chrono::Duration::minutes(10),
+        ));
+        written
+            .expect("the record is written to disk")
+            .await
+            .unwrap();
+        drop(before);
+
+        let pool = WorkerPool::new();
+        pool.add_worker_state(make_worker("warm", 8, 50.0)).await;
+        pool.add_worker_state(make_worker("faster", 8, 90.0)).await;
+        let restarted = crate::history::BuildHistory::load_from_file(&path, 100).unwrap();
+        for (restore, expected) in [(false, "faster"), (true, "warm")] {
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            if restore {
+                selector
+                    .restore_cache_affinity(&pool, &restarted.all(), CACHE_RETENTION)
+                    .await;
+            }
+            let mut request = tool_gate_request();
+            request.job_mode = false;
+            request.project = "app".into();
+            let selected = selector.select(&pool, &request).await;
+            let worker = selected.worker.expect("both workers are free");
+            assert_eq!(
+                worker.config.read().await.id.as_str(),
+                expected,
+                "restored: {restore}, reason: {:?}",
+                selected.reason
+            );
+        }
+    }
+
+    /// Every overlay build has an identity of its own. The dependencies it
+    /// compiled stay in its pool's target, for the next build of that pool.
+    #[tokio::test]
+    async fn an_overlay_build_returns_to_the_worker_that_holds_its_pool() {
+        let overlay = |project: &str, target_pool: Option<&str>, invocation: &str| {
+            rch_common::pooled_target_key::overlay_build_identity(
+                project,
+                target_pool,
+                &blake3::hash(invocation.as_bytes()),
+            )
+        };
+        let pool = WorkerPool::new();
+        pool.add_worker_state(make_worker("warm", 8, 50.0)).await;
+        pool.add_worker_state(make_worker("faster", 8, 90.0)).await;
+        let finished = overlay("app", Some("dev"), "1");
+        let before = [finished_build(
+            1,
+            &finished,
+            "warm",
+            "cargo build",
+            0,
+            chrono::Duration::minutes(10),
+        )];
+        for restored in [false, true] {
+            let selector = budgeted_fixture_selector(&pool, WorkerSelector::new()).await;
+            if restored {
+                selector
+                    .restore_cache_affinity(&pool, &before, CACHE_RETENTION)
+                    .await;
+            } else {
+                selector.record_success("warm", &finished).await;
+            }
+            for (project, expected) in [
+                (overlay("app", Some("dev"), "2"), "warm"),
+                // Started from another folder of the repository.
+                (overlay("app-core", Some("dev"), "3"), "warm"),
+                (overlay("app", Some("release"), "4"), "faster"),
+                (overlay("app", None, "5"), "faster"),
+            ] {
+                let mut request = tool_gate_request();
+                request.job_mode = false;
+                request.project = project;
+                let selected = selector.select(&pool, &request).await;
+                let worker = selected.worker.expect("both workers are free");
+                assert_eq!(
+                    worker.config.read().await.id.as_str(),
+                    expected,
+                    "restored: {restored}, project: {}",
+                    request.project
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restored_affinity_follows_the_newest_usable_build_of_a_project() {
+        let _guard = test_guard!();
+        let workers = HashSet::from(["a".to_string(), "b".to_string()]);
+        let hours = chrono::Duration::hours;
+        let hour = Duration::from_secs(3600);
+        let mut local = finished_build(2, "local", "a", "cargo build", 0, hours(1));
+        local.location = BuildLocation::Local;
+        let mut undated = finished_build(3, "undated", "a", "cargo build", 0, hours(1));
+        undated.completed_at = "yesterday".into();
+        // Newest first, as the history returns them.
+        let builds = [
+            finished_build(9, "moved", "removed", "cargo build", 0, hours(1)),
+            finished_build(8, "moved", "b", "cargo build", 0, hours(2)),
+            finished_build(7, "moved", "a", "cargo build", 0, hours(3)),
+            finished_build(6, "failing", "a", "cargo test", 101, hours(1)),
+            finished_build(5, "refused", "a", "cargo test", 120, hours(1)),
+            finished_build(4, "old", "a", "cargo build", 0, hours(169)),
+            finished_build(10, "future", "a", "cargo build", 0, hours(-1)),
+            undated,
+            local,
+        ];
+        let mut tracker = CacheTracker::new();
+        assert_eq!(tracker.restore(&builds, &workers, CACHE_RETENTION), 3);
+
+        // The newest success is on a worker that is no longer configured, so
+        // the project goes back to the last one that is.
+        assert_eq!(tracker.get_pinned_worker("moved", 4 * hour), Some("b"));
+        assert_eq!(
+            tracker.get_pinned_worker("moved", hour),
+            None,
+            "the build keeps its age across the restart"
+        );
+        assert!(!tracker.has_recent_success("removed", "moved", CACHE_RETENTION));
+        // A failed test leaves a warm cache and pins nothing.
+        assert_eq!(tracker.get_pinned_worker("failing", CACHE_RETENTION), None);
+        assert!(tracker.has_recent_build("a", "failing", CacheUse::Test, 2 * hour));
+        for project in ["refused", "old", "future", "undated", "local"] {
+            assert_eq!(
+                tracker.estimate_warmth("a", project, CacheUse::Build),
+                0.0,
+                "{project}"
+            );
+            assert!(tracker.get_last_success_worker(project).is_none());
+        }
+    }
+
+    #[test]
+    fn restored_affinity_stays_within_the_tracker_limits() {
+        let _guard = test_guard!();
+        let workers = HashSet::from(["a".to_string()]);
+        let builds: Vec<_> = (0..5_000_i64)
+            .map(|age| {
+                let project = format!("project-{age}");
+                let age = chrono::Duration::seconds(age + 1);
+                finished_build(1, &project, "a", "cargo build", 0, age)
+            })
+            .collect();
+        let mut tracker = CacheTracker::new();
+        assert_eq!(tracker.restore(&builds, &workers, CACHE_RETENTION), 5_000);
+        assert_eq!(tracker.workers["a"].len(), tracker.max_projects_per_worker);
+        assert_eq!(
+            tracker.last_success_by_project.len(),
+            tracker.max_success_projects
+        );
+        assert!(tracker.workers["a"].contains_key("project-0"));
+        assert!(!tracker.workers["a"].contains_key("project-4999"));
     }
 
     // =========================================================================
@@ -10373,7 +10807,14 @@ printf 'cargo 1.99.0\n'
     #[tokio::test]
     async fn a_final_refusal_is_not_reported_as_a_disk_or_slot_wait() {
         for full in ["disk", "slots"] {
-            for blocker in ["none", "critical", "topology"] {
+            for blocker in [
+                "none",
+                "critical",
+                "topology",
+                "converging",
+                "quarantined",
+                "unreliable",
+            ] {
                 let case = format!("full={full}, blocker={blocker}");
                 let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
                 let history = Arc::new(crate::history::BuildHistory::new(10));
@@ -10418,6 +10859,31 @@ printf 'cargo 1.99.0\n'
                         capabilities.projects_root_ok = Some(false);
                         worker.set_capabilities(capabilities).await;
                     }
+                    "converging" => {
+                        let convergence =
+                            Arc::new(crate::repo_convergence::RepoConvergenceService::new(
+                                crate::events::EventBus::new(64),
+                            ));
+                        convergence
+                            .mark_converging(&WorkerId::new("free-small"))
+                            .await;
+                        selector.set_repo_convergence(convergence);
+                    }
+                    "quarantined" => {
+                        let mut reliability = ReliabilityAggregator::new(ReliabilityConfig {
+                            weights: process_only_weights(),
+                            quarantine_threshold: 0.05,
+                            ..ReliabilityConfig::default()
+                        });
+                        reliability.set_remediation(
+                            seeded_remediation_pipeline("free-small", &[2001, 2002]).await,
+                        );
+                        selector.set_reliability(Arc::new(reliability));
+                    }
+                    "unreliable" => {
+                        selector.config.min_success_rate = 0.8;
+                        worker.record_failure(None).await;
+                    }
                     _ => {}
                 }
 
@@ -10425,9 +10891,12 @@ printf 'cargo 1.99.0\n'
                     .select_with_exclusions(&pool, &request, &HashSet::new())
                     .await;
                 assert!(result.worker.is_none(), "{case}");
+                // The slots of an unreliable worker are waited for, its disk
+                // is not.
+                let waits = blocker == "none" || (blocker, full) == ("unreliable", "slots");
                 assert_eq!(
                     result.reason == SelectionReason::AllWorkersBusy,
-                    blocker == "none",
+                    waits,
                     "{case}: {:?}",
                     result.reason
                 );
@@ -10440,6 +10909,9 @@ printf 'cargo 1.99.0\n'
                 let expected = match (blocker, full) {
                     ("critical", _) => "pressure.critical",
                     ("topology", _) => "topology.preflight_failed",
+                    ("converging", _) => "convergence.in_progress",
+                    ("quarantined", _) => "reliability.quarantined",
+                    ("unreliable", "disk") => "health.below_min_success_rate",
                     (_, "disk") => "disk_headroom_reserved",
                     _ => "slots.insufficient",
                 };
@@ -10567,7 +11039,7 @@ printf 'cargo 1.99.0\n'
     #[tokio::test]
     async fn reported_21_gib_test_moves_to_safe_worker_and_small_control_still_runs() {
         let pool = WorkerPool::new();
-        for (id, free) in [("hz3", 33.0), ("spare", 80.0)] {
+        for (id, free) in [("hz3", 32.0), ("spare", 80.0)] {
             let worker = make_worker(id, 8, 80.0);
             prepare_fixture_worker(
                 &worker,
@@ -10649,7 +11121,7 @@ printf 'cargo 1.99.0\n'
         request.preferred_workers = vec![WorkerId::new("hz3")];
         assert!(selector.select(&pool, &request).await.worker.is_none());
 
-        // 33 free minus the 13 GiB floor cannot fund the 21 GiB workload,
+        // 32 free minus the 13 GiB floor cannot fund the 21 GiB workload,
         // but the measured 2 GiB workload has a guarded 4 GiB budget and fits.
         request.project = "small".into();
         assert_eq!(
@@ -10705,7 +11177,7 @@ printf 'cargo 1.99.0\n'
                 .build_disk_budget(&request)
                 .unwrap()
                 .max_growth_bytes,
-            4 * rch_common::BuildDiskBudget::GIB
+            8 * rch_common::BuildDiskBudget::GIB
         );
         request.disk_headroom_gib = 12;
         assert_eq!(
@@ -11553,6 +12025,58 @@ printf 'cargo 1.99.0\n'
                     3
                 );
             }
+        }
+    }
+
+    /// bd-j8p0d: the request may not use a smaller worker while a full-size
+    /// one is busy, so holding the smaller one only kept newer builds off it.
+    #[tokio::test]
+    async fn no_smaller_worker_is_a_hold_candidate_while_a_full_size_one_is_busy() {
+        for high_load in [false, true] {
+            let (pool, mut selector, request) = active_project_capacity_fixture().await;
+            selector.config.max_load_per_core = Some(2.0);
+            let full_size = make_worker("full-size", request.estimated_cores, 80.0);
+            prepare_fixture_worker(
+                &full_size,
+                Some("1.97.0-nightly"),
+                PressureState::Healthy,
+                "healthy",
+            )
+            .await;
+            let mut capabilities = full_size.capabilities().await;
+            capabilities.build_disk_free_gb = Some(100.0);
+            capabilities.build_disk_total_gb = Some(200.0);
+            capabilities.num_cpus = Some(8);
+            capabilities.load_avg_1 = Some(if high_load { 64.0 } else { 1.0 });
+            full_size.set_capabilities(capabilities).await;
+            pool.add_worker_state(full_size).await;
+            let full_size = pool.get(&WorkerId::new("full-size")).await.unwrap();
+            for worker in pool.all_workers().await {
+                let slots = worker.available_slots().await;
+                assert!(worker.reserve_slots(slots).await);
+            }
+            let (waiting, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &HashSet::new(), true)
+                .await;
+            assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+            // A high load keeps the full-size worker from being held, too.
+            let expected = if high_load {
+                HashSet::new()
+            } else {
+                HashSet::from(["full-size".to_string()])
+            };
+            assert_eq!(candidates, expected, "high load: {high_load}");
+
+            // Without it, the smaller ones are what the request waits for.
+            full_size.set_status(WorkerStatus::Drained).await;
+            let (waiting, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &HashSet::new(), true)
+                .await;
+            assert_eq!(waiting.reason, SelectionReason::AllWorkersBusy);
+            assert_eq!(
+                candidates,
+                HashSet::from(["active-project".to_string(), "free-small".to_string()])
+            );
         }
     }
 
@@ -14605,6 +15129,230 @@ printf 'cargo 1.99.0\n'
             ask(&windows, &[]).await,
             SelectionReason::AllWorkersUnreachable
         );
+    }
+
+    /// bd-jpfso: one health probe that ran into its time limit ended the wait
+    /// of 80 builds on 2026-12-22. It took the only usable worker out of the
+    /// pool, and that read as a final "all workers unreachable".
+    #[tokio::test]
+    async fn a_request_waits_out_a_missed_probe_but_not_an_outage() {
+        async fn ask(pool: &WorkerPool, pins: &[&str]) -> (Option<String>, SelectionReason) {
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "waiting",
+                "estimated_cores": 2,
+                "required_runtime": RequiredRuntime::Rust,
+                "preferred_workers": pins,
+            }))
+            .unwrap();
+            let selector = budgeted_fixture_selector(pool, WorkerSelector::default()).await;
+            let result = selector.select(pool, &request).await;
+            let worker = match result.worker {
+                Some(worker) => Some(worker.config.read().await.id.to_string()),
+                None => None,
+            };
+            (worker, result.reason)
+        }
+        async fn reported(id: &str, rustc: Option<&str>) -> (WorkerPool, Arc<WorkerState>) {
+            let pool = WorkerPool::new();
+            let state = make_worker(id, 4, 80.0);
+            prepare_fixture_worker(&state, rustc, PressureState::Healthy, "healthy").await;
+            pool.add_worker_state(state).await;
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            (pool, worker)
+        }
+        let circuit = CircuitBreakerConfig::default();
+        assert!(circuit.failure_threshold > 1);
+        let interval = Duration::from_secs(30);
+        let busy = (None, SelectionReason::AllWorkersBusy);
+        let unreachable = (None, SelectionReason::AllWorkersUnreachable);
+
+        // Every miss short of the outage threshold leaves the request waiting,
+        // and none of them places it.
+        let (pool, worker) = reported("only", Some("1.87.0")).await;
+        assert_eq!(ask(&pool, &[]).await.0.as_deref(), Some("only"));
+        for missed in 1..circuit.failure_threshold {
+            worker
+                .record_transport_result(false, interval, &circuit)
+                .await;
+            assert_eq!(ask(&pool, &[]).await, busy, "{missed} missed");
+            assert_eq!(ask(&pool, &["only"]).await, busy, "{missed} missed");
+        }
+        // It cannot help a request that may not use it.
+        assert_eq!(ask(&pool, &["elsewhere"]).await, unreachable);
+        // The next good probe, and the report that follows it, admit the request.
+        worker
+            .record_transport_result(true, interval, &circuit)
+            .await;
+        prepare_fixture_worker(&worker, Some("1.87.0"), PressureState::Healthy, "healthy").await;
+        assert_eq!(ask(&pool, &[]).await.0.as_deref(), Some("only"));
+
+        // A declared outage is an answer.
+        for _ in 0..circuit.failure_threshold {
+            worker
+                .record_transport_result(false, interval, &circuit)
+                .await;
+        }
+        assert!(worker.transport_is_down().await);
+        assert_eq!(ask(&pool, &[]).await, unreachable);
+
+        // So is an open circuit, whatever the connection does.
+        let (pool, worker) = reported("tripped", Some("1.87.0")).await;
+        worker
+            .record_transport_result(false, interval, &circuit)
+            .await;
+        worker.open_circuit().await;
+        assert_eq!(
+            ask(&pool, &[]).await,
+            (None, SelectionReason::AllCircuitsOpen)
+        );
+
+        // So is an operator who takes the worker away.
+        for drained in [false, true] {
+            let (pool, worker) = reported("withdrawn", Some("1.87.0")).await;
+            worker
+                .record_transport_result(false, interval, &circuit)
+                .await;
+            if drained {
+                worker.drain().await;
+            } else {
+                worker.disable(Some("maintenance".into())).await;
+            }
+            assert_eq!(ask(&pool, &[]).await, unreachable, "drained: {drained}");
+        }
+
+        // Another worker that refuses for a reason of its own ends no wait.
+        let (pool, worker) = reported("missed", Some("1.87.0")).await;
+        let full = make_worker("full", 4, 80.0);
+        prepare_fixture_worker(&full, Some("1.87.0"), PressureState::Critical, "disk").await;
+        pool.add_worker_state(full).await;
+        worker
+            .record_transport_result(false, interval, &circuit)
+            .await;
+        assert_eq!(ask(&pool, &[]).await, busy);
+        let (_, reason) = ask(&pool, &["full"]).await;
+        assert!(
+            matches!(reason, SelectionReason::NoAdmissibleWorkers(_)),
+            "{reason}"
+        );
+
+        // A worker without the needed tool would refuse after its next good
+        // probe too.
+        let (pool, worker) = reported("toolless", None).await;
+        worker
+            .record_transport_result(false, interval, &circuit)
+            .await;
+        assert_eq!(ask(&pool, &[]).await, unreachable);
+    }
+
+    /// bd-6h6nr: a request that already waits sits out a short outage of a
+    /// worker it could use, however the worker went out of service.
+    #[tokio::test]
+    async fn a_waiter_sits_out_a_short_outage_of_a_usable_worker() {
+        const MINUTE_MS: i64 = 60_000;
+        let circuit = CircuitBreakerConfig::default();
+        let refusals = [
+            SelectionReason::AllWorkersUnreachable,
+            SelectionReason::AllCircuitsOpen,
+            SelectionReason::NoMatchingWorkers,
+            // A half-open worker without a free probe slot is skipped before
+            // its tools are read.
+            SelectionReason::NoWorkersWithRuntime("Rust".into()),
+        ];
+        for case in [
+            "connection",
+            "circuit",
+            "half-open",
+            "drained",
+            "disabled",
+            "quarantined",
+        ] {
+            for minutes_ago in [1, 20] {
+                let pool = WorkerPool::new();
+                let state = make_worker("only", 4, 80.0);
+                prepare_fixture_worker(&state, Some("1.87.0"), PressureState::Healthy, "healthy")
+                    .await;
+                pool.add_worker_state(state).await;
+                let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+                let selector = budgeted_fixture_selector(&pool, WorkerSelector::default()).await;
+                let now = chrono::Utc::now().timestamp_millis();
+                worker.record_probe_time(now - minutes_ago * MINUTE_MS, true);
+                match case {
+                    // A slow health command: the worker still connects.
+                    "circuit" => {
+                        worker.open_circuit().await;
+                        worker.apply_health_status(WorkerStatus::Unreachable).await;
+                    }
+                    // The first build after an outage took the only probe slot.
+                    "half-open" => {
+                        worker.open_circuit().await;
+                        worker.half_open_circuit().await;
+                        while worker.start_probe(&circuit).await {}
+                    }
+                    _ => {
+                        for _ in 0..circuit.failure_threshold {
+                            worker
+                                .record_transport_result(false, Duration::from_secs(30), &circuit)
+                                .await;
+                        }
+                    }
+                }
+                match case {
+                    "drained" => worker.drain().await,
+                    "disabled" => worker.disable(Some("maintenance".into())).await,
+                    "quarantined" => {
+                        worker
+                            .enter_bypass(rch_common::BypassFailureClass::WorkerBinary)
+                            .await;
+                    }
+                    _ => {}
+                }
+                let ask = async |pin: &str, queued: bool, patient: bool| {
+                    let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                        "project": "waiting",
+                        "estimated_cores": 2,
+                        "required_runtime": RequiredRuntime::Rust,
+                        "preferred_workers": [pin],
+                    }))
+                    .unwrap();
+                    let wait = WaitRules {
+                        queued,
+                        patient,
+                        own_builds: HashSet::new(),
+                    };
+                    let (result, _) = selector
+                        .select_with_queue_candidates_and_convergence(
+                            &pool,
+                            &request,
+                            &HashSet::new(),
+                            wait,
+                            None,
+                        )
+                        .await;
+                    assert!(result.worker.is_none(), "{case}, {minutes_ago} min");
+                    result.reason
+                };
+                let context = format!("{case}, {minutes_ago} min");
+                let sits_out =
+                    minutes_ago == 1 && ["connection", "circuit", "half-open"].contains(&case);
+                let waiting = ask("only", true, true).await;
+                if sits_out {
+                    assert_eq!(waiting, SelectionReason::AllWorkersBusy, "{context}");
+                } else {
+                    assert!(refusals.contains(&waiting), "{context}: {waiting}");
+                }
+                // A new request gets its refusal at once, a build that may run
+                // locally does that, and nobody waits for a worker the request
+                // may not use.
+                for (pin, queued, patient) in [
+                    ("only", false, true),
+                    ("only", true, false),
+                    ("elsewhere", true, true),
+                ] {
+                    let reason = ask(pin, queued, patient).await;
+                    assert!(refusals.contains(&reason), "{context}, {pin}: {reason}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -18074,7 +18822,7 @@ printf 'cargo 1.99.0\n'
                     &pool,
                     &req_a_pinned,
                     &HashSet::new(),
-                    false,
+                    WaitRules::default(),
                     Some(&scope_a),
                 )
                 .await;

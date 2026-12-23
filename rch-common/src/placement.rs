@@ -538,6 +538,7 @@ impl RequestedWorkerFacts {
                         | "slots.request_exceeds_capacity"
                         | "disk_headroom_reserved"
                         | "disk_headroom_awaiting_probe"
+                        | "queue.held_for_older_build"
                 )
             });
         let admission_denial_code =
@@ -595,6 +596,7 @@ impl RequestedWorkerFacts {
                             | "slots.request_exceeds_capacity"
                             | "disk_headroom_reserved"
                             | "disk_headroom_awaiting_probe"
+                            | "queue.held_for_older_build"
                             | "disk_headroom_unknown"
                             | "disk_headroom_stale"
                             | "disk_headroom_insufficient"
@@ -1817,6 +1819,7 @@ mod tests {
             "slots.request_exceeds_capacity",
             "disk_headroom_reserved",
             "disk_headroom_awaiting_probe",
+            "queue.held_for_older_build",
         ] {
             for configured in [None, Some(8)] {
                 let mut diagnostic = admissibility_diagnostic();

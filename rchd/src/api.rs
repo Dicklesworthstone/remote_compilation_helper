@@ -134,6 +134,10 @@ enum ApiRequest {
         /// Requested queue duration and whether a compile explicitly opted in
         /// to a longer batch wait.
         queue_wait: QueueWait,
+        /// The client refuses the build, instead of running it locally, if no
+        /// worker takes it (`remote_only=1`). Not part of the queue identity:
+        /// a daemon that ignored the key may have queued the waiter.
+        remote_only: bool,
         /// Report which worker would be chosen without reserving slots or
         /// opening a durable build (`rch diagnose`).
         dry_run: bool,
@@ -969,6 +973,7 @@ async fn handle_connection_with_metrics(
             local_wrapper_id,
             wait_for_worker,
             queue_wait,
+            remote_only,
             dry_run,
             resume_queued,
             default_job_cores,
@@ -992,6 +997,7 @@ async fn handle_connection_with_metrics(
                     default_job_cores,
                     wait_for_worker,
                     queue_wait,
+                    remote_only,
                     local_wrapper_id,
                     resume_queued,
                     convergence_scope.as_ref(),
@@ -2598,6 +2604,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut cores_default = false;
     let mut wait_timeout_value = None;
     let mut batch_wait = false;
+    let mut remote_only = false;
     let mut toolchain = None;
     let mut required_runtime = RequiredRuntime::default();
     let mut command_priority = CommandPriority::Normal;
@@ -2679,6 +2686,9 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             "queue_wait_class" => {
                 anyhow::ensure!(!batch_wait && value == "batch", "invalid queue wait class");
                 batch_wait = true;
+            }
+            "remote_only" => {
+                remote_only = value == "1" || value.eq_ignore_ascii_case("true");
             }
             "toolchain" => {
                 let json = percent_unescape_query_value(value);
@@ -2843,6 +2853,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         },
         wait_for_worker,
         queue_wait,
+        remote_only,
         local_wrapper_id,
         dry_run,
         resume_queued,
@@ -3645,6 +3656,7 @@ async fn handle_select_worker_request(
         default_job_cores,
         wait_for_worker,
         wait,
+        false,
         local_wrapper_id,
         resume_queued,
         None,
@@ -3659,6 +3671,7 @@ async fn handle_select_worker_request_with_convergence(
     default_job_cores: bool,
     wait_for_worker: bool,
     wait: impl Into<QueueWait>,
+    remote_only: bool,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
     convergence_scope: Option<&SelectionConvergenceScope>,
@@ -3670,6 +3683,7 @@ async fn handle_select_worker_request_with_convergence(
         default_job_cores,
         wait_for_worker,
         wait.into(),
+        remote_only,
         local_wrapper_id,
         resume_queued,
         convergence_scope,
@@ -3691,6 +3705,7 @@ async fn handle_select_worker_request_inner(
     default_job_cores: bool,
     wait_for_worker: bool,
     wait: QueueWait,
+    remote_only: bool,
     local_wrapper_id: Option<String>,
     resume_queued: bool,
     convergence_scope: Option<&SelectionConvergenceScope>,
@@ -3785,10 +3800,12 @@ async fn handle_select_worker_request_inner(
         ));
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attempt_select_and_reserve(
         ctx: &DaemonContext,
         request: &SelectionRequest,
         default_job_cores: bool,
+        patient: bool,
         local_wrapper_id: Option<String>,
         waiter: Option<&QueuedWaiterClaim>,
         queue_candidates: &mut std::collections::HashSet<String>,
@@ -3839,19 +3856,30 @@ async fn handle_select_worker_request_inner(
             // this request. Steer off it only when selection actually picks it,
             // so a request the worker would refuse anyway keeps its own reason.
             let held_worker = ctx.history.queue_hold_against(waiter);
-            let mut steered_off_hold = false;
+            // The hold can begin or move while this request selects, so record
+            // each worker it was turned away from.
+            let mut steered_off: Vec<String> = Vec::new();
 
             loop {
                 // Start anew for every retry and waiter promotion. Only the
                 // round that actually wins the reservation travels with it.
                 let selection_start = Instant::now();
+                let rules = crate::selection::WaitRules {
+                    queued: waiter.is_some(),
+                    patient,
+                    own_builds: project_holds
+                        .iter()
+                        .filter(|(_, cause)| matches!(cause, ProjectExclusion::LanesFull(_)))
+                        .map(|(worker, _)| worker.clone())
+                        .collect(),
+                };
                 let (result, candidates) = ctx
                     .worker_selector
                     .select_with_queue_candidates_and_convergence(
                         &ctx.pool,
                         request,
                         &excluded_worker_ids,
-                        waiter.is_some(),
+                        rules,
                         convergence_scope,
                     )
                     .await;
@@ -3864,6 +3892,9 @@ async fn handle_select_worker_request_inner(
                 let Some(worker) = result.worker else {
                     if let Some(diagnostics) = selection_diagnostics.as_mut() {
                         describe_project_exclusions(diagnostics, &project_holds);
+                        for held in &steered_off {
+                            describe_held_worker(diagnostics, held);
+                        }
                     }
                     if local_wrapper_id
                         .as_deref()
@@ -3875,7 +3906,7 @@ async fn handle_select_worker_request_inner(
                     return Ok(SelectionResponse {
                         worker: None,
                         // The held worker would have taken it: busy, so it can queue.
-                        reason: if steered_off_hold
+                        reason: if !steered_off.is_empty()
                             && selection_reason != SelectionReason::SourceTopologyIncompatible
                         {
                             SelectionReason::AllWorkersBusy
@@ -3902,7 +3933,7 @@ async fn handle_select_worker_request_inner(
                     && ctx.history.queue_hold_against(waiter).as_deref()
                         == Some(selected_worker_id.as_str())
                 {
-                    steered_off_hold = true;
+                    steered_off.push(selected_worker_id.as_str().to_string());
                     excluded_worker_ids.insert(selected_worker_id.as_str().to_string());
                     continue;
                 }
@@ -4067,7 +4098,14 @@ async fn handle_select_worker_request_inner(
                                 excluded_worker_ids.extend(project_holds.keys().cloned());
                             } else {
                                 if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
-                                    steered_off_hold = true;
+                                    steered_off.push(id.as_str().to_string());
+                                } else {
+                                    // Another build of this project may have taken the
+                                    // lane since this request read the holds. Read them
+                                    // again, or the request is refused instead of
+                                    // waiting for that build (bd-ufkoa).
+                                    project_holds = project_exclusions(ctx, &request.project);
+                                    excluded_worker_ids.extend(project_holds.keys().cloned());
                                 }
                                 excluded_worker_ids.insert(id.as_str().to_string());
                             }
@@ -4184,6 +4222,10 @@ async fn handle_select_worker_request_inner(
         response
     }
 
+    // A build that could run locally does so instead of waiting for its own
+    // project's builds or for a worker that went away. One with nowhere else
+    // to go, or that asked for a long wait, waits for both.
+    let patient = wait_for_worker && (remote_only || matches!(wait, QueueWait::Batch { .. }));
     let mut queue_candidates = std::collections::HashSet::new();
     let mut initial = if resumed.is_some() {
         SelectionResponse {
@@ -4197,6 +4239,7 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
+            patient,
             local_wrapper_id.clone(),
             None,
             &mut queue_candidates,
@@ -4458,6 +4501,7 @@ async fn handle_select_worker_request_inner(
             ctx,
             &request,
             default_job_cores,
+            patient,
             local_wrapper_id.clone(),
             Some(&waiter),
             &mut queue_candidates,
@@ -4521,8 +4565,19 @@ async fn handle_select_worker_request_inner(
             && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER
         {
             let current = ctx.history.queue_hold_of(queued.id);
+            let mut held_elsewhere = std::collections::HashMap::new();
+            for id in &queue_candidates {
+                if let Some(worker) = ctx.pool.get(&WorkerId::new(id)).await {
+                    held_elsewhere.insert(id.clone(), worker.slots_held_elsewhere().await);
+                }
+            }
             match response.diagnostics.as_ref().and_then(|diagnostics| {
-                queue_hold_candidate(diagnostics, &queue_candidates, current.as_deref())
+                drainable_queue_hold(
+                    diagnostics,
+                    &queue_candidates,
+                    &held_elsewhere,
+                    current.as_deref(),
+                )
             }) {
                 Some(worker_id) => {
                     if ctx.history.claim_queue_hold(
@@ -4611,6 +4666,36 @@ impl Drop for QueueWaitEnd<'_> {
         self.history.release_queue_hold(self.queue_id);
         self.history.forget_queue_blockers(self.queue_id);
     }
+}
+
+/// A hold keeps this daemon's newer builds off a worker. It cannot keep other
+/// dispatchers' off, so hold a worker they fill only if there is no other
+/// (bd-5pl5r). They fill it if the slots they leave are too few to start the
+/// request there.
+fn drainable_queue_hold(
+    diagnostics: &rch_common::SelectionDiagnostics,
+    queue_candidates: &std::collections::HashSet<String>,
+    held_elsewhere: &std::collections::HashMap<String, u32>,
+    current: Option<&str>,
+) -> Option<String> {
+    let drainable = diagnostics
+        .workers
+        .iter()
+        .filter(|worker| {
+            let id = worker.worker_id.as_str();
+            let elsewhere = held_elsewhere.get(id).copied().unwrap_or(0);
+            // An undersized worker takes the request with a single free slot.
+            let needed = if worker.total_slots < diagnostics.estimated_cores {
+                1
+            } else {
+                diagnostics.estimated_cores
+            };
+            queue_candidates.contains(id) && worker.total_slots.saturating_sub(elsewhere) >= needed
+        })
+        .map(|worker| worker.worker_id.as_str().to_string())
+        .collect();
+    queue_hold_candidate(diagnostics, &drainable, current)
+        .or_else(|| queue_hold_candidate(diagnostics, queue_candidates, current))
 }
 
 /// Hold only a worker that this selection round checked for suitability.
@@ -4801,7 +4886,13 @@ async fn maintain_client_leases(
     }
 }
 
-async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
+/// How long one restart-readiness scan may take, and how long a query waits for
+/// the scan another query is running.
+const CLIENT_LEASE_SCAN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// `patience` is how long to wait for a scan that is already running. Zero
+/// reports that scan's progress at once.
+async fn bounded_client_lease_scan(ctx: &DaemonContext, patience: Duration) -> Result<Vec<String>> {
     // Retain the permit inside the blocking task even if a caller times out.
     // A stuck filesystem therefore cannot create an unbounded pile of scans.
     // A timed-out census keeps settling verdicts into the shared cache, so a
@@ -4812,7 +4903,8 @@ async fn bounded_client_lease_scan(ctx: &DaemonContext) -> Result<Vec<String>> {
     run_reported_client_lease_scan(
         ctx.client_lease_scans.clone(),
         Some(census.clone()),
-        Duration::from_secs(3),
+        patience,
+        CLIENT_LEASE_SCAN_TIMEOUT,
         move |progress| {
             inspect_client_leases(
                 &lease_dir,
@@ -4857,7 +4949,7 @@ async fn run_bounded_client_lease_scan(
     timeout: Duration,
     scan: impl FnOnce(&ClientLeaseScanProgress) -> Result<Vec<String>> + Send + 'static,
 ) -> Result<Vec<String>> {
-    run_reported_client_lease_scan(scans, None, timeout, scan).await
+    run_reported_client_lease_scan(scans, None, Duration::ZERO, timeout, scan).await
 }
 
 /// `in_flight` publishes this census's progress while it holds the permit, so
@@ -4865,10 +4957,16 @@ async fn run_bounded_client_lease_scan(
 async fn run_reported_client_lease_scan(
     scans: std::sync::Arc<tokio::sync::Semaphore>,
     in_flight: Option<Arc<ClientLeaseCensus>>,
+    patience: Duration,
     timeout: Duration,
     scan: impl FnOnce(&ClientLeaseScanProgress) -> Result<Vec<String>> + Send + 'static,
 ) -> Result<Vec<String>> {
-    let Ok(permit) = scans.try_acquire_owned() else {
+    let mut permit = scans.clone().try_acquire_owned().ok();
+    if permit.is_none() && !patience.is_zero() {
+        let turn = tokio::time::timeout(patience, scans.acquire_owned()).await;
+        permit = turn.ok().and_then(Result::ok);
+    }
+    let Some(permit) = permit else {
         let running = in_flight.as_ref().and_then(|census| census.in_flight());
         return Err(match running {
             Some(progress) => anyhow!(
@@ -4910,14 +5008,33 @@ async fn admission_response(
     admission: &mut RestartAdmissionState,
     include_leases: bool,
 ) -> RestartAdmissionResponse {
-    let scan = if include_leases {
-        bounded_client_lease_scan(ctx).await
-    } else {
-        Ok(Vec::new())
-    };
+    // This guard is exclusive: only an abandoned scan can still be running, and
+    // waiting for that would hold up every selection.
+    let scan = client_leases_if(ctx, include_leases, Duration::ZERO).await;
     // The scan can outlive the operator or its deadline. Never return a stale
     // successful acquisition after recovery has invalidated its fence.
     admission.recover(Instant::now(), maintenance_wall_ms());
+    admission_report(ctx, admission, include_leases, scan)
+}
+
+async fn client_leases_if(
+    ctx: &DaemonContext,
+    include_leases: bool,
+    patience: Duration,
+) -> Result<Vec<String>> {
+    if include_leases {
+        bounded_client_lease_scan(ctx, patience).await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn admission_report(
+    ctx: &DaemonContext,
+    admission: &RestartAdmissionState,
+    include_leases: bool,
+    scan: Result<Vec<String>>,
+) -> RestartAdmissionResponse {
     let mut response = admission.snapshot(Instant::now(), ctx.history.ownership_failure_reason());
     // A build whose wrapper exited here long ago has nobody to interrupt,
     // and its durable ownership survives the restart. Waiting on it made
@@ -5108,6 +5225,19 @@ pub(crate) async fn restart_admission_snapshot(
     ctx: &DaemonContext,
     include_leases: bool,
 ) -> RestartAdmissionResponse {
+    // As in `recover_restart_admission`: a selection holds a shared guard for as
+    // long as it probes workers. A writer waits for the slowest probe, and every
+    // later selection waits behind the writer. Without maintenance in progress
+    // there is nothing to recover, so `/status` only reads.
+    {
+        let admission = ctx.admission_barrier.read().await;
+        if !admission.needs_recovery_check() {
+            // Readers overlap, and only one scan runs at a time. Take turns: an
+            // error here makes `rch update` refuse.
+            let scan = client_leases_if(ctx, include_leases, CLIENT_LEASE_SCAN_TIMEOUT).await;
+            return admission_report(ctx, &admission, include_leases, scan);
+        }
+    }
     let mut admission = ctx.admission_barrier.write().await;
     admission.recover(Instant::now(), maintenance_wall_ms());
     let response = admission_response(ctx, &mut admission, include_leases).await;
@@ -6084,11 +6214,13 @@ fn project_exclusions(
 ) -> std::collections::HashMap<String, ProjectExclusion> {
     // A worker is full for this project once every one of its project lanes
     // holds an active build (bd-sgvod; one lane unless daemon.toml says more).
+    let limit =
+        |worker: &str| crate::history::project_lane_limit(project, ctx.pool.project_lanes(worker));
     let mut excluded: std::collections::HashMap<String, ProjectExclusion> = ctx
         .history
         .project_lane_occupancy(project)
         .into_iter()
-        .filter(|(worker, lanes)| lanes.count >= ctx.pool.project_lanes(worker) as usize)
+        .filter(|(worker, lanes)| lanes.count >= limit(worker) as usize)
         .map(|(worker, lanes)| (worker, ProjectExclusion::LanesFull(lanes)))
         .collect();
     let owners = ctx.history.source_fence_owners(project, |wrapper| {
@@ -6150,9 +6282,34 @@ pub(crate) fn describe_project_exclusions(
             .any(|code| code == "active_project_exclusion")
         {
             worker.final_reason = cause.reason();
-            worker.reason_codes.push(cause.reason_code().to_string());
+            crate::selection::push_reason_code(&mut worker.reason_codes, cause.reason_code());
         }
     }
+}
+
+/// Selection was told to leave this worker out because an older waiting build
+/// holds it. The row must not blame a build of the same project (bd-zlyrt).
+pub(crate) fn describe_held_worker(
+    diagnostics: &mut rch_common::SelectionDiagnostics,
+    worker_id: &str,
+) {
+    let Some(worker) = diagnostics.workers.iter_mut().find(|worker| {
+        worker.worker_id.as_str() == worker_id
+            && worker
+                .reason_codes
+                .iter()
+                .any(|code| code == "active_project_exclusion")
+    }) else {
+        return;
+    };
+    worker
+        .reason_codes
+        .retain(|code| code != "active_project_exclusion");
+    crate::selection::push_reason_code(&mut worker.reason_codes, "queue.held_for_older_build");
+    worker.active_project_excluded = false;
+    worker.final_reason = "kept free for an older build that is waiting for it".into();
+    diagnostics.active_project_exclusion_count =
+        diagnostics.active_project_exclusion_count.saturating_sub(1);
 }
 
 pub(crate) fn lease_owns_unretired_source(lease: &DurableJobLease) -> bool {
@@ -6971,9 +7128,25 @@ struct WorkerCapacity {
 struct PoolCapacity {
     workers: usize,
     slots: u32,
+    /// A worker would count, but running builds have reserved its disk.
+    disk_reserved: bool,
 }
 
 impl PoolCapacity {
+    fn readiness(
+        &self,
+        admission: &RestartAdmissionResponse,
+        observed_unix_ms: u64,
+    ) -> PoolReadiness {
+        let observed =
+            PoolReadiness::observe(admission, self.workers, self.slots, observed_unix_ms);
+        if self.disk_reserved {
+            observed.with_disk_reserved()
+        } else {
+            observed
+        }
+    }
+
     /// Use the same observations for the worker rows and the pool summary.
     async fn sample(
         &mut self,
@@ -7012,8 +7185,23 @@ impl PoolCapacity {
             && pressure.state != crate::disk_pressure::PressureState::Critical
             && ctx.worker_selector.health_allows_selection(&circuit_stats)
         {
-            self.workers += 1;
-            self.slots = self.slots.saturating_add(free_slots);
+            use crate::disk_pressure::DiskHeadroomAvailability;
+            match ctx
+                .worker_selector
+                .smallest_build_disk(worker, worker_id)
+                .await
+            {
+                // Selection takes a new sample before it turns down a worker
+                // whose last one is outdated but had room.
+                DiskHeadroomAvailability::Available
+                | DiskHeadroomAvailability::AwaitingProbe(_) => {
+                    self.workers += 1;
+                    self.slots = self.slots.saturating_add(free_slots);
+                }
+                DiskHeadroomAvailability::Reserved(_) => self.disk_reserved = true,
+                // Too small, or never measured. Selection refuses both.
+                DiskHeadroomAvailability::Unavailable(_) => {}
+            }
         }
         WorkerCapacity {
             admin_disable,
@@ -7039,7 +7227,7 @@ pub(crate) async fn handle_ready(ctx: &DaemonContext) -> PoolReadiness {
     recover_restart_admission(ctx).await;
     let gate = ctx.admission_barrier.read().await;
     let admission = gate.snapshot(Instant::now(), ctx.history.ownership_failure_reason());
-    PoolReadiness::observe(&admission, capacity.workers, capacity.slots, observed)
+    capacity.readiness(&admission, observed)
 }
 
 /// Handle a budget status request.
@@ -7704,8 +7892,7 @@ pub(crate) async fn handle_status(ctx: &DaemonContext) -> Result<DaemonFullStatu
     );
 
     let admission = restart_admission_snapshot(ctx, false).await;
-    let readiness =
-        PoolReadiness::observe(&admission, capacity.workers, capacity.slots, now_unix_ms);
+    let readiness = capacity.readiness(&admission, now_unix_ms);
     Ok(DaemonFullStatus {
         daemon: DaemonStatusInfo {
             pid: ctx.pid,
@@ -8432,6 +8619,7 @@ async fn handle_self_test_load_canary(
         false,
         true,
         QueueWait::Standard(Some(timeout_secs)),
+        false,
         Some(request.submission_id.clone()),
         false,
         None,
@@ -8976,6 +9164,7 @@ mod tests {
         benchmark_queue::BenchmarkQueue,
         benchmark_scheduler::{BenchmarkScheduler, BenchmarkTriggerHandle, SchedulerConfig},
         events::EventBus,
+        set_test_build_disk,
     };
     use chrono::Duration as ChronoDuration;
     use rch_common::test_guard;
@@ -9077,21 +9266,6 @@ mod tests {
             .unwrap();
         task.await.unwrap().unwrap();
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
-    }
-
-    async fn set_test_build_disk(pool: &WorkerPool, worker_id: &str, free_gib: f64) {
-        let worker = pool.get(&WorkerId::new(worker_id)).await.unwrap();
-        let mut capabilities = worker.capabilities().await;
-        capabilities.build_disk_free_gb = Some(free_gib);
-        capabilities.build_disk_total_gb = Some(200.0);
-        // A `remote_base` override is a second required build root. Since
-        // 3de1c974 pressure is Critical until a probe measures it, so a healthy
-        // probe of such a worker reports both filesystems.
-        if let Some(staging) = capabilities.staging_disk.as_mut() {
-            staging.free_gb = Some(free_gib);
-            staging.total_gb = Some(200.0);
-        }
-        worker.set_capabilities(capabilities).await;
     }
 
     /// Interrupt the actual waiting handler only after its queue row is durable,
@@ -10764,13 +10938,13 @@ mod tests {
     async fn worker_growth_cap_matches_socket_preview_and_two_durable_admissions() {
         let _guard = test_guard!();
         let gib = rch_common::BuildDiskBudget::GIB;
-        // 60 GiB free with a 10 GiB floor can fund one 40 GiB cold job,
-        // or two 20 GiB capped ones, even with an explicit larger request.
+        // 35 GiB free with a 10 GiB floor can fund one 20 GiB cold job,
+        // or two 12 GiB capped ones, even with an explicit larger request.
         for (cap, requested, accepted) in [
             (None, 0, 1),
             (Some(80), 0, 1),
-            (Some(20), 0, 2),
-            (Some(20), 48, 2),
+            (Some(12), 0, 2),
+            (Some(12), 48, 2),
         ] {
             let dir = tempfile::Builder::new()
                 .disable_cleanup(true)
@@ -10784,13 +10958,13 @@ mod tests {
                 cap.and_then(std::num::NonZeroU32::new),
             );
             pool.add_worker(config).await;
-            set_test_build_disk(&pool, "small", 60.0).await;
+            set_test_build_disk(&pool, "small", 35.0).await;
             let mut ctx = make_test_context(pool);
             replace_test_history(
                 &mut ctx,
                 BuildHistory::new(10).with_persistence(path.clone()),
             );
-            let estimate = 40_u32.max(requested);
+            let estimate = 20_u32.max(requested);
             let allowance = estimate.min(cap.unwrap_or(u32::MAX));
             for attempt in 0..=accepted {
                 let preview: rch_common::admission_preview::PreviewRequest =
@@ -10884,9 +11058,9 @@ mod tests {
             let selected = response.worker.expect("cold build fits the spare worker");
             assert_eq!(selected.id.as_str(), "spare");
             let budget = selected.disk_budget.expect("automatic command budget");
-            assert_eq!(budget.max_growth_bytes, 40 * gib);
+            assert_eq!(budget.max_growth_bytes, 20 * gib);
             let build_id = response.build_id.unwrap();
-            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 20);
             let heartbeat = handle_build_heartbeat(
                 &ctx,
                 BuildHeartbeatRequest {
@@ -10921,7 +11095,7 @@ mod tests {
                     .learned_footprint_gib(project, "cargo test --workspace"),
                 None,
             );
-            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 20);
             handle_release_worker(&ctx, *receipt).await.unwrap();
             assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 0);
             assert_eq!(
@@ -10934,7 +11108,7 @@ mod tests {
         }
 
         // Startup must bind placement and admission to the same persisted
-        // measurements, including the failed build's conservative cold floor.
+        // measurements, including what the failed build had written by then.
         replace_test_history(
             &mut ctx,
             BuildHistory::load_from_file(&history_path, 100).unwrap(),
@@ -10942,7 +11116,7 @@ mod tests {
         assert_eq!(
             ctx.history
                 .learned_footprint_gib("frankennumpy", "cargo test --workspace"),
-            Some(32.0),
+            Some(21.0),
         );
         assert_eq!(
             ctx.history
@@ -10962,7 +11136,7 @@ mod tests {
         let preview_worker = preview.worker.expect("preview finds the safe spare");
         assert_eq!(preview_worker.id.as_str(), "spare");
         let expected_budget = preview_worker.disk_budget.unwrap();
-        assert_eq!(expected_budget.max_growth_bytes, 40 * gib);
+        assert_eq!(expected_budget.max_growth_bytes, 27 * gib);
         assert_eq!(expected_budget.min_free_bytes, 10 * gib);
         assert!(preview.build_id.is_none());
         assert!(ctx.history.active_builds().is_empty());
@@ -11005,7 +11179,7 @@ mod tests {
             .history
             .active_build(relocated.build_id.unwrap())
             .unwrap();
-        assert_eq!(active.disk_headroom_gib, 40);
+        assert_eq!(active.disk_headroom_gib, 27);
         assert_eq!(active.disk_floor_gib, 10);
 
         let mut small = request;
@@ -11024,7 +11198,7 @@ mod tests {
         assert_eq!(selected.id.as_str(), "hz3");
         assert_eq!(selected.disk_budget.unwrap().max_growth_bytes, 4 * gib);
         assert_eq!(ctx.history.reserved_disk_headroom_gib("hz3"), 4);
-        assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 40);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("spare"), 27);
         assert_eq!(ctx.history.active_builds().len(), 2);
     }
 
@@ -12502,6 +12676,442 @@ mod tests {
         assert_eq!(ctx.history.queue_depth(), 0);
     }
 
+    /// bd-jpfso: the wait loop ends on every reason but "busy", so one missed
+    /// probe of the only worker ended the wait of every queued build. So did an
+    /// outage of a minute (bd-6h6nr). A long one still does, and so does any
+    /// outage for a build that can run locally instead.
+    #[tokio::test]
+    async fn a_waiting_build_outlasts_a_missed_probe_and_a_short_outage() {
+        for (outage, answered_secs_ago, remote_only) in [
+            (false, None, false),
+            (true, Some(60), true),
+            (true, Some(60), false),
+            (true, Some(1200), true),
+        ] {
+            let gives_up = outage && !(remote_only && answered_secs_ago == Some(60));
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            set_test_build_disk(&pool, "only", 100.0).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            if let Some(secs) = answered_secs_ago {
+                let now = chrono::Utc::now().timestamp_millis();
+                worker.record_probe_time(now - secs * 1000, true);
+            }
+            assert!(worker.reserve_slots(4).await);
+            let ctx = make_test_context(pool.clone());
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "patient",
+                "estimated_cores": 2,
+            }))
+            .unwrap();
+            let circuit = rch_common::CircuitBreakerConfig::default();
+            let interval = Duration::from_secs(30);
+            // Longer than one poll of the wait loop.
+            let one_poll = Duration::from_millis(1300);
+            let probes = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while ctx.history.queue_depth() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the request must queue");
+                worker
+                    .record_transport_result(false, interval, &circuit)
+                    .await;
+                // A free slot on a worker that does not answer is no offer.
+                worker.release_slots(4).await;
+                tokio::time::sleep(one_poll).await;
+                assert_eq!(ctx.history.queue_depth(), 1, "one missed probe");
+                assert_eq!(worker.used_slots(), 0);
+                if outage {
+                    for _ in 1..circuit.failure_threshold {
+                        worker
+                            .record_transport_result(false, interval, &circuit)
+                            .await;
+                    }
+                    assert!(worker.transport_is_down().await);
+                    if !gives_up {
+                        tokio::time::sleep(one_poll).await;
+                        assert_eq!(ctx.history.queue_depth(), 1, "a short outage");
+                        assert_eq!(worker.used_slots(), 0);
+                    }
+                }
+                if !gives_up {
+                    worker
+                        .record_transport_result(true, interval, &circuit)
+                        .await;
+                    // The miss also voided the disk sample. The next one comes
+                    // seconds after the good probe; the wait lasts until then.
+                    tokio::time::sleep(one_poll).await;
+                    set_test_build_disk(&pool, "only", 100.0).await;
+                }
+            };
+            let waiting = handle_select_worker_request_with_convergence(
+                &ctx,
+                request,
+                false,
+                true,
+                Some(30),
+                remote_only,
+                None,
+                false,
+                None,
+            );
+            let (response, ()) = tokio::join!(waiting, probes);
+            let response = response.unwrap();
+            assert_eq!(ctx.history.queue_depth(), 0);
+            if gives_up {
+                assert!(response.worker.is_none());
+                assert_eq!(response.reason, SelectionReason::AllWorkersUnreachable);
+            } else {
+                let selected = response.worker.expect("placed after the good probe");
+                assert_eq!(selected.id.as_str(), "only");
+            }
+        }
+    }
+
+    /// A daemon with one worker, which runs a build of `crowded`.
+    async fn context_with_own_build_running() -> (DaemonContext, SelectionRequest, u64) {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("only", 4)).await;
+        set_test_build_disk(&pool, "only", 100.0).await;
+        let ctx = make_test_context(pool);
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "crowded",
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+        let running = handle_select_worker(&ctx, request.clone(), false, None)
+            .await
+            .unwrap()
+            .build_id
+            .expect("the first build must start");
+        (ctx, request, running)
+    }
+
+    /// bd-70vsm: a build with nowhere else to go was refused at once while its
+    /// own project's build held the only worker that could run it.
+    #[tokio::test]
+    async fn a_remote_only_build_waits_for_its_own_projects_build_to_end() {
+        for (remote_only, wait) in [
+            (true, QueueWait::Standard(Some(30))),
+            (
+                false,
+                QueueWait::Batch {
+                    batch_wait_secs: 30,
+                },
+            ),
+        ] {
+            let (ctx, request, running) = context_with_own_build_running().await;
+            let ends = async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while ctx.history.queue_depth() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the request must queue");
+                // Longer than one poll of the wait loop.
+                tokio::time::sleep(Duration::from_millis(1300)).await;
+                assert_eq!(ctx.history.queue_depth(), 1);
+                assert_eq!(ctx.history.active_builds().len(), 1, "one build per lane");
+                ctx.history
+                    .finish_active_build(running, 0, Some(5), None, None)
+                    .expect("the first build ends");
+            };
+            let waiting = handle_select_worker_request_with_convergence(
+                &ctx,
+                request,
+                false,
+                true,
+                wait,
+                remote_only,
+                None,
+                false,
+                None,
+            );
+            let (response, ()) = tokio::join!(waiting, ends);
+            let response = response.unwrap();
+            // The rounds themselves must say busy. A refusal is counted as a
+            // local fallback, and one per second raised the fleet alarm.
+            for entry in ctx.worker_selector.get_audit_log(None).await {
+                assert!(!entry.reason.contains("NoAdmissible"), "{}", entry.reason);
+            }
+            assert_eq!(response.worker.expect("placed").id.as_str(), "only");
+            assert_ne!(response.build_id, Some(running));
+            assert_eq!(ctx.history.queue_depth(), 0);
+        }
+    }
+
+    /// bd-ufkoa: clean-overlay builds of one target pool take turns on a
+    /// worker. The second one was still sent there, and waited for up to an
+    /// hour with its slots and disk reserved.
+    #[tokio::test]
+    async fn an_overlay_build_is_not_sent_behind_another_of_its_pool() {
+        let pool = WorkerPool::new();
+        for id in ["first", "second"] {
+            pool.add_worker(make_test_worker(id, 8)).await;
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
+        let ctx = make_test_context(pool.clone());
+        let request = |target_pool: &str, invocation: &str| -> SelectionRequest {
+            serde_json::from_value(serde_json::json!({
+                "project": rch_common::pooled_target_key::overlay_build_identity(
+                    "crowded",
+                    Some(target_pool),
+                    &blake3::hash(invocation.as_bytes()),
+                ),
+                "estimated_cores": 2,
+            }))
+            .unwrap()
+        };
+        let place = async |request: SelectionRequest| {
+            let placed = handle_select_worker(&ctx, request, false, None)
+                .await
+                .unwrap();
+            let id = placed.worker.expect("a worker is free").id;
+            (id.as_str().to_string(), placed.build_id.unwrap())
+        };
+        let (one, running) = place(request("dev", "1")).await;
+        // The warm target pins the pool to the first worker. A build of it must
+        // still go elsewhere while another one runs there.
+        let second = request("dev", "2");
+        ctx.worker_selector
+            .record_success(&one, &second.project)
+            .await;
+        assert_eq!(
+            ctx.worker_selector
+                .get_pinned_worker(&second.project)
+                .await
+                .as_deref(),
+            Some(one.as_str())
+        );
+        let (two, _) = place(second).await;
+        assert_ne!(one, two);
+        // Another pool has a source and target of its own.
+        place(request("release", "3")).await;
+
+        // Both workers run this pool. The third build waits in the queue, where
+        // it holds nothing, and takes the worker that comes free.
+        let used = async || {
+            let mut used = 0;
+            for worker in pool.all_workers().await {
+                used += worker.used_slots();
+            }
+            used
+        };
+        let before = used().await;
+        let ends = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_depth() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the request must queue");
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(ctx.history.queue_depth(), 1);
+            assert_eq!(used().await, before);
+            ctx.history
+                .finish_active_build(running, 0, Some(5), None, None)
+                .expect("the first build ends");
+        };
+        let waiting = handle_select_worker_request_with_convergence(
+            &ctx,
+            request("dev", "4"),
+            false,
+            true,
+            QueueWait::Standard(Some(30)),
+            true,
+            None,
+            false,
+            None,
+        );
+        let (response, ()) = tokio::join!(waiting, ends);
+        assert_eq!(response.unwrap().worker.expect("placed").id.as_str(), one);
+    }
+
+    /// A selection can probe a stalled worker for 15 s. A status request must
+    /// neither wait for it nor, by asking for the barrier as a writer, make
+    /// every later selection wait too.
+    #[tokio::test]
+    async fn status_waits_for_no_selection_and_holds_up_none() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("only", 8)).await;
+        set_test_build_disk(&pool, "only", 100.0).await;
+        let ctx = make_test_context(pool);
+        let probing = ctx.admission_barrier.read().await;
+        let status = tokio::time::timeout(Duration::from_secs(5), handle_status(&ctx))
+            .await
+            .expect("status waits for a selection")
+            .unwrap();
+        assert_eq!(status.daemon.slots_available, 8);
+        assert!(
+            !restart_admission_snapshot(&ctx, false)
+                .await
+                .admission_closed
+        );
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": "other",
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+        let placed = tokio::time::timeout(
+            Duration::from_secs(5),
+            handle_select_worker(&ctx, request, false, None),
+        )
+        .await
+        .expect("a selection waits for another one")
+        .unwrap();
+        assert_eq!(placed.worker.expect("placed").id.as_str(), "only");
+        drop(probing);
+
+        // Reading alone still shows that a shutdown has closed the barrier.
+        ctx.admission_barrier.write().await.begin_shutdown();
+        assert!(
+            restart_admission_snapshot(&ctx, false)
+                .await
+                .admission_closed
+        );
+    }
+
+    /// Two builds of one pool ask at the same time. The one that finds the lane
+    /// taken when it reserves must wait like one that saw it taken from the start.
+    #[tokio::test]
+    async fn the_loser_of_a_race_for_a_lane_waits_for_the_winner() {
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("only", 8)).await;
+        set_test_build_disk(&pool, "only", 100.0).await;
+        let ctx = make_test_context(pool.clone());
+        let identity = |invocation: &str| {
+            rch_common::pooled_target_key::overlay_build_identity(
+                "crowded",
+                Some("dev"),
+                &blake3::hash(invocation.as_bytes()),
+            )
+        };
+        let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+            "project": identity("loser"),
+            "estimated_cores": 2,
+        }))
+        .unwrap();
+        // This lock stops the request between its choice and its reservation.
+        let audit = ctx.worker_selector.audit_log.write().await;
+        let wins = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ctx.history.queue_depth(), 0);
+            let winner = ctx.history.start_active_build(
+                identity("winner"),
+                "only".into(),
+                "cargo check".into(),
+                1,
+                2,
+                BuildLocation::Remote,
+            );
+            drop(audit);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_depth() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the loser must queue");
+            ctx.history
+                .finish_active_build(winner.id, 0, Some(5), None, None)
+                .expect("the winner ends");
+        };
+        let waiting = handle_select_worker_request_with_convergence(
+            &ctx,
+            request,
+            false,
+            true,
+            QueueWait::Standard(Some(30)),
+            true,
+            None,
+            false,
+            None,
+        );
+        let (response, ()) = tokio::join!(waiting, wins);
+        let response = response.unwrap();
+        assert_eq!(
+            response.worker.expect("placed").id.as_str(),
+            "only",
+            "{:?}",
+            response.reason
+        );
+    }
+
+    /// Waiting helps only a build that asked to wait, cannot run locally, and
+    /// could use the worker once its project's build ends.
+    #[tokio::test]
+    async fn a_build_its_own_project_blocks_is_still_refused_when_waiting_is_no_help() {
+        for case in ["no wait", "may run locally", "no runtime", "fenced"] {
+            let refused = if case == "no runtime" {
+                SelectionReason::NoWorkersWithRuntime("Bun".into())
+            } else {
+                SelectionReason::NoAdmissibleWorkers("active_project_exclusion=1".into())
+            };
+            let (ctx, mut request, running) = context_with_own_build_running().await;
+            match case {
+                "no runtime" => request.required_runtime = RequiredRuntime::Bun,
+                "fenced" => {
+                    // The build ended, but the worker's own checkout of the
+                    // project refuses every upload for as long as it is there.
+                    ctx.history
+                        .finish_active_build(running, 1, Some(5), None, None);
+                    ctx.history.fence_live_checkout("crowded", "only");
+                }
+                _ => {}
+            }
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle_select_worker_request_with_convergence(
+                    &ctx,
+                    request,
+                    false,
+                    case != "no wait",
+                    QueueWait::Standard(Some(30)),
+                    case != "may run locally",
+                    None,
+                    false,
+                    None,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: must not wait"))
+            .unwrap();
+            assert!(response.worker.is_none(), "{case}");
+            assert_eq!(response.reason, refused, "{case}");
+            assert_eq!(ctx.history.queue_depth(), 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn remote_only_is_not_part_of_the_queue_identity() {
+        let parse = |suffix: &str| {
+            let ApiRequest::SelectWorker {
+                request,
+                queue_wait,
+                remote_only,
+                ..
+            } = parse_request(&format!(
+                "GET /select-worker?project=p&wait=1&wait_timeout_secs=9{suffix}"
+            ))
+            .unwrap()
+            else {
+                panic!("expected selection")
+            };
+            let digest = queue_selection_digest(&request, queue_wait).unwrap();
+            (remote_only, digest)
+        };
+        let (plain, digest) = parse("");
+        assert!(!plain);
+        // A waiter queued by a daemon that ignored the key must resume.
+        assert_eq!(parse("&remote_only=1"), (true, digest));
+        assert_eq!(parse("&remote_only=0"), (false, digest));
+    }
+
     /// bd-cub1a: a worker whose CPU slots other dispatchers hold refuses a
     /// build only after its source upload. The request must wait instead, and
     /// start once a report shows room.
@@ -12536,6 +13146,7 @@ mod tests {
         assert_eq!(worker.used_slots(), 0);
         // The pool summary shows the one slot that is really free.
         assert_eq!(handle_ready(&ctx).await.total_available_slots, 1);
+        assert_eq!(worker.slots_held_elsewhere().await, 3);
 
         let finish = async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -12580,8 +13191,121 @@ mod tests {
                 .unwrap();
             worker.set_capabilities(report(6)).await;
             assert_eq!(worker.available_slots().await, free, "{phase:?}");
+            assert_eq!(worker.slots_held_elsewhere().await, 2 - free, "{phase:?}");
             assert_eq!(handle_ready(&ctx).await.total_available_slots, free);
         }
+    }
+
+    /// bd-8u95x: `/ready` said yes for minutes in which every build was
+    /// refused, because running builds had reserved the disk.
+    #[tokio::test]
+    async fn a_pool_without_disk_for_any_build_is_not_ready() {
+        // 100 GiB free, of which 10 are the floor and 2 the smallest budget.
+        for (reserved_gib, has_room) in [(88, true), (89, false)] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("only", 4)).await;
+            set_test_build_disk(&pool, "only", 100.0).await;
+            let worker = pool.get(&WorkerId::new("only")).await.unwrap();
+            let ctx = make_test_context(pool.clone());
+            let running = ctx
+                .history
+                .try_start_active_build_with_waiter(
+                    "other".into(),
+                    "only".into(),
+                    "cargo build".into(),
+                    0,
+                    Some("other-wrapper".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    crate::disk_pressure::DiskHeadroomAdmission {
+                        requested_gib: reserved_gib,
+                        floor_gib: 10,
+                        capacity: worker.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let ready = handle_ready(&ctx).await;
+            let status = handle_status(&ctx).await.unwrap();
+            assert_eq!(ready.workers_available, has_room, "{reserved_gib}");
+            assert_eq!(status.readiness.reason, ready.reason);
+            assert_eq!(
+                status.daemon.slots_available, ready.total_available_slots,
+                "{reserved_gib}"
+            );
+            if has_room {
+                assert_eq!(ready.reason, None);
+                continue;
+            }
+            assert_eq!(ready.reason.as_deref(), Some("disk_reserved"));
+            assert!(
+                status
+                    .readiness
+                    .is_current(&status.admission, status.readiness.observed_unix_ms)
+            );
+            let request: SelectionRequest = serde_json::from_value(serde_json::json!({
+                "project": "mine",
+                "command": "cargo check -p mine",
+                "estimated_cores": 1,
+            }))
+            .unwrap();
+            let refused = handle_select_worker(&ctx, request, false, None)
+                .await
+                .unwrap();
+            assert!(refused.worker.is_none());
+
+            // Another worker with room answers for the pool, with its own
+            // slots only.
+            pool.add_worker(make_test_worker("second", 2)).await;
+            set_test_build_disk(&pool, "second", 100.0).await;
+            let ready = handle_ready(&ctx).await;
+            assert_eq!(ready.reason, None);
+            assert_eq!(ready.total_available_slots, 2);
+            pool.set_status(&WorkerId::new("second"), WorkerStatus::Disabled)
+                .await;
+
+            ctx.history
+                .finish_active_build(running.id, 0, None, None, None)
+                .unwrap();
+            set_test_build_disk(&pool, "only", 100.0).await;
+            assert_eq!(handle_ready(&ctx).await.reason, None);
+        }
+        // Disk that other dispatchers' builds hold there counts the same.
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("shared", 4)).await;
+        let worker = pool.get(&WorkerId::new("shared")).await.unwrap();
+        let ctx = make_test_context(pool);
+        let gib = rch_common::BuildDiskBudget::GIB;
+        for (reserved_gib, reason) in [(89, Some("disk_reserved")), (88, None)] {
+            worker
+                .set_capabilities(WorkerCapabilities {
+                    build_disk_free_gb: Some(100.0),
+                    build_disk_total_gb: Some(200.0),
+                    build_disk_reservations_v1: vec![rch_common::types::BuildDiskReservation {
+                        free_bytes: 100 * gib,
+                        reserved_bytes: reserved_gib * gib,
+                        floor_bytes: 10 * gib,
+                        written_bytes: 0,
+                    }],
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(handle_ready(&ctx).await.reason.as_deref(), reason);
+        }
+        // Waiting does not help where the disk is too small for any build.
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("small", 4)).await;
+        set_test_build_disk(&pool, "small", 11.0).await;
+        let small = pool.get(&WorkerId::new("small")).await.unwrap();
+        assert_ne!(
+            small.pressure_assessment().await.state,
+            PressureState::Critical
+        );
+        let ready = handle_ready(&make_test_context(pool)).await;
+        assert_eq!(ready.reason.as_deref(), Some("no_workers_available"));
     }
 
     /// bd-skhca, bd-zuqsa: other dispatchers fill a worker between selection
@@ -13090,7 +13814,8 @@ mod tests {
         for (context, owned) in [(&first, 0), (&second, 1)] {
             let mut expected = vec![live_ids[owned].clone(), live_ids[2].clone()];
             expected.sort();
-            assert_eq!(bounded_client_lease_scan(context).await.unwrap(), expected);
+            let blocking = bounded_client_lease_scan(context, Duration::ZERO).await;
+            assert_eq!(blocking.unwrap(), expected);
         }
         bounded_client_lease_maintenance(
             &first,
@@ -13204,7 +13929,7 @@ mod tests {
             let bytes = serde_json::to_vec(&lease).unwrap();
             write_private_test_journal(&path, &bytes);
             assert!(
-                bounded_client_lease_scan(&ctx)
+                bounded_client_lease_scan(&ctx, Duration::ZERO)
                     .await
                     .unwrap_err()
                     .to_string()
@@ -13843,7 +14568,7 @@ mod tests {
     async fn drain_poll(ctx: &DaemonContext) -> Vec<String> {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            match bounded_client_lease_scan(ctx).await {
+            match bounded_client_lease_scan(ctx, Duration::ZERO).await {
                 Ok(blocked) => return blocked,
                 Err(error)
                     if Instant::now() < deadline
@@ -13896,7 +14621,7 @@ mod tests {
         let (garbled, garbled_lease) = &settled[0];
         std::fs::write(garbled, b"{").unwrap();
         let started = Instant::now();
-        let warm = bounded_client_lease_scan(&ctx)
+        let warm = bounded_client_lease_scan(&ctx, Duration::ZERO)
             .await
             .expect("a warm drain poll must not reread settled history");
         assert_eq!(warm, live_id);
@@ -13906,7 +14631,9 @@ mod tests {
         // garbled bytes now fail the census closed, and a valid
         // republication settles it again.
         publish_test_journal(garbled, b"{");
-        let error = bounded_client_lease_scan(&ctx).await.unwrap_err();
+        let error = bounded_client_lease_scan(&ctx, Duration::ZERO)
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("cannot parse"), "{error:#}");
         publish_test_journal(garbled, &serde_json::to_vec(garbled_lease).unwrap());
         assert_eq!(drain_poll(&ctx).await, live_id);
@@ -14139,6 +14866,7 @@ mod tests {
         let running = tokio::spawn(run_reported_client_lease_scan(
             scans.clone(),
             Some(census.clone()),
+            Duration::ZERO,
             Duration::from_secs(60),
             move |progress| {
                 progress.journals.store(7, Ordering::Relaxed);
@@ -14152,6 +14880,7 @@ mod tests {
         let refused = run_reported_client_lease_scan(
             scans.clone(),
             Some(census.clone()),
+            Duration::ZERO,
             Duration::from_secs(5),
             |_| panic!("a running census must not start another"),
         )
@@ -14165,6 +14894,22 @@ mod tests {
         release_tx.send(()).unwrap();
         assert!(running.await.unwrap().unwrap().is_empty());
         assert!(census.in_flight().is_none());
+    }
+
+    /// `rch update` refuses when the scan reports an error. Two queries at the
+    /// same time are no error: the second waits, then makes its own scan.
+    #[tokio::test]
+    async fn readiness_queries_take_turns_instead_of_failing() {
+        let ctx = make_test_context(WorkerPool::new());
+        let other_query = ctx.client_lease_scans.clone().try_acquire_owned().unwrap();
+        let other_query_ends = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(other_query);
+        };
+        let (answer, ()) = tokio::join!(restart_admission_snapshot(&ctx, true), other_query_ends);
+        assert_eq!(answer.client_lease_scan_error, None);
+        assert!(!answer.admission_closed);
+        assert_eq!(ctx.client_lease_scans.available_permits(), 1);
     }
 
     #[test]
@@ -14472,7 +15217,8 @@ mod tests {
             first.exists(),
             "an existing cleanup must retain its maintenance budget"
         );
-        assert!(bounded_client_lease_scan(&ctx).await.unwrap().is_empty());
+        let blocking = bounded_client_lease_scan(&ctx, Duration::ZERO).await;
+        assert!(blocking.unwrap().is_empty());
         assert_eq!(ctx.client_lease_scans.available_permits(), 1);
         drop(permit);
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -16026,6 +16772,47 @@ mod tests {
         );
     }
 
+    /// bd-5pl5r: a hold cannot drain a worker that other dispatchers fill.
+    #[test]
+    fn a_worker_this_daemon_can_drain_is_held_before_one_others_fill() {
+        let mut diagnostics = rch_common::SelectionDiagnostics {
+            required_runtime: RequiredRuntime::default(),
+            estimated_cores: 4,
+            min_success_rate: 0.0,
+            fallback_min_success_rate: 0.0,
+            active_project_exclusion_count: 0,
+            full_queue_limit: None,
+            workers: vec![
+                hold_diagnostic("others", 1, 16, &["slots.insufficient"]),
+                hold_diagnostic("own", 0, 4, &["slots.insufficient"]),
+            ],
+        };
+        let checked = std::collections::HashSet::from(["others".into(), "own".into()]);
+        let hold = |diagnostics: &rch_common::SelectionDiagnostics, elsewhere, current| {
+            let elsewhere = std::collections::HashMap::from([("others".to_string(), elsewhere)]);
+            drainable_queue_hold(diagnostics, &checked, &elsewhere, current)
+        };
+        assert_eq!(hold(&diagnostics, 13, None).as_deref(), Some("own"));
+        // They took it after the hold began, so the hold moves and stays.
+        assert_eq!(
+            hold(&diagnostics, 13, Some("others")).as_deref(),
+            Some("own")
+        );
+        assert_eq!(hold(&diagnostics, 0, Some("own")).as_deref(), Some("own"));
+        // Four slots are left to this daemon's builds: enough for the request.
+        assert_eq!(hold(&diagnostics, 12, None).as_deref(), Some("others"));
+        // With no other worker, keep newer builds from what does come free.
+        diagnostics.workers.pop();
+        assert_eq!(hold(&diagnostics, 16, None).as_deref(), Some("others"));
+        // One slot is enough on a worker that is smaller than the request.
+        diagnostics.workers = vec![
+            hold_diagnostic("others", 0, 3, &["slots.request_exceeds_capacity"]),
+            hold_diagnostic("own", 0, 2, &["slots.request_exceeds_capacity"]),
+        ];
+        assert_eq!(hold(&diagnostics, 2, None).as_deref(), Some("others"));
+        assert_eq!(hold(&diagnostics, 3, None).as_deref(), Some("own"));
+    }
+
     #[test]
     fn full_size_queue_waiter_takes_priority_over_degraded_hold() {
         let mut diagnostics = rch_common::SelectionDiagnostics {
@@ -16156,6 +16943,26 @@ mod tests {
         assert!(blocked.worker.is_none());
         assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
         assert!(ctx.history.active_builds().is_empty());
+        // The answer names the hold, not a build of its own project (bd-zlyrt).
+        let diagnostics = blocked.diagnostics.unwrap();
+        assert_eq!(diagnostics.active_project_exclusion_count, 0);
+        let row = &diagnostics.workers[0];
+        assert_eq!(row.reason_codes, ["queue.held_for_older_build"]);
+        assert!(!row.active_project_excluded);
+        let mut pinned = request(2003);
+        pinned.preferred_workers = vec![WorkerId::new("held")];
+        let blocked = handle_select_worker(&ctx, pinned, false, None)
+            .await
+            .unwrap();
+        assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+        let outcome = rch_common::placement::evaluate_requested_worker(
+            &rch_common::placement::RequestedWorkerFacts::from_diagnostic(
+                "held",
+                &blocked.diagnostics.unwrap().workers[0],
+            ),
+        );
+        assert_eq!(outcome.retryable, Some(true));
+        assert!(outcome.next_action.unwrap().contains("RCH_QUEUE_WHEN_BUSY"));
 
         // Once the waiter leaves the queue, the worker is selectable again.
         ctx.history.release_queue_hold(queued.id);
@@ -16234,6 +17041,14 @@ mod tests {
         let blocked = selecting.await.unwrap();
         assert!(blocked.worker.is_none());
         assert_eq!(blocked.reason, SelectionReason::AllWorkersBusy);
+        // The hold began after this request had read it, and is still named.
+        let codes = &blocked.diagnostics.unwrap().workers[0].reason_codes;
+        assert!(
+            codes
+                .iter()
+                .any(|code| code == "queue.held_for_older_build")
+        );
+        assert!(!codes.iter().any(|code| code == "active_project_exclusion"));
         assert_eq!(worker.used_slots(), 0);
         assert!(ctx.history.active_builds().is_empty());
         assert!(worker.can_probe(&ctx.worker_selector.circuit_config).await);
@@ -17937,6 +18752,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 8)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
         let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
         let mut ctx = make_test_context(pool);
         replace_test_history(
@@ -18774,6 +19590,7 @@ mod tests {
     async fn test_handle_ready_respects_selection_health_floor_and_half_open_budget() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 4)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
         let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
         let ctx = make_test_context(pool);
         worker.record_failure(None).await;
@@ -18804,6 +19621,7 @@ mod tests {
         use tower::ServiceExt;
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 4)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
         let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
         worker.set_status(WorkerStatus::Degraded).await;
         let ctx = make_test_context(pool);
@@ -18897,6 +19715,11 @@ mod tests {
         pool.add_worker(make_test_worker("worker1", 8)).await;
         let ctx = make_test_context(pool);
 
+        // Nothing is known of the worker yet, so no build would get it.
+        let response = handle_ready(&ctx).await;
+        assert_eq!(response.reason.as_deref(), Some("no_workers_available"));
+
+        set_test_build_disk(&ctx.pool, "worker1", 100.0).await;
         let response = handle_ready(&ctx).await;
         assert_eq!(response.status, "ready");
         assert!(response.workers_available);
@@ -18918,6 +19741,7 @@ mod tests {
     async fn test_handle_ready_all_slots_used() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 4)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
 
         // Reserve all slots
         let worker = pool.get(&WorkerId::new("worker1")).await.unwrap();
@@ -18932,9 +19756,10 @@ mod tests {
     #[tokio::test]
     async fn test_handle_ready_ignores_non_assignable_workers_with_free_slots() {
         let pool = WorkerPool::new();
-        pool.add_worker(make_test_worker("drained", 4)).await;
-        pool.add_worker(make_test_worker("disabled", 4)).await;
-        pool.add_worker(make_test_worker("unreachable", 4)).await;
+        for id in ["drained", "disabled", "unreachable"] {
+            pool.add_worker(make_test_worker(id, 4)).await;
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
         pool.set_status(&WorkerId::new("drained"), WorkerStatus::Drained)
             .await;
         pool.set_status(&WorkerId::new("disabled"), WorkerStatus::Disabled)
@@ -18953,6 +19778,7 @@ mod tests {
     async fn test_handle_ready_ignores_open_circuit_workers_with_free_slots() {
         let pool = WorkerPool::new();
         pool.add_worker(make_test_worker("worker1", 4)).await;
+        set_test_build_disk(&pool, "worker1", 100.0).await;
         let worker = pool
             .get(&WorkerId::new("worker1"))
             .await
@@ -19115,7 +19941,8 @@ mod tests {
             );
         }
         let mut pinned = routed("worker=timing");
-        set_test_build_disk(&ctx.pool, "timing", 32.0).await;
+        // One GiB short of its 20 GiB budget and the 10 GiB floor.
+        set_test_build_disk(&ctx.pool, "timing", 29.0).await;
         assert!(
             handle_select_worker_dry_run(&ctx, &pinned)
                 .await
@@ -19133,7 +19960,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(admitted.worker.unwrap().id, id);
-        assert_eq!(ctx.history.reserved_disk_headroom_gib("timing"), 40);
+        assert_eq!(ctx.history.reserved_disk_headroom_gib("timing"), 20);
         assert_eq!(ctx.pool.get(&id).await.unwrap().used_slots(), 1);
         assert_eq!(handle_worker_enable(&ctx, &id).await.status, "ok");
         assert!(!AdminDisableStore::load(&path).pinned_only("timing"));
@@ -19821,6 +20648,7 @@ mod tests {
             let pool = WorkerPool::new();
             pool.add_worker(make_test_worker("worker1", 8)).await;
             pool.add_worker(make_test_worker("worker2", 8)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
             let mut ctx = make_test_context(pool.clone());
             let directory = tempfile::tempdir().unwrap();
             let store_path = directory.path().join("bypasses.json");
@@ -22878,6 +23706,8 @@ mod tests {
             let pool = WorkerPool::new().with_admin_disable_store(Arc::clone(&store));
             pool.add_worker(make_test_worker("worker1", 8)).await;
             pool.add_worker(make_test_worker("worker2", 4)).await;
+            set_test_build_disk(&pool, "worker1", 100.0).await;
+            set_test_build_disk(&pool, "worker2", 100.0).await;
             let mut ctx = make_test_context(pool);
             ctx.admin_disable_store = Some(Arc::clone(&store));
             ctx.pool
@@ -22946,6 +23776,11 @@ mod tests {
         pool.add_worker(make_test_worker("drained", 6)).await;
         pool.add_worker(make_test_worker("disabled", 10)).await;
         pool.add_worker(make_test_worker("open-circuit", 5)).await;
+        // A worker whose disk was never measured gets no build. All of these
+        // have room, so only their states can make the difference.
+        for id in ["healthy", "degraded", "drained", "disabled", "open-circuit"] {
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
 
         let healthy = pool
             .get(&WorkerId::new("healthy"))
@@ -23014,10 +23849,13 @@ mod tests {
                     .set_capabilities(WorkerCapabilities {
                         disk_free_gb: Some(25.0),
                         disk_total_gb: Some(926.0),
+                        build_disk_free_gb: Some(25.0),
+                        build_disk_total_gb: Some(926.0),
                         ..Default::default()
                     })
                     .await;
             } else {
+                set_test_build_disk(&pool, "w1", 100.0).await;
                 worker
                     .set_pressure_assessment(PressureAssessment {
                         state: PressureState::Critical,
@@ -23054,6 +23892,7 @@ mod tests {
             // A second, unpressured worker restores readiness and contributes
             // exactly its own slots.
             pool.add_worker(make_test_worker("w2", 4)).await;
+            set_test_build_disk(&pool, "w2", 100.0).await;
             let ctx = make_test_context(pool.clone());
             let status = handle_status(&ctx).await.unwrap();
             assert_eq!(status.daemon.slots_available, 4, "{case}");
@@ -23215,7 +24054,8 @@ mod tests {
             .await
             .unwrap();
             assert!(recovered.worker.is_some(), "{}", recovered.reason);
-            assert_eq!(ctx.history.reserved_disk_headroom_gib("large-disk"), 4);
+            // The 4 GiB it declared cannot lower the budget of a first check.
+            assert_eq!(ctx.history.reserved_disk_headroom_gib("large-disk"), 8);
         }
     }
 
@@ -24927,6 +25767,7 @@ mod tests {
                 false,
                 true,
                 QueueWait::Standard(Some(10)),
+                false,
                 Some("rchw-queued-reval".to_string()),
                 false,
                 Some(&scope_bg),
@@ -25056,6 +25897,7 @@ mod tests {
             false,
             true,
             QueueWait::Standard(Some(1)),
+            false,
             Some("rchw-queued-deadline".to_string()),
             false,
             Some(&scope),
