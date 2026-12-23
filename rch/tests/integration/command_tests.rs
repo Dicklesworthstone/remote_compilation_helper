@@ -366,6 +366,260 @@ fn admit_local_policy_and_strict_refusals_do_not_contact_the_dispatcher() {
     assert_eq!(diagnosis["dry_run"]["pipeline_steps"][0]["skipped"], true);
 }
 
+/// bd-epclq: `rch exec` ends through `process::exit`, which drops nothing. Its
+/// private copy of the selected files exists while it asks for a worker (this
+/// daemon only looks and hangs up) and must be gone once it has exited.
+#[cfg(unix)]
+#[test]
+fn clean_overlay_exec_leaves_no_private_copy_behind() {
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-copy-")
+        .disable_cleanup(true)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "tmp", "config", "projects/app/src"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    let project = base.join("projects/app");
+    std::os::unix::fs::symlink(base.join("projects"), base.join("alias")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"copyprobe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=RCH Test",
+            "-c",
+            "user.email=rch-test@example.invalid",
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "base",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status();
+        assert!(git.unwrap().success(), "git {args:?}");
+    }
+    std::fs::write(project.join("src/lib.rs"), "pub fn selected() {}\n").unwrap();
+    let socket = base.join("d.sock");
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {socket:?}\n[self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
+            base.join("projects"),
+            base.join("alias"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+
+    let copies = |temporary: &std::path::Path| {
+        std::fs::read_dir(temporary)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("rch-clean-overlay-files-")
+            })
+            .collect::<Vec<_>>()
+    };
+    let temporary = base.join("tmp");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (report, seen) = std::sync::mpsc::channel();
+    let watched = temporary.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let text = copies(&watched)
+                .iter()
+                .map(|copy| std::fs::read_to_string(copy.join("source/src/lib.rs")).unwrap())
+                .collect::<Vec<_>>();
+            drop(stream);
+            if report.send(text).is_err() {
+                return;
+            }
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+        .env_clear()
+        .env("HOME", base.join("home"))
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &temporary)
+        .env("RCH_CONFIG_DIR", base.join("config"))
+        .env("RCH_SOCKET_PATH", &socket)
+        .current_dir(&project)
+        .args(["--no-self-healing", "exec", "--base", "HEAD"])
+        .args(["--clean-overlay", "--overlay-path", "src/lib.rs"])
+        .args(["--", "cargo", "check"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let requests = seen.try_iter().collect::<Vec<_>>();
+    assert!(
+        requests
+            .iter()
+            .any(|copies| copies[..] == ["pub fn selected() {}\n"]),
+        "no private copy while asking for a worker: {requests:?} {output:?}"
+    );
+    assert_eq!(copies(&temporary), Vec::<std::path::PathBuf>::new());
+}
+
+/// bd-bc6l0: a commit without a toolchain file is built with the caller's own
+/// Rustup choice. The `rust-toolchain.toml` in the checkout is not committed, so
+/// it must not decide. Without any choice nobody is asked for a worker.
+#[cfg(unix)]
+#[test]
+fn clean_overlay_of_a_commit_without_a_toolchain_file_asks_for_the_callers_toolchain() {
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+
+    let root = tempfile::Builder::new()
+        .prefix("rch-nofile-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let base = root.path().canonicalize().unwrap();
+    for path in ["home", "tmp", "bin", "config", "state", "projects/app/src"] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+    }
+    let projects = base.join("projects");
+    let project = projects.join("app");
+    std::os::unix::fs::symlink(&projects, base.join("alias")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"nofile\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/lib.rs"), "").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &[
+            "-c",
+            "user.name=RCH Test",
+            "-c",
+            "user.email=rch-test@example.invalid",
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            "base",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status();
+        assert!(git.unwrap().success(), "git {args:?}");
+    }
+
+    // Rustup's answer depends on the folder it is asked in.
+    rch_common::testing::write_program(
+        &base.join("bin/rustup"),
+        "#!/bin/sh\n[ \"$*\" = show ] || exit 1\nprintf 'active toolchain\\n----------------\\n'\ncat active\n",
+        0o700,
+    );
+    let uncommitted = project.join("rust-toolchain.toml");
+    std::fs::write(&uncommitted, "[toolchain]\nchannel = \"beta\"\n").unwrap();
+    std::fs::write(
+        project.join("active"),
+        format!(
+            "name: beta-x86_64-unknown-linux-gnu\nactive because: overridden by '{}'\n",
+            uncommitted.display()
+        ),
+    )
+    .unwrap();
+
+    let socket = base.join("d.sock");
+    std::fs::write(
+        base.join("config/config.toml"),
+        format!(
+            "[general]\nsocket_path = {socket:?}\n[self_healing]\nhook_starts_daemon = false\n\
+             [path_topology]\ncanonical_root = {projects:?}\nalias_root = {:?}\n",
+            base.join("alias"),
+        ),
+    )
+    .unwrap();
+    std::fs::write(base.join("config/workers.toml"), "workers = []\n").unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (report, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut line = String::new();
+            let read = std::io::BufReader::new(stream.unwrap()).read_line(&mut line);
+            if read.is_err() || report.send(line).is_err() {
+                return;
+            }
+        }
+    });
+
+    let run = |active: &str| {
+        std::fs::write(projects.join("active"), active).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_rch"))
+            .env_clear()
+            .env("HOME", base.join("home"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", base.join("bin").display()),
+            )
+            .env("TMPDIR", base.join("tmp"))
+            .env("RCH_CONFIG_DIR", base.join("config"))
+            .env("RCH_STATE_HOME", base.join("state"))
+            .env("RCH_REQUIRE_REMOTE", "1")
+            .current_dir(&project)
+            .args(["--no-self-healing", "--json", "exec", "--base", "HEAD"])
+            .args(["--clean-overlay", "--no-overlay", "--", "cargo", "check"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        let selections = requests
+            .try_iter()
+            .filter(|request| request.starts_with("GET /select-worker?"))
+            .collect::<Vec<_>>();
+        (output, selections)
+    };
+
+    let (output, selections) =
+        run("name: 1.85.0-x86_64-unknown-linux-gnu\nactive because: it's the default toolchain\n");
+    assert!(!selections.is_empty(), "no selection: {output:?}");
+    for request in selections {
+        let sent = request
+            .split(['?', '&', ' '])
+            .find_map(|field| field.strip_prefix("toolchain="))
+            .unwrap_or_else(|| panic!("no toolchain in {request}"));
+        let toolchain: rch_common::ToolchainInfo =
+            serde_json::from_str(&urlencoding::decode(sent).unwrap()).unwrap();
+        assert_eq!(toolchain.rustup_toolchain(), "1.85.0", "{request}");
+    }
+
+    let (output, selections) = run("no active toolchain\n");
+    assert_eq!(selections, Vec::<String>::new(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_contains(&stderr, "client_toolchain_unresolved");
+    assert_contains(&stderr, "the selected commit has no rust-toolchain file");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let receipt: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_else(|| panic!("no receipt: {output:?}")),
+    )
+    .unwrap();
+    assert_eq!(receipt["outcome"], "refused", "{receipt}");
+    assert_eq!(receipt["refusal"]["command_started"], false, "{receipt}");
+}
+
 /// Exercise the real CLI and Unix-socket requests against a refusing protocol
 /// fixture. No worker is admitted and the compiler sentinel never builds.
 #[cfg(unix)]
@@ -5103,6 +5357,8 @@ enum FallbackDaemonFixture {
     UnconfirmedSelection,
     UnconfirmedSelectionWithWorkerEnv(&'static str),
     QueueTimeout,
+    /// A restart ends the first wait after more than a second.
+    QueueTimeoutAfterRestart,
     TransferSkipped {
         completion_exit: Option<i32>,
     },
@@ -5303,7 +5559,15 @@ impl FallbackDaemonServer {
                             | FallbackDaemonFixture::UnconfirmedSelectionWithWorkerEnv(_) => {
                                 json!({})
                             }
-                            FallbackDaemonFixture::QueueTimeout => json!({
+                            FallbackDaemonFixture::QueueTimeoutAfterRestart if asked == 1 => {
+                                std::thread::sleep(Duration::from_millis(1100));
+                                json!({
+                                    "worker": null,
+                                    "reason": {"selection_error": "restart_admission_barrier_active"},
+                                })
+                            }
+                            FallbackDaemonFixture::QueueTimeout
+                            | FallbackDaemonFixture::QueueTimeoutAfterRestart => json!({
                                 "worker": null,
                                 "reason": {"selection_error":"queue_timeout"},
                             }),
@@ -6117,6 +6381,41 @@ fn exec_queue_timeout_reports_no_reservation_and_no_payload() {
     ] {
         assert!(result.get(field).is_none(), "{field}: {result}");
     }
+}
+
+/// bd-qk7wt: a build that a restart sends back asks again as the same build. It
+/// must say how long it has waited, or it queues behind everything that came
+/// after it.
+#[cfg(unix)]
+#[test]
+fn exec_says_how_long_it_has_waited_when_a_restart_sends_it_back() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::QueueTimeoutAfterRestart,
+    );
+    assert_eq!(run.status.code(), Some(103), "{}", run.stderr);
+    let waited: Vec<_> = run
+        .daemon_requests
+        .iter()
+        .filter(|request| request.starts_with("GET /select-worker"))
+        .map(|request| {
+            assert!(request.contains("&wait=1&"), "{request}");
+            request
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("queue_waited_secs="))
+                .map(|secs| secs.parse::<u64>().unwrap())
+        })
+        .collect();
+    let [first, second] = waited[..] else {
+        panic!("two selections expected: {:?}", run.daemon_requests);
+    };
+    assert_eq!(first, None, "a new build has not waited yet");
+    // The bound only excludes nonsense; a busy machine may take a while.
+    assert!((1..600).contains(&second.unwrap()), "{second:?}");
 }
 
 #[cfg(unix)]

@@ -674,7 +674,7 @@ async fn validate_clean_overlay_source_inputs(
     let entries = super::selected_clean_overlay_source_tree(root, spec, false).await?;
     rch_common::cargo_path_deps::validate_selected_cargo_path(&entries, Path::new("."))
         .context("clean-overlay source namespace is not contained")?;
-    spec.verify_overlay_unchanged(root)
+    spec.verify_overlay_unchanged()
 }
 
 /// Go control files must belong to the whole selected source image. A live
@@ -2959,14 +2959,7 @@ async fn execute_remote_compilation_inner(
             root_pipeline = root_pipeline.with_owned_source_materialization();
         }
         if let Some(spec) = root_overlay {
-            root_pipeline = root_pipeline
-                .with_sync_include_patterns(clean_overlay_include_patterns(
-                    &entry.local_root,
-                    &spec.live_overlay_paths(),
-                )?)
-                .with_clean_overlay_deletions(&spec.overlay_deletions)?
-                .with_sync_delete(false)
-                .with_sync_checksum(true);
+            root_pipeline = spec.upload_overlay_only(root_pipeline)?;
             if let Some(stable_pool) = pooled_target_dir_override.as_ref() {
                 // Every selected root must become newer than the same cache
                 // whose dep-info may refer to any of its source files.
@@ -3134,7 +3127,7 @@ async fn execute_remote_compilation_inner(
         }
         let sync_attempt = if let Some(spec) = root_overlay {
             spec.verify_archive_attributes(&entry.local_root).await?;
-            spec.verify_overlay_unchanged(&entry.local_root)?;
+            spec.verify_overlay_unchanged()?;
             let submodule_archives = spec
                 .submodules
                 .iter()
@@ -3200,7 +3193,7 @@ async fn execute_remote_compilation_inner(
                 };
                 merge_sync_result(&base_result, &overlay_result)
             };
-            spec.verify_overlay_unchanged(&entry.local_root)?;
+            spec.verify_overlay_unchanged()?;
             if source_pair_pool.is_some() {
                 root_pipeline
                     .refresh_clean_overlay_source(
@@ -3211,6 +3204,7 @@ async fn execute_remote_compilation_inner(
                         overlay_remote_root.as_deref().context(
                             "clean-overlay freshness requires its owned retirement container",
                         )?,
+                        Duration::from_millis(result.duration_ms),
                     )
                     .await?;
             }
@@ -3982,6 +3976,7 @@ async fn execute_remote_compilation_inner(
                     source_container,
                     control,
                     &recovery_identity,
+                    Duration::from_millis(sync_result.duration_ms),
                 )
                 .await?;
             verify_owned_source_content_roots(
@@ -6554,19 +6549,14 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let pipeline = TransferPipeline::new(
-            root.clone(),
-            "go-selection".into(),
-            "selection-hash".into(),
-            TransferConfig::default(),
-        )
-        .with_sync_include_patterns(
-            clean_overlay_include_patterns(&root, &spec.live_overlay_paths()).unwrap(),
-        )
-        .with_clean_overlay_deletions(&spec.overlay_deletions)
-        .unwrap()
-        .with_sync_delete(false)
-        .with_sync_checksum(true);
+        let pipeline = spec
+            .upload_overlay_only(TransferPipeline::new(
+                root.clone(),
+                "go-selection".into(),
+                "selection-hash".into(),
+                TransferConfig::default(),
+            ))
+            .unwrap();
         let overlay_only = pipeline
             .enumerate_source_content_selection()
             .await
@@ -6759,7 +6749,9 @@ mod tests {
                 None,
                 64 * 1024,
                 64 * 1024,
-                tokio::time::Instant::now() + Duration::from_secs(20),
+                // Only stops a hang. On a busy worker 20 s was too short for
+                // these real tools (bd-hlz1y).
+                tokio::time::Instant::now() + Duration::from_secs(120),
             )
             .await
             .expect("real Git, rsync, Make and GCC must complete the native source regression")
@@ -8275,6 +8267,7 @@ exec sh -c "$cmd"
             overlay_paths: Vec::new(),
             overlay_deletions: Vec::new(),
             overlay_fingerprint: "c".repeat(64),
+            overlay_copy: None,
             submodules: Vec::new(),
             dependencies: Vec::new(),
             primary_directory: None,

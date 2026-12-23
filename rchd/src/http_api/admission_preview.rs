@@ -1493,6 +1493,7 @@ mod tests {
                     digest: [1; 32],
                     timeout_secs: 3600,
                 },
+                Duration::ZERO,
             )
             .unwrap();
         assert!(ctx.history.claim_queue_hold(

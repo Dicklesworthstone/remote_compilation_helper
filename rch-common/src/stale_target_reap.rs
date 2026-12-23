@@ -3387,6 +3387,65 @@ pub fn parse_retained_source_reports(stdout: &str) -> (Option<String>, Vec<Retai
     (status, entries)
 }
 
+/// What `rch-wkr scratch-gc` found in one mirror's `.rch-tmp` folder.
+///
+/// An entry is idle when it passes every rule of `prune-scratch`: nothing
+/// inside it changed for 24 hours, it holds no marker and no `.git`, and no
+/// process uses it. All other entries stay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScratchFolder {
+    pub path: String,
+    /// `ok`, `protected` (a `.sbh-protect` on the folder or above it) or
+    /// `refused` (a check failed; entries not counted yet were left alone).
+    pub status: String,
+    pub entries: u64,
+    pub idle: u64,
+    pub idle_kb: u64,
+    pub removed: u64,
+    pub removed_kb: u64,
+}
+
+/// Last line of a complete `scratch-gc` report. Without it the list was cut
+/// off and must not be read as "nothing else there".
+pub const SCRATCH_REPORT_END: &str = "RCH_SCRATCH_REPORT_END";
+
+/// Ask the worker for the idle temp folders of every mirror under `bases`, and
+/// with `apply` to remove them. Never part of a periodic sweep: only an
+/// operator's `rch gc --scratch` runs it (bd-8p44a).
+///
+/// # Errors
+/// Returns a message when a base is not a safe scan root.
+pub fn scratch_report_command(bases: &[String], apply: bool) -> Result<String, String> {
+    let operands = validate_discovery_roots(bases)?
+        .into_iter()
+        .map(|base| shell_escape::unix::escape(base.into()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
+        "{}\nrch_wkr_locate || {{ echo RCH_SCRATCH_REPORT_UNAVAILABLE >&2; exit 127; }}\n\"$RCH_WKR\" scratch-gc {}-- {operands}",
+        crate::wkr_locate::WKR_LOCATE_SHELL,
+        if apply { "--apply " } else { "" },
+    ))
+}
+
+/// Read a `scratch-gc` report.
+///
+/// # Errors
+/// Returns a message when the report is cut off or a line is not a report.
+pub fn parse_scratch_report(stdout: &str) -> Result<Vec<ScratchFolder>, String> {
+    let mut lines = stdout.lines().collect::<Vec<_>>();
+    if lines.pop() != Some(SCRATCH_REPORT_END) {
+        return Err("the worker's list of temp folders is cut off".to_string());
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            serde_json::from_str(line)
+                .map_err(|error| format!("invalid temp folder report {line:?}: {error}"))
+        })
+        .collect()
+}
+
 /// The roots one enumeration/sweep run actually looked at, as reported by the
 /// script itself (`RCH_GC_ROOT <kind> <path>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -3625,6 +3684,42 @@ mod tests {
 
     const POOL: &str = "/data/projects/repo/.rch-target-hz2-pool-deadbeef";
     const CACHE: &str = "/data/tmp/rch-cargo-cache-hz2";
+
+    #[test]
+    fn a_cut_off_scratch_report_is_an_error_not_a_shorter_list() {
+        let line = r#"{"path":"/data/projects/repo/.rch-tmp","status":"ok","entries":3,"idle":2,"idle_kb":8,"removed":0,"removed_kb":0}"#;
+        let complete = format!("{line}\n{SCRATCH_REPORT_END}\n");
+        let folders = parse_scratch_report(&complete).expect("complete report");
+        assert_eq!(folders.len(), 1);
+        assert_eq!((folders[0].idle, folders[0].idle_kb), (2, 8));
+        assert_eq!(
+            parse_scratch_report(&format!("{SCRATCH_REPORT_END}\n")),
+            Ok(Vec::new()),
+            "a worker without temp folders"
+        );
+
+        for cut_off in ["", line, &complete[..complete.len() - 5]] {
+            assert!(parse_scratch_report(cut_off).is_err(), "{cut_off:?}");
+        }
+        assert!(parse_scratch_report(&format!("login banner\n{complete}")).is_err());
+    }
+
+    #[test]
+    fn scratch_report_command_removes_only_when_asked_and_refuses_unsafe_roots() {
+        let base = ["/data/projects".to_string()];
+        let preview = scratch_report_command(&base, false).unwrap();
+        assert!(
+            preview.contains("scratch-gc -- /data/projects"),
+            "{preview}"
+        );
+        assert!(!preview.contains("--apply"), "{preview}");
+        let apply = scratch_report_command(&base, true).unwrap();
+        assert!(
+            apply.contains("scratch-gc --apply -- /data/projects"),
+            "{apply}"
+        );
+        assert!(scratch_report_command(&["/".to_string()], true).is_err());
+    }
 
     #[test]
     fn windows_inventory_keeps_every_class_without_native_exclusion_evidence() {

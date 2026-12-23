@@ -1255,6 +1255,98 @@ fn an_empty_cache_stays_open_in_the_supervisor_until_the_job_ends() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The same cleaner can also remove the empty cache before the supervisor has
+/// opened it. hz3 lost a build that way after a 15 minute upload (bd-7hqpw).
+#[test]
+fn an_empty_cache_removed_before_the_start_is_put_back() {
+    let fixture = Fixture::new();
+    let (path, plan, mut command) = fixture.invocation(8 * MIB, 0);
+    fs::remove_dir(&fixture.target).unwrap();
+    command
+        .current_dir(&fixture.root)
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", "printf built > \"$0/artifact\""])
+        .arg(&fixture.target);
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read(fixture.target.join("artifact")).unwrap(),
+        b"built",
+        "the job did not write into its own cache"
+    );
+    assert_eq!(receipt(&path, USAGE)["complete"], true);
+}
+
+#[test]
+fn only_the_removed_cache_itself_is_put_back() {
+    // Its parent is gone as well, so this is not a cleaned cache.
+    let mut fixture = Fixture::new();
+    let parent = fixture.root.join("gone");
+    fixture.target = parent.join(TARGET_NAME);
+    let (path, plan, mut command) = fixture.invocation(8 * MIB, 0);
+    command
+        .current_dir(&fixture.root)
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", "touch payload-started"]);
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert_eq!(output.status.code(), Some(120), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["started"], false);
+    let cause = std::io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error());
+    assert_eq!(failure["detail"], format!("stat output[0]: {cause}"));
+    assert!(!parent.exists());
+    assert!(!fixture.root.join("payload-started").exists());
+
+    // A link in its place is never followed, even when it leads nowhere.
+    let fixture = Fixture::new();
+    let elsewhere = fixture.root.join("elsewhere");
+    let (path, plan, mut command) = fixture.invocation(8 * MIB, 0);
+    fs::remove_dir(&fixture.target).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &fixture.target).unwrap();
+    command
+        .current_dir(&fixture.root)
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", "touch payload-started"]);
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert_eq!(output.status.code(), Some(120), "{output:?}");
+    assert_eq!(receipt(&path, MARKER)["started"], false);
+    assert!(!elsewhere.exists());
+    assert!(!fixture.root.join("payload-started").exists());
+}
+
+/// A warm budget covers only what a build adds to the output its pool retained.
+/// Once that output is gone, the build must ask again for the cold budget.
+#[test]
+fn a_removed_warm_cache_is_not_admitted_on_its_warm_budget() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.target.join("retained"),
+        vec![1_u8; 2 * MIB as usize],
+    )
+    .unwrap();
+    let (path, child) = fixture.shell(8 * MIB, 0, "exit 0");
+    let output = child.finish();
+    assert!(output.status.success(), "{output:?}");
+    let usage = receipt(&path, USAGE);
+    let pool = usage["incremental"]["final_pool"].clone();
+    assert!(pool.is_object(), "{usage}");
+
+    let (path, mut plan, mut command) = fixture.invocation(MIB / 2, 0);
+    plan["warm_policy"] = json!({"cold_growth_bytes": 8 * MIB, "pools": [pool, null, null, null, null, null, null, null]});
+    fs::remove_dir_all(&fixture.target).unwrap();
+    command
+        .current_dir(&fixture.root)
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", "touch payload-started"]);
+    let output = OwnedGroup::spawn(command, None).finish();
+    assert_eq!(output.status.code(), Some(120), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["reason"], "cold_required");
+    assert_eq!(failure["required_growth_bytes"], 8 * MIB);
+    assert_eq!(failure["started"], false);
+    assert!(!fixture.root.join("payload-started").exists());
+}
+
 #[cfg(target_os = "macos")]
 fn assert_writer_stopped(path: &Path, group: Pid) {
     let pid = fs::read_to_string(path).unwrap();

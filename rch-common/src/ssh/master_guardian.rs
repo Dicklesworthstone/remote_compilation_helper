@@ -282,11 +282,14 @@ fn helper_command(
     arguments: Vec<OsString>,
     directory: &Path,
 ) -> io::Result<tokio::process::Command> {
-    let alias = directory.join(EXECUTABLE_NAME);
     #[cfg(target_os = "linux")]
-    create_running_image_alias(&alias)?;
+    let alias = {
+        let alias = directory.join(EXECUTABLE_NAME);
+        create_running_image_alias(&alias)?;
+        alias
+    };
     #[cfg(not(target_os = "linux"))]
-    {
+    let alias = {
         let executable = HELPER_PATH
             .get_or_init(|| {
                 std::env::current_exe()
@@ -295,8 +298,15 @@ fn helper_command(
             })
             .as_ref()
             .map_err(|error| io::Error::other(error.clone()))?;
-        create_executable_alias(executable, &alias)?;
-    }
+        let base = directory
+            .parent()
+            .ok_or_else(|| io::Error::other("SSH control directory has no parent"))?;
+        // A daemon opens many masters at once when it starts. Without this
+        // lock each of them would make, and macOS would check, its own copy.
+        static SHARED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one_at_a_time = SHARED.lock().unwrap_or_else(|poison| poison.into_inner());
+        shared_guardian(executable, base)?
+    };
     // Use this basename even when the alias is a Linux symlink. Canonicalizing
     // it here would make a name-based `killall rchd` kill the guardian too.
     let mut helper = tokio::process::Command::new(alias);
@@ -346,6 +356,72 @@ fn create_running_image_alias(alias: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The one guardian file that every master of this installed executable runs.
+///
+/// macOS checks a new executable file before its process may start. For `rchd`
+/// that takes 0.6 s of CPU in one system daemon. With a new copy for each
+/// master, a dispatcher with 30 masters a minute kept that daemon busy all the
+/// time, until no new program could start on the machine (bd-g7sy1).
+///
+/// Each installed path has one slot in the private directory that also holds
+/// the control directories. A replaced executable takes over the slot of the
+/// old one, so copies do not pile up. A guardian that still runs the old copy
+/// keeps its image.
+#[cfg(any(not(target_os = "linux"), test))]
+fn shared_guardian(executable: &Path, base: &Path) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let path_hash = blake3::hash(executable.as_os_str().as_bytes()).to_hex();
+    let slot = base.join(format!("guardian-{}", &path_hash[..16]));
+    match std::fs::DirBuilder::new().mode(0o700).create(&slot) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = std::fs::symlink_metadata(&slot)?;
+    if !metadata.is_dir()
+        || metadata.uid() != rustix::process::getuid().as_raw()
+        || metadata.mode() & 0o777 != 0o700
+    {
+        return Err(io::Error::other(
+            "SSH guardian directory is not private and owned",
+        ));
+    }
+
+    let guardian = slot.join(EXECUTABLE_NAME);
+    let original = std::fs::metadata(executable)?;
+    if is_copy_of(&guardian, &original) {
+        return Ok(guardian);
+    }
+    // Finish the copy elsewhere, then move it into place in one step: neither
+    // a crash nor a second process may leave a partial file in the slot.
+    let staging = tempfile::Builder::new().prefix("new-").tempdir_in(&slot)?;
+    let fresh = staging.path().join(EXECUTABLE_NAME);
+    create_executable_alias(executable, &fresh)?;
+    // Another process may have been faster. Its file is already checked, or
+    // about to be, so keep it.
+    if !is_copy_of(&guardian, &original) {
+        std::fs::rename(&fresh, &guardian)?;
+    }
+    Ok(guardian)
+}
+
+/// Whether `guardian` is a private, complete copy of this very executable.
+/// The copy carries its source's modification time.
+#[cfg(any(not(target_os = "linux"), test))]
+fn is_copy_of(guardian: &Path, original: &std::fs::Metadata) -> bool {
+    std::fs::symlink_metadata(guardian).is_ok_and(|copy| {
+        copy.is_file()
+            && !same_file(&copy, original)
+            && copy.uid() == rustix::process::getuid().as_raw()
+            && copy.mode() & 0o777 == 0o700
+            && copy.len() == original.len()
+            && copy.mtime() == original.mtime()
+            && copy.mtime_nsec() == original.mtime_nsec()
+    })
+}
+
 /// Give the helper its own file, never another name for the running executable.
 ///
 /// macOS identifies a process by the newest name of its executable's inode. A
@@ -384,6 +460,8 @@ fn create_executable_alias(executable: &Path, alias: &Path) -> io::Result<()> {
         ));
     }
     destination.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    // `is_copy_of` recognizes the copy by this time.
+    destination.set_modified(original.modified()?)?;
     let installed = std::fs::symlink_metadata(alias)?;
     if !installed.is_file() || !same_file(&installed, &destination.metadata()?) {
         return Err(io::Error::other("SSH guardian executable alias changed"));
@@ -420,6 +498,9 @@ fn copy_executable(source: &mut std::fs::File, alias: &Path) -> io::Result<std::
         .mode(0o700)
         .open(alias)?;
     io::copy(source, &mut destination)?;
+    // The copy is used for as long as this executable is installed, so its
+    // bytes must reach the disk before its name does.
+    destination.sync_all()?;
     Ok(destination)
 }
 
@@ -865,6 +946,185 @@ exec "$1/rch-ssh-guard" -c 'printf "resumed\n" > "$1/resumed"' rch-image-resumed
         assert!(!same_file(&installed, &copied));
         assert_eq!(installed.nlink(), 1);
         assert_eq!(installed.mode() & 0o777, 0o500);
+    }
+
+    fn inode(path: &Path) -> u64 {
+        std::fs::symlink_metadata(path).unwrap().ino()
+    }
+
+    #[test]
+    fn every_master_of_an_executable_runs_the_same_guardian_file() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("installed-rchd");
+        std::fs::write(&executable, b"installed").unwrap();
+
+        let first = shared_guardian(&executable, root.path()).unwrap();
+        let checked = inode(&first);
+        let second = shared_guardian(&executable, root.path()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            inode(&second),
+            checked,
+            "macOS checks every new file, so the next master must reuse this one"
+        );
+        assert_eq!(first.file_name().unwrap(), EXECUTABLE_NAME);
+        assert_eq!(std::fs::read(&first).unwrap(), b"installed");
+        // Only the finished copy stays.
+        assert_eq!(
+            std::fs::read_dir(first.parent().unwrap()).unwrap().count(),
+            1
+        );
+        let installed = std::fs::symlink_metadata(&executable).unwrap();
+        assert_eq!(installed.nlink(), 1, "never a second name for the daemon");
+        assert_ne!(installed.ino(), checked);
+
+        // `rch` and `rchd` share the base directory, not the file.
+        let other = root.path().join("installed-rch");
+        std::fs::write(&other, b"another").unwrap();
+        let other = shared_guardian(&other, root.path()).unwrap();
+        assert_ne!(other, first);
+        assert_eq!(std::fs::read(other).unwrap(), b"another");
+        assert_eq!(inode(&first), checked);
+    }
+
+    #[test]
+    fn a_replaced_executable_takes_over_the_guardian_slot() {
+        use std::io::Read;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("installed-rchd");
+        std::fs::write(&executable, b"version 1").unwrap();
+        let guardian = shared_guardian(&executable, root.path()).unwrap();
+        let mut running = std::fs::File::open(&guardian).unwrap();
+
+        // Same length: only the time tells the versions apart.
+        let update = root.path().join("update");
+        std::fs::write(&update, b"version 2").unwrap();
+        std::fs::File::open(&update)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        std::fs::rename(&update, &executable).unwrap();
+
+        assert_eq!(
+            shared_guardian(&executable, root.path()).unwrap(),
+            guardian,
+            "one slot per installed path, or old copies pile up"
+        );
+        assert_eq!(std::fs::read(&guardian).unwrap(), b"version 2");
+        let mut old = Vec::new();
+        running.read_to_end(&mut old).unwrap();
+        assert_eq!(old, b"version 1", "a running guardian keeps its image");
+    }
+
+    #[test]
+    fn a_damaged_or_exposed_guardian_file_is_never_run() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("installed-rchd");
+        std::fs::write(&executable, b"installed").unwrap();
+        let guardian = shared_guardian(&executable, root.path()).unwrap();
+        // Private like the copy, so that each damage below is the only thing wrong.
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let modified = std::fs::metadata(&executable).unwrap().modified().unwrap();
+
+        let truncate = || {
+            let file = std::fs::File::create(&guardian).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        let expose = || {
+            std::fs::set_permissions(&guardian, std::fs::Permissions::from_mode(0o777)).unwrap();
+        };
+        let link_to_the_daemon = || {
+            std::fs::remove_file(&guardian).unwrap();
+            std::fs::hard_link(&executable, &guardian).unwrap();
+        };
+        let damages: [(&str, &dyn Fn()); 3] = [
+            ("truncated", &truncate),
+            ("writable by others", &expose),
+            ("a link to the daemon", &link_to_the_daemon),
+        ];
+        for (damage, apply) in damages {
+            apply();
+            let damaged = inode(&guardian);
+            assert_eq!(shared_guardian(&executable, root.path()).unwrap(), guardian);
+            assert_ne!(inode(&guardian), damaged, "{damage}: must be replaced");
+            assert_eq!(std::fs::read(&guardian).unwrap(), b"installed", "{damage}");
+            let copy = std::fs::symlink_metadata(&guardian).unwrap();
+            assert_eq!(copy.mode() & 0o777, 0o700, "{damage}");
+        }
+        assert_eq!(std::fs::symlink_metadata(&executable).unwrap().nlink(), 1);
+
+        // A slot that others can write to, or that leads elsewhere, is refused.
+        let slot = guardian.parent().unwrap();
+        std::fs::set_permissions(slot, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(shared_guardian(&executable, root.path()).is_err());
+        std::fs::set_permissions(slot, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::rename(slot, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, slot).unwrap();
+        assert!(shared_guardian(&executable, root.path()).is_err());
+    }
+
+    #[test]
+    fn simultaneous_first_masters_all_get_a_complete_guardian() {
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("installed-rchd");
+        let bytes: Vec<u8> = (0..=255).cycle().take(3 * 1024 * 1024).collect();
+        std::fs::write(&executable, &bytes).unwrap();
+        // No lock here: this is what separate rch processes do.
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let guardian = shared_guardian(&executable, root.path()).unwrap();
+                    assert!(std::fs::read(&guardian).unwrap() == bytes);
+                });
+            }
+        });
+        let guardian = shared_guardian(&executable, root.path()).unwrap();
+        assert_eq!(
+            std::fs::read_dir(guardian.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn the_guardian_file_outlives_the_masters_it_starts() {
+        let root = tempfile::tempdir().unwrap();
+        let mut files = Vec::new();
+        for run in 0..2 {
+            let scratch = root.path().join(format!("run-{run}"));
+            std::fs::create_dir(&scratch).unwrap();
+            let (_, mut command) = fixture(&scratch);
+            let directory = Arc::new(
+                SshControlDir::new(
+                    tempfile::Builder::new()
+                        .prefix("rch-")
+                        .tempdir_in(root.path())
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+            let control_path = directory.path().to_owned();
+            let process = OwnedSshProcess::spawn(&mut command, Some(directory), None).unwrap();
+            let pids = started(&scratch).await;
+            std::fs::write(scratch.join("exit"), b"exit").unwrap();
+            let status = process
+                .wait_until(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(status.code(), Some(37));
+            assert_reaped(pids);
+            assert!(!control_path.exists());
+            let executable = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+            let guardian = shared_guardian(&executable, root.path()).unwrap();
+            files.push((inode(&guardian), guardian));
+        }
+        assert_eq!(files[0], files[1], "both masters ran the same file");
     }
 
     #[test]

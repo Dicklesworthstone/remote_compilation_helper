@@ -560,6 +560,7 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
     rch gc                                  # Preview on every worker (default)
     rch gc --workers hz2 --json             # Preview one worker, JSON verdicts
     rch gc --root /mnt/big/rch              # Also scan an extra root
+    rch gc --scratch                        # Also preview idle build temp folders
     rch gc --apply                          # Actually collect what the preview showed
     rch gc --apply --workers hz2            # Collect on one worker"#)]
     Gc {
@@ -576,6 +577,12 @@ wiped. Without --force (or with --dry-run) it only previews the plan."#)]
         /// These trees stay intact even with `--apply`.
         #[arg(long)]
         retained: bool,
+
+        /// Also list build temp folders (`<mirror>/.rch-tmp`) idle for 24 hours.
+        /// With `--apply` those are removed too. Entries that are recent, in
+        /// use, marked `.sbh-protect` or hold a `.git` always stay.
+        #[arg(long)]
+        scratch: bool,
 
         /// Worker IDs to sweep (repeatable). Default: every configured worker.
         #[arg(long, value_name = "WORKER_ID")]
@@ -2934,6 +2941,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 dry_run,
                 apply,
                 retained,
+                scratch,
                 workers,
                 roots,
                 worker_timeout,
@@ -2941,7 +2949,7 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 handle_gc(
                     dry_run,
                     apply,
-                    retained,
+                    GcExtras { retained, scratch },
                     workers,
                     roots,
                     worker_timeout,
@@ -6173,6 +6181,122 @@ async fn preview_retained_jobs(
     }
 }
 
+/// Idle build temp folders on one worker, and with `apply` their removal.
+async fn gc_scratch_report(
+    worker: &rch_common::WorkerConfig,
+    bases: &[String],
+    apply: bool,
+    deadline: tokio::time::Instant,
+    output_budget: &mut u64,
+) -> serde_json::Value {
+    use rch_common::stale_target_reap as reap;
+
+    if transfer::WorkerPlatform::from_worker(worker).is_windows() {
+        return serde_json::json!({"status": "unsupported-platform"});
+    }
+    let result = match reap::scratch_report_command(bases, apply) {
+        Ok(command) => run_gc_surface_command(worker, &command, deadline, output_budget)
+            .await
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error),
+    };
+    let folders = result.and_then(|result| {
+        if result.success() {
+            reap::parse_scratch_report(&result.stdout)
+        } else {
+            Err(format!(
+                "the worker exited {}; it may need a newer rch-wkr. {}",
+                result.exit_code,
+                result.stderr.trim()
+            ))
+        }
+    });
+    match folders {
+        Ok(folders) => serde_json::json!({
+            "status": "ok",
+            "idle_kb": folders.iter().map(|folder| folder.idle_kb).sum::<u64>(),
+            "removed_kb": folders.iter().map(|folder| folder.removed_kb).sum::<u64>(),
+            "folders": folders,
+        }),
+        Err(error) => serde_json::json!({
+            "status": "error", "error": error, "outcome_unknown": apply,
+        }),
+    }
+}
+
+/// Text view of one worker's `scratch` report, largest folders first. Empty
+/// when `--scratch` was not given.
+fn gc_scratch_text(report: &serde_json::Value, apply: bool) -> String {
+    use std::fmt::Write as _;
+
+    const SHOWN: usize = 10;
+    let mut text = String::new();
+    match report["status"].as_str() {
+        Some("ok") => {}
+        Some("error") => {
+            let _ = writeln!(
+                text,
+                "    ! build temp folders not checked. {}",
+                report["error"].as_str().unwrap_or("?")
+            );
+            if report["outcome_unknown"] == true {
+                text.push_str("      Some may already be removed.\n");
+            }
+            return text;
+        }
+        Some("unsupported-platform") => {
+            return "    build temp folders: not supported on this worker's system\n".to_string();
+        }
+        _ => return text,
+    }
+    let (size, count, verb) = if apply {
+        ("removed_kb", "removed", "removed")
+    } else {
+        ("idle_kb", "idle", "would remove")
+    };
+    let folders = report["folders"].as_array().map_or(&[][..], Vec::as_slice);
+    let of = |status: &str| {
+        folders
+            .iter()
+            .filter(|folder| folder["status"] == status)
+            .count()
+    };
+    let _ = writeln!(
+        text,
+        "    build temp folders: {verb} {} MB in {} folder(s); {} protected, {} refused",
+        report[size].as_u64().unwrap_or(0) / 1024,
+        folders
+            .iter()
+            .filter(|folder| folder[count].as_u64().unwrap_or(0) > 0)
+            .count(),
+        of("protected"),
+        of("refused"),
+    );
+    let mut largest = folders
+        .iter()
+        .filter(|folder| folder[count].as_u64().unwrap_or(0) > 0)
+        .collect::<Vec<_>>();
+    largest.sort_by_key(|folder| std::cmp::Reverse(folder[size].as_u64().unwrap_or(0)));
+    for folder in largest.iter().take(SHOWN) {
+        let _ = writeln!(
+            text,
+            "      {} MB in {} of {} entries  {}",
+            folder[size].as_u64().unwrap_or(0) / 1024,
+            folder[count],
+            folder["entries"],
+            folder["path"].as_str().unwrap_or("?"),
+        );
+    }
+    if largest.len() > SHOWN {
+        let _ = writeln!(
+            text,
+            "      and {} smaller; --json lists all",
+            largest.len() - SHOWN
+        );
+    }
+    text
+}
+
 fn gc_root_discovery_failed(report: &serde_json::Value) -> bool {
     report["root_discovery"]["status"] == "error"
 }
@@ -6562,10 +6686,17 @@ struct GcDecision {
 /// removal command re-checks every gate on the worker immediately before each
 /// `rm`, so the enumerate→apply window cannot delete a build that started in
 /// between.
+/// Reports `rch gc` adds only when asked.
+#[derive(Debug, Clone, Copy)]
+struct GcExtras {
+    retained: bool,
+    scratch: bool,
+}
+
 async fn handle_gc(
     dry_run: bool,
     apply: bool,
-    retained: bool,
+    GcExtras { retained, scratch }: GcExtras,
     worker_filter: Vec<String>,
     cli_roots: Vec<String>,
     worker_timeout: u64,
@@ -6945,6 +7076,11 @@ async fn handle_gc(
         } else {
             serde_json::json!({"status": "not-requested"})
         };
+        let scratch_report = if scratch {
+            gc_scratch_report(worker, &bases, apply, deadline, &mut output_budget).await
+        } else {
+            serde_json::json!({"status": "not-requested"})
+        };
         // Read-only retained `source-content-pair-*.retained-*` census (bd-psywj).
         // Never deletes source directories even with `--apply`.
         let retained_sources = if retained && windows {
@@ -7081,7 +7217,7 @@ async fn handle_gc(
             "inventory_only": windows,
             "inventory_upgrade_required": inventory_upgrade_required,
             "failed_root": failed_root,
-            "partial": scan_error.is_some() || root_discovery["status"] == "error" || retained_sources["status"] == "error" || retained_jobs["status"] == "error",
+            "partial": scan_error.is_some() || [&root_discovery, &retained_sources, &retained_jobs, &scratch_report].iter().any(|part| part["status"] == "error"),
             "root_discovery": root_discovery,
             "scan_bases": bases,
             "rejected_roots": roots.rejected.iter().map(|root| serde_json::json!({
@@ -7111,6 +7247,7 @@ async fn handle_gc(
             "gc_claims": gc_claims,
             "retained_sources": retained_sources,
             "retained_job_results": retained_jobs,
+            "scratch": scratch_report,
         })
     });
     let worker_reports = collect_gc_reports(tasks, |report| {
@@ -7218,6 +7355,7 @@ async fn handle_gc(
                 }
                 if report["inventory_only"] != true || !report["dirs"].is_array() {
                     print_retained_jobs(&report["retained_job_results"]);
+                    print!("{}", gc_scratch_text(&report["scratch"], apply));
                     continue;
                 }
                 if let Some(root) = report["failed_root"].as_str() {
@@ -7324,6 +7462,7 @@ async fn handle_gc(
             print_gc_claims(&report["gc_claims"], style);
             print_retained_sources(&report["retained_sources"], style);
             print_retained_jobs(&report["retained_job_results"]);
+            print!("{}", gc_scratch_text(&report["scratch"], apply));
         }
     }
 
@@ -10544,6 +10683,52 @@ mod tests {
             retained_cli.command,
             Some(Commands::Gc { retained: true, .. })
         ));
+    }
+
+    #[test]
+    fn gc_scratch_is_opt_in_and_its_text_never_calls_a_failure_empty() {
+        for (argv, asked) in [
+            (&["rch", "gc"][..], false),
+            (&["rch", "gc", "--apply"][..], false),
+            (&["rch", "gc", "--scratch"][..], true),
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert!(
+                matches!(cli.command, Some(Commands::Gc { scratch, .. }) if scratch == asked),
+                "{argv:?}"
+            );
+        }
+        let folder = |path: &str, status: &str, idle: u64, kb: u64| {
+            serde_json::json!({
+                "path": path, "status": status, "entries": 4, "idle": idle, "idle_kb": kb,
+                "removed": 0, "removed_kb": 0,
+            })
+        };
+        let report = serde_json::json!({
+            "status": "ok", "idle_kb": 5120, "removed_kb": 0,
+            "folders": [
+                folder("/p/small/.rch-tmp", "ok", 1, 1024),
+                folder("/p/large/.rch-tmp", "ok", 3, 4096),
+                folder("/p/marked/.rch-tmp", "protected", 0, 0),
+            ],
+        });
+        let preview = gc_scratch_text(&report, false);
+        assert!(
+            preview.contains("would remove 5 MB in 2 folder(s); 1 protected, 0 refused"),
+            "{preview}"
+        );
+        assert!(preview.find("/p/large").unwrap() < preview.find("/p/small").unwrap());
+        assert!(!preview.contains("/p/marked"), "{preview}");
+        assert!(gc_scratch_text(&report, true).contains("removed 0 MB in 0 folder(s)"));
+
+        let failed = serde_json::json!({
+            "status": "error", "error": "cut off", "outcome_unknown": true,
+        });
+        let text = gc_scratch_text(&failed, true);
+        assert!(text.contains("not checked. cut off"), "{text}");
+        assert!(text.contains("Some may already be removed"), "{text}");
+        let not_asked = serde_json::json!({"status": "not-requested"});
+        assert!(gc_scratch_text(&not_asked, false).is_empty());
     }
 
     #[test]

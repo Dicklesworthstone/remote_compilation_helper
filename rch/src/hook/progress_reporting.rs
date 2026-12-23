@@ -310,7 +310,7 @@ async fn maintain_durable_lease(
             .await;
             if matches!(acknowledged, Ok(Ok(()))) {
                 crate::command_ledger::end(CommandResult::Cancelled, Some(code));
-                std::process::exit(code);
+                super::exit_process(code);
             }
         }
         let mut state = rch_common::job_recovery::WrapperState::waiting(evidence.state);

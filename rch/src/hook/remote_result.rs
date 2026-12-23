@@ -392,7 +392,7 @@ impl<'a> ExecRefusal<'a> {
         let known_negative = match &response.reason {
             SelectionError(tag) => {
                 evidence.source == RefusalSource::QueueTimeout
-                    || tag == daemon_ipc::CLIENT_TOOLCHAIN_UNRESOLVED
+                    || daemon_ipc::is_client_toolchain_refusal(tag)
             }
             _ => true,
         };
@@ -669,7 +669,7 @@ fn emit_serialized_envelope(
             "[RCH] execution result output failed: {error}{lookup}"
         );
         crate::command_ledger::end(CommandResult::NoResult, payload_exit);
-        std::process::exit(
+        super::exit_process(
             payload_exit
                 .filter(|code| *code != 0)
                 .unwrap_or(super::EXIT_BUILD_ERROR),

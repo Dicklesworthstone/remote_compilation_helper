@@ -8,7 +8,7 @@ use crate::config::load_config;
 use crate::error::{ArtifactRetrievalWarning, DaemonError, TransferError};
 use crate::state::primitives::atomic_write_private;
 use crate::status_types::format_bytes;
-use crate::toolchain::{detect_toolchain, parse_channel_string};
+use crate::toolchain::{detect_clean_checkout_toolchain, detect_toolchain, parse_channel_string};
 use crate::transfer::{
     SyncResult, TransferPipeline, WorkerPlatform, clean_overlay_include_patterns,
     compute_project_hash_with_dependency_roots_and_policy, configure_clean_git_command,
@@ -160,6 +160,8 @@ pub(super) struct CleanOverlaySpec {
     /// acquire deletion authority.
     overlay_deletions: Vec<PathBuf>,
     overlay_fingerprint: String,
+    /// The selected files as they were at admission. None without an overlay.
+    overlay_copy: Option<overlay_copy::OverlayCopy>,
     submodules: Vec<CleanOverlaySubmodule>,
     dependencies: Vec<(PathBuf, CleanOverlaySpec)>,
     primary_directory: Option<PathBuf>,
@@ -328,9 +330,33 @@ impl CleanOverlaySpec {
         Ok(())
     }
 
-    pub(super) fn verify_overlay_unchanged(&self, project_root: &Path) -> anyhow::Result<()> {
+    /// Where the selected files are read from: never the checkout, whose files
+    /// may change while the build waits for a worker.
+    pub(super) fn overlay_root(&self) -> &Path {
+        self.overlay_copy
+            .as_ref()
+            .map_or(&*self.repository_root, overlay_copy::OverlayCopy::root)
+    }
+
+    /// Restrict `pipeline` to the selected files, taken from [`Self::overlay_root`].
+    pub(super) fn upload_overlay_only(
+        &self,
+        pipeline: TransferPipeline,
+    ) -> anyhow::Result<TransferPipeline> {
+        Ok(pipeline
+            .with_upload_source_root(self.overlay_root().to_path_buf())
+            .with_sync_include_patterns(clean_overlay_include_patterns(
+                self.overlay_root(),
+                &self.live_overlay_paths(),
+            )?)
+            .with_clean_overlay_deletions(&self.overlay_deletions)?
+            .with_sync_delete(false)
+            .with_sync_checksum(true))
+    }
+
+    pub(super) fn verify_overlay_unchanged(&self) -> anyhow::Result<()> {
         let current = clean_overlay_selected_fingerprint(
-            project_root,
+            self.overlay_root(),
             &self.overlay_paths,
             &self.overlay_deletions,
             &self.submodules,
@@ -1266,9 +1292,11 @@ fn rustup_toolchain_from_command_tokens(
 
 /// Keep execution and admission previews on the same Rustup identity. An
 /// explicit command pin outranks the selected source tree, which in turn
-/// outranks the ambient worktree. An opaque command is not evidence that the
-/// ambient toolchain will run, and non-Rust jobs need no Rust preflight.
-/// A floating channel also carries the release installed here (bd-g4ho1).
+/// outranks the ambient worktree. If the selected tree has no toolchain file,
+/// the caller's Rustup decides as for a clean checkout: worker defaults differ,
+/// so they never stand in for the caller's (bd-bc6l0). An opaque command is
+/// not evidence that the ambient toolchain will run, and non-Rust jobs need no
+/// Rust preflight. A floating channel also carries the release installed here (bd-g4ho1).
 pub(crate) async fn resolve_command_toolchain(
     command: &str,
     required_runtime: RequiredRuntime,
@@ -1281,7 +1309,13 @@ pub(crate) async fn resolve_command_toolchain(
     let toolchain = match rch_common::rustup_toolchain_from_command(command) {
         Ok(Some(name)) => parse_channel_string(&name).ok(),
         Ok(None) => match clean_overlay {
-            Some(spec) => detect_clean_overlay_toolchain(&spec.repository_root, spec).await?,
+            Some(spec) => {
+                let selected = detect_clean_overlay_toolchain(&spec.repository_root, spec).await?;
+                selected.or_else(|| {
+                    detect_clean_checkout_toolchain(&spec.invocation_root(), &spec.repository_root)
+                        .ok()
+                })
+            }
             None => project_root.and_then(|root| detect_toolchain(root).ok()),
         },
         Err(_) => None,
@@ -1918,7 +1952,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: Some(refusal),
             });
-            std::process::exit(exit_code);
+            exit_process(exit_code);
         }
     };
 
@@ -1963,7 +1997,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: None,
             });
-            std::process::exit(code)
+            exit_process(code)
         }
         Err(error) => {
             reporter.summary(&format!("[RCH] local fallback failed: {error}"));
@@ -1981,7 +2015,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: None,
             });
-            std::process::exit(EXIT_BUILD_ERROR);
+            exit_process(EXIT_BUILD_ERROR);
         }
     }
 }
@@ -2141,7 +2175,7 @@ fn exit_with_disabled_local_fallback_refusal(
         admission: None,
         refusal: Some(refusal),
     });
-    std::process::exit(EXIT_BUILD_ERROR);
+    exit_process(EXIT_BUILD_ERROR);
 }
 
 /// A remote build failed for a *worker-fault* reason (OOM/signal-kill, missing
@@ -2483,6 +2517,7 @@ async fn try_retry_on_bigger_worker(
     let restart = &budget.restart;
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
+        let mut first_asked = None;
         select_for_retry(
             durable_lease,
             released_build,
@@ -2505,7 +2540,10 @@ async fn try_retry_on_bigger_worker(
                     None, // the first selection reported the classification time
                     Some(std::process::id()),
                     Some(&wrapper_id),
-                    wait_for_worker,
+                    daemon_ipc::WorkerWait {
+                        waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                        ..wait_for_worker.into()
+                    },
                     preferred,
                     job_mode,
                     required_tools,
@@ -4434,7 +4472,7 @@ fn exit_invalid_job_results(command: &str, duration_ms: u64, error: &anyhow::Err
         admission: None,
         refusal: None,
     });
-    std::process::exit(2);
+    exit_process(2);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5355,7 +5393,7 @@ async fn selected_clean_overlay_cargo_tree(
         Ok(())
     }
 
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     let mut entries = BTreeMap::new();
     let mut base_objects = BTreeMap::new();
     let repositories = std::iter::once((Path::new(""), spec.base_commit())).chain(
@@ -5415,11 +5453,16 @@ async fn selected_clean_overlay_cargo_tree(
     }
     for overlay in spec.overlay_paths() {
         if !spec.is_deleted(overlay) {
-            add_overlay(project_root, overlay, &spec.overlay_deletions, &mut entries)?;
+            add_overlay(
+                spec.overlay_root(),
+                overlay,
+                &spec.overlay_deletions,
+                &mut entries,
+            )?;
         }
     }
     if !retain_cargo_metadata {
-        spec.verify_overlay_unchanged(project_root)?;
+        spec.verify_overlay_unchanged()?;
         return Ok(entries);
     }
     let metadata_paths = {
@@ -5454,7 +5497,7 @@ async fn selected_clean_overlay_cargo_tree(
             .iter()
             .any(|overlay| target.starts_with(overlay))
         {
-            let bytes = std::fs::read(project_root.join(&target))
+            let bytes = std::fs::read(spec.overlay_root().join(&target))
                 .with_context(|| format!("read selected Cargo metadata {}", target.display()))?;
             entries.insert(
                 target,
@@ -5500,7 +5543,7 @@ async fn selected_clean_overlay_cargo_tree(
             entries.insert(last, SelectedCargoEntry::File(text));
         }
     }
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     Ok(entries)
 }
 
@@ -5638,7 +5681,7 @@ async fn validate_clean_overlay_cargo_sources(
             value,
         )?;
     }
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     Ok(())
 }
 
@@ -5709,9 +5752,9 @@ async fn detect_clean_overlay_toolchain(
         }
     }
 
-    // No committed override means the remote worker's default toolchain is the
-    // honest analogue. Consulting the ambient worktree here could let an
-    // unselected dirty rust-toolchain file influence the supposedly clean run.
+    // The selected source names no toolchain. The caller then asks Rustup for a
+    // clean checkout; a rust-toolchain file that only lies in the worktree must
+    // not influence the clean run.
     Ok(None)
 }
 
@@ -5823,8 +5866,30 @@ async fn prepare_clean_overlay_spec(
         &overlay_paths,
         &base_entries,
     )?;
+    let overlay_copy = if overlay_paths.is_empty() {
+        None
+    } else {
+        let present = overlay_paths
+            .iter()
+            .filter(|path| {
+                !crate::transfer::clean_overlay_path_is_deleted(&overlay_deletions, path)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let copy = overlay_copy::OverlayCopy::capture(&canonical_project_root, &present)?;
+        // A file that vanished between the two steps would come back from the
+        // base commit instead of staying deleted.
+        anyhow::ensure!(
+            validate_clean_overlay_against_base(copy.root(), &overlay_paths, &base_entries)?
+                == overlay_deletions,
+            "clean-overlay files changed while they were copied; run the command again"
+        );
+        Some(copy)
+    };
     let overlay_fingerprint = clean_overlay_selected_fingerprint(
-        &canonical_project_root,
+        overlay_copy
+            .as_ref()
+            .map_or(&*canonical_project_root, overlay_copy::OverlayCopy::root),
         &overlay_paths,
         &overlay_deletions,
         &submodules,
@@ -5844,6 +5909,7 @@ async fn prepare_clean_overlay_spec(
         overlay_paths,
         overlay_deletions,
         overlay_fingerprint,
+        overlay_copy,
         submodules,
         dependencies: Vec::new(),
         primary_directory: None,
@@ -6082,7 +6148,7 @@ pub async fn run_exec(
             admission: None,
             refusal: Some(refusal),
         });
-        std::process::exit(EXIT_BUILD_ERROR);
+        exit_process(EXIT_BUILD_ERROR);
     }
     // A clean-overlay request can never fall back to the ambient local tree,
     // even if the caller omitted RCH_REQUIRE_REMOTE. Doing so would silently
@@ -6304,6 +6370,7 @@ pub async fn run_exec(
     let mut source_mode = daemon_ipc::SourceMode {
         isolated: materialized_source || topology_policy.is_off_root(),
         cold_budget_only: materialized_source,
+        no_toolchain_file: false,
     };
     let source_topology = rch_common::SourceTopology::for_worker_namespace(
         &topology_policy,
@@ -6476,6 +6543,13 @@ pub async fn run_exec(
         clean_overlay_spec.as_ref(),
     )
     .await?;
+    // A toolchain file in the selected source always gives a name or an error.
+    source_mode.no_toolchain_file = toolchain.is_none()
+        && clean_overlay_spec.is_some()
+        && matches!(
+            rch_common::rustup_toolchain_from_command(&command),
+            Ok(None)
+        );
     let forwarded_cargo_target_dir = resolve_forwarded_cargo_target_dir(
         classification.kind,
         project_root.as_deref().unwrap_or_else(|| Path::new(".")),
@@ -6531,6 +6605,7 @@ pub async fn run_exec(
     let worker_wait = daemon_ipc::WorkerWait {
         wait: wait_for_worker,
         remote_only,
+        waited: Duration::ZERO,
     };
     // A CLI pin is a singleton admission constraint, never the environment /
     // project preference union. Every retry keeps this same allowed set.
@@ -6797,7 +6872,8 @@ pub async fn run_exec(
             break;
         }
         // The refused request carried the classification time; asking again
-        // is not another classification.
+        // is not another classification. It is not another build either, so
+        // it keeps the age it had in the queue (bd-qk7wt).
         response = match query_daemon(
             &config.general.socket_path,
             &selection_project,
@@ -6810,7 +6886,10 @@ pub async fn run_exec(
             None,
             Some(std::process::id()),
             Some(&wrapper_id),
-            worker_wait,
+            daemon_ipc::WorkerWait {
+                waited: admission_start.elapsed(),
+                ..worker_wait
+            },
             &preferred_workers,
             classification.kind == Some(CompilationKind::Job),
             &required_tools,
@@ -6835,7 +6914,7 @@ pub async fn run_exec(
             durable_lease.confirm_selection_cancelled()?;
             reporter.summary("[RCH] cancelled before remote admission");
             crate::command_ledger::end(CommandResult::Cancelled, Some(130));
-            std::process::exit(130);
+            exit_process(130);
         }
         let Some(worker) = response.worker.clone() else {
             if let Some(summary) = source_topology_selection_refusal(&response) {
@@ -6857,7 +6936,7 @@ pub async fn run_exec(
                     admission: None,
                     refusal: Some(refusal),
                 });
-                std::process::exit(EXIT_BUILD_ERROR);
+                exit_process(EXIT_BUILD_ERROR);
             }
             if let Some(hold) = response.diagnostics.as_ref().and_then(|diagnostics| {
                 diagnostics.workers.iter().find(|worker| {
@@ -7317,7 +7396,7 @@ pub async fn run_exec(
                         &worker.id,
                     )?,
                 });
-                std::process::exit(130);
+                exit_process(130);
             }
         }
 
@@ -7390,6 +7469,7 @@ pub async fn run_exec(
             };
             let released_build = release_acknowledged.then_some(remote_build_id);
             let ask = async |workers: &[WorkerId], wait: bool| {
+                let mut first_asked = None;
                 select_for_retry(
                     &durable_lease,
                     released_build,
@@ -7409,7 +7489,11 @@ pub async fn run_exec(
                             None, // the first selection reported the classification time
                             Some(std::process::id()),
                             Some(&wrapper_id),
-                            daemon_ipc::WorkerWait { wait, remote_only },
+                            daemon_ipc::WorkerWait {
+                                wait,
+                                remote_only,
+                                waited: first_asked.get_or_insert_with(Instant::now).elapsed(),
+                            },
                             workers,
                             classification.kind == Some(CompilationKind::Job),
                             &required_tools,
@@ -7482,7 +7566,7 @@ pub async fn run_exec(
                         },
                         source_sync,
                     );
-                    std::process::exit(0);
+                    exit_process(0);
                 }
                 anyhow::ensure!(
                     !sync_only,
@@ -7556,7 +7640,7 @@ pub async fn run_exec(
                         end => end,
                     };
                     crate::command_ledger::end(end, Some(result.exit_code));
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 }
                 if result.exit_code == 0 {
                     reporter.summary(&format!(
@@ -7623,7 +7707,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(0);
+                    exit_process(0);
                 } else if let Some(failure) = &result.collection_failure {
                     // The command already ran. A diagnostic in its stderr must
                     // never trigger a second execution after a delivery error.
@@ -7668,7 +7752,7 @@ pub async fn run_exec(
                         },
                         failure.payload_exit_code,
                     );
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 // A completed job's exit status is terminal truth. Build-specific
                 // toolchain, dependency and signal heuristics must neither rerun
                 // an arbitrary workload nor quarantine its worker from that
@@ -7706,7 +7790,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 } else if !job
                     && is_toolchain_failure(&result.stderr, result.exit_code)
                     && compiler_retry_allowed(classification.kind, &command)
@@ -7878,7 +7962,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 }
             }
             Err(e) => {
@@ -7897,7 +7981,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     ));
-                    std::process::exit(remote_failure_exit_code(&e));
+                    exit_process(remote_failure_exit_code(&e));
                 }
                 if classify_remote_pipeline_failure(&e)
                     == RemotePipelineFailurePolicy::AllowLocalFallback
@@ -7934,7 +8018,7 @@ pub async fn run_exec(
                                 &worker.id,
                             )?,
                         });
-                        std::process::exit(130);
+                        exit_process(130);
                     }
                 }
 
@@ -8068,7 +8152,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(remote_failure_exit_code(&e));
+                    exit_process(remote_failure_exit_code(&e));
                 }
 
                 // Issue #59: a silence-detected source-sync stall is a typed
@@ -8299,7 +8383,7 @@ pub async fn run_exec(
                             .with_history(&wrapper_id, &attempts),
                     ),
                 });
-                std::process::exit(EXIT_REMOTE_REQUIRED_REFUSED);
+                exit_process(EXIT_REMOTE_REQUIRED_REFUSED);
             }
             RetryWorkerSelection::TemporarilyUnavailable { .. }
             | RetryWorkerSelection::Exhausted => {}
@@ -8330,7 +8414,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(EXIT_BUILD_ERROR);
+                exit_process(EXIT_BUILD_ERROR);
             }
             RemoteFaultExhaustAction::ExitWithCode {
                 code,
@@ -8387,7 +8471,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(code);
+                exit_process(code);
             }
             RemoteFaultExhaustAction::ExitWithEnvRemediation {
                 code,
@@ -8426,7 +8510,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(code);
+                exit_process(code);
             }
             RemoteFaultExhaustAction::GatedLocalFallback { reason, error } => {
                 // Issue #63(c): --job admission counts as strict-remote here.
@@ -8586,6 +8670,8 @@ mod progress_reporting;
 // unqualified.
 mod go_workspace;
 mod node_workspace;
+mod overlay_copy;
+use overlay_copy::exit_process;
 mod transfer_orchestration;
 use transfer_orchestration::execute_remote_compilation;
 use transfer_orchestration::recovery::UploadedFile;

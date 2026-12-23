@@ -143,6 +143,9 @@ enum ApiRequest {
         dry_run: bool,
         /// Resume only an identity-matched durable queue row from a prior daemon.
         resume_queued: bool,
+        /// How long the build had been waiting before this request; zero if
+        /// the client does not say (`queue_waited_secs`, bd-qk7wt).
+        queue_waited: Duration,
         /// A job's `cores` is only the client's configured default
         /// (`job_mode=1&cores_default=1`); see `fitted_default_job_cores`.
         default_job_cores: bool,
@@ -979,6 +982,7 @@ async fn handle_connection_with_metrics(
             remote_only,
             dry_run,
             resume_queued,
+            queue_waited,
             default_job_cores,
             convergence_scope,
             preview_excluded_workers,
@@ -1002,7 +1006,10 @@ async fn handle_connection_with_metrics(
                     queue_wait,
                     remote_only,
                     local_wrapper_id,
-                    resume_queued,
+                    QueueEntry {
+                        resume: resume_queued,
+                        waited: queue_waited,
+                    },
                     convergence_scope.as_ref(),
                 )
                 .await?
@@ -2634,6 +2641,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut cores_default = false;
     let mut wait_timeout_value = None;
     let mut batch_wait = false;
+    let mut queue_waited = Duration::ZERO;
     let mut remote_only = false;
     let mut toolchain = None;
     let mut required_runtime = RequiredRuntime::default();
@@ -2727,6 +2735,12 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             "queue_wait_class" => {
                 anyhow::ensure!(!batch_wait && value == "batch", "invalid queue wait class");
                 batch_wait = true;
+            }
+            // Only a hint about the place in the queue: without a usable
+            // number the build is queued as new.
+            "queue_waited_secs" => {
+                let secs = value.parse::<u64>().unwrap_or(0);
+                queue_waited = Duration::from_secs(secs.min(JOB_QUEUE_WAIT_CEILING_SECS));
             }
             "remote_only" => {
                 remote_only = value == "1" || value.eq_ignore_ascii_case("true");
@@ -2899,6 +2913,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         local_wrapper_id,
         dry_run,
         resume_queued,
+        queue_waited,
         // Only a job's estimate may be a default; a compilation keeps its
         // existing refusal on an undersized pin (rch#35).
         default_job_cores: cores_default && job_mode,
@@ -3715,7 +3730,7 @@ async fn handle_select_worker_request_with_convergence(
     wait: impl Into<QueueWait>,
     remote_only: bool,
     local_wrapper_id: Option<String>,
-    resume_queued: bool,
+    entry: impl Into<QueueEntry>,
     convergence_scope: Option<&SelectionConvergenceScope>,
 ) -> Result<SelectionResponse> {
     let mut queue_obs = SelectionQueueObservation::default();
@@ -3727,7 +3742,7 @@ async fn handle_select_worker_request_with_convergence(
         wait.into(),
         remote_only,
         local_wrapper_id,
-        resume_queued,
+        entry.into(),
         convergence_scope,
         Some(&mut queue_obs),
     )
@@ -3749,7 +3764,10 @@ async fn handle_select_worker_request_inner(
     wait: QueueWait,
     remote_only: bool,
     local_wrapper_id: Option<String>,
-    resume_queued: bool,
+    QueueEntry {
+        resume: resume_queued,
+        waited,
+    }: QueueEntry,
     convergence_scope: Option<&SelectionConvergenceScope>,
     mut queue_obs: Option<&mut SelectionQueueObservation>,
 ) -> Result<(SelectionResponse, Option<&'static str>)> {
@@ -4319,8 +4337,11 @@ async fn handle_select_worker_request_inner(
         .clone()
         .unwrap_or_else(|| "<unknown>".to_string());
 
+    // Counted from the row's age. A build that a restart sent back still gets
+    // the full wait it asks for now, not only what was left of the earlier one.
     let effective_queue_timeout_secs =
-        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs);
+        queue_wait_secs(request.job_mode, wait, ctx.queue_timeout_secs)
+            .saturating_add(waited.as_secs());
     let selection_digest =
         queue_selection_digest_with_convergence(&request, wait, convergence_scope)?;
     recover_restart_admission(ctx).await;
@@ -4353,6 +4374,7 @@ async fn handle_select_worker_request_inner(
                 digest: selection_digest,
                 timeout_secs: effective_queue_timeout_secs,
             },
+            waited,
         )
     });
     drop(admission);
@@ -4690,6 +4712,25 @@ impl QueueWait {
     /// that asked for a long wait (bd-vk03b).
     fn may_hold_worker(self, job_mode: bool) -> bool {
         job_mode || matches!(self, Self::Batch { .. })
+    }
+}
+
+/// How a waiting selection comes to the queue. A plain bool is the resume alone.
+#[derive(Clone, Copy, Debug, Default)]
+struct QueueEntry {
+    /// Reattach to the durable row it left behind when the daemon went away.
+    resume: bool,
+    /// How long it had been waiting before this request (bd-qk7wt). Not part
+    /// of the queue identity, which a daemon that ignored the key also stored.
+    waited: Duration,
+}
+
+impl From<bool> for QueueEntry {
+    fn from(resume: bool) -> Self {
+        Self {
+            resume,
+            waited: Duration::ZERO,
+        }
     }
 }
 
@@ -8704,7 +8745,7 @@ async fn handle_self_test_load_canary(
         QueueWait::Standard(Some(timeout_secs)),
         false,
         Some(request.submission_id.clone()),
-        false,
+        QueueEntry::default(),
         None,
         Some(&mut queue_obs),
     )
@@ -9573,6 +9614,85 @@ mod tests {
         assert_eq!(worker.available_slots().await, 2);
     }
 
+    /// bd-qk7wt: a daemon stop that gave up sent every waiting build back, and
+    /// each came back as the newest one. A build that says how long it has
+    /// waited is as old in the queue, also after the daemon restarts, and may
+    /// still wait as long as it asks for.
+    #[tokio::test]
+    async fn a_build_that_a_restart_sent_back_keeps_its_age_in_the_queue() {
+        let _guard = test_guard!();
+        // One waiter is already there: it came later, but asked again sooner.
+        let (tmp, mut ctx, _, _, young) = queue_resume_fixture(300).await;
+        let wrapper = format!("rchw-{}", Uuid::new_v4());
+        let query = format!(
+            "project=sent-back&command=bash%20gate.sh&cores=4&worker=requested&job_mode=1\
+             &hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs=60\
+             &queue_waited_secs=5000",
+            crate::history::observable_test_process_id(),
+        );
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (shutdown_tx, _) = tokio::sync::mpsc::channel(1);
+        let waiter = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
+        client
+            .write_all(format!("GET /select-worker?{query}\n").as_bytes())
+            .await
+            .unwrap();
+        // Its hold shows that the age counts, not only that it is displayed:
+        // a build has to wait two minutes for one.
+        let old = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Some(row) = ctx.history.queued_builds().get(1)
+                    && ctx.history.queue_hold_of(row.id).is_some()
+                {
+                    break row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a build that has waited for 5,000 s holds the worker");
+        assert!(old.id > young, "the list stays in the order of the ids");
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+
+        // The daemon restarts. Without the added wait, 60 s would be long over.
+        let path = tmp.path().join("history.jsonl");
+        replace_test_history(&mut ctx, BuildHistory::load_from_file(&path, 10).unwrap());
+        let age = |id| {
+            let row = ctx.history.queued_build(id).unwrap();
+            assert!(row.recovered);
+            row.queued_at_mono.elapsed().as_secs()
+        };
+        assert!((5000..5300).contains(&age(old.id)), "{}", age(old.id));
+        assert!(age(young) < 300, "{}", age(young));
+        let worker = ctx.pool.get(&WorkerId::new("requested")).await.unwrap();
+        worker.release_slots(4).await;
+        let resumed = format!("GET /select-worker/resume-queued?{query}\n");
+        let answer = send_socket_request(&ctx, &resumed).await;
+        assert_eq!(answer["worker"]["id"], "requested", "{answer}");
+    }
+
+    #[test]
+    fn a_queue_age_is_optional_and_bounded() {
+        let waited = |parameter: &str| {
+            let line = format!("GET /select-worker?project=p&wait=1{parameter}");
+            let ApiRequest::SelectWorker { queue_waited, .. } = parse_request(&line).unwrap()
+            else {
+                panic!("expected selection")
+            };
+            queue_waited.as_secs()
+        };
+        assert_eq!(waited(""), 0);
+        assert_eq!(waited("&queue_waited_secs=22779"), 22779);
+        for unusable in ["", "-5", "1.5", "soon", "99999999999999999999999"] {
+            assert_eq!(waited(&format!("&queue_waited_secs={unusable}")), 0);
+        }
+        assert_eq!(
+            waited(&format!("&queue_waited_secs={}", u64::MAX)),
+            JOB_QUEUE_WAIT_CEILING_SECS
+        );
+    }
+
     #[tokio::test]
     async fn queue_resume_expired_original_timeout_never_reserves_free_worker() {
         let _guard = test_guard!();
@@ -10243,6 +10363,7 @@ mod tests {
                     digest: queue_selection_digest(&request, wait).unwrap(),
                     timeout_secs: 3600,
                 },
+                Duration::ZERO,
             )
             .unwrap();
         let path = tmp.path().join("history.jsonl");
@@ -17378,6 +17499,7 @@ mod tests {
                     digest: [1; 32],
                     timeout_secs: 3600,
                 },
+                Duration::ZERO,
             )
             .unwrap();
         assert!(
@@ -17471,6 +17593,7 @@ mod tests {
                     digest: [7; 32],
                     timeout_secs: 3600,
                 },
+                Duration::ZERO,
             )
             .unwrap();
         // Stop this request after its worker choice and before reservation.
