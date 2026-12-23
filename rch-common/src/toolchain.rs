@@ -381,7 +381,8 @@ fn literal_shell_word(word: &str) -> Option<Cow<'_, str>> {
 /// If toolchain is provided, wraps the command with `rustup run <toolchain>`.
 /// A literal command pin takes precedence, and an immediate Cargo or rustc
 /// selector is consumed by that handoff. Opaque commands remain unchanged;
-/// callers must reject unresolved Rust toolchains before admission. Without a
+/// callers must reject unresolved Rust toolchains before admission, and use
+/// [`launch_with_toolchain`] for shells that rch itself adds. Without a
 /// toolchain, the original command retains its selector for the proxy. An explicit
 /// `RCH_RABS_WORKER_CACHE=1` on the command-building process additionally
 /// prepares worker-local RABS for literal Cargo commands. Preparation runs
@@ -440,9 +441,12 @@ fn wrap_command_with_toolchain_policy(
         Cow::Borrowed(command)
     };
     let selected = selected.map(|name| match release {
-        Some(release) => {
-            exact_release_toolchain_word(&name, release, required_component_binary(&command))
-        }
+        Some(release) => exact_release_toolchain_word(
+            &name,
+            release,
+            required_component_binary(&command),
+            &command_targets(&command),
+        ),
         None => shell_escape::escape(Cow::Owned(name)).into_owned(),
     });
     #[cfg(feature = "full")]
@@ -467,10 +471,84 @@ fn wrap_command_with_toolchain_policy(
     }
 }
 
+/// Start a command that rch has put into a shell of its own with the toolchain
+/// the caller selected (bd-wr7tc).
+///
+/// [`wrap_command_with_toolchain`] needs a command it can read. The managed
+/// Cargo cache, the clean-overlay guard and the build source aliases each put
+/// the caller's `command` into a shell, so it leaves the result, `wrapped`,
+/// unchanged, and the worker would build with whatever it selects itself.
+///
+/// The toolchain goes into the environment of that shell. One that the command
+/// names itself therefore still wins, as it does on the caller's host. When the
+/// worker selects the same compiler on its own, usually because of the uploaded
+/// toolchain file, the environment stays as it is: Rustup then also provides
+/// the components and targets which that file declares.
+///
+/// `declared_targets` are the targets the project declares. The dispatcher's
+/// release of a floating channel is used only if it has them.
+pub fn launch_with_toolchain(
+    command: &str,
+    wrapped: String,
+    toolchain: Option<&ToolchainInfo>,
+    declared_targets: &[String],
+) -> String {
+    let Some(toolchain) = toolchain.filter(|tc| tc.is_valid_rustup_argument()) else {
+        return wrapped;
+    };
+    if command_toolchain(&wrapped).is_some()
+        || command_toolchain(command).is_none_or(|pin| pin.name.is_some())
+    {
+        return wrapped;
+    }
+    let name = toolchain.rustup_toolchain();
+    let selected = match toolchain.exact_release() {
+        Some(release) => {
+            let mut targets = command_targets(command);
+            targets.extend_from_slice(declared_targets);
+            targets.sort();
+            targets.dedup();
+            exact_release_toolchain_word(
+                &name,
+                release,
+                required_component_binary(command),
+                &targets,
+            )
+        }
+        None => shell_escape::escape(Cow::Owned(name)).into_owned(),
+    };
+    let script = format!(
+        "rch_tc={selected}; \
+rch_own=$(RUSTUP_AUTO_INSTALL=0 rustup which rustc 2>/dev/null); \
+if [ -z \"$rch_own\" ] || [ \"$rch_own\" != \
+\"$(RUSTUP_AUTO_INSTALL=0 rustup which --toolchain \"$rch_tc\" rustc 2>/dev/null)\" ]; then \
+RUSTUP_TOOLCHAIN=$rch_tc; export RUSTUP_TOOLCHAIN; fi; exec env \"$@\""
+    );
+    format!(
+        "sh -c {} rch-toolchain {wrapped}",
+        shell_escape::escape(Cow::Owned(script))
+    )
+}
+
+/// The standard libraries a command asks for with `--target`, as admission
+/// checks them for the floating channel.
+fn command_targets(command: &str) -> Vec<String> {
+    #[cfg(feature = "full")]
+    return crate::admit_preflight::preflight(command, false)
+        .required
+        .needs_targets;
+    #[cfg(not(feature = "full"))]
+    {
+        let _ = command;
+        Vec::new()
+    }
+}
+
 /// A POSIX sh word naming the toolchain a worker runs for a floating channel
 /// (bd-g4ho1). In order of preference:
 /// 1. the worker's own release of the channel, when its rustc is the dispatcher's;
-/// 2. the dispatcher's exact release, when it is installed with `component`;
+/// 2. the dispatcher's exact release, when it is installed with `component`
+///    and `targets`;
 /// 3. the worker's own release, after one stderr line naming both compilers.
 ///
 /// It never installs a toolchain. Rustup's own messages are discarded so that
@@ -479,6 +557,7 @@ fn exact_release_toolchain_word(
     channel: &str,
     release: &ExactRelease,
     component: Option<&str>,
+    targets: &[String],
 ) -> String {
     let channel = shell_escape::escape(Cow::Borrowed(channel));
     let exact = shell_escape::escape(Cow::Borrowed(release.toolchain.as_str()));
@@ -489,12 +568,22 @@ fn exact_release_toolchain_word(
             shell_escape::escape(Cow::Borrowed(binary))
         )
     });
+    let targets: String = targets
+        .iter()
+        .map(|target| {
+            format!(
+                " && rustup target list --installed --toolchain {exact} 2>/dev/null \
+| grep -qxFe {}",
+                shell_escape::escape(Cow::Borrowed(target.as_str()))
+            )
+        })
+        .collect();
     format!(
         "\"$(export RUSTUP_AUTO_INSTALL=0; \
 rch_v=$(rustup run {channel} rustc --version 2>/dev/null); \
 if [ \"$rch_v\" = {expected} ]; then printf '%s\\n' {channel}; \
 elif rustup run {exact} rustc --version >/dev/null 2>&1 && \
-rustup run {exact} cargo --version >/dev/null 2>&1{component}; then printf '%s\\n' {exact}; \
+rustup run {exact} cargo --version >/dev/null 2>&1{component}{targets}; then printf '%s\\n' {exact}; \
 else printf '%s\\n' \"[RCH] warning: this worker lacks \"{exact}\" (\"{expected}\"), the local \"{channel}\"; \
 building with its own \"{channel}\": ${{rch_v:-an unknown release}}. \
 rch workers sync-toolchain installs it.\" >&2; printf '%s\\n' {channel}; fi)\""
@@ -1602,6 +1691,215 @@ nightly; building with its own nightly: {STALE_NIGHTLY}. rch workers sync-toolch
         assert_eq!(stderr, "");
         assert!(!dir.path().join("pwned").exists());
         assert!(!dir.path().join("pwned2").exists());
+    }
+
+    // === Commands inside rch's own shells (bd-wr7tc) ===
+
+    /// Run a launched command under /bin/sh on a stand-in worker. Its `rustup`
+    /// has the toolchains in `INSTALLED` and selects `RUSTUP_TOOLCHAIN`, else
+    /// `OWN`; `nightly` is the stale release and `TARGETS` belong to the dated
+    /// one. Its `cargo` prints the toolchain it was started with.
+    #[cfg(unix)]
+    fn run_on_stand_in_worker(launched: &str, env: &[(&str, &str)]) -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            (
+                "rustup",
+                r#"#!/bin/sh
+installed() { case " $INSTALLED " in *" $1 "*) ;; *) echo "error: toolchain '$1' is not installed" >&2; exit 1 ;; esac; }
+[ "${RUSTUP_AUTO_INSTALL-}" = 0 ] || { echo AUTO_INSTALL_ENABLED >&2; exit 9; }
+case "$1 $2" in
+  "which rustc") tc=${RUSTUP_TOOLCHAIN:-$OWN}; installed "$tc"; echo "/toolchains/$tc/bin/rustc" ;;
+  "which --toolchain") installed "$3"; echo "/toolchains/$3/bin/rustc" ;;
+  "target list") installed "$5"; printf '%s\n' $TARGETS ;;
+  "run nightly") installed nightly; echo "$STALE" ;;
+  run*) installed "$2"; echo "$3 of $2" ;;
+  *) exit 2 ;;
+esac
+"#,
+            ),
+            (
+                "cargo",
+                r#"#!/bin/sh
+tc=${RUSTUP_TOOLCHAIN-its own choice}
+case "$1" in +*) tc=${1#+}; shift ;; esac
+printf 'cargo %s: %s\n' "$*" "$tc"
+"#,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(launched)
+            .current_dir(dir.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("STALE", STALE_NIGHTLY)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    fn in_a_shell(command: &str) -> String {
+        format!(
+            "sh -c {} rch-cargo-cache \"${{UNSET:-}}\"",
+            shell_escape::escape(command.into())
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_toolchain_reaches_cargo_inside_rchs_own_shells() {
+        let tc = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "nightly-2026-08-31");
+        let shell = in_a_shell("CARGO_INCREMENTAL=0 cargo build -j 1");
+        for wrapped in [
+            shell.clone(),
+            format!("env -u GIT_COMMIT BUILD_COMMIT=abc {shell}"),
+            format!("CARGO_INCREMENTAL=0 /bin/{shell}"),
+        ] {
+            // What the transfer layer does with it on its own: nothing.
+            assert_eq!(wrap_command_with_toolchain(&wrapped, Some(&tc)), wrapped);
+            let launched = launch_with_toolchain(
+                "CARGO_INCREMENTAL=0 cargo build -j 1",
+                wrapped,
+                Some(&tc),
+                &[],
+            );
+            // ... nor does it change the launched command again.
+            assert_eq!(wrap_command_with_toolchain(&launched, Some(&tc)), launched);
+            let (stdout, stderr) = run_on_stand_in_worker(
+                &launched,
+                &[
+                    ("OWN", "nightly"),
+                    ("INSTALLED", "nightly nightly-2026-08-31"),
+                ],
+            );
+            assert_eq!(stdout, "cargo build -j 1: nightly-2026-08-31\n");
+            assert_eq!(stderr, "");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_that_selects_the_same_compiler_is_left_alone() {
+        let dated = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "nightly-2026-08-31");
+        let floating = ToolchainInfo::new("nightly", None, "nightly");
+        let env = |own| {
+            [
+                ("OWN", own),
+                ("INSTALLED", "nightly nightly-2026-08-31 nightly-2026"),
+            ]
+        };
+        for (tc, own, expected) in [
+            (&dated, "nightly-2026-08-31", "its own choice"),
+            (&floating, "nightly", "its own choice"),
+            // Names that merely begin alike are different toolchains.
+            (&floating, "nightly-2026-08-31", "nightly"),
+            (&dated, "nightly-2026", "nightly-2026-08-31"),
+            // A worker that cannot say what it selects gets the selected one.
+            (&dated, "missing", "nightly-2026-08-31"),
+        ] {
+            let launched =
+                launch_with_toolchain("cargo test", in_a_shell("cargo test"), Some(tc), &[]);
+            let (stdout, _) = run_on_stand_in_worker(&launched, &env(own));
+            assert_eq!(stdout, format!("cargo test: {expected}\n"), "{own}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_named_in_the_command_wins_over_the_launch() {
+        let tc = ToolchainInfo::new("1.95.0", None, "1.95.0");
+        for command in ["cargo +1.95.0 build", "RUSTUP_TOOLCHAIN=1.95.0 cargo build"] {
+            let wrapped = in_a_shell(command);
+            let launched = launch_with_toolchain(command, wrapped.clone(), Some(&tc), &[]);
+            assert_eq!(launched, wrapped);
+            let env = [("OWN", "nightly"), ("INSTALLED", "nightly 1.95.0")];
+            let (stdout, _) = run_on_stand_in_worker(&launched, &env);
+            assert_eq!(stdout, "cargo build: 1.95.0\n");
+        }
+    }
+
+    #[test]
+    fn launch_without_a_selected_toolchain_or_a_shell_is_unchanged() {
+        let tc = ToolchainInfo::new("nightly", None, "nightly");
+        let option = ToolchainInfo::new("--help", None, "--help");
+        let shell = in_a_shell("cargo build");
+        for (command, wrapped, toolchain) in [
+            ("cargo build", shell.as_str(), None),
+            ("cargo build", shell.as_str(), Some(&option)),
+            // The transfer layer reads this one and uses `rustup run`.
+            ("cargo build", "cargo build", Some(&tc)),
+            // Admission has no toolchain for a pin only the worker can expand.
+            (
+                "RUSTUP_TOOLCHAIN=$PIN cargo build",
+                shell.as_str(),
+                Some(&tc),
+            ),
+        ] {
+            assert_eq!(
+                launch_with_toolchain(command, wrapped.to_owned(), toolchain, &[]),
+                wrapped,
+                "{command}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, feature = "full"))]
+    #[test]
+    fn release_of_a_floating_channel_is_chosen_inside_rchs_own_shells() {
+        let tc = floating_nightly_with_release();
+        let run = |command: &str, declared: &[String], installed: &str, targets: &str| {
+            let launched = launch_with_toolchain(command, in_a_shell(command), Some(&tc), declared);
+            run_on_stand_in_worker(
+                &launched,
+                &[
+                    ("OWN", "nightly"),
+                    ("INSTALLED", installed),
+                    ("TARGETS", targets),
+                ],
+            )
+        };
+        let both = "nightly nightly-2026-12-17";
+        let wasm = "wasm32-unknown-unknown";
+        let host = "x86_64-unknown-linux-gnu";
+        let with_wasm = format!("{host} {wasm}");
+
+        let (stdout, stderr) = run("cargo build", &[], both, host);
+        assert_eq!(stdout, "cargo build: nightly-2026-12-17\n");
+        assert_eq!(stderr, "");
+
+        let (stdout, stderr) = run("cargo build", &[], "nightly", host);
+        assert_eq!(stdout, "cargo build: its own choice\n");
+        assert!(
+            stderr.starts_with("[RCH] warning: this worker lacks nightly-2026-12-17"),
+            "{stderr}"
+        );
+
+        // Admission checks --target for the channel only, and a declared
+        // target is one that Rustup adds when it reads the project's file.
+        let build_wasm = format!("cargo build --target {wasm}");
+        for (command, declared) in [
+            (build_wasm.as_str(), Vec::new()),
+            ("cargo build", vec![wasm.to_owned()]),
+        ] {
+            let args = command.trim_start_matches("cargo ");
+            let (stdout, stderr) = run(command, &declared, both, host);
+            assert_eq!(stdout, format!("cargo {args}: its own choice\n"));
+            assert!(stderr.starts_with("[RCH] warning:"), "{stderr}");
+            let (stdout, stderr) = run(command, &declared, both, &with_wasm);
+            assert_eq!(stdout, format!("cargo {args}: nightly-2026-12-17\n"));
+            assert_eq!(stderr, "");
+        }
     }
 
     // === Color wrapping tests ===

@@ -1328,6 +1328,31 @@ fn selected_managed_cargo_cache_base<'a>(
         .then_some(transfer_config.remote_base.as_str())
 }
 
+/// Put `command`, or its guarded form, into the shells that bind the caller's
+/// source aliases and the managed Cargo cache.
+///
+/// Those shells hide Cargo from the transfer layer, which otherwise hands the
+/// selected toolchain over, so that happens here as well (bd-wr7tc).
+fn launch_command(
+    pipeline: &TransferPipeline,
+    command: &str,
+    guarded_command: Option<&str>,
+    build_source_aliases: Option<&std::collections::HashMap<String, String>>,
+    worker_id: &WorkerId,
+    toolchain: Option<&ToolchainInfo>,
+    declared_targets: &[String],
+) -> String {
+    let guarded_command = guarded_command.unwrap_or(command);
+    let alias_bound_command =
+        build_source_aliases.map(|aliases| bind_build_source_aliases(guarded_command, aliases));
+    let isolated_command = add_cargo_isolation(
+        alias_bound_command.as_deref().unwrap_or(guarded_command),
+        worker_id,
+        pipeline.uses_managed_cargo_cache(),
+    );
+    pipeline.launch_with_toolchain(command, isolated_command, toolchain, declared_targets)
+}
+
 /// Execute a compilation command on a remote worker.
 ///
 /// This function:
@@ -4221,17 +4246,24 @@ async fn execute_remote_compilation_inner(
             })
             .transpose()?
     };
-    let guarded_command = guarded_command.as_deref().unwrap_or(command);
-    let alias_bound_command = build_source_aliases
-        .as_ref()
-        .map(|aliases| bind_build_source_aliases(guarded_command, aliases));
-    let isolated_command = add_cargo_isolation(
-        alias_bound_command.as_deref().unwrap_or(guarded_command),
+    // The declared targets only decide whether the exact release of a floating
+    // channel is complete, so an unreadable toolchain file declares none.
+    let declared_targets = if toolchain.is_some_and(|tc| tc.release.is_some()) {
+        crate::toolchain::detect_declared_targets(&normalized_invocation_root).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let launched_command = launch_command(
+        &pipeline,
+        command,
+        guarded_command.as_deref(),
+        build_source_aliases.as_ref(),
         &worker_config.id,
-        pipeline.uses_managed_cargo_cache(),
+        toolchain,
+        &declared_targets,
     );
 
-    let command_with_telemetry = wrap_command_with_telemetry(&isolated_command, &worker_config.id);
+    let command_with_telemetry = wrap_command_with_telemetry(&launched_command, &worker_config.id);
     let ui_state_stdout = Rc::clone(&ui_state);
     let ui_state_stderr = Rc::clone(&ui_state);
     let stderr_capture_stderr = Rc::clone(&stderr_capture_cell);
@@ -5883,6 +5915,92 @@ mod tests {
             let parsed = TestRunRecord::from_json(&record.to_json().unwrap()).unwrap();
             assert_eq!(parsed.reason, Some(expected), "{lines}");
             assert_eq!(parsed.rch_code.as_deref(), code, "{lines}");
+        }
+    }
+
+    /// bd-wr7tc: workers built with their own default toolchain, because the
+    /// shells around Cargo hid it from the code that hands the toolchain over.
+    #[cfg(unix)]
+    #[test]
+    fn selected_toolchain_reaches_cargo_through_each_wrapper() {
+        use super::*;
+
+        // Not the default temp dir: the clean-overlay guard refuses a Cargo
+        // configuration in any ancestor, and rch puts TMPDIR in the project.
+        let root = tempfile::Builder::new()
+            .prefix("rch-toolchain-launch-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        for (name, content) in [
+            (
+                "rustup",
+                "#!/bin/sh\ncase \"$1 $2\" in\n\
+                 'which rustc') echo \"/toolchains/${RUSTUP_TOOLCHAIN:-nightly}/bin/rustc\" ;;\n\
+                 'which --toolchain') echo \"/toolchains/$3/bin/rustc\" ;;\n\
+                 *) exit 2 ;;\nesac\n",
+            ),
+            (
+                "cargo",
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \
+                 \"${RUSTUP_TOOLCHAIN-unset}\" \"${GIT_COMMIT-unset}\" \"$*\"\n",
+            ),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let worker = WorkerId::new("toolchain-launch");
+        let command = "cargo check --locked";
+        let pipeline = TransferPipeline::new(
+            root.path().to_path_buf(),
+            "toolchain-launch".into(),
+            "abc123".into(),
+            TransferConfig::default(),
+        )
+        .with_cargo_disk_cache(command, &worker);
+        assert!(pipeline.uses_managed_cargo_cache());
+        let clean = super::super::cargo_target_dir::guard_clean_overlay_cargo_config(
+            command,
+            root.path().to_str().unwrap(),
+        )
+        .unwrap();
+        let owned = guard_owned_source_content_cargo_config(command, &[]).unwrap();
+        let aliases = std::collections::HashMap::from([("GIT_COMMIT".into(), "0123abc".into())]);
+        let dated = ToolchainInfo::new("nightly", Some("2026-08-31".into()), "nightly-2026-08-31");
+        let own = ToolchainInfo::new("nightly", None, "nightly");
+        for guarded in [None, Some(clean.as_str()), Some(owned.as_str())] {
+            for (aliases, commit) in [(None, "unset"), (Some(&aliases), "0123abc")] {
+                for (toolchain, expected) in [
+                    (Some(&dated), "nightly-2026-08-31"),
+                    // What the worker selects itself needs no handover.
+                    (Some(&own), "unset"),
+                    (None, "unset"),
+                ] {
+                    let launched = launch_command(
+                        &pipeline,
+                        command,
+                        guarded,
+                        aliases,
+                        &worker,
+                        toolchain,
+                        &[],
+                    );
+                    let output = std::process::Command::new("/bin/sh")
+                        .args(["-c", &launched])
+                        .current_dir(root.path())
+                        .env_clear()
+                        .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+                        .env("RCH_CH_BASE", root.path())
+                        .output()
+                        .unwrap();
+                    assert!(output.status.success(), "{launched}: {output:?}");
+                    assert_eq!(
+                        String::from_utf8_lossy(&output.stdout),
+                        format!("{expected}|{commit}|check --locked\n"),
+                        "{launched}"
+                    );
+                }
+            }
         }
     }
 

@@ -8153,6 +8153,19 @@ exit \"$__rch_disk_status\"; }}"
         })
     }
 
+    /// Start `wrapped`, the shell rch put around the caller's `command`, with
+    /// the selected toolchain. See [`rch_common::launch_with_toolchain`].
+    pub(crate) fn launch_with_toolchain(
+        &self,
+        command: &str,
+        wrapped: String,
+        toolchain: Option<&ToolchainInfo>,
+        declared_targets: &[String],
+    ) -> String {
+        let toolchain = self.toolchain_for_worker(toolchain);
+        rch_common::launch_with_toolchain(command, wrapped, toolchain.as_deref(), declared_targets)
+    }
+
     fn build_remote_command_with_preparation(
         &self,
         command: &str,
