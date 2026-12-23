@@ -23,6 +23,8 @@ const MAX_INCREMENTAL_ENTRIES: usize = 100_000;
 const MAX_WALKED_CACHE_ENTRIES: usize = 25_000;
 /// Write rate assumed for every filesystem while its free-space sample is late.
 const LATE_SAMPLE_WRITE_RATE: u64 = 8 * 1024 * 1024 * 1024;
+/// Write rate assumed for one build's own output between two walks.
+const BUILD_WRITE_RATE: u64 = 512 * 1024 * 1024;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -1254,6 +1256,26 @@ impl Accounting {
             < self.budget
     }
 
+    /// How long after the last complete walk began its answer still covers
+    /// this build: the time the build needs to write the rest of its budget at
+    /// `BUILD_WRITE_RATE`. Zero unless free space, too, shows no overrun.
+    ///
+    /// Free space alone is not enough to walk less often. Space that someone
+    /// else frees hides any growth from it, and an oversized build then ran on
+    /// for as long as the walks rested (bd-o9wqe).
+    pub(super) fn walk_cover(&self) -> Duration {
+        let Some((proven, _)) = &self.proven_walk else {
+            return Duration::ZERO;
+        };
+        if !self.free_drop_within_budget() && !self.growth_since_walk_within_budget() {
+            return Duration::ZERO;
+        }
+        let room = self
+            .budget
+            .saturating_sub(proven.saturating_add(growth_buffer(self.budget)));
+        Duration::from_millis(room / (BUILD_WRITE_RATE / 1000))
+    }
+
     pub(super) fn observe_output(&mut self, scan: OutputScan) -> Result<()> {
         self.peak_output = self.peak_output.max(scan.total);
         self.output_complete &= scan.output_complete;
@@ -2099,6 +2121,74 @@ mod tests {
         admitted(&mut unmarked);
         unmarked.observe_output(walk(true)).unwrap();
         assert!(!unmarked.growth_since_walk_within_budget());
+    }
+
+    /// bd-o9wqe: space that someone else frees hides a build's growth from the
+    /// free-space probes, so only the room left after the last complete walk
+    /// may put off the next one.
+    #[test]
+    fn walk_cover_follows_the_room_left_not_the_space_others_free() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let start = Instant::now();
+        let walk = |growth| OutputScan {
+            total: value.initial.total + growth,
+            output_complete: true,
+            records: None,
+            pool_state: None,
+            pool_bytes: 0,
+            added: None,
+        };
+        let mut accounting = Accounting::new(8 * GIB, 10 * GIB, &value, None, false).unwrap();
+        accounting.admit(
+            BTreeMap::from([(device, 100 * GIB)]),
+            BTreeMap::from([(device, 10 * GIB)]),
+            start,
+        );
+        let free = |accounting: &mut Accounting, seconds: u64, gib: u64| {
+            accounting
+                .observe_free(
+                    BTreeMap::from([(device, gib * GIB)]),
+                    start + Duration::from_secs(seconds),
+                )
+                .unwrap();
+        };
+
+        // Free space shows no loss, but nothing has been walked yet.
+        assert!(accounting.free_drop_within_budget());
+        assert_eq!(accounting.walk_cover(), Duration::ZERO);
+
+        // The walks find more and more output while others free more than that.
+        // A quarter GiB of the budget is kept as a buffer.
+        for (seconds, growth, freed_to, room) in [
+            (10, GIB, 120, 27),
+            (20, 6 * GIB, 140, 7),
+            (30, 8 * GIB, 160, 0),
+        ] {
+            accounting.begin_output_walk();
+            accounting.observe_output(walk(growth)).unwrap();
+            free(&mut accounting, seconds, freed_to);
+            assert!(accounting.free_drop_within_budget());
+            assert!(growth == 8 * GIB || accounting.growth_since_walk_within_budget());
+            // At half a GiB per second, `room` quarter GiB last half as long.
+            let cover = accounting.walk_cover().as_secs_f64();
+            assert!((cover - f64::from(room) / 2.0).abs() < 0.01, "{cover} s");
+        }
+
+        // Free space that fell by more than the budget ends the cover at once.
+        let mut accounting = Accounting::new(8 * GIB, 10 * GIB, &value, None, false).unwrap();
+        accounting.admit(
+            BTreeMap::from([(device, 100 * GIB)]),
+            BTreeMap::from([(device, 10 * GIB)]),
+            start,
+        );
+        accounting.begin_output_walk();
+        accounting.observe_output(walk(GIB)).unwrap();
+        free(&mut accounting, 10, 99);
+        assert!(accounting.walk_cover() > Duration::from_secs(13));
+        free(&mut accounting, 20, 90);
+        assert_eq!(accounting.walk_cover(), Duration::ZERO);
     }
 
     /// bd-xpan4.1: other builds are admitted on these bytes, so they are what

@@ -18165,7 +18165,10 @@ Number of files transferred: 42
         let source = tempfile::tempdir().unwrap().keep();
         let cwd = source.join("nested");
         std::fs::create_dir(&cwd).unwrap();
-        let pipeline = disk_budget_test_pipeline(&cwd, Some(7), 15)
+        // On a loaded worker setup and the first output walks alone took more
+        // than the usual 6 s. The limit stays below the longest rest between
+        // two walks (30 s), and the deadline and the workload outlast it.
+        let pipeline = disk_budget_test_pipeline(&cwd, Some(7), 40)
             .with_disk_source_root(source.to_str().unwrap().to_owned())
             .with_disk_budget(Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
@@ -18173,12 +18176,15 @@ Number of files transferred: 42
                 min_free_bytes: 1 << 20,
                 warm_policy: None,
             }));
-        let output = run_external_timeout_fixture(
+        let registry = PrivateDiskRegistry::new();
+        let output = run_external_timeout_fixture_within(
             &source,
             &pipeline.build_remote_command(
-                "head -c 2097152 /dev/zero > ../parent-output; exec sleep 20",
+                "head -c 2097152 /dev/zero > ../parent-output; exec sleep 60",
                 None,
             ),
+            Some(registry.path()),
+            std::time::Duration::from_secs(25),
         )
         .await;
         let result = CommandResult {
@@ -18487,6 +18493,19 @@ Number of files transferred: 42
         command: &str,
         registry: Option<&Path>,
     ) -> std::process::Output {
+        let limit = std::time::Duration::from_secs(6);
+        run_external_timeout_fixture_within(directory, command, registry, limit).await
+    }
+
+    /// `limit` must end before the fixture's own deadline: a timer that holds
+    /// the output pipes open would otherwise pass.
+    #[cfg(target_os = "linux")]
+    async fn run_external_timeout_fixture_within(
+        directory: &Path,
+        command: &str,
+        registry: Option<&Path>,
+        limit: std::time::Duration,
+    ) -> std::process::Output {
         // These are actual stock shell/timeout processes, never Cargo/compiler
         // invocations. Keep fixtures and the exact generated command for review.
         let script = directory.join("command.sh");
@@ -18514,7 +18533,7 @@ Number of files transferred: 42
                 registry,
             );
         }
-        let output = tokio::time::timeout(std::time::Duration::from_secs(6), child.output())
+        let output = tokio::time::timeout(limit, child.output())
             .await
             .expect("finite workload must finish; inherited timer pipes must not hold it open")
             .expect("run generated production timeout wrapper");
