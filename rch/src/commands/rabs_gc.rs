@@ -3250,6 +3250,16 @@ pub enum RabsCommand {
         #[arg(long, value_name = "DIR")]
         cas_root: Option<PathBuf>,
     },
+    /// Back up the metadata index and check existing backups
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[command(
+        after_help = "EXAMPLES:\n    rch rabs backup create --dir /backups/rabs\n    rch --json rabs backup status --dir /backups/rabs\n    rch rabs backup verify --dir /backups/rabs --generation 12\n\nRABS_BACKUP_DIR replaces --dir. Set it for rabsd to back up on a schedule."
+    )]
+    Backup {
+        /// Backup operation
+        #[command(subcommand)]
+        action: super::rabs_backup::BackupAction,
+    },
     /// Bounded, read-only inspection of individual CAS objects
     #[command(
         after_help = "EXAMPLES:\n    rch rabs object stat <object_key>\n    rch --json rabs object stat <object_key> --max-replicas 0\n    rch rabs object verify <object_key>\n    rch --json rabs object verify <object_key> --max-bytes 67108864\n\nStat reads recorded metadata only. Verification reports observations without repairing copies or releasing quarantine."

@@ -21,7 +21,8 @@ struct Seeded {
 }
 
 fn private_root() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+    // A worker's TMPDIR is too long for the sockets the daemon binds here.
+    let root = tempfile::tempdir_in("/tmp").unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
     root
@@ -253,6 +254,10 @@ struct Service {
 #[cfg(target_os = "linux")]
 impl Service {
     fn start(root: &Path, scrub_objects: &str) -> Self {
+        Self::start_with(root, scrub_objects, &[])
+    }
+
+    fn start_with(root: &Path, scrub_objects: &str, settings: &[(&str, &str)]) -> Self {
         let profile = root.join("service.json");
         fs::write(
             &profile,
@@ -276,6 +281,7 @@ impl Service {
             .env("RABS_SCRUB_INTERVAL_SECS", "1")
             .env("RABS_GC_INTERVAL_SECS", "1")
             .env("RABS_SCRUB_MAX_OBJECTS", scrub_objects)
+            .envs(settings.iter().copied())
             .stdin(Stdio::null())
             .stdout(fs::File::create(&stdout).unwrap())
             .stderr(fs::File::create(&stderr).unwrap())
@@ -288,13 +294,27 @@ impl Service {
         }
     }
 
-    fn scrubs(&self) -> Vec<Value> {
+    fn events(&self, kind: &str) -> Vec<Value> {
         fs::read_to_string(&self.stdout)
             .unwrap()
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|row| row["kind"] == "janitor-cas-scrub")
+            .filter(|row| row["kind"] == kind)
             .collect()
+    }
+
+    fn scrubs(&self) -> Vec<Value> {
+        self.events("janitor-cas-scrub")
+    }
+
+    fn stop(mut self) {
+        let pid = i32::try_from(self.child.id()).unwrap();
+        let pid = rustix::process::Pid::from_raw(pid).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        self.wait_until("the shutdown", |service| {
+            service.child.try_wait().unwrap().is_some()
+        });
+        assert!(self.child.wait().unwrap().success());
     }
 
     fn wait_until(&mut self, what: &str, done: impl Fn(&mut Self) -> bool) {
@@ -349,13 +369,7 @@ fn a_running_compile_service_finds_damage_in_its_own_store() {
     assert_eq!(first.unwrap()["quarantined_locations"], 1, "{scrubs:?}");
     assert_eq!(first.unwrap()["repaired_locations"], 0, "{scrubs:?}");
 
-    let pid = i32::try_from(service.child.id()).unwrap();
-    let pid = rustix::process::Pid::from_raw(pid).unwrap();
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-    service.wait_until("the shutdown", |service| {
-        service.child.try_wait().unwrap().is_some()
-    });
-    assert!(service.child.wait().unwrap().success());
+    service.stop();
 
     let reopened = mount_and_reconcile(&state.join("cas")).unwrap();
     let mut store = reopened.store().lock().unwrap();
@@ -375,9 +389,106 @@ fn a_running_compile_service_finds_damage_in_its_own_store() {
     assert!(fixture.orphan.exists());
 }
 
+/// The owner of the index backs it up while it runs, says so when it cannot,
+/// goes on when it can again, and keeps its rhythm across a restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_running_compile_service_backs_up_its_index_and_recovers_from_a_blocked_directory() {
+    use rabs_cas::metadata_backup::{
+        create_backup_directory, last_failure, list_backups, verify_backup,
+    };
+    use std::os::unix::fs::DirBuilderExt;
+
+    const DONE: &str = "janitor-metadata-backup";
+    const FAILED: &str = "janitor-metadata-backup-failed";
+    let root = private_root();
+    let state = root.path().join("canonical-compile-v1");
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    let fixture = seed_store(root, &state.join("cas"));
+    let backups = fixture.root.path().join("backups");
+    let directory = backups.to_str().unwrap();
+    let every_second = [
+        ("RABS_BACKUP_DIR", directory),
+        ("RABS_BACKUP_INTERVAL_SECS", "1"),
+        ("RABS_BACKUP_KEEP", "2"),
+    ];
+    // Without the directory, for example because its disk is not mounted, the
+    // service reports that, creates nothing and tries again.
+    let mut service = Service::start_with(fixture.root.path(), "16", &every_second);
+    service.wait_until("a reported failure", |service| {
+        !service.events(FAILED).is_empty()
+    });
+    let first = &service.events(FAILED)[0];
+    assert_eq!(first["code"], "destination-unusable", "{first}");
+    assert!(first["newest_backup_age_seconds"].is_null(), "{first}");
+    assert!(!backups.exists());
+    create_backup_directory(&state.join("cas"), &backups).unwrap();
+    service.wait_until("a third backup", |service| service.events(DONE).len() >= 3);
+    assert_eq!(service.events(DONE)[0]["problems"], 0);
+
+    // Another run holds the directory. Nothing is lost and it is reported.
+    let held = fs::File::open(&backups).unwrap();
+    held.lock().unwrap();
+    let failures = service.events(FAILED).len();
+    service.wait_until("two reported failures", |service| {
+        service.events(FAILED).len() >= failures + 2
+    });
+    let failed = service.events(FAILED);
+    let last = failed.last().unwrap();
+    assert_eq!(last["code"], "destination-unusable", "{last}");
+    assert!(last["newest_backup_age_seconds"].is_u64(), "{last}");
+    assert!(last["failures"].as_u64().unwrap() >= 2, "{last}");
+    let before = service.events(DONE).len();
+    let generations = list_backups(&backups).unwrap();
+    assert!(generations.iter().all(|entry| entry.manifest.is_ok()));
+    drop(held);
+    service.wait_until("a backup after the failures", |service| {
+        service.events(DONE).len() > before
+    });
+    service.stop();
+
+    let kept = list_backups(&backups).unwrap();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    for entry in &kept {
+        let manifest = verify_backup(&backups, Some(entry.generation), &|| false).unwrap();
+        assert_eq!(manifest.facts.objects, 2);
+        assert_eq!(manifest.facts.live_pins, 1);
+        assert!(manifest.facts.authority_term > 0);
+    }
+    assert_eq!(last_failure(&backups).unwrap(), None);
+
+    // A restart with an hourly rhythm has a recent backup and makes no other.
+    let hourly = [
+        ("RABS_BACKUP_DIR", directory),
+        ("RABS_BACKUP_INTERVAL_SECS", "3600"),
+    ];
+    let mut service = Service::start_with(fixture.root.path(), "16", &hourly);
+    service.wait_until("three usage reports", |service| {
+        service.events("janitor-store-usage").len() >= 3
+    });
+    assert!(service.events(DONE).is_empty());
+    assert!(service.events(FAILED).is_empty());
+    service.stop();
+    assert_eq!(list_backups(&backups).unwrap(), kept);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_compile_service_refuses_unusable_maintenance_settings_before_it_listens() {
+    let root = private_root();
+    let mut service = Service::start_with(
+        root.path(),
+        "16",
+        &[("RABS_BACKUP_DIR", "relative/backups")],
+    );
+    service.wait_until("the refusal", |service| {
+        service.child.try_wait().unwrap().is_some()
+    });
+    assert_eq!(service.child.wait().unwrap().code(), Some(2));
+    let stderr = fs::read_to_string(&service.stderr).unwrap();
+    assert!(stderr.contains("RABS_BACKUP_DIR"), "{stderr}");
+    drop(service);
+
     let root = private_root();
     let mut service = Service::start(root.path(), "0");
     service.wait_until("the refusal", |service| {

@@ -8559,6 +8559,30 @@ impl SqlMetadataStore<RusqliteEngine> {
         )
     }
 
+    /// Read a finished copy of an index that nobody writes, such as a backup.
+    /// This takes no lock and creates no file next to it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn open_sealed(path: &Path) -> Result<Self, StoreError> {
+        let conn = crate::action_inspection::immutable_connection(path)
+            .map_err(|error| StoreError::Backend(error.to_string()))?;
+        Self::existing(
+            RusqliteEngine { conn },
+            StoreAccess::Inspection { _guard: None },
+        )
+    }
+
+    /// For streaming reads and interrupts, which the engine trait lacks.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn connection(&self) -> &rusqlite::Connection {
+        &self.engine.conn
+    }
+
+    /// Generation ids at or below this mark are never issued again.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn generation_mark(&mut self) -> Result<u128, StoreError> {
+        Self::generation_high_water(&mut self.engine)
+    }
+
     /// Physical unlink cannot be nested in a transaction: the unlink intent
     /// must already have reached a durable COMMIT before the bytes disappear.
     /// An in-memory or unjournaled database cannot provide that guarantee.

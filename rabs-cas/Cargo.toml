@@ -36,7 +36,7 @@ rabs-protocol = { path = "../rabs-protocol", version = "2.1.0" }
 # H009 metadata-store backends: rusqlite (bundled C SQLite) is the
 # reference/differential TRUTH engine; fsqlite (FrankenSQLite, pure Rust)
 # is the dogfood candidate gated by the identical suite (H024).
-rusqlite = { version = "0.40.2", optional = true, features = ["bundled"] }
+rusqlite = { version = "0.40.2", optional = true, features = ["backup", "bundled"] }
 fsqlite = { version = "=0.4.4", optional = true, default-features = false, features = ["async-api"] }
 # Reviewed pure digest crate (F034 pattern): independent recompute of
 # result-projection digests during publication admission (H011).
@@ -54,7 +54,7 @@ rabs-key = { path = "../rabs-key", version = "2.1.0" }
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # H017: safe FICLONE and anonymous probe files; atomic no-clobber output
 # directory publication on Linux/macOS. No unsafe code in RABS.
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -62,7 +62,7 @@ unsafe_code = "forbid"
 [dev-dependencies]
 # The in-crate unit suite always exercises the real reference oracle, even
 # when checking the candidate. Downstream builds never inherit dev edges.
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.40.2", features = ["backup", "bundled"] }
 tempfile = "3.25.0"
 # Adversarial timestamp fixtures only. Production materialization stamps its
 # held private file handles through std::fs::File::set_modified (K004).

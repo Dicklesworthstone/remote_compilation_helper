@@ -35,7 +35,7 @@ pub const MOUNT_LOCK: &str = ".mount.lock";
 /// Explicit unlock is essential. A concurrent fork can retain an open file
 /// description until exec, even with CLOEXEC (bd-oxi0c).
 #[derive(Debug)]
-struct LockedFile(File);
+pub(crate) struct LockedFile(pub(crate) File);
 
 impl Drop for LockedFile {
     fn drop(&mut self) {

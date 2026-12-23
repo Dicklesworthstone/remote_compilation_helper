@@ -1,0 +1,2051 @@
+//! Consistent, bounded and verifiable backups of the metadata index
+//! (bead 4pidu.59).
+//!
+//! The index is the only record of which results are published, trusted,
+//! pinned or quarantined. The blob store cannot rebuild any of that.
+//!
+//! A backup copies the index page by page from one read-only SQLite snapshot.
+//! The daemon that owns the index keeps writing meanwhile, and commits that
+//! are still only in the write-ahead log are part of the snapshot. The copy is
+//! checked before it becomes a generation, so a failed, damaged or cancelled
+//! run leaves the earlier generations as they were.
+//!
+//! The recorded SHA-256 finds damage. It does not stop somebody who can write
+//! to the backup directory from replacing a copy together with its manifest;
+//! compare the digest with the one the daemon or the command reported for that.
+//!
+//! Restoring is not part of this module. An older index brings back older
+//! authority terms and generation ids, which needs its own checks.
+
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use sha2::{Digest as _, Sha256};
+
+use crate::action_inspection::{immutable_connection, inspection_connection};
+use crate::metadata_store::{
+    RabsMetadataStore, RusqliteEngine, SCHEMA_VERSION, SqlMetadataStore, SqlValue, StoreError,
+};
+use crate::startup_reconciliation::{LockedFile, authoritative_incompleteness};
+
+/// First line of every manifest.
+pub const BACKUP_SCHEMA: &str = "rch.rabs-metadata-backup.v1";
+/// The copied index inside a generation directory.
+pub const BACKUP_DATABASE: &str = "meta.sqlite";
+/// The recorded facts inside a generation directory.
+pub const BACKUP_MANIFEST: &str = "manifest.txt";
+
+/// The daemon and the offline tools keep their index in this engine only.
+const BACKEND: &str = "rusqlite";
+const GENERATION_PREFIX: &str = "generation-";
+const UNFINISHED_PREFIX: &str = ".unfinished-";
+const FAILURE_RECORD: &str = "last-failure.txt";
+const GENERATION_DIGITS: usize = 20;
+/// For a manifest and for the failure record.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// One step is about 1 MiB, so a shutdown does not wait for the whole copy. It
+/// does wait for the disk after the last step: a sync cannot be cancelled.
+const PAGES_PER_STEP: i32 = 256;
+/// Start a copy only if this much of the backup disk stays free after it.
+const FREE_SPACE_FLOOR: u64 = 256 * 1024 * 1024;
+
+/// Asked between steps; `true` ends the run without a new generation.
+pub type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// How much a backup directory may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupLimits {
+    /// Readable generations to keep, including the new one.
+    pub keep: usize,
+    /// Upper bound for all of them together. It wins over `keep`, and only the
+    /// new generation is safe from it. While a new copy is being written, the
+    /// directory holds one more.
+    pub max_total_bytes: u64,
+}
+
+/// What the copied index says about itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexFacts {
+    pub schema_version: u32,
+    /// Name of the cluster, which can be empty.
+    pub cluster_id: String,
+    /// Highest authority term the index has seen, released ones included.
+    pub authority_term: u64,
+    /// Digest key of the authority with that term. Empty until a coordinator
+    /// has taken authority over the store.
+    pub authority: String,
+    /// Generation ids at or below this mark are never issued again.
+    pub generation_high_water: u128,
+    /// Entries in the append-only decision history.
+    pub history_position: u64,
+    /// SHA-256 over those entries and all publications, in the order they were
+    /// made. A later state of the same index starts with the same history.
+    pub history_sha256: String,
+    pub publications: u64,
+    pub objects: u64,
+    pub live_pins: u64,
+    pub quarantines: u64,
+}
+
+/// One finished generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupManifest {
+    pub generation: u64,
+    /// When the snapshot was taken.
+    pub created_unix_ms: u64,
+    /// The CAS root the index came from.
+    pub source_root: String,
+    pub facts: IndexFacts,
+    pub database_bytes: u64,
+    pub database_sha256: String,
+}
+
+/// A generation directory as found on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub generation: u64,
+    /// The manifest, or why this generation cannot be used. Listing compares
+    /// the file size only; [`verify_backup`] reads the whole copy.
+    pub manifest: Result<BackupManifest, String>,
+}
+
+/// Outcome of [`create_backup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupReport {
+    pub manifest: BackupManifest,
+    /// Readable generations now in the directory.
+    pub kept: usize,
+    /// Older generations removed to stay within the limits.
+    pub retired: usize,
+    /// Generations whose files are missing, cut or altered in size. They are
+    /// neither counted nor removed.
+    pub unusable: usize,
+    /// The new backup is good, but these leftovers could not be removed.
+    pub problems: Vec<String>,
+}
+
+/// A failed attempt, as [`last_failure`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFailure {
+    pub failed_unix_ms: u64,
+    /// [`BackupError::code`] of the attempt.
+    pub code: String,
+    pub reason: String,
+}
+
+impl BackupFailure {
+    fn encode(&self) -> String {
+        // One line per field, whatever a path or SQLite put into the reason.
+        let reason: String = self
+            .reason
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        format!("{}\n{}\n{reason}\n", self.failed_unix_ms, self.code)
+    }
+
+    fn decode(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let failure = Self {
+            failed_unix_ms: lines.next()?.parse().ok()?,
+            code: lines.next()?.to_owned(),
+            reason: lines.next()?.to_owned(),
+        };
+        (failure.encode() == text).then_some(failure)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackupError {
+    Cancelled,
+    /// The live index cannot be read as one consistent snapshot.
+    Source(String),
+    /// The directory cannot hold backups, or another run is using it.
+    Destination(String),
+    /// The directory holds backups of another store.
+    ForeignDestination {
+        recorded: String,
+    },
+    /// The index is not a later state of the newest backup. A fresh or older
+    /// index in the same place must not push the good backups out.
+    NotASuccessor {
+        generation: u64,
+        reason: &'static str,
+    },
+    /// The backup is intact, but this version reads another schema.
+    OtherSchema {
+        found: u32,
+    },
+    TooLarge {
+        needed: u64,
+        limit: u64,
+    },
+    NoSpace {
+        needed: u64,
+        available: u64,
+    },
+    /// The copy failed its checks.
+    Unsound(String),
+    UnknownGeneration(Option<u64>),
+    Io(String),
+}
+
+impl BackupError {
+    /// Stable code for events and machine output.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::Source(_) => "source-unavailable",
+            Self::Destination(_) => "destination-unusable",
+            Self::ForeignDestination { .. } => "foreign-destination",
+            Self::NotASuccessor { .. } => "not-a-successor",
+            Self::OtherSchema { .. } => "other-schema",
+            Self::TooLarge { .. } => "too-large",
+            Self::NoSpace { .. } => "no-space",
+            Self::Unsound(_) => "unsound",
+            Self::UnknownGeneration(_) => "unknown-generation",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("the backup was cancelled"),
+            Self::Source(detail) => write!(f, "cannot read the metadata index: {detail}"),
+            Self::Destination(detail) => write!(f, "cannot use the backup directory: {detail}"),
+            Self::ForeignDestination { recorded } => write!(
+                f,
+                "the backup directory belongs to another store ({recorded}); use a separate directory for each store"
+            ),
+            Self::NotASuccessor { generation, reason } => write!(
+                f,
+                "the metadata index does not continue backup generation {generation}: {reason}. If the store was replaced on purpose, back it up to a new directory"
+            ),
+            Self::OtherSchema { found } => write!(
+                f,
+                "the file matches its manifest, but it has schema {found} and this version reads schema {SCHEMA_VERSION}"
+            ),
+            Self::TooLarge { needed, limit } => write!(
+                f,
+                "the metadata index needs {needed} bytes, more than the limit of {limit} bytes for all backups"
+            ),
+            Self::NoSpace { needed, available } => write!(
+                f,
+                "the backup needs {needed} bytes free, {available} are available"
+            ),
+            Self::Unsound(detail) => write!(f, "the copy failed its checks: {detail}"),
+            Self::UnknownGeneration(Some(generation)) => {
+                write!(f, "no backup generation {generation} in this directory")
+            }
+            Self::UnknownGeneration(None) => f.write_str("no readable backup in this directory"),
+            Self::Io(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+fn io(action: &str, path: &Path) -> impl FnOnce(std::io::Error) -> BackupError {
+    let place = path.display().to_string();
+    let action = action.to_owned();
+    move |error| BackupError::Io(format!("{action} {place}: {error}"))
+}
+
+fn unsound(error: impl fmt::Display) -> BackupError {
+    BackupError::Unsound(error.to_string())
+}
+
+fn unusable(directory: &Path, detail: impl fmt::Display) -> BackupError {
+    BackupError::Destination(format!("{}: {detail}", directory.display()))
+}
+
+/// The CAS root, if this process runs as its owner. The daemon could neither
+/// read nor retire what another user, such as root, leaves in its directory.
+fn owned_root(cas_root: &Path) -> Result<PathBuf, BackupError> {
+    let source =
+        |error: std::io::Error| BackupError::Source(format!("{}: {error}", cas_root.display()));
+    let root = cas_root.canonicalize().map_err(source)?;
+    let owner = root.metadata().map_err(source)?.uid();
+    check_user(owner, rustix::process::geteuid().as_raw())?;
+    Ok(root)
+}
+
+fn check_user(owner: u32, user: u32) -> Result<(), BackupError> {
+    if owner == user {
+        return Ok(());
+    }
+    Err(BackupError::Source(format!(
+        "the CAS root belongs to user {owner}, but this runs as user {user}; run it as the owner"
+    )))
+}
+
+/// Make a private backup directory unless there already is one.
+///
+/// [`create_backup`] never does that by itself. While the backup disk is not
+/// mounted, a directory below its mount point would fill the system disk.
+///
+/// # Errors
+/// The place is unsuitable. Nothing was created.
+pub fn create_backup_directory(cas_root: &Path, directory: &Path) -> Result<(), BackupError> {
+    let root = owned_root(cas_root)?;
+    let parent = directory
+        .parent()
+        .filter(|_| directory.is_absolute() && directory.file_name().is_some())
+        .ok_or_else(|| unusable(directory, "expected an absolute path"))?
+        .canonicalize()
+        .map_err(|error| unusable(directory, format!("its parent directory: {error}")))?;
+    if parent.starts_with(&root) {
+        return Err(unusable(
+            directory,
+            "it lies inside the CAS root it should protect",
+        ));
+    }
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => sync_directory(&parent),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(unusable(directory, error)),
+    }
+}
+
+/// Copy the index of `cas_root` into a new generation below the existing
+/// `directory`, then remove the oldest generations beyond `limits`.
+///
+/// # Errors
+/// Every error leaves the earlier generations untouched.
+pub fn create_backup(
+    cas_root: &Path,
+    directory: &Path,
+    limits: BackupLimits,
+    cancelled: Cancelled<'_>,
+) -> Result<BackupReport, BackupError> {
+    if limits.keep == 0 {
+        return Err(BackupError::Destination(
+            "at least one generation must be kept".into(),
+        ));
+    }
+    let root = owned_root(cas_root)?;
+    let source_root = plain_text(root.to_str(), "CAS root")?;
+    let place = BackupDirectory::claim(directory, &root)?;
+    let outcome = add_generation(&place, &root, source_root, limits, cancelled);
+    match &outcome {
+        // The directory of another store keeps that store's record.
+        Ok(_) | Err(BackupError::Cancelled | BackupError::ForeignDestination { .. }) => {}
+        // The caller gets the error in any case. A full disk can refuse this.
+        Err(error) => drop(place.record_failure(error)),
+    }
+    outcome
+}
+
+fn add_generation(
+    place: &BackupDirectory,
+    root: &Path,
+    source_root: String,
+    limits: BackupLimits,
+    cancelled: Cancelled<'_>,
+) -> Result<BackupReport, BackupError> {
+    let entries = read_entries(&place.path)?;
+    let readable = || {
+        entries
+            .iter()
+            .filter_map(|entry| entry.manifest.as_ref().ok())
+    };
+    if let Some(other) = readable().find(|manifest| manifest.source_root != source_root) {
+        return Err(BackupError::ForeignDestination {
+            recorded: other.source_root.clone(),
+        });
+    }
+    let mut problems = place.clear_unfinished()?;
+    let generation = entries
+        .last()
+        .map_or(0, |entry| entry.generation)
+        .checked_add(1)
+        .ok_or_else(|| BackupError::Destination("generation numbers are exhausted".into()))?;
+
+    // The time keeps this apart from a leftover that could not be cleared.
+    let staging = place.path.join(format!(
+        "{UNFINISHED_PREFIX}{generation:0GENERATION_DIGITS$}-{}",
+        unix_ms()?
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&staging)
+        .map_err(io("create", &staging))?;
+    let built = build_generation(root, &staging, generation, source_root, limits, cancelled)
+        .and_then(|manifest| {
+            if let Some(newest) = readable().next_back() {
+                let copy = staging.join(BACKUP_DATABASE);
+                check_successor(&copy, &manifest.facts, newest, cancelled)?;
+            }
+            let published = generation_path(&place.path, generation);
+            fs::rename(&staging, &published).map_err(io("publish", &published))?;
+            Ok(manifest)
+        });
+    let manifest = match built {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            // The next run clears whatever this cannot remove.
+            let _ = remove_generation(&staging);
+            return Err(error);
+        }
+    };
+    sync_directory(&place.path)?;
+
+    let mut kept: Vec<&BackupManifest> = readable().collect();
+    kept.push(&manifest);
+    let mut retired = 0;
+    let mut oldest = 0;
+    while oldest + 1 < kept.len() && {
+        let total: u64 = kept.iter().map(|entry| entry.database_bytes).sum();
+        kept.len() > limits.keep || total > limits.max_total_bytes
+    } {
+        if place.retire(kept[oldest].generation, &mut problems) {
+            kept.remove(oldest);
+            retired += 1;
+        } else {
+            // It still counts, so the next one goes in its place.
+            oldest += 1;
+        }
+    }
+    Ok(BackupReport {
+        kept: kept.len(),
+        retired,
+        unusable: entries.iter().filter(|e| e.manifest.is_err()).count(),
+        problems,
+        manifest,
+    })
+}
+
+/// List the generations in a backup directory, oldest first. Changes nothing.
+///
+/// # Errors
+/// The directory cannot be read.
+pub fn list_backups(directory: &Path) -> Result<Vec<BackupEntry>, BackupError> {
+    read_entries(directory)
+}
+
+/// The last failed attempt, if no readable backup is newer than it. An attempt
+/// that could not use the directory at all left no record there. A record that
+/// cannot be read still says that, and when, an attempt failed.
+///
+/// # Errors
+/// The directory cannot be read.
+pub fn last_failure(directory: &Path) -> Result<Option<BackupFailure>, BackupError> {
+    let path = directory.join(FAILURE_RECORD);
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io("inspect", &path)(error)),
+    };
+    let text = if metadata.is_file() && metadata.len() <= MAX_RECORD_BYTES {
+        fs::read_to_string(&path).ok()
+    } else {
+        None
+    };
+    let failure = text
+        .and_then(|text| BackupFailure::decode(&text))
+        .unwrap_or_else(|| BackupFailure {
+            failed_unix_ms: u64::try_from(metadata.mtime()).map_or(0, |s| s.saturating_mul(1000)),
+            code: "unreadable-record".into(),
+            reason: format!("{} is damaged", path.display()),
+        });
+    let newest = read_entries(directory)?
+        .into_iter()
+        .rev()
+        .find_map(|entry| entry.manifest.ok());
+    Ok(newest
+        .is_none_or(|newest| newest.created_unix_ms <= failure.failed_unix_ms)
+        .then_some(failure))
+}
+
+/// Read a whole generation again (the newest readable one by default) and
+/// compare it with its manifest. Needs neither the store nor its daemon.
+///
+/// # Errors
+/// [`BackupError::Unsound`] if the copy is damaged, incomplete or belongs to
+/// another manifest.
+pub fn verify_backup(
+    directory: &Path,
+    generation: Option<u64>,
+    cancelled: Cancelled<'_>,
+) -> Result<BackupManifest, BackupError> {
+    let held = File::open(directory).map_err(io("open", directory))?;
+    held.try_lock_shared()
+        .map_err(|error| unusable(directory, format!("a backup run is using it: {error}")))?;
+    let _held = LockedFile(held);
+    let entries = read_entries(directory)?;
+    let manifest = match generation {
+        Some(wanted) => entries
+            .into_iter()
+            .find(|entry| entry.generation == wanted)
+            .ok_or(BackupError::UnknownGeneration(Some(wanted)))?
+            .manifest
+            .map_err(BackupError::Unsound)?,
+        None => entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| entry.manifest.ok())
+            .ok_or(BackupError::UnknownGeneration(None))?,
+    };
+    let database = generation_path(directory, manifest.generation).join(BACKUP_DATABASE);
+    let (bytes, sha256) = digest_file(&database, cancelled)?;
+    if (bytes, &sha256) != (manifest.database_bytes, &manifest.database_sha256) {
+        return Err(BackupError::Unsound(format!(
+            "generation {} has {bytes} bytes with SHA-256 {sha256}, its manifest says {} bytes with {}",
+            manifest.generation, manifest.database_bytes, manifest.database_sha256
+        )));
+    }
+    if manifest.facts.schema_version != SCHEMA_VERSION {
+        return Err(BackupError::OtherSchema {
+            found: manifest.facts.schema_version,
+        });
+    }
+    if examine(&database, cancelled)? != manifest.facts {
+        return Err(BackupError::Unsound(format!(
+            "generation {} does not contain what its manifest says",
+            manifest.generation
+        )));
+    }
+    Ok(manifest)
+}
+
+fn build_generation(
+    root: &Path,
+    staging: &Path,
+    generation: u64,
+    source_root: String,
+    limits: BackupLimits,
+    cancelled: Cancelled<'_>,
+) -> Result<BackupManifest, BackupError> {
+    let database = staging.join(BACKUP_DATABASE);
+    let created_unix_ms = unix_ms()?;
+    copy_index(&root.join("meta.sqlite"), &database, limits, cancelled)?;
+    let facts = examine(&database, cancelled)?;
+    let (database_bytes, database_sha256) = digest_file(&database, cancelled)?;
+    let manifest = BackupManifest {
+        generation,
+        created_unix_ms,
+        source_root,
+        facts,
+        database_bytes,
+        database_sha256,
+    };
+    let path = staging.join(BACKUP_MANIFEST);
+    let mut file = create_private(&path)?;
+    file.write_all(manifest.encode().as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(io("write", &path))?;
+    sync_directory(staging)?;
+    Ok(manifest)
+}
+
+fn copy_index(
+    source: &Path,
+    target: &Path,
+    limits: BackupLimits,
+    cancelled: Cancelled<'_>,
+) -> Result<(), BackupError> {
+    let unreadable = |error: rusqlite::Error| BackupError::Source(error.to_string());
+    let (live, _mount) =
+        inspection_connection(source).map_err(|error| BackupError::Source(error.to_string()))?;
+    // The first read fixes the snapshot, and the open transaction keeps it for
+    // every later step. In WAL mode this blocks no writer.
+    live.execute_batch("BEGIN DEFERRED").map_err(unreadable)?;
+    let schema: Option<u32> = live
+        .query_row("SELECT MAX(version) FROM schema_epochs", [], |row| {
+            row.get(0)
+        })
+        .map_err(unreadable)?;
+    if schema != Some(SCHEMA_VERSION) {
+        return Err(BackupError::Source(format!(
+            "its schema is {schema:?}, expected {SCHEMA_VERSION}"
+        )));
+    }
+    let pragma = |name: &str| -> Result<u64, BackupError> {
+        live.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+            .map_err(unreadable)
+            .and_then(|value| u64::try_from(value).map_err(|_| BackupError::Source(name.into())))
+    };
+    let needed = pragma("page_count")?.saturating_mul(pragma("page_size")?);
+    if needed > limits.max_total_bytes {
+        return Err(BackupError::TooLarge {
+            needed,
+            limit: limits.max_total_bytes,
+        });
+    }
+    let disk = rustix::fs::statvfs(target.parent().unwrap_or(target))
+        .map_err(|error| BackupError::Io(format!("read free space: {error}")))?;
+    check_space(needed, disk.f_bavail.saturating_mul(disk.f_frsize))?;
+
+    drop(create_private(target)?);
+    let open_copy = || {
+        Connection::open_with_flags(
+            target,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|error| BackupError::Io(error.to_string()))
+    };
+    let mut copy = open_copy()?;
+    {
+        let backup = Backup::new(&live, &mut copy)
+            .map_err(|error| BackupError::Io(format!("start the copy: {error}")))?;
+        loop {
+            if cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            match backup.step(PAGES_PER_STEP) {
+                Ok(StepResult::Done) => break,
+                Ok(StepResult::More) => {}
+                Ok(_) => return Err(BackupError::Source("the index is locked".into())),
+                Err(error) => return Err(BackupError::Io(format!("copy the index: {error}"))),
+            }
+        }
+    }
+    drop(copy);
+    // The copy still asks for a write-ahead log, like its source. Turn it into
+    // one ordinary file that any SQLite can read on its own, even read-only.
+    let copy = open_copy()?;
+    let mode: String = copy
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .map_err(unsound)?;
+    if mode != "delete" {
+        return Err(BackupError::Unsound(format!("journal mode {mode}")));
+    }
+    copy.close().map_err(|(_, error)| unsound(error))?;
+    File::open(target)
+        .and_then(|file| file.sync_all())
+        .map_err(io("sync", target))
+}
+
+fn unix_ms() -> Result<u64, BackupError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|age| u64::try_from(age.as_millis()).ok())
+        .ok_or_else(|| BackupError::Io("the system clock is out of range".into()))
+}
+
+fn check_space(needed: u64, available: u64) -> Result<(), BackupError> {
+    let needed = needed.saturating_add(FREE_SPACE_FLOOR);
+    if needed > available {
+        return Err(BackupError::NoSpace { needed, available });
+    }
+    Ok(())
+}
+
+/// Check a finished copy on its own terms and read its facts.
+fn examine(database: &Path, cancelled: Cancelled<'_>) -> Result<IndexFacts, BackupError> {
+    let store_error = |error: StoreError| BackupError::Unsound(format!("{error:?}"));
+    let mut store = SqlMetadataStore::open_sealed(database).map_err(store_error)?;
+    let interrupt = store.connection().get_interrupt_handle();
+    interruptible(&interrupt, cancelled, || {
+        let verdict: String = store
+            .connection()
+            .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+            .map_err(unsound)?;
+        if verdict != "ok" {
+            return Err(BackupError::Unsound(verdict));
+        }
+        let facts = IndexFacts::read(&mut store, cancelled)?;
+        // A store that has lost part of its authority or publication records
+        // is refused by the daemon, too. It must not displace a good backup.
+        let incomplete = authoritative_incompleteness(&mut store).map_err(store_error)?;
+        if let Some(first) = incomplete.first() {
+            return Err(BackupError::Unsound(format!(
+                "{} incomplete authoritative records, first {first:?}",
+                incomplete.len()
+            )));
+        }
+        Ok(facts)
+    })
+}
+
+/// Run SQL that has no steps of its own. When the caller cancels, a second
+/// thread interrupts the current statement, and again until the work ends.
+fn interruptible<T>(
+    interrupt: &InterruptHandle,
+    cancelled: Cancelled<'_>,
+    work: impl FnOnce() -> Result<T, BackupError>,
+) -> Result<T, BackupError> {
+    /// Ends the watcher even if the work panics. The scope waits for it.
+    struct Finish<'a>(&'a AtomicBool, std::thread::Thread);
+    impl Drop for Finish<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            self.1.unpark();
+        }
+    }
+    let finished = AtomicBool::new(false);
+    let outcome = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if cancelled() {
+                    interrupt.interrupt();
+                }
+                std::thread::park_timeout(Duration::from_millis(50));
+            }
+        });
+        let _finish = Finish(&finished, watcher.thread().clone());
+        work()
+    });
+    if cancelled() {
+        return Err(BackupError::Cancelled);
+    }
+    outcome
+}
+
+/// Authority terms, generation ids, publications and the decision history only
+/// ever grow, and an index never forgets an authority. So a later state of the
+/// backed-up index has all of what the backup recorded.
+///
+/// The numbers alone are not enough: a store that was set back to an older
+/// state overtakes them as soon as it has done enough new work.
+fn check_successor(
+    database: &Path,
+    facts: &IndexFacts,
+    earlier: &BackupManifest,
+    cancelled: Cancelled<'_>,
+) -> Result<(), BackupError> {
+    let refuse = |reason| {
+        Err(BackupError::NotASuccessor {
+            generation: earlier.generation,
+            reason,
+        })
+    };
+    if facts.authority_term < earlier.facts.authority_term {
+        return refuse("its authority term is lower");
+    }
+    if facts.generation_high_water < earlier.facts.generation_high_water {
+        return refuse("it has issued fewer generation ids");
+    }
+    if facts.history_position < earlier.facts.history_position {
+        return refuse("its decision history is shorter");
+    }
+    let conn = immutable_connection(database).map_err(unsound)?;
+    if !earlier.facts.authority.is_empty() {
+        let known: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM coordinator_authorities WHERE key = ?1)",
+                [&earlier.facts.authority],
+                |row| row.get(0),
+            )
+            .map_err(unsound)?;
+        if !known {
+            return refuse("it does not know the authority recorded there");
+        }
+    }
+    let shared = history_digest(
+        &conn,
+        earlier.facts.publications,
+        earlier.facts.history_position,
+        cancelled,
+    )?;
+    if shared != earlier.facts.history_sha256 {
+        return refuse("it has other publications or decisions where that backup ends");
+    }
+    Ok(())
+}
+
+/// Hash the first entries of the two tables that nothing is ever removed from
+/// or changed in. The columns are named, so that a migration which adds one
+/// does not end the history.
+fn history_digest(
+    conn: &Connection,
+    publications: u64,
+    decisions: u64,
+    cancelled: Cancelled<'_>,
+) -> Result<String, BackupError> {
+    let mut hasher = Sha256::new();
+    for (sql, entries) in [
+        (
+            "SELECT action_key, descriptor_algo, descriptor_domain, descriptor_bytes, \
+             manifest_algo, manifest_domain, manifest_bytes, winner_generation_hex, \
+             winner_attempt_hex, result_kind, pin_hex \
+             FROM action_publications ORDER BY rowid LIMIT ?1",
+            publications,
+        ),
+        (
+            "SELECT kind, subject, seq, decision, reason \
+             FROM decision_receipts ORDER BY rowid LIMIT ?1",
+            decisions,
+        ),
+    ] {
+        let mut statement = conn.prepare(sql).map_err(unsound)?;
+        let columns = statement.column_count();
+        let limit = i64::try_from(entries).map_err(unsound)?;
+        let mut rows = statement.query([limit]).map_err(unsound)?;
+        let mut read = 0_u64;
+        while let Some(row) = rows.next().map_err(unsound)? {
+            if read.is_multiple_of(1024) && cancelled() {
+                return Err(BackupError::Cancelled);
+            }
+            read += 1;
+            for column in 0..columns {
+                // A type, a length and the bytes: no two rows look the same.
+                match row.get_ref(column).map_err(unsound)? {
+                    ValueRef::Null => hasher.update([0]),
+                    ValueRef::Integer(value) => {
+                        hasher.update([1]);
+                        hasher.update(value.to_be_bytes());
+                    }
+                    ValueRef::Real(value) => {
+                        hasher.update([2]);
+                        hasher.update(value.to_bits().to_be_bytes());
+                    }
+                    ValueRef::Text(bytes) => {
+                        hasher.update([3]);
+                        hasher.update((bytes.len() as u64).to_be_bytes());
+                        hasher.update(bytes);
+                    }
+                    ValueRef::Blob(bytes) => {
+                        hasher.update([4]);
+                        hasher.update((bytes.len() as u64).to_be_bytes());
+                        hasher.update(bytes);
+                    }
+                }
+            }
+        }
+        // The end of a table, which no value starts with.
+        hasher.update([5]);
+    }
+    Ok(hex(&hasher.finalize()))
+}
+
+impl IndexFacts {
+    fn read(
+        store: &mut SqlMetadataStore<RusqliteEngine>,
+        cancelled: Cancelled<'_>,
+    ) -> Result<Self, BackupError> {
+        let error = |error: StoreError| BackupError::Unsound(format!("{error:?}"));
+        let newest = store
+            .query(
+                "SELECT cluster_id, key FROM coordinator_authorities ORDER BY term DESC LIMIT 1",
+                &[],
+            )
+            .map_err(error)?;
+        let (cluster_id, authority) = match newest.first().map(Vec::as_slice) {
+            None => (String::new(), String::new()),
+            Some([SqlValue::Text(cluster), SqlValue::Text(key)]) => (
+                plain_text(Some(cluster), "cluster")?,
+                plain_text(Some(key), "authority")?,
+            ),
+            Some(_) => return Err(BackupError::Unsound("unreadable authority".into())),
+        };
+        // This also refuses invalid terms and authorities of two clusters.
+        let authority_term = if authority.is_empty() {
+            0
+        } else {
+            store
+                .authority_term_high_water(&cluster_id)
+                .map_err(error)?
+        };
+        let mut number = |sql: &str| -> Result<u64, BackupError> {
+            let rows = store.query(sql, &[]).map_err(error)?;
+            match rows.first().map(Vec::as_slice) {
+                Some([SqlValue::Int(value)]) => u64::try_from(*value).map_err(unsound),
+                _ => Err(BackupError::Unsound(format!("no number from {sql}"))),
+            }
+        };
+        let history_position = number("SELECT COUNT(*) FROM decision_receipts")?;
+        let publications = number("SELECT COUNT(*) FROM action_publications")?;
+        Ok(Self {
+            cluster_id,
+            authority_term,
+            authority,
+            history_position,
+            publications,
+            objects: number("SELECT COUNT(*) FROM objects")?,
+            live_pins: number("SELECT COUNT(*) FROM pins WHERE released = 0")?,
+            quarantines: number("SELECT COUNT(*) FROM quarantines")?,
+            schema_version: store.schema_version().map_err(error)?,
+            generation_high_water: store.generation_mark().map_err(error)?,
+            history_sha256: history_digest(
+                store.connection(),
+                publications,
+                history_position,
+                cancelled,
+            )?,
+        })
+    }
+}
+
+impl BackupManifest {
+    fn encode(&self) -> String {
+        let facts = &self.facts;
+        format!(
+            "{BACKUP_SCHEMA}\n\
+             generation={}\n\
+             created_unix_ms={}\n\
+             source_root={}\n\
+             backend={BACKEND}\n\
+             schema_version={}\n\
+             cluster_id={}\n\
+             authority_term={}\n\
+             authority={}\n\
+             generation_high_water={:032x}\n\
+             history_position={}\n\
+             history_sha256={}\n\
+             publications={}\n\
+             objects={}\n\
+             live_pins={}\n\
+             quarantines={}\n\
+             database_bytes={}\n\
+             database_sha256={}\n",
+            self.generation,
+            self.created_unix_ms,
+            self.source_root,
+            facts.schema_version,
+            facts.cluster_id,
+            facts.authority_term,
+            facts.authority,
+            facts.generation_high_water,
+            facts.history_position,
+            facts.history_sha256,
+            facts.publications,
+            facts.objects,
+            facts.live_pins,
+            facts.quarantines,
+            self.database_bytes,
+            self.database_sha256,
+        )
+    }
+
+    /// Accept exactly what [`Self::encode`] writes.
+    fn decode(text: &str) -> Result<Self, String> {
+        fn number<T: std::str::FromStr>(value: &str) -> Result<T, String> {
+            value
+                .parse()
+                .map_err(|_| format!("the manifest has a bad number: {value:?}"))
+        }
+        let mut lines = text.lines();
+        if lines.next() != Some(BACKUP_SCHEMA) {
+            return Err(format!("the manifest is not {BACKUP_SCHEMA}"));
+        }
+        let mut field = |name: &str| {
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix(name))
+                .and_then(|line| line.strip_prefix('='))
+                .ok_or_else(|| format!("the manifest has no {name} where it belongs"))
+        };
+        let generation = number(field("generation")?)?;
+        let created_unix_ms = number(field("created_unix_ms")?)?;
+        let source_root = field("source_root")?.to_owned();
+        let backend = field("backend")?;
+        if backend != BACKEND {
+            return Err(format!("backups of a {backend} index are not supported"));
+        }
+        let manifest = Self {
+            generation,
+            created_unix_ms,
+            source_root,
+            facts: IndexFacts {
+                schema_version: number(field("schema_version")?)?,
+                cluster_id: field("cluster_id")?.to_owned(),
+                authority_term: number(field("authority_term")?)?,
+                authority: field("authority")?.to_owned(),
+                generation_high_water: u128::from_str_radix(field("generation_high_water")?, 16)
+                    .map_err(|_| "the manifest has a bad generation mark".to_owned())?,
+                history_position: number(field("history_position")?)?,
+                history_sha256: field("history_sha256")?.to_owned(),
+                publications: number(field("publications")?)?,
+                objects: number(field("objects")?)?,
+                live_pins: number(field("live_pins")?)?,
+                quarantines: number(field("quarantines")?)?,
+            },
+            database_bytes: number(field("database_bytes")?)?,
+            database_sha256: field("database_sha256")?.to_owned(),
+        };
+        // A cut or extended manifest differs from its own encoding.
+        if manifest.encode() != text {
+            return Err("the manifest is damaged".into());
+        }
+        Ok(manifest)
+    }
+}
+
+/// An existing directory of ours, held against other backup runs.
+struct BackupDirectory {
+    path: PathBuf,
+    /// Released by an explicit unlock, whatever inherited the descriptor.
+    _held: LockedFile,
+}
+
+impl BackupDirectory {
+    /// `root` is the result of [`owned_root`].
+    fn claim(directory: &Path, root: &Path) -> Result<Self, BackupError> {
+        let refuse = |detail: &str| unusable(directory, detail);
+        if !directory.is_absolute() {
+            return Err(refuse("expected an absolute path"));
+        }
+        let named = directory
+            .symlink_metadata()
+            .map_err(|error| unusable(directory, error))?;
+        if !named.is_dir() {
+            return Err(refuse("expected a directory, not a link or a file"));
+        }
+        if named.uid() != rustix::process::geteuid().as_raw() || named.mode() & 0o022 != 0 {
+            return Err(refuse(
+                "it must belong to the owner of the CAS root and be writable by nobody else",
+            ));
+        }
+        let path = directory
+            .canonicalize()
+            .map_err(|error| unusable(directory, error))?;
+        if path.starts_with(root) {
+            return Err(refuse("it lies inside the CAS root it should protect"));
+        }
+        let held = File::open(&path).map_err(|error| unusable(directory, error))?;
+        held.try_lock()
+            .map_err(|error| unusable(directory, format!("another run is using it: {error}")))?;
+        Ok(Self {
+            path,
+            _held: LockedFile(held),
+        })
+    }
+
+    /// Replace the failure record whole, so that a reader never sees half.
+    fn record_failure(&self, error: &BackupError) -> Result<(), BackupError> {
+        let text = BackupFailure {
+            failed_unix_ms: unix_ms()?,
+            code: error.code().to_owned(),
+            reason: error.to_string(),
+        }
+        .encode();
+        let path = self.path.join(FAILURE_RECORD);
+        let draft = self.path.join(format!(".{FAILURE_RECORD}"));
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(&draft)
+            .and_then(|mut file| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&draft, &path))
+            .map_err(io("write", &path))?;
+        sync_directory(&self.path)
+    }
+
+    /// Remove what a killed run left behind. Nobody else can be writing it:
+    /// this process holds the directory. Whatever cannot be removed is only
+    /// reported, because it must not stop the backups.
+    fn clear_unfinished(&self) -> Result<Vec<String>, BackupError> {
+        let mut problems = Vec::new();
+        for entry in fs::read_dir(&self.path).map_err(io("read", &self.path))? {
+            let entry = entry.map_err(io("read", &self.path))?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .is_some_and(|name| name.starts_with(UNFINISHED_PREFIX))
+                && let Err(error) = remove_generation(&entry.path())
+            {
+                problems.push(error.to_string());
+            }
+        }
+        Ok(problems)
+    }
+
+    /// Whether this generation is no longer one. Rename first, so that an
+    /// interrupted removal is an unfinished directory and never a generation
+    /// with a missing file.
+    fn retire(&self, generation: u64, problems: &mut Vec<String>) -> bool {
+        let from = generation_path(&self.path, generation);
+        let doomed = self.path.join(format!(
+            "{UNFINISHED_PREFIX}retired-{generation:0GENERATION_DIGITS$}"
+        ));
+        if let Err(error) = fs::rename(&from, &doomed).map_err(io("retire", &from)) {
+            problems.push(error.to_string());
+            return false;
+        }
+        if let Err(error) = remove_generation(&doomed).and_then(|()| sync_directory(&self.path)) {
+            problems.push(error.to_string());
+        }
+        true
+    }
+}
+
+/// The directory of one generation inside a backup directory.
+#[must_use]
+pub fn generation_path(directory: &Path, generation: u64) -> PathBuf {
+    directory.join(format!(
+        "{GENERATION_PREFIX}{generation:0GENERATION_DIGITS$}"
+    ))
+}
+
+/// Remove the files a backup writes and then the empty directory. Anything
+/// else in there stays, and the directory with it. A link is not followed.
+fn remove_generation(directory: &Path) -> Result<(), BackupError> {
+    let named = directory
+        .symlink_metadata()
+        .map_err(io("inspect", directory))?;
+    if !named.is_dir() {
+        return Err(BackupError::Destination(format!(
+            "{} is not a directory",
+            directory.display()
+        )));
+    }
+    for name in [
+        BACKUP_MANIFEST,
+        BACKUP_DATABASE,
+        "meta.sqlite-journal",
+        "meta.sqlite-wal",
+        "meta.sqlite-shm",
+    ] {
+        let path = directory.join(name);
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(io("remove", &path)(error));
+            }
+            _ => {}
+        }
+    }
+    fs::remove_dir(directory).map_err(io("remove", directory))
+}
+
+fn read_entries(directory: &Path) -> Result<Vec<BackupEntry>, BackupError> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(directory).map_err(io("read", directory))? {
+        let entry = entry.map_err(io("read", directory))?;
+        let Some(generation) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix(GENERATION_PREFIX))
+            .filter(|digits| {
+                digits.len() == GENERATION_DIGITS && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|digits| digits.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        entries.push(BackupEntry {
+            generation,
+            manifest: read_manifest(&entry.path(), generation),
+        });
+    }
+    entries.sort_by_key(|entry| entry.generation);
+    Ok(entries)
+}
+
+fn read_manifest(directory: &Path, generation: u64) -> Result<BackupManifest, String> {
+    let ordinary = |name: &str| {
+        let path = directory.join(name);
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => Ok((path, metadata.len())),
+            Ok(_) => Err(format!("{name} is not an ordinary file")),
+            Err(error) => Err(format!("{name}: {error}")),
+        }
+    };
+    let (path, length) = ordinary(BACKUP_MANIFEST)?;
+    if length > MAX_RECORD_BYTES {
+        return Err("the manifest is too long".into());
+    }
+    let text = fs::read_to_string(path).map_err(|error| format!("{BACKUP_MANIFEST}: {error}"))?;
+    let manifest = BackupManifest::decode(&text)?;
+    if manifest.generation != generation {
+        return Err(format!(
+            "the manifest belongs to generation {}",
+            manifest.generation
+        ));
+    }
+    let (_, length) = ordinary(BACKUP_DATABASE)?;
+    if length != manifest.database_bytes {
+        return Err(format!(
+            "the copy has {length} bytes, its manifest says {}",
+            manifest.database_bytes
+        ));
+    }
+    Ok(manifest)
+}
+
+fn digest_file(path: &Path, cancelled: Cancelled<'_>) -> Result<(u64, String), BackupError> {
+    let mut file = File::open(path).map_err(io("open", path))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        if cancelled() {
+            return Err(BackupError::Cancelled);
+        }
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buffer[..read]);
+                bytes += read as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(io("read", path)(error)),
+        }
+    }
+    Ok((bytes, hex(&hasher.finalize())))
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn create_private(path: &Path) -> Result<File, BackupError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(io("create", path))
+}
+
+fn sync_directory(path: &Path) -> Result<(), BackupError> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(io("sync", path))
+}
+
+/// The manifest has one field per line, so its values must not contain a line
+/// break. They may be empty: `RABS_CLUSTER_ID` accepts that.
+fn plain_text(value: Option<&str>, what: &str) -> Result<String, BackupError> {
+    value
+        .filter(|value| !value.chars().any(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            BackupError::Source(format!("its {what} is not plain UTF-8 text on one line"))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata_store::{ActionEntryRow, AuthorityRow};
+    use crate::startup_reconciliation::MountLock;
+    use rabs_protocol::result_identity::{DigestAlgorithm, TypedDigest};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    type Store = SqlMetadataStore<RusqliteEngine>;
+
+    fn digest(domain: &'static str, tag: u8) -> TypedDigest {
+        TypedDigest {
+            algorithm: DigestAlgorithm::Sha256V1,
+            domain,
+            bytes: [tag; 32],
+        }
+    }
+
+    fn authority(term: u64, tag: u8) -> AuthorityRow {
+        AuthorityRow {
+            digest: digest("rabs.test.authority.v1", tag),
+            cluster_id: "cluster-a".into(),
+            incarnation: u128::from(tag),
+            term,
+            acquired_seq: term,
+        }
+    }
+
+    /// A real index file in WAL mode, with the store that owns it still open,
+    /// next to a place for its backups.
+    struct World {
+        temp: tempfile::TempDir,
+        root: PathBuf,
+        backups: PathBuf,
+        store: Store,
+    }
+
+    fn open_index(root: &Path, term: u64, tag: u8) -> Store {
+        fs::DirBuilder::new().mode(0o700).create(root).unwrap();
+        let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+        let mut store = SqlMetadataStore::open(engine).unwrap();
+        store.acquire_authority(&authority(term, tag)).unwrap();
+        store
+    }
+
+    impl World {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let root = base.join("cas");
+            let store = open_index(&root, 1, 1);
+            let backups = base.join("backups");
+            create_backup_directory(&root, &backups).unwrap();
+            Self {
+                temp,
+                backups,
+                root,
+                store,
+            }
+        }
+
+        fn writer(&self) -> Connection {
+            let writer = Connection::open(self.root.join("meta.sqlite")).unwrap();
+            writer.busy_timeout(Duration::ZERO).unwrap();
+            writer
+        }
+
+        fn back_up(&self, keep: usize) -> Result<BackupReport, BackupError> {
+            self.back_up_within(BackupLimits {
+                keep,
+                max_total_bytes: 1 << 30,
+            })
+        }
+
+        fn back_up_within(&self, limits: BackupLimits) -> Result<BackupReport, BackupError> {
+            create_backup(&self.root, &self.backups, limits, &|| false)
+        }
+
+        fn verify(&self, generation: Option<u64>) -> Result<BackupManifest, BackupError> {
+            verify_backup(&self.backups, generation, &|| false)
+        }
+
+        fn database(&self, generation: u64) -> PathBuf {
+            generation_path(&self.backups, generation).join(BACKUP_DATABASE)
+        }
+
+        /// Readable generations by number, and the damaged ones.
+        fn listed(&self) -> (Vec<u64>, Vec<u64>) {
+            let (good, bad): (Vec<_>, Vec<_>) = list_backups(&self.backups)
+                .unwrap()
+                .into_iter()
+                .partition(|entry| entry.manifest.is_ok());
+            let numbers =
+                |entries: Vec<BackupEntry>| entries.iter().map(|entry| entry.generation).collect();
+            (numbers(good), numbers(bad))
+        }
+
+        /// Everything in the backup directory except the failure record.
+        fn names(&self) -> Vec<String> {
+            let mut names = names(&self.backups);
+            names.retain(|name| name != FAILURE_RECORD);
+            names
+        }
+
+        fn failure(&self) -> Option<BackupFailure> {
+            last_failure(&self.backups).unwrap()
+        }
+    }
+
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// One transaction that touches two tables, so a torn copy shows.
+    fn commit(writer: &Connection, number: u64) {
+        writer
+            .execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO objects VALUES ('object-{number}', 'sha256-v1', 'd', x'00', 1);
+                 INSERT INTO decision_receipts VALUES ('test', 'subject-{number}', {number}, 'd', 'r');
+                 COMMIT;"
+            ))
+            .unwrap();
+    }
+
+    /// Make the index large enough for several copy steps.
+    fn grow(writer: &Connection) {
+        writer
+            .execute(
+                "INSERT INTO key_breakdowns SELECT 'padding', 'padding', 'sha256-v1', 'd', \
+                 zeroblob(3145728)",
+                [],
+            )
+            .unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        path.symlink_metadata().unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn every_generation_is_one_state_of_an_index_that_is_being_written() {
+        let world = World::new();
+        let writer = world.writer();
+        grow(&writer);
+        commit(&writer, 1);
+        // The copy asks this between its steps, with its snapshot open. Every
+        // commit here must succeed at once: the writer does not wait. A copy
+        // without a fixed snapshot would start again after each one, so the
+        // answer ends it at some point.
+        let writer = Mutex::new((writer, 1_u64));
+        let under_a_snapshot = AtomicUsize::new(0);
+        let commit_meanwhile = || {
+            let mut held = writer.lock().unwrap();
+            held.1 += 1;
+            commit(&held.0, held.1);
+            // SQLite cannot reset its log while somebody reads an older state.
+            let busy: bool = held
+                .0
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+                .unwrap();
+            under_a_snapshot.fetch_add(usize::from(busy), Ordering::Relaxed);
+            held.1 > 1000
+        };
+        let limits = BackupLimits {
+            keep: 3,
+            max_total_bytes: 1 << 30,
+        };
+        let mut seen = Vec::new();
+        for generation in 1..=2 {
+            let before = writer.lock().unwrap().1;
+            under_a_snapshot.store(0, Ordering::Relaxed);
+            let report =
+                create_backup(&world.root, &world.backups, limits, &commit_meanwhile).unwrap();
+            let steps = under_a_snapshot.load(Ordering::Relaxed);
+            assert!(steps >= 3, "{steps} commits while the copy was running");
+            let facts = &report.manifest.facts;
+            assert_eq!(report.manifest.generation, generation);
+            assert_eq!(facts.objects, before);
+            assert_eq!(facts.history_position, before);
+            seen.push(report.manifest);
+        }
+        assert!(seen[1].facts.objects > seen[0].facts.objects);
+        // Each one is readable without the store and without the other one.
+        drop(writer);
+        drop(world.store);
+        fs::rename(&world.root, world.temp.path().join("gone")).unwrap();
+        for manifest in &seen {
+            let again =
+                verify_backup(&world.backups, Some(manifest.generation), &|| false).unwrap();
+            assert_eq!(&again, manifest);
+        }
+    }
+
+    #[test]
+    fn commits_that_are_only_in_the_write_ahead_log_are_included() {
+        let world = World::new();
+        let writer = world.writer();
+        writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        commit(&writer, 1);
+        let main_file_alone: i64 = immutable_connection(&world.root.join("meta.sqlite"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM objects", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(main_file_alone, 0);
+        assert_eq!(world.back_up(1).unwrap().manifest.facts.objects, 1);
+    }
+
+    #[test]
+    fn a_copy_is_private_and_one_ordinary_database_file() {
+        let mut world = World::new();
+        let key = digest(rabs_key::typed_digest::DOMAIN_ACTION_KEY, 7);
+        world
+            .store
+            .upsert_action_entry(&ActionEntryRow {
+                action_key: key.clone(),
+                key_epoch: 1,
+                projection_epoch: 1,
+            })
+            .unwrap();
+        world
+            .store
+            .create_generation(&authority(1, 1).digest, 41, &key)
+            .unwrap();
+        let manifest = world.back_up(1).unwrap().manifest;
+        assert_eq!(manifest.facts.schema_version, SCHEMA_VERSION);
+        assert_eq!(manifest.facts.cluster_id, "cluster-a");
+        assert_eq!(manifest.facts.authority_term, 1);
+        assert_eq!(
+            manifest.facts.authority,
+            crate::metadata_store::digest_key(&authority(1, 1).digest)
+        );
+        assert_eq!(manifest.facts.generation_high_water, 41);
+        assert_eq!(manifest.source_root, world.root.to_str().unwrap());
+
+        let directory = generation_path(&world.backups, 1);
+        assert_eq!(names(&directory), [BACKUP_MANIFEST, BACKUP_DATABASE]);
+        assert_eq!(mode(&world.backups), 0o700);
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&directory.join(BACKUP_MANIFEST)), 0o600);
+        assert_eq!(mode(&directory.join(BACKUP_DATABASE)), 0o600);
+        let plain =
+            Connection::open_with_flags(world.database(1), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let journal: String = plain
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "delete");
+        assert_eq!(names(&directory), [BACKUP_MANIFEST, BACKUP_DATABASE]);
+    }
+
+    #[test]
+    fn a_closed_index_can_be_backed_up_and_stays_as_it_was() {
+        let world = World::new();
+        commit(&world.writer(), 1);
+        let World {
+            temp: _temp,
+            root,
+            backups,
+            store,
+        } = world;
+        drop(store);
+        let before = (names(&root), fs::read(root.join("meta.sqlite")).unwrap());
+        let limits = BackupLimits {
+            keep: 1,
+            max_total_bytes: 1 << 30,
+        };
+        let report = create_backup(&root, &backups, limits, &|| false).unwrap();
+        assert_eq!(report.manifest.facts.objects, 1);
+        let after = (names(&root), fs::read(root.join("meta.sqlite")).unwrap());
+        assert!(before == after, "the backup changed its source");
+
+        // An owner without a write-ahead log cannot be read consistently.
+        let _owner = MountLock::acquire(&root).unwrap();
+        let error = create_backup(&root, &backups, limits, &|| false).unwrap_err();
+        assert_eq!(error.code(), "source-unavailable", "{error}");
+        assert_eq!(list_backups(&backups).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn damage_is_found_and_the_other_generations_stay_usable() {
+        let world = World::new();
+        world.back_up(3).unwrap();
+        commit(&world.writer(), 1);
+        world.back_up(3).unwrap();
+
+        // Same length, one changed byte: only reading the copy finds it.
+        let second = world.database(2);
+        let mut bytes = fs::read(&second).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        fs::write(&second, &bytes).unwrap();
+        assert_eq!(world.verify(None).unwrap_err().code(), "unsound");
+        assert_eq!(world.verify(Some(1)).unwrap().generation, 1);
+
+        // A cut copy is not even listed as readable.
+        fs::write(&second, &bytes[..middle]).unwrap();
+        assert_eq!(world.listed(), (vec![1], vec![2]));
+        assert_eq!(world.verify(Some(2)).unwrap_err().code(), "unsound");
+        assert_eq!(world.verify(None).unwrap().generation, 1);
+        assert_eq!(
+            world.verify(Some(9)).unwrap_err(),
+            BackupError::UnknownGeneration(Some(9))
+        );
+
+        // The damaged one is reported, but neither counted nor removed.
+        let report = world.back_up(2).unwrap();
+        assert_eq!((report.kept, report.retired, report.unusable), (2, 0, 1));
+        assert_eq!(world.listed(), (vec![1, 3], vec![2]));
+
+        // Two good halves of different generations are not a backup.
+        fs::copy(world.database(1), world.database(3)).unwrap();
+        assert_eq!(world.verify(Some(3)).unwrap_err().code(), "unsound");
+        let manifest =
+            |generation| generation_path(&world.backups, generation).join(BACKUP_MANIFEST);
+        fs::copy(manifest(1), manifest(3)).unwrap();
+        assert_eq!(world.listed(), (vec![1], vec![2, 3]));
+    }
+
+    #[test]
+    fn a_failure_is_on_record_until_a_newer_backup_exists() {
+        let world = World::new();
+        assert_eq!(world.back_up(2).unwrap().kept, 1);
+        assert_eq!(world.failure(), None);
+        let error = world
+            .back_up_within(BackupLimits {
+                keep: 2,
+                max_total_bytes: 1,
+            })
+            .unwrap_err();
+        let failure = world.failure().unwrap();
+        assert_eq!(failure.code, "too-large");
+        assert_eq!(failure.reason, error.to_string());
+        assert_eq!(mode(&world.backups.join(FAILURE_RECORD)), 0o600);
+        // Being cancelled is not a failure and leaves the record alone.
+        let limits = BackupLimits {
+            keep: 2,
+            max_total_bytes: 1 << 30,
+        };
+        assert_eq!(
+            create_backup(&world.root, &world.backups, limits, &|| true),
+            Err(BackupError::Cancelled)
+        );
+        assert_eq!(world.failure(), Some(failure.clone()));
+        std::thread::sleep(Duration::from_millis(2));
+        world.back_up(2).unwrap();
+        assert_eq!(world.failure(), None);
+
+        let odd = BackupFailure {
+            reason: "two\nlines".into(),
+            ..failure
+        };
+        let read = BackupFailure::decode(&odd.encode()).unwrap();
+        assert_eq!(read.reason, "two lines");
+
+        // A damaged record still tells that the last attempt failed. The next
+        // backup makes it history.
+        fs::write(world.backups.join(FAILURE_RECORD), "x").unwrap();
+        let hour_ahead = SystemTime::now() + Duration::from_secs(3600);
+        let record = File::options()
+            .write(true)
+            .open(world.backups.join(FAILURE_RECORD))
+            .unwrap();
+        record.set_modified(hour_ahead).unwrap();
+        assert_eq!(world.failure().unwrap().code, "unreadable-record");
+        record.set_modified(UNIX_EPOCH).unwrap();
+        assert_eq!(world.failure(), None);
+    }
+
+    /// The kernel refuses to let the copy grow past a limit, as a full disk or
+    /// a quota would. A limit holds for a whole process, so this runs the test
+    /// again in a child.
+    #[test]
+    fn a_copy_that_cannot_be_written_leaves_the_good_backup_alone() {
+        const ROOT: &str = "RABS_BACKUP_WRITE_LIMIT_TEST";
+        let limits = BackupLimits {
+            keep: 1,
+            max_total_bytes: 1 << 30,
+        };
+        if let Some(base) = std::env::var_os(ROOT) {
+            let base = PathBuf::from(base);
+            let error = create_backup(&base.join("cas"), &base.join("backups"), limits, &|| false)
+                .unwrap_err();
+            assert_eq!(error.code(), "io", "{error}");
+            return;
+        }
+        let world = World::new();
+        world.back_up(1).unwrap();
+        grow(&world.writer());
+        let name = concat!(
+            module_path!(),
+            "::a_copy_that_cannot_be_written_leaves_the_good_backup_alone"
+        );
+        // At most 1 or 2 MiB per file, depending on the shell. The copy has 3.
+        let output = std::process::Command::new("sh")
+            .args(["-c", "trap '' XFSZ; ulimit -f 2048; exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", name.split_once("::").unwrap().1])
+            .env(ROOT, world.root.parent().unwrap())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        assert_eq!(world.names().len(), 1);
+        assert_eq!(world.verify(None).unwrap().generation, 1);
+        assert_eq!(world.failure().unwrap().code, "io");
+        assert_eq!(world.back_up(1).unwrap().manifest.generation, 2);
+        assert_eq!(world.failure(), None);
+    }
+
+    #[test]
+    fn an_index_that_lost_records_never_becomes_a_generation() {
+        let world = World::new();
+        world.back_up(1).unwrap();
+        world
+            .writer()
+            .execute(
+                "INSERT INTO action_publications VALUES \
+                 ('rabs.test:07', 'sha256-v1', 'd', x'00', 'sha256-v1', 'd', x'00', \
+                  '00', '00', 'k', 'ff')",
+                [],
+            )
+            .unwrap();
+        let error = world.back_up(1).unwrap_err();
+        assert_eq!(error.code(), "unsound", "{error}");
+        assert_eq!(world.names().len(), 1);
+        assert_eq!(world.verify(None).unwrap().generation, 1);
+    }
+
+    #[test]
+    fn a_replaced_index_never_pushes_out_the_good_backups() {
+        let mut world = World::new();
+        world
+            .store
+            .replace_authority_for_boot(&authority(2, 2))
+            .unwrap();
+        commit(&world.writer(), 1);
+        world.back_up(1).unwrap();
+        let lost = world.temp.path().join("lost");
+        fs::rename(&world.root, &lost).unwrap();
+
+        // A fresh index in the same place, first behind the backup and then
+        // ahead of it in every number.
+        let mut fresh = open_index(&world.root, 1, 8);
+        let refused = world.back_up(1).unwrap_err();
+        assert_eq!(refused.code(), "not-a-successor", "{refused}");
+        fresh.replace_authority_for_boot(&authority(9, 9)).unwrap();
+        for number in 1..=5 {
+            commit(&world.writer(), number);
+        }
+        let refused = world.back_up(1).unwrap_err();
+        assert_eq!(refused.code(), "not-a-successor", "{refused}");
+        assert_eq!(world.names().len(), 1);
+        drop(fresh);
+
+        // The original continues under a later coordinator.
+        fs::rename(&world.root, world.temp.path().join("fresh")).unwrap();
+        fs::rename(&lost, &world.root).unwrap();
+        world
+            .store
+            .replace_authority_for_boot(&authority(3, 3))
+            .unwrap();
+        assert_eq!(world.back_up(1).unwrap().manifest.generation, 2);
+    }
+
+    /// The same authority, and after some new work also the same or higher
+    /// numbers: only the history itself tells the two apart.
+    #[test]
+    fn an_index_that_was_set_back_never_pushes_out_the_good_backups() {
+        let world = World::new();
+        commit(&world.writer(), 1);
+        world.back_up(3).unwrap();
+        commit(&world.writer(), 2);
+        let newest = world.back_up(3).unwrap().manifest;
+
+        // Somebody puts the older copy in the place of the index.
+        let older = world.database(1);
+        let World {
+            temp,
+            root,
+            backups,
+            store,
+        } = world;
+        drop(store);
+        fs::rename(&root, temp.path().join("lost")).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        fs::copy(older, root.join("meta.sqlite")).unwrap();
+        let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+        let world = World {
+            store: SqlMetadataStore::open(engine).unwrap(),
+            temp,
+            root,
+            backups,
+        };
+        let refused = |reason: &str| match world.back_up(1) {
+            Err(BackupError::NotASuccessor {
+                generation: 2,
+                reason: found,
+            }) => assert!(found.contains(reason), "{found}"),
+            other => panic!("{other:?}"),
+        };
+        refused("shorter");
+        for number in 11..=14 {
+            commit(&world.writer(), number);
+            refused("other publications or decisions");
+        }
+        assert_eq!(world.listed(), (vec![1, 2], vec![]));
+        assert_eq!(world.verify(None).unwrap(), newest);
+    }
+
+    #[test]
+    fn an_empty_cluster_name_is_a_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, backups) = (base.join("cas"), base.join("backups"));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let engine = RusqliteEngine::open(&root.join("meta.sqlite")).unwrap();
+        let mut store: Store = SqlMetadataStore::open(engine).unwrap();
+        create_backup_directory(&root, &backups).unwrap();
+        let limits = BackupLimits {
+            keep: 2,
+            max_total_bytes: 1 << 30,
+        };
+        let facts = || {
+            let report = create_backup(&root, &backups, limits, &|| false).unwrap();
+            assert_eq!(
+                verify_backup(&backups, None, &|| false),
+                Ok(report.manifest.clone())
+            );
+            report.manifest.facts
+        };
+        // First without any authority, then with one of the unnamed cluster.
+        assert_eq!((facts().authority_term, facts().authority), (0, "".into()));
+        let unnamed = AuthorityRow {
+            cluster_id: String::new(),
+            ..authority(7, 7)
+        };
+        store.acquire_authority(&unnamed).unwrap();
+        let named = facts();
+        assert_eq!((named.authority_term, named.cluster_id), (7, "".into()));
+        assert_eq!(
+            named.authority,
+            crate::metadata_store::digest_key(&unnamed.digest)
+        );
+    }
+
+    #[test]
+    fn old_generations_go_by_number_and_by_size() {
+        let world = World::new();
+        for _ in 0..4 {
+            world.back_up(2).unwrap();
+        }
+        assert_eq!(world.listed(), (vec![3, 4], vec![]));
+
+        let size = world.verify(None).unwrap().database_bytes;
+        let report = world
+            .back_up_within(BackupLimits {
+                keep: 9,
+                max_total_bytes: size * 2 - 1,
+            })
+            .unwrap();
+        assert_eq!((report.kept, report.retired), (1, 2));
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(world.listed(), (vec![5], vec![]));
+
+        let error = world
+            .back_up_within(BackupLimits {
+                keep: 9,
+                max_total_bytes: size - 1,
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "too-large");
+        assert_eq!(world.names().len(), 1);
+        assert_eq!(world.back_up(0).unwrap_err().code(), "destination-unusable");
+    }
+
+    #[test]
+    fn a_backup_can_be_cancelled_at_every_point() {
+        let world = World::new();
+        grow(&world.writer());
+        let limits = BackupLimits {
+            keep: 1,
+            max_total_bytes: 1 << 30,
+        };
+        world.back_up(1).unwrap();
+        let mut allowed = 0;
+        loop {
+            let asked = AtomicUsize::new(0);
+            let cancel = || asked.fetch_add(1, Ordering::Relaxed) >= allowed;
+            match create_backup(&world.root, &world.backups, limits, &cancel) {
+                Err(BackupError::Cancelled) => {
+                    assert_eq!(world.names().len(), 1, "after {allowed} questions");
+                    assert_eq!(world.listed(), (vec![1], vec![]));
+                }
+                Ok(report) => {
+                    assert_eq!(report.manifest.generation, 2);
+                    break;
+                }
+                Err(error) => panic!("after {allowed} questions: {error}"),
+            }
+            allowed += 1;
+        }
+        assert!(allowed > 5, "only {allowed} points to cancel");
+    }
+
+    #[test]
+    fn an_unsuitable_directory_is_refused_unchanged() {
+        let world = World::new();
+        let base = world.temp.path().canonicalize().unwrap();
+        let limits = BackupLimits {
+            keep: 1,
+            max_total_bytes: 1 << 30,
+        };
+        let refused = |directory: &Path| {
+            create_backup(&world.root, directory, limits, &|| false)
+                .unwrap_err()
+                .code()
+        };
+        let not_made = |directory: &Path| {
+            let error = create_backup_directory(&world.root, directory).unwrap_err();
+            assert_eq!(error.code(), "destination-unusable", "{error}");
+            assert!(!directory.exists());
+        };
+        assert_eq!(refused(Path::new("backups")), "destination-unusable");
+        not_made(Path::new("backups"));
+        not_made(&base.join("missing/backups"));
+        let inside = world.root.join("backups");
+        not_made(&inside);
+        fs::DirBuilder::new().mode(0o700).create(&inside).unwrap();
+        assert_eq!(refused(&inside), "destination-unusable");
+        assert!(names(&inside).is_empty());
+        // As long as the backup disk is not mounted, a run makes nothing.
+        let unmounted = base.join("unmounted");
+        assert_eq!(refused(&unmounted), "destination-unusable");
+        assert!(!unmounted.exists());
+        create_backup_directory(&world.root, &unmounted).unwrap();
+        assert_eq!(mode(&unmounted), 0o700);
+        create_backup_directory(&world.root, &unmounted).unwrap();
+        let file = base.join("file");
+        fs::write(&file, "kept").unwrap();
+        assert_eq!(refused(&file), "destination-unusable");
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
+        let shared = base.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(refused(&shared), "destination-unusable");
+        assert_eq!(mode(&shared), 0o770);
+        let link = base.join("link");
+        symlink(&shared, &link).unwrap();
+        assert_eq!(refused(&link), "destination-unusable");
+        assert!(names(&shared).is_empty());
+
+        // Another store changes nothing here, not even what looks abandoned.
+        world.back_up(1).unwrap();
+        fs::create_dir(world.backups.join(format!("{UNFINISHED_PREFIX}2-1"))).unwrap();
+        let before = names(&world.backups);
+        let other = World::new();
+        let error = create_backup(&other.root, &world.backups, limits, &|| false).unwrap_err();
+        assert_eq!(error.code(), "foreign-destination");
+        assert_eq!(names(&world.backups), before);
+        let held = File::open(&world.backups).unwrap();
+        held.lock().unwrap();
+        assert_eq!(refused(&world.backups), "destination-unusable");
+        assert_eq!(
+            world.verify(None).unwrap_err().code(),
+            "destination-unusable"
+        );
+        drop(held);
+        assert_eq!(world.listed(), (vec![1], vec![]));
+        assert!(matches!(
+            create_backup(&base.join("nowhere"), &world.backups, limits, &|| false),
+            Err(BackupError::Source(_))
+        ));
+    }
+
+    #[test]
+    fn only_the_owner_of_the_store_makes_backups() {
+        assert_eq!(check_user(1000, 1000), Ok(()));
+        for (owner, user) in [(1000, 0), (0, 1000), (1000, 1001)] {
+            let error = check_user(owner, user).unwrap_err();
+            assert_eq!(error.code(), "source-unavailable");
+            assert!(error.to_string().contains(&format!("user {owner},")));
+        }
+    }
+
+    /// A process started meanwhile can keep the descriptor for a moment.
+    #[test]
+    fn a_finished_run_frees_the_directory_even_if_its_descriptor_lives_on() {
+        let world = World::new();
+        let place = BackupDirectory::claim(&world.backups, &world.root).unwrap();
+        let inherited = place._held.0.try_clone().unwrap();
+        assert_eq!(world.back_up(1).unwrap_err().code(), "destination-unusable");
+        drop(place);
+        world.back_up(1).unwrap();
+        drop(inherited);
+    }
+
+    #[test]
+    fn leftovers_of_a_killed_run_are_cleared_but_nothing_else() {
+        let world = World::new();
+        world.back_up(2).unwrap();
+        // Killed while copying, and killed while removing an old generation.
+        for (name, file) in [("2-1", BACKUP_DATABASE), ("retired-0", BACKUP_DATABASE)] {
+            let leftover = world.backups.join(format!("{UNFINISHED_PREFIX}{name}"));
+            fs::create_dir(&leftover).unwrap();
+            fs::write(leftover.join(file), "half a copy").unwrap();
+        }
+        fs::write(world.backups.join("notes.txt"), "mine").unwrap();
+        let report = world.back_up(2).unwrap();
+        assert_eq!(report.manifest.generation, 2);
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        assert_eq!(world.names().len(), 3);
+
+        // A file no backup writes stays, and a link is not followed. Both are
+        // reported each time, and the backups go on.
+        let strange = world.backups.join(format!("{UNFINISHED_PREFIX}strange"));
+        fs::create_dir(&strange).unwrap();
+        fs::write(strange.join("precious"), "mine").unwrap();
+        let elsewhere = world.temp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join(BACKUP_DATABASE), "mine").unwrap();
+        let link = world.backups.join(format!("{UNFINISHED_PREFIX}link"));
+        symlink(&elsewhere, &link).unwrap();
+        for generation in 3..=4 {
+            let report = world.back_up(2).unwrap();
+            assert_eq!(report.manifest.generation, generation);
+            assert_eq!((report.kept, report.retired), (2, 1));
+            assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        }
+        assert_eq!(fs::read(strange.join("precious")).unwrap(), b"mine");
+        assert_eq!(names(&elsewhere), [BACKUP_DATABASE]);
+        assert_eq!(world.failure(), None);
+    }
+
+    #[test]
+    fn a_stray_file_or_link_in_an_old_generation_stops_neither_backups_nor_bounds() {
+        let world = World::new();
+        for _ in 0..3 {
+            world.back_up(3).unwrap();
+        }
+        let generation = |number| generation_path(&world.backups, number);
+        fs::write(generation(1).join("notes"), "mine").unwrap();
+        let moved = world.temp.path().join("moved");
+        fs::rename(generation(2), &moved).unwrap();
+        symlink(&moved, generation(2)).unwrap();
+
+        // Both leave the list. Only what a backup wrote here is removed.
+        let report = world.back_up(2).unwrap();
+        assert_eq!((report.kept, report.retired), (2, 2));
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        assert_eq!(world.listed(), (vec![3, 4], vec![]));
+        let retired = world
+            .backups
+            .join(format!("{UNFINISHED_PREFIX}retired-{:020}", 1));
+        assert_eq!(names(&retired), ["notes"]);
+        assert_eq!(names(&moved), [BACKUP_MANIFEST, BACKUP_DATABASE]);
+        let report = world.back_up(2).unwrap();
+        assert_eq!((report.kept, report.retired), (2, 1));
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        assert_eq!(fs::read(retired.join("notes")).unwrap(), b"mine");
+        fs::rename(&retired, world.temp.path().join("handled")).unwrap();
+        assert_eq!(world.back_up(2).unwrap().problems.len(), 1);
+    }
+
+    #[test]
+    fn a_manifest_is_read_exactly_or_not_at_all() {
+        let world = World::new();
+        let manifest = world.back_up(1).unwrap().manifest;
+        let text = manifest.encode();
+        assert_eq!(BackupManifest::decode(&text), Ok(manifest.clone()));
+        let lines: Vec<&str> = text.lines().collect();
+        for missing in 0..lines.len() {
+            let mut cut = lines.clone();
+            cut.remove(missing);
+            let cut = cut.join("\n") + "\n";
+            assert!(BackupManifest::decode(&cut).is_err(), "without {missing}");
+        }
+        for changed in [
+            format!("{text}extra=1\n"),
+            text.trim_end().to_owned(),
+            text.replace("generation=1\n", "generation=01\n"),
+            text.replace("backend=rusqlite", "backend=fsqlite"),
+            String::new(),
+        ] {
+            assert!(BackupManifest::decode(&changed).is_err(), "{changed}");
+        }
+
+        // An intact backup from another version says so instead of "damaged".
+        let mut older = manifest;
+        older.facts.schema_version = SCHEMA_VERSION - 1;
+        let path = generation_path(&world.backups, 1).join(BACKUP_MANIFEST);
+        fs::write(path, older.encode()).unwrap();
+        assert_eq!(
+            world.verify(None).unwrap_err(),
+            BackupError::OtherSchema {
+                found: SCHEMA_VERSION - 1
+            }
+        );
+    }
+
+    #[test]
+    fn some_disk_space_is_left_for_everybody_else() {
+        assert_eq!(check_space(10, FREE_SPACE_FLOOR + 10), Ok(()));
+        assert_eq!(
+            check_space(10, FREE_SPACE_FLOOR + 9),
+            Err(BackupError::NoSpace {
+                needed: FREE_SPACE_FLOOR + 10,
+                available: FREE_SPACE_FLOOR + 9
+            })
+        );
+        assert!(check_space(u64::MAX, u64::MAX - 1).is_err());
+    }
+}

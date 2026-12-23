@@ -60,6 +60,11 @@ pub mod link_bundle;
 pub mod manifest_codec;
 pub mod manifest_validation;
 pub mod materialization;
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(feature = "reference-sqlite", test)
+))]
+pub mod metadata_backup;
 pub mod metadata_store;
 pub mod native_children;
 pub mod object_verification;

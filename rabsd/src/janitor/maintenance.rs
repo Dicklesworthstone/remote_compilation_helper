@@ -10,19 +10,25 @@ use super::store::LiveCas;
 use crate::coord::live::CoordLive;
 use rabs_asupersync::daemon_runtime::SubsystemWork;
 use rabs_cas::materialization::{ScrubBatchReport, ScrubLimits, scrub_and_repair_batch};
+use rabs_cas::metadata_backup::{
+    BackupError, BackupLimits, BackupReport, create_backup, list_backups,
+};
 use rabs_cas::metadata_store::{RabsMetadataStore, SqlValue};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The first retry after a failed backup. Each further one waits twice as long,
+/// up to the ordinary interval: a failed attempt can cost a whole copy.
+const BACKUP_RETRY: Duration = Duration::from_secs(300);
 const MAX_USAGE_ENTRIES: usize = 1_000_000;
 const SCRUB_CURSOR: &str = "rabs-background-scrub-cursor-v1";
 
@@ -67,6 +73,88 @@ impl ScrubConfig {
     }
 }
 
+/// Periodic copies of the metadata index. Off until a directory is chosen.
+#[derive(Debug, Clone)]
+struct BackupConfig {
+    directory: PathBuf,
+    interval: Duration,
+    limits: BackupLimits,
+}
+
+impl BackupConfig {
+    fn from_values(
+        directory: Option<&str>,
+        interval: Option<&str>,
+        keep: Option<&str>,
+        bytes: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(directory) = directory else {
+            if interval.or(keep).or(bytes).is_some() {
+                return Err(
+                    "RABS_BACKUP_INTERVAL_SECS, RABS_BACKUP_KEEP and RABS_BACKUP_MAX_BYTES need RABS_BACKUP_DIR"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        };
+        let directory = PathBuf::from(directory);
+        if !directory.is_absolute() {
+            return Err("RABS_BACKUP_DIR must be an absolute path".into());
+        }
+        let keep = number(keep, 3, 1000, "RABS_BACKUP_KEEP")?;
+        if keep < 2 {
+            return Err("RABS_BACKUP_KEEP must be an integer in 2..=1000".into());
+        }
+        Ok(Some(Self {
+            directory,
+            interval: Duration::from_secs(number(
+                interval,
+                3600,
+                604_800,
+                "RABS_BACKUP_INTERVAL_SECS",
+            )?),
+            limits: BackupLimits {
+                keep: keep as usize,
+                max_total_bytes: number(bytes, 10 << 30, 1 << 40, "RABS_BACKUP_MAX_BYTES")?,
+            },
+        }))
+    }
+
+    /// Age of the newest readable backup. A date in the future, after the clock
+    /// was set back, says nothing about its age.
+    fn newest_age(&self) -> Option<Duration> {
+        let created = list_backups(&self.directory)
+            .ok()?
+            .into_iter()
+            .rev()
+            .find_map(|entry| entry.manifest.ok())?
+            .created_unix_ms;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        now.checked_sub(Duration::from_millis(created))
+    }
+
+    /// A restart neither repeats a recent backup nor postpones a due one. A
+    /// backup of unknown age counts as due.
+    fn first_delay(&self, newest_age: Option<Duration>) -> Duration {
+        newest_age.map_or(Duration::ZERO, |age| self.interval.saturating_sub(age))
+    }
+
+    fn retry_delay(&self, failures: u32) -> Duration {
+        BACKUP_RETRY
+            .saturating_mul(1 << failures.saturating_sub(1).min(16))
+            .min(self.interval)
+    }
+
+    /// Copy the index next to its running owner. This takes neither the store's
+    /// lock nor a turn from the foreground: SQLite writers do not wait for it.
+    fn run(&self, cas: &LiveCas, stopped: &AtomicBool) -> Result<BackupReport, BackupError> {
+        cas.verify_mount_path().map_err(BackupError::Source)?;
+        create_backup(cas.cas_root(), &self.directory, self.limits, &|| {
+            stopped.load(Ordering::Acquire)
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 static EVENT_OUTPUT: Mutex<()> = Mutex::new(());
 
@@ -103,17 +191,19 @@ pub(crate) fn write_event(line: &str, stopped: &AtomicBool) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Config {
     reclaim: bool,
     interval: Duration,
     grace: Duration,
     limit: usize,
     scrub: ScrubConfig,
+    backup: Option<BackupConfig>,
 }
 
-/// Whether the maintenance thread will accept its `RABS_GC_*` and
-/// `RABS_SCRUB_*` settings, for an owner that reports readiness before it runs.
+/// Whether the maintenance thread will accept its `RABS_GC_*`, `RABS_SCRUB_*`
+/// and `RABS_BACKUP_*` settings, for an owner that reports readiness before it
+/// runs.
 pub(crate) fn check_maintenance_settings() -> Result<(), String> {
     Config::from_environment().map(|_| ())
 }
@@ -137,6 +227,12 @@ impl Config {
             read("RABS_SCRUB_MAX_OBJECTS")?.as_deref(),
             read("RABS_SCRUB_MAX_BYTES")?.as_deref(),
         )?;
+        config.backup = BackupConfig::from_values(
+            read("RABS_BACKUP_DIR")?.as_deref(),
+            read("RABS_BACKUP_INTERVAL_SECS")?.as_deref(),
+            read("RABS_BACKUP_KEEP")?.as_deref(),
+            read("RABS_BACKUP_MAX_BYTES")?.as_deref(),
+        )?;
         Ok(config)
     }
 
@@ -157,6 +253,7 @@ impl Config {
             grace: Duration::from_secs(number(grace, 300, 86_400, "RABS_GC_GRACE_SECS")?),
             limit: number(limit, 64, 1024, "RABS_GC_MAX_LOCATIONS")? as usize,
             scrub: ScrubConfig::from_values(None, None, None, None)?,
+            backup: None,
         })
     }
 }
@@ -317,6 +414,11 @@ impl Worker {
                 // Continue durable progress at the configured cadence; do not
                 // begin a full integrity sweep on every daemon launch.
                 let mut scrub_due = Instant::now() + config.scrub.interval;
+                let mut backup_failures = 0;
+                let mut backup = config.backup.as_ref().map(|backup| {
+                    let delay = backup.first_delay(backup.newest_age());
+                    (backup, Instant::now() + delay)
+                });
                 while !stop.load(Ordering::Acquire) {
                     if Instant::now() >= gc_due {
                     if config.reclaim {
@@ -424,15 +526,49 @@ impl Worker {
                         // ordinary cadence, not after another complete sweep interval.
                         scrub_due = Instant::now() + next_delay;
                     }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some((backup, due)) = &mut backup
+                        && Instant::now() >= *due
+                    {
+                        let started = Instant::now();
+                        let next_delay = match backup.run(&cas, &stop) {
+                            Ok(report) => {
+                                backup_failures = 0;
+                                report_event(&backup_event(&report, started.elapsed()), &stop);
+                                backup.interval
+                            }
+                            Err(BackupError::Cancelled) => break,
+                            Err(error) => {
+                                backup_failures += 1;
+                                let next_delay = backup.retry_delay(backup_failures);
+                                failure_event(
+                                    &backup_failure_event(
+                                        backup,
+                                        &error,
+                                        backup_failures,
+                                        next_delay,
+                                    ),
+                                    &stop,
+                                );
+                                next_delay
+                            }
+                        };
+                        *due = Instant::now() + next_delay;
+                    }
                     // Delay AFTER a completed pass, not a catch-up interval. A slow
                     // scan cannot queue a second scan or buy another deletion budget.
                     // A scrub-only wake never grants another GC deletion budget.
                     let gc_delay = gc_due.saturating_duration_since(Instant::now());
-                    let delay = if config.scrub.enabled {
+                    let mut delay = if config.scrub.enabled {
                         gc_delay.min(scrub_due.saturating_duration_since(Instant::now()))
                     } else {
                         gc_delay
                     };
+                    if let Some((_, due)) = &backup {
+                        delay = delay.min(due.saturating_duration_since(Instant::now()));
+                    }
                     match receiver.recv_timeout(delay) {
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -464,8 +600,50 @@ impl Drop for Worker {
     }
 }
 
+fn backup_event(report: &BackupReport, elapsed: Duration) -> String {
+    let manifest = &report.manifest;
+    serde_json::json!({
+        "v":1, "kind":"janitor-metadata-backup", "generation":manifest.generation,
+        "elapsed_ms":elapsed.as_millis(),
+        "database_bytes":manifest.database_bytes,
+        "database_sha256":manifest.database_sha256,
+        "authority_term":manifest.facts.authority_term,
+        "history_position":manifest.facts.history_position,
+        "publications":manifest.facts.publications,
+        "kept":report.kept, "retired":report.retired, "unusable":report.unusable,
+        "problems":report.problems.len(), "first_problem":report.problems.first(),
+    })
+    .to_string()
+}
+
+/// Says how old the last usable backup is, because that is what a failure puts
+/// at risk. `missed_intervals` counts whole intervals since then.
+fn backup_failure_event(
+    config: &BackupConfig,
+    error: &BackupError,
+    failures: u32,
+    next_delay: Duration,
+) -> serde_json::Value {
+    let age = config.newest_age();
+    serde_json::json!({
+        "v":1, "kind":"janitor-metadata-backup-failed",
+        "code":error.code(), "reason":error.to_string(),
+        "failures":failures,
+        "newest_backup_age_seconds":age.map(|age| age.as_secs()),
+        "missed_intervals":age.map(|age| age.as_secs() / config.interval.as_secs().max(1)),
+        "retry_seconds":next_delay.as_secs(),
+    })
+}
+
 fn event_error(kind: &str, reason: &str, stopped: &AtomicBool) {
-    let line = serde_json::json!({"v":1,"kind":kind,"reason":reason}).to_string();
+    failure_event(
+        &serde_json::json!({"v":1,"kind":kind,"reason":reason}),
+        stopped,
+    );
+}
+
+fn failure_event(event: &serde_json::Value, stopped: &AtomicBool) {
+    let line = event.to_string();
     if !report_event(&line, stopped) {
         // Preserve operational failures on the independent diagnostic stream
         // when stdout is unavailable. That writer has its own bounded budget.
@@ -544,6 +722,10 @@ pub(super) fn work(
                     "scrub_interval_seconds":config.scrub.interval.as_secs(),
                     "scrub_max_objects":config.scrub.limits.max_objects,
                     "scrub_max_bytes":config.scrub.limits.max_bytes,
+                    "backup_directory":config.backup.as_ref().map(|b| b.directory.display().to_string()),
+                    "backup_interval_seconds":config.backup.as_ref().map(|b| b.interval.as_secs()),
+                    "backup_keep":config.backup.as_ref().map(|b| b.limits.keep),
+                    "backup_max_bytes":config.backup.as_ref().map(|b| b.limits.max_total_bytes),
                 })
                 .to_string(),
                 &stopped,
@@ -775,6 +957,63 @@ mod tests {
             assert!(Config::from_values(None, None, Some(value), None).is_err());
         }
         assert!(Config::from_values(None, None, None, Some("1025")).is_err());
+    }
+
+    #[test]
+    fn backups_need_a_directory_and_keep_their_rhythm_across_restarts() {
+        let of = BackupConfig::from_values;
+        assert!(of(None, None, None, None).unwrap().is_none());
+        // A bound without a directory is a mistake, not a wish for no backups.
+        assert!(of(None, Some("60"), None, None).is_err());
+        assert!(of(None, None, Some("2"), None).is_err());
+        assert!(of(None, None, None, Some("1")).is_err());
+        for directory in ["", "backups", "./backups"] {
+            assert!(of(Some(directory), None, None, None).is_err());
+        }
+        for keep in ["0", "1", "1001", "x"] {
+            assert!(of(Some("/b"), None, Some(keep), None).is_err(), "{keep}");
+        }
+        assert!(of(Some("/b"), Some("604801"), None, None).is_err());
+        assert!(of(Some("/b"), None, None, Some("0")).is_err());
+
+        let hourly = of(Some("/b"), None, None, None).unwrap().unwrap();
+        assert_eq!(hourly.interval, Duration::from_secs(3600));
+        assert_eq!(hourly.limits.keep, 3);
+        assert_eq!(hourly.limits.max_total_bytes, 10 << 30);
+        let seconds = Duration::from_secs;
+        assert_eq!(hourly.first_delay(None), Duration::ZERO);
+        assert_eq!(hourly.first_delay(Some(seconds(600))), seconds(3000));
+        assert_eq!(hourly.first_delay(Some(seconds(9000))), Duration::ZERO);
+        let retries: Vec<_> = (1..=6).map(|n| hourly.retry_delay(n).as_secs()).collect();
+        assert_eq!(retries, [300, 600, 1200, 2400, 3600, 3600]);
+        assert_eq!(hourly.retry_delay(u32::MAX), hourly.interval);
+        let often = of(Some("/b"), Some("5"), None, None).unwrap().unwrap();
+        assert_eq!(often.retry_delay(1), seconds(5));
+    }
+
+    #[test]
+    fn a_backup_from_before_the_clock_was_set_back_does_not_postpone_the_next() {
+        use rabs_cas::metadata_backup::{BACKUP_MANIFEST, generation_path};
+        let (_root, cas, _coord) = scrub_fixture();
+        let backups = private_tempdir();
+        let directory = backups.path().canonicalize().unwrap();
+        let hourly = BackupConfig::from_values(directory.to_str(), None, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hourly.newest_age(), None);
+        let made = hourly.run(&cas, &AtomicBool::new(false)).unwrap().manifest;
+        assert!(hourly.newest_age().unwrap() < Duration::from_secs(600));
+
+        let path = generation_path(&directory, 1).join(BACKUP_MANIFEST);
+        let dated = |ms: u64| format!("created_unix_ms={ms}\n");
+        let text = fs::read_to_string(&path).unwrap().replace(
+            &dated(made.created_unix_ms),
+            &dated(made.created_unix_ms + 3_600_000),
+        );
+        fs::write(&path, text).unwrap();
+        assert!(list_backups(&directory).unwrap()[0].manifest.is_ok());
+        assert_eq!(hourly.newest_age(), None);
+        assert_eq!(hourly.first_delay(hourly.newest_age()), Duration::ZERO);
     }
 
     fn scrub_fixture() -> (tempfile::TempDir, Arc<LiveCas>, Arc<CoordLive>) {

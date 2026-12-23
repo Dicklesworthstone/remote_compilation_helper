@@ -22,6 +22,8 @@ pub(crate) mod hook;
 mod init;
 pub mod jobs;
 mod queue;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod rabs_backup;
 pub mod rabs_gc;
 pub mod rabs_object;
 pub(crate) mod shim;

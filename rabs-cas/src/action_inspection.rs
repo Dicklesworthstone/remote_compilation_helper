@@ -1024,25 +1024,12 @@ pub(crate) fn inspection_connection(
         (true, true) => (Connection::open_with_flags(&path, flags)?, None),
         #[cfg(unix)]
         (false, false) => {
-            use std::fmt::Write as _;
-            use std::os::unix::ffi::OsStrExt as _;
             let root = path.parent().ok_or_else(|| invalid("missing CAS root"))?;
             let guard = MountLock::inspect(root).map_err(invalid)?;
             if sidecar("-journal")? || sidecar("-wal")? || sidecar("-shm")? {
                 return Err(invalid("CAS journal changed during inspection"));
             }
-            // Encode the path, including literal '?', '#' and '%' bytes.
-            let mut uri = String::from("file:");
-            for byte in path.as_os_str().as_bytes() {
-                if *byte == b'/' || byte.is_ascii_alphanumeric() {
-                    uri.push(char::from(*byte));
-                } else {
-                    write!(uri, "%{byte:02X}").expect("format into String");
-                }
-            }
-            uri.push_str("?immutable=1");
-            let conn = Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?;
-            (conn, Some(guard))
+            (immutable_connection(&path)?, Some(guard))
         }
         #[cfg(not(unix))]
         (false, false) => (Connection::open_with_flags(&path, flags)?, None),
@@ -1055,6 +1042,31 @@ pub(crate) fn inspection_connection(
     conn.busy_timeout(Duration::from_millis(250))?;
     conn.pragma_update(None, "query_only", true)?;
     Ok((conn, guard))
+}
+
+/// Open a database file that no process writes. SQLite takes no lock on it and
+/// creates no file next to it.
+#[cfg(unix)]
+pub(crate) fn immutable_connection(path: &Path) -> rusqlite::Result<Connection> {
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    // Encode the path, including literal '?', '#' and '%' bytes.
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_bytes() {
+        if *byte == b'/' || byte.is_ascii_alphanumeric() {
+            uri.push(char::from(*byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("format into String");
+        }
+    }
+    uri.push_str("?immutable=1");
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
 }
 
 fn inspect_pair_snapshot(

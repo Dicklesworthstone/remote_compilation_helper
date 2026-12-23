@@ -432,6 +432,93 @@ walks. Incomplete pages and transient deferrals retry at the shorter of the
 scrub interval and normal maintenance interval; a completed sweep waits for the
 full scrub interval.
 
+## Back up the metadata index
+
+`meta.sqlite` is the only record of which results are published, trusted, pinned
+or quarantined. The stored blobs cannot rebuild it. Backups are off until you
+choose a directory, preferably on another disk:
+
+```sh
+mkdir -m 700 /backups/rabs
+RABS_BACKUP_DIR=/backups/rabs rabsd
+```
+
+| Setting | Default | Accepted values |
+|---|---:|---|
+| `RABS_BACKUP_DIR` | none | Absolute path of a private directory outside the CAS root |
+| `RABS_BACKUP_INTERVAL_SECS` | `3600` | 1–604,800 seconds between backups |
+| `RABS_BACKUP_KEEP` | `3` | 2–1,000 readable backups |
+| `RABS_BACKUP_MAX_BYTES` | `10737418240` | 1–1,099,511,627,776 bytes for all of them together |
+
+Invalid settings, or a bound without a directory, refuse maintenance startup.
+The directory must belong to the owner of the CAS root. The daemon never creates
+it: if its disk is not mounted, each attempt fails and is reported, instead of
+filling the system disk. One directory serves one store.
+
+The byte limit wins over the number of backups. An index larger than half of the
+limit leaves only the newest backup.
+
+The same operations are available on demand, also while the daemon runs. Run
+`create` as the owner of the CAS root. It creates a missing directory, but not its
+parents:
+
+```sh
+rch rabs backup create --dir /backups/rabs
+rch --json rabs backup status --dir /backups/rabs
+rch rabs backup verify --dir /backups/rabs
+```
+
+Each backup is a directory `generation-N` with the index as one ordinary SQLite
+file and a `manifest.txt`. The copy comes from one read-only snapshot. It
+includes commits that are still in the write-ahead log, and the daemon keeps
+writing meanwhile. Before a copy counts as a backup, it passes SQLite's integrity
+check and the check for complete authority and publication records that the
+daemon makes at startup. The manifest records the SHA-256, the schema, the
+cluster, the latest authority, the generation high-water mark, the length and a
+digest of the history of publications and decisions, and the number of
+publications, objects, pins and quarantines.
+
+A failed, damaged or interrupted attempt never replaces an earlier backup. The
+daemon removes its oldest readable backups beyond the two bounds, and only after
+the new one is complete. While it writes, the directory holds one backup more. A
+copy starts only if 256 MiB of the disk stay free after it. `rch rabs backup
+create` removes nothing unless you pass `--keep` or `--max-bytes`.
+
+Only files that a backup wrote are removed. If you put something else into an old
+backup, it stays behind in a `.unfinished-retired-N` directory. The `problems` of
+each later backup mention it until you move it away.
+
+A backup with a missing file or a wrong size is unusable. It is neither counted nor
+removed, and the daemon's events and `backup status` report it. Only `backup verify`
+reads the contents, so only it finds damage that leaves the size as it was.
+
+If the store was replaced by a fresh one or set back to an older state, its index
+does not have the history that the newest backup recorded. The daemon then refuses
+with `not-a-successor`, so that the backups of the lost store survive. Give a new
+store a new directory.
+
+A restart does not repeat a recent backup: the next one is due one interval after
+the newest. After a failure the daemon tries again after five minutes, then after
+twice as long each time, up to the interval. `janitor-metadata-backup` events
+report the generation, duration, size and SHA-256.
+`janitor-metadata-backup-failed` events report the reason, the age of the newest
+backup and the number of missed intervals. The last two are `null` if there is no
+readable backup or its date is in the future. `backup status` shows the last
+failure too, unless a backup succeeded after it. It cannot show attempts that
+could not use the directory at all; those are only in the events.
+
+A shutdown of the daemon cancels a running backup. It can still wait for the disk
+to finish a write. `rch rabs backup create` on a store whose daemon is stopped keeps
+the store locked until it is done, so the daemon cannot start meanwhile.
+
+The SHA-256 finds damage. Somebody who can write to the directory can replace a
+backup together with its manifest, so compare the digest with the one in the
+daemon's event when that matters. Backups do not contain the blobs, and a
+published result is only usable while its blobs exist.
+
+There is no restore command yet. Do not copy a backup over `meta.sqlite` by hand:
+an older index brings back older authority terms and generation numbers.
+
 ## Explicitly enable physical reclamation
 
 Set these in the daemon's environment before starting a new process:

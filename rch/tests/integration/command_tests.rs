@@ -7873,6 +7873,8 @@ fn output_contract(path: &str) -> Option<OutputContract<'_>> {
         | "rabs object stat"
         | "rabs object verify" => (path, "missing", Failure),
         "rabs operation list" => (path, "--cas-root missing", Failure),
+        "rabs backup create" => (path, "--dir backups --cas-root missing", Failure),
+        "rabs backup status" | "rabs backup verify" => (path, "--dir missing", Failure),
         "why miss" => (path, "--prior missing --current absent", Failure),
         "why refusal" => (path, "--outcome first-seen", Success),
         "why fragmentation"
