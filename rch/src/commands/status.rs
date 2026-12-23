@@ -1035,55 +1035,27 @@ fn rejection_category_from_diagnostic(
 ) -> Option<rch_common::admission_rejection::AdmissionRejectionCategory> {
     use rch_common::admission_rejection::AdmissionRejectionCategory as C;
 
-    if worker.pressure_state.eq_ignore_ascii_case("critical")
-        || worker.reason_codes.iter().any(|code| {
-            matches!(
-                code.as_str(),
-                "pressure.critical"
-                    | "critical_pressure"
-                    | "disk.admission_floor"
-                    | "admission_disk_floor"
-                    | "disk.headroom"
-                    | "disk.insufficient"
-            )
-        })
-    {
-        return Some(C::CriticalPressure);
+    // A worker outside the requested set, or one reserved for explicit pins,
+    // was no candidate. Its load says nothing about this command.
+    if worker.reason_codes.iter().any(|code| {
+        matches!(
+            code.as_str(),
+            "selection.not_requested" | "worker.pinned_only"
+        )
+    }) {
+        return None;
     }
-    for code in &worker.reason_codes {
-        let mapped = match code.as_str() {
-            "circuit.open" | "circuit_open" | "quarantined" | "worker.unreachable" => {
-                Some(C::CircuitOpen)
-            }
-            "telemetry.stale" | "telemetry_stale" | "pressure.telemetry_gap" => {
-                Some(C::TelemetryStale)
-            }
-            "slots.insufficient" | "insufficient_slots" | "insufficient_total_slots" => {
-                Some(C::InsufficientSlots)
-            }
-            "runtime.missing" | "missing_runtime" => Some(C::MissingRuntime),
-            "toolchain.missing" | "missing_toolchain" => Some(C::MissingToolchain),
-            "target.missing" | "missing_rust_target" => Some(C::MissingRustTarget),
-            "os.mismatch" | "arch.mismatch" | "os_arch_mismatch" => Some(C::OsArchMismatch),
-            "active_project_exclusion"
-            | "project.live_checkout_refused"
-            | "project.live_checkout_fenced"
-            | "project.source_busy"
-            | "convergence.failed"
-            | "convergence_failed" => Some(C::ActiveProjectExclusion),
-            "project.excluded" | "project_excluded" | "worker.excluded" => Some(C::ProjectExcluded),
-            c if c.starts_with("preflight.")
-                || c.starts_with("source_topology.")
-                || c == "hard_preflight"
-                || c == "preflight_blocked" =>
-            {
-                Some(C::HardPreflight)
-            }
-            _ => None,
-        };
-        if mapped.is_some() {
-            return mapped;
-        }
+    // The daemon appends the deciding code last; earlier ones are soft notes.
+    if let Some(category) = worker
+        .reason_codes
+        .iter()
+        .rev()
+        .find_map(|code| C::from_selection_code(code))
+    {
+        return Some(category);
+    }
+    if worker.pressure_state.eq_ignore_ascii_case("critical") {
+        return Some(C::CriticalPressure);
     }
     if worker.active_project_excluded {
         return Some(C::ActiveProjectExclusion);
@@ -1127,15 +1099,40 @@ fn dominant_rejection_from_selection(
         AdmissionRejectionCategory as C, CandidateRejection, aggregate_rejections,
     };
 
-    if let R::NoAdmissibleWorkers(encoded) = &selection.reason
-        && let Some(summary) = no_admissible_rejection_summary(encoded)
-        && let Some(dominant) = dominant_category_from_summary(&summary)
-    {
-        return Some(dominant);
-    }
-
-    if let Some(diag) = selection.diagnostics.as_ref() {
-        let rejections: Vec<CandidateRejection> = diag
+    // The daemon's own reason decides. The rows run their checks in another
+    // order, so a Linux worker can read "disk reserved" for a Darwin build.
+    let from_reason = match &selection.reason {
+        R::NoAdmissibleWorkers(encoded) => match encoded.split_once('=') {
+            // `rch admit` asks whether to wait and counts both as structural.
+            // Here the question is what is missing: free disk, or a worker
+            // with that many slots at all.
+            Some(("disk_headroom", _)) => Some(C::CriticalPressure),
+            Some(("insufficient_total_slots", _)) => Some(C::HardPreflight),
+            _ => no_admissible_rejection_summary(encoded)
+                .and_then(|summary| dominant_category_from_summary(&summary))
+                // Only the rows tell a busy lane from a refused live checkout.
+                .filter(|category| *category != C::ActiveProjectExclusion),
+        },
+        R::AllWorkersBusy => Some(C::InsufficientSlots),
+        R::AllWorkersUnreachable | R::AllCircuitsOpen | R::NoWorkersPassedHealth => {
+            Some(C::CircuitOpen)
+        }
+        R::AllWorkersFailedPreflight
+        | R::SourceTopologyIncompatible
+        | R::AllWorkersFailedConvergence => Some(C::HardPreflight),
+        R::NoWorkersWithRuntime(_) => Some(C::MissingRuntime),
+        R::NoWorkersConfigured => Some(C::ProjectExcluded),
+        // For a requested worker this covers causes with no reason of their
+        // own, such as an open circuit. Its row names them.
+        R::NoMatchingWorkers
+        | R::SelectionError(_)
+        | R::Success
+        | R::AffinityPinned
+        | R::AffinityFallback => None,
+    };
+    from_reason.or_else(|| {
+        let diagnostics = selection.diagnostics.as_ref()?;
+        let rejections: Vec<CandidateRejection> = diagnostics
             .workers
             .iter()
             .filter(|w| w.final_decision == rch_common::WorkerSelectionDiagnosticDecision::Deny)
@@ -1146,29 +1143,11 @@ fn dominant_rejection_from_selection(
                 })
             })
             .collect();
-        if !rejections.is_empty() {
-            let summary = aggregate_rejections(diag.workers.len(), &rejections);
-            if let Some(dominant) = dominant_category_from_summary(&summary) {
-                return Some(dominant);
-            }
-        }
-    }
-
-    match &selection.reason {
-        R::AllWorkersBusy => Some(C::InsufficientSlots),
-        R::AllWorkersUnreachable | R::AllCircuitsOpen | R::NoWorkersPassedHealth => {
-            Some(C::CircuitOpen)
-        }
-        R::AllWorkersFailedPreflight | R::SourceTopologyIncompatible => Some(C::HardPreflight),
-        R::AllWorkersFailedConvergence => Some(C::ActiveProjectExclusion),
-        R::NoWorkersWithRuntime(_) => Some(C::MissingRuntime),
-        R::NoMatchingWorkers | R::NoWorkersConfigured => Some(C::ProjectExcluded),
-        R::NoAdmissibleWorkers(_)
-        | R::SelectionError(_)
-        | R::Success
-        | R::AffinityPinned
-        | R::AffinityFallback => None,
-    }
+        dominant_category_from_summary(&aggregate_rejections(
+            diagnostics.workers.len(),
+            &rejections,
+        ))
+    })
 }
 
 #[cfg(unix)]
@@ -2653,8 +2632,24 @@ pub(super) fn merge_job_required_tools(
 fn no_admissible_rejection_summary(
     encoded: &str,
 ) -> Option<rch_common::admission_rejection::AdmissionRejectionSummary> {
-    use rch_common::admission_rejection::AdmissionRejectionCategory as C;
+    use rch_common::admission_rejection::{
+        AdmissionRejectionCategory as C, OS_WORKERS_UNAVAILABLE,
+    };
     use std::collections::BTreeMap;
+
+    // When the OS gate alone emptied the pool, prose follows the count. Workers
+    // for that OS may exist and be out of reach, which passes with time.
+    if let Some((count, explanation)) = encoded
+        .strip_prefix("os_gate_excluded=")
+        .and_then(|rest| rest.split_once(" required_os="))
+    {
+        let category = if explanation.contains(OS_WORKERS_UNAVAILABLE) {
+            C::CircuitOpen
+        } else {
+            C::OsArchMismatch
+        };
+        return no_admissible_rejection_summary(&format!("{}={count}", category.as_str()));
+    }
 
     // The daemon's compact aggregate is a comma-separated set of stable
     // category=count tokens. Never guess an unknown token into a weaker class:
@@ -2669,16 +2664,19 @@ fn no_admissible_rejection_summary(
             return None;
         }
         let category = match name {
+            // Workers for another OS were never candidates, so next to a real
+            // cause they must not outvote it.
+            "os_gate_excluded" => continue,
             "critical_pressure" | "admission_disk_floor" => C::CriticalPressure,
             "insufficient_slots" | "insufficient_total_slots" => C::InsufficientSlots,
-            "circuit_open" | "quarantined" => C::CircuitOpen,
+            "circuit_open" | "quarantined" | "health_below_fallback" => C::CircuitOpen,
             "telemetry_stale" => C::TelemetryStale,
             // The selector only counts disk_headroom when the request
             // cannot wait for another reservation to retire. A feasible
             // waiter gets AllWorkersBusy and should still queue.
             "hard_preflight" | "preflight_blocked" | "disk_headroom" => C::HardPreflight,
             "missing_runtime" => C::MissingRuntime,
-            "missing_toolchain" => C::MissingToolchain,
+            "missing_toolchain" | "missing_toolchain_component" => C::MissingToolchain,
             "missing_rust_target" => C::MissingRustTarget,
             "os_arch_mismatch" => C::OsArchMismatch,
             "classifier_local_drift" => C::ClassifierLocalDrift,
@@ -4280,6 +4278,16 @@ fn render_self_test_result_verbose_lines(
 // Status Overview Command
 // =============================================================================
 
+const DISK_RESERVED_MESSAGE: &str = "Workers have free slots, but running builds have reserved their disk. New builds can start when one of those ends.";
+
+fn pool_disk_is_reserved(status: &DaemonFullStatusResponse) -> bool {
+    use rch_common::readiness::PoolReadiness;
+    status
+        .readiness
+        .as_ref()
+        .is_some_and(|pool| pool.reason.as_deref() == Some(PoolReadiness::DISK_RESERVED))
+}
+
 fn no_automatic_capacity_hint(
     workers: &[WorkerStatusFromApi],
 ) -> crate::status_types::RemediationHint {
@@ -4609,6 +4617,14 @@ pub async fn status_overview(
                     suggested_action:
                         "Use the pressure_critical worker hints for read-only df/du attribution; free space only with explicit operator approval, then run rch workers capabilities --refresh"
                             .into(),
+                    worker_id: None,
+                });
+            } else if pool_disk_is_reserved(&status) {
+                remediation_hints.push(RemediationHint {
+                    reason_code: rch_common::readiness::PoolReadiness::DISK_RESERVED.into(),
+                    severity: "warning".into(),
+                    message: DISK_RESERVED_MESSAGE.into(),
+                    suggested_action: "Wait, or see what is running with rch queue".into(),
                     worker_id: None,
                 });
             } else {
@@ -5096,9 +5112,12 @@ fn check_readiness(
             })
         }
         SystemPosture::ReadinessUnknown => Some(SystemPosture::ReadinessUnknown.description()),
-        SystemPosture::LocalOnly if exit != 2 => {
-            Some("No assignable slots. Inspect rch queue and rch status --workers.")
-        }
+        // Exit 2, as for a pool without a free slot: no build can start now.
+        SystemPosture::LocalOnly if exit != 2 => Some(if pool_disk_is_reserved(full) {
+            DISK_RESERVED_MESSAGE
+        } else {
+            "No assignable slots. Inspect rch queue and rch status --workers."
+        }),
         SystemPosture::Degraded if exit == 0 => {
             status = "degraded".into();
             exit = 1;
@@ -6176,6 +6195,19 @@ mod tests {
         let (_, exit, issues) = check(&full, &config);
         assert_eq!(exit, 2);
         assert!(issues[0].contains("stale"));
+        // bd-8u95x: free slots whose disk running builds have reserved.
+        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let gate = full.admission.clone().unwrap();
+        let empty = rch_common::readiness::PoolReadiness::observe(&gate, 0, 0, now);
+        full.daemon.slots_available = 0;
+        full.readiness = Some(empty.clone().with_disk_reserved());
+        let (_, exit, issues) = check(&full, &config);
+        assert_eq!(exit, 2);
+        assert_eq!(issues[0], DISK_RESERVED_MESSAGE);
+        assert!(check_readiness(&full, false, Some(&config)).2[0].contains("hook"));
+        full.readiness = Some(empty);
+        assert!(check(&full, &config).2[0].contains("No assignable slots"));
+        full.daemon.slots_available = 6;
         full.readiness = None;
         assert_eq!(check_readiness(&full, true, None).1, 2);
         config.general.force_local = true;
@@ -7381,6 +7413,11 @@ output_flag = "--output"
             "insufficient_slots=4",
             "insufficient_total_slots=2",
             "critical_pressure=2,insufficient_slots=3",
+            "critical_pressure=1,health_below_fallback=1",
+            // The eleven Darwin-only workers were never candidates.
+            "critical_pressure=1,os_gate_excluded=11",
+            "os_gate_excluded=11 required_os=darwin (every worker that declares \
+             `os = \"darwin\"` is unavailable: mac-a (unreachable), mac-b (disabled))",
         ] {
             assert_eq!(
                 refine_admit_from_selection(AdmitRecommendation::Offload, &response(transient)),
@@ -7395,6 +7432,12 @@ output_flag = "--output"
             "missing_runtime=2",
             "active_project_exclusion=1",
             "critical_pressure=1,missing_toolchain=2",
+            "missing_toolchain_component=14",
+            "os_gate_excluded=11 required_os=darwin (no worker declares `os = \"darwin\"` \
+             in workers.toml)",
+            "os_gate_excluded=2 required_os=none (every candidate declares an `os`, which \
+             restricts it to commands targeting that OS; an unqualified build needs at least \
+             one worker with no `os` set)",
         ] {
             assert_eq!(
                 refine_admit_from_selection(AdmitRecommendation::Offload, &response(structural)),
@@ -7418,6 +7461,8 @@ output_flag = "--output"
             "disk_headroom=1,future_reason=2",
             "future_reason=1",
             "critical_pressure=1,future_reason=1",
+            "os_gate_excluded=3",
+            "os_gate_excluded=many required_os=darwin (no worker)",
         ] {
             let response = SelectionResponse {
                 worker: None,
@@ -7888,7 +7933,7 @@ output_flag = "--output"
             min_success_rate: 0.7,
             fallback_min_success_rate: 0.5,
             required_runtime: RequiredRuntime::Rust,
-            runtime_available: !reason_codes.contains(&"runtime.missing"),
+            runtime_available: !reason_codes.contains(&"runtime.unavailable"),
             available_slots: 4,
             total_slots: 4,
             configured_total_slots: Some(4),
@@ -8420,6 +8465,133 @@ output_flag = "--output"
         assert!(mixed.remote_ready);
         assert_eq!(mixed.split.live_healthy_workers, 1);
         assert_eq!(mixed.split.command_admissible_workers, 1);
+    }
+
+    /// Reasons and codes as rchd sent them to hetzner2 on 2026-12-22, where a
+    /// Darwin build read "pressure_blocked" and a full disk read "no worker
+    /// can run this".
+    #[test]
+    fn diagnose_names_the_blocker_from_the_codes_the_daemon_sends() {
+        use rch_common::WorkerSelectionDiagnosticDecision as D;
+
+        let row = |id: &str, pressure: &str, codes: &[&str]| {
+            test_worker_diag(id, "healthy", D::Deny, pressure, codes)
+        };
+        let unasked = |id: &str| row(id, "critical", &["selection.not_requested"]);
+        let refused = |reason: &str| SelectionReason::NoAdmissibleWorkers(reason.to_string());
+        let reserved = "disk_headroom_reserved";
+        let cases = [
+            (
+                "a Darwin build and no Darwin worker",
+                refused(
+                    "os_gate_excluded=3 required_os=darwin (no worker declares \
+                     `os = \"darwin\"` in workers.toml)",
+                ),
+                vec![
+                    row("a", "warning", &[reserved]),
+                    row("b", "critical", &["disk_headroom_insufficient"]),
+                    row("c", "warning", &["os.declared_mismatch"]),
+                ],
+                "no_command_capability",
+            ),
+            (
+                "the only Darwin worker is away",
+                refused(
+                    "os_gate_excluded=1 required_os=darwin (every worker that declares \
+                     `os = \"darwin\"` is unavailable: mac (unreachable))",
+                ),
+                vec![row("a", "healthy", &["os.declared_mismatch"])],
+                "no_healthy_workers",
+            ),
+            (
+                "the requested worker has a full disk",
+                refused("disk_headroom=1"),
+                vec![
+                    row("a", "critical", &["disk_headroom_insufficient"]),
+                    unasked("b"),
+                    unasked("c"),
+                ],
+                "pressure_blocked",
+            ),
+            (
+                "the requested worker is too small",
+                refused("insufficient_total_slots=1"),
+                vec![
+                    row("a", "healthy", &["slots.request_exceeds_capacity"]),
+                    unasked("b"),
+                ],
+                "no_command_capability",
+            ),
+            (
+                "the requested worker is out of service",
+                SelectionReason::NoMatchingWorkers,
+                vec![
+                    row("a", "telemetry_gap", &["worker.status_not_assignable"]),
+                    unasked("b"),
+                    unasked("c"),
+                ],
+                "no_healthy_workers",
+            ),
+            (
+                "every usable worker is busy, others are full",
+                SelectionReason::AllWorkersBusy,
+                vec![
+                    row("a", "critical", &["disk_headroom_insufficient"]),
+                    row("b", "critical", &["pressure.critical"]),
+                    row("c", "warning", &[reserved]),
+                ],
+                "workers_busy",
+            ),
+            (
+                "a build of this project holds the lane",
+                refused("active_project_exclusion=1"),
+                vec![
+                    row(
+                        "a",
+                        "healthy",
+                        &["active_project_exclusion", "project.lanes_full"],
+                    ),
+                    unasked("b"),
+                ],
+                "workers_busy",
+            ),
+            (
+                "the worker's own checkout of this project is protected",
+                refused("active_project_exclusion=1"),
+                vec![
+                    row(
+                        "a",
+                        "warning",
+                        &["active_project_exclusion", "project.live_checkout_fenced"],
+                    ),
+                    unasked("b"),
+                ],
+                "no_command_capability",
+            ),
+        ];
+        let plan = rch_common::placement::resolve_placement_with_role(
+            |_| None,
+            rch_common::BoxRole::Dispatcher,
+        );
+        for (name, reason, rows, blocker) in cases {
+            let workers = rows.len();
+            let selection = test_selection_with_diags(None, reason, rows);
+            let (report, _) = build_diagnose_readiness(DiagnoseReadinessContext {
+                would_intercept: true,
+                refused: false,
+                decision_reason: "compilation command",
+                strict_remote: false,
+                daemon_status: &test_diagnose_daemon_status(true),
+                daemon_full_status: None,
+                configured_workers_count: workers,
+                worker_selection: Some(&selection),
+                placement: &plan,
+                replayed_chain: ReplayedIncidentChain::default(),
+                now_unix_ms: 1_700_000_000_000,
+            });
+            assert_eq!(report.blocker.as_str(), blocker, "{name}: {report:?}");
+            assert!(!report.remote_ready, "{name}");
+        }
     }
 
     #[test]

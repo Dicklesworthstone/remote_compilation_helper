@@ -62,6 +62,38 @@ pub struct CleanupStats {
     pub total_dirs_removed: u64,
 }
 
+impl CleanupResult {
+    /// A sweep that met an error can still have removed something, so what it
+    /// reports counts either way.
+    fn new(
+        worker_id: WorkerId,
+        metrics: Option<&CleanupMetrics>,
+        duration: Duration,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            worker_id,
+            success: error.is_none(),
+            dirs_removed: metrics.map(|metrics| metrics.removed_dirs),
+            bytes_freed: metrics.map(|metrics| metrics.freed_bytes),
+            duration,
+            error,
+        }
+    }
+}
+
+impl CleanupStats {
+    fn add(&mut self, result: &CleanupResult) {
+        if result.success {
+            self.workers_cleaned += 1;
+        } else {
+            self.errors += 1;
+        }
+        self.total_bytes_freed += result.bytes_freed.unwrap_or(0);
+        self.total_dirs_removed += result.dirs_removed.unwrap_or(0);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CleanupMetrics {
     removed_dirs: u64,
@@ -71,15 +103,17 @@ struct CleanupMetrics {
     low_disk_mode: bool,
     remove_errors: u64,
     /// Candidates kept because of a `.rch-retention-v1` or `.sbh-protect`
-    /// marker. They never age out.
+    /// marker, or because a build's source claim names them. They never age out.
     held_dirs: u64,
 }
 
-/// The first hold the sweep reported, as `dir=<path> marker=<path>`.
-fn first_retention_hold(stderr: &str) -> Option<&str> {
-    stderr
-        .lines()
-        .find_map(|line| line.strip_prefix("RCH_CLEANUP_RETENTION_HOLD "))
+/// The first hold the sweep reported, as `dir=<path>` followed by
+/// `marker=<path>` or `claim=<path>` where the sweep knows it.
+fn first_hold(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|line| {
+        line.strip_prefix("RCH_CLEANUP_RETENTION_HOLD ")
+            .or_else(|| line.strip_prefix("RCH_CLEANUP_SOURCE_HOLD "))
+    })
 }
 
 fn cleanup_threshold_kb(min_free_gb: u64) -> u64 {
@@ -198,9 +232,10 @@ rch_cleanup_source_activity() {
 
 /// Admit a cleanup candidate under the same durable registry transaction as
 /// source admission, then recheck retention before any mutation. Return 0 with
-/// the transaction held, 1 for a retained or active candidate, 2 for unavailable
-/// ownership or inspection, and 3 if retirement failed (the caller must stop
-/// the sweep).
+/// the transaction held, 1 for a retained, claimed or active candidate, 2 for
+/// unavailable ownership or inspection, and 3 if retirement failed (the caller
+/// must stop the sweep). With 1, `rch_cleanup_held` is 1 if a marker or a
+/// build's claim keeps the candidate: age alone will not free it.
 /// Every successful admission requires a checked end after the mutation.
 const CLEANUP_SOURCE_TRANSACTION: &str = r#"
 rch_cleanup_source_candidate_end() {
@@ -209,11 +244,19 @@ rch_cleanup_source_candidate_end() {
     return 1
 }
 rch_cleanup_source_candidate_begin() {
+    rch_cleanup_held=0
     if __gc_source_begin "$1"; then
         :
     else
         rch_source_admission_status=$?
+        # A valid record names this folder, or one above or below it.
+        if [ "$rch_source_admission_status" -eq 1 ]; then
+            rch_cleanup_held=1
+            printf 'RCH_CLEANUP_SOURCE_HOLD dir=%s claim=%s\n' "$1" "$__gc_record" >&2
+            return 1
+        fi
         if [ "$rch_source_admission_status" -eq 3 ]; then
+            rch_cleanup_held=1
             printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\n' "$1" >&2
             return 1
         fi
@@ -239,6 +282,7 @@ rch_cleanup_source_candidate_begin() {
     fi
     if ! rch_cleanup_source_candidate_end "$1"; then return 3; fi
     if [ "$rch_retention_status" -eq 0 ]; then
+        rch_cleanup_held=1
         printf 'RCH_CLEANUP_RETENTION_HOLD dir=%s\n' "$1" >&2
         return 1
     fi
@@ -446,7 +490,7 @@ fn build_cleanup_command_with_source_guard(
              :; \
            else \
              rch_source_status=$?; \
-             if [ \"$rch_source_status\" -eq 1 ]; then continue; fi; \
+             if [ \"$rch_source_status\" -eq 1 ]; then held=$((held + rch_cleanup_held)); continue; fi; \
              remove_errors=$((remove_errors + 1)); \
              if [ \"$rch_source_status\" -eq 3 ]; then break; fi; \
              continue; \
@@ -567,6 +611,64 @@ fn audit_admission_pass(
         );
     }
     Ok(())
+}
+
+/// Log what a finished sweep did and turn it into the worker's result. What a
+/// sweep removed before it failed, or before its report turned out incomplete,
+/// is gone all the same, so an error never hides it (bd-06f7h).
+fn settle_cleanup(
+    worker_id: WorkerId,
+    min_free_gb: u64,
+    result: &rch_common::CommandResult,
+    duration: Duration,
+) -> CleanupResult {
+    let metrics = parse_cleanup_metrics(&result.stdout);
+    let summary = metrics.as_ref().map_or_else(
+        || "metrics=unavailable".to_string(),
+        |m| {
+            format!(
+                "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={:.2}, low_disk={}, remove_errors={}, held={}",
+                m.removed_dirs,
+                m.freed_bytes / (1024 * 1024),
+                m.free_before_gb,
+                m.free_after_gb,
+                m.low_disk_mode,
+                m.remove_errors,
+                m.held_dirs
+            )
+        },
+    );
+    let audit = audit_admission_pass(&worker_id, result);
+    let error = if result.exit_code == 0 {
+        audit.err().map(|error| format!("{error:#} ({summary})"))
+    } else {
+        Some(format!(
+            "Cleanup command failed with exit code {} ({summary}, stderr: {})",
+            result.exit_code,
+            result.stderr.trim()
+        ))
+    };
+    match &error {
+        None => {
+            info!("Cache cleanup completed on worker {worker_id} in {duration:?} ({summary})");
+            if let Some(hold) = first_hold(&result.stderr) {
+                info!(
+                    "Cache cleanup on worker {worker_id} kept {} cache(s) with a keep marker or a build's claim; first: {hold}",
+                    metrics.as_ref().map_or(0, |m| m.held_dirs),
+                );
+            }
+            if let Some(parsed) = &metrics
+                && parsed.free_after_gb < min_free_gb as f64
+            {
+                warn!(
+                    "Worker {worker_id} still below free-space threshold after cleanup: {:.2}GB < {min_free_gb}GB",
+                    parsed.free_after_gb
+                );
+            }
+        }
+        Some(error) => warn!("Cache cleanup failed on worker {worker_id}: {error}"),
+    }
+    CleanupResult::new(worker_id, metrics.as_ref(), duration, error)
 }
 
 /// Cache cleanup scheduler service.
@@ -713,19 +815,7 @@ impl CacheCleanupScheduler {
 
             // Perform cleanup
             match self.cleanup_worker(&worker_state, pressure_trigger).await {
-                Ok(result) => {
-                    if result.success {
-                        stats.workers_cleaned += 1;
-                        if let Some(bytes) = result.bytes_freed {
-                            stats.total_bytes_freed += bytes;
-                        }
-                        if let Some(dirs) = result.dirs_removed {
-                            stats.total_dirs_removed += dirs;
-                        }
-                    } else {
-                        stats.errors += 1;
-                    }
-                }
+                Ok(result) => stats.add(&result),
                 Err(e) => {
                     warn!("Failed to cleanup worker {}: {}", worker_id, e);
                     stats.errors += 1;
@@ -737,9 +827,9 @@ impl CacheCleanupScheduler {
     }
 
     /// Early cleanup starts as soon as the scheduler penalises the worker for
-    /// disk: at its live warning floor, or once it can no longer admit an
-    /// unmeasured `cargo test` (floor plus cold growth, 40 GiB by default),
-    /// whichever is higher (bd-j49mw). After the age prune, idle target
+    /// disk: at its live warning floor, or once it can no longer admit a large
+    /// build (floor plus its budget, 40 GiB by default), whichever is higher
+    /// (bd-j49mw). After the age prune, idle target
     /// stores alone can be evicted up to this line (bd-7896d).
     async fn pressure_cleanup_trigger(&self, worker_state: &WorkerState) -> Option<u64> {
         let worker_id = worker_state.config.read().await.id.clone();
@@ -761,7 +851,7 @@ impl CacheCleanupScheduler {
             .config
             .min_free_gb
             .max(policy.warning_free_gb.ceil() as u64)
-            .max(worker_state.cold_test_admission_free_gib());
+            .max(worker_state.large_build_free_gib());
         (free_gib <= trigger).then_some(trigger)
     }
 
@@ -899,74 +989,12 @@ impl CacheCleanupScheduler {
             last_cleanup.insert(config.id.clone(), Instant::now());
         }
 
-        let duration = start.elapsed();
-        let metrics = parse_cleanup_metrics(&result.stdout);
-        audit_admission_pass(&config.id, &result)?;
-        let metrics_summary = metrics
-            .as_ref()
-            .map(|m| {
-                format!(
-                    "removed={}, freed_mb={}, before_free_gb={:.2}, after_free_gb={:.2}, low_disk={}, remove_errors={}, held={}",
-                    m.removed_dirs,
-                    m.freed_bytes / (1024 * 1024),
-                    m.free_before_gb,
-                    m.free_after_gb,
-                    m.low_disk_mode,
-                    m.remove_errors,
-                    m.held_dirs
-                )
-            })
-            .unwrap_or_else(|| "metrics=unavailable".to_string());
-
-        if result.exit_code == 0 {
-            info!(
-                "Cache cleanup completed on worker {} in {:?} ({})",
-                config.id, duration, metrics_summary
-            );
-            if let Some(hold) = first_retention_hold(&result.stderr) {
-                info!(
-                    "Cache cleanup on worker {} kept {} cache(s) that carry a keep marker; first: {}",
-                    config.id,
-                    metrics.as_ref().map_or(0, |m| m.held_dirs),
-                    hold
-                );
-            }
-            if let Some(ref parsed) = metrics
-                && parsed.free_after_gb < self.config.min_free_gb as f64
-            {
-                warn!(
-                    "Worker {} still below free-space threshold after cleanup: {:.2}GB < {}GB",
-                    config.id, parsed.free_after_gb, self.config.min_free_gb
-                );
-            }
-            Ok(CleanupResult {
-                worker_id: config.id,
-                success: true,
-                dirs_removed: metrics.as_ref().map(|m| m.removed_dirs),
-                bytes_freed: metrics.as_ref().map(|m| m.freed_bytes),
-                duration,
-                error: None,
-            })
-        } else {
-            let error_msg = format!(
-                "Cleanup command failed with exit code {} ({}, stderr: {})",
-                result.exit_code,
-                metrics_summary,
-                result.stderr.trim()
-            );
-            warn!(
-                "Cache cleanup failed on worker {}: {}",
-                config.id, error_msg
-            );
-            Ok(CleanupResult {
-                worker_id: config.id,
-                success: false,
-                dirs_removed: None,
-                bytes_freed: None,
-                duration,
-                error: Some(error_msg),
-            })
-        }
+        Ok(settle_cleanup(
+            config.id,
+            self.config.min_free_gb,
+            &result,
+            start.elapsed(),
+        ))
     }
 
     /// Trigger immediate cleanup on a specific worker.
@@ -1446,7 +1474,7 @@ mod tests {
         let pool = WorkerPool::new();
         let scheduler = CacheCleanupScheduler::new(pool, CacheCleanupConfig::default());
         let worker = WorkerState::new(create_test_worker_config("pressure-floor"));
-        // The derived trigger: an unmeasured `cargo test` needs 40 GiB free.
+        // The derived trigger: a large build needs 40 GiB free.
         for (free, expected) in [
             (20.0, Some(40)),
             (25.0, Some(40)),
@@ -1478,10 +1506,10 @@ mod tests {
         assert_eq!(scheduler.pressure_cleanup_trigger(&worker).await, Some(50));
     }
 
-    /// bd-j49mw: between the 25 GiB warning floor and the ~40 GiB an
-    /// unmeasured `cargo test` needs, disk admission refuses ordinary test
-    /// jobs. Early cleanup must already be running there, and must still stay
-    /// away from a worker with more free space than the trigger.
+    /// bd-j49mw: disk admission refuses test jobs on a worker that is still
+    /// above its warning floor. Early cleanup must already be running wherever
+    /// an unmeasured `cargo test` is refused, and must still stay away from a
+    /// worker with more free space than the trigger.
     #[tokio::test]
     async fn pressure_cleanup_starts_before_disk_admission_refuses_a_cold_test() {
         use crate::disk_pressure::{DiskHeadroomAdmission, DiskHeadroomRejection};
@@ -1509,14 +1537,15 @@ mod tests {
         };
         // Defaults, then an operator who raises the selection floor: the
         // trigger follows the floor that admission actually charges.
-        for (selection, trigger_gib) in [
-            (SelectionConfig::default(), 40_u64),
+        for (selection, trigger_gib, admitted_from_gib) in [
+            (SelectionConfig::default(), 40_u64, 25_u64),
             (
                 SelectionConfig {
                     min_free_gb: Some(20.0),
                     ..Default::default()
                 },
                 50,
+                35,
             ),
         ] {
             let selector = crate::selection::WorkerSelector::with_config(
@@ -1576,8 +1605,8 @@ mod tests {
                 );
             }
             assert_eq!(
-                refused, trigger_gib,
-                "admission refuses exactly below {trigger_gib} GiB"
+                refused, admitted_from_gib,
+                "admission refuses exactly below {admitted_from_gib} GiB"
             );
         }
     }
@@ -2180,7 +2209,8 @@ claim="$__gc_source_registry/ca01.$digest.claim";
 exec 9>"$__gc_source_registry/metadata.lock"; flock -x 9;
 rch_claim_write_atomic "$__gc_source_registry" "$claim" "$digest" "$root";
 exec 9>&-;
-if rch_cleanup_source_candidate_begin "$candidate"; then exit 10; else [ "$?" -eq 2 ]; fi;
+if rch_cleanup_source_candidate_begin "$candidate"; then exit 10; else [ "$?" -eq 1 ]; fi;
+[ "$rch_cleanup_held" -eq 1 ];
 rch_claim_record_valid "$claim";
 [ "$(cat "$claim")" = "$root" ];
 [ ! -e "$__gc_source_registry/released" ];
@@ -2188,9 +2218,15 @@ flock -n "$__gc_source_registry/metadata.lock" true;
 "#,
         );
         assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("RCH_CLEANUP_SOURCE_HOLD ").count(),
+            1,
+            "{stderr}"
+        );
         assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains("RCH_CLEANUP_SOURCE_OWNERSHIP_UNAVAILABLE")
+            !stderr.contains("RCH_CLEANUP_SOURCE_OWNERSHIP_UNAVAILABLE"),
+            "{stderr}"
         );
         assert_eq!(
             std::fs::read_dir(directory.join("claims")).unwrap().count(),
@@ -3246,10 +3282,10 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfs 209715200 
     fn early_pressure_cleanup_keeps_non_pool_caches_under_the_age_policy() {
         let _guard = test_guard!();
         // The default early trigger (bd-j49mw): 30 GiB free is above the
-        // warning floor but cannot admit a cold `cargo test`.
+        // warning floor but cannot admit a large build.
         let trigger =
             crate::disk_pressure::DiskSlotPolicy::from(&rch_common::SelectionConfig::default())
-                .cold_test_admission_free_gib();
+                .large_build_free_gib();
         assert_eq!(trigger, 40);
         for free_gib in [41_u64, 40, 30, 20, 5] {
             let base = tempfile::tempdir().unwrap();
@@ -3571,6 +3607,137 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
         assert!(stderr.contains(".rch-target-pool-husk"), "{stderr}");
     }
 
+    /// A build's valid claim is a reason to keep a folder, not a failed sweep.
+    /// A claim that cannot be verified still is one, and a sweep that met an
+    /// error reports what it removed all the same (bd-06f7h).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_command_holds_a_claimed_folder_and_counts_removals_next_to_an_error() {
+        let _guard = test_guard!();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let folder = |name: &str| {
+            let path = root.join("cache/repo").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let file = path.join("source");
+            std::fs::write(&file, vec![7_u8; 64 * 1024]).unwrap();
+            age_record(&file);
+            age_dir(&path);
+            path
+        };
+        let guard = rch_common::stale_target_reap::source_claim_gc_guard_fragment_with_registry(
+            root.join("claims").to_str().unwrap(),
+        );
+        let command = build_cleanup_command_with_source_guard(
+            "\"$FIXTURE/cache\"",
+            "\"$FIXTURE/runs\"",
+            0,
+            0,
+            0,
+            &guard,
+            None,
+        );
+        // Removing the folder `stuck` fails, everything else is the real `rm`.
+        write_shim(
+            &root,
+            "rm",
+            "#!/bin/sh\ncase \"$*\" in -rf*/stuck) exit 1;; esac\nfor real in /usr/bin/rm /bin/rm; do [ -x \"$real\" ] && exec \"$real\" \"$@\"; done\nexit 127\n",
+        );
+        let path = std::env::join_paths(std::iter::once(root.clone()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let run = |script: &str| {
+            let output = run_cleanup_script(script, |shell| {
+                shell.env("FIXTURE", &root).env("PATH", &path);
+            });
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+
+        let claimed = folder("claimed");
+        let idle = folder("idle");
+        let (code, claim, stderr) = run(&format!(
+            r#"{guard}
+set -e
+mkdir "$__gc_source_registry"
+root="$FIXTURE/cache/repo/claimed"
+digest=$(printf '%s\n' "$root" | sha256sum)
+digest=${{digest%% *}}
+claim="$__gc_source_registry/ca01.$digest.claim"
+rch_claim_write_atomic "$__gc_source_registry" "$claim" "$digest" "$root"
+printf '%s' "$claim"
+"#
+        ));
+        assert_eq!(code, Some(0), "{stderr}");
+
+        let (code, stdout, stderr) = run(&command);
+        assert_eq!(code, Some(0), "{stdout}{stderr}");
+        let metrics = parse_cleanup_metrics(&stdout).unwrap();
+        assert_eq!(
+            (
+                metrics.removed_dirs,
+                metrics.held_dirs,
+                metrics.remove_errors
+            ),
+            (1, 1, 0),
+            "{stdout}{stderr}"
+        );
+        assert_eq!(stderr.matches("_HOLD ").count(), 1, "{stderr}");
+        assert_eq!(
+            first_hold(&stderr),
+            Some(format!("dir={} claim={claim}", claimed.display()).as_str())
+        );
+        assert!(!idle.exists() && claimed.join("source").is_file());
+        assert!(std::path::Path::new(&claim).is_file());
+
+        // One removal fails and one works.
+        let stuck = folder("stuck");
+        let idle = folder("idle");
+        let (code, stdout, stderr) = run(&command);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(!idle.exists() && stuck.is_dir());
+        let metrics = parse_cleanup_metrics(&stdout).unwrap();
+        assert_eq!((metrics.removed_dirs, metrics.remove_errors), (1, 1));
+        // The removal counts, also when the sweep went on to the pressure pass
+        // and the report of that pass is incomplete.
+        let pressure = format!("RCH_REAP_PRESSURE start free=1 reason=admission_line\n{stdout}");
+        for (exit_code, stdout) in [(1, &stdout), (1, &pressure), (0, &pressure)] {
+            let result = settle_cleanup(
+                WorkerId::new("w"),
+                0,
+                &rch_common::CommandResult {
+                    exit_code,
+                    stdout: stdout.clone(),
+                    stderr: stderr.clone(),
+                    duration_ms: 0,
+                },
+                Duration::ZERO,
+            );
+            assert!(!result.success && result.error.is_some(), "{result:?}");
+            let mut stats = CleanupStats::default();
+            stats.add(&result);
+            assert_eq!((stats.workers_cleaned, stats.errors), (0, 1));
+            assert_eq!(stats.total_dirs_removed, 1);
+            assert!(stats.total_bytes_freed >= 64 * 1024, "{stats:?}");
+        }
+
+        // Nobody can say what a damaged claim covers, so nothing is removed.
+        let idle = folder("idle");
+        std::fs::write(&claim, "/somewhere/else\n").unwrap();
+        let (code, stdout, stderr) = run(&command);
+        assert_eq!(code, Some(1), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("RCH_CLEANUP_SOURCE_OWNERSHIP_UNAVAILABLE"),
+            "{stderr}"
+        );
+        assert!(idle.is_dir() && claimed.is_dir());
+        assert_eq!(parse_cleanup_metrics(&stdout).unwrap().removed_dirs, 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn cleanup_command_reaps_idle_offroot_mirror_and_keeps_active_or_protected_offroot_mirror() {
@@ -3600,7 +3767,7 @@ printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' "fs 20
         let metrics = parse_cleanup_metrics(&stdout).expect("metrics");
         assert_eq!(metrics.held_dirs, 1, "{stdout}{stderr}");
         assert_eq!(
-            first_retention_hold(&stderr),
+            first_hold(&stderr),
             Some(hold_line(&protected_mirror, "src/.sbh-protect").as_str()),
             "{stderr}"
         );

@@ -272,7 +272,13 @@ export interface ActiveBuild {
   detector_slots_owned: number | null;
 }
 
-/** Queued build with an optional journal belonging to this waiter. */
+/** One cause from the waiter's latest selection round, in daemon order. */
+export interface SelectionBlocker {
+  cause: string;
+  workers: string[];
+}
+
+/** Slots 6 and 7 are independent. Older collectors can omit either tail. */
 export type QueuedBuildTuple = [
   id: string | null,
   project: string | null,
@@ -280,7 +286,8 @@ export type QueuedBuildTuple = [
   position: number | null,
   slots_needed: number | null,
   wait_time: string | null,
-  local_wrapper_id?: string,
+  local_wrapper_id?: string | null,
+  blocked_by?: SelectionBlocker[],
 ];
 
 export interface QueuedBuild {
@@ -291,6 +298,8 @@ export interface QueuedBuild {
   slots_needed: number | null;
   wait_time: string | null;
   local_wrapper_id: string | null;
+  /** Empty when no explanation was reported, including on older daemons. */
+  blocked_by: SelectionBlocker[];
 }
 
 /**
@@ -410,7 +419,7 @@ export interface Dispatcher {
   };
   /** The collector preserved u64 text instead of stringifying rounded numbers. */
   active_ids_exact?: boolean;
-  /** Queued builds: `[id, project, command, position, slots_needed, wait_time]`. */
+  /** Up to 40 waiters with optional journal IDs and selection blockers. */
   queued?: QueuedBuildTuple[];
   /** Repo convergence as this box sees it; `workers` lists only the NOT-ready ones. */
   convergence?: {

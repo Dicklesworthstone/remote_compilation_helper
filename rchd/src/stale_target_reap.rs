@@ -523,7 +523,7 @@ impl StaleTargetReaper {
         // with 60 GiB free refuses builds too, once its running ones have
         // reserved most of that (bd-7896d).
         let room_kb = worker_state
-            .cold_test_room_gib()
+            .large_build_room_gib()
             .await
             .map(|gib| gib.saturating_mul(1024 * 1024));
         let build_command = |bases: &[String]| {

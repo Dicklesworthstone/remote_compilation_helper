@@ -933,13 +933,23 @@ mod tests {
                     .iter()
                     .any(|code| code == "disk_headroom_insufficient")
             );
+            // One GiB short of the 15 GiB cold test budget and the floor.
+            worker.set_capabilities(caps(24.0)).await;
             request.disk_headroom_gib = 1;
             request.command = Some("cargo test".into());
+            let underfunded = selector.select(&pool, &request).await;
             assert!(
-                selector.select(&pool, &request).await.worker.is_none(),
+                underfunded.worker.is_none(),
                 "a tiny declaration cannot underfund the cold test-build allowance"
             );
+            assert!(
+                underfunded.diagnostics.unwrap().workers[0]
+                    .reason_codes
+                    .iter()
+                    .any(|code| code == "disk_headroom_insufficient")
+            );
 
+            worker.set_capabilities(caps(30.0)).await;
             request.command = None;
             request.disk_headroom_gib = 20;
             for cap in [None, Some(40.0)] {

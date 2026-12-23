@@ -20,7 +20,7 @@ import { encode as toonEncode } from "@toon-format/toon";
 import {
   activeCounts, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
   growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
-  pressureReason, PROBLEM_KINDS, recordLocation, retainedCoverage, workerTags,
+  pressureReason, PROBLEM_KINDS, queueBlockers, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
 
 export const STALE_CRIT_SECONDS = 60 * 60;
@@ -306,6 +306,7 @@ export function expandQueued(rows) {
     slots_needed: Array.isArray(q) ? (q[4] ?? null) : null,
     wait_time: Array.isArray(q) ? (q[5] ?? null) : null,
     local_wrapper_id: Array.isArray(q) ? canonicalWrapper(q[6]) : null,
+    blocked_by: queueBlockers(Array.isArray(q) ? q[7] : null),
   }));
 }
 
@@ -390,6 +391,8 @@ export function helpView() {
     },
     job_ownership:
       'Run inspect on the reporting dev machine (from in worker detail). A queued row identifies the waiter. If admission refuses a project with an empty queue, run rch diagnose --dry-run "cargo test" in the project, substituting the original command.',
+    queue:
+      "In dev detail, queued_builds[].blocked_by groups workers by cause from that request's latest selection round. Missing means the cause is unknown. Check queued_omitted and run rch queue --json on the reporting dev machine for the live queue.",
     placement:
       "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
     worker_disks:
@@ -616,6 +619,7 @@ export function buildLlmView(snap, opts = {}) {
     active_complete: d.reachable && activeCounts(d).complete,
     active_unattributed: activeCounts(d).unattributed,
     queued: d.queued_builds ?? 0,
+    queued_omitted: Math.max(0, (d.queued_builds ?? 0) - d.queued_records.length),
     version: d.daemon?.version ?? "",
     uptime_h: d.daemon?.uptime_secs != null ? Math.round(d.daemon.uptime_secs / 360) / 10 : null,
   });
@@ -704,6 +708,7 @@ export function buildLlmView(snap, opts = {}) {
       slots_needed: q.slots_needed ?? null,
       waiting: q.wait_time ?? "",
       command: q.command ?? "",
+      ...(q.blocked_by.length > 0 && { blocked_by: q.blocked_by }),
     })),
     hook: d.hook
       ? {

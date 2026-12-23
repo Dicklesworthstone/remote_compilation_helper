@@ -901,6 +901,41 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
         JSON.stringify(observation.active[0].slice(14)) === JSON.stringify([owner, 8]) &&
         JSON.stringify(observation.queued[0].slice(6)) === JSON.stringify([waiter]));
     }
+    // rchd supplies causes per selection, even before it knows a wrapper.
+    // Matching commands are not evidence that two requests share blockers.
+    const blockers = [
+      { cause: "disk_headroom_reserved", workers: ["w1", "w2"] },
+      { cause: "slots.insufficient", workers: ["w3"] },
+    ];
+    const target = { cause: "Rust target aarch64-apple-darwin missing for nightly", workers: ["w3"] };
+    const pending = { ...waiting, id_text: "9223372036854775809", blocked_by: blockers };
+    const separate = {
+      ...waiting, id_text: "9223372036854775810", position: 2, local_wrapper_id: null,
+      blocked_by: [{ ...target, extra: "unpublished" }],
+    };
+    daemon.queued_builds = [pending, separate, { ...waiting, id: 45, local_wrapper_id: null }];
+    for (const [source, observation] of [["CLI", viaCli()], ["API", viaApi()]]) {
+      chk(`${source} keeps causes and affected workers on the exact queue row`,
+        JSON.stringify(observation.queued) === JSON.stringify([
+          [pending.id_text, "p", "cargo test", 1, 4, "2m", waiter, blockers],
+          [separate.id_text, "p", "cargo test", 2, 4, "2m", null, [target]],
+          ["45", "p", "cargo test", 1, 4, "2m"],
+        ]) && JSON.stringify(observation.active[0].slice(14)) === JSON.stringify([owner, 8]));
+    }
+    daemon.queued_builds = Array.from({ length: 41 }, (_, i) => ({
+      ...waiting, id: i + 1, position: i + 1, blocked_by: [{ cause: "slots.insufficient", workers: [`w${i}`] }],
+    }));
+    const capped = viaApi();
+    chk("bounded queue keeps the original count and the last included waiter's own evidence",
+      capped.queued_builds === 41 && capped.queued.length === 40 &&
+      JSON.stringify(capped.queued.at(-1)?.[7]) === JSON.stringify([{ cause: "slots.insufficient", workers: ["w39"] }]));
+    daemon.queued_builds = [waiting];
+    for (const invalid of [null, [], "busy", [null, {}, { cause: "busy", workers: "w" }]]) {
+      waiting.blocked_by = invalid;
+      chk("an unavailable blocker list leaves the existing journal slot alone",
+        JSON.stringify(viaCli().queued[0].slice(6)) === JSON.stringify([waiter]));
+    }
+    waiting.blocked_by = undefined;
     active.slots = null;
     chk("the detector cannot corroborate its own count when reported slots are missing",
       viaApi().active[0][12] === null && viaCli().active[0][15] === 8);

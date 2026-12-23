@@ -311,6 +311,12 @@ pub fn decide(current: ProofState, signals: &ConveyorSignals) -> ConveyorDecisio
             Some(IncidentReasonCode::NoAdmissibleWorkers),
             "workers desired but none live/healthy; queued pending recovery/canary rejoin",
         ),
+        DecisiveBlocker::WorkersBusy => ConveyorDecision::new(
+            ProofState::Queued,
+            false,
+            Some(IncidentReasonCode::InsufficientSlots),
+            "every suitable worker is held by other builds; queued until one is free",
+        ),
         DecisiveBlocker::PressureBlocked => ConveyorDecision::new(
             ProofState::Queued,
             false,
@@ -853,6 +859,7 @@ mod tests {
             DecisiveBlocker::DaemonDown,
             DecisiveBlocker::NoDesiredFleet,
             DecisiveBlocker::NoHealthyWorkers,
+            DecisiveBlocker::WorkersBusy,
             DecisiveBlocker::NoCommandCapability,
             DecisiveBlocker::PressureBlocked,
             DecisiveBlocker::ArtifactMissed,

@@ -46,7 +46,7 @@ import { promisify } from "node:util";
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
   canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId, isHookDead, isStalledBuild,
-  packBuildTiming, placementHold, validGrowthCap, workerTags,
+  packBuildTiming, placementHold, queueBlockers, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
@@ -1499,7 +1499,10 @@ export function dispatcherFromProbe(host, probe) {
       str(q.wait_time, 40),
     ];
     const wrapper = canonicalWrapper(q.local_wrapper_id);
-    if (wrapper) tuple.push(wrapper);
+    const blockers = queueBlockers(q.blocked_by);
+    // Keep slot 6 reserved even when only the selection round is known.
+    if (wrapper || blockers.length) tuple.push(wrapper);
+    if (blockers.length) tuple.push(blockers);
     return tuple;
   });
 

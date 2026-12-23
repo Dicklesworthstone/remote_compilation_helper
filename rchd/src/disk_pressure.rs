@@ -568,6 +568,12 @@ impl DiskHeadroomAdmission {
     }
 }
 
+/// The build that cleanup keeps room for, by its growth in GiB. About 99 of
+/// 100 builds measured from an empty output folder grew less (bd-xpan4.3).
+/// Estimates for unmeasured builds are lower, but large projects with
+/// measurements need this room too.
+const LARGE_BUILD_GROWTH_GIB: f64 = 24.0;
+
 /// Convert free disk into a concurrent-slot budget without changing the
 /// operator's configured CPU ceiling. Existing reservations are tracked separately.
 #[derive(Debug, Clone, Copy)]
@@ -624,14 +630,12 @@ impl DiskSlotPolicy {
         configured.min(disk_slots as u32)
     }
 
-    /// Free GiB a worker needs to admit an unmeasured narrow `cargo test`:
-    /// this reserve floor plus that command's cold growth budget, the sum
-    /// disk admission charges (40 GiB with default settings). Below it the
-    /// worker refuses ordinary test jobs while still above the warning floor.
-    pub fn cold_test_admission_free_gib(&self) -> u64 {
-        let growth = rch_common::BuildDiskBudget::cold_growth_gib("cargo test").map_or(0, |gib| {
-            rch_common::BuildDiskBudget::growth_budget_gib(f64::from(gib))
-        });
+    /// Free GiB a worker needs to admit a large build: this reserve floor plus
+    /// the budget for [`LARGE_BUILD_GROWTH_GIB`], the sum disk admission
+    /// charges (40 GiB with default settings). Below it the worker refuses
+    /// such builds while still above the warning floor, so cleanup starts here.
+    pub fn large_build_free_gib(&self) -> u64 {
+        let growth = rch_common::BuildDiskBudget::growth_budget_gib(LARGE_BUILD_GROWTH_GIB);
         (self.floor_gb.ceil() as u64).saturating_add(u64::from(growth))
     }
 
@@ -639,9 +643,9 @@ impl DiskSlotPolicy {
     /// charges everything the worker's ledger holds, whoever launched it.
     /// The rows name no filesystem, so with several of them take the lowest
     /// line. Eviction up to it can then free too little, never too much.
-    pub(crate) fn cold_test_room_gib(&self, sample: &DiskCapacityObservation) -> u64 {
+    pub(crate) fn large_build_room_gib(&self, sample: &DiskCapacityObservation) -> u64 {
         let gib = rch_common::BuildDiskBudget::GIB;
-        let alone = self.cold_test_admission_free_gib();
+        let alone = self.large_build_free_gib();
         let floor_gib = self.floor_gb.ceil() as u64;
         sample
             .ledger
@@ -1730,13 +1734,13 @@ mod tests {
 
     /// Cleanup must aim at the free space admission asks for, not below it.
     #[test]
-    fn cold_test_room_is_the_least_free_space_admission_accepts() {
+    fn large_build_room_is_the_least_free_space_admission_accepts() {
         use rch_common::types::BuildDiskReservation;
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
 
         let policy = DiskSlotPolicy::from(&rch_common::SelectionConfig::default());
         let mut sample = DiskCapacityObservation::fixture("worker", 500.0, Duration::ZERO);
-        assert_eq!(policy.cold_test_room_gib(&sample), 40);
+        assert_eq!(policy.large_build_room_gib(&sample), 40);
         for (reserved_bytes, floor_bytes, room) in [
             (0, 0, 40),
             (50 * GIB, 4 * GIB, 90),
@@ -1749,7 +1753,7 @@ mod tests {
                 written_bytes: 0,
             };
             sample.ledger = vec![row];
-            assert_eq!(policy.cold_test_room_gib(&sample), room);
+            assert_eq!(policy.large_build_room_gib(&sample), room);
             let admitted = |row| {
                 let mut capacity = sample.clone();
                 capacity.ledger = vec![row];
@@ -1773,7 +1777,7 @@ mod tests {
             floor_bytes: 0,
             written_bytes: 0,
         });
-        assert_eq!(policy.cold_test_room_gib(&sample), 45);
+        assert_eq!(policy.large_build_room_gib(&sample), 45);
     }
 
     #[test]

@@ -1090,6 +1090,60 @@ chk(
     !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
 }
 
+// The same command can be queued twice with different placement constraints.
+// Only the latest round for that particular request explains its wait.
+{
+  const waiter = "rchw-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const blocked = [
+    { cause: "disk_headroom_reserved", workers: ["w1", "w10"] },
+    { cause: "slots.insufficient", workers: ["w"] },
+  ];
+  const fenced = [{ cause: "project.source_fenced", workers: ["w10"] }];
+  const first = ["9223372036854775809", "p", "cargo test", 1, 3, "5m", waiter, blocked];
+  const second = ["9223372036854775810", "p", "cargo test", 2, 3, "2m", null, fenced];
+  const old = ["43", "p", "cargo test", 3, 3, "1s"];
+  const queued = [first, second, old];
+  const source = d({ id: "dev-a", queued, queued_builds: 4 });
+  const input = { ...snap, dispatchers: [source] };
+  const browser = derive.classifyDispatcher(source).queued_records;
+  chk("browser and agent keep the exact groupings, including a waiter without a journal",
+    isDeepStrictEqual(browser, expandQueued(queued)) &&
+    isDeepStrictEqual(browser.map((q) => q.blocked_by), [blocked, fenced, []]) &&
+    browser[1].local_wrapper_id === null);
+  for (const mode of ["diagnose", "full"]) {
+    const view = buildLlmView(input, { view: mode, target: "dev:dev-a", now: SNAP_MS });
+    for (const format of ["json", "toon"]) {
+      let result;
+      try {
+        const encoded = encodeView(view, format);
+        result = format === "json" ? JSON.parse(encoded) : decodeToon(encoded);
+      } catch (error) {
+        chk(`decode queue causes in ${mode} ${format}`, false, String(error));
+        continue;
+      }
+      const dev = mode === "full" ? result.dev_machines[0] : result.dev_machine;
+      const detail = mode === "full" ? result.dev_detail[0] : result.detail;
+      const [a, b, legacy] = detail.queued_builds;
+      chk(`${mode} ${format} keeps disk and slot waits separate from project exclusion`,
+        a.id === first[0] && a.inspect === `rch jobs show ${waiter}` && isDeepStrictEqual(a.blocked_by, blocked) &&
+        b.id === second[0] && !b.inspect && isDeepStrictEqual(b.blocked_by, fenced) &&
+        !legacy.blocked_by && !b.recovery_hint);
+      chk(`${mode} ${format} distinguishes uncollected waiters from missing blocker evidence`,
+        dev.queued === 4 && dev.queued_omitted === 1 && detail.queued_builds.length === 3);
+    }
+  }
+  const damaged = [
+    null, { cause: " ", workers: ["w1"] }, { cause: "a\nb", workers: ["w"] },
+    { cause: "bad", workers: "w" }, { cause: "bad", workers: [null, 1, ""] },
+    { cause: "bad", workers: [] }, { ...blocked[0], unexpected: "private" },
+  ];
+  const rows = [first.with(7, damaged), second.with(7, { cause: "bad" })];
+  for (const expand of [derive.expandQueued, expandQueued]) {
+    chk("readers keep valid sibling groups and drop malformed or unrecognized data",
+      isDeepStrictEqual(expand(rows).map((q) => q.blocked_by), [[blocked[0]], []]));
+  }
+}
+
 // Growth caps come from a dispatcher's inventory. A fleet merge used to
 // advertise whichever reserved tag arrived first as a property of the host.
 {

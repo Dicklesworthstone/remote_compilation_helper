@@ -414,13 +414,18 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
 
       {d.tests && d.tests.runs > 0 && <TestCommands tests={d.tests} />}
 
-      {(d.active_builds > 0 || d.active_records.length > 0 || d.queued_records.length > 0) && (
+      {(d.active_builds > 0 || d.active_records.length > 0 || d.queued_builds > 0 || d.queued_records.length > 0) && (
         <div className="kv-group">
           <h4>
             Builds in flight ({d.active_builds} active · {d.queued_builds} queued)
           </h4>
           {d.active_builds > d.active_records.length && (
             <p>Showing {d.active_records.length} of {d.active_builds} active builds.</p>
+          )}
+          {d.queued_builds > d.queued_records.length && (
+            <p className="note">
+              Showing {d.queued_records.length} of {d.queued_builds} queued builds. Run <code>rch queue --json</code> on {d.id} for the live queue.
+            </p>
           )}
           <div className="builds inflight">
             {d.active_records.map((b, i) => {
@@ -479,6 +484,24 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                 <span className="metric-value">needs {q.slots_needed ?? "?"} slots</span>
                 <span className="metric-value build-age">waiting {q.wait_time ?? "—"}</span>
                 <span className="metric-value">{q.id ? `#${q.id}` : ""}</span>
+                {q.blocked_by.length > 0 && (
+                  <div className="queue-blockers">
+                    Blocked by
+                    {q.blocked_by.map(({ cause, workers }, group) => (
+                      <div key={group}>
+                        <code>{cause}</code>{" · "}
+                        {workers.map((worker, index) => (
+                          <span key={index}>
+                            {index > 0 && ", "}
+                            {fleetWorkerIds.has(worker)
+                              ? <button className="link" onClick={() => onOpenWorker(worker)}>{worker}</button>
+                              : worker}
+                          </span>
+                        ))}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <JobJournal row={q} dev={d.id} />
               </div>
             ))}

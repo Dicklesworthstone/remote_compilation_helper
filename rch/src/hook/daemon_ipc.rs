@@ -491,6 +491,27 @@ impl From<u32> for CoreRequest {
     }
 }
 
+/// Whether a selection may queue, and what happens to the build if no worker
+/// takes it. A plain bool is the waiting alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WorkerWait {
+    /// Queue while every usable worker is busy.
+    pub(crate) wait: bool,
+    /// Without a worker the build is refused, not run locally. rchd then also
+    /// queues it behind its own project's builds (bd-70vsm). Daemons that do
+    /// not know the key ignore it.
+    pub(crate) remote_only: bool,
+}
+
+impl From<bool> for WorkerWait {
+    fn from(wait: bool) -> Self {
+        Self {
+            wait,
+            remote_only: false,
+        }
+    }
+}
+
 /// How a build's source reaches its worker, as far as a selection needs it.
 /// A plain bool is the isolation alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,7 +561,7 @@ pub(crate) async fn query_daemon(
     classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
-    wait_for_worker: bool,
+    wait_for_worker: impl Into<WorkerWait>,
     preferred_workers: &[WorkerId],
     job_mode: bool,
     required_tools: &[String],
@@ -632,7 +653,7 @@ pub(crate) async fn query_daemon_dry_run_excluding(
         None,
         None,
         None,
-        false,
+        false.into(),
         preferred_workers,
         false,
         &[],
@@ -691,7 +712,7 @@ pub(super) async fn query_daemon_with_mode(
     classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
-    wait_for_worker: bool,
+    wait_for_worker: impl Into<WorkerWait>,
     preferred_workers: &[WorkerId],
     job_mode: bool,
     required_tools: &[String],
@@ -711,7 +732,7 @@ pub(super) async fn query_daemon_with_mode(
         classification_duration_us,
         hook_pid,
         local_wrapper_id,
-        wait_for_worker,
+        wait_for_worker.into(),
         preferred_workers,
         job_mode,
         required_tools,
@@ -736,7 +757,10 @@ async fn query_daemon_with_mode_excluding(
     classification_duration_us: Option<u64>,
     hook_pid: Option<u32>,
     local_wrapper_id: Option<&str>,
-    wait_for_worker: bool,
+    WorkerWait {
+        wait: wait_for_worker,
+        remote_only,
+    }: WorkerWait,
     preferred_workers: &[WorkerId],
     job_mode: bool,
     required_tools: &[String],
@@ -898,6 +922,9 @@ async fn query_daemon_with_mode_excluding(
     let response_timeout = daemon_response_timeout(wait_for_worker, job_mode);
     if wait_for_worker {
         response_timeout.append_queue_parameters(&mut query, command, dry_run);
+        if remote_only {
+            query.push_str("&remote_only=1");
+        }
     }
 
     if dry_run {

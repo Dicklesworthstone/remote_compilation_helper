@@ -221,6 +221,11 @@ A build that appears stuck at "waiting for … source-authority lock" is
 Lock loss is fail-closed: if the holder died before Cargo started, the run
 errors rather than proceeding without authority.
 
+Clean-overlay Cargo builds have a lock of their own: builds with the same
+project, toolchain, target, profile and features share one source/target pair
+per worker and take turns on it (`[RCH] waiting for the owned source/target
+pair`). See `MULTI_AGENT_CONTENTION.md`.
+
 ## Exit Codes on the Exec Path
 
 | Exit | Meaning |

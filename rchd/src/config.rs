@@ -335,8 +335,8 @@ pub struct CacheCleanupConfig {
     /// Minimum free disk space in GB to maintain.
     /// Scheduled cleanup is more aggressive below this threshold. Early
     /// cleanup starts at the largest of this value, the scheduler warning
-    /// floor (25 GiB) and the free space an unmeasured `cargo test` needs
-    /// (`[selection] min_free_gb` plus cold growth, 40 GiB by default).
+    /// floor (25 GiB) and the free space a large build needs
+    /// (`[selection] min_free_gb` plus a 30 GiB budget, 40 GiB by default).
     /// Source caches keep their age threshold. If space is still short,
     /// the daemon evicts staging target stores idle for at least an hour,
     /// oldest first, stopping as soon as free space reaches the trigger.

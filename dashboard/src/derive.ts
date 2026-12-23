@@ -25,7 +25,7 @@ import type {
 } from "./types";
 import {
   buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
-  pressureReason, workerTags,
+  pressureReason, queueBlockers, workerTags,
 } from "./problems";
 
 /** Snapshots older than this are called out — stale data is worse than none. */
@@ -489,6 +489,7 @@ export function expandQueued(rows: QueuedBuildTuple[] | undefined): QueuedBuild[
     slots_needed: Array.isArray(q) ? (q[4] ?? null) : null,
     wait_time: Array.isArray(q) ? (q[5] ?? null) : null,
     local_wrapper_id: Array.isArray(q) ? canonicalWrapper(q[6]) : null,
+    blocked_by: queueBlockers(Array.isArray(q) ? q[7] : null),
   }));
 }
 

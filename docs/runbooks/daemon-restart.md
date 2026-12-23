@@ -94,6 +94,12 @@ daemon restarts at once: the build ends with "Daemon socket not found" and has
 not started. If builds are waiting, `--handoff` keeps admission closed for a
 second first, so that these clients notice the restart.
 
+After any restart the new daemon still sends a project to the worker that holds
+its warm cache. It reads this from the finished builds it keeps in its history
+(the newest 100, or `--history-capacity`), as far back as pooled target
+directories are kept. A project whose last build is older than those is placed
+as if it were new. Daemons up to 2.1.49 forget all of it at every restart.
+
 To wait for the builds instead, use a drain. It closes admission and then waits
 for the builds already in flight. On a dispatcher whose builds routinely run
 longer than the drain timeout (40-minute test suites, for example), the drain

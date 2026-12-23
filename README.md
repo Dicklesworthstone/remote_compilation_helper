@@ -353,6 +353,11 @@ work. A warm Cargo target can avoid invoking a compiler. A served RABS result
 can save a compiler invocation even with a fresh target. None of those
 observations establishes that a test passed.
 
+Operators manage the lifetime of ordinary worker source mirrors. A project
+can remain on a worker after its target cache expires or its dispatcher
+checkout disappears. See [Source mirror retention](docs/guides/configuration.md#source-mirror-retention)
+for the separate staging policy and read-only inventory commands.
+
 ### How the daemon chooses a worker
 
 The [selector](rchd/src/selection.rs) checks eligibility before it scores
@@ -3321,8 +3326,9 @@ For a single command, only a successful measurement from an empty output
 baseline can establish a smaller cold estimate. Incomplete measurements and
 unshared filesystem deltas can raise the conservative default. Once a project
 has eight unexpired measurements of the same command kind and scope, the largest
-of them replaces a larger default. A command that hits its budget gets the
-default back for its next run. A warm allowance additionally requires
+of them replaces a larger default. A command that hits its budget gets at least
+the default for its next run, or twice the growth it was stopped at if that is
+more. A warm allowance additionally requires
 qualified evidence for the exact command, endpoint, and retained output pool.
 The resulting growth allowance includes at least 2 GiB or 25% above the estimate;
 worker reserve floors and active reservations are accounted for separately.
@@ -3619,8 +3625,9 @@ A live reload affects new admissions; a running or recoverable job keeps its
 original worker endpoint, source namespace, target paths, and output locations.
 Changing this setting does not relocate existing namespaces or clear topology
 failures recorded for an old root. `rch admit` previews the same placement rule.
-This setting applies to isolated/off-root execution, not canonical shared
-mirrors, Windows staging, or the separate cache-warm and cleanup configurations.
+The worker override also selects the staging root for the daemon's
+`[cache_cleanup]` sweep. Canonical shared mirrors, Windows staging and
+cache warming keep their own configuration.
 Worker capacity telemetry still uses the configured capability roots. Existing
 global disk-pressure and unknown-capacity refusals remain in force, even if a
 different staging volume has space. The native job supervisor checks the actual
@@ -3746,7 +3753,7 @@ plan for any command is shown by `rch diagnose <command> --json` under
 | Requested profile | `RCH_PRESET` | Named execution profile (recorded as `requested_profile`). |
 | Strict remote (fail-closed) | `RCH_REQUIRE_REMOTE`; per call `rch exec --require-remote` | Refuse local fallback (proof mode). Takes precedence over `RCH_FORCE_REMOTE`. |
 | Force remote (fail-open) | `RCH_FORCE_REMOTE` | Always attempt offload (bypass local-time/speedup gating) but still fail open to local. Distinct from `RCH_REQUIRE_REMOTE`. |
-| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts) and refuses more at once. |
+| Queue when busy | `RCH_QUEUE_WHEN_BUSY` (default `1`) | Wait for a busy worker instead of falling back to local. Set `0` to disable. The daemon lets `[queue] max_depth` builds wait (default 100, `0` for no limit, read when it starts) and refuses more at once. A build that cannot run locally also waits when another build of its own project holds the only worker that could run it. |
 | Wait timeout | `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS` | The client waits 330 s by default for a queued compilation, or 6 h for `rch exec --job`. The daemon caps ordinary compilations at `[queue] timeout_secs` (default 300 s). Set the wait-specific variable to give a batch compilation a longer queue wait, up to 24 h. |
 | Visibility | `RCH_VISIBILITY=none\|summary\|verbose` (`RCH_QUIET`, `RCH_VERBOSE`) | Hook output verbosity. |
 | Target dir | `RCH_DISABLE_TARGET_REUSE` | Legacy unique-per-job remote target dir instead of the pooled, reuse-friendly dir. |
@@ -3832,7 +3839,7 @@ is still running, three slots become available again.
 | Question | Where to look | What the answer covers |
 |---|---|---|
 | Is the daemon responding? | `GET /health` | The daemon can answer requests, including during a drain. |
-| Is there room for any new work? | `GET /ready` | HTTP 200 means at least one assignable slot. HTTP 503 includes a reason. On the Unix socket, read the JSON `status` field. |
+| Is there room for any new work? | `GET /ready` | HTTP 200 means at least one assignable slot on a worker with disk for a small build. HTTP 503 includes a reason. On the Unix socket, read the JSON `status` field. |
 | Why is the pool unavailable? | `rch status --workers --json` | `data.daemon.readiness`, the admission record, and individual workers come from one status request. |
 | Can this checkout use transparent offloading? | `rch check --json` | The CLI checks local policy and the Claude Code hook as well as the daemon's capacity and issues. |
 | Can a worker run this particular command? | `rch --json admit -- cargo test --workspace` | A preview applies command requirements such as runtime, tools and project constraints. Only selection reserves slots. |
@@ -3847,6 +3854,12 @@ success rate passes the normal or fallback threshold. An open circuit
 contributes zero. A half-open circuit must have room for a trial request.
 Reading readiness never spends that trial.
 
+A worker's slots also count only if its disk has room for the smallest build
+budget, 2 GiB, on top of the free-space floor and everything that running
+builds have reserved there, including builds from other machines. A worker that
+has not reported its disk yet contributes zero. A larger build can still find
+no room in a pool that is ready.
+
 After sampling workers, the daemon checks admission. A maintenance hold
 (`restart_admission_barrier_active`), committed shutdown (`shutdown_committed`)
 or failure to persist build ownership (`durable_ownership_uncertain`) sets
@@ -3854,7 +3867,10 @@ both `available_workers` and `total_available_slots` to zero. Inspect
 `rch daemon admission status --json` for a hold. For an ownership failure,
 inspect `rch daemon logs` before taking recovery action. If admission is open
 and no slots qualify, `no_workers_available` directs attention to the worker
-rows and `rch queue`.
+rows and `rch queue`. The reason is `disk_reserved` if slots are free, but
+running builds have reserved the disk they would need. That clears when one of
+those builds ends. An `rch` older than the daemon shows it as unknown
+readiness.
 
 For automation, capture the exit code even when `rch check` returns valid JSON.
 
@@ -3870,7 +3886,9 @@ for transparent offloading. A pool consisting entirely of usable degraded
 workers can return HTTP 200 and check exit 1. With `general.force_local` set,
 the same pool can return HTTP 200 and check exit 2. The nested `readiness`
 object describes shared capacity. The outer `status` includes this caller's
-configuration. If every worker is reserved, `rch check` returns 2.
+configuration. A pool that is only full, by slots or by reserved disk, also
+returns 2, although nothing is wrong with the installation. `readiness.reason`
+tells the cases apart. If every worker is reserved, `rch check` returns 2.
 When reservations exist, `data.workers.pinned_only` lists their IDs
 separately from `data.workers.unhealthy`.
 

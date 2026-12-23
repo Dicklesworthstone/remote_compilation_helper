@@ -510,17 +510,7 @@ fn is_run_stamp(component: &str) -> bool {
 /// Clean-overlay ownership is per invocation, but its project evidence must
 /// survive the next invocation. Strip only the suffix the hook generates.
 pub(crate) fn footprint_project(project_id: &str) -> &str {
-    if let Some((project, nonce)) = project_id.rsplit_once("::clean-overlay::")
-        && !project.is_empty()
-        && nonce.len() == 16
-        && nonce
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        project
-    } else {
-        project_id
-    }
+    rch_common::pooled_target_key::overlay_build_project(project_id).unwrap_or(project_id)
 }
 
 /// Version 3 accepted ambiguous total-only receipts. Version 4 learned

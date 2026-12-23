@@ -376,6 +376,18 @@ impl TopologyProtocolFixture {
         (check, create)
     }
 
+    /// The operation production sends: the worker's own create-only command.
+    fn native_create(&self) -> String {
+        format!(
+            "set -- create {} {}\n{}",
+            quote(self.canonical.to_str().unwrap()),
+            quote(self.alias.to_str().unwrap()),
+            rch_common::source_namespace_paths::shell_script(include_str!(
+                "../src/hook/source_namespace_paths.sh"
+            )),
+        )
+    }
+
     fn topology(
         &self,
         token: &str,
@@ -570,34 +582,107 @@ fn parent_child_alias_pool_and_dependency_overlaps_remain_exclusive() {
     assert_eq!(before, f.inventory());
 }
 
+/// Adding the one missing name beside an existing tree moves no file, so it
+/// does not wait for builds below that tree (bd-v3n8d). Those builds stay
+/// exclusive: a claim through the new name resolves to the same directories.
 #[test]
-fn missing_namespace_cannot_bypass_a_physical_owner() {
-    let f = TopologyProtocolFixture::new();
-    let physical = f.root.path().join("physical");
-    std::fs::create_dir(&physical).unwrap();
-    std::os::unix::fs::symlink(&physical, &f.canonical).unwrap();
-    let roots = vec![physical.join("repo")];
-    assert_accepted(&f.run_op("acquire", "a1", &roots, &[], None), b"");
-    let before = f.inventory();
-    let refused = f.topology("cc", None, None);
-    assert_eq!(refused.status.code(), Some(75));
-    // The refusal names the owner, so a claim nobody releases can be found.
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    let owner = stderr
-        .lines()
-        .find(|line| line.starts_with("RCH_SOURCE_OVERLAP_OWNER "))
-        .unwrap_or_else(|| panic!("no owner named: {stderr}"));
-    assert!(owner.contains(" identity=a1 "), "{owner}");
-    assert!(owner.contains(" held_since=2"), "{owner}");
-    assert!(
-        owner.ends_with(&format!(" root={}", roots[0].display())),
-        "{owner}"
-    );
-    assert!(stderr.contains("unfinished overlapping physical source owner"));
-    assert!(!f.alias.exists());
-    assert_eq!(before, f.inventory());
-    assert_accepted(&f.run_op("release", "a1", &roots, &[], None), b"");
-    f.initialize();
+fn missing_link_is_added_beside_repository_owners_and_keeps_them_exclusive() {
+    for canonical_missing in [false, true] {
+        let f = TopologyProtocolFixture::new();
+        let physical = f.root.path().join("physical");
+        std::fs::create_dir(&physical).unwrap();
+        let (present, missing) = if canonical_missing {
+            (&f.alias, &f.canonical)
+        } else {
+            (&f.canonical, &f.alias)
+        };
+        std::os::unix::fs::symlink(&physical, present).unwrap();
+        // One owner works through the existing tree. The other was admitted
+        // through the name that has since disappeared.
+        for (token, root) in [("a1", physical.join("repo")), ("a2", missing.join("old"))] {
+            assert_accepted(&f.run_op("acquire", token, &[root], &[], None), b"");
+        }
+        let before = f.inventory();
+        assert_accepted(
+            &f.topology("cc", Some(&f.native_create()), None),
+            b"RCH_TOPOLOGY_OK\n",
+        );
+        assert_eq!(std::fs::canonicalize(missing).unwrap(), physical);
+        assert_eq!(std::fs::read_dir(&physical).unwrap().count(), 0);
+        assert_eq!(before, f.inventory());
+        for base in [missing, &physical] {
+            for owned in ["repo", "old"] {
+                let busy = f.run_op("try-acquire", "b1", &[base.join(owned)], &[], None);
+                assert_eq!(busy.status.code(), Some(75), "{}/{owned}", base.display());
+            }
+        }
+        assert_eq!(before, f.inventory());
+        assert_accepted(
+            &f.run_op("try-acquire", "b1", &[missing.join("other")], &[], None),
+            b"",
+        );
+    }
+}
+
+/// A claim on the missing name itself or on its parent is a writer that can
+/// create that name. With both names missing the whole tree is created, so a
+/// claim anywhere below it still comes first.
+#[test]
+fn missing_namespace_waits_for_an_owner_of_what_it_creates() {
+    for (canonical_exists, owner) in [
+        (true, "dp"),
+        (true, ""),
+        (false, "projects with spaces/repo"),
+    ] {
+        let f = TopologyProtocolFixture::new();
+        if canonical_exists {
+            std::fs::create_dir(&f.canonical).unwrap();
+        }
+        let roots = vec![if owner.is_empty() {
+            f.root.path().to_path_buf()
+        } else {
+            f.root.path().join(owner)
+        }];
+        assert_accepted(&f.run_op("acquire", "a1", &roots, &[], None), b"");
+        let before = f.inventory();
+        let refused = f.topology("cc", Some(&f.native_create()), None);
+        assert_eq!(refused.status.code(), Some(75), "{owner}");
+        assert!(refused.stdout.is_empty());
+        // What is missing comes first. The owner after it lets an operator
+        // find a claim that nobody releases.
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        let mut lines = stderr.lines();
+        if !canonical_exists {
+            // The roots are listed in sorted order: "dp" before "projects".
+            let missing = format!("RCH_SOURCE_TOPOLOGY_MISSING path={}", f.alias.display());
+            assert_eq!(lines.next(), Some(missing.as_str()), "{stderr}");
+        }
+        let missing = if canonical_exists {
+            &f.alias
+        } else {
+            &f.canonical
+        };
+        assert_eq!(
+            lines.next(),
+            Some(format!("RCH_SOURCE_TOPOLOGY_MISSING path={}", missing.display()).as_str()),
+            "{stderr}"
+        );
+        let named = lines.next().unwrap_or_default();
+        assert!(
+            named.starts_with("RCH_SOURCE_OVERLAP_OWNER identity=a1 held_since=2"),
+            "{stderr}"
+        );
+        assert!(
+            named.ends_with(&format!(" root={}", roots[0].display())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("unfinished overlapping source owner"));
+        assert!(std::fs::symlink_metadata(&f.alias).is_err());
+        assert_eq!(f.canonical.exists(), canonical_exists);
+        assert_eq!(before, f.inventory());
+        assert_accepted(&f.run_op("release", "a1", &roots, &[], None), b"");
+        f.initialize();
+    }
 }
 
 #[test]
