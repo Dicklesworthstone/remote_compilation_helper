@@ -2990,10 +2990,16 @@ impl BuildHistory {
             slots_needed,
             local_wrapper_id,
             None,
+            Duration::ZERO,
         )
         .map(|(state, _)| state)
     }
 
+    /// Queue a selection. `waited` is how long the build had been waiting
+    /// before this request, for example until a restart sent it back
+    /// (bd-qk7wt): the row is that much older. Its contract's timeout counts
+    /// from there too, so the caller adds the same time to it.
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_selection_build(
         &self,
         project_id: String,
@@ -3002,6 +3008,7 @@ impl BuildHistory {
         slots_needed: u32,
         local_wrapper_id: Option<String>,
         contract: QueueSelectionContract,
+        waited: Duration,
     ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
         self.enqueue_build_inner(
             project_id,
@@ -3010,6 +3017,7 @@ impl BuildHistory {
             slots_needed,
             local_wrapper_id,
             Some(contract),
+            waited,
         )
     }
 
@@ -3022,6 +3030,7 @@ impl BuildHistory {
         slots_needed: u32,
         local_wrapper_id: Option<String>,
         selection_contract: Option<QueueSelectionContract>,
+        waited: Duration,
     ) -> Option<(QueuedBuildState, QueuedWaiterClaim)> {
         let _edit = self.journal.edit();
         let active = self.active.write().unwrap_or_else(|e| e.into_inner());
@@ -3058,7 +3067,16 @@ impl BuildHistory {
 
         let id = self.next_queue_id()?;
         let nonce = self.next_waiter_claim.fetch_add(1, Ordering::SeqCst);
-        let queued_at = Utc::now().to_rfc3339();
+        // Only the age is earlier. The row still goes to the end of the list,
+        // because recovery refuses rows that are not in the order of their ids.
+        let (queued_at, queued_at_mono) = {
+            let (wall, mono) = (Utc::now(), Instant::now());
+            chrono::Duration::from_std(waited)
+                .ok()
+                .and_then(|waited| wall.checked_sub_signed(waited))
+                .zip(mono.checked_sub(waited))
+                .unwrap_or((wall, mono))
+        };
         let previous_attempt_id = local_wrapper_id.as_deref().and_then(|wrapper| {
             self.terminal
                 .read()
@@ -3072,8 +3090,8 @@ impl BuildHistory {
             id,
             project_id,
             command,
-            queued_at,
-            queued_at_mono: Instant::now(),
+            queued_at: queued_at.to_rfc3339(),
+            queued_at_mono,
             hook_pid,
             hook_process_identity: process_identity(hook_pid),
             local_wrapper_id,
@@ -9610,6 +9628,7 @@ mod tests {
                     digest: [7; 32],
                     timeout_secs: 45,
                 },
+                Duration::ZERO,
             )
             .unwrap()
     }
@@ -12036,6 +12055,7 @@ mod tests {
                 digest: [7; 32],
                 timeout_secs: 45,
             },
+            Duration::ZERO,
         )
     }
 

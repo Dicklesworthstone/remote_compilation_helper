@@ -5189,6 +5189,8 @@ enum FallbackDaemonFixture {
     UnconfirmedSelection,
     UnconfirmedSelectionWithWorkerEnv(&'static str),
     QueueTimeout,
+    /// A restart ends the first wait after more than a second.
+    QueueTimeoutAfterRestart,
     TransferSkipped {
         completion_exit: Option<i32>,
     },
@@ -5387,7 +5389,15 @@ impl FallbackDaemonServer {
                             | FallbackDaemonFixture::UnconfirmedSelectionWithWorkerEnv(_) => {
                                 json!({})
                             }
-                            FallbackDaemonFixture::QueueTimeout => json!({
+                            FallbackDaemonFixture::QueueTimeoutAfterRestart if asked == 1 => {
+                                std::thread::sleep(Duration::from_millis(1100));
+                                json!({
+                                    "worker": null,
+                                    "reason": {"selection_error": "restart_admission_barrier_active"},
+                                })
+                            }
+                            FallbackDaemonFixture::QueueTimeout
+                            | FallbackDaemonFixture::QueueTimeoutAfterRestart => json!({
                                 "worker": null,
                                 "reason": {"selection_error":"queue_timeout"},
                             }),
@@ -6155,6 +6165,41 @@ fn exec_queue_timeout_reports_no_reservation_and_no_payload() {
     ] {
         assert!(result.get(field).is_none(), "{field}: {result}");
     }
+}
+
+/// bd-qk7wt: a build that a restart sends back asks again as the same build. It
+/// must say how long it has waited, or it queues behind everything that came
+/// after it.
+#[cfg(unix)]
+#[test]
+fn exec_says_how_long_it_has_waited_when_a_restart_sends_it_back() {
+    let run = run_isolated_exec_with_socket(
+        "",
+        true,
+        true,
+        true,
+        &["--", "cargo", "check"],
+        FallbackDaemonFixture::QueueTimeoutAfterRestart,
+    );
+    assert_eq!(run.status.code(), Some(103), "{}", run.stderr);
+    let waited: Vec<_> = run
+        .daemon_requests
+        .iter()
+        .filter(|request| request.starts_with("GET /select-worker"))
+        .map(|request| {
+            assert!(request.contains("&wait=1&"), "{request}");
+            request
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("queue_waited_secs="))
+                .map(|secs| secs.parse::<u64>().unwrap())
+        })
+        .collect();
+    let [first, second] = waited[..] else {
+        panic!("two selections expected: {:?}", run.daemon_requests);
+    };
+    assert_eq!(first, None, "a new build has not waited yet");
+    // The bound only excludes nonsense; a busy machine may take a while.
+    assert!((1..600).contains(&second.unwrap()), "{second:?}");
 }
 
 #[cfg(unix)]
