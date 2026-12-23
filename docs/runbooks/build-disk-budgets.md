@@ -582,8 +582,9 @@ The free-space stop threshold includes the configured floor and an extra buffer:
 at least the smaller of 256 MiB and one-sixteenth of the growth budget, with a
 one-byte minimum, raised when the observed aggregate write rate requires more
 room. The rate component reserves roughly two seconds of the measured decline
-in free space. Reaching this threshold or exceeding the growth budget stops the
-owned build group and preserves its output for diagnosis and recovery.
+in free space, counted at no more than 8 GiB/s. Reaching this threshold or
+exceeding the growth budget stops the owned build group and preserves its output
+for diagnosis and recovery.
 
 Typed failures use **`RCH-E330`** (`BuildDiskBudgetExceeded`):
 

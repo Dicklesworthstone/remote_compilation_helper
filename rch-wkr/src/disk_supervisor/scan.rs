@@ -1193,7 +1193,10 @@ impl Accounting {
                     .saturating_duration_since(*previous_time)
                     .as_secs_f64()
                     .max(0.001);
-                let rate = previous[&device].saturating_sub(free) as f64 / elapsed;
+                // Space that was reserved in one step between two close samples
+                // is not a rate that goes on: no disk here writes that fast.
+                let rate = (previous[&device].saturating_sub(free) as f64 / elapsed)
+                    .min(LATE_SAMPLE_WRITE_RATE as f64);
                 base.max((rate * 2.0) as u64)
             } else {
                 base
@@ -2183,14 +2186,23 @@ mod tests {
             accounting.usage(true, Some(0))["incremental"]["peak_free_drop_bytes"],
             6 * GIB
         );
-        let failure = accounting
+        // 1 GiB in 1 ms is one large reservation, by whichever build. With 24 GiB
+        // above the floor it stops nobody.
+        accounting
             .observe_free(
                 BTreeMap::from([(device, 34 * GIB)]),
                 start + Duration::from_secs(20) + Duration::from_millis(1),
             )
+            .unwrap();
+        // At the fastest rate a disk here has, 15 GiB do not last two seconds.
+        let failure = accounting
+            .observe_free(
+                BTreeMap::from([(device, 25 * GIB)]),
+                start + Duration::from_secs(20) + Duration::from_millis(2),
+            )
             .unwrap_err();
         assert_eq!(failure.reason, "free_floor");
-        assert_eq!(failure.free, 34 * GIB);
+        assert_eq!(failure.free, 25 * GIB);
         let changed = accounting
             .observe_free(
                 BTreeMap::from([(device.wrapping_add(1), 34 * GIB)]),
