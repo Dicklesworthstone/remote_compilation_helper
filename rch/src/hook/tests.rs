@@ -9669,6 +9669,7 @@ fn runtime_recovery_reporting_only_uses_observed_direct_or_cargo_wrapped_sigill(
             result_dirs: Vec::new(),
             disk_roots: Vec::new(),
             disk_peak_output_bytes: None,
+            disk_raised_growth_bytes: None,
             disk_observation: None,
             cargo_stdout: None,
             source_sync: None,
@@ -11002,6 +11003,7 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
             result_dirs: Vec::new(),
             disk_roots: vec!["/build-volume/target".into()],
             disk_peak_output_bytes: None,
+            disk_raised_growth_bytes: None,
             disk_observation: None,
             cargo_stdout: None,
             source_sync: None,
@@ -11050,6 +11052,7 @@ async fn completed_remote_run_release_carries_its_transfer_counts() {
         result_dirs: Vec::new(),
         disk_roots: Vec::new(),
         disk_peak_output_bytes: None,
+        disk_raised_growth_bytes: None,
         disk_observation: None,
         cargo_stdout: None,
         source_sync: None,
@@ -11146,6 +11149,7 @@ fn live_checkout_refusal_reaches_the_release_only_from_the_source_sync() {
         result_dirs: Vec::new(),
         disk_roots: Vec::new(),
         disk_peak_output_bytes: None,
+        disk_raised_growth_bytes: None,
         disk_observation: None,
         cargo_stdout: None,
         source_sync: None,
@@ -11184,6 +11188,7 @@ fn clean_overlay_disk_budget_diagnostic_survives_saturated_ui_and_unconfirmed_co
     let budget = rch_common::BuildDiskBudget {
         max_growth_bytes: 10 * rch_common::BuildDiskBudget::GIB,
         uncapped_growth_bytes: None,
+        growth_limit_bytes: None,
         min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
         warm_policy: None,
     };
@@ -11352,6 +11357,7 @@ fn disk_budget_failures_preserve_owner_peak_and_never_replay_started_work() {
                 started.then_some(failure.growth_bytes),
                 "a retained 80 GiB pool must not replace this job's 21 GiB allocation"
             );
+            assert_eq!(faults.disk_growth_stopped, reason == "growth");
             assert!(faults.disk_observation.is_none());
             assert_eq!(
                 remote_release_faults(&result, &WorkerId::new("other-worker")),
@@ -12532,6 +12538,7 @@ fn changed_pool_requires_one_owner_confirmed_cold_readmission_before_launch() {
         disk_budget: Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 3 * gib,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 * gib,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 105 * gib,

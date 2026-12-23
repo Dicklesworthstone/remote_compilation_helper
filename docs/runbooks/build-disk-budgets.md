@@ -143,6 +143,42 @@ the stop. The fallback ends when a larger measurement supersedes the stop
 or the stop expires. Hitting a growth limit does not trigger an automatic
 retry.
 
+### A build that outgrows its budget
+
+A running build that writes more than its budget is not stopped at once. The
+worker asks its own ledger for a larger budget, half as much again each time,
+while the build goes on. The ledger agrees only if the free space covers the
+new budget, everything that other running builds may still write, and the
+protected floor.
+
+An answer can take up to 30 seconds. Until it comes, only the protected floor
+stops the build. A build that has ended needs no answer: it keeps its result if
+it stayed within the limit.
+
+The daemon sets the limit for this: four times its whole cold estimate.
+`max_build_growth_gib` caps it, so with that setting a build never gets more
+than the operator allows. The build is stopped with `RCH-E330` and reason
+`growth` when it reaches the limit or when the ledger refuses. The message says
+which of the two it was.
+
+The receipt of a build that got more shows `granted_growth_bytes` next to
+`max_growth_bytes`, the budget it started with. The daemon learns from it, so
+the next build of that command starts with more. The daemon, the client and the
+worker must all support this. With an older version of any of them, a build is
+stopped at its first budget as before. Admission previews show only the budget
+a build starts with.
+
+Because a build can get more, it starts on half its cold estimate. Most builds
+write far less than their estimate, and the unused rest kept other builds off
+the worker. These builds still start on the whole estimate:
+
+- a command that a worker stopped for its growth in the last 30 days, until
+  later runs of it have replaced that measurement
+- Bun and Node builds, because installing their packages cannot ask for more
+- builds with an older client or worker
+
+`disk_headroom_gib` is still the least that a build starts with.
+
 ### Retained Cargo pools and incremental admission
 
 [Issue #132](https://github.com/Dicklesworthstone/remote_compilation_helper/issues/132)

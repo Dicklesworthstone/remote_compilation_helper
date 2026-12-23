@@ -7588,6 +7588,7 @@ output_flag = "--output"
             max_growth_bytes: 4 * GIB,
             min_free_bytes: 10 * GIB,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             warm_policy: Some(BuildDiskWarmPolicy {
                 cold_growth_bytes: 30 * GIB,
                 pools,

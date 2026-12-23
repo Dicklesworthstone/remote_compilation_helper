@@ -1570,6 +1570,9 @@ pub(crate) struct RemoteBuildDiskUsage {
     min_free_bytes: u64,
     pub(crate) peak_output_bytes: u64,
     peak_growth_bytes: u64,
+    /// Present only if the worker raised the budget while the build ran.
+    #[serde(default)]
+    granted_growth_bytes: Option<u64>,
     // Command completion remains valid after a descendant permission error,
     // but a partial scan cannot establish a smaller learned disk allowance.
     // Older receipts do not attest complete output coverage.
@@ -1588,6 +1591,11 @@ pub(crate) struct RemoteBuildDiskUsage {
 }
 
 impl RemoteBuildDiskUsage {
+    /// What the build grew by, if the worker had to raise its budget for it.
+    pub(crate) fn raised_growth(&self) -> Option<u64> {
+        self.granted_growth_bytes.map(|_| self.peak_growth_bytes)
+    }
+
     pub(crate) fn supervisor_wait(&self) -> Option<rch_common::process_identity::SupervisorWait> {
         use rch_common::process_identity::SupervisorWait;
         use serde::Deserialize as _;
@@ -7393,6 +7401,10 @@ printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2
         if let Some(slots) = self.cpu_slots {
             plan["cpu_slots"] = serde_json::json!(slots);
         }
+        // Workers that do not know this key stop the build at its budget.
+        if let Some(limit) = budget.growth_limit_bytes {
+            plan["growth_limit_bytes"] = serde_json::json!(limit);
+        }
         let target = escape(Cow::Owned(self.remote_cargo_target_dir()));
         let marker = escape(Cow::Owned(format!("{}_DISK_BUDGET:", self.deadline_marker)));
         let plan = escape(Cow::Owned(plan.to_string()));
@@ -7720,7 +7732,14 @@ exit \"$__rch_disk_status\"; }}"
             } else {
                 usage.peak_output_bytes
             }
-            && usage.peak_growth_bytes <= usage.max_growth_bytes
+            && usage.granted_growth_bytes.is_none_or(|granted| {
+                granted > usage.max_growth_bytes
+                    && budget
+                        .growth_limit_bytes
+                        .is_some_and(|limit| granted <= limit)
+            })
+            && usage.peak_growth_bytes
+                <= usage.granted_growth_bytes.unwrap_or(usage.max_growth_bytes)
             && usage.incremental.is_none_or(|observation| {
                 observation.valid_for_peak(usage.peak_output_bytes)
             })
@@ -14747,6 +14766,7 @@ esac
                 pipeline = pipeline.with_disk_budget(Some(rch_common::BuildDiskBudget {
                     max_growth_bytes: 8 << 20,
                     uncapped_growth_bytes: None,
+                    growth_limit_bytes: None,
                     min_free_bytes,
                     warm_policy: None,
                 }));
@@ -16682,6 +16702,7 @@ Number of files transferred: 42
         .with_disk_budget(Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }))
@@ -17455,6 +17476,7 @@ Number of files transferred: 42
                 rch_common::BuildDiskBudget {
                     max_growth_bytes: 30 * gib,
                     uncapped_growth_bytes: None,
+                    growth_limit_bytes: None,
                     min_free_bytes: 10 * gib,
                     warm_policy: None,
                 }
@@ -17557,6 +17579,32 @@ Number of files transferred: 42
             pipeline.parse_disk_usage_exit_code(&usage_line(&usage)),
             Some(0)
         );
+        // Growth past the budget counts only up to an amount that the worker
+        // granted within the limit this build allowed it (bd-vc7ab).
+        let mut extendable = pipeline.clone();
+        extendable.disk_budget.as_mut().unwrap().growth_limit_bytes = Some(20 << 20);
+        for (peak, granted, by_limit) in [
+            (9, None, false),
+            (9, Some(12), true),
+            (12, Some(12), true),
+            (13, Some(12), false),
+            (20, Some(20), true),
+            (20, Some(21), false),
+            (1, Some(8), false),
+        ] {
+            let mut raised = usage.clone();
+            raised["peak_growth_bytes"] = (peak << 20).into();
+            if let Some(granted) = granted {
+                raised["granted_growth_bytes"] = (granted << 20).into();
+            }
+            let line = usage_line(&raised);
+            assert_eq!(
+                extendable.parse_disk_usage_exit_code(&line),
+                by_limit.then_some(0),
+                "{peak} {granted:?}"
+            );
+            assert_eq!(pipeline.parse_disk_usage_exit_code(&line), None);
+        }
         let wrong_completion = CommandResult {
             exit_code: 137,
             stderr: usage_line(&usage),
@@ -17809,6 +17857,7 @@ Number of files transferred: 42
             .with_disk_budget(Some(BuildDiskBudget {
                 max_growth_bytes: 3 << 30,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 10 << 30,
                 warm_policy: Some(policy),
             }));
@@ -17921,6 +17970,7 @@ Number of files transferred: 42
                 .with_disk_budget(Some(BuildDiskBudget {
                     max_growth_bytes: 8 << 20,
                     uncapped_growth_bytes: None,
+                    growth_limit_bytes: None,
                     min_free_bytes: 1 << 20,
                     warm_policy,
                 }))
@@ -18005,6 +18055,7 @@ Number of files transferred: 42
         let cold = make_pipeline(704, None).with_disk_budget(Some(BuildDiskBudget {
             max_growth_bytes: 64 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }));
@@ -18022,6 +18073,44 @@ Number of files transferred: 42
         };
         cold.ensure_remote_disk_budget(&result).unwrap();
         assert_eq!(result.stdout, "cold-ok");
+    }
+
+    /// bd-vc7ab, with the real worker program: the client sends the limit, the
+    /// worker raises the budget, and the client accepts the build's own result.
+    /// `disk_budget_real_shell_workspace_growth_is_typed_and_artifacts_remain`
+    /// covers the same without a limit.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn disk_budget_real_shell_accepts_a_build_that_outgrew_its_budget() {
+        let _guard = test_guard!();
+        let directory = tempfile::tempdir().unwrap().keep();
+        let registry = PrivateDiskRegistry::new();
+        let mut pipeline = disk_budget_test_pipeline(&directory, Some(7), 40);
+        pipeline.disk_budget.as_mut().unwrap().growth_limit_bytes = Some(256 << 20);
+        let output = run_external_timeout_fixture_within(
+            &directory,
+            &pipeline.build_remote_command(
+                "head -c 16777216 /dev/urandom > large-output; printf built; exit 7",
+                None,
+            ),
+            Some(registry.path()),
+            // One answer of the worker's ledger may take 30 seconds.
+            std::time::Duration::from_secs(60),
+        )
+        .await;
+        let result = CommandResult {
+            exit_code: output.status.code().unwrap(),
+            stdout: String::from_utf8(output.stdout).unwrap(),
+            stderr: String::from_utf8(output.stderr).unwrap(),
+            duration_ms: 0,
+        };
+        pipeline.ensure_remote_disk_budget(&result).unwrap();
+        assert_eq!(result.exit_code, 7, "{result:?}");
+        assert_eq!(result.stdout, "built");
+        assert!(
+            result.stderr.contains("\"granted_growth_bytes\":"),
+            "{result:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -18119,6 +18208,7 @@ Number of files transferred: 42
             rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 1 << 20,
                 warm_policy: None,
             },
@@ -18173,6 +18263,7 @@ Number of files transferred: 42
             .with_disk_budget(Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 1 << 20,
                 warm_policy: None,
             }));
@@ -18224,6 +18315,7 @@ Number of files transferred: 42
                 Some(rch_common::BuildDiskBudget {
                     max_growth_bytes: 1 << 20,
                     uncapped_growth_bytes: None,
+                    growth_limit_bytes: None,
                     min_free_bytes: 1 << 62,
                     warm_policy: None,
                 }),
@@ -19571,6 +19663,7 @@ Number of files transferred: 42
         rch_common::BuildDiskBudget {
             max_growth_bytes: 3 << 30,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 << 30,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 103 << 30,

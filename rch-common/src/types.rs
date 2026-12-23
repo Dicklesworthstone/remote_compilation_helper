@@ -167,6 +167,11 @@ pub struct SelectionRequest {
     /// Older clients must never receive a discounted budget they cannot fence.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub disk_observation_version: u32,
+    /// Whether this client lets the worker raise its disk budget while the
+    /// build runs, up to `BuildDiskBudget::growth_limit_bytes`. An older client
+    /// must get the whole estimate at once: its build would be stopped there.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub disk_growth_version: u32,
     /// Preferred worker IDs (e.g., from project config).
     #[serde(default)]
     pub preferred_workers: Vec<WorkerId>,
@@ -893,6 +898,11 @@ pub struct BuildDiskBudget {
     /// max_growth_bytes is reserved and enforced, even on older workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncapped_growth_bytes: Option<u64>,
+    /// How far the worker may raise `max_growth_bytes` while the build runs,
+    /// if its disk has the room (bd-vc7ab). Absent: never. Workers and clients
+    /// that do not know this field stop the build at `max_growth_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_limit_bytes: Option<u64>,
     pub min_free_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_policy: Option<BuildDiskWarmPolicy>,
@@ -900,6 +910,14 @@ pub struct BuildDiskBudget {
 
 impl BuildDiskBudget {
     pub const GIB: u64 = 1 << 30;
+
+    /// What a client and a worker that support `growth_limit_bytes` declare.
+    pub const GROWTH_VERSION: u32 = 1;
+
+    /// A build that turns out larger than its estimate may use up to this many
+    /// times the estimate. The worker's ledger protects other builds and the
+    /// floor; this only keeps a runaway build from taking all the rest.
+    const GROWTH_LIMIT_FACTOR: u64 = 4;
 
     /// Start of the `detail` in a worker's `monitor_unavailable` refusal when its
     /// disk check, or the wait for the reservation ledger, ran out of time. The
@@ -922,6 +940,36 @@ impl BuildDiskBudget {
                 self.warm_policy = None;
             }
         }
+        self
+    }
+
+    /// Start on half the estimate, for a build that can ask for the rest while
+    /// it runs. Most builds write a tenth of their estimate, and what they hold
+    /// without using keeps others out (bd-xpan4.6). `minimum_gib` is what the
+    /// caller asked for explicitly.
+    #[must_use]
+    pub fn starting_on_half(mut self, minimum_gib: u32) -> Self {
+        let least = Self::growth_budget_gib(0.0).max(minimum_gib);
+        let half = self.max_growth_bytes.div_ceil(2 * Self::GIB);
+        self.max_growth_bytes = half
+            .max(u64::from(least))
+            .saturating_mul(Self::GIB)
+            .min(self.max_growth_bytes);
+        self
+    }
+
+    /// Let the worker raise this budget while the build runs, never past the
+    /// operator's cap for that worker. `estimate_bytes` is the whole estimate,
+    /// which a warm budget or a start on half of it is smaller than.
+    #[must_use]
+    pub fn with_growth_limit(mut self, estimate_bytes: u64, cap_bytes: Option<u64>) -> Self {
+        let limit = self
+            .max_growth_bytes
+            .max(estimate_bytes)
+            .saturating_mul(Self::GROWTH_LIMIT_FACTOR)
+            .min(cap_bytes.unwrap_or(u64::MAX))
+            .min(i64::MAX as u64);
+        self.growth_limit_bytes = (limit > self.max_growth_bytes).then_some(limit);
         self
     }
 
@@ -1063,6 +1111,7 @@ impl BuildDiskBudget {
         Some(Self {
             max_growth_bytes: u64::from(Self::growth_budget_gib(f64::from(footprint))) * Self::GIB,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 * Self::GIB,
             warm_policy: None,
         })
@@ -1387,6 +1436,14 @@ pub struct ReleaseRequest {
     /// after confirmed teardown. Never complete-build or retained-pool proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_peak_growth_bytes: Option<u64>,
+    /// Growth of a build that ended by itself after its worker had raised its
+    /// disk budget. A lower bound for the next budget, like the field above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_raised_growth_bytes: Option<u64>,
+    /// Whether the worker stopped the build because it outgrew its budget.
+    /// `None` from older clients, which do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_growth_stopped: Option<bool>,
     /// Qualified additional allocation evidence, never inferred from an old
     /// total-output or filesystem-delta sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1913,6 +1970,11 @@ pub struct WorkerCapabilities {
     /// Older workers and unavailable snapshots omit this advisory constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cpu_reservation_v1: Option<BuildCpuReservation>,
+    /// Version of the running-build budget increase that this worker supports
+    /// ([`BuildDiskBudget::GROWTH_VERSION`]). Zero: it stops a build at its
+    /// first budget.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub build_disk_growth_version: u32,
     /// Exact staging-root evidence when the dispatcher configures a worker
     /// override. Canonical projects and temporary storage retain their own
     /// measurements; they may live on different filesystems.
@@ -7368,6 +7430,7 @@ retry_max = 2
         let budget = BuildDiskBudget {
             max_growth_bytes: warm,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 * gib,
             warm_policy: Some(policy),
         };
@@ -7390,6 +7453,56 @@ retry_max = 2
             serde_json::from_value::<BuildDiskBudget>(legacy).unwrap(),
             budget
         );
+
+        // A running build may outgrow its budget, but not the operator's cap.
+        // An older daemon sends no limit, and an older client ignores it.
+        for (estimate, cap, limit) in [
+            // A warm budget, or a start on half, may grow to 4 estimates.
+            (100, None, Some(400 * gib)),
+            (100, Some(500), Some(400 * gib)),
+            (100, Some(50), Some(50 * gib)),
+            (100, Some(3), None),
+            // A smaller estimate since then does not lower the limit below
+            // what the build already has.
+            (1, None, Some(12 * gib)),
+        ] {
+            let cap = cap.map(|cap: u64| cap * gib);
+            let extended = budget.with_growth_limit(estimate * gib, cap);
+            assert_eq!(extended.growth_limit_bytes, limit, "{estimate} {cap:?}");
+            assert_eq!(
+                BuildDiskBudget {
+                    growth_limit_bytes: None,
+                    ..extended
+                },
+                budget
+            );
+        }
+        let huge = BuildDiskBudget {
+            max_growth_bytes: u64::MAX,
+            ..budget
+        };
+        assert_eq!(huge.with_growth_limit(0, None).growth_limit_bytes, None);
+
+        // Half of the estimate in whole GiB, never below the smallest budget
+        // or what the caller asked for, and never above the estimate.
+        for (estimate, minimum, start) in [
+            (20, 0, 10),
+            (15, 0, 8),
+            (15, 12, 12),
+            (3, 0, 2),
+            (2, 0, 2),
+            (1, 0, 1),
+            (15, 15, 15),
+            (15, 40, 15),
+        ] {
+            let halved = BuildDiskBudget {
+                max_growth_bytes: estimate * gib,
+                ..budget
+            }
+            .starting_on_half(minimum);
+            assert_eq!(halved.max_growth_bytes, start * gib, "{estimate} {minimum}");
+        }
+
         assert!(!policy.valid_for_budget(0));
         assert!(!policy.valid_for_budget(policy.cold_growth_bytes));
         assert!(!policy.valid_for_budget(u64::MAX));

@@ -1526,6 +1526,7 @@ mod tests {
             estimated_cores: 1,
             disk_headroom_gib: 0,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             preferred_workers: vec![],
             toolchain: None,
             required_runtime: RequiredRuntime::Rust,

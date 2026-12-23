@@ -842,6 +842,13 @@ async fn query_daemon_with_mode_excluding(
             rch_common::BuildDiskObservation::VERSION
         ));
     }
+    // Every mode of this path sends the budget's growth limit to the worker.
+    if local_wrapper_id.is_some() || dry_run {
+        query.push_str(&format!(
+            "&disk_growth_version={}",
+            rch_common::BuildDiskBudget::GROWTH_VERSION
+        ));
+    }
     if disk_headroom_gib > 0 {
         query.push_str(&format!("&disk_headroom_gib={disk_headroom_gib}"));
     }
@@ -1149,6 +1156,12 @@ pub(crate) struct ReleaseFaults<'a> {
     /// Additional allocation lower bound from a settled, started disk failure.
     /// This never supplies a complete build or retained-pool observation.
     pub(crate) disk_peak_growth_bytes: Option<u64>,
+    /// Growth of a build that ended by itself after its worker raised its
+    /// budget. Older daemons ignore it, and offered no such raise.
+    pub(crate) disk_raised_growth_bytes: Option<u64>,
+    /// Whether outgrowing its budget is why the worker stopped the build,
+    /// and not the protected floor or lost monitoring.
+    pub(crate) disk_growth_stopped: bool,
     pub(crate) disk_observation: Option<rch_common::BuildDiskObservation>,
 }
 
@@ -1238,7 +1251,13 @@ pub(crate) async fn release_worker_with_fault(
         request.push_str(&format!("&disk_peak_output_bytes={peak}"));
     }
     if let Some(growth) = disk_peak_growth_bytes {
-        request.push_str(&format!("&disk_peak_growth_bytes={growth}"));
+        request.push_str(&format!(
+            "&disk_peak_growth_bytes={growth}&disk_growth_stopped={}",
+            u8::from(faults.disk_growth_stopped)
+        ));
+    }
+    if let Some(growth) = faults.disk_raised_growth_bytes {
+        request.push_str(&format!("&disk_raised_growth_bytes={growth}"));
     }
     if let Some(observation) = faults.disk_observation {
         anyhow::ensure!(
@@ -2050,6 +2069,14 @@ mod bounded_ipc_tests {
             .unwrap();
         };
         let (requests, ()) = tokio::join!(server, client);
+        // A build that takes no warm budget can still have its budget raised.
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                request.contains("&disk_growth_version=1"),
+                index > 0,
+                "{request}"
+            );
+        }
         assert!(!requests[0].contains("disk_observation_version="));
         assert!(requests[1].contains("&disk_observation_version=1"));
         assert!(requests[2].contains("&disk_observation_version=1"));
@@ -2602,6 +2629,8 @@ mod bounded_ipc_tests {
                     source_topology_mismatch: None,
                     disk_peak_output_bytes: Some(21 * rch_common::BuildDiskBudget::GIB),
                     disk_peak_growth_bytes: None,
+                    disk_raised_growth_bytes: worker_fault.then_some(7),
+                    disk_growth_stopped: false,
                     disk_observation: None,
                 },
             );
@@ -2621,6 +2650,11 @@ mod bounded_ipc_tests {
             );
             assert_eq!(
                 request.contains("&worker_fault=1"),
+                worker_fault,
+                "{request}"
+            );
+            assert_eq!(
+                request.contains("&disk_raised_growth_bytes=7"),
                 worker_fault,
                 "{request}"
             );
@@ -2682,6 +2716,7 @@ mod bounded_ipc_tests {
                     worker_fault: true,
                     disk_peak_output_bytes: Some(82 * gib),
                     disk_peak_growth_bytes: growth,
+                    disk_growth_stopped: growth == Some(2 * gib),
                     ..Default::default()
                 },
             );
@@ -2693,9 +2728,13 @@ mod bounded_ipc_tests {
             result.unwrap();
             assert!(request.contains(&format!("&disk_peak_output_bytes={}", 82 * gib)));
             if let Some(growth) = growth.filter(|_| build_id.is_some()) {
-                assert!(request.contains(&format!("&disk_peak_growth_bytes={growth}")));
+                assert!(request.contains(&format!(
+                    "&disk_peak_growth_bytes={growth}&disk_growth_stopped={}",
+                    u8::from(growth == 2 * gib)
+                )));
             } else {
                 assert!(!request.contains("disk_peak_growth_bytes="), "{request}");
+                assert!(!request.contains("disk_growth_stopped="), "{request}");
             }
             assert!(!request.contains("disk_observation="), "{request}");
         }

@@ -405,6 +405,7 @@ fn capture_cpu_budget_diagnostic(
 struct DiskUsageCapture {
     supervisor_wait: Option<rch_common::process_identity::SupervisorWait>,
     peak_output_bytes: Option<u64>,
+    raised_growth: Option<u64>,
     observation: Option<rch_common::BuildDiskObservation>,
     exit_code: Option<i32>,
     output_complete: Option<bool>,
@@ -426,16 +427,19 @@ impl DiskUsageCapture {
         }
         let peak = usage.peak_output_bytes;
         let status = usage.exit_code;
+        let raised_growth = usage.raised_growth();
         let observation = usage.incremental;
         let output_complete = Some(usage.output_complete);
         if (self.exit_code.is_some() && self.exit_code != status)
             || (self.peak_output_bytes.is_some()
                 && (self.peak_output_bytes != Some(peak)
+                    || self.raised_growth != raised_growth
                     || self.observation != observation
                     || self.output_complete != output_complete))
         {
             self.conflict = true;
         }
+        self.raised_growth = raised_growth;
         self.observation = observation;
         self.exit_code = status;
         self.output_complete = output_complete;
@@ -465,6 +469,14 @@ impl DiskUsageCapture {
         } else {
             (None, None)
         }
+    }
+
+    /// Without an observation nothing else tells the daemon that this build
+    /// outgrew its budget, and the next one would get the same budget.
+    fn raised_growth(&self) -> Option<u64> {
+        let (peak, observation) = self.learning_measurements();
+        self.raised_growth
+            .filter(|_| peak.is_some() && observation.is_none())
     }
 }
 
@@ -1499,6 +1511,7 @@ fn admitted_execution_disk_budget(
             Some(BuildDiskBudget {
                 max_growth_bytes: u64::from(admitted_headroom_gib) * BuildDiskBudget::GIB,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 0,
                 warm_policy: None,
             })
@@ -3587,6 +3600,7 @@ async fn execute_remote_compilation_inner(
             result_dirs: Vec::new(),
             disk_roots: mutable_source_authority_roots,
             disk_peak_output_bytes: None,
+            disk_raised_growth_bytes: None,
             disk_observation: None,
             cargo_stdout: None,
             source_sync: Some(report),
@@ -5704,6 +5718,7 @@ async fn execute_remote_compilation_inner(
         result_dirs: exec_dir_stats,
         disk_roots,
         disk_peak_output_bytes,
+        disk_raised_growth_bytes: disk_usage.borrow().raised_growth(),
         disk_observation,
         cargo_stdout,
         source_sync: None,
@@ -6186,6 +6201,7 @@ mod tests {
         .with_disk_budget(Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }));
@@ -6349,6 +6365,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// bd-vc7ab: a build whose budget was raised must not get the same small
+    /// budget next time only because its receipt has no complete observation.
+    #[test]
+    fn a_raised_build_reports_its_growth_when_nothing_else_teaches_it() {
+        use super::*;
+
+        let (mut pipeline, mut usage) = disk_usage_capture_fixture();
+        pipeline = pipeline.with_disk_budget(Some(rch_common::BuildDiskBudget {
+            max_growth_bytes: 8 << 20,
+            uncapped_growth_bytes: None,
+            growth_limit_bytes: Some(32 << 20),
+            min_free_bytes: 1 << 20,
+            warm_policy: None,
+        }));
+        let observation = usage["incremental"].clone();
+        usage["peak_growth_bytes"] = (9 << 20).into();
+        usage["granted_growth_bytes"] = (12 << 20).into();
+        for (incremental, complete, reported) in [
+            (serde_json::Value::Null, true, Some(9 << 20)),
+            (observation, true, None),
+            (serde_json::Value::Null, false, None),
+        ] {
+            usage["incremental"] = incremental;
+            usage["output_complete"] = complete.into();
+            let mut captured = DiskUsageCapture::default();
+            let line = disk_usage_capture_line(&pipeline, &usage);
+            assert!(captured.capture(&pipeline, &line));
+            assert!(captured.capture(&pipeline, &line));
+            assert_eq!(captured.raised_growth(), reported, "{usage}");
+        }
+        usage["output_complete"] = true.into();
+        let mut captured = DiskUsageCapture::default();
+        assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+        usage["peak_growth_bytes"] = (10 << 20).into();
+        assert!(captured.capture(&pipeline, &disk_usage_capture_line(&pipeline, &usage)));
+        assert!(captured.conflict);
+        assert_eq!(captured.raised_growth(), None);
     }
 
     #[test]
@@ -7156,6 +7211,7 @@ mod tests {
             Some(BuildDiskBudget {
                 max_growth_bytes: 80 * gib,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 30 * gib,
                 warm_policy: None,
             }),
@@ -7203,6 +7259,7 @@ mod tests {
         let warm = BuildDiskBudget {
             max_growth_bytes: 3 * gib,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 * gib,
             warm_policy: Some(BuildDiskWarmPolicy {
                 cold_growth_bytes: 103 * gib,

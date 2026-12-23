@@ -109,7 +109,7 @@ mod unix {
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -139,6 +139,9 @@ mod unix {
     #[derive(Clone)]
     struct Invocation {
         budget: u64,
+        /// How far the ledger may raise the budget while the build runs.
+        /// Clients that do not send it reject receipts beyond the budget.
+        growth_limit: Option<u64>,
         floor: u64,
         cpu_slots: Option<u32>,
         marker: String,
@@ -331,8 +334,19 @@ mod unix {
                         .ok_or_else(|| Failure::unavailable("invalid CPU slot request"))
                 })
                 .transpose()?;
+            let budget = unsigned(budget, true)?;
+            let growth_limit = plan
+                .get("growth_limit_bytes")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|limit| *limit > budget && *limit <= i64::MAX as u64)
+                        .ok_or_else(|| Failure::unavailable("invalid disk growth limit"))
+                })
+                .transpose()?;
             Ok(Self {
-                budget: unsigned(budget, true)?,
+                budget,
+                growth_limit,
                 floor: unsigned(floor, false)?,
                 cpu_slots,
                 marker: marker.to_owned(),
@@ -894,6 +908,98 @@ mod unix {
         }
     }
 
+    fn past_limit(mut overrun: Failure, limit: u64) -> Failure {
+        overrun
+            .detail
+            .push_str(&format!("; its limit is {limit} bytes"));
+        overrun
+    }
+
+    /// A request for a larger budget, made while the build keeps running.
+    struct Extension {
+        budget: u64,
+        /// What stops the build if the ledger refuses.
+        overrun: Failure,
+        answer: Pending<()>,
+        withdrawn: Arc<AtomicBool>,
+    }
+
+    impl Extension {
+        /// Ask for more room, or return why the build has to stop.
+        fn request(
+            limit: Option<u64>,
+            accounting: &scan::Accounting,
+            overrun: Failure,
+            reservation: &ledger::Reservation,
+            written: Option<&ledger::Written>,
+            scanner: &Arc<scan::Scanner>,
+            allowance: Duration,
+        ) -> Result<Self> {
+            let Some(limit) = limit else {
+                return Err(overrun);
+            };
+            let Some(budget) = accounting.larger_budget(limit) else {
+                return Err(past_limit(overrun, limit));
+            };
+            let reservation = ledger::Reservation {
+                budget,
+                ..reservation.clone()
+            };
+            let counted = (written.zip(accounting.counted()))
+                .and_then(|(written, (bytes, free))| written.counted(*bytes, free));
+            let scanner = Arc::clone(scanner);
+            let withdrawn = Arc::new(AtomicBool::new(false));
+            let stop = Arc::clone(&withdrawn);
+            // No heartbeat from here. It would tell the guardian that the
+            // supervisor is well while that is stuck and the floor is reached.
+            let answer = Pending::spawn(allowance, "disk ledger answer deadline", move || {
+                ledger::Registry::open(allowance)?.extend(
+                    &reservation,
+                    counted.as_ref(),
+                    || scanner.sample(),
+                    || {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(Failure::unavailable("the build has ended"));
+                        }
+                        Ok(())
+                    },
+                )
+            })?;
+            Ok(Self {
+                budget,
+                overrun,
+                answer,
+                withdrawn,
+            })
+        }
+
+        /// The granted budget, or nothing while the ledger has not answered.
+        fn ready(&self) -> Result<Option<u64>> {
+            match self.answer.ready() {
+                Ok(answer) => Ok(answer.map(|()| self.budget)),
+                Err(refusal) => {
+                    let mut overrun = self.overrun.clone();
+                    overrun
+                        .detail
+                        .push_str(&format!("; no larger budget: {refusal}"));
+                    Err(overrun)
+                }
+            }
+        }
+
+        /// The build has ended and needs no answer. Only let the ledger finish a
+        /// write that has begun: this process is about to exit.
+        fn withdraw(self, heartbeat: &Heartbeat, signals: &SignalState) -> Result<()> {
+            self.withdrawn.store(true, Ordering::Relaxed);
+            while matches!(self.answer.ready(), Ok(None)) {
+                heartbeat.progress(b'H')?;
+                signals.check()?;
+                thread::sleep(TASK_POLL);
+            }
+            Ok(())
+        }
+    }
+
     struct Owner {
         boot: String,
         start: String,
@@ -1261,6 +1367,7 @@ mod unix {
             };
             let admitted_scanner = Arc::clone(&scanner);
             let admission_heartbeat = heartbeat.clone();
+            let admitted = reservation.clone();
             let (admission, written) = Pending::spawn(
                 timing.admission,
                 rch_common::BuildDiskBudget::PROBE_DEADLINE,
@@ -1317,6 +1424,20 @@ mod unix {
                     },
                 )
             };
+            // The build cannot be replayed, so a slow disk gets the same time
+            // here as for a late free-space sample.
+            let extend = |accounting: &scan::Accounting, overrun: Failure| {
+                Extension::request(
+                    invocation.growth_limit,
+                    accounting,
+                    overrun,
+                    &admitted,
+                    written.as_ref().map(|(written, _)| written),
+                    &scanner,
+                    timing.late_free,
+                )
+            };
+            let mut extension: Option<Extension> = None;
             let mut free = sample(accounting)?;
             let mut output = Some(scan(&mut *accounting)?);
             let mut last_walk = (Instant::now(), Duration::ZERO);
@@ -1345,7 +1466,12 @@ mod unix {
                     // Each newer free-space sample decides this again.
                     pending.allow(timing.scan_allowance(accounting));
                     if let Some((observation, took)) = pending.ready()? {
-                        accounting.observe_output(observation)?;
+                        match accounting.observe_output(observation) {
+                            Err(overrun) if overrun.reason == "growth" => {
+                                extension = Some(extend(accounting, overrun)?);
+                            }
+                            result => result?,
+                        }
                         if let Some((written, publisher)) = &written
                             && let Some((bytes, free)) = accounting.written()
                             && let Some(counted) = written.counted(*bytes, free)
@@ -1358,9 +1484,16 @@ mod unix {
                         last_walk = (Instant::now(), took);
                     }
                 }
+                if let Some(pending) = &extension
+                    && let Some(budget) = pending.ready()?
+                {
+                    accounting.raise_budget(budget);
+                    extension = None;
+                }
                 // Each newer free-space sample decides this again, too: a
                 // build that may be over its budget is walked at once.
                 if output.is_none()
+                    && extension.is_none()
                     && last_walk.0.elapsed() >= walk_pause(last_walk.1, accounting.walk_cover())
                 {
                     output = Some(scan(&mut *accounting)?);
@@ -1375,12 +1508,31 @@ mod unix {
             )?;
             let (samples, at) = free.wait(heartbeat, signals)?;
             accounting.observe_free(samples, at)?;
+            if let Some(extension) = extension {
+                extension.withdraw(heartbeat, signals)?;
+            }
+            // Every writer has stopped, so there is nothing left to ask the
+            // ledger for, and a refusal would only discard a finished build.
+            let settle = |accounting: &mut scan::Accounting, observation| {
+                let Err(overrun) = accounting.observe_output(observation) else {
+                    return Ok(());
+                };
+                match invocation.growth_limit {
+                    Some(limit) if overrun.reason == "growth" => {
+                        if accounting.settle_finished(limit) {
+                            return Ok(());
+                        }
+                        Err(past_limit(overrun, limit))
+                    }
+                    _ => Err(overrun),
+                }
+            };
             if let Some(mut output) = output {
                 output.allow(timing.scan_allowance(accounting));
-                accounting.observe_output(output.wait(heartbeat, signals)?.0)?;
+                settle(accounting, output.wait(heartbeat, signals)?.0)?;
             }
             let (last_walk, _) = scan(&mut *accounting)?.wait(heartbeat, signals)?;
-            accounting.observe_output(last_walk)?;
+            settle(accounting, last_walk)?;
             // Only a new probe AFTER stopped writers and the final scan can
             // attest the terminal filesystem floor.
             let (samples, at) = sample(accounting)?.wait(heartbeat, signals)?;
@@ -1457,6 +1609,40 @@ mod unix {
 
         fn plan() -> Value {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
+        }
+
+        /// bd-vc7ab: without an answer in time the build is stopped for its
+        /// growth, and the message says what was missing.
+        #[test]
+        fn a_request_for_a_larger_budget_ends_at_its_deadline() {
+            let (hold, held) = mpsc::channel::<()>();
+            let extension = Extension {
+                budget: 12,
+                overrun: Failure::new("growth", 0, 9, "outgrew"),
+                answer: Pending::spawn(
+                    Duration::from_millis(50),
+                    "disk ledger answer deadline",
+                    move || {
+                        let _ = held.recv();
+                        Ok(())
+                    },
+                )
+                .unwrap(),
+                withdrawn: Arc::new(AtomicBool::new(false)),
+            };
+            let refused = loop {
+                match extension.ready() {
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
+                    Ok(Some(budget)) => panic!("nobody granted {budget}"),
+                    Err(refused) => break refused,
+                }
+            };
+            assert_eq!((refused.reason, refused.growth), ("growth", 9));
+            assert_eq!(
+                refused.detail,
+                "outgrew; no larger budget: monitor_unavailable: disk ledger answer deadline"
+            );
+            drop(hold);
         }
 
         /// bd-o9wqe: a slow walk rests longer, but never past the time that the
@@ -1613,6 +1799,12 @@ mod unix {
                 ("cpu_slots", json!("1")),
                 ("cpu_slots", json!(true)),
                 ("cpu_slots", json!(u64::from(u32::MAX) + 1)),
+                ("growth_limit_bytes", Value::Null),
+                ("growth_limit_bytes", json!(1.5)),
+                ("growth_limit_bytes", json!("2097152")),
+                // Not above the budget of 1 MiB.
+                ("growth_limit_bytes", json!(1_048_576)),
+                ("growth_limit_bytes", json!(i64::MAX as u64 + 1)),
             ] {
                 let mut candidate = base.clone();
                 candidate[field] = value;

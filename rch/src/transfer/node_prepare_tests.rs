@@ -52,6 +52,7 @@ fn qualified_preparation_keeps_disk_guard_inside_the_source_activity_group() {
     pipeline.disk_budget = Some(rch_common::BuildDiskBudget {
         max_growth_bytes: 1 << 30,
         uncapped_growth_bytes: None,
+        growth_limit_bytes: None,
         min_free_bytes: 0,
         warm_policy: None,
     });
@@ -64,6 +65,79 @@ fn qualified_preparation_keeps_disk_guard_inside_the_source_activity_group() {
     assert!(!command.contains(" standalone sh -lc "));
     assert!(pipeline.prepared_execution_deadline.is_some());
     assert!(!pipeline.source_activity_owns_execution);
+}
+
+/// bd-vc7ab: installing packages cannot ask for a larger budget, and what it
+/// wrote is no longer available to the build that follows.
+#[test]
+fn preparation_growth_comes_out_of_the_budget_and_its_limit() {
+    use rch_common::prepared_dependencies::*;
+    let _guard = rch_common::test_guard!();
+    let mut pipeline = pipeline(CompilationKind::BunTest, true, WorkerPlatform::Posix);
+    pipeline.source_authority_prefix = Some("env".to_owned());
+    pipeline.disk_budget = Some(rch_common::BuildDiskBudget {
+        max_growth_bytes: 8 << 30,
+        uncapped_growth_bytes: None,
+        growth_limit_bytes: Some(32 << 30),
+        min_free_bytes: 0,
+        warm_policy: None,
+    });
+    let (phase, _) = pipeline.dependency_preparation_phase().unwrap();
+    let preparation = phase.disk_budget.unwrap();
+    assert_eq!(preparation.max_growth_bytes, 8 << 30);
+    assert_eq!(preparation.growth_limit_bytes, None);
+
+    let request = PreparedDependencyRequest {
+        schema_version: PREPARED_DEPENDENCY_VERSION,
+        attempt_id: "rchw-preparation-growth".into(),
+        source_owner: "ab12-34cd".into(),
+        build_id: "77".into(),
+        command_sha256: "a".repeat(64),
+        source_content_root: "b".repeat(64),
+        source_root: pipeline.remote_path(),
+        project_relative: String::new(),
+        preparation_relative: None,
+        files: vec![PreparedDependencyFile {
+            path: "package.json".into(),
+            kind: PreparedDependencyFileKind::Regular,
+            sha256: "c".repeat(64),
+            byte_count: 2,
+            executable: false,
+            symlink_target: None,
+        }],
+        directories: Vec::new(),
+    };
+    let inventory = PreparedDependencyInventory::default();
+    let state = PreparedDependencyState {
+        version: PREPARED_DEPENDENCY_VERSION,
+        project: request.source_root.clone(),
+        root_device: 1,
+        root_inode: 2,
+        input_fingerprint: "d".repeat(64),
+        package_manager: "bun".into(),
+        frozen: true,
+        inventory_digest: inventory.digest().unwrap(),
+        inventory,
+    };
+    let attestation = PreparedDependencyAttestation {
+        version: PREPARED_DEPENDENCY_VERSION,
+        request_digest: request.digest().unwrap(),
+        state_digest: state.digest().unwrap(),
+        state,
+        disposition: PreparedDependencyDisposition::Fresh,
+    };
+    assert!(
+        pipeline
+            .clone()
+            .accept_prepared_dependencies(&request, &attestation, 8 << 30)
+            .is_err()
+    );
+    pipeline
+        .accept_prepared_dependencies(&request, &attestation, 3 << 30)
+        .unwrap();
+    let build = pipeline.disk_budget.unwrap();
+    assert_eq!(build.max_growth_bytes, 5 << 30);
+    assert_eq!(build.growth_limit_bytes, Some(29 << 30));
 }
 
 #[test]

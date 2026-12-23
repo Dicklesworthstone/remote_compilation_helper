@@ -1443,6 +1443,16 @@ impl FootprintBook {
             .is_some_and(|samples| high_water_stop(samples, now_unix).is_some())
     }
 
+    /// Whether a worker stopped any of this key's retained runs at its
+    /// reservation, even one that a larger run has since outgrown.
+    pub fn has_budget_stop(&self, key: &str, now_unix: i64) -> bool {
+        self.entries.get(key).is_some_and(|samples| {
+            samples
+                .iter()
+                .any(|sample| sample.budget_stopped && sample.valid_at(now_unix))
+        })
+    }
+
     pub fn admission_estimate_gib(&self, key: &str, now_unix: i64, cold_gib: f64) -> Option<f64> {
         let high_water = self.estimate_gib(key, now_unix)?;
         Some(if self.has_complete_observation(key, now_unix) {
@@ -2298,6 +2308,14 @@ mod tests {
         loaded.record(&key, 48.0, now, false);
         assert!(!loaded.high_water_budget_stopped(&key, now));
         assert!(!loaded.high_water_budget_stopped("absent", now));
+        // It is still a stop, until it expires or later runs push it out.
+        assert!(loaded.has_budget_stop(&key, now));
+        assert!(!loaded.has_budget_stop(&key, now + FOOTPRINT_MAX_AGE_SECS));
+        assert!(!loaded.has_budget_stop("absent", now));
+        for later in 1..=FOOTPRINT_SAMPLES as i64 {
+            loaded.record(&key, 4.0, now + later, false);
+        }
+        assert!(!loaded.has_budget_stop(&key, now + FOOTPRINT_SAMPLES as i64));
         // An expired stop no longer speaks for the command.
         let mut expired = FootprintBook::default();
         assert!(expired.record_budget_stop("old", 30.0, now - FOOTPRINT_MAX_AGE_SECS - 1));

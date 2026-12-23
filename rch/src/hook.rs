@@ -809,6 +809,8 @@ fn remote_release_faults<'a>(
             source_topology_mismatch: None,
             disk_peak_output_bytes: result.disk_peak_output_bytes,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: result.disk_raised_growth_bytes,
+            disk_growth_stopped: false,
             disk_observation: result.disk_observation,
         },
         Err(error) if !requires_recovery_before_release(error) => {
@@ -849,6 +851,7 @@ fn remote_release_faults<'a>(
                         .peak_output_bytes
                         .filter(|_| failure.started)
                         .map(|_| failure.growth_bytes),
+                    disk_growth_stopped: failure.reason == "growth",
                     ..Default::default()
                 };
             }
@@ -865,6 +868,8 @@ fn remote_release_faults<'a>(
                     source_topology_mismatch: None,
                     disk_peak_output_bytes: None,
                     disk_peak_growth_bytes: None,
+                    disk_raised_growth_bytes: None,
+                    disk_growth_stopped: false,
                     disk_observation: None,
                 },
                 None => daemon_ipc::ReleaseFaults {

@@ -964,6 +964,163 @@ fn excess_growth_stops_the_writer_and_retains_artifacts() {
     );
 }
 
+/// A build with a 1 MiB budget that its ledger may raise up to `limit`.
+#[cfg(debug_assertions)]
+fn extendable(fixture: &Fixture, limit: u64, body: &str) -> (PathBuf, OwnedGroup) {
+    let (path, mut plan, mut command) = fixture.invocation(MIB, 0);
+    plan["growth_limit_bytes"] = json!(limit);
+    command
+        .arg(plan.to_string())
+        .args(["tracked", "/bin/sh", "-c", body]);
+    (path, OwnedGroup::spawn(command, None))
+}
+
+/// The budget of every entry in this fixture's ledger, in admission order.
+#[cfg(debug_assertions)]
+fn budgets(fixture: &Fixture) -> Vec<u64> {
+    let ledger: Value =
+        serde_json::from_slice(&fs::read(fixture.registry.join("ledger.json")).unwrap()).unwrap();
+    (ledger["entries"].as_array().unwrap().iter())
+        .map(|entry| entry["budget"].as_u64().unwrap())
+        .collect()
+}
+
+/// bd-vc7ab: the disk has room, so the build goes on under a larger budget
+/// that the ledger holds for it, and returns its own exit code.
+#[cfg(debug_assertions)]
+#[test]
+fn a_build_that_outgrows_its_budget_gets_more_from_the_ledger_and_finishes() {
+    let fixture = Fixture::new();
+    let (path, build) = extendable(
+        &fixture,
+        1 << 30,
+        "head -c 4194304 /dev/urandom >output; echo ready >ready; \
+         while [ ! -f done ]; do sleep 0.1; done; exit 7",
+    );
+    build.ready(&fixture.target.join("ready"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let granted = loop {
+        assert!(!build.exited(), "the build was stopped");
+        let [budget] = budgets(&fixture)[..] else {
+            panic!("one build is running");
+        };
+        // A walk of half the output asks for less first.
+        if budget > 4 * MIB {
+            break budget;
+        }
+        assert!(Instant::now() < deadline, "the budget stayed at {budget}");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(granted < 8 * MIB, "{granted}");
+    fs::write(fixture.target.join("done"), b"done").unwrap();
+    let output = build.finish();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    let usage = receipt(&path, USAGE);
+    assert_eq!(usage["complete"], true);
+    assert_eq!(usage["exit_code"], 7);
+    assert_eq!(usage["max_growth_bytes"], MIB);
+    let peak = usage["peak_growth_bytes"].as_u64().unwrap();
+    assert!(peak >= 4 * MIB, "{usage}");
+    // The build may end before its supervisor has read the ledger's answer.
+    // The receipt then names what the finished build took, not what it got.
+    let reported = usage["granted_growth_bytes"].as_u64().unwrap();
+    assert!(reported == granted || reported == peak, "{usage} {granted}");
+
+    // A build can end before any walk has seen it outgrow its budget. Its
+    // result counts all the same.
+    let (path, build) = extendable(
+        &fixture,
+        1 << 30,
+        "head -c 4194304 /dev/urandom >second-output",
+    );
+    let output = build.finish();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        receipt(&path, USAGE)["granted_growth_bytes"]
+            .as_u64()
+            .unwrap()
+            >= 4 * MIB
+    );
+}
+
+/// The build asks, the ledger cannot answer, and the build ends meanwhile. It
+/// writes nothing more, so its result counts without an answer.
+#[cfg(debug_assertions)]
+#[test]
+fn a_build_that_ends_while_the_ledger_is_locked_keeps_its_result() {
+    let fixture = Fixture::new();
+    let (path, build) = extendable(
+        &fixture,
+        1 << 30,
+        "echo ready >ready; while [ ! -f go ]; do sleep 0.1; done; \
+         head -c 4194304 /dev/urandom >output; \
+         while [ ! -f done ]; do sleep 0.1; done; exit 7",
+    );
+    build.ready(&fixture.target.join("ready"));
+    let lock = fs::File::open(fixture.registry.join("lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(fixture.target.join("go"), b"go").unwrap();
+    // The next output walk is about two seconds away.
+    thread::sleep(Duration::from_secs(4));
+    assert!(!build.exited(), "the build was stopped");
+    fs::write(fixture.target.join("done"), b"done").unwrap();
+    let ended = Instant::now();
+    let output = build.finish();
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(ended.elapsed() < Duration::from_secs(20));
+    let usage = receipt(&path, USAGE);
+    assert_eq!(usage["max_growth_bytes"], MIB);
+    assert_eq!(usage["granted_growth_bytes"], usage["peak_growth_bytes"]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_larger_budget_is_refused_at_the_limit_and_when_another_build_holds_the_space() {
+    let fixture = Fixture::new();
+    let body = "echo ready >ready; while [ ! -f go ]; do sleep 0.1; done; \
+                head -c 4194304 /dev/urandom >output; sleep 60";
+    let go = fixture.target.join("go");
+    fs::write(&go, b"go").unwrap();
+    let (path, build) = extendable(&fixture, 2 * MIB, body);
+    let output = build.finish();
+    assert!(!output.status.success(), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["reason"], "growth");
+    assert_eq!(failure["started"], true);
+    assert_eq!(failure["max_growth_bytes"], MIB);
+    let detail = failure["detail"].as_str().unwrap();
+    assert!(detail.ends_with("its limit is 2097152 bytes"), "{detail}");
+
+    let fixture = Fixture::new();
+    // Both write to the same folder, so this one needs room for the output too.
+    let (_, other) = fixture.shell(
+        64 * MIB,
+        0,
+        "echo ready >other; while [ ! -f done ]; do sleep 0.1; done",
+    );
+    other.ready(&fixture.target.join("other"));
+    let (path, build) = extendable(&fixture, 1 << 30, body);
+    build.ready(&fixture.target.join("ready"));
+    // The other build now holds more than any disk has. Its own supervisor
+    // does not read its entry again.
+    let ledger = fixture.registry.join("ledger.json");
+    let mut held: Value = serde_json::from_slice(&fs::read(&ledger).unwrap()).unwrap();
+    held["entries"][0]["budget"] = json!(1_u64 << 60);
+    fs::write(&ledger, held.to_string()).unwrap();
+    fs::write(fixture.target.join("go"), b"go").unwrap();
+    let output = build.finish();
+    assert!(!output.status.success(), "{output:?}");
+    let failure = receipt(&path, MARKER);
+    assert_eq!(failure["reason"], "growth");
+    let detail = failure["detail"].as_str().unwrap();
+    assert!(detail.contains("no larger budget: admission: "), "{detail}");
+    assert_eq!(budgets(&fixture), [1 << 60, MIB]);
+
+    fs::write(fixture.target.join("done"), b"done").unwrap();
+    let output = other.finish();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn stale_warm_pool_proof_requires_cold_readmission_before_payload() {
     let fixture = Fixture::new();

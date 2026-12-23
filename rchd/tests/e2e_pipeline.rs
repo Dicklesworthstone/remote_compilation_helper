@@ -1023,15 +1023,17 @@ export XDG_CACHE_HOME={worker_cache}
 export RUSTUP_TOOLCHAIN=rch-fixture-base
 export RCH_WKR_CANONICAL_ROOT={canonical}
 export RCH_WKR_ALIAS_ROOT={alias}
+export RCH_WKR_BIN={worker_binary}
 case "$SSH_ORIGINAL_COMMAND" in
     *rch_source_registry_health*) printf 'health_check\n'; exit 0 ;;
-    *'rch-wkr capabilities'*|*'rch-wkr telemetry'*|*'rch-wkr execute'*|*'rustup run rch-issue-137 '*|*'echo ok'*|*'debug/compiled_137'*) ;;
+    *'"$RCH_WKR" capabilities'*|*'rch-wkr telemetry'*|*'rch-wkr execute'*|*'rustup run rch-issue-137 '*|*'echo ok'*|*'debug/compiled_137'*) ;;
     *) printf 'unexpected fixture command: %s\n' "$SSH_ORIGINAL_COMMAND" >&2; exit 97 ;;
 esac
 printf '%s\n' "$SSH_ORIGINAL_COMMAND" >> {commands}
 exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"
 "#,
                     worker_bin = quote(&root.path().join("worker-bin")),
+                    worker_binary = quote(&worker_binary),
                     rustup_home = quote(&root.path().join("worker-rustup")),
                     cargo_home = quote(&root.path().join("worker-cargo")),
                     worker_cache = quote(&root.path().join("worker-cache")),

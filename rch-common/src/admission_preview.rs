@@ -132,6 +132,7 @@ impl PreviewRequest {
             // The configured headroom is a minimum, not a cold-retry flag.
             // Preview the same conditional budget as an ordinary durable exec.
             disk_observation_version: crate::BuildDiskObservation::VERSION,
+            disk_growth_version: crate::BuildDiskBudget::GROWTH_VERSION,
             preferred_workers: self.preferred_workers,
             toolchain: self.toolchain,
             required_runtime: self.required_runtime,

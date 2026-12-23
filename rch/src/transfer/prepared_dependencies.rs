@@ -134,6 +134,11 @@ impl TransferPipeline {
         // activity lease can be released. A standalone disk guardian would
         // setsid() out of that group and leave a parent-loss teardown race.
         phase.source_activity_owns_execution = true;
+        // The build gets what this phase leaves of the budget, so this phase
+        // may not outgrow it.
+        if let Some(budget) = &mut phase.disk_budget {
+            budget.growth_limit_bytes = None;
+        }
         phase.prepared_dependencies = None;
         phase.prepared_execution_deadline = Some(TokioInstant::now() + timeout);
         Ok((phase, timeout))
@@ -210,6 +215,9 @@ impl TransferPipeline {
                 .checked_sub(preparation_growth_bytes)
                 .filter(|remaining| *remaining > 0)
                 .context("dependency preparation exhausted the admitted disk growth budget")?;
+            budget.growth_limit_bytes = budget
+                .growth_limit_bytes
+                .map(|limit| limit.saturating_sub(preparation_growth_bytes));
             self.disk_budget = Some(budget);
         }
         self.prepared_dependencies = Some(PreparedDependencyExecution {

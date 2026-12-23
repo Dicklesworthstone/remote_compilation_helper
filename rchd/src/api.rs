@@ -2125,6 +2125,8 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
         let mut transfer: Option<rch_common::ReleaseTransferCounts> = None;
         let mut disk_peak_output_bytes = None;
         let mut disk_peak_growth_bytes = None;
+        let mut disk_raised_growth_bytes = None;
+        let mut disk_growth_stopped = None;
         let mut disk_observation = None;
         let mut local_wrapper_id = None;
         let mut worker_fault = false;
@@ -2188,6 +2190,28 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                             .parse::<u64>()
                             .context("Invalid failed disk growth measurement")?,
                     );
+                }
+                "disk_raised_growth_bytes" => {
+                    anyhow::ensure!(
+                        disk_raised_growth_bytes.is_none(),
+                        "Duplicate raised disk growth measurement"
+                    );
+                    disk_raised_growth_bytes = Some(
+                        value
+                            .parse::<u64>()
+                            .context("Invalid raised disk growth measurement")?,
+                    );
+                }
+                "disk_growth_stopped" => {
+                    anyhow::ensure!(
+                        disk_growth_stopped.is_none(),
+                        "Duplicate disk growth stop flag"
+                    );
+                    disk_growth_stopped = Some(match value {
+                        "1" => true,
+                        "0" => false,
+                        _ => return Err(anyhow!("Invalid disk growth stop flag")),
+                    });
                 }
                 "disk_observation" => {
                     anyhow::ensure!(disk_observation.is_none(), "Duplicate disk observation");
@@ -2256,6 +2280,8 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             transfer,
             disk_peak_output_bytes,
             disk_peak_growth_bytes,
+            disk_raised_growth_bytes,
+            disk_growth_stopped,
             disk_observation,
             local_wrapper_id,
             timing: None,
@@ -2599,6 +2625,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
     let mut cores = None;
     let mut disk_headroom_gib = None;
     let mut disk_observation_version = None;
+    let mut disk_growth_version = None;
     let mut wait_for_worker = false;
     let mut job_mode = false;
     let mut cores_default = false;
@@ -2672,6 +2699,17 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
                     value
                         .parse::<u32>()
                         .context("Invalid disk observation version")?,
+                );
+            }
+            "disk_growth_version" => {
+                anyhow::ensure!(
+                    disk_growth_version.is_none(),
+                    "Duplicate disk growth version"
+                );
+                disk_growth_version = Some(
+                    value
+                        .parse::<u32>()
+                        .context("Invalid disk growth version")?,
                 );
             }
             "wait" | "queue" => {
@@ -2841,6 +2879,7 @@ fn parse_request(line: &str) -> Result<ApiRequest> {
             estimated_cores,
             disk_headroom_gib,
             disk_observation_version: disk_observation_version.unwrap_or(0),
+            disk_growth_version: disk_growth_version.unwrap_or(0),
             preferred_workers,
             toolchain,
             required_runtime,
@@ -4006,6 +4045,10 @@ async fn handle_select_worker_request_inner(
                     let disk_budget = ctx
                         .worker_selector
                         .build_disk_budget_for_endpoint(request, &selected_endpoint);
+                    let disk_estimate = ctx
+                        .worker_selector
+                        .build_disk_budget(request)
+                        .map_or(0, |budget| budget.max_growth_bytes);
                     let disk = crate::disk_pressure::DiskHeadroomAdmission {
                         requested_gib: disk_budget.map_or(0, |budget| {
                             u32::try_from(
@@ -4170,7 +4213,21 @@ async fn handle_select_worker_request_inner(
                                     min_free_bytes: state
                                         .disk_floor_gib
                                         .saturating_mul(rch_common::BuildDiskBudget::GIB),
+                                    growth_limit_bytes: None,
                                     warm_policy: state.disk_warm_policy,
+                                })
+                                // Only the build itself needs this, so admission
+                                // previews do not carry it.
+                                .map(|budget| {
+                                    budget.with_growth_limit(
+                                        disk_estimate,
+                                        rch_common::types::worker_growth_cap(
+                                            &selected_endpoint.config.tags,
+                                        )
+                                        .map(|cap| {
+                                            u64::from(cap.get()) * rch_common::BuildDiskBudget::GIB
+                                        }),
+                                    )
                                 })
                             } else if state.recovered {
                                 // Legacy live rows are charged a cold allowance by
@@ -4184,6 +4241,7 @@ async fn handle_select_worker_request_inner(
                                     min_free_bytes: disk_budget
                                         .map_or(0, |budget| budget.min_free_bytes),
                                     uncapped_growth_bytes: None,
+                                    growth_limit_bytes: None,
                                     warm_policy: None,
                                 })
                             } else {
@@ -6375,6 +6433,34 @@ fn validate_failed_disk_growth(request: &ReleaseRequest) -> Result<()> {
     Ok(())
 }
 
+/// What the build grew by. For one that ended by itself, only growth past what
+/// it was admitted with counts: its worker must have raised its budget
+/// (bd-vc7ab). A value that shows no such raise teaches nothing, and must not
+/// cost the release.
+fn disk_growth(
+    ctx: &DaemonContext,
+    request: &ReleaseRequest,
+    build_id: u64,
+) -> Option<crate::history::DiskGrowth> {
+    use crate::history::DiskGrowth::{Reached, Stopped};
+    if let Some(growth) = request.disk_peak_growth_bytes {
+        return Some(match request.disk_growth_stopped {
+            Some(false) => Reached(growth),
+            // Older clients started on their whole budget, so growth past it
+            // is reason enough.
+            Some(true) | None => Stopped(growth),
+        });
+    }
+    let growth = request.disk_raised_growth_bytes?;
+    let admitted = ctx.history.active_build(build_id)?.disk_headroom_gib;
+    (request.disk_observation.is_none()
+        && growth > u64::from(admitted) * rch_common::BuildDiskBudget::GIB
+        && request
+            .disk_peak_output_bytes
+            .is_some_and(|peak| growth <= peak && peak <= i64::MAX as u64))
+    .then_some(Reached(growth))
+}
+
 /// Handle a release-worker request that has no connection peer.
 #[cfg(test)]
 pub(crate) async fn handle_release_worker(
@@ -6519,7 +6605,7 @@ async fn handle_release_worker_from(
                     duration_ms: request.duration_ms,
                     bytes_transferred: request.bytes_transferred,
                     disk_peak_output_bytes: request.disk_peak_output_bytes,
-                    disk_peak_growth_bytes: request.disk_peak_growth_bytes,
+                    disk_peak_growth_bytes: disk_growth(ctx, &request, build_id),
                     disk_observation: request.disk_observation,
                     timing: request.timing,
                     cancellation: None,
@@ -8594,6 +8680,7 @@ async fn handle_self_test_load_canary(
         estimated_cores: slots,
         disk_headroom_gib: 0,
         disk_observation_version: 0,
+        disk_growth_version: 0,
         preferred_workers: request.worker_id.into_iter().map(WorkerId::new).collect(),
         toolchain: None,
         required_runtime: RequiredRuntime::Rust,
@@ -8708,6 +8795,8 @@ async fn handle_self_test_load_canary(
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: Some(request.submission_id.clone()),
             timing: None,
@@ -9308,6 +9397,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             project: "resume-project".into(),
             command: Some("cargo build".into()),
             command_priority: CommandPriority::Normal,
@@ -9881,6 +9971,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: Some(owner.into()),
             worker_id: WorkerId::new("large"),
@@ -9995,6 +10087,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: Some("rchw-disk-owner".into()),
             worker_id: WorkerId::new("disk-worker"),
@@ -10770,7 +10864,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(response.worker.unwrap().disk_budget, Some(budget));
+        // A warm build may need its whole cold allowance, and may outgrow that.
+        assert_eq!(
+            response.worker.unwrap().disk_budget,
+            Some(rch_common::BuildDiskBudget {
+                growth_limit_bytes: Some(4 * 102 * gib),
+                ..budget
+            })
+        );
         let state = ctx
             .history
             .active_build(response.build_id.unwrap())
@@ -10940,11 +11041,14 @@ mod tests {
         let gib = rch_common::BuildDiskBudget::GIB;
         // 35 GiB free with a 10 GiB floor can fund one 20 GiB cold job,
         // or two 12 GiB capped ones, even with an explicit larger request.
-        for (cap, requested, accepted) in [
-            (None, 0, 1),
-            (Some(80), 0, 1),
-            (Some(12), 0, 2),
-            (Some(12), 48, 2),
+        // The running build may later outgrow its allowance up to `limit`.
+        for (cap, requested, accepted, limit) in [
+            (None, 0, 1, Some(80)),
+            (Some(200), 0, 1, Some(80)),
+            (Some(30), 0, 1, Some(30)),
+            (Some(20), 0, 1, None),
+            (Some(12), 0, 2, None),
+            (Some(12), 48, 2, None),
         ] {
             let dir = tempfile::Builder::new()
                 .disable_cleanup(true)
@@ -10994,7 +11098,12 @@ mod tests {
                     assert!(actual.build_id.is_none());
                     break;
                 }
-                let budget = actual.worker.unwrap().disk_budget.unwrap();
+                let mut budget = actual.worker.unwrap().disk_budget.unwrap();
+                // Preview clients accept only the fields they know.
+                assert_eq!(
+                    budget.growth_limit_bytes.take(),
+                    limit.map(|limit| limit * gib)
+                );
                 assert_eq!(
                     selection["worker"]["disk_budget"],
                     serde_json::to_value(budget).unwrap()
@@ -11018,6 +11127,243 @@ mod tests {
             let restored = BuildHistory::load_from_file(&path, 10).unwrap();
             assert_eq!(restored.reserved_disk_headroom_gib("small"), expected);
             assert_eq!(restored.active_builds().len(), accepted);
+        }
+    }
+
+    async fn add_growth_test_worker(ctx: &DaemonContext, free_gib: f64, raises_budgets: bool) {
+        set_test_build_disk(&ctx.pool, "w", free_gib).await;
+        let worker = ctx.pool.get(&WorkerId::new("w")).await.unwrap();
+        let mut report = worker.capabilities().await;
+        report.build_disk_growth_version = u32::from(raises_budgets);
+        worker.set_capabilities(report).await;
+    }
+
+    fn growth_test_request(project: &str, client_understands: bool) -> SelectionRequest {
+        let version = if client_understands {
+            "&disk_growth_version=1"
+        } else {
+            ""
+        };
+        let ApiRequest::SelectWorker { request, .. } = parse_request(&format!(
+            "GET /select-worker?project={project}&command=cargo%20test%20--workspace&cores=1&worker=w&runtime=none{version}",
+        ))
+        .unwrap() else {
+            panic!("expected a selection request")
+        };
+        request
+    }
+
+    /// Admit `request`, let it run and release it with `outcome`. Returns the
+    /// budget it started with. The worker reports its disk afresh both times.
+    async fn run_growth_test_build(
+        ctx: &DaemonContext,
+        request: &SelectionRequest,
+        outcome: &str,
+    ) -> u64 {
+        add_growth_test_worker(ctx, 200.0, true).await;
+        let response = handle_select_worker_with_wrapper(
+            ctx,
+            request.clone(),
+            false,
+            None,
+            Some("growth-owner".into()),
+        )
+        .await
+        .unwrap();
+        let build_id = response.build_id.unwrap();
+        observe_test_execution(ctx, build_id);
+        let ApiRequest::ReleaseWorker(receipt) = parse_request(&format!(
+            "POST /release-worker?worker=w&build_id={build_id}&local_wrapper_id=growth-owner&{outcome}"
+        ))
+        .unwrap() else {
+            panic!("expected a release")
+        };
+        handle_release_worker(ctx, *receipt).await.unwrap();
+        assert!(ctx.history.active_build(build_id).is_none(), "{outcome}");
+        add_growth_test_worker(ctx, 200.0, true).await;
+        response
+            .worker
+            .unwrap()
+            .disk_budget
+            .unwrap()
+            .max_growth_bytes
+    }
+
+    /// bd-xpan4.6: what a build holds without using it keeps other builds out.
+    #[tokio::test]
+    async fn a_build_that_can_ask_for_more_disk_starts_on_half_its_estimate() {
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        // The estimate is 20 GiB. 35 GiB are free, and 10 of them protected.
+        for (client, worker, requested, cap, start, limit, together) in [
+            (true, true, 0, None, 10, Some(80), 2),
+            // An older client or worker stops the build at its first budget.
+            (false, true, 0, None, 20, Some(80), 1),
+            (true, false, 0, None, 20, Some(80), 1),
+            // The caller's minimum and the operator's cap still hold.
+            (true, true, 12, None, 12, Some(80), 2),
+            (true, true, 0, Some(30), 10, Some(30), 2),
+            (true, true, 0, Some(9), 9, None, 2),
+        ] {
+            let case = format!("{client} {worker} {requested} {cap:?}");
+            let pool = WorkerPool::new();
+            let mut config = make_test_worker("w", 8);
+            rch_common::types::set_worker_growth_cap(
+                &mut config.tags,
+                cap.and_then(std::num::NonZeroU32::new),
+            );
+            pool.add_worker(config).await;
+            let ctx = make_test_context(pool);
+            add_growth_test_worker(&ctx, 35.0, worker).await;
+            for attempt in 0..=together {
+                let mut request = growth_test_request(&format!("half-{attempt}"), client);
+                request.disk_headroom_gib = requested;
+                let preview = handle_select_worker_dry_run(&ctx, &request).await.worker;
+                let actual = handle_select_worker_with_wrapper(
+                    &ctx,
+                    request,
+                    false,
+                    None,
+                    Some(format!("rchw-half-{attempt}")),
+                )
+                .await
+                .unwrap()
+                .worker;
+                if attempt == together {
+                    assert!(preview.is_none(), "{case}");
+                    assert!(actual.is_none(), "{case}: must not spend the floor");
+                    break;
+                }
+                let preview = preview.unwrap().disk_budget.unwrap();
+                let budget = actual.unwrap().disk_budget.unwrap();
+                assert_eq!(budget.max_growth_bytes, start * gib, "{case}");
+                assert_eq!(
+                    budget.growth_limit_bytes,
+                    limit.map(|limit: u64| limit * gib),
+                    "{case}"
+                );
+                assert_eq!(
+                    preview,
+                    rch_common::BuildDiskBudget {
+                        growth_limit_bytes: None,
+                        ..budget
+                    },
+                    "{case}"
+                );
+            }
+            assert_eq!(
+                ctx.history.reserved_disk_headroom_gib("w"),
+                start * together,
+                "{case}"
+            );
+        }
+        for query in [
+            "disk_growth_version=-1",
+            "disk_growth_version=1&disk_growth_version=1",
+        ] {
+            assert!(parse_request(&format!("GET /select-worker?project=p&{query}")).is_err());
+        }
+    }
+
+    /// Half of the next estimate is the size the build was just stopped at.
+    #[tokio::test]
+    async fn a_build_stopped_for_its_growth_starts_on_its_whole_next_estimate() {
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("w", 8)).await;
+        let ctx = make_test_context(pool);
+        let request = growth_test_request("stopped", true);
+        // It got more twice, then the worker had no room left at 24 GiB.
+        let stop = |growth: u64| {
+            let growth = growth * gib;
+            format!(
+                "exit_code=137&worker_fault=1&disk_growth_stopped=1&disk_peak_output_bytes={growth}&disk_peak_growth_bytes={growth}"
+            )
+        };
+        let start = run_growth_test_build(&ctx, &request, &stop(24)).await;
+        assert_eq!(start, 10 * gib);
+        let budget_for = async |request: &SelectionRequest| {
+            let preview = handle_select_worker_dry_run(&ctx, request).await;
+            preview.worker.unwrap().disk_budget.unwrap()
+        };
+        // Such a client always gets the whole estimate.
+        let whole = budget_for(&growth_test_request("stopped", false)).await;
+        assert!(whole.max_growth_bytes >= 48 * gib);
+        assert_eq!(budget_for(&request).await, whole);
+        // Another command of this project has not been stopped.
+        let mut sibling = request.clone();
+        sibling.command = Some("cargo check --workspace".into());
+        assert_eq!(budget_for(&sibling).await.max_growth_bytes, 7 * gib);
+        // A larger run is on record, and a stop far below it still counts:
+        // half would be stopped there again.
+        let known = growth_test_request("known", true);
+        let finished = format!(
+            "exit_code=0&disk_peak_output_bytes={0}&disk_raised_growth_bytes={0}",
+            24 * gib
+        );
+        run_growth_test_build(&ctx, &known, &finished).await;
+        let start = run_growth_test_build(&ctx, &known, &stop(16)).await;
+        assert_eq!(start, 15 * gib);
+        assert_eq!(budget_for(&known).await.max_growth_bytes, 30 * gib);
+        // Bun installs packages out of the same budget and cannot ask there.
+        let mut bun = growth_test_request("bun", true);
+        bun.command = Some("bun test".into());
+        let half = budget_for(&bun).await;
+        bun.required_runtime = RequiredRuntime::Bun;
+        let endpoint = ctx.pool.get(&WorkerId::new("w")).await.unwrap();
+        let whole = ctx
+            .worker_selector
+            .build_disk_budget_for_endpoint(&bun, &endpoint.endpoint_snapshot().await)
+            .unwrap();
+        assert_eq!(half.max_growth_bytes, 3 * gib);
+        assert_eq!(whole.max_growth_bytes, 6 * gib);
+    }
+
+    /// bd-vc7ab: the worker raised the budget and the build ended by itself.
+    /// Without its growth the next one would have to ask all over again.
+    #[tokio::test]
+    async fn a_build_that_outgrew_its_budget_teaches_the_next_estimate() {
+        let _guard = test_guard!();
+        let gib = rch_common::BuildDiskBudget::GIB;
+        for (outcome, growth, next_start) in [
+            ("exit_code=0&disk_raised_growth_bytes=", 24, 15),
+            ("exit_code=101&disk_raised_growth_bytes=", 24, 15),
+            // The workload was killed for memory. Its budget did not end it.
+            ("exit_code=137&disk_raised_growth_bytes=", 24, 15),
+            // Nor did it end this one: another program filled the disk.
+            (
+                "exit_code=137&worker_fault=1&disk_growth_stopped=0&disk_peak_growth_bytes=",
+                24,
+                15,
+            ),
+            // No raise was needed for this much, so it says nothing new, and
+            // the release still counts.
+            ("exit_code=0&disk_raised_growth_bytes=", 9, 10),
+        ] {
+            let pool = WorkerPool::new();
+            pool.add_worker(make_test_worker("w", 8)).await;
+            let ctx = make_test_context(pool);
+            let request = growth_test_request("raised", true);
+            let release = format!(
+                "{outcome}{}&disk_peak_output_bytes={}",
+                growth * gib,
+                30 * gib
+            );
+            let start = run_growth_test_build(&ctx, &request, &release).await;
+            assert_eq!(start, 10 * gib, "{outcome}");
+            let next = handle_select_worker_dry_run(&ctx, &request).await;
+            let next = next.worker.unwrap().disk_budget.unwrap();
+            assert_eq!(next.max_growth_bytes, next_start * gib, "{outcome}{growth}");
+        }
+        for invalid in [
+            "disk_raised_growth_bytes=1&disk_raised_growth_bytes=1",
+            "disk_raised_growth_bytes=-1",
+            "disk_growth_stopped=1&disk_growth_stopped=1",
+            "disk_growth_stopped=yes",
+        ] {
+            let line = format!("POST /release-worker?worker=w&slots=1&{invalid}");
+            assert!(parse_request(&line).is_err(), "{invalid}");
         }
     }
 
@@ -11174,7 +11520,13 @@ mod tests {
         .unwrap();
         let selected = relocated.worker.unwrap();
         assert_eq!(selected.id.as_str(), "spare");
-        assert_eq!(selected.disk_budget, Some(expected_budget));
+        assert_eq!(
+            selected.disk_budget,
+            Some(rch_common::BuildDiskBudget {
+                growth_limit_bytes: Some(4 * 27 * gib),
+                ..expected_budget
+            })
+        );
         let active = ctx
             .history
             .active_build(relocated.build_id.unwrap())
@@ -11256,6 +11608,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "dry-run-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -11304,6 +11657,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "inventory-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -11407,6 +11761,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "sbh".to_string(),
             command: Some("cargo build".to_string()),
@@ -12299,6 +12654,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -12337,6 +12693,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -12372,6 +12729,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -12407,6 +12765,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -12450,6 +12809,7 @@ mod tests {
                 source_topology: None,
                 isolated_source: false,
                 disk_observation_version: 0,
+                disk_growth_version: 0,
                 job_mode: false,
                 project: "cancel-queued".into(),
                 command: Some("cargo build".into()),
@@ -12583,6 +12943,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -13594,6 +13955,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -13736,6 +14098,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -13772,6 +14135,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "restart-guard".to_string(),
             command: Some("cargo test".to_string()),
@@ -16518,6 +16882,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: None,
@@ -16553,6 +16918,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test-project".to_string(),
             command: Some("cargo build --release".to_string()),
@@ -16600,6 +16966,8 @@ mod tests {
                 local_wrapper_id: Some("rchw-daemon-correlation".to_string()),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 worker_id: WorkerId::new("worker1"),
                 slots: 2,
@@ -16979,6 +17347,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "other-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -17156,6 +17525,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -17183,6 +17553,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo test".to_string()),
@@ -17952,6 +18323,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -17979,6 +18351,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "shared-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -18020,6 +18393,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode,
             project: "burst-project".to_string(),
             command: Some("./run_shard.sh".to_string()),
@@ -18074,6 +18448,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "project-a".to_string(),
             command: Some("cargo check".to_string()),
@@ -18097,6 +18472,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "project-b".to_string(),
             command: Some("cargo check".to_string()),
@@ -18136,6 +18512,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test".to_string(),
             command: None,
@@ -18163,6 +18540,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "test-absent".to_string(),
             command: None,
@@ -21914,6 +22292,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: Some("disk-owner".into()),
             worker_id: WorkerId::new("worker1"),
@@ -22324,6 +22704,8 @@ mod tests {
             build_id: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             exit_code: None,
             duration_ms: None,
@@ -22350,6 +22732,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "legacy-client-project".to_string(),
             command: Some("cargo build".to_string()),
@@ -22500,6 +22883,8 @@ mod tests {
             build_id: Some(build_id),
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             exit_code: Some(0),
             duration_ms: None,
@@ -22588,6 +22973,8 @@ mod tests {
             exit_code: Some(0),
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -22659,6 +23046,8 @@ mod tests {
             exit_code: Some(0),
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             duration_ms: None,
             bytes_transferred: Some(1024),
@@ -22770,6 +23159,7 @@ mod tests {
                         source_topology: None,
                         isolated_source: false,
                         disk_observation_version: 0,
+                        disk_growth_version: 0,
                         job_mode: false,
                         project: "finished-build".into(),
                         command: Some("cargo build".into()),
@@ -22833,6 +23223,8 @@ mod tests {
                 worker_id: original.id.clone(),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 slots: 999,
                 build_id: Some(build_id),
@@ -22905,6 +23297,8 @@ mod tests {
             slots: 0,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             build_id: Some(build_id),
             exit_code: Some(0),
@@ -22948,6 +23342,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -23104,6 +23500,8 @@ mod tests {
                         local_wrapper_id: None,
                         disk_peak_output_bytes: None,
                         disk_peak_growth_bytes: None,
+                        disk_raised_growth_bytes: None,
+                        disk_growth_stopped: None,
                         disk_observation: None,
                         worker_id: WorkerId::new("worker1"),
                         slots: 4,
@@ -23151,6 +23549,8 @@ mod tests {
                 slots: 4,
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 build_id: Some(build_id),
                 exit_code: Some(1),
@@ -23202,6 +23602,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: None,
             worker_id: WorkerId::new("worker1"),
@@ -23329,6 +23731,8 @@ mod tests {
             exit_code: Some(101),
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             duration_ms: Some(5000),
             bytes_transferred: Some(1024 * 1024),
@@ -23419,6 +23823,8 @@ mod tests {
                 exit_code: Some(0),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 duration_ms: Some(42_000),
                 bytes_transferred: None,
@@ -24200,6 +24606,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "disk-capacity".to_string(),
             command: None,
@@ -24238,6 +24645,8 @@ mod tests {
                 worker_id: WorkerId::new("disk-worker"),
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 slots: 4,
                 build_id: Some(build_id),
@@ -24281,6 +24690,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "degraded-busy".to_string(),
             command: None,
@@ -26422,6 +26832,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "bd-vw8ld-metrics".to_string(),
             command: None,
@@ -26569,6 +26980,8 @@ mod tests {
                 transfer: None,
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-normal".into()),
                 timing: None,
@@ -26631,6 +27044,8 @@ mod tests {
                 transfer: None,
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-e330".into()),
                 timing: None,
@@ -26716,6 +27131,7 @@ mod tests {
             source_topology: None,
             isolated_source: false,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             job_mode: false,
             project: "proj-held".to_string(),
             command: None,
@@ -26739,6 +27155,8 @@ mod tests {
             transfer: None,
             disk_peak_output_bytes: None,
             disk_peak_growth_bytes: None,
+            disk_raised_growth_bytes: None,
+            disk_growth_stopped: None,
             disk_observation: None,
             local_wrapper_id: Some(wrapper.into()),
             timing: None,
@@ -27240,6 +27658,7 @@ mod tests {
             estimated_cores: 1,
             disk_headroom_gib: 6,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             preferred_workers: vec![],
             toolchain: None,
             required_runtime: rch_common::RequiredRuntime::Rust,
@@ -27267,6 +27686,8 @@ mod tests {
                 transfer: None,
                 disk_peak_output_bytes: None,
                 disk_peak_growth_bytes: None,
+                disk_raised_growth_bytes: None,
+                disk_growth_stopped: None,
                 disk_observation: None,
                 local_wrapper_id: Some("wrap-bg".into()),
                 timing: None,

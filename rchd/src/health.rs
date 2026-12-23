@@ -1459,6 +1459,18 @@ fn capability_tool_argument(tools: &[rch_common::types::WorkerToolProbe]) -> Str
     format!(" --tool-probe '{}'", json.replace('\'', "'\\''"))
 }
 
+/// The worker-side `rch-wkr capabilities` call.
+///
+/// Many workers have two copies of `rch-wkr`. This asks the one that builds
+/// run, not the first one on `PATH`: a feature that only the other copy has
+/// must not be promised to a build (bd-vc7ab).
+fn capability_probe_command(arguments: &str) -> String {
+    format!(
+        "{}\nrch_wkr_locate || {{ printf '%s\\n' 'RCH_WKR_MISSING: rch-wkr not found' >&2; exit 127; }}\nexec \"$RCH_WKR\" capabilities{arguments}",
+        rch_common::wkr_locate::WKR_LOCATE_SHELL
+    )
+}
+
 /// Probe worker capabilities (Bun, Node, Rust versions).
 ///
 /// Runs `rch-wkr capabilities` on the worker and parses the JSON output.
@@ -1725,17 +1737,11 @@ async fn probe_worker_capabilities_allowed(
         ..Default::default()
     };
 
-    // Try to run rch-wkr capabilities command
-    // Handle PATH vs ~/.local/bin lookup.
-    //
     // Optional arguments are sent only for configured tools or a staging
-    // override. Workers with neither receive the legacy command unchanged.
-    // Older binaries reject unsupported flags; they cannot qualify the new
-    // requirement until a successful probe supplies the requested evidence.
+    // override. Older binaries reject unsupported flags; they cannot qualify
+    // the new requirement until a successful probe supplies the evidence.
     let tool_argument = capability_tool_argument(&worker_config.tools);
-    let cmd = format!(
-        "if command -v rch-wkr >/dev/null 2>&1; then rch-wkr capabilities{tool_argument}{staging_argument}; else ~/.local/bin/rch-wkr capabilities{tool_argument}{staging_argument}; fi"
-    );
+    let cmd = capability_probe_command(&format!("{tool_argument}{staging_argument}"));
     let cmd = cmd.as_str();
 
     // Pooled path: run over the warm shared ControlMaster.
@@ -1872,10 +1878,10 @@ mod tests {
     #[test]
     fn capability_tool_argument_is_absent_without_declarations_and_quoted_with_them() {
         let _guard = test_guard!();
-        // THE compatibility property: a worker that declares no tools receives
-        // the byte-identical command older deployments have always received, so
-        // shipping this feature cannot break capability probing on a fleet that
-        // has not been redeployed.
+        // THE compatibility property: for a worker that declares no tools,
+        // `rch-wkr` receives the arguments older deployments have always sent,
+        // so shipping this feature cannot break capability probing on a fleet
+        // that has not been redeployed.
         assert_eq!(capability_tool_argument(&[]), "");
 
         let tools = vec![rch_common::types::WorkerToolProbe {
@@ -1898,6 +1904,47 @@ mod tests {
         let argument = capability_tool_argument(&tricky);
         assert!(!argument.contains("it's"), "raw quote survived: {argument}");
         assert!(argument.contains(r"'\''"), "{argument}");
+    }
+
+    /// Nine of eleven Linux workers had two copies on 2026-12-23. The probe
+    /// asked the one on `PATH`, and builds ran the other.
+    #[test]
+    #[cfg(unix)]
+    fn capability_probe_asks_the_copy_that_builds_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap();
+        let copy = |name: &str| {
+            let path = root.path().join(name).join("rch-wkr");
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("#!/bin/sh\necho {name} \"$@\"\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let on_path = copy("on-path");
+        let for_builds = copy("for-builds");
+        let path = format!(
+            "{}:/usr/bin:/bin",
+            on_path.parent().unwrap().to_str().unwrap()
+        );
+        let probe = |builds_run: &std::path::Path| {
+            std::process::Command::new("sh")
+                .args(["-c", &capability_probe_command(" --tool-probe 'a b'")])
+                .env("PATH", &path)
+                .env("RCH_WKR_BIN", builds_run)
+                .output()
+                .unwrap()
+        };
+        let output = probe(&for_builds);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "for-builds capabilities --tool-probe a b\n"
+        );
+        // A copy that no build would run must not answer in its place.
+        let output = probe(&root.path().join("missing"));
+        assert_eq!(output.status.code(), Some(127), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
     }
 
     #[test]
@@ -3236,6 +3283,7 @@ mod tests {
                 estimated_cores: cores,
                 disk_headroom_gib: 0,
                 disk_observation_version: 0,
+                disk_growth_version: 0,
                 preferred_workers: vec![],
                 toolchain: None,
                 required_runtime: RequiredRuntime::default(),
@@ -4371,6 +4419,7 @@ mod tests {
             estimated_cores: 1,
             disk_headroom_gib: 0,
             disk_observation_version: 0,
+            disk_growth_version: 0,
             preferred_workers: Vec::new(),
             toolchain: Some(ToolchainInfo::new(
                 "nightly",

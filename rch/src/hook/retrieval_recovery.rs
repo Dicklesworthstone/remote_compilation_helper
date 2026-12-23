@@ -15415,6 +15415,7 @@ func TestValue(t *testing.T) {{
                 max_growth_bytes: 4096,
                 min_free_bytes: 1024,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 warm_policy: None,
             }));
             session

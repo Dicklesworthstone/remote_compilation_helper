@@ -905,6 +905,7 @@ mod tests {
         let budget = Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         });
@@ -974,6 +975,7 @@ mod tests {
         let budget = Some(rch_common::BuildDiskBudget {
             max_growth_bytes: 8 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         });
@@ -1008,6 +1010,7 @@ mod tests {
             Some(rch_common::BuildDiskBudget {
                 max_growth_bytes: 1 << 20,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 1 << 62,
                 warm_policy: None,
             }),
@@ -1034,6 +1037,7 @@ mod tests {
         let capped = rch_common::BuildDiskBudget {
             max_growth_bytes: 4 << 20,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 1 << 20,
             warm_policy: None,
         }

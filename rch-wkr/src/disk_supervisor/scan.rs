@@ -1013,7 +1013,11 @@ impl Scanner {
 }
 
 pub(super) struct Accounting {
+    /// What the build may grow by now.
     budget: u64,
+    /// The budget it was admitted with. Receipts name this one, because
+    /// clients accept only the budget they sent.
+    admitted_budget: u64,
     floor: u64,
     devices: BTreeSet<u64>,
     baseline: u64,
@@ -1041,6 +1045,8 @@ pub(super) struct Accounting {
     proven_walk: Option<(u64, BTreeMap<u64, u64>)>,
     /// Net growth found by the last walk, if it was complete.
     last_growth: Option<u64>,
+    /// The same with the free space observed before that walk began.
+    counted: Option<(u64, BTreeMap<u64, u64>)>,
     /// The smaller net growth of the last two walks, if both were complete,
     /// and the free space observed before the second began.
     written: Option<(u64, BTreeMap<u64, u64>)>,
@@ -1061,6 +1067,7 @@ impl Accounting {
         });
         let mut accounting = Self {
             budget,
+            admitted_budget: budget,
             floor,
             devices: scanner.devices.clone(),
             baseline: scanner.initial.total,
@@ -1088,6 +1095,7 @@ impl Accounting {
             walk_start_free: None,
             proven_walk: None,
             last_growth: None,
+            counted: None,
             written: None,
         };
         accounting.require_warm_pool(warm)?;
@@ -1312,14 +1320,6 @@ impl Accounting {
             self.unproven_baseline
                 .saturating_add(net_growth.max(self.peak_added)),
         );
-        if self.peak_growth > self.budget {
-            return Err(Failure::new(
-                "growth",
-                self.free.values().copied().min().unwrap_or(0),
-                self.peak_growth,
-                "allocated build output exceeded its reservation",
-            ));
-        }
         // Inaccessible output leaves its bytes unknown, so only a complete
         // walk proves growth.
         let start = self.walk_start_free.take();
@@ -1327,12 +1327,61 @@ impl Accounting {
         self.written = (self.last_growth.zip(growth))
             .and_then(|(before, now)| Some((before.min(now), start.clone()?)));
         self.last_growth = growth;
+        self.counted = growth.zip(start.clone());
         if let Some(start) = start
             && self.output_complete
         {
             self.proven_walk = Some((self.peak_growth, start));
         }
+        // Last, so that the walk also counts if the budget is raised.
+        if self.peak_growth > self.budget {
+            let mut detail = "allocated build output exceeded its reservation".to_owned();
+            if self.budget > self.admitted_budget {
+                detail.push_str(&format!(", raised to {} bytes", self.budget));
+            }
+            return Err(Failure::new(
+                "growth",
+                self.free.values().copied().min().unwrap_or(0),
+                self.peak_growth,
+                detail,
+            ));
+        }
         Ok(())
+    }
+
+    /// The budget to ask for once the build has outgrown the one it has: half
+    /// as much again, and room to go on writing however far it is past that.
+    /// `None` if `limit` leaves it no such room.
+    pub(super) fn larger_budget(&self, limit: u64) -> Option<u64> {
+        let room = (self.budget / 4).max(self.peak_growth / 8);
+        let wanted = self
+            .budget
+            .saturating_add(self.budget / 2)
+            .max(self.peak_growth.saturating_add(room))
+            .min(limit);
+        (wanted > self.peak_growth.saturating_add(growth_buffer(wanted))).then_some(wanted)
+    }
+
+    /// Only after the worker's ledger has granted it.
+    pub(super) fn raise_budget(&mut self, budget: u64) {
+        self.budget = budget;
+    }
+
+    /// The build has ended past its budget. It writes nothing more, so it needs
+    /// no more room than it has taken, and stopping it would free nothing. Only
+    /// `limit` can still refuse it here; the floor is sampled separately.
+    pub(super) fn settle_finished(&mut self, limit: u64) -> bool {
+        let within = self.peak_growth <= limit;
+        if within {
+            self.budget = self.peak_growth;
+        }
+        within
+    }
+
+    /// What the last walk alone found, for this build's own request: whatever
+    /// it deletes later also gives the space back.
+    pub(super) fn counted(&self) -> Option<&(u64, BTreeMap<u64, u64>)> {
+        self.counted.as_ref()
     }
 
     /// What this build has written of its budget and still occupies, and the
@@ -1359,13 +1408,17 @@ impl Accounting {
                 "final_pool": self.final_pool,
             })
         });
-        json!({
-            "max_growth_bytes": self.budget, "min_free_bytes": self.floor,
+        let mut usage = json!({
+            "max_growth_bytes": self.admitted_budget, "min_free_bytes": self.floor,
             "peak_output_bytes": self.peak_output, "peak_growth_bytes": self.peak_growth,
             "output_complete": self.output_complete,
             "incremental": incremental, "admitted_pool": self.admitted_pool,
             "complete": complete, "exit_code": exit_code,
-        })
+        });
+        if self.budget > self.admitted_budget {
+            usage["granted_growth_bytes"] = json!(self.budget);
+        }
+        usage
     }
 }
 
@@ -1946,6 +1999,99 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.reason, "growth");
         assert_eq!(failure.growth, 2 * MIB);
+    }
+
+    /// bd-vc7ab: the walk that finds the build over its budget still counts,
+    /// and the receipt names both the budget sent and the one granted.
+    #[test]
+    fn a_raised_budget_covers_the_overrun_and_the_receipt_names_both_budgets() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        let device = *value.devices.first().unwrap();
+        let mut accounting = Accounting::new(8 * GIB, 0, &value, None, false).unwrap();
+        accounting.admit(
+            BTreeMap::from([(device, 100 * GIB)]),
+            BTreeMap::from([(device, 0)]),
+            Instant::now(),
+        );
+        let base = accounting.baseline;
+        let walk = |accounting: &mut Accounting, growth: u64| {
+            accounting.begin_output_walk();
+            accounting.observe_output(OutputScan {
+                total: base + growth,
+                output_complete: true,
+                records: None,
+                pool_state: None,
+                pool_bytes: 0,
+                added: None,
+            })
+        };
+        walk(&mut accounting, 8 * GIB).unwrap();
+        assert!(
+            accounting
+                .usage(true, Some(0))
+                .get("granted_growth_bytes")
+                .is_none()
+        );
+        let overrun = walk(&mut accounting, 9 * GIB).unwrap_err();
+        assert_eq!((overrun.reason, overrun.growth), ("growth", 9 * GIB));
+        assert_eq!(accounting.written().unwrap().0, 8 * GIB);
+        assert_eq!(accounting.counted().unwrap().0, 9 * GIB);
+
+        // Half as much again, or a quarter more than a build has that is
+        // already past that.
+        assert_eq!(accounting.larger_budget(32 * GIB), Some(12 * GIB));
+        accounting.raise_budget(12 * GIB);
+        assert!(!accounting.walk_cover().is_zero());
+        walk(&mut accounting, 11 * GIB).unwrap();
+        let usage = accounting.usage(true, Some(0));
+        assert_eq!(usage["max_growth_bytes"], 8 * GIB);
+        assert_eq!(usage["granted_growth_bytes"], 12 * GIB);
+        assert_eq!(usage["peak_growth_bytes"], 11 * GIB);
+        let overrun = walk(&mut accounting, 20 * GIB).unwrap_err();
+        assert!(
+            overrun.detail.ends_with("raised to 12884901888 bytes"),
+            "{overrun}"
+        );
+        assert_eq!(accounting.larger_budget(32 * GIB), Some(23 * GIB));
+
+        // The limit cuts the step short, and ends it when it leaves the build
+        // no room to write.
+        assert_eq!(accounting.larger_budget(21 * GIB), Some(21 * GIB));
+        for limit in [20 * GIB + GIB / 4, 20 * GIB, 12 * GIB] {
+            assert_eq!(accounting.larger_budget(limit), None, "{limit}");
+        }
+
+        // A build that has ended needs no more than it has taken, up to the
+        // last byte of its limit.
+        assert!(!accounting.settle_finished(20 * GIB - 1));
+        assert_eq!(accounting.budget, 12 * GIB);
+        assert!(accounting.settle_finished(20 * GIB));
+        assert_eq!(
+            accounting.usage(true, Some(0))["granted_growth_bytes"],
+            20 * GIB
+        );
+    }
+
+    /// What is left after preparing dependencies can be any size, and a build
+    /// can be many times past it before the first walk. Only its limit may
+    /// refuse it a request to the ledger.
+    #[test]
+    fn a_build_far_past_a_small_budget_can_still_ask_for_more() {
+        let (_root, target) = tree();
+        let value = scanner(&target, &[]);
+        for budget in [MIB, 100 * MIB, GIB, 8 * GIB] {
+            for times in [1, 2, 4, 5, 40, 1000] {
+                let mut accounting = Accounting::new(budget, 0, &value, None, false).unwrap();
+                accounting.peak_growth = budget * times + 1;
+                let wanted = accounting.larger_budget(u64::MAX).unwrap();
+                assert!(
+                    wanted > accounting.peak_growth + growth_buffer(wanted),
+                    "{budget} {times}: {wanted}"
+                );
+                assert!(wanted <= budget * 2 * times.max(2), "{budget} {times}");
+            }
+        }
     }
 
     #[test]

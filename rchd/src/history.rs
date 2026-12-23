@@ -227,15 +227,35 @@ pub(crate) const LIVE_CHECKOUT_FENCE_MAX_AGE: Duration = Duration::from_secs(6 *
 /// it lapses costs one more probe, whose refusal fences it again.
 pub(crate) const SOURCE_BUSY_FENCE_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
+/// How much a build grew, as its worker's supervisor measured it, and whether
+/// that ended the build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskGrowth {
+    /// The worker stopped the build for outgrowing its budget. Older clients
+    /// do not say why it was stopped; theirs count as this too.
+    Stopped(u64),
+    /// The build ended for another reason, perhaps on a budget raised
+    /// meanwhile, so the amount says nothing about the first budget.
+    Reached(u64),
+}
+
+impl DiskGrowth {
+    fn bytes(self) -> u64 {
+        let (Self::Stopped(bytes) | Self::Reached(bytes)) = self;
+        bytes
+    }
+}
+
 pub struct BuildCompletion {
     pub exit_code: i32,
     pub duration_ms: Option<u64>,
     pub bytes_transferred: Option<u64>,
     /// Attributed peak allocated output, including the starting artifact pool.
     pub disk_peak_output_bytes: Option<u64>,
-    /// Per-job growth from a settled worker-supervisor failure. This is only a
-    /// lower bound and never establishes a successful cold or warm footprint.
-    pub disk_peak_growth_bytes: Option<u64>,
+    /// Per-job growth from a settled worker-supervisor failure, or of a build
+    /// that outgrew its budget with its worker's leave. This is only a lower
+    /// bound and never establishes a successful cold or warm footprint.
+    pub disk_peak_growth_bytes: Option<DiskGrowth>,
     /// Complete, versioned allocation and retained-pool observations. These
     /// never replace cold evidence without a worker-validated pool condition.
     pub disk_observation: Option<rch_common::BuildDiskObservation>,
@@ -1607,6 +1627,18 @@ impl BuildHistory {
         Self::learned_footprint_from_book(&book, project_id, command, now)
     }
 
+    /// Whether a worker recently stopped this command, or its package set, for
+    /// outgrowing its disk budget. The stop counts even if a larger run is on
+    /// record: a build that starts on half its estimate is stopped far below
+    /// that run, and would be again (bd-xpan4.6).
+    pub(crate) fn stopped_for_disk_growth(&self, project_id: &str, command: &str) -> bool {
+        let now = Utc::now().timestamp();
+        let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
+        std::iter::once(footprint_key(project_id, command))
+            .chain(package_family_footprint_key(project_id, command))
+            .any(|key| book.has_budget_stop(&key, now))
+    }
+
     fn learned_footprint_from_book(
         book: &FootprintBook,
         project_id: &str,
@@ -1826,7 +1858,7 @@ impl BuildHistory {
         state: &ActiveBuildState,
         exit_code: i32,
         disk_peak_output_bytes: Option<u64>,
-        disk_peak_growth_bytes: Option<u64>,
+        disk_growth: Option<DiskGrowth>,
         disk_observation: Option<rch_common::BuildDiskObservation>,
         cancelled: bool,
     ) {
@@ -1899,7 +1931,7 @@ impl BuildHistory {
                 (non_pool_baseline.saturating_add(output_added), false)
             });
         let attributed_growth = cold_sample.map(|(growth, _)| growth).or_else(|| {
-            disk_peak_growth_bytes.filter(|_| {
+            disk_growth.map(DiskGrowth::bytes).filter(|_| {
                 state
                     .worker_endpoint
                     .as_ref()
@@ -1915,8 +1947,9 @@ impl BuildHistory {
         // caused by other writers usually ends below the reservation.
         let budget_stopped = exit_code == 137
             && state.disk_headroom_gib > 0
-            && disk_peak_growth_bytes.is_some_and(|bytes| {
-                bytes >= u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB
+            && disk_growth.is_some_and(|growth| {
+                matches!(growth, DiskGrowth::Stopped(bytes)
+                    if bytes >= u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB)
             });
         if let Some(growth) = growth {
             let exact_key = footprint_key(&state.project_id, &state.command);
@@ -4349,7 +4382,7 @@ impl BuildHistory {
             duration_ms,
             bytes_transferred,
             disk_peak_output_bytes,
-            disk_peak_growth_bytes,
+            disk_peak_growth_bytes: disk_growth,
             disk_observation,
             timing,
             cancellation,
@@ -4381,7 +4414,7 @@ impl BuildHistory {
                 || wrapper.is_none()
                 || exit_code == 0
                 || disk_peak_output_bytes.is_some()
-                || disk_peak_growth_bytes.is_some()
+                || disk_growth.is_some()
                 || disk_observation.is_some()
                 || cancellation.is_some())
         {
@@ -4390,9 +4423,12 @@ impl BuildHistory {
                 "prelaunch refusal conflicts with release evidence",
             ));
         }
-        if let Some(growth) = disk_peak_growth_bytes {
+        if let Some(growth) = disk_growth.map(DiskGrowth::bytes) {
+            let admitted = u64::from(state.disk_headroom_gib) * rch_common::BuildDiskBudget::GIB;
             let valid = state.location == BuildLocation::Remote
-                && exit_code == 137
+                // Stopped by its supervisor, or ended by itself on a budget
+                // that its worker had raised.
+                && (exit_code == 137 || growth > admitted)
                 && cancellation.is_none()
                 && disk_observation.is_none()
                 && growth <= i64::MAX as u64
@@ -4528,7 +4564,7 @@ impl BuildHistory {
                 &state,
                 exit_code,
                 disk_peak_output_bytes.filter(|_| record.cancellation.is_none()),
-                disk_peak_growth_bytes,
+                disk_growth,
                 disk_observation,
                 record.cancellation.is_some(),
             );
@@ -6489,7 +6525,7 @@ mod tests {
                     active.local_wrapper_id.as_deref(),
                     BuildCompletion {
                         disk_peak_output_bytes: Some(growth_gib * GIB),
-                        disk_peak_growth_bytes: Some(growth_gib * GIB),
+                        disk_peak_growth_bytes: Some(DiskGrowth::Stopped(growth_gib * GIB)),
                         ..disk_budget_completion(137)
                     },
                 )
@@ -7343,7 +7379,7 @@ mod tests {
         record_test_execution(&history, &active);
         let completion = |peak, growth, exit_code| BuildCompletion {
             disk_peak_output_bytes: peak,
-            disk_peak_growth_bytes: Some(growth),
+            disk_peak_growth_bytes: Some(DiskGrowth::Stopped(growth)),
             ..disk_budget_completion(exit_code)
         };
         let mut contradictory = completion(Some(80 * GIB), 2 * GIB, 137);
@@ -7444,6 +7480,7 @@ mod tests {
         let budget = rch_common::BuildDiskBudget {
             max_growth_bytes: 4 * GIB,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 10 * GIB,
             warm_policy: Some(rch_common::BuildDiskWarmPolicy {
                 cold_growth_bytes: 20 * GIB,
@@ -7463,7 +7500,7 @@ mod tests {
         // Above the 6 GiB expected of an unmeasured check, which would hide them.
         let completion = |growth| BuildCompletion {
             disk_peak_output_bytes: Some(5 * GIB),
-            disk_peak_growth_bytes: Some(growth),
+            disk_peak_growth_bytes: Some(DiskGrowth::Stopped(growth)),
             ..disk_budget_completion(137)
         };
         assert_eq!(
@@ -7528,6 +7565,7 @@ mod tests {
         let unguarded_fixture = rch_common::BuildDiskBudget {
             max_growth_bytes: 0,
             uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
             min_free_bytes: 0,
             warm_policy: None,
         };
@@ -7744,6 +7782,7 @@ mod tests {
             rch_common::BuildDiskBudget {
                 max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                 warm_policy: None,
             },
@@ -7913,6 +7952,7 @@ mod tests {
             let cold = rch_common::BuildDiskBudget {
                 max_growth_bytes: 102 * rch_common::BuildDiskBudget::GIB,
                 uncapped_growth_bytes: None,
+                growth_limit_bytes: None,
                 min_free_bytes: 10 * rch_common::BuildDiskBudget::GIB,
                 warm_policy: None,
             };

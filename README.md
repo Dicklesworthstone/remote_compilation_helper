@@ -3361,7 +3361,10 @@ Existing reservations keep their original limits.
 
 The cap applies after the learned or cold estimate and any explicit
 `disk_headroom_gib` request. It also limits cold retries. The protected
-free-space floor still applies. A low cap can cause the worker to stop a
+free-space floor still applies. Without a cap, a running build that
+[outgrows its allowance](docs/runbooks/build-disk-budgets.md#a-build-that-outgrows-its-budget)
+can get up to four times as much if the worker has the space. With a cap it
+never gets more than the cap, so a low cap can cause the worker to stop a
 build with `RCH-E330`. Preview the [budget and protected floor](docs/runbooks/build-disk-budgets.md#reading-a-workers-budget)
 with `rch admit --worker <id> -- cargo build --workspace`. When the cap
 reduces the allowance, `rch --json admit`

@@ -968,6 +968,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
                     Some(rch_common::BuildDiskBudget {
                         max_growth_bytes,
                         uncapped_growth_bytes: None,
+                        growth_limit_bytes: None,
                         min_free_bytes,
                         warm_policy: None,
                     })
@@ -1732,6 +1733,10 @@ async fn probe_capabilities(
         capabilities.staging_disk = Some(staging);
     }
 
+    #[cfg(unix)]
+    {
+        capabilities.build_disk_growth_version = rch_common::BuildDiskBudget::GROWTH_VERSION;
+    }
     #[cfg(unix)]
     if capabilities.measured_build_disk_gb().is_some() {
         let mut roots: Vec<_> = [&canonical_root, &alias_root]

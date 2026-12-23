@@ -641,6 +641,7 @@ mod tests {
                 ),
                 proptest::collection::vec(any::<[u64; 4]>(), 0..4),
                 proptest::option::of(any::<(u32, u64)>()),
+                any::<u32>(),
             )
                 .prop_map(
                     |(
@@ -659,6 +660,7 @@ mod tests {
                         (projects_root_ok, projects_root_issue, projects_root_checked_at_unix_ms),
                         reservations,
                         cpu,
+                        build_disk_growth_version,
                     )| {
                         WorkerCapabilities {
                             rustc_version,
@@ -702,6 +704,7 @@ mod tests {
                                     reserved_slots,
                                 },
                             ),
+                            build_disk_growth_version,
                             staging_disk: None,
                             tmp_disk_free_gb: None,
                             tmp_disk_total_gb: None,
