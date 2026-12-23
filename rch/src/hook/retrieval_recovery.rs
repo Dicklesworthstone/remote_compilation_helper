@@ -7414,6 +7414,7 @@ mod tests {
             overlay_paths: Vec::new(),
             overlay_deletions: Vec::new(),
             overlay_fingerprint: "c".repeat(64),
+            overlay_copy: None,
             submodules: Vec::new(),
             dependencies: Vec::new(),
             primary_directory: None,
@@ -9777,16 +9778,26 @@ mod tests {
 
     #[cfg(unix)]
     async fn run_go_fixture(command: &mut tokio::process::Command) -> std::process::Output {
+        run_published(command, Duration::from_secs(120))
+            .await
+            .expect("Go and rsync are required for the Go delivery regression")
+    }
+
+    /// Run a program that this test process may have published itself. A
+    /// sibling test that forks meanwhile holds a copy of the write descriptor
+    /// until its child execs, and running the program in that window fails
+    /// with ETXTBSY before it starts. Retry only that error.
+    #[cfg(unix)]
+    async fn run_published(
+        command: &mut tokio::process::Command,
+        bound: Duration,
+    ) -> std::io::Result<std::process::Output> {
         command.stdin(Stdio::null()).kill_on_drop(true);
-        // The published program was written by this test process. A sibling
-        // test that forks meanwhile holds a copy of that write descriptor
-        // until its child execs, and running the program in that window fails
-        // with ETXTBSY before it starts. Retry only that error.
         let mut attempts = 0;
         loop {
-            match tokio::time::timeout(Duration::from_secs(120), command.output())
+            match tokio::time::timeout(bound, command.output())
                 .await
-                .expect("Go output fixture exceeded its bound")
+                .expect("output fixture exceeded its bound")
             {
                 Err(error)
                     if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
@@ -9794,10 +9805,7 @@ mod tests {
                     attempts += 1;
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                result => {
-                    return result
-                        .expect("Go and rsync are required for the Go delivery regression");
-                }
+                result => return result,
             }
         }
     }
@@ -12644,10 +12652,8 @@ func TestValue(t *testing.T) {{
         use super::super::artifact_patterns::direct_compiler::NativeOutputDiscovery;
         use tokio::process::Command;
         async fn run(command: &mut Command) -> std::process::Output {
-            command.stdin(Stdio::null()).kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            let output = run_published(command, Duration::from_secs(20))
                 .await
-                .expect("native output fixture exceeded its bound")
                 .expect("GCC and rsync are required for the native delivery regression");
             assert!(output.status.success(), "{output:?}");
             output

@@ -1282,6 +1282,7 @@ fn clean_overlay_selection_identity_is_source_bound_and_per_job() {
         overlay_paths: vec![PathBuf::from("src/lib.rs")],
         overlay_deletions: Vec::new(),
         overlay_fingerprint: "first-overlay-fingerprint".to_string(),
+        overlay_copy: None,
         submodules: Vec::new(),
         dependencies: Vec::new(),
         primary_directory: None,
@@ -1393,7 +1394,7 @@ async fn clean_overlay_spec_requires_exactly_one_overlay_scope() {
 }
 
 #[tokio::test]
-async fn clean_overlay_spec_rejects_traversal_and_detects_source_churn() {
+async fn clean_overlay_spec_rejects_traversal_and_builds_the_admitted_files() {
     let _guard = test_guard!();
     assert!(normalize_clean_overlay_path(Path::new("../peer.rs")).is_err());
     assert!(normalize_clean_overlay_path(Path::new("/absolute.rs")).is_err());
@@ -1403,8 +1404,21 @@ async fn clean_overlay_spec_rejects_traversal_and_detects_source_churn() {
     assert!(non_ascii.to_string().contains("only ASCII"));
 
     let repo = init_clean_overlay_test_repo();
-    std::fs::write(repo.path().join("src/lib.rs"), "pub fn overlay() {}\n")
-        .expect("write overlay source");
+    let live = repo.path().join("src/lib.rs");
+    std::fs::write(&live, "pub fn overlay() {}\n").expect("write overlay source");
+    // Modes and times travel with the upload; a folder that its owner may not
+    // write must not keep the copy from being removed.
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::set_permissions(
+        repo.path().join("src"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let admitted_at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::File::open(&live)
+        .unwrap()
+        .set_modified(admitted_at)
+        .unwrap();
     let spec = prepare_clean_overlay_spec(
         repo.path(),
         Some("HEAD".to_string()),
@@ -1415,22 +1429,37 @@ async fn clean_overlay_spec_rejects_traversal_and_detects_source_churn() {
     .await
     .expect("prepare clean overlay")
     .expect("clean-overlay spec");
-    spec.verify_overlay_unchanged(repo.path())
-        .expect("unchanged overlay");
+    spec.verify_overlay_unchanged().expect("unchanged overlay");
+    let copy = spec.overlay_root().to_path_buf();
+    assert!(!copy.starts_with(repo.path()));
+    let copied = std::fs::metadata(copy.join("src/lib.rs")).unwrap();
+    assert_eq!(copied.permissions().mode() & 0o777, 0o640);
+    assert_eq!(copied.modified().unwrap(), admitted_at);
+    let private = std::fs::metadata(copy.parent().unwrap()).unwrap();
+    assert_eq!(private.permissions().mode() & 0o777, 0o700);
 
-    std::fs::write(
-        repo.path().join("src/lib.rs"),
-        "pub fn changed_again() {}\n",
+    std::fs::write(&live, "pub fn changed_again() {}\n").expect("mutate overlay source");
+    spec.verify_overlay_unchanged()
+        .expect("an edit in the checkout must not end an admitted build");
+    assert_eq!(
+        std::fs::read_to_string(copy.join("src/lib.rs")).unwrap(),
+        "pub fn overlay() {}\n"
+    );
+
+    let clone = spec.clone();
+    drop(spec);
+    assert!(copy.exists(), "a clone still uses the copy");
+    drop(clone);
+    assert!(!copy.parent().unwrap().exists());
+    std::fs::set_permissions(
+        repo.path().join("src"),
+        std::fs::Permissions::from_mode(0o755),
     )
-    .expect("mutate overlay source");
-    let error = spec
-        .verify_overlay_unchanged(repo.path())
-        .expect_err("source churn must fail closed");
-    assert!(error.to_string().contains("changed after admission"));
+    .unwrap();
 }
 
 #[tokio::test]
-async fn clean_overlay_post_admission_spelling_drift_fails_closed() {
+async fn clean_overlay_post_admission_rename_keeps_the_admitted_file() {
     let _guard = test_guard!();
     let repo = init_clean_overlay_test_repo();
     let spec = prepare_clean_overlay_spec(
@@ -1449,14 +1478,13 @@ async fn clean_overlay_post_admission_spelling_drift_fails_closed() {
         repo.path().join("src/LIB.rs"),
     )
     .expect("change selected path spelling");
-    let error = spec
-        .verify_overlay_unchanged(repo.path())
-        .expect_err("post-admission spelling drift must fail closed");
-    assert!(
-        error
-            .to_string()
-            .contains("spelling does not exactly match")
-    );
+    spec.verify_overlay_unchanged()
+        .expect("a rename in the checkout must not end an admitted build");
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, false)
+        .await
+        .unwrap();
+    assert!(selected.contains_key(Path::new("src/lib.rs")));
+    assert!(!selected.contains_key(Path::new("src/LIB.rs")));
 }
 
 #[tokio::test]
@@ -1616,9 +1644,13 @@ async fn clean_overlay_directory_accepts_base_path_rename() {
         .unwrap();
     assert!(!selected.contains_key(Path::new("src/lib.rs")));
     assert!(selected.contains_key(Path::new("src/renamed.rs")));
-    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    spec.verify_overlay_unchanged().unwrap();
+    // A deleted file that comes back later was not part of what was admitted.
     std::fs::write(repo.path().join("src/lib.rs"), "pub fn reappeared() {}\n").unwrap();
-    assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+    let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, false)
+        .await
+        .unwrap();
+    assert!(!selected.contains_key(Path::new("src/lib.rs")));
 }
 
 #[tokio::test]
@@ -1665,9 +1697,21 @@ async fn clean_overlay_selected_deletion_keeps_unselected_base_inputs_and_binds_
         .unwrap()
         .unwrap();
     assert_ne!(spec.overlay_fingerprint, base.overlay_fingerprint);
-    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    spec.verify_overlay_unchanged().unwrap();
     std::fs::write(repo.path().join("src/REMOVED.rs"), "case alias\n").unwrap();
-    assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+    spec.verify_overlay_unchanged().unwrap();
+    // A new run sees the checkout as it is now.
+    assert!(
+        prepare_clean_overlay_spec(
+            repo.path(),
+            Some("HEAD".into()),
+            true,
+            vec!["src/removed.rs".into()],
+            false,
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -1708,9 +1752,8 @@ async fn clean_overlay_selected_deletion_covers_removed_directories_without_stal
             .collect::<Vec<_>>();
         assert!(!paths.iter().any(|path| path.starts_with("src/old")));
         assert!(paths.iter().any(|path| path == Path::new("src/lib.rs")));
-        spec.verify_overlay_unchanged(repo.path()).unwrap();
         std::fs::create_dir(repo.path().join("src/old")).unwrap();
-        assert!(spec.verify_overlay_unchanged(repo.path()).is_err());
+        spec.verify_overlay_unchanged().unwrap();
         std::fs::rename(
             repo.path().join("src/old"),
             retained.join(format!("reappeared-{}", spec.overlay_paths.len())),
@@ -1736,7 +1779,7 @@ async fn clean_overlay_selected_deletion_can_leave_a_selected_directory_empty() 
     .unwrap()
     .unwrap();
     assert_eq!(spec.overlay_deletions, [PathBuf::from("src/lib.rs")]);
-    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    spec.verify_overlay_unchanged().unwrap();
     let selected = selected_clean_overlay_cargo_tree(repo.path(), &spec, false)
         .await
         .unwrap();
@@ -1999,7 +2042,7 @@ fn selected_source_namespace() {
             assert!(String::from_utf8_lossy(&output.stdout).contains("deleted input returned"));
         }
     }
-    spec.verify_overlay_unchanged(repo.path()).unwrap();
+    spec.verify_overlay_unchanged().unwrap();
 }
 
 #[tokio::test]
@@ -2594,7 +2637,7 @@ async fn clean_overlay_submodule_archive_and_cargo_inventory_use_pin_not_dirty_o
     validate_clean_overlay_cargo_sources(&app, &spec, "cargo check")
         .await
         .unwrap();
-    spec.verify_overlay_unchanged(&app).unwrap();
+    spec.verify_overlay_unchanged().unwrap();
     spec.verify_archive_attributes(&app).await.unwrap();
     let selected = spec
         .submodules
@@ -16686,15 +16729,24 @@ async fn registered_preflight_rejection_sends_heartbeat_and_stops_guard() {
         BuildHeartbeatPhase::SyncUp,
         Some("source_validation".to_string()),
     );
-    let first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
+    let mut first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
         .await
         .expect("initial interval heartbeat")
         .unwrap();
+    // Here, too, the loop's first tick can predate the phase update, which
+    // does count as progress.
+    if first.detail.as_deref() == Some("build_started") {
+        first = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
+            .await
+            .expect("heartbeat after the phase update")
+            .unwrap();
+    }
     let next = tokio::time::timeout(Duration::from_secs(6), received_rx.recv())
         .await
         .expect("periodic preflight heartbeat")
         .unwrap();
     assert_eq!(first.build_id, 72);
+    assert_eq!(first.detail.as_deref(), Some("source_validation"));
     assert_eq!(next.build_id, first.build_id);
     assert_eq!(next.progress_counter, first.progress_counter);
     assert_eq!(next.detail.as_deref(), Some("source_validation"));
