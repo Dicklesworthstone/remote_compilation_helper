@@ -12,6 +12,19 @@ use std::process::Command;
 use std::sync::{Barrier, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 
+/// A listener address for a test that gives up its port and binds it again.
+/// On 127.0.0.1 any other test may be handed that port in between. Linux gives
+/// every 127/8 address its own ports, so `net` (one per test) and the process
+/// id keep this one free. Other systems have only 127.0.0.1.
+fn own_loopback(net: u8) -> String {
+    let [.., high, low] = std::process::id().to_be_bytes();
+    if cfg!(target_os = "linux") {
+        format!("127.{net}.{high}.{low}:0")
+    } else {
+        "127.0.0.1:0".to_owned()
+    }
+}
+
 struct Fixture {
     _temporary: tempfile::TempDir,
     root: PathBuf,
@@ -657,7 +670,7 @@ fn automatic_recovery_budget_is_durable_and_exhaustion_requires_explicit_recover
 fn automatic_recovery_keeps_its_bound_ephemeral_endpoint_reserved() {
     let fixture = Fixture::new();
     let mut first = fixture.spec(321, 34);
-    first.address = "127.0.0.1:0".into();
+    first.address = own_loopback(34);
     let store = fixture.open();
     store.submit(first.clone()).unwrap();
     let claim = store.claim_next().unwrap().unwrap();
@@ -1497,7 +1510,7 @@ fn acknowledgment_preserves_installation_history_without_claiming_a_new_install(
 fn ephemeral_listener_address_is_retained_for_explicit_resume_after_restart() {
     let fixture = Fixture::new();
     let mut spec = fixture.spec(122, 1);
-    spec.address = "127.0.0.1:0".to_owned();
+    spec.address = own_loopback(122);
     let store = fixture.open();
     store.submit(spec.clone()).unwrap();
     let claim = store.claim_next().unwrap().unwrap();
@@ -1506,7 +1519,7 @@ fn ephemeral_listener_address_is_retained_for_explicit_resume_after_restart() {
     assert_ne!(actual.port(), 0);
     claim.listening(actual).unwrap();
     let running = store.status(&spec.id).unwrap().unwrap();
-    assert_eq!(running.address, "127.0.0.1:0");
+    assert_eq!(running.address, spec.address);
     assert_eq!(running.listen_address, Some(actual.to_string()));
     uncertain(claim);
     assert!(
@@ -1523,7 +1536,7 @@ fn ephemeral_listener_address_is_retained_for_explicit_resume_after_restart() {
     let queued = reopened
         .resume(&spec.id, fixture.root.join("resumed-port"), None)
         .unwrap();
-    assert_eq!(queued.address, "127.0.0.1:0");
+    assert_eq!(queued.address, spec.address);
     assert!(queued.listen_address.is_none());
     let recovery = reopened.claim_next().unwrap().unwrap();
     assert_eq!(recovery.spec().address, actual.to_string());
