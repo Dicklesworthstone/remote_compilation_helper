@@ -3876,6 +3876,11 @@ async fn execute_remote_compilation_inner(
     // Only the durable POSIX path can retain complete, identity-bound Cargo
     // records across a wrapper disconnect. Validate the caller's original
     // command before adding the execution-only JSON option to a managed one.
+    if reporter.cargo_json_stdout
+        && let Some(session) = recovery_session.as_mut()
+    {
+        session.capture_for_caller_json(kind, policy_command)?;
+    }
     let cargo_output_capture = recovery_session
         .as_ref()
         .and_then(recovery::RecoverySession::cargo_output_capture)
