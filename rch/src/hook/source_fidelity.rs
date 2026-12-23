@@ -865,7 +865,7 @@ async fn capture_clean_overlay_manifest(
         Path::new(&local_root) == spec.repository_root,
         "clean-overlay receipt root differs from its selected Git root"
     );
-    spec.verify_overlay_unchanged(Path::new(&local_root))?;
+    spec.verify_overlay_unchanged()?;
     spec.verify_archive_attributes(Path::new(&local_root))
         .await?;
     let (include_patterns, exclude_patterns, delete_extraneous, checksum_transfer) =
@@ -912,7 +912,7 @@ async fn capture_clean_overlay_manifest(
         &spec.overlay_deletions,
     )
     .await?;
-    let hash_root = PathBuf::from(&local_root);
+    let hash_root = spec.overlay_root().to_path_buf();
     let declaration_paths = if entry.is_primary && pipeline.dependency_runtime().is_some() {
         rch_common::node_workspace::declaration_paths(
             spec.invocation_directory
@@ -934,7 +934,7 @@ async fn capture_clean_overlay_manifest(
     })
     .await
     .context("join clean-overlay source-content hashing")??;
-    spec.verify_overlay_unchanged(Path::new(&local_root))?;
+    spec.verify_overlay_unchanged()?;
     spec.verify_archive_attributes(Path::new(&local_root))
         .await?;
     let filter_policy = SourceContentFilterPolicy {
@@ -4359,15 +4359,8 @@ exit "$status"
             entry.root_hash.clone(),
             TransferConfig::default(),
         )
-        .with_remote_path_override(entry.remote_root.clone())
-        .with_sync_include_patterns(
-            clean_overlay_include_patterns(&spec.repository_root, &spec.live_overlay_paths())
-                .unwrap(),
-        )
-        .with_clean_overlay_deletions(&spec.overlay_deletions)
-        .unwrap()
-        .with_sync_delete(false)
-        .with_sync_checksum(true);
+        .with_remote_path_override(entry.remote_root.clone());
+        let pipeline = spec.upload_overlay_only(pipeline).unwrap();
         (entry, pipeline)
     }
 
@@ -5125,6 +5118,18 @@ exit "$status"
         .await
         .unwrap()
         .unwrap();
+        // While the build waits for a worker, one selected file is edited, one
+        // disappears and one becomes a link. Receipt and upload keep the
+        // admitted files (bd-epclq).
+        std::fs::write(root.join("src/lib.rs"), "pub fn edited_while_queued() {}\n").unwrap();
+        for name in ["changed.txt", "added.txt"] {
+            std::fs::rename(
+                root.join("overlay-dir").join(name),
+                root.join(format!("moved-{name}")),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink("/etc/passwd", root.join("overlay-dir/added.txt")).unwrap();
         let remote = tempfile::tempdir().unwrap().keep();
         let (entry, pipeline) = clean_overlay_receipt_pipeline(&spec, &remote);
         let prepared = prepare_clean_overlay_source_content_root(0, &entry, &pipeline, &spec)
@@ -5189,16 +5194,12 @@ exit "$status"
         tar::Archive::new(archive.reopen().unwrap())
             .unpack(&remote)
             .unwrap();
-        for path in pipeline
-            .enumerate_source_content_selection()
+        let upload = pipeline
+            .local_source_sync_for_test(&WorkerConfig::default(), &remote)
+            .output()
             .await
-            .unwrap()
-            .0
-        {
-            let target = remote.join(&path);
-            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-            std::fs::copy(spec.repository_root.join(&path), target).unwrap();
-        }
+            .unwrap();
+        assert!(upload.status.success(), "{upload:?}");
         let payload = remote_manifest_payload(&prepared.manifest).unwrap();
         let verified = run_source_verifier(&prepared.manifest, &payload, None, true);
         assert!(verified.status.success(), "{verified:?}");
@@ -5216,16 +5217,16 @@ exit "$status"
         let refused = run_source_verifier(&prepared.manifest, &payload, None, true);
         assert!(!refused.status.success());
         assert!(refused.stdout.is_empty());
+        // The private copy itself is still checked before every use.
         std::fs::write(
-            root.join("src/lib.rs"),
-            "pub fn changed_after_admission() {}\n",
+            spec.overlay_root().join("src/lib.rs"),
+            "pub fn damaged_copy() {}\n",
         )
         .unwrap();
-        assert!(
-            verify_local_source_content_manifest(&prepared)
-                .await
-                .is_err()
-        );
+        let error = verify_local_source_content_manifest(&prepared)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed after admission"));
     }
 
     #[cfg(unix)]
@@ -5474,13 +5475,18 @@ exit "$status"
         // removed. This is a local skeleton boundary, not an SSH execution.
         std::fs::write(namespace.path().join("src/removed.rs"), b"").unwrap();
         assert!(clean_overlay_namespace_pipeline(&prepared).await.is_err());
-        // Reappearance of a deleted caller input also invalidates the receipt.
+        // A deleted file that comes back in the checkout is an edit after
+        // admission: the build keeps the admitted files (bd-epclq). In the
+        // private copy it still invalidates the receipt.
         std::fs::write(root.join("src/removed.rs"), "reappeared\n").unwrap();
-        assert!(
-            verify_local_source_content_manifest(&prepared)
-                .await
-                .is_err()
-        );
+        verify_local_source_content_manifest(&prepared)
+            .await
+            .unwrap();
+        std::fs::write(spec.overlay_root().join("src/removed.rs"), "reappeared\n").unwrap();
+        let error = verify_local_source_content_manifest(&prepared)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("reappeared after admission"));
         assert_eq!(
             std::fs::read(root.join("saved-removed.rs")).unwrap(),
             b"removed leaf\n"
@@ -5556,12 +5562,21 @@ exit "$status"
         verify_local_source_content_manifest(&prepared)
             .await
             .unwrap();
+        // Only the private copy counts after admission (bd-epclq).
         std::fs::write(root.join("src/lib.rs"), "pub fn reappeared() {}\n").unwrap();
-        assert!(
-            verify_local_source_content_manifest(&prepared)
-                .await
-                .is_err()
-        );
+        verify_local_source_content_manifest(&prepared)
+            .await
+            .unwrap();
+        std::fs::create_dir(spec.overlay_root().join("src")).unwrap();
+        std::fs::write(
+            spec.overlay_root().join("src/lib.rs"),
+            "pub fn reappeared() {}\n",
+        )
+        .unwrap();
+        let error = verify_local_source_content_manifest(&prepared)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("reappeared after admission"));
     }
 
     #[cfg(unix)]
@@ -5949,6 +5964,7 @@ exit "$status"
             overlay_paths,
             overlay_deletions: Vec::new(),
             overlay_fingerprint: overlay_fingerprint.to_owned(),
+            overlay_copy: None,
             submodules: Vec::new(),
             dependencies,
             primary_directory: None,

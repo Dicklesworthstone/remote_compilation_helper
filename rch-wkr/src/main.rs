@@ -42,7 +42,7 @@ use clap::{Parser, Subcommand};
 use rch_common::types::{DiskMount, WorkerDiskMounts};
 use rch_common::{DEFAULT_ALIAS_PROJECT_ROOT, DEFAULT_CANONICAL_PROJECT_ROOT, WorkerCapabilities};
 use rch_common::{LogConfig, init_logging};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 #[derive(Parser)]
 #[command(name = "rch-wkr")]
@@ -94,6 +94,16 @@ enum Commands {
     #[cfg(unix)]
     #[command(hide = true)]
     PruneScratch { root: std::path::PathBuf },
+    /// Internal report behind `rch gc --scratch`: idle build temp folders.
+    #[cfg(unix)]
+    #[command(hide = true)]
+    ScratchGc {
+        /// Remove the idle entries instead of only listing them.
+        #[arg(long)]
+        apply: bool,
+        #[arg(required = true)]
+        bases: Vec<std::path::PathBuf>,
+    },
     /// Recheck transfer-discovered targets under the worker GC guards.
     #[cfg(unix)]
     #[command(hide = true)]
@@ -659,6 +669,10 @@ fn main() -> Result<()> {
         return staging_gc::prune_scratch(root);
     }
     #[cfg(unix)]
+    if let Commands::ScratchGc { apply, bases } = &cli.command {
+        return staging_gc::scratch_gc(bases, *apply);
+    }
+    #[cfg(unix)]
     if let Commands::CollectIdleCaches {
         per_job,
         idle_minutes,
@@ -866,6 +880,10 @@ async fn run_worker(cli: Cli) -> Result<()> {
         #[cfg(unix)]
         Commands::PruneScratch { .. } => {
             anyhow::bail!("prune-scratch requires the synchronous worker entry point")
+        }
+        #[cfg(unix)]
+        Commands::ScratchGc { .. } => {
+            anyhow::bail!("scratch-gc requires the synchronous worker entry point")
         }
         #[cfg(unix)]
         Commands::CollectIdleCaches { .. } => {
@@ -1392,7 +1410,9 @@ async fn probe_tool_status(
 /// aliases. Run concurrently so one stalled compiler cannot suppress every
 /// other tool's evidence. PATH is the actual worker execution PATH; no custom
 /// compiler locations or well-known fallback installations are substituted.
+/// A tool that `checks` still vouches for is present without a new start.
 async fn probe_native_tools(
+    checks: &KeptToolChecks,
     path_var: Option<std::ffi::OsString>,
     deadline: tokio::time::Instant,
 ) -> (rch_common::types::NativeToolCapabilities, Vec<String>) {
@@ -1405,6 +1425,15 @@ async fn probe_native_tools(
     };
     let mut probes = tokio::task::JoinSet::new();
     for &name in rch_common::patterns::NATIVE_BUILD_TOOLS {
+        let generation = checks.generation(&[name], path_var.as_deref(), None);
+        if checks
+            .find(&format!("native:{name}"), generation.as_deref())
+            .is_some()
+        {
+            facts.pending.retain(|pending| pending != name);
+            facts.present.push(name.to_owned());
+            continue;
+        }
         let mut command = tokio::process::Command::new(name);
         command.arg("--version");
         if let Some(path) = &path_var {
@@ -1412,20 +1441,24 @@ async fn probe_native_tools(
         } else {
             command.env_remove("PATH");
         }
-        probes.spawn(async move { (name, probe_tool_status(command, name, deadline).await) });
+        probes.spawn(async move {
+            let outcome = probe_tool_status(command, name, deadline).await;
+            (name, generation, outcome)
+        });
     }
     let mut warnings = Vec::new();
     while let Some(result) = probes.join_next().await {
         match result {
-            Ok((name, ToolProbeOutcome::Present)) => {
+            Ok((name, generation, ToolProbeOutcome::Present)) => {
                 facts.pending.retain(|pending| pending != name);
                 facts.present.push(name.to_owned());
+                checks.record(&format!("native:{name}"), generation, String::new(), None);
             }
-            Ok((name, ToolProbeOutcome::Absent)) => {
+            Ok((name, _, ToolProbeOutcome::Absent)) => {
                 facts.pending.retain(|pending| pending != name);
                 facts.absent.push(name.to_owned());
             }
-            Ok((_, ToolProbeOutcome::Pending(warning))) => warnings.push(warning),
+            Ok((_, _, ToolProbeOutcome::Pending(warning))) => warnings.push(warning),
             Err(error) => warnings.push(format!("native tool probe task failed: {error}")),
         }
     }
@@ -1437,7 +1470,7 @@ async fn probe_native_tools(
 
 #[cfg(all(test, unix))]
 mod native_tool_probe_tests {
-    use super::{probe_declared_tools, probe_native_tools};
+    use super::{KeptToolChecks, probe_declared_tools, probe_native_tools};
     use std::path::Path;
     use std::time::Duration;
 
@@ -1460,8 +1493,12 @@ mod native_tool_probe_tests {
         );
         install_tool(root.path(), "clang++", "#!/bin/sh\nexit 0\n");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let (facts, warnings) =
-            probe_native_tools(Some(root.path().as_os_str().to_owned()), deadline).await;
+        let (facts, warnings) = probe_native_tools(
+            &KeptToolChecks::load(None),
+            Some(root.path().as_os_str().to_owned()),
+            deadline,
+        )
+        .await;
         assert_eq!(facts.present, ["cc", "clang++"]);
         assert!(facts.pending.is_empty(), "{facts:?}: {warnings:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
@@ -1492,6 +1529,7 @@ mod native_tool_probe_tests {
         let (facts, warnings) = tokio::time::timeout(
             Duration::from_secs(5),
             probe_native_tools(
+                &KeptToolChecks::load(None),
                 Some(root.path().as_os_str().to_owned()),
                 started + Duration::from_secs(2),
             ),
@@ -1528,6 +1566,7 @@ mod native_tool_probe_tests {
             "#!/bin/sh\nprintf started > \"$0.started\"\n",
         );
         let (facts, warnings) = probe_native_tools(
+            &KeptToolChecks::load(None),
             Some(root.path().as_os_str().to_owned()),
             tokio::time::Instant::now(),
         )
@@ -1544,6 +1583,40 @@ mod native_tool_probe_tests {
                 .all(|warning| warning.contains("before spawn"))
         );
         assert!(!root.path().join("gcc.started").exists());
+    }
+
+    #[tokio::test]
+    async fn a_kept_check_expires_and_belongs_to_the_same_files() {
+        let root = tempfile::tempdir().unwrap();
+        install_tool(root.path(), "cc", "#!/bin/sh\nexit 0\n");
+        let path = Some(root.path().as_os_str().to_owned());
+        let file = root.path().join("cache/rch/tool-checks.json");
+        let checks = KeptToolChecks::load(Some(file.clone()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (facts, warnings) = probe_native_tools(&checks, path.clone(), deadline).await;
+        assert_eq!(facts.present, ["cc"], "{warnings:?}");
+        checks.save().unwrap();
+
+        let mut checks = KeptToolChecks::load(Some(file));
+        let generation = checks.generation(&["cc"], path.as_deref(), None);
+        assert!(generation.is_some());
+        assert_eq!(checks.kept.keys().collect::<Vec<_>>(), ["native:cc"]);
+        assert!(checks.find("native:cc", generation.as_deref()).is_some());
+        assert!(checks.find("cc", generation.as_deref()).is_none());
+        assert!(checks.find("native:cc", None).is_none());
+        // An expired deadline starts nothing, so this answer is the kept one.
+        let expired = tokio::time::Instant::now();
+        let (facts, _) = probe_native_tools(&checks, path.clone(), expired).await;
+        assert_eq!(facts.present, ["cc"]);
+
+        install_tool(root.path(), "cc", "#!/bin/sh\nexit 1\n");
+        let replaced = checks.generation(&["cc"], path.as_deref(), None);
+        assert_ne!(replaced, generation);
+        assert!(checks.find("native:cc", replaced.as_deref()).is_none());
+
+        let kept = checks.kept.get_mut("native:cc").unwrap();
+        kept.checked_at -= super::INVENTORY_FRESH_MS;
+        assert!(checks.find("native:cc", generation.as_deref()).is_none());
     }
 }
 
@@ -1617,25 +1690,39 @@ async fn probe_capabilities(
     // Observe them concurrently under one deadline so one broken installation
     // cannot block health refresh or suppress unrelated capability facts.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let (path, home) = (path_var.as_deref(), home.as_deref());
+    // rustc and Cargo are started for every report: they decide whether this
+    // worker gets Rust builds at all.
+    let checks =
+        KeptToolChecks::load(dirs::cache_dir().map(|cache| cache.join("rch/tool-checks.json")));
     let (rustc, bun, node, npm, nix, go, zig, cargo_zigbuild) = tokio::join!(
         probe_runtime_version("rustc", &["--version"], deadline),
-        probe_runtime_version("bun", &["--version"], deadline),
-        probe_runtime_version("node", &["--version"], deadline),
-        probe_runtime_version("npm", &["--version"], deadline),
+        kept_runtime_version(&checks, "bun", &["--version"], deadline, path, home),
+        kept_runtime_version(&checks, "node", &["--version"], deadline, path, home),
+        kept_runtime_version(&checks, "npm", &["--version"], deadline, path, home),
         async {
             // A working Nix binary without a populated store cannot build
             // derivations, so it must not enable Nix routing.
             if nix_store_is_populated() {
-                probe_runtime_version("nix", &["--version"], deadline).await
+                kept_runtime_version(&checks, "nix", &["--version"], deadline, path, home).await
             } else {
                 (None, None)
             }
         },
-        probe_runtime_version("go", &["version"], deadline),
-        probe_runtime_version("zig", &["version"], deadline),
+        kept_runtime_version(&checks, "go", &["version"], deadline, path, home),
+        kept_runtime_version(&checks, "zig", &["version"], deadline, path, home),
         // cargo-zigbuild rejects `cargo zigbuild --version`; invoke the
         // hyphenated binary. Both this and Zig must work for has_zig().
-        probe_runtime_version("cargo-zigbuild", &["--version"], deadline),
+        kept_runtime_version(
+            &checks,
+            "cargo-zigbuild",
+            &["--version"],
+            deadline,
+            path,
+            home
+        ),
     );
     capabilities.rustc_version = rustc.0.as_deref().and_then(parse_rustc_version_stdout);
     capabilities.bun_version = bun.0;
@@ -1681,8 +1768,12 @@ async fn probe_capabilities(
     let tool_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let (tool_results, (native_tools, native_warnings)) = tokio::join!(
         probe_declared_tools(tool_probe, tool_deadline),
-        probe_native_tools(std::env::var_os("PATH"), tool_deadline),
+        probe_native_tools(&checks, path_var.clone(), tool_deadline),
     );
+    if let Err(error) = checks.save() {
+        // Only the cost of the next report depends on this file.
+        debug!("Tool checks were not kept: {error:#}");
+    }
     capabilities.tools_present = tool_results.present;
     capabilities.tools_absent = tool_results.absent;
     capabilities.tools_pending = tool_results.pending;
@@ -2235,6 +2326,209 @@ async fn cached_rustup_inventory(
     components.sort();
     components.dedup();
     Ok((cache.toolchains, components, warnings))
+}
+
+const KEPT_TOOL_CHECKS_LIMIT: u64 = 256 * 1024;
+
+/// Successful checks of tools outside rustup, kept for [`INVENTORY_FRESH_MS`]
+/// and shared by the reports to every dispatcher.
+///
+/// Each daemon asks each worker for a report about every 30 s. Starting npm,
+/// node, the compilers and the build tools for all of them cost up to 1.2 of a
+/// worker's 8 cores (bd-cm0j8). A kept answer belongs to the files that would
+/// run, so a replaced, shadowed or removed tool is started again at once. A
+/// failed check is never kept, and without a usable file every tool is started.
+/// What a wrapper script starts in turn is not seen: such a change can go
+/// unnoticed until the answer expires.
+struct KeptToolChecks {
+    file: Option<std::path::PathBuf>,
+    kept: std::collections::BTreeMap<String, KeptToolCheck>,
+    observed: std::sync::Mutex<std::collections::BTreeMap<String, KeptToolCheck>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptToolCheckFile {
+    schema: u32,
+    checks: std::collections::BTreeMap<String, KeptToolCheck>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct KeptToolCheck {
+    generation: String,
+    checked_at: i64,
+    version: String,
+    warning: Option<String>,
+}
+
+impl KeptToolChecks {
+    fn load(file: Option<std::path::PathBuf>) -> Self {
+        Self {
+            kept: file.as_deref().and_then(Self::read).unwrap_or_default(),
+            file,
+            observed: std::sync::Mutex::default(),
+        }
+    }
+
+    fn read(file: &std::path::Path) -> Option<std::collections::BTreeMap<String, KeptToolCheck>> {
+        use std::io::Read;
+        std::fs::metadata(file)
+            .ok()
+            .filter(|metadata| metadata.is_file())?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(KEPT_TOOL_CHECKS_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > KEPT_TOOL_CHECKS_LIMIT {
+            return None;
+        }
+        serde_json::from_slice::<KeptToolCheckFile>(&bytes)
+            .ok()
+            .filter(|kept| kept.schema == 1)
+            .map(|kept| kept.checks)
+    }
+
+    /// Identify the files that `names` can resolve to, and the environment that
+    /// the tools read. `None` means that the answer must not be kept.
+    fn generation(
+        &self,
+        names: &[&str],
+        path_var: Option<&std::ffi::OsStr>,
+        home: Option<&std::ffi::OsStr>,
+    ) -> Option<String> {
+        self.file.as_ref()?;
+        let mut digest = blake3::Hasher::new();
+        digest.update(b"rch-tool-check-v1");
+        digest.update(std::env::current_dir().ok()?.as_os_str().as_encoded_bytes());
+        let mut environment = std::env::vars_os()
+            .filter(|(name, _)| tool_environment_variable(name))
+            .collect::<Vec<_>>();
+        environment.sort();
+        for (name, value) in environment
+            .iter()
+            .map(|(name, value)| (name.as_os_str(), Some(value.as_os_str())))
+            .chain([
+                (std::ffi::OsStr::new("PATH"), path_var),
+                (std::ffi::OsStr::new("HOME"), home),
+            ])
+        {
+            digest.update(name.as_encoded_bytes());
+            digest.update(&[0]);
+            digest.update(value.map_or(b"unset".as_slice(), |value| value.as_encoded_bytes()));
+            digest.update(&[0]);
+        }
+        let mut directories = path_var
+            .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        directories.extend(tool_fallback_directories(home));
+        if let Some(home) = home {
+            directories.push(std::path::Path::new(home).join(".bun/bin"));
+        }
+        for name in names {
+            for candidate in directories
+                .iter()
+                .flat_map(|directory| {
+                    tool_name_candidates(name)
+                        .into_iter()
+                        .map(move |file| directory.join(file))
+                })
+                .filter(|candidate| candidate.is_file())
+            {
+                // No contents are read, so the byte budget stays unused.
+                fingerprint_inventory_file(&mut digest, &candidate, false, &mut 0).ok()?;
+            }
+            digest.update(b"end");
+        }
+        Some(digest.finalize().to_hex().to_string())
+    }
+
+    fn find(&self, key: &str, generation: Option<&str>) -> Option<&KeptToolCheck> {
+        self.kept.get(key).filter(|check| {
+            Some(check.generation.as_str()) == generation
+                && inventory_fresh(check.checked_at, current_unix_ms(), false)
+        })
+    }
+
+    /// Remember a check that succeeded. `generation` was taken before the tool
+    /// started, so a tool replaced meanwhile no longer matches it.
+    fn record(
+        &self,
+        key: &str,
+        generation: Option<String>,
+        version: String,
+        warning: Option<String>,
+    ) {
+        if let Some(generation) = generation {
+            self.observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    key.to_owned(),
+                    KeptToolCheck {
+                        generation,
+                        checked_at: current_unix_ms(),
+                        version,
+                        warning,
+                    },
+                );
+        }
+    }
+
+    /// Add this report's new answers to the file. Reports can overlap: the file
+    /// is replaced whole, and an answer lost to another report costs one start.
+    fn save(&self) -> Result<()> {
+        let observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(file) = self.file.as_deref().filter(|_| !observed.is_empty()) else {
+            return Ok(());
+        };
+        let directory = file.parent().context("tool check file has no directory")?;
+        std::fs::create_dir_all(directory)?;
+        let mut checks = Self::read(file).unwrap_or_default();
+        checks.extend(observed);
+        let mut replacement = tempfile::NamedTempFile::new_in(directory)?;
+        serde_json::to_writer(&mut replacement, &KeptToolCheckFile { schema: 1, checks })?;
+        replacement.persist(file)?;
+        Ok(())
+    }
+}
+
+fn tool_environment_variable(name: &std::ffi::OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    inventory_environment_variable(name)
+        || ["NODE", "NPM", "BUN", "NIX", "GO", "ZIG"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
+
+/// [`probe_runtime_version_in`], unless a kept answer still applies.
+async fn kept_runtime_version(
+    checks: &KeptToolChecks,
+    name: &str,
+    args: &[&str],
+    deadline: tokio::time::Instant,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> (Option<String>, Option<String>) {
+    // npm is a script that node runs.
+    let names = if name == "npm" {
+        vec![name, "node"]
+    } else {
+        vec![name]
+    };
+    let generation = checks.generation(&names, path_var, home);
+    if let Some(kept) = checks.find(name, generation.as_deref()) {
+        return (Some(kept.version.clone()), kept.warning.clone());
+    }
+    let (version, warning) = probe_runtime_version_in(name, args, deadline, path_var, home).await;
+    if let Some(version) = &version {
+        checks.record(name, generation, version.clone(), warning.clone());
+    }
+    (version, warning)
 }
 
 /// Observe one optional runtime without allowing its wrapper to monopolize
@@ -3579,13 +3873,30 @@ fn tool_name_candidates(name: &str) -> Vec<String> {
     names
 }
 
+/// Where a tool may live when PATH does not have it, in search order.
+fn tool_fallback_directories(home: Option<&std::ffi::OsStr>) -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        let home = PathBuf::from(home);
+        fallback_dirs.push(home.join(".cargo").join("bin"));
+        fallback_dirs.push(home.join(".local").join("bin"));
+    }
+    // Canonical locations for service contexts where HOME may be /root or
+    // unset regardless of which user provisioned the toolchain.
+    fallback_dirs.push(PathBuf::from("/root/.cargo/bin"));
+    fallback_dirs.push(PathBuf::from("/usr/local/bin"));
+    fallback_dirs
+}
+
 fn resolve_tool_binary_in(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
     name: &str,
 ) -> Option<ResolvedTool> {
-    use std::path::PathBuf;
-
     // Windows installs `rustup.exe`; a bare-name lookup never matches it and
     // the whole rustup inventory silently vanishes (bd-jdcxd). Try the
     // platform executable suffix alongside the bare name everywhere, plus the
@@ -3605,19 +3916,7 @@ fn resolve_tool_binary_in(
             }
         }
     }
-    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = home
-        && !home.is_empty()
-    {
-        let home = PathBuf::from(home);
-        fallback_dirs.push(home.join(".cargo").join("bin"));
-        fallback_dirs.push(home.join(".local").join("bin"));
-    }
-    // Canonical locations for service contexts where HOME may be /root or
-    // unset regardless of which user provisioned the toolchain.
-    fallback_dirs.push(PathBuf::from("/root/.cargo/bin"));
-    fallback_dirs.push(PathBuf::from("/usr/local/bin"));
-    fallback_dirs
+    tool_fallback_directories(home)
         .into_iter()
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)).collect::<Vec<_>>())
         .find(|p| p.is_file())

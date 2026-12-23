@@ -3776,6 +3776,24 @@ fn clean_overlay_archive_prefix(variant: &str) -> String {
     )
 }
 
+/// Folder name of a private overlay copy (`hook::overlay_copy`), tagged like
+/// the archives so that the same sweep removes what a killed client left.
+#[cfg(unix)]
+pub(crate) fn clean_overlay_copy_prefix() -> String {
+    clean_overlay_archive_prefix("files-")
+}
+
+#[cfg(unix)]
+fn clean_overlay_copy_owner(name: &str) -> Option<u32> {
+    let (pid, _) = name
+        .strip_prefix(CLEAN_OVERLAY_ARCHIVE_PREFIX)?
+        .strip_prefix("files-")?
+        .split_once('-')?;
+    pid.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| pid.parse().ok())?
+}
+
 /// `Some(Some(pid))` for a pid-tagged archive, `Some(None)` for an untagged one,
 /// `None` for any other name.
 #[cfg(unix)]
@@ -3791,10 +3809,11 @@ fn clean_overlay_archive_owner(name: &str) -> Option<Option<u32>> {
     )
 }
 
-/// Remove this user's clean-overlay archives whose owning process has exited,
-/// and untagged ones older than a day. Symlinks, directories and other users'
-/// files are left alone, and so is any archive whose pid is alive (including a
-/// reused one). Returns the files and bytes removed.
+/// Remove this user's clean-overlay archives and private overlay copies whose
+/// owning process has exited, and untagged archives older than a day. Symlinks,
+/// other directories and other users' files are left alone, and so is anything
+/// whose pid is alive (including a reused one). Returns the archives and their
+/// bytes removed.
 #[cfg(unix)]
 fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime) -> (usize, u64) {
     use std::os::unix::fs::MetadataExt as _;
@@ -3803,9 +3822,28 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
         return (0, 0);
     };
     let uid = rustix::process::getuid().as_raw();
+    let exited = |pid: u32| {
+        pid != std::process::id()
+            && i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .is_some_and(|pid| {
+                    rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+                })
+    };
     let (mut files, mut bytes) = (0, 0);
     for entry in entries.flatten() {
         let name = entry.file_name();
+        if let Some(pid) = name.to_str().and_then(clean_overlay_copy_owner) {
+            if entry
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && metadata.uid() == uid)
+                && exited(pid)
+            {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+            continue;
+        }
         let Some(owner) = name.to_str().and_then(clean_overlay_archive_owner) else {
             continue;
         };
@@ -3817,15 +3855,7 @@ fn sweep_orphaned_clean_overlay_archives(dir: &Path, now: std::time::SystemTime)
             continue;
         }
         let orphaned = match owner {
-            Some(pid) => {
-                pid != std::process::id()
-                    && i32::try_from(pid)
-                        .ok()
-                        .and_then(rustix::process::Pid::from_raw)
-                        .is_some_and(|pid| {
-                            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
-                        })
-            }
+            Some(pid) => exited(pid),
             None => metadata.modified().ok().is_some_and(|modified| {
                 now.duration_since(modified)
                     .is_ok_and(|age| age >= LEGACY_CLEAN_OVERLAY_ARCHIVE_AGE)
@@ -4082,6 +4112,9 @@ pub struct TransferPipeline {
     cargo_disk_scope_captured: bool,
     /// Local project root.
     project_root: PathBuf,
+    /// Upload files from here instead of `project_root`, whose Git data and
+    /// ignore rules still apply: the private copy of a clean overlay.
+    upload_source_root: Option<PathBuf>,
     /// Caller-owned tree used to distinguish source from artifact roots. A
     /// private retrieval staging directory must not replace this evidence.
     retrieval_reference_root: PathBuf,
@@ -4296,6 +4329,7 @@ impl TransferPipeline {
             retrieval_reference_root: project_root.clone(),
             retrieval_filter_root: project_root.clone(),
             project_root,
+            upload_source_root: None,
             project_id: safe_project_id,
             project_hash: safe_project_hash,
             transfer_config,
@@ -4673,7 +4707,19 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
 
     pub(crate) fn with_local_root(mut self, root: PathBuf) -> Self {
         self.project_root = root;
+        self.upload_source_root = None;
         self
+    }
+
+    pub(crate) fn with_upload_source_root(mut self, root: PathBuf) -> Self {
+        self.upload_source_root = Some(root);
+        self
+    }
+
+    fn upload_root(&self) -> &Path {
+        self.upload_source_root
+            .as_deref()
+            .unwrap_or(&self.project_root)
     }
 
     pub(crate) fn with_retrieval_reference_root(mut self, root: PathBuf) -> Self {
@@ -5837,7 +5883,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             return self.transfer_config.sync_timeout_for_payload(0);
         }
         let payload_bytes = self.estimated_transfer_bytes.unwrap_or_else(|| {
-            local_sync_payload_upper_bound(&self.project_root, effective_excludes)
+            local_sync_payload_upper_bound(self.upload_root(), effective_excludes)
         });
         self.transfer_config.sync_timeout_for_payload(payload_bytes)
     }
@@ -5865,7 +5911,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
             let configured = std::time::Duration::from_secs(secs);
             let limit = if self.sync_checksum {
                 let selected = local_selected_bytes_up_to(
-                    &self.project_root,
+                    self.upload_root(),
                     effective_excludes,
                     CHECKSUM_PASS_BYTES_AT_TIMEOUT_CAP,
                 );
@@ -6668,7 +6714,7 @@ mkdir -p {source}
         } else {
             self.append_sync_filter_args(&mut cmd, &effective_excludes);
         }
-        cmd.arg(format!("{}/", self.project_root.display()))
+        cmd.arg(format!("{}/", self.upload_root().display()))
             .arg(format!("{}/", nonexistent_destination.display()));
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -6847,7 +6893,7 @@ mkdir -p {source}
         } else {
             self.append_sync_filter_args(&mut cmd, effective_excludes);
         }
-        cmd.arg(format!("{}/", self.project_root.display()))
+        cmd.arg(format!("{}/", self.upload_root().display()))
             .arg(destination);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
@@ -8485,7 +8531,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let destination = self.rsync_remote_spec(worker, &remote_path);
         self.append_source_rsync_path(&mut cmd, &remote_path);
 
-        cmd.arg(format!("{}/", self.project_root.display()))
+        cmd.arg(format!("{}/", self.upload_root().display()))
             .arg(&destination);
 
         cmd.stdin(Stdio::null())
@@ -8667,7 +8713,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         }
 
         // Source and destination
-        cmd.arg(format!("{}/", self.project_root.display())) // Trailing slash = contents only
+        cmd.arg(format!("{}/", self.upload_root().display())) // Trailing slash = contents only
             .arg(destination);
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -8750,7 +8796,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         }
 
         // Source and destination
-        cmd.arg(format!("{}/", self.project_root.display())) // Trailing slash = contents only
+        cmd.arg(format!("{}/", self.upload_root().display())) // Trailing slash = contents only
             .arg(destination);
 
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -9430,7 +9476,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         } else {
             (self.enumerate_source_upload_files().await?, Vec::new())
         };
-        let root = self.project_root.clone();
+        let root = self.upload_root().to_path_buf();
         tokio::task::spawn_blocking(move || {
             hash_windows_source_entries(&root, paths, directories, allow_links)
         })
@@ -9443,7 +9489,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     #[cfg(test)]
     async fn selected_source_archive(&self) -> Result<(tempfile::NamedTempFile, u32)> {
         let entries = self.windows_source_entries().await?;
-        let root = self.project_root.clone();
+        let root = self.upload_root().to_path_buf();
         tokio::task::spawn_blocking(move || write_windows_source_archive(&root, &entries))
             .await
             .context("join selected source archive writer")?
@@ -9509,7 +9555,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 duration_ms: elapsed(),
             });
         }
-        let root = self.project_root.clone();
+        let root = self.upload_root().to_path_buf();
         let (archive, files_transferred) =
             tokio::task::spawn_blocking(move || write_windows_source_archive(&root, &changed))
                 .await
@@ -9660,7 +9706,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
     ) -> Result<SyncResult> {
         // Create MockRsync ONCE and share via Arc so failure counters persist across retries
         let rsync = std::sync::Arc::new(MockRsync::new(MockRsyncConfig::from_env()));
-        let project_root_str = self.project_root.display().to_string();
+        let project_root_str = self.upload_root().display().to_string();
         let retry = self.source_retry(self.transfer_config.retry.clone());
         let attempt_timeout = self.source_sync_attempt_timeout(effective_excludes);
         let (result, _attempts) = run_source_transfer_attempts(
@@ -11080,6 +11126,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         source_container: &str,
         control_dir: &str,
         attempt: &str,
+        upload: Duration,
     ) -> Result<()> {
         let active = self
             .source_authority_namespace
@@ -11096,13 +11143,24 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             attempt,
             false,
         )?;
-        let deadline = Duration::from_secs(120);
+        let deadline = Self::source_freshness_limit(upload);
         tokio::time::timeout(
             deadline,
             self.run_remote_sh(worker, &command, Some(deadline)),
         )
         .await
         .context("timed out proving owned source-closure freshness")?
+    }
+
+    /// How long a worker may take to prove its uploaded source fresh.
+    ///
+    /// The proof reads every source file back and visits the target pool, so
+    /// its time follows the worker's disk. mac-mini-max builds on a network
+    /// mount: a fixed 120 s ended a clean-overlay build there after a long
+    /// upload and before Cargo started. A worker gets at least five minutes,
+    /// and as long as its upload took, up to half an hour.
+    fn source_freshness_limit(upload: Duration) -> Duration {
+        upload.clamp(Duration::from_secs(300), Duration::from_secs(1800))
     }
 
     /// Qualify this attempt's ledger only after the post-execution source
@@ -11209,11 +11267,12 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         worker: &WorkerConfig,
         identity: &str,
         retirement_root: &str,
+        upload: Duration,
     ) -> Result<()> {
         if use_mock_transport(worker) {
             return Ok(());
         }
-        let deadline = Duration::from_secs(120);
+        let deadline = Self::source_freshness_limit(upload);
         tokio::time::timeout(
             deadline,
             self.run_remote_sh(
@@ -12984,6 +13043,20 @@ mod tests {
         std::fs::create_dir(&directory_entry).unwrap();
         let link = dir.join(format!("rch-clean-overlay-{dead}-link.tar"));
         std::os::unix::fs::symlink(&kept[0], &link).unwrap();
+        // Private overlay copies of exited clients go as well, whole.
+        let copy = |name: String| {
+            std::fs::create_dir_all(dir.join(&name).join("source/src")).unwrap();
+            std::fs::write(dir.join(&name).join("source/src/lib.rs"), b"copy").unwrap();
+            dir.join(name)
+        };
+        let removed_copy = copy(format!("rch-clean-overlay-files-{dead}-s1T2u3"));
+        let kept_copies = [
+            copy(format!("rch-clean-overlay-files-{live}-v4W5x6")),
+            copy(format!("{}y7Z8a9", clean_overlay_copy_prefix())),
+            copy("rch-clean-overlay-files-notapid-b1C2d3".to_string()),
+        ];
+        let copy_link = dir.join(format!("rch-clean-overlay-files-{dead}-link"));
+        std::os::unix::fs::symlink(&kept_copies[0], &copy_link).unwrap();
 
         let swept = sweep_orphaned_clean_overlay_archives(dir, std::time::SystemTime::now());
         alive.kill().unwrap();
@@ -12993,7 +13066,11 @@ mod tests {
         for path in &removed {
             assert!(!path.exists(), "{} should be reclaimed", path.display());
         }
-        for path in kept.iter().chain([&directory_entry, &link]) {
+        assert!(!removed_copy.exists());
+        for path in &kept_copies {
+            assert!(path.join("source/src/lib.rs").is_file());
+        }
+        for path in kept.iter().chain([&directory_entry, &link, &copy_link]) {
             assert!(
                 path.symlink_metadata().is_ok(),
                 "{} must be kept",
@@ -26660,6 +26737,20 @@ func main() {
         );
         assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 1);
         assert_eq!(std::fs::read_link(&control).unwrap(), foreign);
+    }
+
+    #[test]
+    fn a_slow_upload_gets_as_long_to_prove_its_source_fresh() {
+        // A clean-overlay build on mac-mini-max (network mount) was stopped
+        // by a fixed 120 s after a long upload, before Cargo started.
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let limit = TransferPipeline::source_freshness_limit;
+        assert_eq!(limit(minutes(23)), minutes(23));
+        // A fast upload says little about reading the files back.
+        assert_eq!(limit(Duration::ZERO), minutes(5));
+        assert_eq!(limit(minutes(2)), minutes(5));
+        // The wait stays bounded while the build holds its worker.
+        assert_eq!(limit(minutes(240)), minutes(30));
     }
 
     #[test]

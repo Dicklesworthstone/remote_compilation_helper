@@ -7414,6 +7414,7 @@ mod tests {
             overlay_paths: Vec::new(),
             overlay_deletions: Vec::new(),
             overlay_fingerprint: "c".repeat(64),
+            overlay_copy: None,
             submodules: Vec::new(),
             dependencies: Vec::new(),
             primary_directory: None,

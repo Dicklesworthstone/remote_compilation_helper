@@ -46,6 +46,7 @@ use rch_common::stale_target_reap::{self, RetainedSourceSweep};
 use rch_common::{CommandResult, SshClient, SshOptions, WorkerId};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio::time::interval;
 use tracing::{debug, info, warn};
 
@@ -66,6 +67,22 @@ pub struct ReapCycleStats {
     pub total_removed: u64,
     pub total_bytes_freed: u64,
 }
+
+impl ReapCycleStats {
+    fn add(&mut self, other: &Self) {
+        self.workers_checked += other.workers_checked;
+        self.workers_swept += other.workers_swept;
+        self.workers_skipped += other.workers_skipped;
+        self.errors += other.errors;
+        self.total_removed += other.total_removed;
+        self.total_bytes_freed += other.total_bytes_freed;
+    }
+}
+
+/// How many workers one cycle sweeps at the same time. A sweep mostly waits for
+/// its worker, for up to [`sweep_timeout`] per remote step. One at a time, a few
+/// slow workers stretched a 20-minute interval to 74 minutes (bd-s4yqk).
+const MAX_CONCURRENT_SWEEPS: usize = 8;
 
 /// Build the worker-wide sweep script.
 ///
@@ -274,7 +291,37 @@ fn merge_source_inventory_roots(
     Ok(roots)
 }
 
+/// Call `sweep` once for each worker, with at most `limit` calls at a time, and
+/// add up the results. A sweep that panics counts as one error and does not
+/// stop the others. Dropping the returned future stops the running sweeps.
+async fn sweep_concurrently<W, F, Fut>(workers: Vec<W>, limit: usize, sweep: F) -> ReapCycleStats
+where
+    F: Fn(W) -> Fut,
+    Fut: Future<Output = ReapCycleStats> + Send + 'static,
+{
+    let mut waiting = workers.into_iter();
+    let mut running = JoinSet::new();
+    let mut stats = ReapCycleStats::default();
+    loop {
+        while running.len() < limit.max(1)
+            && let Some(worker) = waiting.next()
+        {
+            running.spawn(sweep(worker));
+        }
+        match running.join_next().await {
+            Some(Ok(worker_stats)) => stats.add(&worker_stats),
+            Some(Err(error)) => {
+                warn!(%error, "Worker stale-target sweep ended abnormally");
+                stats.workers_checked += 1;
+                stats.errors += 1;
+            }
+            None => return stats,
+        }
+    }
+}
+
 /// Periodic worker-side stale-target reaper.
+#[derive(Clone)]
 pub struct StaleTargetReaper {
     pool: WorkerPool,
     config: StaleTargetReapConfig,
@@ -373,53 +420,65 @@ impl StaleTargetReaper {
         })
     }
 
-    /// Run one sweep across all workers.
+    /// Run one sweep across all workers, several at a time.
     pub async fn run_cycle(&self) -> ReapCycleStats {
-        let mut stats = ReapCycleStats::default();
         let idle_minutes = stale_target_reap::idle_minutes_from_hours(self.config.idle_hours);
         let workers = self.pool.all_workers().await;
+        sweep_concurrently(workers, MAX_CONCURRENT_SWEEPS, |worker_state| {
+            let reaper = self.clone();
+            async move { reaper.run_worker_cycle(&worker_state, idle_minutes).await }
+        })
+        .await
+    }
 
-        for worker_state in workers {
-            stats.workers_checked += 1;
-            let worker_id = worker_state.config.read().await.id.clone();
+    /// One worker's share of a cycle.
+    async fn run_worker_cycle(
+        &self,
+        worker_state: &WorkerState,
+        idle_minutes: u64,
+    ) -> ReapCycleStats {
+        let mut stats = ReapCycleStats {
+            workers_checked: 1,
+            ..Default::default()
+        };
+        let worker_id = worker_state.config.read().await.id.clone();
 
-            // A busy worker may still have stale targets in unrelated repos.
-            // Each candidate must clear the age, liveness and ownership checks.
-            if !self.is_worker_sweepable(&worker_state, &worker_id).await {
-                stats.workers_skipped += 1;
-                continue;
+        // A busy worker may still have stale targets in unrelated repos.
+        // Each candidate must clear the age, liveness and ownership checks.
+        if !self.is_worker_sweepable(worker_state, &worker_id).await {
+            stats.workers_skipped += 1;
+            return stats;
+        }
+
+        match self.sweep_worker(worker_state, idle_minutes).await {
+            Ok(metrics) => {
+                stats.workers_swept += 1;
+                stats.total_removed += metrics.removed;
+                stats.total_bytes_freed += metrics.freed_bytes;
+                if metrics.removed > 0 {
+                    info!(
+                        worker = %worker_id,
+                        removed = metrics.removed,
+                        freed_mb = metrics.freed_bytes / (1024 * 1024),
+                        "Reaped stale per-job target dirs on worker"
+                    );
+                }
             }
+            Err(e) => {
+                warn!(worker = %worker_id, error = %e, "Worker stale-target sweep failed");
+                stats.errors += 1;
+            }
+        }
 
-            match self.sweep_worker(&worker_state, idle_minutes).await {
-                Ok(metrics) => {
-                    stats.workers_swept += 1;
-                    stats.total_removed += metrics.removed;
-                    stats.total_bytes_freed += metrics.freed_bytes;
-                    if metrics.removed > 0 {
-                        info!(
-                            worker = %worker_id,
-                            removed = metrics.removed,
-                            freed_mb = metrics.freed_bytes / (1024 * 1024),
-                            "Reaped stale per-job target dirs on worker"
-                        );
-                    }
+        if let Some(base) = &self.staging_base {
+            match self.retire_retained_sources(worker_state, base).await {
+                Ok(sweep) => {
+                    stats.total_removed += sweep.removed;
+                    stats.total_bytes_freed += sweep.freed_kb.saturating_mul(1024);
                 }
                 Err(e) => {
-                    warn!(worker = %worker_id, error = %e, "Worker stale-target sweep failed");
+                    warn!(worker = %worker_id, error = %e, "Retained source sweep failed");
                     stats.errors += 1;
-                }
-            }
-
-            if let Some(base) = &self.staging_base {
-                match self.retire_retained_sources(&worker_state, base).await {
-                    Ok(sweep) => {
-                        stats.total_removed += sweep.removed;
-                        stats.total_bytes_freed += sweep.freed_kb.saturating_mul(1024);
-                    }
-                    Err(e) => {
-                        warn!(worker = %worker_id, error = %e, "Retained source sweep failed");
-                        stats.errors += 1;
-                    }
                 }
             }
         }
@@ -1324,6 +1383,74 @@ mod tests {
         assert_eq!(c.remote_base, rch_common::DEFAULT_CANONICAL_PROJECT_ROOT);
         assert_eq!(c.remote_base, "/data/projects");
         assert!(c.gc_extra_roots.is_empty());
+    }
+
+    /// bd-s4yqk: with one sweep at a time, a worker that used its whole timeout
+    /// held up the cleanup of every worker behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_times_out_does_not_hold_up_the_others() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slow = sweep_timeout(20);
+        let quick = Duration::from_secs(10);
+        let start = tokio::time::Instant::now();
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let quick_ends = Arc::new(Mutex::new(Vec::new()));
+        // The slow worker comes first: the worst place for the old loop.
+        let stats = sweep_concurrently((0..20).collect(), MAX_CONCURRENT_SWEEPS, |worker| {
+            let (running, peak) = (running.clone(), peak.clone());
+            let quick_ends = quick_ends.clone();
+            async move {
+                peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(if worker == 0 { slow } else { quick }).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                if worker == 0 {
+                    return ReapCycleStats {
+                        workers_checked: 1,
+                        errors: 1,
+                        ..Default::default()
+                    };
+                }
+                quick_ends.lock().unwrap().push(start.elapsed());
+                ReapCycleStats {
+                    workers_checked: 1,
+                    workers_swept: 1,
+                    total_removed: 2,
+                    total_bytes_freed: 5,
+                    ..Default::default()
+                }
+            }
+        })
+        .await;
+
+        let quick_ends = quick_ends.lock().unwrap();
+        assert_eq!(quick_ends.len(), 19);
+        assert!(
+            quick_ends.iter().all(|end| *end < Duration::from_secs(60)),
+            "quick workers waited for the slow one: {quick_ends:?}"
+        );
+        assert!(start.elapsed() < slow + quick, "{:?}", start.elapsed());
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONCURRENT_SWEEPS);
+        assert_eq!((stats.workers_checked, stats.workers_swept), (20, 19));
+        assert_eq!((stats.errors, stats.workers_skipped), (1, 0));
+        assert_eq!((stats.total_removed, stats.total_bytes_freed), (38, 95));
+    }
+
+    #[tokio::test]
+    async fn a_sweep_that_panics_is_one_error_and_the_others_still_run() {
+        let stats = sweep_concurrently((0..5).collect(), 2, |worker| async move {
+            assert_ne!(worker, 1, "this sweep breaks on purpose");
+            ReapCycleStats {
+                workers_checked: 1,
+                workers_swept: 1,
+                ..Default::default()
+            }
+        })
+        .await;
+        assert_eq!((stats.workers_checked, stats.workers_swept), (5, 4));
+        assert_eq!(stats.errors, 1);
     }
 
     #[tokio::test]

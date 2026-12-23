@@ -256,6 +256,33 @@ fn verify_output_bindings(paths: &[PathBuf], bindings: &Bindings) -> Result<()> 
     Ok(())
 }
 
+/// A build's cache is created before the supervisor starts and stays empty until
+/// Cargo writes to it. Until `hold_outputs` has it open, a worker cleaner can
+/// take it for abandoned and remove it, and the build was then refused after its
+/// whole upload (bd-7hqpw). Put that one directory back. A missing parent, or
+/// anything else in its place, is left for the root check to refuse. A restored
+/// cache has no retained output, so it cannot match a warm pool's proof.
+fn restore_removed_target(target: &Path) -> Result<()> {
+    let removed = matches!(
+        fs::symlink_metadata(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    let physical_parent = target
+        .parent()
+        .and_then(|parent| fs::symlink_metadata(parent).ok())
+        .is_some_and(|info| info.file_type().is_dir());
+    if !removed || !physical_parent {
+        return Ok(());
+    }
+    match fs::create_dir(target) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(Failure::unavailable(format!(
+            "restore removed target: {error}"
+        ))),
+    }
+}
+
 /// Keep every output root open while the job is supervised. Worker cleaners
 /// spare a cache that a live process has open and otherwise judge it by its
 /// newest file, so a cache the build had not written to yet looked abandoned
@@ -935,6 +962,7 @@ impl Scanner {
         for path in selected_outputs.iter().chain(&cache_outputs) {
             push_unique(&mut paths, path.clone());
         }
+        restore_removed_target(target)?;
         let bindings = output_bindings(&selected_outputs)?;
         let pool_identity = pool_identity(target, boot, bindings[target]);
         let mut scanner = Self {
