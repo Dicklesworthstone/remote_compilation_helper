@@ -7161,6 +7161,7 @@ async fn retry_failover_socket_preserves_endpoint_and_admission_constraints() {
         max_attempts: 3,
         source_content_receipt: false,
         full_workers: Vec::new(),
+        restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     let fault = retry_budget_test_fault("previous-worker", false);
     let client = async {
@@ -7230,6 +7231,7 @@ fn topology_retry_budget_preserves_remaining_attempts_after_real_failures() {
         max_attempts: 3,
         source_content_receipt: false,
         full_workers: Vec::new(),
+        restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     for (topology, expected) in [
         (true, Some(1)),
@@ -7264,8 +7266,9 @@ fn retry_restart_refusal() -> SelectionResponse {
 }
 
 /// Answer one request per line of `script`, in order, and check that the lease
-/// on disk says what the wrapper is doing at that moment. Returns the listener,
-/// so that the caller can look for a request beyond the script.
+/// on disk says what the wrapper is doing at that moment. A line names the start
+/// of the request and, after a `*`, what else must be in it. Returns the
+/// listener, so that the caller can look for a request beyond the script.
 #[cfg(unix)]
 async fn serve_retry_script(
     listener: UnixListener,
@@ -7279,7 +7282,11 @@ async fn serve_retry_script(
         let mut reader = TokioBufReader::new(reader);
         let mut request = String::new();
         reader.read_line(&mut request).await.unwrap();
-        assert!(request.starts_with(expected), "{expected}: {request}");
+        let (start, rest) = expected.split_once('*').unwrap_or((expected, ""));
+        assert!(
+            request.starts_with(start) && request.contains(rest),
+            "{expected}: {request}"
+        );
         if expected.starts_with("GET /select-worker") {
             assert_retry_pending(&writer, &previous);
         } else if expected.starts_with("GET /restart-admission") {
@@ -7310,37 +7317,108 @@ async fn serve_retry_script(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
-    const SELECT: &str = "GET /select-worker?";
+    const NEXT: &str = "GET /select-worker?*&worker=next-worker";
+    const SECOND: &str = "GET /select-worker?*&worker=second-worker";
+    const QUEUE: &str = "GET /select-worker?*&wait=1";
     const PROBE: &str = "GET /restart-admission?";
     let closed = r#"{"admission_closed":true}"#.to_string();
     let open = r#"{"admission_closed":false}"#.to_string();
     let refused = serde_json::to_string(&retry_restart_refusal()).unwrap();
+    let busy = serde_json::to_string(&retry_unassigned_response()).unwrap();
     let admitted = serde_json::to_string(&retry_admission(42)).unwrap();
+    let cancelled = serde_json::to_string(&SelectionResponse {
+        reason: SelectionReason::SelectionError("job_cancelled_before_start".into()),
+        ..retry_unassigned_response()
+    })
+    .unwrap();
     let toolchain = ToolchainInfo::new("nightly", Some("2026-10-07".into()), "restart fixture");
-    for (scenario, script, selected) in [
+    let long = Duration::from_secs(60);
+    // The bound of the wait, whether the caller lets builds queue, the answers,
+    // and the admitted build or the workers that remain for a later try. The
+    // fault, a lost worker, does not let a retry queue by itself.
+    for (scenario, bound, queue, script, expected) in [
         (
             "admission reopens",
+            long,
+            false,
             vec![
-                (SELECT, refused.clone()),
+                (NEXT, refused.clone()),
                 (PROBE, closed.clone()),
                 (PROBE, open.clone()),
-                (SELECT, admitted),
+                (NEXT, admitted.clone()),
             ],
+            Ok(Some(42)),
+        ),
+        (
+            // It calls every worker busy that has not reported to it yet.
+            "a new daemon knows no worker yet",
+            long,
             true,
+            vec![
+                (NEXT, refused.clone()),
+                (PROBE, open.clone()),
+                (NEXT, busy.clone()),
+                (SECOND, busy.clone()),
+                // Another restart sends the queued retry back.
+                (QUEUE, refused.clone()),
+                (PROBE, open.clone()),
+                (QUEUE, admitted),
+            ],
+            Ok(Some(42)),
+        ),
+        (
+            "the caller does not queue",
+            long,
+            false,
+            vec![
+                (NEXT, refused.clone()),
+                (PROBE, open.clone()),
+                (NEXT, busy.clone()),
+                (SECOND, busy.clone()),
+            ],
+            Err(vec!["next-worker", "second-worker"]),
+        ),
+        (
+            "no restart, only busy workers",
+            long,
+            true,
+            vec![(NEXT, busy.clone()), (SECOND, busy.clone())],
+            Err(vec!["next-worker", "second-worker"]),
         ),
         (
             // Asking for the second worker would only bring the same answer.
             "every new request meets another restart",
+            long,
+            true,
             vec![
-                (SELECT, refused.clone()),
+                (NEXT, refused.clone()),
                 (PROBE, open.clone()),
-                (SELECT, refused.clone()),
+                (NEXT, refused.clone()),
                 (PROBE, open.clone()),
-                (SELECT, refused.clone()),
+                (NEXT, refused.clone()),
                 (PROBE, open),
-                (SELECT, refused),
+                (NEXT, refused.clone()),
             ],
-            false,
+            Err(vec!["next-worker"]),
+        ),
+        (
+            "a restart after a busy answer",
+            Duration::ZERO,
+            true,
+            vec![
+                (NEXT, busy),
+                (SECOND, refused.clone()),
+                (PROBE, closed.clone()),
+                (SECOND, refused.clone()),
+            ],
+            Err(vec!["next-worker", "second-worker"]),
+        ),
+        (
+            "cancelled during a wait in vain",
+            Duration::ZERO,
+            true,
+            vec![(NEXT, refused), (PROBE, closed), (NEXT, cancelled)],
+            Ok(None),
         ),
     ] {
         let directory = tempfile::Builder::new()
@@ -7361,6 +7439,7 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
             max_attempts: 3,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            restart: RetryRestartWait::new(bound, queue),
         };
         let fault = retry_budget_test_fault("previous-worker", false);
         let topology = rch_common::SourceTopology::from_policy(&PathTopologyPolicy::default());
@@ -7394,29 +7473,28 @@ async fn a_retry_sits_out_a_daemon_restart_and_asks_again() {
         // A connection waits here even if the client has given up on it.
         let extra = timeout(Duration::from_millis(100), listener.accept()).await;
         assert!(extra.is_err(), "{scenario}: request beyond the script");
-        match outcome.unwrap() {
-            RetryWorkerSelection::Selected { response, .. } => {
-                assert!(selected, "{scenario}");
-                assert_eq!(response.build_id, Some(42), "{scenario}");
+        match (outcome.unwrap(), expected) {
+            (RetryWorkerSelection::Selected { response, .. }, Ok(build)) => {
+                assert_eq!(response.build_id, build, "{scenario}");
                 assert_eq!(budget.attempt, 2, "{scenario}");
                 assert_eq!(read_retry_lease(&writer).phase, "selection_pending");
             }
-            RetryWorkerSelection::Exhausted => {
-                assert!(!selected, "{scenario}");
+            (RetryWorkerSelection::TemporarilyUnavailable { worker_ids }, Err(workers)) => {
+                let worker_ids: Vec<_> = worker_ids.iter().map(WorkerId::as_str).collect();
+                assert_eq!(worker_ids, workers, "{scenario}");
                 assert_eq!(budget.attempt, 1, "{scenario}");
                 assert_eq!(read_retry_lease(&writer), previous, "{scenario}");
             }
-            RetryWorkerSelection::TemporarilyUnavailable { .. } => {
-                panic!("{scenario}: a restart is not a busy worker")
-            }
+            _ => panic!("{scenario}: unexpected retry outcome"),
         }
     }
 }
 
-/// With no time to wait, a retry keeps the refusal and its previous attempt.
+/// A wait that ran out leaves the refusal and the previous attempt, and the
+/// build does not spend that time a second time.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_retry_that_may_not_wait_for_a_restart_keeps_its_previous_attempt() {
+async fn a_restart_wait_in_vain_keeps_the_previous_attempt_and_is_not_repeated() {
     let directory = tempfile::Builder::new()
         .disable_cleanup(true)
         .tempdir()
@@ -7432,12 +7510,13 @@ async fn a_retry_that_may_not_wait_for_a_restart_keeps_its_previous_attempt() {
         r#"{"admission_closed":true}"#.to_string(),
     )];
     let reporter = HookReporter::new(OutputVisibility::None);
+    let restart = RetryRestartWait::new(Duration::from_secs(1), true);
     let mut asked = 0;
     let client = select_for_retry(
         &writer,
         Some(41),
         socket.to_str().unwrap(),
-        Duration::ZERO,
+        &restart,
         &reporter,
         async || {
             asked += 1;
@@ -7452,7 +7531,8 @@ async fn a_retry_that_may_not_wait_for_a_restart_keeps_its_previous_attempt() {
     let extra = timeout(Duration::from_millis(100), listener.accept()).await;
     assert!(extra.is_err(), "one look at the daemon is enough");
     assert!(is_restart_barrier_refusal(&answer.unwrap().unwrap()));
-    assert_eq!(asked, 1);
+    assert_eq!(asked, 2, "once more after the wait, for a cancellation");
+    assert!(restart.bound.get().is_zero() && !restart.may_queue());
     assert_eq!(read_retry_lease(&writer), previous);
 
     // A long wait renews the lease. The previous attempt still replaces only
@@ -7563,6 +7643,7 @@ async fn topology_retry_sequence_reaches_compatible_worker_and_stops_when_fleet_
             max_attempts: 1,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let mut tried = vec![WorkerId::new("previous-worker")];
         for expected in worker_ids {
@@ -7668,6 +7749,7 @@ async fn retry_budget_exhaustion_and_receipt_mode_do_not_query_the_daemon() {
             max_attempts: 1,
             source_content_receipt: receipt,
             full_workers: Vec::new(),
+            restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let fault = retry_budget_test_fault("previous-worker", topology_refusal);
         let previous = writer.snapshot();
@@ -11467,6 +11549,7 @@ async fn prelaunch_disk_admission_refusal_relocates_to_highest_disk_worker_and_q
             max_attempts: 3,
             source_content_receipt: false,
             full_workers: Vec::new(),
+            restart: RetryRestartWait::new(Duration::from_secs(60), false),
         };
         let failure = crate::transfer::RemoteBuildDiskBudgetExceeded {
             worker_id: "refused-a".into(),
@@ -12083,6 +12166,7 @@ async fn retry_fits_smaller_workers_and_waits_after_a_source_refusal() {
             max_attempts: 3,
             source_content_receipt: false,
             full_workers: case.full.iter().copied().map(WorkerId::new).collect(),
+            restart: RetryRestartWait::new(Duration::from_secs(60), case.queue_when_busy),
         };
         let mut tried = budget.full_workers.clone();
         tried.push(WorkerId::new("refused-a"));
@@ -12197,6 +12281,7 @@ fn source_pair_occupied_reports_project_contention_and_keeps_recovery_precedence
         max_attempts: 3,
         source_content_receipt: true,
         full_workers: Vec::new(),
+        restart: RetryRestartWait::new(Duration::from_secs(60), false),
     };
     assert_eq!(budget.next_attempt(&fault), None);
     let result = Err(error);

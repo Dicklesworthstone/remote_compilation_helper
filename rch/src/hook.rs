@@ -756,10 +756,6 @@ async fn readmit_with_full_disk_budget<'a>(
         if response.worker.is_some() || selection_cancelled_before_start(&response) {
             return Ok(Some((response, workers)));
         }
-        // The daemon stayed closed for the whole restart wait; do not wait twice.
-        if is_restart_barrier_refusal(&response) {
-            break;
-        }
     }
     Ok(None)
 }
@@ -2249,6 +2245,35 @@ struct RemoteRetryBudget {
     source_content_receipt: bool,
     /// Tried workers whose latest refusal was a lack of CPU slots or disk.
     full_workers: Vec<WorkerId>,
+    restart: RetryRestartWait,
+}
+
+/// Waiting for a daemon restart between the attempts of one build.
+struct RetryRestartWait {
+    /// The bound of each wait, and zero once a wait has used it up: a daemon
+    /// that stayed closed for that long is not waited for again.
+    bound: std::cell::Cell<Duration>,
+    /// The caller lets a build queue while all workers are busy.
+    queue_when_busy: bool,
+    /// Admission reopened during one of the waits.
+    reopened: std::cell::Cell<bool>,
+}
+
+impl RetryRestartWait {
+    fn new(bound: Duration, queue_when_busy: bool) -> Self {
+        Self {
+            bound: std::cell::Cell::new(bound),
+            queue_when_busy,
+            reopened: std::cell::Cell::new(false),
+        }
+    }
+
+    /// A restarted daemon calls every worker busy that has not reported to it
+    /// yet. After a restart that answer is no reason to give the build up,
+    /// whatever ended its last attempt.
+    fn may_queue(&self) -> bool {
+        self.queue_when_busy && self.reopened.get()
+    }
 }
 
 impl RemoteRetryBudget {
@@ -2353,13 +2378,14 @@ async fn try_retry_on_bigger_worker(
     if fault.worker_was_full() {
         budget.full_workers.push(fault.failed_worker.clone());
     }
+    let restart = &budget.restart;
     let ask = async |preferred: &[WorkerId], cores: u32, wait_for_worker: bool| {
         let wrapper_id = durable_lease.wrapper_id();
         select_for_retry(
             durable_lease,
             released_build,
             socket_path,
-            restart_admission_wait_bound(),
+            restart,
             reporter,
             async || {
                 daemon_ipc::query_daemon_with_mode(
@@ -2451,12 +2477,16 @@ async fn try_retry_on_bigger_worker(
                     worker_id: chosen,
                 });
             }
-            // Every other worker would get the same answer after the same wait.
+            // Every other worker would get the same answer. It says nothing
+            // about this one, so do not report the build as impossible.
             Some(response) if is_restart_barrier_refusal(&response) => {
                 reporter.summary(
                     "[RCH] retry: the daemon did not reopen admission in time; not trying another worker",
                 );
-                return Ok(RetryWorkerSelection::Exhausted);
+                busy_workers.push(chosen);
+                return Ok(RetryWorkerSelection::TemporarilyUnavailable {
+                    worker_ids: busy_workers,
+                });
             }
             Some(response) => {
                 if response.reason == SelectionReason::AllWorkersBusy {
@@ -2479,14 +2509,14 @@ async fn try_retry_on_bigger_worker(
     }
     // No idle worker took the build, but untried healthy ones are only busy. If
     // the refusal concerned just the failed worker (its disk, CPU or source
-    // tree) and the caller permits queueing, wait once for those rather than
-    // failing at once with exit 120.
+    // tree) or the daemon has restarted since, and the caller permits queueing,
+    // wait once for those rather than failing at once with exit 120.
     //
     // With none of those left, a build pinned to one worker has nowhere else to
     // go, and that worker may only have been full (bd-skhca). Queue for the
     // full workers again, as the first request would have, had rchd known. The
     // release of a build with a disk budget makes rchd measure them anew.
-    let may_queue = fault.allows_queued_retry_on_busy();
+    let may_queue = fault.allows_queued_retry_on_busy() || restart.may_queue();
     let mut queue_for = busy_workers.clone();
     let mut queue_cores = busy_cores;
     if queue_for.is_empty() && may_queue {
@@ -2566,33 +2596,38 @@ async fn dispatch_retry_selection(
 /// Ask for a retry's worker, sitting out a daemon restart as a first request
 /// does (bd-99f5u). While a restart holds admission closed, rchd refuses every
 /// selection, so each candidate in turn would look unusable and the build would
-/// end although no worker was asked. The new daemon reports workers it has not
-/// heard from yet as busy, so a caller that may queue then waits for them.
+/// end although no worker was asked.
 /// The answer is still the restart refusal if admission did not reopen in time.
 async fn select_for_retry(
     lease: &DurableLeaseWriter,
     released_build: Option<u64>,
     socket_path: &str,
-    restart_wait: std::time::Duration,
+    restart: &RetryRestartWait,
     reporter: &HookReporter,
     mut query: impl AsyncFnMut() -> anyhow::Result<SelectionResponse>,
 ) -> anyhow::Result<Option<SelectionResponse>> {
     for _ in 0..3 {
         let answer = dispatch_retry_selection(lease, released_build, &mut query).await?;
-        if !answer.as_ref().is_some_and(is_restart_barrier_refusal)
-            || await_restart_between_attempts(
-                lease,
-                released_build,
-                socket_path,
-                restart_wait,
-                reporter,
-            )
-            .await?
-                == RestartAdmissionWait::StillClosed
-        {
+        if !answer.as_ref().is_some_and(is_restart_barrier_refusal) {
             return Ok(answer);
         }
+        let waited = await_restart_between_attempts(
+            lease,
+            released_build,
+            socket_path,
+            restart.bound.get(),
+            reporter,
+        )
+        .await?;
+        if waited == RestartAdmissionWait::StillClosed {
+            restart.bound.set(Duration::ZERO);
+            break;
+        }
+        restart.reopened.set(true);
     }
+    // Also after a wait in vain. A cancellation may have come in meanwhile,
+    // and rchd answers that before it looks at the barrier. Without asking,
+    // the build could go on to run locally.
     dispatch_retry_selection(lease, released_build, query).await
 }
 
@@ -6602,6 +6637,7 @@ pub async fn run_exec(
         },
         source_content_receipt,
         full_workers: Vec::new(),
+        restart: RetryRestartWait::new(restart_admission_wait_bound(), wait_for_worker),
     };
     let mut tried_workers: Vec<WorkerId> = Vec::new();
     let mut attempts = Vec::new();
@@ -7222,7 +7258,7 @@ pub async fn run_exec(
                     &durable_lease,
                     released_build,
                     &config.general.socket_path,
-                    restart_admission_wait_bound(),
+                    &retry_budget.restart,
                     &reporter,
                     async || {
                         daemon_ipc::query_daemon_with_mode(
