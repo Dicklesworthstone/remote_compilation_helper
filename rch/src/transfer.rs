@@ -4605,7 +4605,7 @@ impl TransferPipeline {
         let receiver = match warm_budget {
             Some(budget) => {
                 let source = self.remote_path();
-                // Workers up to 2.1.49 ignore `source_upload` and count an
+                // Workers up to 2.1.50 ignore `source_upload` and count an
                 // upload as an old build of eight CPU slots.
                 let plan = serde_json::json!({
                     "probe": [&source], "output": [&source],

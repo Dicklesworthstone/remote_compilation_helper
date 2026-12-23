@@ -31,10 +31,10 @@ The `--json` flag (or `RCH_JSON=1`) guarantees stable, parseable output.
 
 ```bash
 # Old way (fragile text parsing)
-STATUS=$(rch status | grep "Daemon" | awk '{print $2}')
+RUNNING=$(rch status | grep "Daemon" | awk '{print $2}')
 
-# New way (robust JSON parsing)
-STATUS=$(rch status --json | jq -r '.data.daemon.status')
+# New way (robust JSON parsing): true or false
+RUNNING=$(rch daemon status --json | jq '.data.running')
 ```
 
 ### Legacy Text Parsing

@@ -519,7 +519,7 @@ What this does not do:
   the launch.
 - A warm budget is reserved by its own upload, as described above. Only the CPU
   slots are held for it here. The upload's own entry adds one slot to them.
-  Workers up to 2.1.49 count each such upload as 8 slots.
+  Workers up to 2.1.50 count each such upload as 8 slots.
 - Windows workers, `--sync-only` and builds without a disk budget or CPU slots
   are not covered.
 
