@@ -2667,6 +2667,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: peer.local_wrapper_id.clone(),
                 remote_pgid_file: Some("/owned/live-peer.pgid".into()),
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),

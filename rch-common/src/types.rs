@@ -1512,6 +1512,10 @@ pub struct BuildHeartbeatRequest {
     /// Remote file containing the process-group leader PID for cancellation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_pgid_file: Option<String>,
+    /// The worker's ledger already holds this build's room during the upload
+    /// (bd-xehux.3). A daemon that does not know this counts it twice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub room_held: bool,
     /// Current build execution phase.
     pub phase: BuildHeartbeatPhase,
     /// Optional human-readable progress detail.
@@ -7546,6 +7550,7 @@ retry_max = 2
             hook_pid: Some(12345),
             local_wrapper_id: Some("wrapper-abc123".to_string()),
             remote_pgid_file: Some("/tmp/rch/project/hash/.rch-run/42.pgid".to_string()),
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: Some("Compiling crates".to_string()),
             progress_counter: Some(7),
@@ -7553,7 +7558,16 @@ retry_max = 2
         };
 
         let json = serde_json::to_string(&request).unwrap();
+        assert!(!json.contains("room_held"), "{json}");
         let parsed: BuildHeartbeatRequest = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.room_held);
+        let held = BuildHeartbeatRequest {
+            room_held: true,
+            ..request
+        };
+        let held = serde_json::to_string(&held).unwrap();
+        let held: BuildHeartbeatRequest = serde_json::from_str(&held).unwrap();
+        assert!(held.room_held);
         assert_eq!(parsed.build_id, 42);
         assert_eq!(parsed.worker_id.as_str(), "worker-a");
         assert_eq!(

@@ -541,6 +541,7 @@ mod tests {
                 hook_pid: Some(std::process::id()),
                 local_wrapper_id: Some("quarantined-wrapper".into()),
                 remote_pgid_file: Some(evidence.pgid_file.clone()),
+                room_held: false,
                 phase: BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),

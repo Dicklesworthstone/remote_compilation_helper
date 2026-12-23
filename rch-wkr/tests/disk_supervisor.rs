@@ -1438,3 +1438,125 @@ fn foreground_success_stops_background_writers_before_confirmation() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(receipt(&path, USAGE)["complete"], true);
 }
+
+/// A client's `hold` session (bd-xehux.3) and the worker's first answer.
+#[cfg(debug_assertions)]
+struct Holder {
+    child: Child,
+    answer: String,
+}
+
+#[cfg(debug_assertions)]
+impl Holder {
+    fn start(fixture: &Fixture, floor: u64, slots: usize) -> Self {
+        use std::io::BufRead as _;
+        let (_, mut plan, mut command) = fixture.invocation(8 * MIB, floor);
+        // Before a project's first upload its folders do not exist.
+        plan["probe"] = json!([fixture.target.join("project/target")]);
+        plan["cpu_slots"] = json!(slots);
+        let mut child = command
+            .arg(plan.to_string())
+            .arg("hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut answer = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut answer)
+            .unwrap();
+        Self { child, answer }
+    }
+
+    fn answered(&self, suffix: &str) -> Value {
+        let prefix = MARKER.replace("_DISK_BUDGET:", suffix);
+        let value = self.answer.strip_prefix(&prefix);
+        serde_json::from_str(value.unwrap_or_else(|| panic!("{:?}", self.answer))).unwrap()
+    }
+
+    /// The exit code, which must come without the client's doing.
+    fn exit_code(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < deadline, "the holder did not end");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn held_room_keeps_other_builds_out_until_its_own_build_takes_it() {
+    let fixture = Fixture::new();
+    let all = thread::available_parallelism().unwrap().get();
+    let build = |hold: Option<&Value>, body: &str| {
+        let (path, mut plan, mut command) = fixture.invocation(8 * MIB, 0);
+        plan["cpu_slots"] = json!(all);
+        if let Some(hold) = hold {
+            plan["hold"] = hold.clone();
+        }
+        command
+            .arg(plan.to_string())
+            .args(["tracked", "/bin/sh", "-c", body]);
+        (path, OwnedGroup::spawn(command, None))
+    };
+    let mut holder = Holder::start(&fixture, 0, all);
+    let hold = holder.answered("_HOLD:");
+    assert_eq!(hold["group"], holder.child.id());
+
+    let (path, other) = build(None, "echo ran >other");
+    assert_eq!(other.finish().status.code(), Some(120));
+    assert!(!fixture.target.join("other").exists());
+    let refusal = receipt(&path, &MARKER.replace("_DISK_", "_CPU_"));
+    assert_eq!(refusal["reason"], "capacity_busy");
+    assert_eq!(refusal["reserved_slots"], all);
+
+    let (_, own) = build(
+        Some(&hold),
+        "echo ready >ready; while [ ! -f done ]; do sleep 0.1; done; exit 7",
+    );
+    own.ready(&fixture.target.join("ready"));
+    assert_eq!(budgets(&fixture), [8 * MIB], "one build, counted once");
+    assert_eq!(holder.exit_code(), Some(0), "the build has the room now");
+    let (_, other) = build(None, "echo ran >other");
+    assert_eq!(other.finish().status.code(), Some(120));
+    fs::write(fixture.target.join("done"), b"done").unwrap();
+    assert_eq!(own.finish().status.code(), Some(7));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn held_room_is_refused_like_a_build_and_ends_with_its_client() {
+    let fixture = Fixture::new();
+    let all = thread::available_parallelism().unwrap().get();
+    let mut full_disk = Holder::start(&fixture, i64::MAX as u64 / 2, all);
+    let refusal = full_disk.answered("_DISK_BUDGET:");
+    assert_eq!(refusal["reason"], "admission");
+    assert_eq!(refusal["started"], false);
+    assert_eq!(full_disk.exit_code(), Some(120));
+
+    let mut first = Holder::start(&fixture, 0, all);
+    first.answered("_HOLD:");
+    let mut second = Holder::start(&fixture, 0, 1);
+    assert_eq!(second.answered("_CPU_BUDGET:")["reason"], "capacity_busy");
+    assert_eq!(second.exit_code(), Some(120));
+    // A sign of life keeps it, the end of the session does not.
+    let mut client = first.child.stdin.take().unwrap();
+    client.write_all(b"alive\n").unwrap();
+    thread::sleep(Duration::from_secs(3));
+    assert!(first.child.try_wait().unwrap().is_none());
+    drop(client);
+    assert_eq!(first.exit_code(), Some(0));
+    Holder::start(&fixture, 0, all).answered("_HOLD:");
+}

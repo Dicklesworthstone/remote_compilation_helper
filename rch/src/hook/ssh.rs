@@ -2236,19 +2236,10 @@ fn clean_overlay_source_pair_lock_command(
     )
 }
 
-async fn spawn_source_authority_lock(
-    worker: &WorkerConfig,
-    remote_cmd: &str,
-    ready_marker: &str,
-    wait_timeout: Duration,
-) -> anyhow::Result<RemoteSourceAuthorityLock> {
-    use anyhow::Context as _;
-    let wait_timeout = wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
-    let deadline = tokio::time::Instant::now()
-        .checked_add(wait_timeout)
-        .context("source-authority acquisition deadline exceeds the clock range")?;
+/// SSH to a worker process that lives as long as this session. The caller adds
+/// the remote command.
+fn live_session_ssh(worker: &WorkerConfig) -> Command {
     let identity_file = shellexpand::tilde(&worker.identity_file);
-    let destination = format!("{}@{}", worker.user, worker.host);
     let mut cmd = Command::new("ssh");
     crate::commands::jobs::configure_automatic_recovery_ssh(&mut cmd);
     configure_offload_ssh_transport(cmd.as_std_mut(), worker);
@@ -2266,7 +2257,164 @@ async fn spawn_source_authority_lock(
     if let Some(opts) = rch_common::ssh_utils::identities_only_args(identity_file.as_ref()) {
         cmd.args(opts);
     }
-    cmd.arg(&destination);
+    cmd.arg(format!("{}@{}", worker.user, worker.host));
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+/// Room for one build that its worker holds while the source uploads
+/// (bd-xehux.3). Dropping this ends the worker's process and frees the room,
+/// unless the build has taken it over by then.
+pub(crate) struct RoomHold {
+    name: serde_json::Value,
+    held: Arc<std::sync::atomic::AtomicBool>,
+    watch: tokio::task::JoinHandle<()>,
+    _heartbeat: SourceLockHeartbeat,
+    _session: tokio::process::Child,
+}
+
+impl RoomHold {
+    /// What the build's supervisor on the worker needs to take the room over.
+    pub(crate) fn name(&self) -> serde_json::Value {
+        self.name.clone()
+    }
+
+    /// Whether the worker still holds the room, for the build's heartbeats.
+    pub(crate) fn held(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.held)
+    }
+}
+
+impl Drop for RoomHold {
+    fn drop(&mut self) {
+        self.watch.abort();
+        self.held.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How long a build waits for the answer before it uploads without held room.
+/// The worker allows its own admission a few seconds.
+const ROOM_HOLD_WAIT: Duration = Duration::from_secs(20);
+
+/// Hold `pipeline`'s room on `worker`. The only error is the worker's typed
+/// refusal, before anything was uploaded. Every other trouble gives `None`:
+/// the worker's check before the launch decides then, as it always does.
+pub(super) async fn hold_worker_room(
+    worker: &WorkerConfig,
+    pipeline: &crate::transfer::TransferPipeline,
+) -> anyhow::Result<Option<RoomHold>> {
+    let Some(command) = pipeline.room_hold_command() else {
+        return Ok(None);
+    };
+    let mut ssh = live_session_ssh(worker);
+    ssh.arg(build_remote_shell_command(
+        WorkerPlatform::from_worker(worker),
+        &command,
+    ));
+    await_room_hold(ssh, &worker.id, pipeline).await
+}
+
+/// The part of [`hold_worker_room`] after the connection. `session` has pipes
+/// for its three streams.
+pub(crate) async fn await_room_hold(
+    mut session: Command,
+    worker_id: &WorkerId,
+    pipeline: &crate::transfer::TransferPipeline,
+) -> anyhow::Result<Option<RoomHold>> {
+    use crate::transfer::RoomHoldAnswer;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let deadline = tokio::time::Instant::now() + rch_common::timing::scale_duration(ROOM_HOLD_WAIT);
+    let mut session = match session.spawn() {
+        Ok(session) => session,
+        Err(error) => {
+            debug!("cannot ask {worker_id} to hold room: {error}");
+            return Ok(None);
+        }
+    };
+    let (Some(stdin), Some(stdout), Some(stderr)) = (
+        session.stdin.take(),
+        session.stdout.take(),
+        session.stderr.take(),
+    ) else {
+        return Ok(None);
+    };
+    let heartbeat = SourceLockHeartbeat::start(stdin, SOURCE_LOCK_HEARTBEAT_INTERVAL);
+    let mut stdout = tokio::io::BufReader::new(stdout);
+    let answer = control_timeout_at(deadline, async {
+        // A shell profile may print something first.
+        for _ in 0..32 {
+            let mut line = String::new();
+            if read_source_lock_frame(&mut stdout, &mut line).await? == 0 {
+                break;
+            }
+            match pipeline.parse_room_hold(worker_id, &line) {
+                RoomHoldAnswer::None => {}
+                answer => return Ok(answer),
+            }
+        }
+        Ok::<_, std::io::Error>(RoomHoldAnswer::None)
+    })
+    .await;
+    let name = match answer {
+        Ok(Ok(RoomHoldAnswer::Held(name))) => name,
+        Ok(Ok(RoomHoldAnswer::Refused(refusal))) => return Err(refusal),
+        other => {
+            // Older workers end here with "invalid build supervisor mode".
+            let _ = session.start_kill();
+            let said = timeout(
+                Duration::from_secs(1),
+                crate::transfer::read_bounded_output_stream(stderr, MAX_SOURCE_LOCK_OUTPUT_BYTES),
+            )
+            .await;
+            debug!(
+                worker = %worker_id,
+                answer = ?other,
+                "no room held during the upload: {}",
+                match said {
+                    Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+                    _ => String::new(),
+                }
+            );
+            return Ok(None);
+        }
+    };
+    let held = Arc::new(AtomicBool::new(true));
+    let watched = Arc::clone(&held);
+    let watch = tokio::spawn(async move {
+        // The worker's process says no more. It ends when the build has the
+        // room, and with the connection.
+        let mut nowhere = tokio::io::sink();
+        let _ = tokio::join!(
+            tokio::io::copy(&mut stdout, &mut nowhere),
+            crate::transfer::read_bounded_output_stream(stderr, MAX_SOURCE_LOCK_OUTPUT_BYTES),
+        );
+        watched.store(false, Ordering::Relaxed);
+    });
+    Ok(Some(RoomHold {
+        name,
+        held,
+        watch,
+        _heartbeat: heartbeat,
+        _session: session,
+    }))
+}
+
+async fn spawn_source_authority_lock(
+    worker: &WorkerConfig,
+    remote_cmd: &str,
+    ready_marker: &str,
+    wait_timeout: Duration,
+) -> anyhow::Result<RemoteSourceAuthorityLock> {
+    use anyhow::Context as _;
+    let wait_timeout = wait_timeout.min(rch_common::timing::MAX_CONTROL_TIMEOUT);
+    let deadline = tokio::time::Instant::now()
+        .checked_add(wait_timeout)
+        .context("source-authority acquisition deadline exceeds the clock range")?;
+    let mut cmd = live_session_ssh(worker);
     let platform = WorkerPlatform::from_worker(worker);
     // Native session supervision is available on Linux/Darwin, not Windows.
     // Windows retains its existing transport until a native liveness backend
@@ -2277,10 +2425,6 @@ async fn spawn_source_authority_lock(
     let (remote_arg, stdin_bootstrap) =
         source_authority_lock_transport(platform, supervised.as_deref().unwrap_or(remote_cmd));
     cmd.arg(remote_arg);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
 
     if tokio::time::Instant::now() >= deadline {
         return Err(anyhow::Error::new(crate::transfer::SourceAuthorityBusy(
@@ -2292,7 +2436,7 @@ async fn spawn_source_authority_lock(
     }
     let child = cmd
         .spawn()
-        .with_context(|| format!("failed to start source-authority lock on {destination}"))?;
+        .with_context(|| format!("failed to start source-authority lock on {}", worker.id))?;
     finish_source_authority_lock_acquisition_until(
         child,
         worker.id.clone(),

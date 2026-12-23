@@ -581,6 +581,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: Some("rchw-10000000-0000-4000-8000-000000000009".into()),
                 remote_pgid_file: Some("/data/tmp/rch/recovery-1.pgid".into()),
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: Some("Compiling".into()),
                 progress_counter: Some(1),

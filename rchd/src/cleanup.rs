@@ -1273,6 +1273,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
             ),
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: None,
@@ -1401,6 +1402,7 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
             ),
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: None,
@@ -1521,6 +1523,7 @@ mod tests {
                 hook_pid: Some(job.0.id()),
                 local_wrapper_id: None,
                 remote_pgid_file: Some(pgid_file.to_string_lossy().into_owned()),
+                room_held: false,
                 phase: BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: None,

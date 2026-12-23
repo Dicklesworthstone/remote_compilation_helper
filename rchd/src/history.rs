@@ -398,11 +398,17 @@ pub struct ActiveBuildState {
     /// Worker free-space floor admitted for this owner, retained across restart.
     #[serde(default)]
     pub disk_floor_gib: u64,
-    /// First transition out of source sync. A probe that started earlier
-    /// cannot safely assume this owner is represented in the worker ledger.
+    /// When the client first said that the worker's ledger has this build's
+    /// disk budget: at its launch, or earlier if the worker holds the room
+    /// during the upload. A probe that started before cannot safely assume
+    /// this owner is represented in the worker ledger.
     /// Restarts discard samples and this process-local timing together.
     #[serde(skip)]
     disk_launch_reported_at: Option<Instant>,
+    /// The client's latest word on whether the worker holds this build's room
+    /// during the upload (bd-xehux.3). Every heartbeat says it again.
+    #[serde(skip)]
+    room_held: bool,
     /// A conditional warm allowance is part of durable ownership. Recovery
     /// must re-emit the same proof, never turn it into an unconditional budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -454,6 +460,15 @@ impl ActiveBuildState {
     pub fn remote_command_started(&self) -> bool {
         self.location == BuildLocation::Remote
             && !matches!(self.heartbeat_phase, BuildHeartbeatPhase::SyncUp)
+    }
+
+    /// Whether the worker's ledger has this build's disk budget. A warm budget
+    /// is not in the room a worker holds: the upload reserves it by itself.
+    fn disk_budget_in_ledger(&self) -> bool {
+        self.remote_command_started()
+            || (self.location == BuildLocation::Remote
+                && self.room_held
+                && self.disk_warm_policy.is_none())
     }
 
     /// Monotonic age since build start, preserving any persisted pre-boot age
@@ -1143,6 +1158,7 @@ impl BuildHistory {
             location,
             heartbeat_phase: BuildHeartbeatPhase::SyncUp,
             disk_launch_reported_at: None,
+            room_held: false,
             heartbeat_detail: Some("build_started".to_string()),
             heartbeat_counter: 0,
             heartbeat_percent: None,
@@ -1341,6 +1357,7 @@ impl BuildHistory {
             location,
             heartbeat_phase: BuildHeartbeatPhase::SyncUp,
             disk_launch_reported_at: None,
+            room_held: false,
             heartbeat_detail: Some("build_started".to_string()),
             heartbeat_counter: 0,
             heartbeat_percent: None,
@@ -1810,6 +1827,7 @@ impl BuildHistory {
             hook_pid: None,
             local_wrapper_id: state.local_wrapper_id.clone(),
             remote_pgid_file: None,
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: Some(1),
@@ -1995,10 +2013,11 @@ impl BuildHistory {
         }
     }
 
-    /// Slots of this daemon's builds whose command runs on `worker_id`, which
-    /// is when the worker's ledger counts them (from a moment later, see
-    /// `DiskCapacityObservation::ledger_cpu`). A build still uploading is not
-    /// in the ledger yet, and one copying its results back no longer is.
+    /// Slots of this daemon's builds that the ledger of `worker_id` counts:
+    /// those whose command runs there (from a moment later, see
+    /// `DiskCapacityObservation::ledger_cpu`), and those whose room the worker
+    /// holds during the upload. Any other uploading build is not in the ledger
+    /// yet, and one copying its results back no longer is.
     pub(crate) fn running_slots(&self, worker_id: &str) -> u32 {
         let active = self.active.read().unwrap_or_else(|e| e.into_inner());
         active
@@ -2006,7 +2025,11 @@ impl BuildHistory {
             .filter(|state| {
                 state.location == BuildLocation::Remote
                     && state.worker_id == worker_id
-                    && matches!(state.heartbeat_phase, BuildHeartbeatPhase::Execute)
+                    && match state.heartbeat_phase {
+                        BuildHeartbeatPhase::SyncUp => state.room_held,
+                        BuildHeartbeatPhase::Execute => true,
+                        _ => false,
+                    }
             })
             .fold(0, |slots, state| slots.saturating_add(state.slots))
     }
@@ -2089,7 +2112,7 @@ impl BuildHistory {
             floor_gib = floor_gib.max(state.disk_floor_gib);
             let growth = active_disk_reservation_gib(state);
             reserved_gib = reserved_gib.saturating_add(growth);
-            if !state.remote_command_started()
+            if !state.disk_budget_in_ledger()
                 || disk.capacity.as_ref().is_some_and(|sample| {
                     state
                         .disk_launch_reported_at
@@ -2236,8 +2259,14 @@ impl BuildHistory {
         let previous_percent = state.heartbeat_percent;
         let previous_detail = state.heartbeat_detail.clone();
 
+        // A launch takes over the room that its worker still holds, so probes
+        // since the hold go on counting. A hold lost before the launch does not
+        // carry over, and neither does one that ends without a launch.
+        let was_in_ledger = state.remote_command_started()
+            || (heartbeat.room_held && state.disk_budget_in_ledger());
         state.heartbeat_phase = heartbeat.phase;
-        if matches!(previous_phase, BuildHeartbeatPhase::SyncUp) && state.remote_command_started() {
+        state.room_held = heartbeat.room_held;
+        if !was_in_ledger && state.disk_budget_in_ledger() {
             state.disk_launch_reported_at = Some(Instant::now());
         }
         state.heartbeat_detail = heartbeat.detail;
@@ -9052,14 +9081,18 @@ mod tests {
         assert!(disk_budget_admit_snapshot(&restored, "new", "w", sample()).is_some());
     }
 
-    #[tokio::test]
-    async fn disk_reservations_cover_uploads_and_new_owners_without_recharging_executing_jobs() {
+    /// A build for "worker", whose ledger held `held` GiB of its 60 free GiB
+    /// at `observed_at`.
+    fn ledger_request(
+        observed_at: Instant,
+        requested_gib: u32,
+        held: u64,
+    ) -> DiskHeadroomAdmission {
         use crate::disk_pressure::DiskCapacityObservation;
         use rch_common::types::BuildDiskReservation;
         const GIB: u64 = rch_common::BuildDiskBudget::GIB;
 
-        let history = BuildHistory::new(10);
-        let request = |observed_at, requested_gib, held: u64| DiskHeadroomAdmission {
+        DiskHeadroomAdmission {
             requested_gib,
             floor_gib: 10,
             warm_policy: None,
@@ -9082,7 +9115,13 @@ mod tests {
                 std::sync::Arc::new(AtomicU64::new(1)),
                 observed_at,
             ),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn disk_reservations_cover_uploads_and_new_owners_without_recharging_executing_jobs() {
+        let history = BuildHistory::new(10);
+        let request = ledger_request;
         // Only other dispatchers own space. Raw df would allow this request.
         let busy = request(Instant::now(), 20, 31);
         assert!(matches!(
@@ -9128,6 +9167,71 @@ mod tests {
                 .check_disk_headroom("worker", &request(Instant::now(), 1, 30))
                 .is_ok()
         );
+    }
+
+    /// bd-xehux.3: while a worker holds an uploading build's room, that room is
+    /// in its ledger and must not count a second time.
+    #[tokio::test]
+    async fn room_held_during_an_upload_counts_once() {
+        let policy = rch_common::BuildDiskWarmPolicy {
+            cold_growth_bytes: 9 * rch_common::BuildDiskBudget::GIB,
+            pools: Default::default(),
+        };
+        for warm_policy in [None, Some(policy)] {
+            let history = BuildHistory::new(10);
+            let owner = disk_budget_admit(&history, "syncing", "worker", 8, 60.0).unwrap();
+            history
+                .active
+                .write()
+                .unwrap()
+                .get_mut(&owner.id)
+                .unwrap()
+                .disk_warm_policy = warm_policy;
+            let beat = |phase, room_held| {
+                history
+                    .record_build_heartbeat(BuildHeartbeatRequest {
+                        build_id: owner.id,
+                        worker_id: WorkerId::new("worker"),
+                        hook_pid: None,
+                        local_wrapper_id: owner.local_wrapper_id.clone(),
+                        remote_pgid_file: None,
+                        room_held,
+                        phase,
+                        detail: None,
+                        progress_counter: None,
+                        progress_percent: None,
+                    })
+                    .unwrap();
+            };
+            // The ledger holds 30 GiB: this fits only if the 8 are among them.
+            let fits = |sampled_at| {
+                history
+                    .check_disk_headroom("worker", &ledger_request(sampled_at, 20, 30))
+                    .is_ok()
+            };
+            // Its upload reserves a warm budget later, so that still counts.
+            let covered = warm_policy.is_none();
+
+            assert!(!fits(Instant::now()));
+            assert_eq!(history.running_slots("worker"), 0);
+            let before = Instant::now();
+            beat(BuildHeartbeatPhase::SyncUp, true);
+            assert_eq!(history.running_slots("worker"), owner.slots);
+            assert!(!fits(before), "that probe cannot have seen the hold");
+            assert_eq!(fits(Instant::now()), covered);
+
+            beat(BuildHeartbeatPhase::SyncUp, false);
+            assert_eq!(history.running_slots("worker"), 0);
+            assert!(!fits(Instant::now()), "a lost hold covers nothing");
+
+            beat(BuildHeartbeatPhase::SyncUp, true);
+            let during = Instant::now();
+            beat(BuildHeartbeatPhase::Execute, true);
+            beat(BuildHeartbeatPhase::Execute, false);
+            assert_eq!(fits(during), covered, "the launch takes the hold over");
+            assert!(fits(Instant::now()));
+            assert_eq!(history.running_slots("worker"), owner.slots);
+        }
     }
 
     #[tokio::test]
@@ -11053,6 +11157,7 @@ mod tests {
                 hook_pid: Some(1234),
                 local_wrapper_id: Some("rchw-test".to_string()),
                 remote_pgid_file: Some("/tmp/rch/proj/hash/.rch-run/1.pgid".to_string()),
+                room_held: false,
                 phase: BuildHeartbeatPhase::Execute,
                 detail: Some("Compiling".to_string()),
                 progress_counter: Some(3),
@@ -11093,6 +11198,7 @@ mod tests {
             hook_pid: Some(1234),
             local_wrapper_id: None,
             remote_pgid_file: None,
+            room_held: false,
             phase,
             detail: None,
             progress_counter: Some(counter),
@@ -11146,6 +11252,7 @@ mod tests {
             hook_pid: None,
             local_wrapper_id: None,
             remote_pgid_file: None,
+            room_held: false,
             phase,
             detail: None,
             progress_counter: Some(1),
@@ -11511,6 +11618,7 @@ mod tests {
             hook_pid: Some(9999),
             local_wrapper_id: None,
             remote_pgid_file: None,
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: Some("Unexpected".to_string()),
             progress_counter: Some(1),
@@ -11569,6 +11677,7 @@ mod tests {
                 hook_pid: pid,
                 local_wrapper_id: build.local_wrapper_id.clone(),
                 remote_pgid_file: Some("/tmp/rch/heartbeat-owner/.rch-run/owned.pgid".to_owned()),
+                room_held: false,
                 phase: BuildHeartbeatPhase::Execute,
                 detail: Some("owned wrapper making progress".to_owned()),
                 progress_counter: Some(3),

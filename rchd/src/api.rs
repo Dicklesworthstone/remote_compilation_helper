@@ -11539,6 +11539,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: Some(owner.clone()),
                     remote_pgid_file: None,
+                    room_held: false,
                     phase: rch_common::BuildHeartbeatPhase::Execute,
                     detail: None,
                     progress_counter: Some(1),
@@ -13730,13 +13731,15 @@ mod tests {
         assert_eq!(ctx.history.queue_depth(), 0);
 
         // Six slots stay held there. They are all others' while this build
-        // uploads its source. Two are its own while it runs, which frees two
-        // for the next build. They are all others' again once it copies its
-        // results back.
-        for (phase, free) in [
-            (rch_common::BuildHeartbeatPhase::SyncUp, 0),
-            (rch_common::BuildHeartbeatPhase::Execute, 2),
-            (rch_common::BuildHeartbeatPhase::SyncDown, 0),
+        // uploads its source, unless the worker holds its room. Two are its
+        // own from then on or while it runs, which frees two for the next
+        // build. They are all others' again once it copies its results back.
+        for (phase, room_held, free) in [
+            (rch_common::BuildHeartbeatPhase::SyncUp, false, 0),
+            (rch_common::BuildHeartbeatPhase::SyncUp, true, 2),
+            (rch_common::BuildHeartbeatPhase::Execute, true, 2),
+            (rch_common::BuildHeartbeatPhase::Execute, false, 2),
+            (rch_common::BuildHeartbeatPhase::SyncDown, false, 0),
         ] {
             ctx.history
                 .record_build_heartbeat(BuildHeartbeatRequest {
@@ -13745,6 +13748,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: None,
                     remote_pgid_file: None,
+                    room_held,
                     phase: phase.clone(),
                     detail: None,
                     progress_counter: None,
@@ -18337,6 +18341,7 @@ mod tests {
                 // Interrupted metadata publication: cancellation cannot obtain
                 // a worker kill receipt. This path deliberately makes no SSH call.
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -21286,6 +21291,7 @@ mod tests {
                     hook_pid: None,
                     local_wrapper_id: Some("owner".into()),
                     remote_pgid_file: None,
+                    room_held: false,
                     phase: rch_common::BuildHeartbeatPhase::Execute,
                     detail: None,
                     progress_counter: Some(1),
@@ -22360,6 +22366,7 @@ mod tests {
                 local_wrapper_id: Some("owner".into()),
                 hook_pid: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: None,
@@ -22890,6 +22897,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: state.local_wrapper_id,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23757,6 +23765,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23806,6 +23815,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -23925,6 +23935,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -24018,6 +24029,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),
@@ -24168,6 +24180,7 @@ mod tests {
                 hook_pid: Some(43210),
                 local_wrapper_id: Some("rchw-test".to_string()),
                 remote_pgid_file: Some("/tmp/rch/test-project/hash/.rch-run/99.pgid".to_string()),
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: Some("Compiling".to_string()),
                 progress_counter: Some(4),
@@ -24214,6 +24227,7 @@ mod tests {
                 hook_pid: Some(5555),
                 local_wrapper_id: None,
                 remote_pgid_file: None,
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: Some("Mismatch".to_string()),
                 progress_counter: Some(2),

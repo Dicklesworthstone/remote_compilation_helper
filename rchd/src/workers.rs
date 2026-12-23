@@ -9105,6 +9105,7 @@ mod tests {
                 hook_pid: None,
                 local_wrapper_id: Some(wrapper),
                 remote_pgid_file: Some("/owned/historical-build.pgid".into()),
+                room_held: false,
                 phase: rch_common::BuildHeartbeatPhase::Execute,
                 detail: None,
                 progress_counter: Some(1),

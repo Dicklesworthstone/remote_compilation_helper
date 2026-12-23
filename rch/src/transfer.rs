@@ -1564,6 +1564,17 @@ pub(crate) struct RemoteBuildCpuBudgetExceeded {
     pub worker_id: String,
 }
 
+/// What a worker says about holding room for a build during its upload.
+#[derive(Debug)]
+pub(crate) enum RoomHoldAnswer {
+    /// The room is held under this name.
+    Held(serde_json::Value),
+    /// The worker has no room, in the same typed words as before a launch.
+    Refused(anyhow::Error),
+    /// Not an answer, or not one that says anything about the room.
+    None,
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct RemoteBuildDiskUsage {
     max_growth_bytes: u64,
@@ -4103,6 +4114,9 @@ pub struct TransferPipeline {
     /// before a disk-supervised command starts. This is admission, not a
     /// kernel CPU quota or permission to change user compiler flags.
     cpu_slots: Option<u32>,
+    /// The worker's name for the room it holds for this build during the
+    /// upload. Its supervisor takes that room over.
+    room_hold: Option<serde_json::Value>,
     /// Exact scheduler grant for default test-runner concurrency. Unlike
     /// `cpu_slots`, this also applies to jobs without disk supervision.
     test_thread_slots: Option<u32>,
@@ -4329,6 +4343,7 @@ impl TransferPipeline {
             prepared_dependencies: None,
             disk_budget: None,
             cpu_slots: None,
+            room_hold: None,
             test_thread_slots: None,
             disk_source_root: None,
             cargo_disk_cache: None,
@@ -5481,6 +5496,11 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
 
     pub(crate) fn with_cpu_slots(mut self, slots: Option<u32>) -> Self {
         self.cpu_slots = slots;
+        self
+    }
+
+    pub(crate) fn with_room_hold(mut self, hold: Option<serde_json::Value>) -> Self {
+        self.room_hold = hold;
         self
     }
 
@@ -7529,6 +7549,9 @@ printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2
         if let Some(slots) = self.cpu_slots {
             plan["cpu_slots"] = serde_json::json!(slots);
         }
+        if let Some(hold) = &self.room_hold {
+            plan["hold"] = hold.clone();
+        }
         // Workers that do not know this key stop the build at its budget.
         if let Some(limit) = budget.growth_limit_bytes {
             plan["growth_limit_bytes"] = serde_json::json!(limit);
@@ -7664,6 +7687,69 @@ if [ -f {receipt} ] && [ ! -L {receipt} ] && [ \"$(wc -c < {receipt})\" -le 8192
 cat {receipt} >&2 || exit 120; else printf '\\n%s\\n' {fallback} >&2; exit 120; fi; \
 exit \"$__rch_disk_status\"; }}"
         )
+    }
+
+    /// Ask the worker to hold this build's room while the source uploads
+    /// (bd-xehux.3). Without it another dispatcher's build can take the room
+    /// meanwhile, and the worker refuses the launch after the whole upload.
+    ///
+    /// Only for builds that the worker admits by both disk and CPU slots. A
+    /// worker that does not know the request exits without an answer.
+    pub(crate) fn room_hold_command(&self) -> Option<String> {
+        let (budget, slots) = (self.disk_budget?, self.cpu_slots?);
+        if self.worker_platform.is_windows() {
+            return None;
+        }
+        // An upload under a warm budget reserves its own disk space, see
+        // `source_upload_rsync_path`. Holding it here too would count it twice.
+        let bytes = match budget.warm_policy {
+            Some(_) => 1,
+            None => budget.max_growth_bytes,
+        };
+        let target = self.remote_cargo_target_dir();
+        let roots = [target.as_str(), &self.remote_path()];
+        let plan = serde_json::json!({"probe": roots, "output": roots, "cpu_slots": slots});
+        Some(format!(
+            "{timing}{locate}\nrch_wkr_locate || exit 127\n\
+             exec \"$RCH_WKR\" disk-supervise {bytes} {floor} {marker} {target} {plan} hold",
+            timing = rch_common::timing::shell_prefix(),
+            locate = rch_common::wkr_locate::WKR_LOCATE_SHELL,
+            floor = budget.min_free_bytes,
+            marker = escape(Cow::Owned(format!("{}_DISK_BUDGET:", self.deadline_marker))),
+            target = escape(Cow::Borrowed(target.as_str())),
+            plan = escape(Cow::Owned(plan.to_string())),
+        ))
+    }
+
+    /// Read one line of the worker's answer to [`Self::room_hold_command`].
+    /// Only a measured shortage ends the attempt. A worker that could not
+    /// measure is asked again before the launch, as if nothing had been held.
+    pub(crate) fn parse_room_hold(&self, worker_id: &WorkerId, line: &str) -> RoomHoldAnswer {
+        let held = format!("{}_HOLD:", self.deadline_marker);
+        if let Some(body) = line
+            .strip_suffix('\n')
+            .and_then(|line| line.strip_prefix(&held))
+        {
+            return match serde_json::from_str(body) {
+                Ok(hold @ serde_json::Value::Object(_)) => RoomHoldAnswer::Held(hold),
+                _ => RoomHoldAnswer::None,
+            };
+        }
+        if let Some(mut refusal) = self
+            .parse_cpu_budget_marker(line)
+            .filter(|refusal| refusal.reason == "capacity_busy")
+        {
+            refusal.worker_id = worker_id.to_string();
+            return RoomHoldAnswer::Refused(refusal.into());
+        }
+        if let Some(mut refusal) = self
+            .parse_disk_budget_marker(line)
+            .filter(RemoteBuildDiskBudgetExceeded::is_prelaunch_admission_refusal)
+        {
+            refusal.worker_id = worker_id.to_string();
+            return RoomHoldAnswer::Refused(refusal.into());
+        }
+        RoomHoldAnswer::None
     }
 
     pub(crate) fn is_cpu_budget_marker(&self, line: &str) -> bool {
@@ -18794,6 +18880,154 @@ Number of files transferred: 42
         std::fs::write(directory.join("stderr"), &output.stderr).unwrap();
         std::fs::write(directory.join("status"), output.status.to_string()).unwrap();
         output
+    }
+
+    /// Ask for `pipeline`'s room as over SSH, but with a local shell.
+    #[cfg(target_os = "linux")]
+    async fn ask_for_room(
+        directory: &Path,
+        worker_program: &Path,
+        registry: &Path,
+        pipeline: &TransferPipeline,
+    ) -> Result<Option<crate::hook::ssh::RoomHold>> {
+        let mut session = Command::new("sh");
+        session
+            .arg("-c")
+            .arg(pipeline.room_hold_command().expect("budget and slots"))
+            .env("HOME", directory)
+            .env("RCH_WKR_BIN", worker_program)
+            .env(
+                rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY,
+                registry,
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        crate::hook::ssh::await_room_hold(session, &WorkerId::new("w1"), pipeline).await
+    }
+
+    /// bd-xehux.3 with the real worker program: a worker without room refuses
+    /// before any upload, and held room is only for the build it is held for.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn worker_room_is_held_for_one_build_and_refused_to_others() {
+        use std::sync::atomic::Ordering;
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let registry = PrivateDiskRegistry::new();
+        let program = native_control_worker_for_test();
+        let ask = async |pipeline: TransferPipeline| {
+            ask_for_room(&root, &program, registry.path(), &pipeline).await
+        };
+        let all = u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
+        let build = || disk_budget_test_pipeline(&root, None, 20).with_cpu_slots(Some(all));
+
+        let mut too_large = build().disk_budget.unwrap();
+        too_large.min_free_bytes = 1 << 62;
+        let refused = ask(build().with_disk_budget(Some(too_large)))
+            .await
+            .err()
+            .expect("no disk has this floor");
+        let refused = refused.downcast::<RemoteBuildDiskBudgetExceeded>().unwrap();
+        assert!(refused.is_prelaunch_admission_refusal(), "{refused:?}");
+        assert_eq!(refused.worker_id, "w1");
+
+        let hold = ask(build()).await.unwrap().expect("an idle worker");
+        assert!(hold.held().load(Ordering::Relaxed));
+        let refused = ask(build()).await.err().expect("every slot is held");
+        let refused = refused.downcast::<RemoteBuildCpuBudgetExceeded>().unwrap();
+        assert_eq!(refused.reason, "capacity_busy");
+        assert!(!refused.started);
+        assert_eq!(refused.worker_id, "w1");
+
+        let run = async |pipeline: TransferPipeline, output: &str| {
+            let command = pipeline.build_remote_command(&format!("echo ran > {output}"), None);
+            let registry = Some(registry.path());
+            run_external_timeout_fixture_with_registry(&root, &command, registry).await
+        };
+        let other = run(build(), "other").await;
+        assert_eq!(other.status.code(), Some(120), "{other:?}");
+        assert!(!root.join("other").exists());
+        let own = run(build().with_room_hold(Some(hold.name())), "own").await;
+        assert_eq!(own.status.code(), Some(0), "{own:?}");
+        assert!(root.join("own").exists());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while hold.held().load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the worker has nothing to hold after the launch");
+
+        // The end of the client frees the room again.
+        let hold = ask(build()).await.unwrap().expect("an idle worker");
+        drop(hold);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while ask(build()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("held room must end with its client");
+    }
+
+    /// Without an answer the build goes on, and the worker decides at launch.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_worker_that_cannot_hold_room_does_not_stop_the_build() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().unwrap().keep();
+        let build = || disk_budget_test_pipeline(&root, None, 20).with_cpu_slots(Some(1));
+        // The first is how rch-wkr 2.1.49 ends.
+        for (name, body) in [
+            (
+                "old",
+                "echo 'RCH_DISK_SUPERVISOR_UNAVAILABLE: invalid build supervisor mode' >&2; exit 120",
+            ),
+            ("chatty", "echo hello; echo 'other_HOLD:{}'; exit 0"),
+        ] {
+            let program = root.join(name);
+            std::fs::write(&program, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let hold = ask_for_room(&root, &program, &root, &build()).await;
+            assert!(hold.unwrap().is_none(), "{name}");
+        }
+
+        assert!(
+            build().with_cpu_slots(None).room_hold_command().is_none(),
+            "the worker admits this build by its disk alone"
+        );
+        assert!(
+            build()
+                .with_worker_platform(WorkerPlatform::Windows)
+                .room_hold_command()
+                .is_none()
+        );
+        // The upload reserves a warm budget by itself, see
+        // `source_upload_rsync_path`.
+        let cold = build().room_hold_command().unwrap();
+        assert!(cold.contains(&format!(" disk-supervise {} ", 8 << 20)));
+        let mut warm = build().disk_budget.unwrap();
+        warm.warm_policy = Some(rch_common::BuildDiskWarmPolicy {
+            cold_growth_bytes: 32 << 20,
+            pools: Default::default(),
+        });
+        let warm = build().with_disk_budget(Some(warm));
+        let command = warm.room_hold_command().unwrap();
+        assert!(command.contains(" disk-supervise 1 "), "{command}");
+        // Its launch asks for the real amount, so this shortage says nothing.
+        let shortage = format!(
+            "{}_DISK_BUDGET:{{\"reason\":\"admission\",\"started\":false,\
+             \"max_growth_bytes\":1,\"min_free_bytes\":{},\"growth_bytes\":0,\"free_bytes\":0}}\n",
+            warm.deadline_marker,
+            1 << 20
+        );
+        assert!(matches!(
+            warm.parse_room_hold(&WorkerId::new("w1"), &shortage),
+            RoomHoldAnswer::None
+        ));
     }
 
     #[cfg(target_os = "linux")]

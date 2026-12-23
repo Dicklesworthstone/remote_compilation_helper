@@ -29,6 +29,8 @@ pub(super) struct BuildHeartbeatSnapshot {
     progress_counter: u64,
     progress_percent: Option<f64>,
     remote_pgid_file: Option<String>,
+    /// Whether the worker holds this build's room, once it has been asked to.
+    room_held: Option<Arc<AtomicBool>>,
 }
 
 impl BuildHeartbeatSnapshot {
@@ -47,7 +49,14 @@ impl BuildHeartbeatSnapshot {
             progress_counter: 0,
             progress_percent: None,
             remote_pgid_file: None,
+            room_held: None,
         }
+    }
+
+    fn room_held(&self) -> bool {
+        self.room_held
+            .as_ref()
+            .is_some_and(|held| held.load(Ordering::Relaxed))
     }
 
     fn update_phase(&mut self, phase: BuildHeartbeatPhase, detail: Option<String>) {
@@ -137,6 +146,7 @@ impl BuildHeartbeatLoop {
                             hook_pid: Some(hook_pid),
                             local_wrapper_id: local_wrapper_id_for_task.clone(),
                             remote_pgid_file: snapshot.remote_pgid_file.clone(),
+                            room_held: snapshot.room_held(),
                             phase: snapshot.phase,
                             detail: snapshot.detail,
                             progress_counter: Some(snapshot.progress_counter),
@@ -197,6 +207,14 @@ impl BuildHeartbeatLoop {
             .set_remote_pgid_file(remote_pgid_file);
     }
 
+    /// From here on the heartbeats say whether the worker holds the room.
+    pub(super) fn set_room_held(&self, held: Arc<AtomicBool>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .room_held = Some(held);
+    }
+
     pub(super) async fn flush(&self) {
         let snapshot = { self.state.lock().unwrap_or_else(|e| e.into_inner()).clone() };
         let phase_token = heartbeat_phase_token(&snapshot.phase);
@@ -206,6 +224,7 @@ impl BuildHeartbeatLoop {
             hook_pid: Some(self.hook_pid),
             local_wrapper_id: self.local_wrapper_id.clone(),
             remote_pgid_file: snapshot.remote_pgid_file.clone(),
+            room_held: snapshot.room_held(),
             phase: snapshot.phase,
             detail: snapshot.detail,
             progress_counter: Some(snapshot.progress_counter),
@@ -477,6 +496,7 @@ mod tests {
             hook_pid: Some(std::process::id()),
             local_wrapper_id: Some("lost-wrapper".to_string()),
             remote_pgid_file: None,
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: Some(1),
@@ -523,6 +543,7 @@ mod tests {
             hook_pid: Some(std::process::id()),
             local_wrapper_id: Some("tracked-wrapper".to_string()),
             remote_pgid_file: None,
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: Some(2),
@@ -568,6 +589,7 @@ mod tests {
             hook_pid: Some(std::process::id()),
             local_wrapper_id: Some("tracked-wrapper".to_string()),
             remote_pgid_file: None,
+            room_held: false,
             phase: BuildHeartbeatPhase::Execute,
             detail: None,
             progress_counter: Some(3),

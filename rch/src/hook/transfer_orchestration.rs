@@ -743,9 +743,10 @@ pub(super) fn sync_progress_line(
     }
 }
 
-// Leave room for the source holder and an optional source/target pair holder
-// on one owned SSH transport (OpenSSH's default MaxSessions is ten).
-const MAX_CONCURRENT_SOURCE_UPLOADS: usize = 8;
+// Leave room for the source holder, an optional source/target pair holder and
+// the session that holds the worker's room (bd-xehux.3) on one owned SSH
+// transport (OpenSSH's default MaxSessions is ten).
+const MAX_CONCURRENT_SOURCE_UPLOADS: usize = 7;
 
 /// Admit roots in source-plan order while independent receivers make progress
 /// together. An ancestor/descendant pair never runs together, even when one
@@ -2707,17 +2708,56 @@ async fn execute_remote_compilation_inner(
         ));
         Some(guard)
     };
+    // Let the worker hold this build's room from here on (bd-xehux.3). Builds
+    // of other dispatchers could otherwise take it during the upload, which
+    // then was for nothing. A worker without room says so before the upload.
+    let hold_request = source_target_root
+        .clone()
+        .filter(|_| durable_sources && !sync_only)
+        .map(|target| {
+            TransferPipeline::new(
+                normalized_invocation_root.clone(),
+                "room-hold".into(),
+                recovery_identity.clone(),
+                transfer_config.clone(),
+            )
+            .with_worker_platform(WorkerPlatform::from_worker(&worker_config))
+            .with_remote_path_override(primary_remote_source_root.clone())
+            .with_remote_cargo_target_dir_override(target)
+            .with_disk_budget(execution_disk_budget)
+            .with_cpu_slots(execution_cpu_slots)
+        });
     // Ownership repair changes source-tree metadata too. It must wait for the
     // complete grant, including ancestor/descendant exclusion, just like sync.
-    ensure_worker_projects_topology(
-        &worker_config,
-        reporter,
-        &remote_topology_policy,
-        &ownership_scan_roots,
-        source_identity,
-        false, // Namespace creation is separate; a raced disappearance must refuse.
-    )
-    .await?;
+    // Heap-pinned like the other remote steps (bd-uz82c).
+    let (topology, room_hold) = tokio::join!(
+        Box::pin(ensure_worker_projects_topology(
+            &worker_config,
+            reporter,
+            &remote_topology_policy,
+            &ownership_scan_roots,
+            source_identity,
+            false, // Namespace creation is separate; a raced disappearance must refuse.
+        )),
+        Box::pin(async {
+            match &hold_request {
+                Some(request) => super::ssh::hold_worker_room(&worker_config, request).await,
+                None => Ok(None),
+            }
+        }),
+    );
+    topology?;
+    // Kept until this attempt ends. The build takes the room over at its launch.
+    let room_hold = room_hold?;
+    if let Some(hold) = &room_hold {
+        reporter.verbose(&format!(
+            "[RCH] {} holds this build's disk space and CPU slots during the upload",
+            worker_config.id
+        ));
+        if let Some(heartbeat) = heartbeat_loop.as_ref() {
+            heartbeat.set_room_held(hold.held());
+        }
+    }
     // Hold source and output authorities through retrieval, not only execution.
     // Derive the canonical convergence namespace, closure key, and required
     // repo set from this admitted build's exact sync plan (`bd-vvmd.3.2` / `bd-t1jah`).
@@ -2978,6 +3018,7 @@ async fn execute_remote_compilation_inner(
                 .with_cargo_profile_forwarding(forward_cargo_profile_settings)
                 .with_disk_budget(execution_disk_budget)
                 .with_cpu_slots(execution_cpu_slots)
+                .with_room_hold(room_hold.as_ref().map(super::ssh::RoomHold::name))
                 .with_test_thread_slots(worker.reserved_slots);
             // The primary root's pipeline runs the command, so the Layer 0
             // pack belongs here. Until bd-hoxgn it rode only on

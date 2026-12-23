@@ -941,8 +941,9 @@ The process reader also protects local staging and upload scratch.
 
 Builds keep their temporary files in `.rch-tmp` inside the worker's copy of the
 project. An upload clears idle entries there. For projects that are no longer
-built, the daemon's worker target sweep does it: for at most two minutes per
-worker and cycle, and at most once an hour for each folder. `rch gc --scratch`
+built, the daemon's [worker target sweep](docs/guides/configuration.md#remediationpooled_target--worker-target-sweep)
+does it, if you turn it on: for at most two minutes per worker and cycle, and at
+most once an hour for each folder. `rch gc --scratch`
 lists what is idle on updated Linux workers, and `rch gc --scratch --apply`
 removes it at once, together with everything else the preview shows. An entry
 stays if anything in it changed within 24 hours, if a process uses it, or if it
@@ -3544,7 +3545,10 @@ slots even after their original leader exits.
 
 `rch-wkr capabilities` reports these slots, so rchd counts the ones other
 dispatchers hold as busy before it picks a worker. A build that starts elsewhere
-between two reports can still fill a worker first.
+between two reports can still fill a worker first. `rch exec` therefore asks the
+worker to hold the build's disk space and slots before it uploads the source, so
+a full worker refuses at once and not after the upload. See
+[Room held during the upload](docs/runbooks/build-disk-budgets.md#room-held-during-the-upload).
 
 A full worker returns an attempt-specific prelaunch CPU refusal. `rch exec`
 tries another eligible worker within its existing retry limit only after exact
