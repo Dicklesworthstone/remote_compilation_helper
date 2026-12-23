@@ -159,6 +159,8 @@ pub(super) struct CleanOverlaySpec {
     /// acquire deletion authority.
     overlay_deletions: Vec<PathBuf>,
     overlay_fingerprint: String,
+    /// The selected files as they were at admission. None without an overlay.
+    overlay_copy: Option<overlay_copy::OverlayCopy>,
     submodules: Vec<CleanOverlaySubmodule>,
     dependencies: Vec<(PathBuf, CleanOverlaySpec)>,
     primary_directory: Option<PathBuf>,
@@ -271,9 +273,33 @@ impl CleanOverlaySpec {
         Ok(())
     }
 
-    pub(super) fn verify_overlay_unchanged(&self, project_root: &Path) -> anyhow::Result<()> {
+    /// Where the selected files are read from: never the checkout, whose files
+    /// may change while the build waits for a worker.
+    pub(super) fn overlay_root(&self) -> &Path {
+        self.overlay_copy
+            .as_ref()
+            .map_or(&*self.repository_root, overlay_copy::OverlayCopy::root)
+    }
+
+    /// Restrict `pipeline` to the selected files, taken from [`Self::overlay_root`].
+    pub(super) fn upload_overlay_only(
+        &self,
+        pipeline: TransferPipeline,
+    ) -> anyhow::Result<TransferPipeline> {
+        Ok(pipeline
+            .with_upload_source_root(self.overlay_root().to_path_buf())
+            .with_sync_include_patterns(clean_overlay_include_patterns(
+                self.overlay_root(),
+                &self.live_overlay_paths(),
+            )?)
+            .with_clean_overlay_deletions(&self.overlay_deletions)?
+            .with_sync_delete(false)
+            .with_sync_checksum(true))
+    }
+
+    pub(super) fn verify_overlay_unchanged(&self) -> anyhow::Result<()> {
         let current = clean_overlay_selected_fingerprint(
-            project_root,
+            self.overlay_root(),
             &self.overlay_paths,
             &self.overlay_deletions,
             &self.submodules,
@@ -1852,7 +1878,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: Some(refusal),
             });
-            std::process::exit(exit_code);
+            exit_process(exit_code);
         }
     };
 
@@ -1895,7 +1921,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: None,
             });
-            std::process::exit(code)
+            exit_process(code)
         }
         Err(error) => {
             reporter.summary(&format!("[RCH] local fallback failed: {error}"));
@@ -1913,7 +1939,7 @@ fn exit_with_local_run(
                 admission: None,
                 refusal: None,
             });
-            std::process::exit(EXIT_BUILD_ERROR);
+            exit_process(EXIT_BUILD_ERROR);
         }
     }
 }
@@ -2060,7 +2086,7 @@ fn exit_with_disabled_local_fallback_refusal(
         admission: None,
         refusal: Some(refusal),
     });
-    std::process::exit(EXIT_BUILD_ERROR);
+    exit_process(EXIT_BUILD_ERROR);
 }
 
 /// A remote build failed for a *worker-fault* reason (OOM/signal-kill, missing
@@ -4305,7 +4331,7 @@ fn exit_invalid_job_results(command: &str, duration_ms: u64, error: &anyhow::Err
         admission: None,
         refusal: None,
     });
-    std::process::exit(2);
+    exit_process(2);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5226,7 +5252,7 @@ async fn selected_clean_overlay_cargo_tree(
         Ok(())
     }
 
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     let mut entries = BTreeMap::new();
     let mut base_objects = BTreeMap::new();
     let repositories = std::iter::once((Path::new(""), spec.base_commit())).chain(
@@ -5286,11 +5312,16 @@ async fn selected_clean_overlay_cargo_tree(
     }
     for overlay in spec.overlay_paths() {
         if !spec.is_deleted(overlay) {
-            add_overlay(project_root, overlay, &spec.overlay_deletions, &mut entries)?;
+            add_overlay(
+                spec.overlay_root(),
+                overlay,
+                &spec.overlay_deletions,
+                &mut entries,
+            )?;
         }
     }
     if !retain_cargo_metadata {
-        spec.verify_overlay_unchanged(project_root)?;
+        spec.verify_overlay_unchanged()?;
         return Ok(entries);
     }
     let metadata_paths = {
@@ -5325,7 +5356,7 @@ async fn selected_clean_overlay_cargo_tree(
             .iter()
             .any(|overlay| target.starts_with(overlay))
         {
-            let bytes = std::fs::read(project_root.join(&target))
+            let bytes = std::fs::read(spec.overlay_root().join(&target))
                 .with_context(|| format!("read selected Cargo metadata {}", target.display()))?;
             entries.insert(
                 target,
@@ -5371,7 +5402,7 @@ async fn selected_clean_overlay_cargo_tree(
             entries.insert(last, SelectedCargoEntry::File(text));
         }
     }
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     Ok(entries)
 }
 
@@ -5509,7 +5540,7 @@ async fn validate_clean_overlay_cargo_sources(
             value,
         )?;
     }
-    spec.verify_overlay_unchanged(project_root)?;
+    spec.verify_overlay_unchanged()?;
     Ok(())
 }
 
@@ -5694,8 +5725,30 @@ async fn prepare_clean_overlay_spec(
         &overlay_paths,
         &base_entries,
     )?;
+    let overlay_copy = if overlay_paths.is_empty() {
+        None
+    } else {
+        let present = overlay_paths
+            .iter()
+            .filter(|path| {
+                !crate::transfer::clean_overlay_path_is_deleted(&overlay_deletions, path)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let copy = overlay_copy::OverlayCopy::capture(&canonical_project_root, &present)?;
+        // A file that vanished between the two steps would come back from the
+        // base commit instead of staying deleted.
+        anyhow::ensure!(
+            validate_clean_overlay_against_base(copy.root(), &overlay_paths, &base_entries)?
+                == overlay_deletions,
+            "clean-overlay files changed while they were copied; run the command again"
+        );
+        Some(copy)
+    };
     let overlay_fingerprint = clean_overlay_selected_fingerprint(
-        &canonical_project_root,
+        overlay_copy
+            .as_ref()
+            .map_or(&*canonical_project_root, overlay_copy::OverlayCopy::root),
         &overlay_paths,
         &overlay_deletions,
         &submodules,
@@ -5715,6 +5768,7 @@ async fn prepare_clean_overlay_spec(
         overlay_paths,
         overlay_deletions,
         overlay_fingerprint,
+        overlay_copy,
         submodules,
         dependencies: Vec::new(),
         primary_directory: None,
@@ -5953,7 +6007,7 @@ pub async fn run_exec(
             admission: None,
             refusal: Some(refusal),
         });
-        std::process::exit(EXIT_BUILD_ERROR);
+        exit_process(EXIT_BUILD_ERROR);
     }
     // A clean-overlay request can never fall back to the ambient local tree,
     // even if the caller omitted RCH_REQUIRE_REMOTE. Doing so would silently
@@ -6700,7 +6754,7 @@ pub async fn run_exec(
         if selection_cancelled_before_start(&response) {
             durable_lease.confirm_selection_cancelled()?;
             reporter.summary("[RCH] cancelled before remote admission");
-            std::process::exit(130);
+            exit_process(130);
         }
         let Some(worker) = response.worker.clone() else {
             if let Some(summary) = source_topology_selection_refusal(&response) {
@@ -6722,7 +6776,7 @@ pub async fn run_exec(
                     admission: None,
                     refusal: Some(refusal),
                 });
-                std::process::exit(EXIT_BUILD_ERROR);
+                exit_process(EXIT_BUILD_ERROR);
             }
             if let Some(hold) = response.diagnostics.as_ref().and_then(|diagnostics| {
                 diagnostics.workers.iter().find(|worker| {
@@ -7181,7 +7235,7 @@ pub async fn run_exec(
                         &worker.id,
                     )?,
                 });
-                std::process::exit(130);
+                exit_process(130);
             }
         }
 
@@ -7346,7 +7400,7 @@ pub async fn run_exec(
                         },
                         source_sync,
                     );
-                    std::process::exit(0);
+                    exit_process(0);
                 }
                 anyhow::ensure!(
                     !sync_only,
@@ -7412,7 +7466,7 @@ pub async fn run_exec(
                         );
                         reporter.summary_critical("[RCH] compiler output retained; artifact delivery failed, so caller-local success records were withheld");
                     }
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 }
                 if result.exit_code == 0 {
                     reporter.summary(&format!(
@@ -7479,7 +7533,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(0);
+                    exit_process(0);
                 } else if let Some(failure) = &result.collection_failure {
                     // The command already ran. A diagnostic in its stderr must
                     // never trigger a second execution after a delivery error.
@@ -7524,7 +7578,7 @@ pub async fn run_exec(
                         },
                         failure.payload_exit_code,
                     );
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 // A completed job's exit status is terminal truth. Build-specific
                 // toolchain, dependency and signal heuristics must neither rerun
                 // an arbitrary workload nor quarantine its worker from that
@@ -7562,7 +7616,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 } else if !job
                     && is_toolchain_failure(&result.stderr, result.exit_code)
                     && compiler_retry_allowed(classification.kind, &command)
@@ -7731,7 +7785,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(result.exit_code);
+                    exit_process(result.exit_code);
                 }
             }
             Err(e) => {
@@ -7750,7 +7804,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     ));
-                    std::process::exit(remote_failure_exit_code(&e));
+                    exit_process(remote_failure_exit_code(&e));
                 }
                 if classify_remote_pipeline_failure(&e)
                     == RemotePipelineFailurePolicy::AllowLocalFallback
@@ -7787,7 +7841,7 @@ pub async fn run_exec(
                                 &worker.id,
                             )?,
                         });
-                        std::process::exit(130);
+                        exit_process(130);
                     }
                 }
 
@@ -7921,7 +7975,7 @@ pub async fn run_exec(
                             &worker.id,
                         )?,
                     });
-                    std::process::exit(remote_failure_exit_code(&e));
+                    exit_process(remote_failure_exit_code(&e));
                 }
 
                 // Issue #59: a silence-detected source-sync stall is a typed
@@ -8155,7 +8209,7 @@ pub async fn run_exec(
                             .with_history(&wrapper_id, &attempts),
                     ),
                 });
-                std::process::exit(EXIT_REMOTE_REQUIRED_REFUSED);
+                exit_process(EXIT_REMOTE_REQUIRED_REFUSED);
             }
             RetryWorkerSelection::TemporarilyUnavailable { .. }
             | RetryWorkerSelection::Exhausted => {}
@@ -8186,7 +8240,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(EXIT_BUILD_ERROR);
+                exit_process(EXIT_BUILD_ERROR);
             }
             RemoteFaultExhaustAction::ExitWithCode {
                 code,
@@ -8240,7 +8294,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(code);
+                exit_process(code);
             }
             RemoteFaultExhaustAction::ExitWithEnvRemediation {
                 code,
@@ -8279,7 +8333,7 @@ pub async fn run_exec(
                         &fault.failed_worker,
                     )?,
                 });
-                std::process::exit(code);
+                exit_process(code);
             }
             RemoteFaultExhaustAction::GatedLocalFallback { reason, error } => {
                 // Issue #63(c): --job admission counts as strict-remote here.
@@ -8439,6 +8493,8 @@ mod progress_reporting;
 // unqualified.
 mod go_workspace;
 mod node_workspace;
+mod overlay_copy;
+use overlay_copy::exit_process;
 mod transfer_orchestration;
 use transfer_orchestration::execute_remote_compilation;
 #[cfg(unix)]

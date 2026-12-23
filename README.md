@@ -4290,8 +4290,14 @@ supported, together with selected deletions of tracked regular files and
 directories containing only regular files. A directory selection also includes
 tracked files and subdirectories removed within that directory. Deleted entries
 are omitted from the composed archive and source receipt; no deleting rsync is
-used, and cached source bases remain intact. Their absence is rechecked before
-execution, so a deleted input that reappears invalidates the admitted selection.
+used, and cached source bases remain intact.
+
+The selected files are copied to a private temporary directory when the command
+starts, and the build uses that copy. Editing, deleting or replacing them while
+the build waits for a worker neither stops it nor reaches it; run the command
+again to build the newer files. The copy is removed when the command ends, or by
+a later clean-overlay run if it was killed. Go builds still read `go.mod`,
+`go.sum`, `go.work` and `go.work.sum` from the checkout once a worker is chosen.
 
 For a rename, select both the old and new paths, or select their containing
 directory. Selecting only the destination keeps the unselected original from
