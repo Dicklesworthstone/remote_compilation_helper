@@ -5105,6 +5105,8 @@ enum MockStdout {
     Read(&'static str),
     /// `rch exec` into a pipe whose reader is gone.
     Closed(&'static str),
+    /// `rch --json exec` into such a pipe.
+    LostReceipt,
     /// `rch exec` onto a full disk.
     #[cfg(target_os = "linux")]
     Full(&'static str),
@@ -5779,6 +5781,12 @@ fn run_isolated_exec_with_env(
                 command.stdout(writer);
                 text
             }
+            MockStdout::LostReceipt => {
+                let (reader, writer) = std::io::pipe().unwrap();
+                drop(reader);
+                command.arg("--json").stdout(writer);
+                ""
+            }
             #[cfg(target_os = "linux")]
             MockStdout::Full(text) => {
                 let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
@@ -6304,11 +6312,17 @@ fn exec_receipt_build_does_not_invite_a_warm_disk_budget() {
             .daemon_requests
             .iter()
             .filter(|request| request.starts_with("GET /select-worker"))
-            .map(|request| request.contains("&disk_observation_version="))
+            .map(|request| {
+                (
+                    request.contains("&disk_observation_version="),
+                    request.contains("&disk_growth_version=1"),
+                )
+            })
             .collect();
+        // Either build can have its budget raised while it runs.
         assert_eq!(
             invitations,
-            [invited],
+            [(invited, true)],
             "{args:?}: {:?}\n{}",
             run.daemon_requests,
             run.stderr
@@ -7612,6 +7626,64 @@ fn a_job_stopped_at_its_time_limit_names_the_limit() {
                 "{text}: {context}"
             );
         }
+    }
+}
+
+/// bd-eh0nw.25: these exit codes alone do not say whether the program ran. A
+/// caller that lost the receipt must still learn which job to look up.
+#[cfg(unix)]
+#[test]
+fn a_lost_receipt_still_names_its_job() {
+    for (payload, fail_collection, status) in [
+        (0, false, 1),
+        (102, false, 102),
+        (103, false, 103),
+        (120, false, 120),
+        (0, true, 102),
+    ] {
+        let run = run_isolated_exec_with_socket(
+            "",
+            false,
+            false,
+            true,
+            &["--job", "--result-dir=reports", "--", "gate-fixture"],
+            FallbackDaemonFixture::MockCompletedJob {
+                exit_code: payload,
+                stderr: "fixture payload ran\n",
+                fail_collection,
+                reject_test_report: false,
+                full_stderr: false,
+                stdout: MockStdout::LostReceipt,
+                warm_offer_first: false,
+            },
+        );
+        let context = format!("{payload} {fail_collection}: {}", run.stderr);
+        assert_eq!(run.status.code(), Some(status), "{context}");
+        assert_eq!(run.stdout, "", "{context}");
+        assert_eq!(run.job_leases.len(), 1, "{context}");
+        let lookup = format!(
+            "`rch jobs show {}`",
+            run.job_leases[0].identity.local_wrapper_id
+        );
+        let lost: Vec<_> = run
+            .stderr
+            .lines()
+            .filter(|line| line.contains("execution result output failed"))
+            .collect();
+        assert!(
+            matches!(lost[..], [line] if line.contains(&lookup)),
+            "{context}"
+        );
+        assert_eq!(
+            run.stderr.matches("fixture payload ran").count(),
+            1,
+            "{context}"
+        );
+        let selections = run
+            .daemon_requests
+            .iter()
+            .filter(|request| request.starts_with("GET /select-worker?"));
+        assert_eq!(selections.count(), 1, "{context}");
     }
 }
 

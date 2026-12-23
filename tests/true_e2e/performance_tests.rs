@@ -601,6 +601,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         (120, false, "--json"),
         (102, false, "--json"),
         (102, false, "--format=toon"),
+        (103, false, "--json"),
         (0, true, "--json"),
         (17, true, "--json"),
         (102, true, "--json"),
@@ -621,6 +622,7 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             "--capabilities",
             "--format",
             "toon",
+            "",
             "two words",
         ];
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
@@ -788,6 +790,88 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Two jobs that look alike run at the same time, and the receipt of the first
+/// is lost. What the caller still has must lead to that job and not to the
+/// other one, and neither program may start twice (bd-eh0nw.25).
+/// Needs the setup of `strict_remote_delivery`, with two free slots.
+#[test]
+#[ignore = "requires an explicit live RCH_WORKER, daemon and Rust toolchain"]
+fn a_lost_receipt_leads_to_its_own_job() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use serde_json::Value;
+    use std::process::{Child, Command, Stdio};
+
+    let (worker, project) = live_probe_project()?;
+    let rch = env!("CARGO_BIN_EXE_rch");
+    let start = |nonce: &str, exit: &str, lost: bool| -> anyhow::Result<Child> {
+        let mut command = Command::new(rch);
+        command
+            .current_dir(project.path())
+            .args(["--json", "exec", "--worker", &worker, "--require-remote"])
+            .args(["--job", "--result-dir", &format!("report-{nonce}"), "--"])
+            .args(["cargo", "run", "--quiet", "--offline", "-j", "1", "--"])
+            .args(["--rch-probe", nonce, exit])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if lost {
+            let (reader, writer) = std::io::pipe()?;
+            drop(reader);
+            command.stdout(writer);
+        }
+        Ok(command.spawn()?)
+    };
+    let nonce = || uuid::Uuid::new_v4().simple().to_string();
+    let (lost, kept) = (nonce(), nonce());
+    let (first, second) = (start(&lost, "103", true)?, start(&kept, "120", false)?);
+    let (first, second) = (first.wait_with_output()?, second.wait_with_output()?);
+    for (output, exit, own, other) in [(&first, 103, &lost, &kept), (&second, 120, &kept, &lost)] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let starts = stderr
+            .lines()
+            .filter(|line| *line == format!("rch-probe {own}"))
+            .count();
+        ensure!(
+            output.status.code() == Some(exit) && starts == 1 && !stderr.contains(other.as_str()),
+            "{own}: {:?}, {starts} starts: {stderr}",
+            output.status
+        );
+        ensure!(
+            std::fs::read(project.path().join(format!("report-{own}/argv")))?
+                == format!("--rch-probe\0{own}\0{exit}\0").into_bytes(),
+            "{own} has another job's report"
+        );
+    }
+
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    let (_, rest) = stderr
+        .split_once("`rch jobs show ")
+        .with_context(|| format!("no job named: {stderr}"))?;
+    let wrapper = rest.split('`').next().context("no job named")?;
+    let receipt: Value = serde_json::from_slice(&second.stdout)?;
+    ensure!(
+        receipt["outcome"] == "completed" && receipt["admission"]["local_wrapper_id"] != wrapper,
+        "{wrapper} belongs to the other job: {receipt}"
+    );
+    let shown = Command::new(rch)
+        .args(["--json", "jobs", "show", wrapper])
+        .output()?;
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    let job = &shown["data"];
+    // The two programs end differently, so this tells their jobs apart.
+    ensure!(
+        job["local_wrapper_id"] == wrapper
+            && job["worker_id"] == worker
+            && job["remote_build_id"] != receipt["admission"]["remote_build_id"]
+            && job["exit_code"] == 103
+            && job["terminal_acknowledged"] == true
+            && job["job_result"]["payload_exit_code"] == 103
+            && job["job_result"]["delivery"] == "delivered",
+        "{lost}: {shown}"
+    );
+    eprintln!("lost={lost} wrapper={wrapper} kept={kept}");
+    Ok(())
+}
+
 /// The same probe through the ways ordinary work reaches RCH: a build that the
 /// PreToolUse hook rewrote, alone and inside a shell list; a program that a
 /// configured job rule sends; and a plain `cargo` that finds the shim. Before
@@ -904,6 +988,7 @@ fn hook_and_shim_run_a_literal_command_once() -> anyhow::Result<()> {
                 "--capabilities",
                 "--format",
                 "toon",
+                "",
                 "two words",
             ];
             let words = shell_words::join(args);

@@ -580,7 +580,7 @@ pub(super) fn machine_output() -> bool {
 /// Print the execution envelope to stdout when machine output is active.
 /// Never prints otherwise; delivery failures use stderr and a nonzero exit.
 pub(super) fn emit_exec_envelope(env: &ExecResultEnvelope<'_>) {
-    emit_serialized_envelope(env, env.remote_exit_code);
+    emit_serialized_envelope(env, env.remote_exit_code, env.admission.as_ref());
 }
 
 /// Preserve remote_exit_code as the status recorded in the job journal.
@@ -599,6 +599,7 @@ pub(super) fn emit_collection_error(env: &ExecResultEnvelope<'_>, payload_exit_c
             payload_exit_code,
         },
         env.remote_exit_code,
+        env.admission.as_ref(),
     );
 }
 
@@ -612,10 +613,15 @@ pub(super) fn emit_source_sync_envelope(
             source_sync,
         },
         None,
+        env.admission.as_ref(),
     );
 }
 
-fn emit_serialized_envelope(env: &impl serde::Serialize, payload_exit: Option<i32>) {
+fn emit_serialized_envelope(
+    env: &impl serde::Serialize,
+    payload_exit: Option<i32>,
+    job: Option<&ExecAdmissionReference>,
+) {
     let Some(ctx) = MACHINE_OUTPUT.get() else {
         return;
     };
@@ -623,9 +629,17 @@ fn emit_serialized_envelope(env: &impl serde::Serialize, payload_exit: Option<i3
     if let Err(error) = ctx.json_compact(env) {
         // A lost result is failure even if compilation succeeded. Avoid a
         // panic or a second stdout document when either stream is closed.
+        // The receipt also held the job's name, and without it a caller can
+        // only guess or build again.
+        let lookup = job.map_or_else(String::new, |job| {
+            format!(
+                "; before you run the command again, read its result with `rch jobs show {}`",
+                job.local_wrapper_id
+            )
+        });
         let _ = writeln!(
             std::io::stderr().lock(),
-            "[RCH] execution result output failed: {error}"
+            "[RCH] execution result output failed: {error}{lookup}"
         );
         std::process::exit(
             payload_exit
