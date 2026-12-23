@@ -101,7 +101,10 @@ use crate::ui::theme::{StatusIndicator, Theme};
 ///
 /// `16` keeps named Cargo JSON requests on the verified delivery path
 /// even when a diagnostic modifier comes before `json` (#97).
-const SHIM_VERSION: &str = "16";
+///
+/// `17` recognizes grouped manifest options such as `-vm` when invoking
+/// Cargo from outside a package, including verified JSON builds (#97).
+const SHIM_VERSION: &str = "17";
 
 /// Marker line embedded in the generated shim, used to recognize an rch-managed
 /// file (vs. a hand-rolled or unrelated `cargo` on `PATH`) and read its version.
@@ -172,10 +175,12 @@ cargo_needs_local_path() {{
         [ "$rch_script_subcommand" = 0 ] || return 1
         shift ;;
       --manifest-path)
+        rch_path_route=explicit
         [ "$#" -ge 2 ] || return 1
         case "$2" in *.rs) return 0 ;; esac
         shift 2 ;;
       --manifest-path=*.rs) return 0 ;;
+      --manifest-path=*) rch_path_route=explicit; shift ;;
       --artifact-dir|--out-dir|--artifact-dir=*|--out-dir=*)
         if [ "$rch_export_build" = 1 ]; then
           rch_local_path_reason="Cargo ${{1%%=*}} requires a caller-local artifact directory"
@@ -185,7 +190,7 @@ cargo_needs_local_path() {{
           *=*) shift ;;
           *) [ "$#" -ge 2 ] || return 1; shift 2 ;;
         esac ;;
-      --color|--config|-Z|-C|-p|--package|--exclude|-F|--features|-j|--jobs|\
+      --color|--config|-p|--package|--exclude|-F|--features|-j|--jobs|\
       --target|--target-dir|--build-dir|--lockfile-path|--message-format|\
       --bin|--example|--test|--bench|--profile|--crate-type|\
       --index|--registry|--token)
@@ -206,6 +211,9 @@ cargo_needs_local_path() {{
         # Stop at a value-taking option: an m inside -F/-p/-Z values is data.
         rch_script_flags=${{1#-}}
         while :; do
+          # Record the hint here, while option operands and the program's
+          # arguments after -- are still distinguishable from Cargo flags.
+          case "$rch_script_flags" in [mCZ]*) rch_path_route=explicit ;; esac
           case "$rch_script_flags" in
             h*)
               rch_local_query=1
@@ -247,12 +255,12 @@ cargo_needs_local_path() {{
   done
   return 1
 }}
-# Inspect argv once. The Cargo shim also needs the subcommand and query
-# decision before it can permit any local fallback.
-rch_local_path=0
-cargo_needs_local_path {command_prefix}"$@" && rch_local_path=1
+# Only implicit manifest lookup can be ruled out by walking the ancestors
+# of the current directory. A local-only path or query takes precedence.
+rch_path_route=implicit
+cargo_needs_local_path {command_prefix}"$@" && rch_path_route=local
 route_local_path() {{
-  [ "$rch_local_path" = 1 ] || return 0
+  [ "$rch_path_route" = local ] || return 0
   # A help or version query compiles nothing: local even under remote-only.
   [ "$rch_local_query" = 0 ] || exec_local "$@"
   # The installation's default remote policy applies only to supported builds.
@@ -631,12 +639,7 @@ find_subcommand() {{
 # (bd-y6jtw). Anything that can point cargo elsewhere (a manifest path, -C, any
 # -Z flag) keeps the RCH route, and argv after `--` belongs to the program.
 manifest_unreachable() {{
-  for a in "$@"; do
-    case "$a" in
-      --) break ;;
-      --manifest-path|--manifest-path=*|-m|-m?*|-C|-C?*|-Z|-Z?*) return 1 ;;
-    esac
-  done
+  [ "$rch_path_route" = implicit ] || return 1
   rch_manifest_dir=$(pwd -P 2>/dev/null) || return 1
   while [ -n "$rch_manifest_dir" ]; do
     [ -e "$rch_manifest_dir/Cargo.toml" ] && return 1
@@ -650,11 +653,11 @@ find_subcommand "$@"
 [ "$rch_local_effect" = 1 ] && exec_local "$@"
 case "$rch_subcommand" in
   build|b|test|t|check|c|clippy|bench|doc|nextest|run|r|zigbuild|xwin)
-    manifest_unreachable "$@" && exec_local "$@"
+    manifest_unreachable && exec_local "$@"
     {offload} ;;
   package|publish)
     [ "$rch_packaging" = 1 ] || exec_local "$@"
-    manifest_unreachable "$@" && exec_local "$@"
+    manifest_unreachable && exec_local "$@"
     {offload} ;;
   *)
     exec_local "$@" ;;
@@ -2184,13 +2187,14 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
     /// Run the standard sandboxed cargo shim from `cwd`; assert success and
     /// return the stub's trimmed stdout ("OFFLOAD ..." or "LOCAL ...").
     #[cfg(unix)]
-    fn run_shim_from(body: &str, args: &[&str], cwd: &Path) -> String {
+    fn run_shim_from(body: &str, args: &[&str], cwd: &Path, extra: &[(&str, &str)]) -> String {
         let dir = shim_sandbox(body, "cargo", args);
         let real = dir.join("real-cargo");
-        let env = [
+        let mut env = vec![
             ("RCH_SHIM_REAL_CARGO", real.to_str().unwrap()),
             ("RCH_SHIM_REAL_CARGO_CLIPPY", real.to_str().unwrap()),
         ];
+        env.extend_from_slice(extra);
         let out = exec_shim_from(&dir, "cargo", args, &env, None, Some(cwd));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
@@ -2240,11 +2244,16 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
             &["build"][..],
             &["test", "--workspace"][..],
             &["check", "--message-format=json"][..],
+            // An option value may look like a manifest selector.
+            &["build", "-qFmanifest", "-pmy-package"][..],
+            &["build", "--config", "-msettings.toml"][..],
+            &["check", "-vF", "-vmfeature"][..],
             // Arguments after `--` belong to the program, not to cargo.
             &["test", "--", "--manifest-path", "x/Cargo.toml"][..],
+            &["run", "--", "-qrm", "x/Cargo.toml"][..],
             &["package"][..],
         ] {
-            let out = run_shim_from(&body, args, &cwd);
+            let out = run_shim_from(&body, args, &cwd, &[]);
             assert!(out.starts_with("LOCAL"), "{args:?} from {cwd:?}: {out}");
         }
         let _ = std::fs::remove_dir_all(&root);
@@ -2265,17 +2274,44 @@ exit "${RCH_SHIM_TEST_STATUS:-0}"
         for args in [
             &["build", "--manifest-path", "/elsewhere/Cargo.toml"][..],
             &["build", "--manifest-path=/elsewhere/Cargo.toml"][..],
+            &["build", "-vm", "crates/app/Cargo.toml"][..],
+            &["check", "-vvm=crates/an app/Cargo.toml"][..],
+            &["test", "-qmcrates/app/Cargo.toml", "--", "-h"][..],
+            &["build", "-qC", "/elsewhere"][..],
+            &["build", "-vZunstable-options"][..],
             &["-C", "/elsewhere", "build"][..],
             &["-Zunstable-options", "build"][..],
             &["build", "-Z", "build-std"][..],
         ] {
-            let out = run_shim_from(&body, args, &cwd);
+            let out = run_shim_from(&body, args, &cwd, &[]);
             assert!(out.starts_with("OFFLOAD"), "{args:?} from {cwd:?}: {out}");
+        }
+        // A grouped -m from a manifestless directory used to take the local
+        // path even for explicit remote policy, refusing verified JSON (#97).
+        for strict in [false, true] {
+            let shim = cargo_shim_body(strict);
+            let args = [
+                "build",
+                "-qrm",
+                "nested crate/雪/Cargo.toml",
+                "--bin",
+                "app",
+                "--message-format=json",
+            ];
+            for json in ["0", "1"] {
+                let env = [("RCH_REQUIRE_REMOTE", "1"), ("RCH_CARGO_JSON_STDOUT", json)];
+                let out = run_shim_from(&shim, &args, &cwd, &env);
+                assert_eq!(
+                    out,
+                    format!("OFFLOAD exec -- cargo {} jobs=unset", args.join(" ")),
+                    "strict={strict}, json={json}"
+                );
+            }
         }
         std::fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         let nested = root.join("sub/crates/a");
         std::fs::create_dir_all(&nested).unwrap();
-        let out = run_shim_from(&body, &["build"], &nested);
+        let out = run_shim_from(&body, &["build"], &nested, &[]);
         assert!(out.starts_with("OFFLOAD"), "ancestor manifest: {out}");
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3398,6 +3434,19 @@ exit "${STUB_RCH_EXIT:-0}"
             (
                 "TrUe",
                 &["+nightly", "--config", "my config", "b", "--example=app"],
+            ),
+            (
+                "1",
+                &[
+                    "+nightly",
+                    "--locked",
+                    "--color",
+                    "never",
+                    "build",
+                    "-qrm",
+                    "nested crate/雪/Cargo.toml",
+                    "--bin=app",
+                ],
             ),
             ("YES", &["test", "--no-run", "--test", "integration"]),
             ("on", &["t", "--test=integration", "--no-run"]),

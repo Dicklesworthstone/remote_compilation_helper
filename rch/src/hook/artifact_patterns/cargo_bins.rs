@@ -176,18 +176,8 @@ fn parse_selection(
                 }
             }
             "--workspace" | "--all" if inline.is_none() => workspace = true,
-            "--all-features"
-            | "--no-default-features"
-            | "--locked"
-            | "--frozen"
-            | "--offline"
-            | "--keep-going"
-            | "--verbose"
-            | "--quiet"
-            | "-v"
-            | "-vv"
-            | "-q"
-                if inline.is_none() => {}
+            "--all-features" | "--no-default-features" | "--keep-going" if inline.is_none() => {}
+            _ if global_switch(arg) => {}
             _ if inline.is_none()
                 && ["-p", "-j", "-F"]
                     .iter()
@@ -309,6 +299,15 @@ fn set_profile<'a>(profile: &mut Option<&'a str>, value: &'a str) -> Option<()> 
     Some(())
 }
 
+// These switches take no operand and do not select a different output tree.
+// Cargo accepts them on either side of a built-in verb.
+fn global_switch(word: &str) -> bool {
+    matches!(
+        word,
+        "--locked" | "--frozen" | "--offline" | "--verbose" | "--quiet" | "-v" | "-vv" | "-q"
+    )
+}
+
 /// No path separators, glob operators, traversal, suffixes or filter syntax.
 fn component(value: &str) -> bool {
     !value.is_empty()
@@ -426,6 +425,18 @@ fn build_arguments(kind: CompilationKind, command: &str) -> Option<Vec<String>> 
     let plugin = words.get(index) == Some(&"xwin");
     if kind == CompilationKind::CargoBuild && plugin {
         index += 1;
+    } else if !standalone_xwin && !standalone_zigbuild && kind != CompilationKind::CargoZigbuild {
+        // Inspect only the options whose effect is known. In particular,
+        // --config, -C and -Z may change the meaning of the whole invocation.
+        // Never search their operands for something that looks like a verb.
+        loop {
+            match &words[index..] {
+                ["--color", "auto" | "always" | "never", ..] => index += 2,
+                ["--color=auto" | "--color=always" | "--color=never", ..] => index += 1,
+                [word, ..] if global_switch(word) => index += 1,
+                _ => break,
+            }
+        }
     }
     let subcommand = words.get(index).copied()?;
     if (standalone_xwin || plugin) && subcommand != "build" {
