@@ -9169,6 +9169,13 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    /// Only ends a test that hangs. The queue and lease tests wait for synced
+    /// writes, and one such write has taken 14 s on a worker with a slow disk.
+    const HANG_LIMIT: Duration = Duration::from_secs(60);
+    /// Longer than `HANG_LIMIT`: a waiter that nothing wakes must fail its test,
+    /// not end by its own timeout. The clock starts before the row is saved.
+    const PATIENT_WAIT_SECS: u64 = 120;
+
     fn make_test_context(pool: WorkerPool) -> DaemonContext {
         let history = Arc::new(SelfTestHistory::new(
             crate::self_test::DEFAULT_RUN_CAPACITY,
@@ -12465,12 +12472,12 @@ mod tests {
                     &waiting_ctx,
                     waiting_request,
                     true,
-                    Some(5),
+                    Some(PATIENT_WAIT_SECS),
                     Some(waiting_wrapper),
                 )
                 .await
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(HANG_LIMIT, async {
                 while ctx.history.queue_depth() == 0 {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -12488,7 +12495,7 @@ mod tests {
             let cancellation = tokio::spawn(handle_connection(server, ctx.clone(), shutdown_tx));
             client.write_all(route.as_bytes()).await.unwrap();
             let mut response = String::new();
-            tokio::time::timeout(Duration::from_secs(2), client.read_to_string(&mut response))
+            tokio::time::timeout(HANG_LIMIT, client.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -12506,7 +12513,7 @@ mod tests {
             assert_eq!(body["local_wrapper_id"], wrapper);
             assert_eq!(body["slots_released"], 0);
             worker.release_slots(4).await;
-            let response = tokio::time::timeout(Duration::from_secs(3), waiter)
+            let response = tokio::time::timeout(HANG_LIMIT, waiter)
                 .await
                 .unwrap()
                 .unwrap()
@@ -13422,7 +13429,7 @@ mod tests {
             client
                 .write_all(
                     format!(
-                        "GET /select-worker?project=undersized-queue&command=cargo%20check&cores=4&runtime=none&job_mode={}&hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs=5\n",
+                        "GET /select-worker?project=undersized-queue&command=cargo%20check&cores=4&runtime=none&job_mode={}&hook_pid={}&local_wrapper_id={wrapper}&wait=1&wait_timeout_secs={PATIENT_WAIT_SECS}\n",
                         u8::from(job_mode),
                         crate::history::observable_test_process_id(),
                     )
@@ -13430,7 +13437,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let queued = tokio::time::timeout(Duration::from_secs(2), async {
+            let queued = tokio::time::timeout(HANG_LIMIT, async {
                 loop {
                     if let Some(queued) = ctx.history.queued_builds().into_iter().next() {
                         break queued;
@@ -13461,7 +13468,7 @@ mod tests {
             assert_eq!(small_b.used_slots(), 3);
             small_b.release_slots(1).await;
             let mut response = String::new();
-            tokio::time::timeout(Duration::from_secs(3), client.read_to_string(&mut response))
+            tokio::time::timeout(HANG_LIMIT, client.read_to_string(&mut response))
                 .await
                 .unwrap()
                 .unwrap();
@@ -15303,7 +15310,7 @@ mod tests {
             })
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
+        tokio::time::timeout(HANG_LIMIT, started_rx)
             .await
             .unwrap()
             .unwrap();
@@ -15340,7 +15347,7 @@ mod tests {
         assert!(idle_after_timeout.client_lease_scan_error.is_none());
         assert!(idle_after_timeout.restart_permitted);
         release_tx.send(()).unwrap();
-        let completed = tokio::time::timeout(Duration::from_secs(5), maintenance.scans.acquire())
+        let completed = tokio::time::timeout(HANG_LIMIT, maintenance.scans.acquire())
             .await
             .unwrap()
             .unwrap();
