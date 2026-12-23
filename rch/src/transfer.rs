@@ -11102,6 +11102,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         source_container: &str,
         control_dir: &str,
         attempt: &str,
+        upload: Duration,
     ) -> Result<()> {
         let active = self
             .source_authority_namespace
@@ -11118,13 +11119,24 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             attempt,
             false,
         )?;
-        let deadline = Duration::from_secs(120);
+        let deadline = Self::source_freshness_limit(upload);
         tokio::time::timeout(
             deadline,
             self.run_remote_sh(worker, &command, Some(deadline)),
         )
         .await
         .context("timed out proving owned source-closure freshness")?
+    }
+
+    /// How long a worker may take to prove its uploaded source fresh.
+    ///
+    /// The proof reads every source file back and visits the target pool, so
+    /// its time follows the worker's disk. mac-mini-max builds on a network
+    /// mount: a fixed 120 s ended a clean-overlay build there after a long
+    /// upload and before Cargo started. A worker gets at least five minutes,
+    /// and as long as its upload took, up to half an hour.
+    fn source_freshness_limit(upload: Duration) -> Duration {
+        upload.clamp(Duration::from_secs(300), Duration::from_secs(1800))
     }
 
     /// Qualify this attempt's ledger only after the post-execution source
@@ -11231,11 +11243,12 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         worker: &WorkerConfig,
         identity: &str,
         retirement_root: &str,
+        upload: Duration,
     ) -> Result<()> {
         if use_mock_transport(worker) {
             return Ok(());
         }
-        let deadline = Duration::from_secs(120);
+        let deadline = Self::source_freshness_limit(upload);
         tokio::time::timeout(
             deadline,
             self.run_remote_sh(
@@ -26655,6 +26668,20 @@ func main() {
         );
         assert_eq!(std::fs::read_dir(&foreign).unwrap().count(), 1);
         assert_eq!(std::fs::read_link(&control).unwrap(), foreign);
+    }
+
+    #[test]
+    fn a_slow_upload_gets_as_long_to_prove_its_source_fresh() {
+        // A clean-overlay build on mac-mini-max (network mount) was stopped
+        // by a fixed 120 s after a long upload, before Cargo started.
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        let limit = TransferPipeline::source_freshness_limit;
+        assert_eq!(limit(minutes(23)), minutes(23));
+        // A fast upload says little about reading the files back.
+        assert_eq!(limit(Duration::ZERO), minutes(5));
+        assert_eq!(limit(minutes(2)), minutes(5));
+        // The wait stays bounded while the build holds its worker.
+        assert_eq!(limit(minutes(240)), minutes(30));
     }
 
     #[test]

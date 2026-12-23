@@ -3162,6 +3162,7 @@ async fn execute_remote_compilation_inner(
                         overlay_remote_root.as_deref().context(
                             "clean-overlay freshness requires its owned retirement container",
                         )?,
+                        Duration::from_millis(result.duration_ms),
                     )
                     .await?;
             }
@@ -3929,6 +3930,7 @@ async fn execute_remote_compilation_inner(
                     source_container,
                     control,
                     &recovery_identity,
+                    Duration::from_millis(sync_result.duration_ms),
                 )
                 .await?;
             verify_owned_source_content_roots(
