@@ -615,7 +615,8 @@ fn audit_admission_pass(
 
 /// Log what a finished sweep did and turn it into the worker's result. What a
 /// sweep removed before it failed, or before its report turned out incomplete,
-/// is gone all the same, so an error never hides it (bd-06f7h).
+/// is gone all the same, so an error does not hide it (bd-06f7h). Without the
+/// metrics line, as when the disk could not be measured, nothing is known.
 fn settle_cleanup(
     worker_id: WorkerId,
     min_free_gb: u64,
