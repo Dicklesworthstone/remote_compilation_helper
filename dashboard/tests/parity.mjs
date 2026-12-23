@@ -1090,6 +1090,65 @@ chk(
     !JSON.stringify(rejected).includes(owner) && !JSON.stringify(rejected).includes(waiter.toUpperCase()));
 }
 
+// Worker names are local to the dispatcher's inventory. A collision can
+// leave no fleet column even though both dev machines still have capacity.
+{
+  const east = w({ id: "builder", host: "east", total_slots: 8, used_slots: 1 });
+  const west = w({
+    id: "builder", host: "west", total_slots: 2, status: "pinned_only",
+    pressure: { state: "critical", disk_source: "build", disk_free_gb: 0.5, disk_total_gb: 30,
+      mounts_v1: { trigger: { mount_point: "/west", fs_type: "xfs" } } },
+  });
+  const observers = [east, west].map((worker) => d({
+    id: "dev-" + worker.host, workers: [worker],
+    daemon: { ...d().daemon, workers_total: 1 },
+    pool_growth_caps_v1: {
+      builder: { host: worker.host, user: worker.user, source: "daemon",
+        max_build_growth_gib: worker === west ? 2 : 20 },
+    },
+  }));
+  const workers = mergeWorkers(observers);
+  const dispatchers = projectDispatchers(observers, workers);
+  const input = { ...snap, workers, dispatchers, totals: computeTotals(workers, observers) };
+  const devs = dispatchers.map((row) => derive.classifyDispatcher(row, undefined, SNAP_MS));
+  const human = buildProblems({ devs, workers: derive.classifyAll(input), now: SNAP_MS });
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const conflicts = (p) => p.problems.filter((row) => row.kind === "dev.worker_conflict");
+  chk("endpoint conflicts stay out of fleet totals without hiding the affected machine",
+    full.summary.workers === 0 && full.summary.slots_total === 0 && full.summary.disk_free_gb === null &&
+    isDeepStrictEqual(conflicts(human), conflicts(full)) && conflicts(full).length === 2 &&
+    conflicts(full).some((p) => p.on === "dev-west" && p.severity === "critical" && p.detail.includes("/west")) &&
+    conflicts(full).some((p) => p.on === "dev-east" && p.severity === "warn" && !p.detail.includes("/west")));
+  chk("each dispatcher sees just its own slots, holds and growth limit",
+    devs[0].workers.length === 1 && devs[0].workers[0].total_slots === 8 &&
+    devs[1].workers.length === 1 && devs[1].workers[0].total_slots === 2 &&
+    devs[1].worker_conflicts[0]?.health === "critical" && devs[0].worker_conflicts[0]?.health === "busy" &&
+    devs[1].workers_pinned_only === 1 && devs[0].workers_pinned_only === 0 &&
+    devs[0].growth_caps[0]?.max_build_growth_gib === 20);
+  const diagnosis = buildLlmView(input, { view: "diagnose", target: "dev:dev-west", now: SNAP_MS });
+  for (const format of ["json", "toon"]) {
+    const encoded = encodeView(diagnosis, format);
+    const result = format === "json" ? JSON.parse(encoded) : decodeToon(encoded);
+    const local = result.detail.worker_conflicts?.[0];
+    const slots = result.pool_as_seen_here?.[0];
+    chk(`dev diagnosis names only the local endpoint with its own disk and cap (${format})`,
+      local?.id === "builder" && local.host === "west" && local.pressure_trigger_mount === "/west" &&
+      local.disk_free_gb === 0.5 && slots?.health === "critical" && slots.total === 2 &&
+      slots.hold === "pinned_only" && slots.max_build_growth_gib === 2);
+  }
+  let rejected;
+  try {
+    buildLlmView(input, { view: "diagnose", target: "worker:builder", now: SNAP_MS });
+  } catch (error) {
+    rejected = error;
+  }
+  chk("a disputed name cannot direct a worker diagnosis to an arbitrary host", rejected instanceof UnknownTarget);
+  const stale = { ...dispatchers[0], pool_conflicts_v1: [{ ...east, last_seen_unix: SNAP_S - 3601 }] };
+  chk("both readers use the snapshot time to age a disputed worker",
+    derive.classifyDispatcher(stale, undefined, SNAP_MS).worker_conflicts[0]?.health === "offline" &&
+    classifyDev(stale, SNAP_MS).worker_conflicts[0]?.health === "offline");
+}
+
 // The same command can be queued twice with different placement constraints.
 // Only the latest round for that particular request explains its wait.
 {

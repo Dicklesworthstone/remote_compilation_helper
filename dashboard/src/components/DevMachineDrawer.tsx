@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { fmtAge, fmtDuration, fmtUptime } from "../derive";
-import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, recordLocation } from "../problems";
+import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
+import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recordLocation } from "../problems";
 import type { ActiveBuild, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
@@ -566,6 +566,23 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
           <Row k="Derated slots" v={`${pool.used} used / ${pool.total} total`} />
           <Row k="Zero-slot workers" v={pool.zero > 0 ? `${pool.zero} of ${pool.count}` : "none"} />
           <Row k="Pinned only" v={pinned ?? "Unknown"} />
+          {d.worker_conflicts.map((w) => {
+            const p = w.pressure;
+            const trigger = mountLabel(p?.mounts_v1?.trigger);
+            const disk = p?.disk_source && mountLabel(p.mounts_v1?.[p.disk_source]);
+            return (
+              <Row key={`conflict-${w.id}`} k="Worker ID conflict" v={
+                <span style={{ overflowWrap: "anywhere" }}>
+                  <strong>{w.id}</strong> · {w.user || "?"}@{w.host || "?"}
+                  <br />{w.status ?? "unknown"} · {w.used_slots ?? "?"}/{w.total_slots ?? "?"} slots
+                  <br />Pressure {p?.state ?? "unknown"}{trigger && ` on ${trigger}`}
+                  {p?.disk_free_gb != null && (
+                    <><br />{disk ?? "Disk"} · {fmtGiB(p.disk_free_gb, 1)} free</>
+                  )}
+                </span>
+              } />
+            );
+          })}
           {d.worker_holds?.map(({ worker, hold }) => (
             <Row key={worker} k={hold === "pinned_only" ? "Requires pin" : hold} v={
               fleetWorkerIds.has(worker)
@@ -584,6 +601,12 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
             } />
           ))}
         </dl>
+        {d.worker_conflicts.length > 0 && (
+          <p className="note">
+            These IDs have different SSH hosts or users across dispatchers. Their slots count
+            here only. Compare <code>rch workers list --json</code> on each affected machine.
+          </p>
+        )}
         {d.growth_caps.length > 0 && (
           <p className="note">
             Each cap limits disk growth per build.{" "}

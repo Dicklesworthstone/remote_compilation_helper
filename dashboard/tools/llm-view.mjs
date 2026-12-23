@@ -132,7 +132,7 @@ export function classifyWorker(w, snapshotMs, holds) {
 }
 
 /** Mirror of `classifyDispatcher()` in src/derive.ts — keep in sync. */
-export function classifyDev(d) {
+export function classifyDev(d, snapshotMs = NaN) {
   const records = buildWindow(d);
   const policy = poolPolicy(d);
   const { remotePct, remote, total, scope } = records;
@@ -165,6 +165,7 @@ export function classifyDev(d) {
     level,
     reason,
     ...policy,
+    worker_conflicts: policy.worker_conflicts.map((w) => ({ ...w, ...classifyWorker(w, snapshotMs) })),
     remotePct,
     records,
     remoteBasis: total === 0 ? null : scope === "recent" ? "recent" : "lifetime",
@@ -395,6 +396,8 @@ export function helpView() {
       "In dev detail, queued_builds[].blocked_by groups workers by cause from that request's latest selection round. Missing means the cause is unknown. Check queued_omitted and run rch queue --json on the reporting dev machine for the live queue.",
     placement:
       "Worker health is fleet-wide. In a dev machine diagnosis, pool_as_seen_here.hold reports local restrictions. pinned_only requires one explicit worker pin. Draining, drained and disabled workers refuse new jobs. A null hold makes no admission guarantee.",
+    worker_conflicts:
+      "When dispatchers disagree on a worker ID's SSH host or user, fleet workers and totals exclude it. Check worker_conflicts in each dev machine's detail for the local endpoint, pressure and capacity.",
     worker_disks:
       "Disk fields ending in _gb use GiB. disk_source selects build or tightest capacity. In full and diagnose, pressure_trigger_mount names the filesystem that caused pressure. tmp_disk_mount comes from a separate capability probe. Unknown readings are null. In full history, disk_reporting_workers counts the workers contributing to each sum when known.",
     growth_caps:
@@ -474,7 +477,7 @@ export function buildLlmView(snap, opts = {}) {
   const devs = snap.dispatchers.map((d) => ({
     ...d,
     compiler_survey: compilerSurvey(d, now),
-    ...classifyDev(d),
+    ...classifyDev(d, snapshotMs),
     remediation_hints: expandHints(d.hints, snap.strings),
     alert_records: expandAlerts(d.alerts),
     issue_records: expandIssues(d.issues),
@@ -659,6 +662,12 @@ export function buildLlmView(snap, opts = {}) {
   });
   const devDetail = (d) => ({
     id: d.id,
+    ...(d.worker_conflicts.length && {
+      worker_conflicts: d.worker_conflicts.map((w) => ({
+        ...workerRow(w),
+        ...endpointDetail(w),
+      })),
+    }),
     worker_holds: d.worker_holds,
     growth_caps: d.growth_caps,
     reason: d.reason,
@@ -757,22 +766,7 @@ export function buildLlmView(snap, opts = {}) {
         ...(b.timing_ms && { timing_ms: b.timing_ms }),
       })),
   });
-  const workerDetail = (w) => {
-    const i = colIndex.get(w.id);
-    const seenBy = w.seen_by ?? cols[i] ?? [];
-    // This worker's derated slot reading on EVERY dev machine that has it —
-    // rchd derates independently, so "0 slots on dev-a, 8 on dev-b" is a real
-    // and diagnosable state.
-    const slotsBy = Object.create(null);
-    const heldBy = [];
-    const restrictions = holds.get(w.id);
-    for (const d of snap.dispatchers) {
-      const pair = d?.pool_slots?.[i];
-      if (!Array.isArray(pair)) continue;
-      slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
-      const hold = restrictions?.get(d.id);
-      if (hold) heldBy.push(`${d.id}=${hold}`);
-    }
+  const endpointDetail = (w) => {
     return {
       id: w.id,
       host: w.host ?? "",
@@ -808,6 +802,26 @@ export function buildLlmView(snap, opts = {}) {
       load_5: r1(w.caps?.load_avg_5),
       load_15: r1(w.caps?.load_avg_15),
       priority: w.priority ?? null,
+    };
+  };
+  const workerDetail = (w) => {
+    const i = colIndex.get(w.id);
+    const seenBy = w.seen_by ?? cols[i] ?? [];
+    // This worker's derated slot reading on EVERY dev machine that has it —
+    // rchd derates independently, so "0 slots on dev-a, 8 on dev-b" is a real
+    // and diagnosable state.
+    const slotsBy = Object.create(null);
+    const heldBy = [];
+    const restrictions = holds.get(w.id);
+    for (const d of snap.dispatchers) {
+      const pair = d?.pool_slots?.[i];
+      if (!Array.isArray(pair)) continue;
+      slotsBy[d.id] = `${pair[0] ?? "?"}/${pair[1] ?? "?"}`;
+      const hold = restrictions?.get(d.id);
+      if (hold) heldBy.push(`${d.id}=${hold}`);
+    }
+    return {
+      ...endpointDetail(w),
       seen_by: seenBy.join("|"),
       holds_by_dev: heldBy.join("|"),
       slots_by_dev: Object.entries(slotsBy)
@@ -827,21 +841,26 @@ export function buildLlmView(snap, opts = {}) {
       // This box's own derated view of the pool: the zero-slot workers are the
       // ones its builds cannot use, whatever the fleet-wide row says.
       const pool = [];
+      const addWorker = (w, used, total, cap) => {
+        pool.push({
+          worker: w.id,
+          health: w.health,
+          hold: holds.get(w.id)?.get(d.id) ?? null,
+          max_build_growth_gib: cap?.max_build_growth_gib ?? null,
+          growth_cap_source: cap?.source ?? "",
+          used: used ?? null,
+          total: total ?? null,
+        });
+      };
       const row = d.pool_slots;
       if (Array.isArray(row)) {
         for (let i = 0; i < row.length && i < workers.length; i++) {
           if (!Array.isArray(row[i])) continue;
-          const cap = growthCap(d, workers[i].id);
-          pool.push({
-            worker: workers[i].id,
-            health: workers[i].health,
-            hold: holds.get(workers[i].id)?.get(d.id) ?? null,
-            max_build_growth_gib: cap?.max_build_growth_gib ?? null,
-            growth_cap_source: cap?.source ?? "",
-            used: row[i][0] ?? null,
-            total: row[i][1] ?? null,
-          });
+          addWorker(workers[i], row[i][0], row[i][1], growthCap(d, workers[i].id));
         }
+      }
+      for (const w of d.worker_conflicts) {
+        addWorker(w, w.used_slots, w.total_slots, growthCap(d, w.id, w));
       }
       out.pool_as_seen_here = pool;
     }

@@ -146,8 +146,7 @@ export async function deriveKey(passphrase: string, env: Envelope): Promise<Cryp
  * into one snapshot-level table (24.4KB of a 77.1KB payload — the same hint
  * text is reported by all ten dispatchers about the same shared worker). The
  * table belongs to the SNAPSHOT, but the UI consumes it one dispatcher at a
- * time via `snap.dispatchers.map(classifyDispatcher)`, which has no argument to
- * carry it. Undoing the encoding here — the single point every snapshot enters
+ * time. Undoing the encoding here — the single point every snapshot enters
  * the app through — means nothing downstream has to know the table exists.
  *
  * Costs one extra parse plus one stringify per FETCH (about 0.4ms for a

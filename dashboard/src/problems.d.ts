@@ -11,6 +11,7 @@ export function workerTags(tags: unknown): string[];
 export function validGrowthCap(value: unknown): value is number;
 export function growthCap(d: Dispatcher, worker: string, endpoint?: Pick<Worker, "host" | "user">): GrowthCap | null;
 export function poolPolicy(d: Dispatcher): {
+  worker_conflicts: Worker[];
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
   growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;

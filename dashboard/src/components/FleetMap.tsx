@@ -152,11 +152,11 @@ export function FleetMap({ devs: rawDevs, workers: rawWorkers, onOpenDev, onOpen
 
 /** The total includes idle slots reserved for pinned jobs. */
 function devCap(d: DispatcherView): number {
-  return (d.pool_slots ?? []).reduce((n, p) => n + (Array.isArray(p) ? (p[1] ?? 0) : 0), 0);
+  return d.workers.reduce((n, w) => n + (w.total_slots ?? 0), 0);
 }
 
 function devUsed(d: DispatcherView): number {
-  return (d.pool_slots ?? []).reduce((n, p) => n + (Array.isArray(p) ? (p[0] ?? 0) : 0), 0);
+  return d.workers.reduce((n, w) => n + (w.used_slots ?? 0), 0);
 }
 
 /** Center-y of row `i` given the column's cumulative heights. */
@@ -387,21 +387,24 @@ function GroupedMap({ devs, workers, orphans, onOpenDev, onOpenWorker }: NarrowP
     <div className="fm-groups">
       {devs.map((d) => {
         const list = byDev.get(d.id) ?? [];
+        const count = list.length + d.worker_conflicts.length;
         return (
           <div key={d.id} className="fm-group">
             <button className={`fm-node dev static ${devDot(d)}`} onClick={() => onOpenDev(d.id)}>
               <span className="fm-name">{d.id}</span>
               <span className="fm-sub">
-                {d.level} · {list.length} worker{list.length === 1 ? "" : "s"} · pool {devUsed(d)}/
+                {d.level} · {count} worker{count === 1 ? "" : "s"} · pool {devUsed(d)}/
                 {devCap(d)}
               </span>
             </button>
             <div className="fm-chips">
-              {list.length > 0 ? (
-                list.map((w) => workerChip(w, d.id))
-              ) : (
-                <span className="fm-sub">sees no workers</span>
-              )}
+              {list.map((w) => workerChip(w, d.id))}
+              {d.worker_conflicts.map((w) => (
+                <button key={w.id} className="link" onClick={() => onOpenDev(d.id)}>
+                  {w.id} · ID conflict
+                </button>
+              ))}
+              {count === 0 && <span className="fm-sub">sees no workers</span>}
             </div>
           </div>
         );

@@ -475,6 +475,7 @@ fix, are served by `?view=help`:
 | `dev.shim_missing` / `dev.shim_stale` | warn | cargo shim absent, out of date, or shadowed on PATH |
 | `dev.daemon_version_skew` | warn | this box runs a different rch than the fleet |
 | `dev.collection_error` | warn | one probe failed; those columns are **unknown, not fine** |
+| `dev.worker_conflict` | warn or critical | dispatchers disagree on a worker ID's host or SSH user. An offline or critical local reading raises the severity to critical. |
 | `dev.degraded` | warn | partial remote capability for a reason not shared fleet-wide |
 | `fleet.degraded` | warn | ≥2 dev machines degraded by the **same** sick workers — one root cause, listed once, naming the workers to fix (replaces N identical per-machine rows) |
 | `worker.offline` / `worker.critical` / `worker.warn` | critical / critical / warn | as before, now with `since`, circuit recovery countdown, bypass code, pressure confidence, and rch's own suggested action |
@@ -599,7 +600,19 @@ while `/scratch` still has 50 GiB for builds and `/data` has the lowest free
 percentage. The separate `/tmp` capability probe may have run at a different
 time. Older workers can omit mount names.
 
-When dispatchers disagree about a worker, the dashboard keeps one complete
+**Worker ID conflicts.** When two dispatchers use the same worker ID with
+different SSH hosts or users, open each dev machine's pool details. Compare
+`rch workers list --json` on those machines. Use consistent host and user
+values for a shared worker and distinct IDs for different endpoints.
+
+The dashboard excludes disputed IDs from fleet totals and worker links.
+Each dev machine still shows its own slots, restrictions, disk readings and
+growth caps. The `full` and dev machine `diagnose` views list those observations
+under `worker_conflicts`. The collector compares the reported values literally,
+including SSH aliases. Two legacy reports that both omit host and user can
+still agree by ID.
+
+When dispatchers agree on the endpoint, the dashboard keeps one complete
 pressure report. It picks the more severe state, then the younger reading.
 At the same age it prefers a report that isn't marked stale, then one that
 names the trigger. If those tie, a valid build-volume reading takes priority

@@ -504,6 +504,8 @@ export interface Dispatcher {
    * expands from this row, skipping the nulls.
    */
   pool_slots: (WorkerSlotPair | null)[];
+  /** Local observations whose worker ID has no unambiguous fleet column. */
+  pool_conflicts_v1?: Worker[];
   /** Observed administrative holds by worker ID. Omitted on older or incomplete inventories. */
   pool_holds_v1?: Record<string, PlacementHold>;
   /** Explicit growth limits for this inventory. Absence gives no admission guarantee. */
@@ -619,6 +621,7 @@ export interface DispatcherView extends Dispatcher {
    * Slot readings are independent of administrative restrictions.
    */
   workers: DispatcherWorkerSlots[];
+  worker_conflicts: WorkerView[];
   worker_holds: { worker: string; hold: PlacementHold }[] | null;
   growth_caps: (GrowthCap & { worker: string })[];
   workers_pinned_only: number | null;
