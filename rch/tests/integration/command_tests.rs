@@ -4125,6 +4125,18 @@ fn diagnose_and_admit_agree_with_the_hook_about_shell_command_lines() {
         // A quoted operator is an argument.
         ("cargo test -- 'a|b'", true, ""),
         ("cargo test -- \"a && b\"", true, ""),
+        // A question about this machine's tools: a worker would answer for its
+        // own. A verbose compile is a build wherever -v stands.
+        ("rustc --print sysroot", false, ""),
+        ("rustc --print=sysroot", false, ""),
+        ("make -C sub --help", false, ""),
+        ("gcc -v", false, ""),
+        ("clang \"--help\"", false, ""),
+        ("cargo +nightly test -h", false, ""),
+        ("cargo test -- --help", true, ""),
+        ("gcc -v -c hi.c", true, ""),
+        ("gcc -c hi.c -v", true, ""),
+        ("clang -v -c hi.c", true, ""),
     ] {
         let answer = hook(line);
         let rewritten = &answer["updatedInput"]["command"];
@@ -6987,8 +6999,11 @@ fn exec_require_remote_flag_refuses_a_non_compilation_command() {
 
 #[cfg(unix)]
 #[test]
-fn exec_cargo_single_file_packages_never_reserve_a_worker() {
+fn exec_cargo_scripts_and_queries_never_reserve_a_worker() {
     for cargo_args in [
+        vec!["cargo", "test", "-h"],
+        vec!["cargo", "+nightly", "test", "--help"],
+        vec!["cargo", "-V", "build"],
         vec!["cargo", "-Zscript", "check", "--manifest-path", "script.rs"],
         vec![
             "cargo",
@@ -7014,8 +7029,9 @@ fn exec_cargo_single_file_packages_never_reserve_a_worker() {
             args.push("--");
             args.extend_from_slice(&cargo_args);
             // The listening daemon records any request, and Cargo/SSH are
-            // explicit boundary sentinels. Script eligibility must be decided
-            // before admission, source planning, or a durable build lease.
+            // explicit boundary sentinels. Scripts and queries must be told
+            // from builds before admission, source planning, or a durable
+            // build lease.
             let run = run_isolated_exec_with_socket(
                 "",
                 true,
