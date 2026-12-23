@@ -5464,7 +5464,16 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(output.stdout, b"owned");
-        assert!(output.stderr.is_empty());
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+        // The flushed directories are recorded even here.
+        let recorded = std::fs::read_dir(&registry)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("durable-directories-")
+            })
+            .count();
+        assert_eq!(recorded, 1);
         for (operation, expected, response) in [
             (
                 "locate",

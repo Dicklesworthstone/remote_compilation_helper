@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -189,16 +190,24 @@ fn collect_inventory(root: &Path, dir: &Path, out: &mut BTreeMap<String, FileSna
         let meta = std::fs::symlink_metadata(&path).unwrap();
         if meta.is_dir() {
             collect_inventory(root, &path, out);
-        } else if meta.is_file() {
+        } else if meta.is_file() || meta.is_symlink() {
             let rel = path
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
+            let bytes = if meta.is_symlink() {
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .into_os_string()
+                    .into_vec()
+            } else {
+                std::fs::read(&path).unwrap()
+            };
             out.insert(
                 rel,
                 FileSnapshot {
-                    bytes: std::fs::read(&path).unwrap(),
+                    bytes,
                     ino: meta.ino(),
                     mtime_nsec: i128::from(meta.mtime()) * 1_000_000_000
                         + i128::from(meta.mtime_nsec()),
@@ -413,6 +422,20 @@ impl TopologyProtocolFixture {
         out
     }
 
+    /// The first accepted request records which directories it flushed, and
+    /// changes nothing else.
+    fn assert_only_flushes_recorded_since(&self, before: &BTreeMap<String, FileSnapshot>) {
+        let mut after = self.inventory();
+        let records: Vec<_> = after
+            .keys()
+            .filter(|name| name.starts_with("durable-directories-"))
+            .cloned()
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        after.remove(&records[0]);
+        assert_eq!(*before, after);
+    }
+
     fn race_alias(&self, symlink_race: bool) {
         let other = self.root.path().join("unrelated live tree");
         std::fs::create_dir(&other).unwrap();
@@ -492,7 +515,7 @@ fn namespace_never_becomes_a_durable_build_claim() {
     let f = TopologyProtocolFixture::new();
     let before = f.inventory();
     f.initialize();
-    assert_eq!(before, f.inventory());
+    f.assert_only_flushes_recorded_since(&before);
     assert_eq!(std::fs::read_dir(&f.canonical).unwrap().count(), 0);
 }
 
@@ -609,7 +632,8 @@ fn missing_link_is_added_beside_repository_owners_and_keeps_them_exclusive() {
         );
         assert_eq!(std::fs::canonicalize(missing).unwrap(), physical);
         assert_eq!(std::fs::read_dir(&physical).unwrap().count(), 0);
-        assert_eq!(before, f.inventory());
+        f.assert_only_flushes_recorded_since(&before);
+        let before = f.inventory();
         for base in [missing, &physical] {
             for owned in ["repo", "old"] {
                 let busy = f.run_op("try-acquire", "b1", &[base.join(owned)], &[], None);

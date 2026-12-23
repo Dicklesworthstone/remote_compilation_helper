@@ -128,10 +128,15 @@ fn confirm_directories_with(
     paths: &[String],
     mut flush: impl FnMut(&std::os::fd::OwnedFd) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    let short_digest = |text: &str| blake3::hash(text.as_bytes()).to_hex()[..32].to_owned();
     let identities = directory_identities(paths)?;
-    let key = blake3::hash(paths.join("\n").as_bytes()).to_hex();
-    let record = record_directory.join(format!("durable-directories-{}", &key[..16]));
-    if identities.is_some() && read_record(&record) == identities {
+    let record = record_directory.join(format!(
+        "durable-directories-{}",
+        short_digest(&paths.join("\n"))
+    ));
+    if let Some(identities) = &identities
+        && is_recorded(&record, &short_digest(identities))
+    {
         return Ok(());
     }
 
@@ -155,7 +160,8 @@ fn confirm_directories_with(
                 "a directory was replaced during the flush",
             ));
         }
-        let _ = write_record(&record, &identities);
+        // Without the record the next caller flushes again.
+        let _ = keep_record(&record, &short_digest(&identities));
     }
     Ok(())
 }
@@ -220,53 +226,27 @@ fn directory_identities(paths: &[String]) -> std::io::Result<Option<String>> {
     Ok(Some(identities))
 }
 
-/// Open a record only if it is a file that nobody else can write.
+/// Whether this user's record holds exactly this digest.
 #[cfg(unix)]
-fn open_record(
-    record: &std::path::Path,
-    access: rustix::fs::OFlags,
-) -> std::io::Result<std::fs::File> {
-    use rustix::fs::{Mode, OFlags};
+fn is_recorded(record: &std::path::Path, digest: &str) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
-    let file = std::fs::File::from(rustix::fs::open(
-        record,
-        access | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
-        Mode::RUSR | Mode::WUSR,
-    )?);
-    let info = file.metadata()?;
-    if !info.is_file()
-        || info.uid() != rustix::process::geteuid().as_raw()
-        || info.mode() & 0o022 != 0
-        || info.nlink() != 1
-    {
-        return Err(std::io::Error::other("not a private record"));
+    std::fs::symlink_metadata(record)
+        .is_ok_and(|info| info.uid() == rustix::process::geteuid().as_raw())
+        && std::fs::read_link(record).is_ok_and(|target| target == std::path::Path::new(digest))
+}
+
+/// The digest is the target of a symbolic link that leads nowhere. A build is
+/// also cancelled where no file can be written, on a full disk or under a file
+/// size limit that kills the writer. A link needs no file data, and nobody can
+/// meet it half-written.
+#[cfg(unix)]
+fn keep_record(record: &std::path::Path, digest: &str) -> std::io::Result<()> {
+    match std::fs::remove_file(record) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
     }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn read_record(record: &std::path::Path) -> Option<String> {
-    use std::io::Read as _;
-
-    let mut text = String::new();
-    open_record(record, rustix::fs::OFlags::RDONLY)
-        .ok()?
-        .take(64 * 1024)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
-}
-
-/// A reader that meets a half-written record finds it different and flushes.
-#[cfg(unix)]
-fn write_record(record: &std::path::Path, identities: &str) -> std::io::Result<()> {
-    use rustix::fs::OFlags;
-    use std::io::Write as _;
-
-    let mut file = open_record(record, OFlags::WRONLY | OFlags::CREATE)?;
-    file.set_len(0)?;
-    file.write_all(identities.as_bytes())
+    std::os::unix::fs::symlink(digest, record)
 }
 
 #[cfg(all(test, unix))]
@@ -492,49 +472,41 @@ mod tests {
     }
 
     #[test]
-    fn an_untrusted_record_is_never_believed_or_written_through() {
-        use std::os::unix::fs::PermissionsExt as _;
-
+    fn a_foreign_record_is_never_believed_or_written_through() {
         let fixture = Confirmed::new();
         assert_eq!(fixture.flushes(0), ALL);
         let record = fixture.record();
-        let genuine = std::fs::read(&record).unwrap();
+        let genuine = std::fs::read_link(&record).unwrap();
+        let digest = genuine.to_str().unwrap();
+        assert_eq!(digest.len(), 32, "{digest}");
 
-        for damaged in [
-            &genuine[..genuine.len() - 1],
-            b"",
-            b"\xff\xfe",
-            b"rch-wkr\n",
+        // A file that holds the right digest, and where a link could lead.
+        let file = fixture.at("other/file");
+        std::fs::write(&file, digest).unwrap();
+        let mut replaced = 0;
+        let mut replace = |put: &dyn Fn() -> std::io::Result<()>| {
+            replaced += 1;
+            std::fs::rename(&record, fixture.at(&format!("other/{replaced}"))).unwrap();
+            put().unwrap();
+            assert_eq!(fixture.flushes(0), ALL, "{replaced}");
+            assert_eq!(std::fs::read_link(&record).unwrap(), genuine);
+            assert_eq!(fixture.flushes(0), NONE, "{replaced}");
+        };
+        for other in [
+            digest[..31].to_owned(),
+            format!("{digest}0"),
+            format!("./{digest}"),
+            file.display().to_string(),
         ] {
-            std::fs::write(&record, damaged).unwrap();
-            assert_eq!(fixture.flushes(0), ALL, "{damaged:?}");
-            assert_eq!(std::fs::read(&record).unwrap(), genuine);
+            replace(&|| symlink(&other, &record));
         }
-
-        // One that others may write stays as it is, whatever it says.
-        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert_eq!(fixture.flushes(0), ALL);
-        assert_eq!(fixture.flushes(0), ALL);
-
-        // Nor does one with a second name count.
-        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(fixture.flushes(0), NONE);
-        std::fs::hard_link(&record, fixture.at("other/second")).unwrap();
-        assert_eq!(fixture.flushes(0), ALL);
-        assert_eq!(fixture.flushes(0), ALL);
-        std::fs::remove_file(fixture.at("other/second")).unwrap();
-        assert_eq!(fixture.flushes(0), NONE);
-
-        let elsewhere = fixture.at("other/record");
-        std::fs::rename(&record, &elsewhere).unwrap();
-        symlink(&elsewhere, &record).unwrap();
-        assert_eq!(fixture.flushes(0), ALL);
-        assert_eq!(fixture.flushes(0), ALL);
-        assert_eq!(std::fs::read(&elsewhere).unwrap(), genuine);
+        replace(&|| std::fs::hard_link(&file, &record));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), digest);
 
         // Nor does a record that cannot be kept stop a build.
         std::fs::rename(&record, fixture.at("other/link")).unwrap();
         std::fs::create_dir(&record).unwrap();
+        assert_eq!(fixture.flushes(0), ALL);
         assert_eq!(fixture.flushes(0), ALL);
     }
 
