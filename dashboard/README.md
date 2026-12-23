@@ -560,6 +560,20 @@ completion times. `first_completion_ms` and `last_completion_ms` are their
 UTC bounds in Unix milliseconds. Check `locations_complete` alongside
 `remote_builds`, `local_builds` and `unknown_location`.
 
+The drawer shows the dispatcher's build ID and any recorded cancellation
+beside the exit code. For example, the stuck detector can cancel an abandoned
+wrapper after the worker has already reported exit 101. An exit of 130 alone
+doesn't establish who cancelled a build. A forgotten build can still be
+running on its worker.
+
+In JSON and TOON, check `recent_builds` in dev machine detail or
+`recent_builds_here` in worker diagnosis. Match the reporting dispatcher
+and the exact decimal string `id` together. Collectors whose JSON parser
+cannot recover the original digits omit IDs beyond the safe integer range.
+When available, `cancellation` includes the daemon's `reason_code`, origin,
+final state, escalation stage, remote kill attempt and cleanup result.
+Older snapshots may omit both fields.
+
 The dev machine drawer shows test command outcomes for each dispatcher.
 In the agent API, look under `detail.tests` in a dev machine diagnosis or
 `dev_detail[].tests` in the full view. Check `scope` before comparing machines.

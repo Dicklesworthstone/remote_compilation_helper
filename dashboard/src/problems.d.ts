@@ -1,10 +1,12 @@
 /** Types for `./problems.js` — see that file for the semantics. */
 
-import type { ActiveBuild, Alert, BuildTiming, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
+import type { ActiveBuild, Alert, BuildTiming, BuildTuple, BuildWindow, CompilerSurvey, DiskMount, Dispatcher, GrowthCap, HistoryPoint, Issue, PlacementHold, RecentBuild, RemediationHint, SelectionBlocker, Snapshot, Worker, WorkerPressure } from "./types";
 
 export function queueBlockers(value: unknown): SelectionBlocker[];
 export function packBuildTiming(timing: unknown): [1, ...(number | null)[]] | null;
 export function buildTimingFields(slot: unknown): { timing_ms?: BuildTiming };
+export function packBuildCompletion(record: unknown): NonNullable<BuildTuple[8]> | null;
+export function buildCompletionFields(slot: unknown): Pick<RecentBuild, "id" | "cancellation">;
 
 export function placementHold(status: unknown): PlacementHold | null;
 export function workerTags(tags: unknown): string[];

@@ -287,7 +287,7 @@ const d = (over = {}) => ({
   queued_builds: 0,
   // The wire shape the collector actually emits: positional tuples, not objects
   // — `worker_slots` as `[used, total]`, `builds` as
-  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at, timing?]`
+  // `[project, command, location, worker_id, duration_ms, exit_code, completed_at, timing?, completion?]`
   // and `hints` as `[worker_id, severity, message, suggested_action, reason_code]`.
   // `issues`/`alerts` are gone entirely: nothing ever read them.
   builds: [],
@@ -1024,6 +1024,51 @@ chk(
       rows.map((row) => row.project).join(",") === "p8,p6,p5,p4,p3" &&
       isDeepStrictEqual(rows[0].timing_ms, expected) &&
       !("timing_ms" in rows[1]) && isDeepStrictEqual(rows[2].timing_ms, { exec: 0 }));
+  }
+}
+
+// A confirmed worker failure and a subsequent daemon cancellation are
+// compatible. Exit 130 on its own says nothing about cancellation.
+{
+  const cancelled = {
+    reason_code: "stuck_detector", origin: "stuck_detector", final_state: "completed",
+    cleanup_ok: false, escalation_stage: "sigkill", remote_kill_attempted: true,
+  };
+  const forgotten = {
+    reason_code: "phantom_build_forgotten", origin: "automatic", final_state: "forgotten",
+    cleanup_ok: true, escalation_stage: "none", remote_kill_attempted: false,
+  };
+  const builds = [
+    [...bt({ exit_code: 101 }), null, [1, "30123817040871425", cancelled]],
+    [...bt({ exit_code: 101 }), [1, 0], [1, "30123817040871426"]],
+    [...bt({ exit_code: 130 }), null, [1, "18446744073709551615", forgotten]],
+    bt({ exit_code: 130 }),
+    [...bt({ exit_code: 130 }), null, [2, "78", cancelled]],
+    [...bt({ exit_code: 101 }), null, [1, Number.MAX_SAFE_INTEGER + 1, { ...cancelled, origin: "/private/path" }]],
+    [...bt({ exit_code: 101 }), null, [1, "18446744073709551616", { reason_code: "not_known" }]],
+  ];
+  const input = { ...snap, dispatchers: [d({ builds })], workers: [w({ id: "w1" })] };
+  const browser = derive.classifyDispatcher(input.dispatchers[0]).recent_builds;
+  chk("recent history validates identity and cancellation independently on both readers",
+    isDeepStrictEqual(browser, expandBuilds(builds)) &&
+    isDeepStrictEqual(browser[0].cancellation, cancelled) && isDeepStrictEqual(browser[2].cancellation, forgotten) &&
+    [3, 4, 6].every((i) => !("cancellation" in browser[i]) && !("id" in browser[i])) &&
+    browser[5].id === undefined && browser[5].cancellation?.origin === undefined &&
+    browser[5].cancellation?.reason_code === "stuck_detector");
+  const full = buildLlmView(input, { view: "full", now: SNAP_MS });
+  const dev = buildLlmView(input, { view: "diagnose", target: "dev:d", now: SNAP_MS });
+  const worker = buildLlmView(input, { view: "diagnose", target: "worker:w1", now: SNAP_MS });
+  for (const format of ["json", "toon"]) {
+    const read = (view) => (format === "json" ? JSON.parse : decodeToon)(encodeView(view, format));
+    const rows = read(dev).detail.recent_builds;
+    const here = read(worker).recent_builds_here;
+    chk(`${format} preserves exact IDs, exits and cancellation in full, dev and worker detail`,
+      isDeepStrictEqual(rows, read(full).dev_detail[0].recent_builds) && here.length === 5 &&
+      [rows, here].every(([first, second, third, fourth, fifth]) =>
+        first.id === "30123817040871425" && first.exit === 101 && isDeepStrictEqual(first.cancellation, cancelled) &&
+        second.id === "30123817040871426" && second.exit === 101 && !second.cancellation && second.timing_ms.classify === 0 &&
+        third.id === "18446744073709551615" && third.exit === 130 && isDeepStrictEqual(third.cancellation, forgotten) &&
+        !fourth.cancellation && !fifth.cancellation && !fifth.id));
   }
 }
 

@@ -24,7 +24,7 @@ import type {
   WorkerView,
 } from "./types";
 import {
-  buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
+  buildCompletionFields, buildTimingFields, buildWindow, canonicalWrapper, diskUsagePct, exactBuildId, growthCap, holdsByWorker, pinReason, poolPolicy,
   pressureReason, queueBlockers, workerTags,
 } from "./problems";
 
@@ -377,7 +377,7 @@ export function rehydrateStrings(snap: Snapshot): Snapshot {
  * Expand the wire form of a dev machine's recent builds.
  *
  * The collector ships `[project, command, location, worker_id, duration_ms,
- * exit_code, completed_at, timing?]`. At 121 records on a 10-machine fleet the
+ * exit_code, completed_at, timing?, completion?]`. At 121 records on a 10-machine fleet the
  * repeated key names alone were 10.2KB of a 92.3KB payload. Keep the positions
  * in step with `tools/snapshot.mjs` and the mirror in `tools/llm-view.mjs`.
  *
@@ -402,6 +402,7 @@ export function expandBuilds(
     exit_code: Array.isArray(b) ? (b[5] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[6] ?? null) : null,
     ...buildTimingFields(Array.isArray(b) ? b[7] : undefined),
+    ...buildCompletionFields(Array.isArray(b) ? b[8] : undefined),
   }));
 }
 

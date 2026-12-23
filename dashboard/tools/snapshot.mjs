@@ -46,7 +46,7 @@ import { promisify } from "node:util";
 import { compressPlaintext, decompressPlaintext, SNAPSHOT_COMPRESSION } from "./envelope.mjs";
 import {
   canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId, isHookDead, isStalledBuild,
-  packBuildTiming, placementHold, queueBlockers, validGrowthCap, workerTags,
+  packBuildCompletion, packBuildTiming, placementHold, queueBlockers, validGrowthCap, workerTags,
 } from "../src/problems.js";
 
 const execFileAsync = promisify(execFile);
@@ -431,6 +431,18 @@ async function probeDispatcher(host) {
   return { sections: splitProbeSections(res.stdout), error: res.error ?? null };
 }
 
+// Completed BuildRecord IDs are JSON u64s. Convert them from the original
+// token before the API envelope is re-encoded or the SSH result is packed.
+// Older runtimes without source text can only vouch for safe integers.
+function parseStatus(text) {
+  return JSON.parse(text, function (key, value, context) {
+    if (key === "id" && typeof value === "number" && Object.hasOwn(this, "exit_code")) {
+      return exactBuildId(context?.source ?? value, true);
+    }
+    return value;
+  });
+}
+
 /**
  * Parse an rch subcommand's standard `{data: ...}` JSON envelope.
  * Returns `{data, error}` — `data` is null on every failure and `error` says
@@ -451,7 +463,8 @@ function parseRchJson(subcommand, res) {
     const end = s.lastIndexOf("}");
     if (start === -1 || end <= start)
       return { data: null, error: `${subcommand}: no JSON object in output` };
-    parsed = JSON.parse(s.slice(start, end + 1));
+    const body = s.slice(start, end + 1);
+    parsed = subcommand === "status" ? parseStatus(body) : JSON.parse(body);
   } catch (err) {
     return {
       data: null,
@@ -1013,7 +1026,7 @@ export function sectionsFromApi(r, selfChecks) {
   const parsed = (key, res) => {
     if (res?.ok) {
       try {
-        return JSON.parse(res.text);
+        return key === "s" ? parseStatus(res.text) : JSON.parse(res.text);
       } catch {
         /* fall through */
       }
@@ -1423,7 +1436,7 @@ export function dispatcherFromProbe(host, probe) {
     (Array.isArray(arr) ? arr : []).filter((x) => x && typeof x === "object").slice(0, max);
   // Positional, not named — see `builds` in the returned object below. Field
   // order is the contract: project, command, location, worker, duration,
-  // exit code, completed_at, optional timing. Both readers use buildTimingFields.
+  // exit code, completed_at, optional timing and completion evidence.
   // rchd sends newest first. Even a damaged row occupies a place in this
   // window, so keep its location unknown rather than promoting an older row.
   const rows = status?.daemon?.recent_builds;
@@ -1438,7 +1451,9 @@ export function dispatcherFromProbe(host, probe) {
       typeof b?.completed_at === "string" ? b.completed_at : null,
     ];
     const timing = packBuildTiming(b?.timing);
-    if (timing) row.push(timing);
+    const completion = packBuildCompletion(b);
+    if (timing || completion) row.push(timing);
+    if (completion) row.push(completion);
     return row;
   });
 
@@ -1643,7 +1658,7 @@ export function dispatcherFromProbe(host, probe) {
     queued_builds: (status?.daemon?.queued_builds ?? []).length,
     /**
      * Recent builds as `[project, command, location, worker_id, duration_ms,
-     * exit_code, completed_at, timing?]` tuples.
+     * exit_code, completed_at, timing?, completion?]` tuples.
      *
      * Every one of the seven base values is consumed — the drawer renders six of
      * them and uses `command` as the row tooltip, and both classifiers count

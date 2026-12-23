@@ -209,6 +209,40 @@ export function exactBuildId(value, exactText = false) {
   return value;
 }
 
+// Only retain the bounded fields from BuildCancellationMetadata. The daemon
+// can preserve a confirmed command failure while cancelling the abandoned
+// wrapper, and a bare exit 130 does not establish a cancellation.
+const cancelOrigins = ["user", "timeout", "stuck_detector", "queue_eviction"];
+const cancelReasons = [...cancelOrigins, "phantom_build_forgotten"];
+const forgetOrigins = ["operator", "automatic"];
+function cancellationSummary(c) {
+  if (!c || !cancelReasons.includes(c.reason_code)) return null;
+  const origins = c.reason_code === "phantom_build_forgotten" ? forgetOrigins : cancelOrigins;
+  return {
+    reason_code: c.reason_code,
+    ...(origins.includes(c.origin) && { origin: c.origin }),
+    ...(["completed", "failed", "forgotten"].includes(c.final_state) && { final_state: c.final_state }),
+    ...(["none", "term", "remote_kill", "sigkill"].includes(c.escalation_stage) &&
+      { escalation_stage: c.escalation_stage }),
+    ...(typeof c.remote_kill_attempted === "boolean" && { remote_kill_attempted: c.remote_kill_attempted }),
+    ...(typeof c.cleanup_ok === "boolean" && { cleanup_ok: c.cleanup_ok }),
+  };
+}
+
+export function packBuildCompletion(record) {
+  const id = exactBuildId(record?.id, true);
+  const cancellation = cancellationSummary(record?.cancellation);
+  if (cancellation) return [1, id, cancellation];
+  return id === null ? null : [1, id];
+}
+
+export function buildCompletionFields(slot) {
+  if (!Array.isArray(slot) || slot[0] !== 1) return {};
+  const id = exactBuildId(slot[1], true);
+  const cancellation = cancellationSummary(slot[2]);
+  return { ...(id !== null && { id }), ...(cancellation && { cancellation }) };
+}
+
 // Match rch_common::job_identity::canonical_wrapper exactly. Never trim,
 // truncate or case-fold an identifier used to select a local journal.
 export function canonicalWrapper(value) {

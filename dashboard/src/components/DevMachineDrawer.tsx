@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { fmtAge, fmtDuration, fmtGiB, fmtUptime } from "../derive";
 import { compilerSurvey, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, mountLabel, recordLocation } from "../problems";
-import type { ActiveBuild, BuildTiming, DispatcherView, QueuedBuild } from "../types";
+import type { ActiveBuild, BuildCancellation, BuildTiming, DispatcherView, QueuedBuild } from "../types";
 import { useDialog } from "./useDialog";
 
 interface Props {
@@ -54,6 +54,32 @@ function PhaseTimings({ timing }: { timing: BuildTiming }) {
         })}
       </dl>
     </details>
+  );
+}
+
+const cancelLabels: Record<BuildCancellation["reason_code"], string> = {
+  user: "User request",
+  timeout: "Timeout",
+  stuck_detector: "Stuck detector",
+  queue_eviction: "Queue eviction",
+  phantom_build_forgotten: "Phantom build forgotten",
+};
+
+function CancellationDetail({ record }: { record: BuildCancellation }) {
+  const { reason_code, origin, final_state, escalation_stage, cleanup_ok } = record;
+  const forgotten = reason_code === "phantom_build_forgotten" || final_state === "forgotten";
+  return (
+    <span>
+      <strong title={reason_code}>{cancelLabels[reason_code]}</strong>
+      {origin && origin !== reason_code && ` · ${origin}`}
+      {!forgotten && ` · cancellation ${final_state ?? "recorded"}`}
+      {record.remote_kill_attempted && " · remote kill attempted"}
+      {escalation_stage === "term" && " · SIGTERM stage"}
+      {escalation_stage === "sigkill" && " · SIGKILL stage"}
+      {cleanup_ok === false && <span className="fail-mark"> · cleanup failed</span>}
+      {cleanup_ok === true && !forgotten && " · cleanup OK"}
+      {forgotten && " · check worker for remaining processes"}
+    </span>
   );
 }
 
@@ -161,13 +187,13 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
   const buildRows = useMemo(() => {
     const seen = new Map<string, number>();
     return (d?.recent_builds ?? []).map((b) => {
-      const base = `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
+      const base = b.id ?? `${b.completed_at ?? ""}|${b.project ?? ""}|${b.worker_id ?? ""}|${b.duration_ms ?? ""}|${b.exit_code ?? ""}`;
       const n = (seen.get(base) ?? 0) + 1;
       seen.set(base, n);
       const completedMs = b.completed_at ? Date.parse(b.completed_at) : NaN;
       return {
         ...b,
-        key: n === 1 ? base : `${base}|${n}`,
+        key: `${d?.id}|${base}|${n}`,
         location: recordLocation(b.location),
         knownWorker: b.worker_id != null && fleetWorkerIds.has(b.worker_id),
         // Judged against snapshot time so an old drawer never claims "0s ago".
@@ -681,6 +707,12 @@ export function DevMachineDrawer({ d, snapshotMs, now, onClose, onOpenWorker, fl
                   {fmtDuration(b.duration_ms)}
                   {b.failed && <span className="fail-mark"> · exit {b.exit}</span>}
                 </span>
+                {(b.id || b.cancellation) && (
+                  <div className="build-completion">
+                    {b.id && <code title={`Build ID on ${d.id}`}>#{b.id}</code>}
+                    {b.cancellation && <CancellationDetail record={b.cancellation} />}
+                  </div>
+                )}
                 {b.timing_ms && <PhaseTimings timing={b.timing_ms} />}
               </div>
             ))}

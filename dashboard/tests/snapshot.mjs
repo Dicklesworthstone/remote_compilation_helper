@@ -1408,6 +1408,43 @@ chk("a remote keeps its own id", dispatcherId("worker-a") === "worker-a");
     chk(`${label} distinguishes missing retained locations from zero`,
       observed.build_stats.remote === 1 && observed.build_stats.locations_complete === false);
   }
+  // Two neighbouring build IDs round to the same Number. Exercise the
+  // original JSON bytes, including the API-to-CLI envelope conversion.
+  const completed = `{"daemon":${JSON.stringify(FULL.daemon)},"workers":[],"recent_builds":[
+    {"id":30123817040871425,"exit_code":101,"completed_at":"2026-01-01T00:00:28Z",
+     "cancellation":{"reason_code":"stuck_detector","origin":"stuck_detector","final_state":"completed",
+       "cleanup_ok":false,"remote_kill_attempted":true,"escalation_stage":"remote_kill","operation_id":"private detail"}},
+    {"id":30123817040871426,"exit_code":101,"completed_at":"2026-01-01T00:00:28Z","timing":{"exec":0}},
+    {"id":18446744073709551616,"exit_code":130,"completed_at":"2026-01-01T00:00:27Z"},
+    {"id":18,"exit_code":130,"cancellation":{"reason_code":"private detail","decision_path":["private detail"]}},
+    {"id":19,"exit_code":130,"cancellation":{"reason_code":"timeout","cleanup_ok":"no",
+       "origin":"private detail","escalation_stage":"private detail","final_state":"private detail"}}
+  ]}`;
+  const parsedIds = JSON.parse(completed).recent_builds;
+  chk("recent history fixture exercises colliding numeric IDs", parsedIds[0].id === parsedIds[1].id);
+  const supportsSource = JSON.parse("1", (_key, _value, context) => context?.source) === "1";
+  for (const [label, probe] of [
+    ["API", sectionsFromApi({ ...api, status: ok(completed) }, self)],
+    ["SSH", { sections: new Map([
+      ["s", { text: `{"success":true,"data":{"daemon":${completed}}}`, rc: 0 }],
+    ]) }],
+  ]) {
+    const snapshot = internSnapshotStrings([dispatcherFromProbe("dev", probe)]);
+    const packed = snapshot.dispatchers[0].builds;
+    const [a, b, overflow, unrecognized, partial] = expandBuilds(packed, snapshot.strings);
+    chk(`${label} preserves exact completed IDs or withholds them when the parser cannot`,
+      (supportsSource ? a.id === "30123817040871425" && b.id === "30123817040871426" :
+        a.id === undefined && b.id === undefined) && overflow.id === undefined &&
+      unrecognized.id === "18" && partial.id === "19");
+    chk(`${label} retains a confirmed failure alongside cancellation, separate from ordinary exit 101`,
+      a.exit_code === 101 && a.cancellation?.reason_code === "stuck_detector" &&
+      a.cancellation.cleanup_ok === false && a.cancellation.remote_kill_attempted === true &&
+      a.cancellation.escalation_stage === "remote_kill" && !a.timing_ms &&
+      b.exit_code === 101 && b.timing_ms.exec === 0 && !b.cancellation);
+    chk(`${label} never guesses cancellation from exit 130 or publishes free-form metadata`,
+      !overflow.cancellation && !unrecognized.cancellation && partial.cancellation?.reason_code === "timeout" &&
+      partial.cancellation.cleanup_ok == null && !JSON.stringify(packed).includes("private detail"));
+  }
   const stamp = Date.now() - 3_720_000;
   for (const [label, times, expected] of [
     ["success then failure", { last_probe_unix_ms: stamp + 1000, last_success_unix_ms: stamp }, stamp / 1000],

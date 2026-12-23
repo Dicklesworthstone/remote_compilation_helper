@@ -18,7 +18,7 @@
 
 import { encode as toonEncode } from "@toon-format/toon";
 import {
-  activeCounts, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
+  activeCounts, buildCompletionFields, buildProblems, buildTimingFields, buildWindow, canonicalWrapper, compilerSurvey, compilerTotals, diskUsagePct, exactBuildId,
   growthCap, historyDiskFree, holdsByWorker, isHookDead, isStalledBuild, jobInspection, jobRecoveryHint, pinReason, poolPolicy,
   pressureReason, PROBLEM_KINDS, queueBlockers, recordLocation, retainedCoverage, workerTags,
 } from "../src/problems.js";
@@ -191,7 +191,8 @@ const B_PROJECT = 0,
   B_DURATION = 4,
   B_EXIT = 5,
   B_COMPLETED = 6,
-  B_TIMING = 7;
+  B_TIMING = 7,
+  B_COMPLETION = 8;
 const H_WORKER = 0,
   H_SEVERITY = 1,
   H_MESSAGE = 2,
@@ -233,7 +234,19 @@ export function expandBuilds(rows, strings) {
     exit_code: Array.isArray(b) ? (b[B_EXIT] ?? null) : null,
     completed_at: Array.isArray(b) ? (b[B_COMPLETED] ?? null) : null,
     ...buildTimingFields(Array.isArray(b) ? b[B_TIMING] : undefined),
+    ...buildCompletionFields(Array.isArray(b) ? b[B_COMPLETION] : undefined),
   }));
+}
+
+function recentBuildFields(b) {
+  return {
+    ...(b.id != null && { id: b.id }),
+    project: b.project ?? "",
+    ms: b.duration_ms ?? null,
+    exit: b.exit_code ?? null,
+    ...(b.cancellation && { cancellation: b.cancellation }),
+    ...(b.timing_ms && { timing_ms: b.timing_ms }),
+  };
 }
 
 /** Mirror of `expandHints()` in src/derive.ts — keep in sync. */
@@ -370,6 +383,8 @@ export function helpView() {
     what: "rch fleet state for agents: which dev machines are offloading, which workers are healthy, what is broken, and the command that fixes each thing.",
     build_history:
       "Summary counts use retained records per reporting dispatcher. Dev rows prefer recent completions. Check basis, unknown_location, locations_complete and records_dated. A retry can add another record, so offload_pct stays null without command identities.",
+    recent_builds:
+      "In dev and worker detail, id is an exact decimal string scoped to the reporting dispatcher. cancellation.reason_code explains the daemon decision independently of exit. A forgotten record does not confirm the remote process stopped.",
     test_commands:
       "Dev detail tests.scope identifies the reporting window. failures_by_reason splits failed commands. worker_refusals_by_code splits only worker_refused. Missing breakdowns are unavailable. A failed command does not always mean a test failed.",
     start_here:
@@ -758,12 +773,9 @@ export function buildLlmView(snap, opts = {}) {
     recent_builds: expandBuilds(d.builds, snap.strings)
       .slice(0, 10)
       .map((b) => ({
-        project: b.project ?? "",
+        ...recentBuildFields(b),
         location: recordLocation(b.location) === "unknown" ? "unknown" : b.location,
         worker: b.worker_id ?? "",
-        ms: b.duration_ms ?? null,
-        exit: b.exit_code ?? null,
-        ...(b.timing_ms && { timing_ms: b.timing_ms }),
       })),
   });
   const endpointDetail = (w) => {
@@ -920,11 +932,8 @@ export function buildLlmView(snap, opts = {}) {
           .slice(0, 5)
           .map((b) => ({
             from: d.id,
-            project: b.project ?? "",
-            ms: b.duration_ms ?? null,
-            exit: b.exit_code ?? null,
+            ...recentBuildFields(b),
             at: b.completed_at ?? "",
-            ...(b.timing_ms && { timing_ms: b.timing_ms }),
           })),
       );
     }
