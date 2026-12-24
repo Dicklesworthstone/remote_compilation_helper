@@ -11356,7 +11356,7 @@ exec rsync -a --checksum --stats -- "$1" "${2#*:}"
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
         .collect();
     assert_eq!(events.len(), 12, "{text}");
-    for (index, rows) in events.chunks_exact(4).enumerate() {
+    for (index, rows) in events.as_chunks::<4>().0.iter().enumerate() {
         for row in rows {
             assert_eq!(row["local_wrapper_id"], "wrapper");
             assert_eq!(row["worker_id"], "upload-test");
