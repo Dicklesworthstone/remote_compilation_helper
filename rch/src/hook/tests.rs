@@ -11239,6 +11239,146 @@ fn source_upload_disk_release_never_infers_worker_pressure_from_untyped_transfer
     }
 }
 
+/// Real rsync, local endpoints. Only the subsequent supervisor response is
+/// injected. A live race between dispatchers is a separate experiment.
+#[tokio::test]
+async fn upload_evidence_survives_late_refusal_and_same_worker_readmission() {
+    use crate::transfer::upload_evidence;
+    use rch_common::rsync_flavor::{ResolvedRsync, RsyncFlavor, RsyncSource};
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = test_guard!();
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = dir.path().join("local-peer");
+    // Keep the pipeline's two path operands, replacing SSH with a local
+    // receiver. Neither the payload nor either counter is synthesized.
+    std::fs::write(
+        &adapter,
+        r#"#!/bin/sh
+while [ "$#" -gt 2 ]; do shift; done
+exec rsync -a --checksum --stats -- "$1" "${2#*:}"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = make_test_worker_config("upload-test");
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let logs = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter("rch::source_upload=debug")
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let _logs = tracing::subscriber::set_default(logs);
+    mock::set_thread_mock_override(Some(false));
+    let mut pipelines = Vec::new();
+    for root in 0..2 {
+        let source = dir.path().join(format!("source-{root}"));
+        let dest = dir.path().join(format!("destination-{root}"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(source.join("payload"), vec![root as u8; 1024]).unwrap();
+        let mut pipeline = TransferPipeline::new(
+            source,
+            "upload-test".into(),
+            "abcdef".into(),
+            TransferConfig::default(),
+        )
+        .with_remote_path_override(dest.display().to_string())
+        .with_rsync(ResolvedRsync {
+            path: adapter.clone(),
+            flavor: RsyncFlavor::Rsync {
+                major: 3,
+                minor: 2,
+                patch: 7,
+            },
+            version_line: String::new(),
+            source: RsyncSource::Config,
+            shadowed: None,
+        });
+        pipeline.upload_root_index = Some(root);
+        pipelines.push(pipeline);
+    }
+
+    let mut expected = Vec::new();
+    for (index, reason) in ["admission", "cold_required", "admission"]
+        .into_iter()
+        .enumerate()
+    {
+        let build = u64::MAX - index as u64;
+        let operation = async {
+            assert!(upload_evidence::plan(2));
+            let (a, b) = tokio::join!(
+                pipelines[0].sync_to_remote(&worker),
+                pipelines[1].sync_to_remote_streaming(&worker, |_| {}),
+            );
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a.bytes_transferred > 0 && b.bytes_transferred > 0);
+            assert_eq!(
+                a.files_transferred + b.files_transferred,
+                if index == 0 { 2 } else { 0 }
+            );
+            expected.push(a.bytes_transferred + b.bytes_transferred);
+            upload_evidence::synced(2);
+            let disk = crate::transfer::RemoteBuildDiskBudgetExceeded {
+                worker_id: worker.id.to_string(),
+                roots: vec![],
+                reason: reason.into(),
+                started: false,
+                free_bytes: 10,
+                growth_bytes: 0,
+                max_growth_bytes: 20,
+                min_free_bytes: 1,
+                peak_output_bytes: None,
+                required_growth_bytes: None,
+                detail: "private diagnostic".to_owned(),
+                exit_code: Some(120),
+            };
+            Err(anyhow::Error::new(disk))
+        };
+        let (result, trace) =
+            upload_evidence::observe("wrapper", index + 1, worker.id.as_str(), build, operation)
+                .await;
+        let refusal = ResourceRefusal::observed(result.as_ref().unwrap_err(), &worker.id);
+        assert_eq!(refusal.unwrap().error_code(), Some("RCH-E330"));
+        assert!(remote_release_transfer(&result).is_none());
+        trace.unwrap().finish(upload_outcome(&result, refusal));
+    }
+    mock::set_thread_mock_override(None);
+    for root in 0..2 {
+        let file = dir.path().join(format!("destination-{root}/payload"));
+        assert_eq!(std::fs::read(file).unwrap(), vec![root as u8; 1024]);
+    }
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(!text.contains("private diagnostic") && !text.contains("source-0"));
+    let events: Vec<_> = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+        .collect();
+    assert_eq!(events.len(), 12, "{text}");
+    for (index, rows) in events.as_chunks::<4>().0.iter().enumerate() {
+        for row in rows {
+            assert_eq!(row["local_wrapper_id"], "wrapper");
+            assert_eq!(row["worker_id"], "upload-test");
+            assert_eq!(row["pipeline_attempt"], index + 1);
+            assert_eq!(row["build_id"], (u64::MAX - index as u64).to_string());
+        }
+        assert_eq!(rows[0]["event"], "start");
+        assert_ne!(rows[1]["root"], rows[2]["root"]);
+        assert_eq!(rows[3]["event"], "end");
+        assert_eq!(rows[3]["rsync_status"], "exact");
+        assert_eq!(rows[3]["rsync_protocol"], expected[index]);
+        assert_eq!(
+            rows[3]["outcome"],
+            if index == 1 {
+                "cold_required"
+            } else {
+                "disk_admission_refused"
+            }
+        );
+    }
+}
+
 /// bd-50j5k: both remote release paths sent no transfer counts, so rchd's
 /// rch_transfer_bytes_total and rch_transfer_files_total stayed 0. A completed
 /// run's source upload, artifact download and result-directory download now
