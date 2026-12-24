@@ -8099,16 +8099,27 @@ mod tests {
     /// Publish a health probe that is due, as the monitor does. Returns how
     /// many other endpoints it made due.
     async fn publish_due_probe(worker: &WorkerState, connected: bool) -> usize {
-        let circuit = outage_circuit();
-        let permit = worker
-            .health_probe_permit(OUTAGE_HEARTBEAT, &circuit)
-            .await
-            .expect("the probe must be due");
+        let permit = start_due_probe(worker).await;
+        publish_probe(worker, &permit, connected).await
+    }
+
+    async fn start_due_probe(worker: &WorkerState) -> HealthProbePermit {
         worker
-            .record_health_transport_result(&permit, connected, OUTAGE_HEARTBEAT, &circuit)
+            .health_probe_permit(OUTAGE_HEARTBEAT, &outage_circuit())
+            .await
+            .expect("the probe must be due")
+    }
+
+    async fn publish_probe(
+        worker: &WorkerState,
+        permit: &HealthProbePermit,
+        connected: bool,
+    ) -> usize {
+        worker
+            .record_health_transport_result(permit, connected, OUTAGE_HEARTBEAT, &outage_circuit())
             .await
             .unwrap();
-        worker.grant_early_probes_after_recovery(&permit).await
+        worker.grant_early_probes_after_recovery(permit).await
     }
 
     async fn make_probe_due(worker: &WorkerState) {
@@ -8186,17 +8197,19 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(120)).await;
         make_probe_due(&probing).await;
-        let running = probing
-            .health_probe_permit(OUTAGE_HEARTBEAT, &circuit)
-            .await
-            .unwrap();
+        let running = start_due_probe(&probing).await;
 
+        // Both probes run at the same time, so neither endpoint is idle when
+        // the other one connects.
         make_probe_due(&left).await;
         make_probe_due(&right).await;
+        let left_probe = start_due_probe(&left).await;
+        let right_probe = start_due_probe(&right).await;
         let (from_left, from_right) = tokio::join!(
-            publish_due_probe(&left, true),
-            publish_due_probe(&right, true)
+            publish_probe(&left, &left_probe, true),
+            publish_probe(&right, &right_probe, true)
         );
+        drop((left_probe, right_probe));
         assert_eq!(from_left + from_right, 1, "only `waiting` was available");
         assert_eq!(waiting.next_health_probe_in().await, Some(Duration::ZERO));
 
