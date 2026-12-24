@@ -2042,6 +2042,20 @@ impl BuildHistory {
             .fold(0, |slots, state| slots.saturating_add(state.slots))
     }
 
+    /// Target pools of this daemon's clean-overlay builds on `worker_id`, in
+    /// whatever phase: each has the pool's source folder, or waits for it.
+    pub(crate) fn overlay_pools(&self, worker_id: &str) -> HashSet<String> {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .filter(|state| state.worker_id == worker_id)
+            .filter_map(|state| {
+                rch_common::pooled_target_key::overlay_build_pool(&state.project_id)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Advisory selection uses the same budget and completion boundary checked
     /// again by authoritative admission under the same ownership lock.
     #[cfg(test)]
@@ -2711,35 +2725,21 @@ impl BuildHistory {
         self.source_busy_workers_matching(|project| project == project_id)
     }
 
-    /// Workers where a new clean-overlay job would probably wait for its pair.
-    ///
     /// Clean-overlay jobs have unique ownership IDs but may reuse the same
     /// pair. Another invocation's refusal is only a preference: the toolchain,
     /// features or source layout could select a different pool (bd-d9w5j).
     /// A job of the same pool uses the same pair even when it was started from
     /// another folder of the repository, which gives it another project name.
-    ///
-    /// A running job of the same pool holds the pair until it ends, and a
-    /// second one would keep its slots idle meanwhile (bd-qt900). A running job
-    /// of another pool does not count: its worker may have a warm target.
     pub(crate) fn source_busy_overlay_workers(&self, project_id: &str) -> HashSet<String> {
         use rch_common::pooled_target_key::overlay_build_pool;
         let base = footprint_project(project_id);
         let Some(pool) = overlay_build_pool(project_id) else {
             return HashSet::new();
         };
-        let mut busy = self.source_busy_workers_matching(|project| {
+        self.source_busy_workers_matching(|project| {
             overlay_build_pool(project)
                 .is_some_and(|other| other == pool || footprint_project(project) == base)
-        });
-        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
-        busy.extend(
-            active
-                .values()
-                .filter(|build| overlay_build_pool(&build.project_id) == Some(pool))
-                .map(|build| build.worker_id.clone()),
-        );
-        busy
+        })
     }
 
     fn source_busy_workers_matching(&self, matches: impl Fn(&str) -> bool) -> HashSet<String> {
@@ -3292,20 +3292,22 @@ impl BuildHistory {
         hold
     }
 
+    /// When this waiter's row entered the queue, restarts of the daemon
+    /// included. `None` once the row has left it.
+    pub fn queued_since(&self, claim: &QueuedWaiterClaim) -> Option<Instant> {
+        self.queued
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|row| row.id == claim.queue_id)
+            .map(|row| row.queued_at_mono)
+    }
+
     /// The worker a live hold reserves against this caller: a fresh request
     /// (no waiter) or a waiter younger than the holder. `None` for the holder
     /// itself, for older waiters, and when no hold is live.
     pub fn queue_hold_against(&self, waiter: Option<&QueuedWaiterClaim>) -> Option<String> {
-        let caller = waiter.map(|claim| {
-            let since = self
-                .queued
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .find(|row| row.id == claim.queue_id)
-                .map(|row| row.queued_at_mono);
-            (claim.queue_id, since)
-        });
+        let caller = waiter.map(|claim| (claim.queue_id, self.queued_since(claim)));
         let hold = self.live_queue_hold();
         let hold = hold.as_ref()?;
         match caller {

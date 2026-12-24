@@ -165,6 +165,8 @@ mod unix {
         hold_only: bool,
         /// The room held for this build until now.
         hold: Option<ledger::Hold>,
+        /// The target pool whose source folder the build uses. Only reported.
+        overlay_pool: Option<String>,
         command: Vec<OsString>,
     }
 
@@ -387,6 +389,13 @@ mod unix {
                 script_descriptor,
                 hold_only,
                 hold,
+                // Only a hint for daemons. One that this version cannot read is
+                // no reason to refuse a build.
+                overlay_pool: plan
+                    .get("overlay_pool")
+                    .and_then(Value::as_str)
+                    .filter(|pool| rch_common::pooled_target_key::is_overlay_pool(pool))
+                    .map(str::to_owned),
                 command: if script_descriptor {
                     vec![
                         "sh".into(),
@@ -521,6 +530,7 @@ mod unix {
                 .map(ledger::CpuReservation::for_worker)
                 .transpose()?,
             takes_over: None,
+            overlay_pool: invocation.overlay_pool.clone(),
         };
         let registry = ledger::Registry::open(timing.reservation_lock)?;
         registry.admit(
@@ -1487,6 +1497,7 @@ mod unix {
                 floor: invocation.floor,
                 cpu: None,
                 takes_over: invocation.hold.clone(),
+                overlay_pool: invocation.overlay_pool.clone(),
             };
             let (cpu_slots, source_upload) = (invocation.cpu_slots, invocation.source_upload);
             let admitted_scanner = Arc::clone(&scanner);
@@ -1940,6 +1951,27 @@ mod unix {
                 Invocation::parse(&arguments(cpu)).unwrap().cpu_slots,
                 Some(u32::MAX)
             );
+        }
+
+        /// bd-ljbuy: the pool is only passed on, so one that this version does
+        /// not understand costs the hint, not the build.
+        #[test]
+        fn an_unreadable_overlay_pool_is_left_out_and_never_refuses_a_build() {
+            for (value, reported) in [
+                (json!("0123abcd"), Some("0123abcd")),
+                (Value::Null, None),
+                (json!(1_234_567), None),
+                (json!(""), None),
+                (json!("0123ABCD"), None),
+                (json!("0123abcd0"), None),
+            ] {
+                let mut candidate = plan();
+                candidate["overlay_pool"] = value;
+                let parsed = Invocation::parse(&arguments(candidate.clone())).unwrap();
+                assert_eq!(parsed.overlay_pool.as_deref(), reported, "{candidate}");
+            }
+            let parsed = Invocation::parse(&arguments(plan())).unwrap();
+            assert_eq!(parsed.overlay_pool, None);
         }
 
         #[test]
