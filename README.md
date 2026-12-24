@@ -2532,10 +2532,16 @@ If the queue is empty but admission still refuses your project, run
 command in place of `cargo test`. A `project.source_fenced` diagnostic names
 the lease that still holds the checkout and gives its recovery command.
 `project.lanes_full` identifies an active build on that worker. Inspect it
-before retrying. A busy lane alone is no reason to recover a job. If the
-reason says that the build was started from another machine, this dispatcher has
-no record of it to inspect; your build can start there once that one ends. A live
+before retrying. A busy lane alone is no reason to recover a job. A live
 `rch admit` preview reports the same project details on refusal.
+
+Both previews describe an ordinary build. A `--clean-overlay` build can also
+wait for a build that another machine started, because they share a source folder
+on the worker. This dispatcher has no record of that build to inspect. Then
+`rch queue` shows your build as `blocked by: project.lanes_full (WORKER)`
+although no build of your project is active there. It starts once the other one
+ends. If the wait runs out first, the refusal says that "a build started from
+another machine uses this project's source folder on this worker".
 
 When you already have the wrapper ID, `rch jobs show` reads that dispatcher's
 local journal directly. It opens one file even if the directory holds thousands
