@@ -46,6 +46,17 @@ fn nonblocking(fd: impl AsFd) {
     rustix::fs::fcntl_setfl(fd, flags | OFlags::NONBLOCK).unwrap();
 }
 
+/// After a write macOS itself marks the descriptor (`FWASWRITTEN`, 0x10000).
+/// No program can restore that bit, so it is left out of the comparison there.
+fn status_flags(fd: impl AsFd) -> OFlags {
+    let flags = rustix::fs::fcntl_getfl(fd).unwrap();
+    if cfg!(target_os = "macos") {
+        flags.difference(OFlags::from_bits_retain(0x1_0000))
+    } else {
+        flags
+    }
+}
+
 struct Running {
     child: Child,
     stdout: ChildStdout,
@@ -287,6 +298,23 @@ fn all_exact_reply_contracts_and_native_probe() {
     }
 }
 
+/// On macOS a guardian could exit 73 before its own SIGKILL landed. On the Mac
+/// worker 68 of 300 runs were refused that way, so one run proves nothing.
+#[test]
+fn a_successful_program_is_accepted_on_every_run() {
+    for run in 0..50 {
+        let mut running = Running::new("RCH_TOPOLOGY_OK");
+        running.upload(b"echo RCH_TOPOLOGY_OK\n", true);
+        assert_eq!(
+            running.finish(20),
+            0,
+            "run {run}: {}",
+            String::from_utf8_lossy(&running.err)
+        );
+        assert_eq!(running.out, b"RCH_TOPOLOGY_OK\n", "run {run}");
+    }
+}
+
 #[test]
 fn validates_protocol_contract_and_scale_before_program_launch() {
     let directory = root();
@@ -513,7 +541,7 @@ fn stalled_diagnostic_delivery_never_releases_readiness() {
         stdout.is_empty(),
         "readiness preceded full diagnostic delivery"
     );
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(status_flags(&write), original);
 }
 
 #[test]
@@ -552,8 +580,8 @@ fn delivery_restores_callers_shared_output_flags_on_success_and_refusal() {
             wait_child(&mut child.0, 5).code(),
             Some(if program.contains("invalid") { 73 } else { 0 })
         );
-        assert_eq!(rustix::fs::fcntl_getfl(&stdout_write).unwrap(), out_flags);
-        assert_eq!(rustix::fs::fcntl_getfl(&stderr_write).unwrap(), err_flags);
+        assert_eq!(status_flags(&stdout_write), out_flags);
+        assert_eq!(status_flags(&stderr_write), err_flags);
     }
 }
 
@@ -594,7 +622,7 @@ fn stalled_readiness_delivery_is_bounded_and_restores_flags() {
         .write_all(b"printf owned\n")
         .unwrap();
     assert_eq!(wait_child(&mut child.0, 5).code(), Some(73));
-    assert_eq!(rustix::fs::fcntl_getfl(&write).unwrap(), original);
+    assert_eq!(status_flags(&write), original);
 }
 
 #[test]

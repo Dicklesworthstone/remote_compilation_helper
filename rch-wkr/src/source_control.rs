@@ -702,7 +702,12 @@ mod imp {
         }
 
         fn kill(&self) -> ! {
-            let _ = rustix::process::kill_process_group(self.0, Signal::KILL);
+            // The observer accepts a guardian only if SIGKILL ended it. macOS
+            // may hand the signal to another thread, so this one can run on
+            // for a moment and must not exit before the signal lands.
+            if rustix::process::kill_process_group(self.0, Signal::KILL).is_ok() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
             std::process::exit(REFUSED);
         }
     }

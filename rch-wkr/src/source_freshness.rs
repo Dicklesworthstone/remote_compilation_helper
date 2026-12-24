@@ -49,7 +49,7 @@ pub fn main(arguments: &[String]) -> i32 {
 #[cfg(unix)]
 mod native {
     use anyhow::{Context as _, Result, bail, ensure};
-    use rustix::fd::OwnedFd;
+    use rustix::fd::{AsFd, OwnedFd};
     use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, Timestamps};
     use rustix::io::Errno;
     use rustix::time::Timespec;
@@ -110,17 +110,58 @@ mod native {
         left.st_dev == right.st_dev && left.st_ino == right.st_ino
     }
 
+    fn changed_fields(left: &Stat, right: &Stat) -> Vec<&'static str> {
+        [
+            ("inode", same_inode(left, right)),
+            ("mode", left.st_mode == right.st_mode),
+            (
+                "owner",
+                left.st_uid == right.st_uid && left.st_gid == right.st_gid,
+            ),
+            ("links", left.st_nlink == right.st_nlink),
+            ("size", left.st_size == right.st_size),
+            (
+                "mtime",
+                left.st_mtime == right.st_mtime && left.st_mtime_nsec == right.st_mtime_nsec,
+            ),
+            (
+                "ctime",
+                left.st_ctime == right.st_ctime && left.st_ctime_nsec == right.st_ctime_nsec,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(field, same)| (!same).then_some(field))
+        .collect()
+    }
+
     fn same_snapshot(left: &Stat, right: &Stat) -> bool {
-        same_inode(left, right)
-            && left.st_mode == right.st_mode
-            && left.st_uid == right.st_uid
-            && left.st_gid == right.st_gid
-            && left.st_nlink == right.st_nlink
-            && left.st_size == right.st_size
-            && left.st_mtime == right.st_mtime
-            && left.st_mtime_nsec == right.st_mtime_nsec
-            && left.st_ctime == right.st_ctime
-            && left.st_ctime_nsec == right.st_ctime_nsec
+        changed_fields(left, right).is_empty()
+    }
+
+    fn ensure_unchanged(before: &Stat, after: &Stat, relative: &str) -> Result<()> {
+        let fields = changed_fields(before, after);
+        ensure!(
+            fields.is_empty(),
+            "source changed while hashing ({}): {relative:?}",
+            fields.join(", ")
+        );
+        Ok(())
+    }
+
+    /// Details of the source that was opened, which the rest of its check
+    /// compares against. The lookup by name before it only has to agree on the
+    /// inode: a network client may answer that lookup from its attribute cache
+    /// and fetch current details on open, so an unchanged file can show two
+    /// different timestamps here. A change after opening is still refused.
+    fn opened_source(before: &Stat, source: impl AsFd, relative: &str) -> Result<Stat> {
+        let opened = rustix::fs::fstat(source)?;
+        ensure!(
+            same_inode(before, &opened)
+                && FileType::from_raw_mode(before.st_mode)
+                    == FileType::from_raw_mode(opened.st_mode),
+            "source replaced while hashing: {relative:?}"
+        );
+        Ok(opened)
     }
 
     fn mtime_ns(info: &Stat) -> i128 {
@@ -494,8 +535,7 @@ mod native {
                 "source inventory cap exceeded"
             );
             let (parent, name) = root.parent(relative)?;
-            let before = named(&parent, &name)?;
-            let mode = before.st_mode & 0o7777;
+            let mut before = named(&parent, &name)?;
             entries.insert(
                 relative.to_owned(),
                 Entry {
@@ -505,18 +545,16 @@ mod native {
             );
             let value = match FileType::from_raw_mode(before.st_mode) {
                 FileType::RegularFile => {
+                    let descriptor =
+                        rustix::fs::openat(&parent, name.as_str(), FILE_FLAGS, Mode::empty())?;
+                    let mut file = File::from(descriptor);
+                    before = opened_source(&before, &file, relative)?;
+                    let mode = before.st_mode & 0o7777;
                     let size = u64::try_from(before.st_size).context("negative source size")?;
                     *total = total
                         .checked_add(size)
                         .context("source byte cap exceeded")?;
                     ensure!(*total <= MAX_BYTES, "source byte cap exceeded");
-                    let descriptor =
-                        rustix::fs::openat(&parent, name.as_str(), FILE_FLAGS, Mode::empty())?;
-                    let mut file = File::from(descriptor);
-                    ensure!(
-                        same_snapshot(&before, &rustix::fs::fstat(&file)?),
-                        "source replaced while hashing"
-                    );
                     let mut hasher = Sha256::new();
                     let mut buffer = vec![0_u8; 1024 * 1024];
                     let mut read_bytes = 0_u64;
@@ -526,16 +564,21 @@ mod native {
                             break;
                         }
                         read_bytes += count as u64;
-                        ensure!(read_bytes <= size, "source grew while hashing");
+                        ensure!(
+                            read_bytes <= size,
+                            "source grew while hashing: {relative:?}"
+                        );
                         hasher.update(&buffer[..count]);
                     }
+                    ensure_unchanged(&before, &rustix::fs::fstat(&file)?, relative)?;
                     ensure!(
-                        read_bytes == size && same_snapshot(&before, &rustix::fs::fstat(&file)?),
-                        "source changed while hashing"
+                        read_bytes == size,
+                        "source read short while hashing: {relative:?}"
                     );
                     json!(["file", mode, size, hex(&hasher.finalize())])
                 }
                 FileType::Symlink => {
+                    let mode = before.st_mode & 0o7777;
                     let link = rustix::fs::readlinkat(&parent, name.as_str(), Vec::new())?;
                     let target = link.to_str().context("source link is not UTF-8")?;
                     json!(["symlink", mode, target])
@@ -543,10 +586,8 @@ mod native {
                 FileType::Directory => {
                     let directory =
                         rustix::fs::openat(&parent, name.as_str(), DIRECTORY_FLAGS, Mode::empty())?;
-                    ensure!(
-                        same_inode(&before, &rustix::fs::fstat(&directory)?),
-                        "source directory replaced while hashing"
-                    );
+                    before = opened_source(&before, &directory, relative)?;
+                    let mode = before.st_mode & 0o7777;
                     let mut children = Vec::new();
                     for entry in Dir::read_from(&directory)? {
                         let entry = entry?;
@@ -583,10 +624,7 @@ mod native {
                 }
                 _ => bail!("unsupported source entry type"),
             };
-            ensure!(
-                same_snapshot(&before, &named(&parent, &name)?),
-                "source changed while hashing"
-            );
+            ensure_unchanged(&before, &named(&parent, &name)?, relative)?;
             let fingerprint = digest(&canonical(&value));
             entries
                 .get_mut(relative)
@@ -1323,6 +1361,38 @@ mod native {
             );
             assert_eq!(stamp(&fixture.root.join(name)), first);
             assert_eq!(stamp(&outside), 1_000_000_000);
+        }
+
+        #[test]
+        fn times_learned_on_open_are_accepted_but_later_changes_and_other_files_are_not() {
+            let fixture = Fixture::new(false);
+            let path = fixture.change();
+            let relative = "src/change.rs";
+            let looked_up = rustix::fs::statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+            // What a network client's cached lookup amounts to: the same file
+            // with the times it had before.
+            set_mtime(&path, 7);
+            let file = File::open(&path).unwrap();
+            let opened = opened_source(&looked_up, &file, relative).unwrap();
+            assert_eq!(mtime_ns(&opened), 7);
+            ensure_unchanged(&opened, &rustix::fs::fstat(&file).unwrap(), relative).unwrap();
+
+            // A write after opening is refused, with the fields and the file.
+            fs::write(&path, b"const VALUE: u8 = 1234;\n").unwrap();
+            let error = ensure_unchanged(&opened, &rustix::fs::fstat(&file).unwrap(), relative)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                "source changed while hashing (size, mtime, ctime): \"src/change.rs\""
+            );
+
+            // So is another file that has taken over the name.
+            fs::rename(fixture.stable(), &path).unwrap();
+            let error = opened_source(&looked_up, File::open(&path).unwrap(), relative)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, "source replaced while hashing: \"src/change.rs\"");
         }
 
         #[test]

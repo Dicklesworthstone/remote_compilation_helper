@@ -33,7 +33,9 @@ use rch_common::process_identity::{OwnerPresence, owner_presence};
 use rch_common::ssh::{OwnedProcessGroup, ssh_can_disable_background};
 use rch_common::timing::{MAX_CONTROL_TIMEOUT, TIMING_SCALE_ENV, TimingScale, ceil_seconds};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::future::Future;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -849,10 +851,24 @@ impl RecoveryCandidate {
     }
 }
 
-/// Only old pre-admission ghosts, dead source owners, pending daemon handoffs,
-/// or acknowledged cancellations lacking worker settlement enter the queue.
-/// Unreadable or noncanonical journals are not execution authority; the
-/// separate restart scan retains its fail-closed treatment of bad evidence.
+/// Finished journals that the next scan need not read again, by name and inode.
+///
+/// An acknowledged terminal journal without an unsettled cancellation is no
+/// candidate, whatever the time, the daemon's history or its owner process say.
+/// Only a new version of the file can change that, and rch publishes a version
+/// by renaming a complete file over the name, so it has another inode (see
+/// `JobLeaseDirectory`). Every other journal is read by every scan.
+///
+/// Without this a scan rereads the whole history: with 89,000 journals it took
+/// longer than the interval between two scans, and the daemon never stopped.
+#[derive(Default)]
+struct SettledJournals {
+    /// Device and inode of the directory that was scanned.
+    directory: Option<(u64, u64)>,
+    inodes: HashMap<OsString, u64>,
+}
+
+#[cfg(test)]
 fn recoverable_candidates(
     lease_dir: &Path,
     socket: &Path,
@@ -860,20 +876,62 @@ fn recoverable_candidates(
     presence: impl Fn(&DurableJobLease) -> OwnerPresence,
     history: Option<&BuildHistory>,
 ) -> Vec<RecoveryCandidate> {
+    scan_recoverable_candidates(
+        &mut SettledJournals::default(),
+        lease_dir,
+        socket,
+        now_unix_ms,
+        presence,
+        history,
+    )
+}
+
+/// Only old pre-admission ghosts, dead source owners, pending daemon handoffs,
+/// or acknowledged cancellations lacking worker settlement enter the queue.
+/// Unreadable or noncanonical journals are not execution authority; the
+/// separate restart scan retains its fail-closed treatment of bad evidence.
+fn scan_recoverable_candidates(
+    settled: &mut SettledJournals,
+    lease_dir: &Path,
+    socket: &Path,
+    now_unix_ms: u64,
+    presence: impl Fn(&DurableJobLease) -> OwnerPresence,
+    history: Option<&BuildHistory>,
+) -> Vec<RecoveryCandidate> {
+    let directory = std::fs::metadata(lease_dir)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()));
     let Ok(entries) = std::fs::read_dir(lease_dir) else {
         return Vec::new();
     };
+    // Names that this scan does not see are forgotten together with `known`.
+    let mut known = std::mem::take(&mut settled.inodes);
+    if directory.is_none() || settled.directory != directory {
+        known.clear();
+    }
+    settled.directory = directory;
     let mut candidates: Vec<RecoveryCandidate> = entries
         .filter_map(Result::ok)
         // Never open a named pipe, socket, directory or symlink as a journal.
         // The client rechecks the exact canonical identity before spawning.
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
+        .filter_map(|entry| {
+            let (name, inode) = (entry.file_name(), entry.ino());
+            let path = Path::new(&name);
+            if path.extension().is_none_or(|extension| extension != "json") {
+                return None;
+            }
+            if known.remove(&name) == Some(inode) && inode != 0 {
+                settled.inodes.insert(name, inode);
+                return None;
+            }
+            let lease = read_lease(lease_dir, path.file_stem()?.to_str()?).ok()?;
+            if lease.terminal_acknowledged && !terminal_cancellation_unsettled(&lease) {
+                settled.inodes.insert(name, inode);
+                return None;
+            }
+            Some(lease)
         })
-        .filter_map(|path| read_lease(lease_dir, path.file_stem()?.to_str()?).ok())
         // The state directory is shared by every daemon for this user. Only
         // this daemon may interpret its history (including absence) as
         // evidence about a journal. Invalid ownership is not permission.
@@ -1244,6 +1302,8 @@ pub(crate) fn start(
         };
         let mut queue = RecoveryQueue::default();
         let mut scan = RecoveryScan::default();
+        // Only one scan runs at a time, so the lock is never contended.
+        let settled = Arc::new(StdMutex::new(SettledJournals::default()));
         let mut ticker = recovery_scan_interval();
         loop {
             match next_recovery_event(&mut queue, &mut scan, &mut ticker).await {
@@ -1286,13 +1346,17 @@ pub(crate) fn start(
                     let history = history.clone();
                     let rch = rch.clone();
                     let scan_socket = socket.clone();
+                    let settled = settled.clone();
                     scan.start(move || {
                         // Executable lookup can block on the same filesystem
                         // as the journals. Keep it under the retained scan too.
                         if !rch.exists() {
                             return Vec::new();
                         }
-                        recoverable_candidates(
+                        scan_recoverable_candidates(
+                            &mut settled
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()),
                             &default_job_lease_directory(),
                             &scan_socket,
                             now,
@@ -6497,6 +6561,66 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_finished_journal_is_read_again_only_when_a_new_version_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = 100 * 60 * 60 * 1000;
+        let stale = now - 60 * 60 * 1000;
+        let unsettled = terminal_cancellation_lease(stale, 11);
+        let unfinished = handoff_lease(stale, 22, 102);
+        let before = handoff_lease(stale, 11, 102);
+        let finished = completed_lease(&before, 102, 102);
+        for lease in [&unsettled, &unfinished, &finished] {
+            persist_recovery_fixture(dir.path(), lease);
+        }
+        let mut settled = SettledJournals::default();
+        let mut scan = |live: u32| {
+            let mut ids: Vec<String> = scan_recoverable_candidates(
+                &mut settled,
+                dir.path(),
+                Path::new("/tmp/test.sock"),
+                now,
+                |lease| {
+                    if lease.wrapper_pid == live {
+                        OwnerPresence::Live
+                    } else {
+                        OwnerPresence::Absent
+                    }
+                },
+                None,
+            )
+            .into_iter()
+            .map(|candidate| candidate.wrapper_id)
+            .collect();
+            ids.sort();
+            ids
+        };
+        let sorted = |leases: &[&DurableJobLease]| {
+            let mut ids: Vec<String> = leases
+                .iter()
+                .map(|lease| lease.identity.local_wrapper_id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(scan(22), sorted(&[&unsettled]));
+
+        // Written in place, as rch never does: the inode stays, so a scan that
+        // sees this version has read the finished journal again. The owner of
+        // the unfinished job is gone by now, and its unchanged journal counts.
+        persist_recovery_fixture(dir.path(), &before);
+        assert_eq!(scan(0), sorted(&[&unsettled, &unfinished]));
+
+        // Published as rch does it, under a new inode.
+        let journal = dir
+            .path()
+            .join(format!("{}.json", before.identity.local_wrapper_id));
+        let temporary = dir.path().join("new-version");
+        std::fs::write(&temporary, serde_json::to_vec(&before).unwrap()).unwrap();
+        std::fs::rename(&temporary, &journal).unwrap();
+        assert_eq!(scan(0), sorted(&[&unsettled, &unfinished, &before]));
     }
 
     #[test]
