@@ -14,7 +14,10 @@ mod retrieval_space;
 #[cfg(all(test, unix))]
 mod retrieval_space_tests;
 pub(crate) mod source_content_barrier;
+pub(crate) mod upload_evidence;
 mod windows_source_namespace;
+
+use upload_evidence::{Reading, Source, Transfer};
 
 /// Upload a finite program before acquiring its source-activity lock. An SSH
 /// channel stalled halfway through `sh -s` must not hold that lock before any
@@ -3442,6 +3445,7 @@ impl TransferAttemptsExhausted {
 /// A transfer's retry budget, and which transient failures may use it.
 struct TransferRetry {
     config: RetryConfig,
+    upload_root: Option<usize>,
     /// Set for an upload that holds a source-authority token. A timed-out
     /// remote mutator may still arrive or run, and the token must be retired
     /// through preparation cancellation first; otherwise the older upload could
@@ -3459,6 +3463,7 @@ impl From<&RetryConfig> for TransferRetry {
     fn from(config: &RetryConfig) -> Self {
         Self {
             config: config.clone(),
+            upload_root: None,
             only_before_login: false,
         }
     }
@@ -3709,12 +3714,15 @@ async fn execute_rsync_with_retry(
     build_command: impl Fn() -> Command,
 ) -> Result<std::process::Output> {
     retry_with_backoff(config, operation_name, || {
-        execute_rsync_attempt(build_command())
+        execute_rsync_attempt(build_command(), None)
     })
     .await
 }
 
-async fn execute_rsync_attempt(mut cmd: Command) -> Result<std::process::Output> {
+async fn execute_rsync_attempt(
+    mut cmd: Command,
+    upload: Option<Transfer>,
+) -> Result<std::process::Output> {
     cmd.kill_on_drop(true);
     let child = cmd
         .spawn()
@@ -3723,6 +3731,9 @@ async fn execute_rsync_attempt(mut cmd: Command) -> Result<std::process::Output>
         .wait_with_output()
         .await
         .map_err(|e| anyhow::anyhow!("rsync I/O error: {}", e))?;
+    if let Some(upload) = upload {
+        upload.finish(Reading::buffered(&output.stdout), output.status.success());
+    }
     // A process that RAN but exited non-zero on a transient transport error
     // must surface as Err so the retry layer can classify it. Non-transport
     // exits stay as Output for the caller's structured rsync failure handling.
@@ -3734,8 +3745,11 @@ async fn execute_rsync_attempt(mut cmd: Command) -> Result<std::process::Output>
     Ok(output)
 }
 
-async fn execute_source_rsync_attempt(cmd: Command) -> Result<std::process::Output> {
-    let output = execute_rsync_attempt(cmd).await?;
+async fn execute_source_rsync_attempt(
+    cmd: Command,
+    upload: Option<Transfer>,
+) -> Result<std::process::Output> {
+    let output = execute_rsync_attempt(cmd, upload).await?;
     if output.status.success() {
         return Ok(output);
     }
@@ -4099,6 +4113,8 @@ impl CargoDiagnosticFilter {
 /// Transfer pipeline for remote compilation.
 #[derive(Clone)]
 pub struct TransferPipeline {
+    /// Source-plan ordinal only while tracing this pipeline entry.
+    pub(crate) upload_root_index: Option<usize>,
     /// Correlates deadline enforcement with this execution, independently of exit 137.
     deadline_marker: String,
     /// One wall-clock budget covers qualified preparation and the workload.
@@ -4340,6 +4356,7 @@ impl TransferPipeline {
         };
 
         Self {
+            upload_root_index: None,
             deadline_marker: format!("{DEADLINE_PREFIX}{}", uuid::Uuid::new_v4()),
             prepared_execution_deadline: None,
             source_activity_owns_execution: false,
@@ -5779,6 +5796,7 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     fn source_retry(&self, config: RetryConfig) -> TransferRetry {
         TransferRetry {
             config,
+            upload_root: self.upload_root_index,
             only_before_login: self.source_authority_prefix.is_some(),
         }
     }
@@ -9261,10 +9279,17 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 self.source_retry(self.transfer_config.retry.clone()),
                 attempt_timeout,
                 "clean_overlay_base_sync",
-                |_attempt| async {
-                    self.upload_windows_archive(worker, &archive_path, &remote_path)
-                        .await?;
-                    Ok(())
+                |attempt| {
+                    let upload =
+                        Transfer::begin(self.upload_root_index, Source::GitArchive, attempt);
+                    let (archive, root) = (&archive_path, &remote_path);
+                    async move {
+                        self.upload_windows_archive(worker, archive, root).await?;
+                        if let Some(upload) = upload {
+                            upload.finish(Reading::Measured(payload_bytes), true);
+                        }
+                        Ok(())
+                    }
                 },
             )
             .await
@@ -9344,7 +9369,7 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                 self.source_retry(self.transfer_config.retry.clone()),
                 attempt_timeout,
                 "clean_overlay_base_sync",
-                |_attempt| {
+                |attempt| {
                     let destination = destination.clone();
                     let ssh_command = ssh_command.clone();
                     let extraction_script = extraction_script.clone();
@@ -9368,6 +9393,13 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                                 &output.stderr,
                             )?;
                             if status == GitArchiveCacheStatus::Hit {
+                                if let Some(upload) = Transfer::begin(
+                                    self.upload_root_index,
+                                    Source::GitArchive,
+                                    attempt,
+                                ) {
+                                    upload.finish(Reading::Measured(0), true);
+                                }
                                 self.run_remote_sh(
                                     worker,
                                     &extraction_script,
@@ -9405,11 +9437,16 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
                             .stderr(Stdio::piped())
                             .kill_on_drop(true);
                         upload_attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let upload =
+                            Transfer::begin(self.upload_root_index, Source::GitArchive, attempt);
                         let output = rsync
                             .output()
                             .await
                             .context("run resumable clean-overlay base rsync")?;
                         check_archive_upload_result(&output, worker, &remote_root)?;
+                        if let Some(upload) = upload {
+                            upload.finish(Reading::Measured(payload_bytes), true);
+                        }
                         if let Some((_, extract_and_publish)) = cache_scripts {
                             // Publication shares the existing extraction RPC.
                             // set -e prevents a successful cache response from
@@ -9739,8 +9776,14 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
             remote_path,
             worker.id
         );
-        self.windows_source_update(WindowsSourceReceiver::Worker(worker), remote_path)
-            .await
+        let upload = Transfer::begin(self.upload_root_index, Source::WindowsTar, 1);
+        let result = self
+            .windows_source_update(WindowsSourceReceiver::Worker(worker), remote_path)
+            .await?;
+        if let Some(upload) = upload {
+            upload.finish(Reading::Measured(result.bytes_transferred), true);
+        }
+        Ok(result)
     }
 
     async fn windows_source_update(
@@ -10002,13 +10045,15 @@ exit \"$__s\"; }}; }} 3>&2 4>&1",
         let retry = self.source_retry(self.transfer_config.retry.clone());
         let attempt_timeout = self.source_sync_attempt_timeout(&effective_excludes);
         let (output, _attempts) =
-            run_source_transfer_attempts(retry, attempt_timeout, "sync_to_remote", |_attempt| {
-                execute_source_rsync_attempt(self.build_sync_command(
+            run_source_transfer_attempts(retry, attempt_timeout, "sync_to_remote", |attempt| {
+                let command = self.build_sync_command(
                     worker,
                     &destination,
                     &escaped_remote_path,
                     &effective_excludes,
-                ))
+                );
+                let upload = Transfer::begin(self.upload_root_index, Source::Rsync, attempt);
+                execute_source_rsync_attempt(command, upload)
             })
             .await
             .map_err(anyhow::Error::new)?;
@@ -12525,15 +12570,17 @@ async fn pump_stream_segments<R>(
     stream: R,
     tx: tokio::sync::mpsc::Sender<(String, StreamOrigin)>,
     origin: StreamOrigin,
-) where
+) -> bool
+where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut reader = BufReader::new(stream);
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 8192];
-    loop {
+    let clean_eof = loop {
         let read = match reader.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break true,
+            Err(_) => break false,
             Ok(read) => read,
         };
         for &byte in &chunk[..read] {
@@ -12542,19 +12589,21 @@ async fn pump_stream_segments<R>(
                     let segment = String::from_utf8_lossy(&pending).into_owned();
                     pending.clear();
                     if tx.send((segment, origin)).await.is_err() {
-                        return;
+                        return false;
                     }
                 }
             } else {
                 pending.push(byte);
             }
         }
-    }
+    };
     if !pending.is_empty() {
         let _ = tx
             .send((String::from_utf8_lossy(&pending).into_owned(), origin))
             .await;
+        return false;
     }
+    clean_eof
 }
 
 async fn run_command_streaming<F>(
@@ -12562,6 +12611,7 @@ async fn run_command_streaming<F>(
     operation_name: &str,
     operation_timeout: std::time::Duration,
     silence: Option<&SyncSilencePolicy>,
+    upload: Option<Transfer>,
     mut on_line: F,
 ) -> Result<(String, u64)>
 where
@@ -12584,7 +12634,7 @@ where
     let tx_stderr = tx.clone();
     let tx_stdout = tx.clone();
 
-    tokio::spawn(pump_stream_segments(
+    let stdout_pump = tokio::spawn(pump_stream_segments(
         stdout,
         tx_stdout,
         StreamOrigin::Stdout,
@@ -12607,6 +12657,7 @@ where
 
     let effective_silence = silence.filter(|policy| !policy.limit.is_zero());
     let mut combined = String::new();
+    let mut sent = Reading::Missing;
     const MAX_RSYNC_OUTPUT: usize = 10 * 1024 * 1024;
     let stream_end = match tokio::time::timeout(operation_timeout, async {
         loop {
@@ -12624,6 +12675,11 @@ where
             let Some((text, origin)) = received else {
                 break;
             };
+            // Read the original stdout even after the bounded display buffer
+            // fills. A diagnostic on stderr cannot establish a byte count.
+            if upload.is_some() && origin == StreamOrigin::Stdout {
+                sent.line(&text);
+            }
             on_line(&text, origin);
             if combined.len() < MAX_RSYNC_OUTPUT {
                 combined.push_str(&text);
@@ -12670,6 +12726,13 @@ where
             .into());
         }
     };
+    let elapsed = start.elapsed().as_millis() as u64;
+    if let Some(upload) = upload {
+        if !matches!(stdout_pump.await, Ok(true)) {
+            sent = Reading::Truncated;
+        }
+        upload.finish(sent, status.success());
+    }
     if !status.success() {
         if status.code() == Some(30)
             && let Some(policy) = effective_silence
@@ -12695,7 +12758,7 @@ where
         .into());
     }
 
-    Ok((combined, start.elapsed().as_millis() as u64))
+    Ok((combined, elapsed))
 }
 
 /// Scan rsync output for indicators that a transfer was incomplete despite a
@@ -12847,8 +12910,16 @@ where
         });
 
         let cmd = build_command();
-        match run_command_streaming(cmd, operation_name, attempt_timeout, silence, &mut on_line)
-            .await
+        let upload = Transfer::begin(retry.upload_root, Source::Rsync, attempt + 1);
+        match run_command_streaming(
+            cmd,
+            operation_name,
+            attempt_timeout,
+            silence,
+            upload,
+            &mut on_line,
+        )
+        .await
         {
             Ok(result) => {
                 if source_attempt_timeout.is_some() {
@@ -20568,7 +20639,7 @@ Number of files transferred: 42
                 "-e",
                 r#"sh -c 'if [ "$1" = -l ]; then shift 2; fi; shift; exec "$@"' rch-local-peer"#,
             ]);
-            let output = execute_rsync_attempt(command).await.unwrap();
+            let output = execute_rsync_attempt(command, None).await.unwrap();
             assert!(
                 output.status.success(),
                 "{builder}: {}",
@@ -20762,6 +20833,7 @@ Number of files transferred: 42
                     max_attempts: 3,
                     ..RetryConfig::default()
                 },
+                upload_root: None,
                 only_before_login: true,
             },
             std::time::Duration::from_millis(10),
@@ -30482,7 +30554,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 "-e",
                 r#"sh -c 'if [ "$1" = -l ]; then shift 2; fi; shift; exec "$@"' rch-local-peer"#,
             ]);
-            let output = execute_rsync_attempt(cmd).await.unwrap();
+            let output = execute_rsync_attempt(cmd, None).await.unwrap();
             assert!(
                 output.status.success(),
                 "{}",
@@ -30712,7 +30784,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 planning.arg("--dry-run");
                 let planned = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    execute_rsync_attempt(planning),
+                    execute_rsync_attempt(planning, None),
                 )
                 .await
                 .expect("bounded artifact preflight")
@@ -30738,7 +30810,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
 
                 let copied = tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    execute_rsync_attempt(command()),
+                    execute_rsync_attempt(command(), None),
                 )
                 .await
                 .expect("bounded artifact download")
@@ -30850,7 +30922,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         planning.arg("--dry-run");
         let planned = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            execute_rsync_attempt(planning),
+            execute_rsync_attempt(planning, None),
         )
         .await
         .expect("bounded real rsync planning")
@@ -30897,7 +30969,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
         noop.arg("--dry-run");
         let noop = tokio::time::timeout(
             std::time::Duration::from_secs(15),
-            execute_rsync_attempt(noop),
+            execute_rsync_attempt(noop, None),
         )
         .await
         .unwrap()
@@ -31355,6 +31427,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             "test_streaming_rsync",
             std::time::Duration::from_millis(25),
             None,
+            None,
             |_, _| {},
         )
         .await
@@ -31429,6 +31502,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 "artifact_collection",
                 Duration::from_secs(30),
                 policy.as_ref(),
+                None,
                 |_, _| {},
             )
             .await
@@ -31462,6 +31536,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             "stalled_source_sync",
             std::time::Duration::from_secs(30),
             Some(&policy),
+            None,
             |_, _| {},
         )
         .await
@@ -31501,6 +31576,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             "progressing_source_sync",
             std::time::Duration::from_secs(30),
             Some(&policy),
+            None,
             |_, _| {},
         )
         .await
@@ -31526,6 +31602,7 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
             cmd,
             "cr_segment_split",
             std::time::Duration::from_secs(10),
+            None,
             None,
             move |line, _origin| seen_in.lock().unwrap().push(line.to_string()),
         )

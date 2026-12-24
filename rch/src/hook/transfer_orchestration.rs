@@ -2926,6 +2926,7 @@ async fn execute_remote_compilation_inner(
 
     let mut primary_pipeline: Option<TransferPipeline> = None;
     let mut aggregate_sync_result: Option<SyncResult> = None;
+    let trace_uploads = crate::transfer::upload_evidence::plan(sync_plan.len());
     let mut prepared_source_roots: Vec<PreparedSourceContentRoot> = Vec::new();
 
     // Step 1: Sync project to remote
@@ -3042,6 +3043,7 @@ async fn execute_remote_compilation_inner(
         .with_worker_platform(WorkerPlatform::from_worker(&worker_config))
         .with_build_id(build_id)
         .with_pooled_target_prune_idle_hours(pooled_target_prune_idle_hours);
+        root_pipeline.upload_root_index = trace_uploads.then_some(root_index);
         if let Some(identity) = source_identity {
             root_pipeline = root_pipeline.with_source_authority(identity.to_owned())?;
         }
@@ -3581,6 +3583,7 @@ async fn execute_remote_compilation_inner(
         .iter()
         .filter(|(_, o)| !matches!(o, SyncRootOutcome::Synced))
         .count();
+    crate::transfer::upload_evidence::synced(root_outcomes.len() - failed_count);
     if failed_count > 0 {
         warn!(
             "Partial sync: {}/{} closure roots had issues",

@@ -867,6 +867,28 @@ fn remote_release_transfer(
     result.as_ref().ok().map(|result| result.transfer)
 }
 
+/// Join upload diagnostics to the typed pipeline result, never to an exit
+/// number. Even a confirmed refusal here grants no permission to replay.
+fn upload_outcome(
+    result: &anyhow::Result<remote_result::RemoteExecutionResult>,
+    refusal: Option<ResourceRefusal>,
+) -> &'static str {
+    match (result, refusal) {
+        (Ok(run), _) if run.source_sync.is_some() => "sync_only",
+        (Ok(run), _) if run.collection_failure.is_some() => "collection_error",
+        (Ok(_), _) => "completed",
+        (Err(_), Some(ResourceRefusal::Cpu)) => "cpu_admission_refused",
+        (Err(error), Some(ResourceRefusal::Disk)) => {
+            match error.downcast_ref::<crate::transfer::RemoteBuildDiskBudgetExceeded>() {
+                Some(disk) if disk.is_prelaunch_admission_refusal() => "disk_admission_refused",
+                Some(disk) if disk.reason == "cold_required" => "cold_required",
+                _ => "other_disk_refusal",
+            }
+        }
+        (Err(_), None) => "unknown",
+    }
+}
+
 /// Keep failure evidence tied to the selected worker and the transfer's
 /// direction. An unresolved source/execution owner still takes precedence:
 /// its reservation cannot be completed merely because disk exhaustion was
@@ -7197,7 +7219,7 @@ pub async fn run_exec(
         // Execute remote compilation pipeline (topology_policy was built earlier
         // from the loaded config so diagnostics reference configured roots).
         let remote_start = Instant::now();
-        let result = execute_remote_compilation(
+        let pipeline = execute_remote_compilation(
             &worker,
             &remote_command,
             config.transfer.clone(),
@@ -7224,6 +7246,13 @@ pub async fn run_exec(
             config.remediation.pooled_target.reaper_pooled_idle_hours,
             config.remediation.pooled_target.store_base.as_deref(),
             config.remediation.pooled_target.pooling_enabled,
+        );
+        let (result, uploads) = crate::transfer::upload_evidence::observe(
+            &wrapper_id,
+            tried_workers.len(),
+            worker.id.as_str(),
+            remote_build_id,
+            pipeline,
         )
         .await;
         let remote_elapsed = remote_start.elapsed();
@@ -7258,6 +7287,9 @@ pub async fn run_exec(
                 .map(|cause| (cause, ExecRefusal::resource(cause, error)))
         });
         let resource_refusal = resource.map(|(cause, _)| cause);
+        if let Some(trace) = uploads {
+            trace.finish(upload_outcome(&result, resource_refusal));
+        }
         // A daemon can commit a release even if the reply is lost. Persist
         // no-start evidence first, but still free the worker if the local
         // journal write fails. Surface that failure before considering retry.
