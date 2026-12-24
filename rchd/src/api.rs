@@ -12383,7 +12383,13 @@ mod tests {
             None,
             "a restart does not bring forgotten evidence back"
         );
-        assert_eq!(reloaded.learned_footprint_gib(project, command), Some(50.0));
+        // Without a measurement of its own the package set starts from the prior
+        // (bd-xpan4.9). The other commands' family evidence is still there.
+        assert_eq!(reloaded.learned_footprint_gib(project, command), Some(10.0));
+        assert_eq!(
+            reloaded.learned_footprint_gib(project, "cargo test --test cli"),
+            Some(50.0)
+        );
         assert_eq!(
             reloaded.learned_footprint_gib(project, "cargo check"),
             Some(11.0)

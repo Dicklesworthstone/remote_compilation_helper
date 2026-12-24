@@ -1726,11 +1726,16 @@ impl BuildHistory {
             .filter(|_| !exact_stopped && book.has_complete_observation(&exact_key, now))
             .or_else(|| {
                 // Narrow Cargo requests use their own package set (bd-e4yxe)
-                // unless it is unmeasured or either high-water is a stop.
-                let package_family = package_key
-                    .filter(|_| !stopped)
-                    .and_then(|key| book.estimate_gib(&key, now));
-                let mut family = package_family.or_else(|| book.estimate_gib(&family_key, now));
+                // unless either high-water is a stop. The project's heaviest
+                // test says little about a set nobody has measured: it asked
+                // 49 GiB for the first test of a small crate (bd-xpan4.9).
+                let project_family = book.estimate_gib(&family_key, now);
+                let mut family = match package_key.filter(|_| !stopped) {
+                    Some(key) => book
+                        .estimate_gib(&key, now)
+                        .or_else(|| project_family.map(|largest| largest.min(cold))),
+                    None => project_family,
+                };
                 if rch_common::BuildDiskBudget::has_wide_scope(command) {
                     for key in std::iter::once(unscoped_family_footprint_key(project_id, command))
                         .chain(legacy_scoped_family_footprint_keys(project_id, command))
@@ -6408,7 +6413,7 @@ mod tests {
         let large_test = row("cargo_test_13", "cargo -j 3 test -p mtdt-omr-ontology");
         let unseen = row("cargo_test_05", "cargo -j 3 test -p mtdt-lens");
         let expired = row("cargo_test_09", "cargo -j 3 test -p mtdt-vcs");
-        let cargo = "cargo test -p mtdt-cli --test section18_cli_doors".to_owned();
+        let cargo = "cargo test --test section18_cli_doors".to_owned();
         let family = family_footprint_key(project, &binary);
         for command in [&binary, &fmt, &small_test, &large_test, &unseen, &expired] {
             assert!(unclassified_footprint_command(command), "{command}");
@@ -7003,8 +7008,22 @@ mod tests {
             now - 600,
             false,
         );
-        // No rch-common evidence yet: the project-wide narrow family funds it.
-        assert_eq!(learned(&book, small), Some(30.45));
+        // No rch-common evidence yet: the project's heaviest test does not lift
+        // it above the prior (bd-xpan4.9), however many tests were measured. A
+        // light project lowers it, and its own runs count.
+        assert_eq!(learned(&book, small), Some(cold));
+        let family = family_footprint_key(project, heavy);
+        let mut measured = book.clone();
+        let mut light = FootprintBook::default();
+        for age in (1..=8).rev() {
+            measured.record(&family, 39.08, now - age, false);
+            light.record(&family, 2.0, now - age, false);
+        }
+        assert_eq!(learned(&measured, small), Some(cold));
+        assert_eq!(learned(&measured, "cargo test --test cli"), Some(39.08));
+        assert_eq!(learned(&light, small), Some(2.0));
+        measured.record(&footprint_key(project, small), 14.0, now - 1, false);
+        assert_eq!(learned(&measured, small), Some(14.0));
 
         // A sibling test of the same package set funds it from then on,
         // never below the cold prior.
@@ -7178,7 +7197,7 @@ mod tests {
         let learned = |book: &FootprintBook, command: &str| {
             BuildHistory::learned_footprint_from_book(book, project, command, now)
         };
-        assert_eq!(learned(&old, new_filter), Some(39.39), "before the load");
+        assert_eq!(learned(&old, new_filter), Some(10.0), "before the load");
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("history.footprints.json");
@@ -7207,8 +7226,13 @@ mod tests {
         );
         assert_eq!(
             learned(&loaded, "cargo test -p rch-hook"),
+            Some(10.0),
+            "a package set with no measurement starts from the prior (bd-xpan4.9)"
+        );
+        assert_eq!(
+            learned(&loaded, "cargo test --test cli"),
             Some(39.39),
-            "a package set with no measurement keeps the project-wide family"
+            "a narrow command without a package set keeps the project-wide family"
         );
         assert_eq!(learned(&loaded, wide), learned(&old, wide));
     }
@@ -7613,7 +7637,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            history.learned_footprint_gib("warm-failure", "cargo check -p second"),
+            history.learned_footprint_gib("warm-failure", "cargo check --lib"),
             Some(9.0)
         );
         assert_eq!(

@@ -123,8 +123,10 @@ Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`
 or `--package` also has a family for exactly that package set, in any order.
 When the command needs family evidence, its package family takes precedence
-over the project's narrow family. The project family applies if the package
-has no fresh sample or its largest sample hit the growth limit.
+over the project's narrow family. The project family applies if the package's
+largest sample hit the growth limit. A package set without a fresh sample gets
+the default, or less if the project's eight measurements are all below it. The
+project's heaviest test does not raise it.
 `rch footprints show --command` lists the package family as a version 6 family
 row whose command column shows its `-p` arguments. At startup the daemon builds
 any missing package family from the measurements it already holds for that
