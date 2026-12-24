@@ -609,8 +609,9 @@ optional incremental evidence separately from confirmed completion. Runtime
 checks currently use a 250 ms control interval,
 approximately two-second output scans, a one-second free-space probe deadline,
 and a 30-second output-scan deadline. Scans run separately from free-space
-sampling. An independent guardian stops the owned process group if supervision
-or its heartbeat is lost.
+sampling. A scan that is not done after one second gets seven more threads,
+because on a network share every lookup waits for the server. An independent
+guardian stops the owned process group if supervision or its heartbeat is lost.
 
 A saturated disk answers late without being short of space, and a started build
 cannot be replayed, so both running deadlines stretch while the last evidence
@@ -623,7 +624,10 @@ growth proven by the last complete walk, plus everything free space lost since
 the sample taken before that walk began, stays within the budget. Other builds'
 writes before that walk then no longer cut it short. Each new free-space sample decides
 again; without that evidence, the one-second and 30-second deadlines apply.
-Deadlines before launch never stretch, because those refusals can relocate.
+Before launch only the first output scan may run on, up to five minutes: every
+30,000 entries it has looked up allow it another 30 seconds. A disk that hardly
+answers does not get that far, so the build is refused there and can go to
+another worker.
 
 A complete usage receipt certifies that execution ended, remaining writers
 stopped, and the final output scan passed. It also binds the original exit
