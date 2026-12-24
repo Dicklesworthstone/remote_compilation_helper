@@ -306,6 +306,16 @@ in `pressure_policy_rule`. An existing critical disk or memory reason takes
 precedence. New reservations wait for recovery or another eligible worker.
 Running builds keep their slots.
 
+The stall average covers every drive of the host. Workers also report how busy
+the physical drives below their build folders are, and how busy the others are
+(`disk.drive_utilization_v1`). `rchd` ignores the stall when the build drives
+are less than 50% busy while another drive is saturated. The two utilization
+rules judge the build drives only, so `pressure_disk_io_util_pct` can be lower
+than the figure of an LVM volume, which also counts requests that wait above
+the drive. A failing drive that no build uses does not cost the worker.
+Without those figures (older workers, ZFS, Btrfs, or a staging folder
+configured elsewhere) the busiest device and every stall count.
+
 The daemon ignores stale or absent stall measurements. Older workers omit
 the optional `disk.io_psi_full_avg60_v1` field. Disk capacity, device utilization
 and memory pressure rules still apply. The namespace diagnostic samples I/O

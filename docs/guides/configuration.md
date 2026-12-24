@@ -348,7 +348,7 @@ For the lifetime of the surrounding project directory, see
 - `half_open_max_probes` (u32, default `1`) — Concurrent probes allowed.
 - `command_failure_threshold` (u32, default `2`) — Consecutive remote command failures to open, tracked separately from connection failures.
 - `open_cooldown_max_secs` (u64, default `480`) — Maximum exponential circuit cooldown after repeated reopens, never less than `open_cooldown_secs`.
-- `recovery_probe_interval_secs` (u64, default `300`) — Minimum interval between single bounded SSH attempts while offline. A larger `open_cooldown_secs` also applies. Other background polling waits for recovery; the first successful recovery probe restores transport availability.
+- `recovery_probe_interval_secs` (u64, default `300`) — Minimum interval between single bounded SSH attempts while offline. A larger `open_cooldown_secs` also applies. One attempt per outage may come earlier: when a worker that went offline at about the same time connects again. Other background polling waits for recovery; the first successful recovery probe restores transport availability.
 
 These settings support `rch config set`, `get`, `reset`, `show --sources`, and `diff`.
 The failure threshold and recovery probe interval must be positive. Restart
