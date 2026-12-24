@@ -349,6 +349,359 @@ impl Trace {
     }
 }
 
+#[cfg(all(test, unix, debug_assertions))]
+#[path = "../../../tests/true_e2e/upload_accounting.rs"]
+mod upload_accounting;
+
+/// bd-xehux.7: independent local rsync endpoints and real worker processes.
+/// The test drives the barriers itself. It does not exercise SSH or decide
+/// whether the daemon may relocate a production request.
+#[cfg(all(test, unix, debug_assertions))]
+mod private_delivery {
+    use super::*;
+    use crate::transfer::{TransferPipeline, execute_source_rsync_attempt};
+    use anyhow::{Context, Result, ensure};
+    use rch_common::testing::injection::RCH_DISK_SUPERVISOR_INJECT_REGISTRY as REGISTRY;
+    use rch_common::{BuildDiskBudget, WorkerCapabilities};
+    use serde_json::{Value, json};
+    use std::fs;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn worker(root: &Path) -> Command {
+        let mut command = Command::new(rch_common::testing::worker_binary());
+        command
+            .current_dir(root)
+            .env("HOME", root)
+            .env("PATH", "/usr/bin:/bin")
+            .env("RCH_WKR_CANONICAL_ROOT", root)
+            .env("RCH_WKR_ALIAS_ROOT", root)
+            .env(REGISTRY, root.join("registry"))
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn probe(root: &Path) -> Result<WorkerCapabilities> {
+        let output = worker(root).arg("capabilities").output()?;
+        ensure!(output.status.success(), "{output:?}");
+        let caps: WorkerCapabilities = serde_json::from_slice(&output.stdout)?;
+        ensure!(caps.build_cpu_reservation_v1.is_some(), "{caps:?}");
+        Ok(caps)
+    }
+
+    fn supervisor(
+        root: &Path,
+        budget: BuildDiskBudget,
+        marker: &str,
+        receipt: &Path,
+        body: &str,
+    ) -> Command {
+        let target = root.join("target");
+        let plan = json!({
+            "probe":[target], "output":[target], "receipt":receipt,
+            "receipt_initialized":false, "timeout_seconds":0, "warm_policy":null,
+            "require_incremental_tracking":false,
+        });
+        let mut command = worker(root);
+        command
+            .current_dir(&target)
+            .process_group(0)
+            .arg("disk-supervise")
+            .arg(budget.max_growth_bytes.to_string())
+            .arg(budget.min_free_bytes.to_string())
+            .arg(marker)
+            .arg(&target)
+            .arg(plan.to_string())
+            .args(["tracked", "/bin/sh", "-c", body]);
+        command
+    }
+
+    // Both dispatchers selected an idle endpoint. Start a competing build
+    // only after sync, and hold it until the second supervisor has decided.
+    fn decide(root: &Path, budget: BuildDiskBudget, build: u64, race: bool) -> Result<bool> {
+        let target = root.join("target");
+        let stop = root.join(format!("stop-{build}"));
+        let mut competitor = if race {
+            let body = format!(
+                "echo ready >../ready-{build}; i=0; while [ ! -f ../stop-{build} ]; do \
+                 i=$((i+1)); [ $i -lt 600 ] || exit 1; sleep 0.05; done"
+            );
+            let mut command = supervisor(
+                root,
+                budget,
+                "OTHER_DISK_BUDGET:",
+                &root.join(format!("other-{build}")),
+                &body,
+            );
+            let mut child = command.spawn()?;
+            let until = Instant::now() + Duration::from_secs(10);
+            while !root.join(format!("ready-{build}")).exists() {
+                ensure!(child.try_wait()?.is_none() && Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let caps = probe(root)?;
+            let [held] = caps.build_disk_reservations_v1.as_slice() else {
+                anyhow::bail!("missing independent reservation");
+            };
+            ensure!(held.reserved_bytes + held.written_bytes == budget.max_growth_bytes);
+            ensure!(held.floor_bytes == budget.min_free_bytes);
+            ensure!(
+                held.free_bytes < held.reserved_bytes + held.floor_bytes + budget.max_growth_bytes
+            );
+            Some(child)
+        } else {
+            None
+        };
+        let pipeline = TransferPipeline::new(
+            target,
+            "private".into(),
+            "abcdef".into(),
+            Default::default(),
+        )
+        .with_build_id(Some(build))
+        .with_disk_budget(Some(budget));
+        let receipt = root.join(format!("receipt-{build}"));
+        let output = supervisor(
+            root,
+            budget,
+            &format!("{}_DISK_BUDGET:", pipeline.deadline_marker),
+            &receipt,
+            "echo start >>../starts; cat ../root-0/input ../root-1/input >../published",
+        )
+        .output()?;
+        if let Some(other) = competitor.as_mut() {
+            fs::write(stop, b"go")?;
+            ensure!(other.wait()?.success());
+        }
+        let text = fs::read_to_string(receipt)?;
+        if race {
+            ensure!(output.status.code() == Some(120), "{output:?}");
+            let failure = text
+                .split_inclusive('\n')
+                .find_map(|line| pipeline.parse_disk_budget_marker(line))
+                .context("missing typed failure")?;
+            ensure!(failure.is_prelaunch_admission_refusal());
+            ensure!(!root.join("starts").try_exists()? && !root.join("published").try_exists()?);
+            ensure!(probe(root)?.build_disk_reservations_v1.is_empty());
+            Ok(false)
+        } else {
+            ensure!(output.status.success(), "{output:?}");
+            ensure!(fs::read(root.join("starts"))? == b"start\n");
+            Ok(true)
+        }
+    }
+
+    // Read the original endpoint report without calling the client parser.
+    fn counters(stdout: &[u8]) -> Result<[u64; 3]> {
+        let report = std::str::from_utf8(stdout)?;
+        let field = |name| -> Result<u64> {
+            let mut fields = report.lines().filter_map(|line| line.strip_prefix(name));
+            let value = fields.next().context("missing rsync field")?.trim();
+            ensure!(fields.next().is_none(), "duplicate rsync field");
+            Ok(value.trim_end_matches(" bytes").parse()?)
+        };
+        Ok([
+            field("Total transferred file size:")?,
+            field("Total bytes sent:")?,
+            field("Total bytes received:")?,
+        ])
+    }
+
+    fn rsync(source: &Path, destination: &Path, compressed: bool) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new("rsync");
+        cmd.env("LC_ALL", "C")
+            .args(["-a", "--ignore-existing", "--stats", "--no-human-readable"]);
+        if compressed {
+            cmd.arg("-z");
+        }
+        cmd.arg("--")
+            .arg(source)
+            .arg(destination)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    #[tokio::test]
+    async fn interrupted_second_root_keeps_only_the_first_sender_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = root.join("source");
+        fs::write(&source, vec![7; 512 * 1024])?;
+        let logs = tracing_subscriber::fmt()
+            .with_env_filter("rch::source_upload=debug")
+            .with_writer(std::io::sink)
+            .finish();
+        let _logs = tracing::subscriber::set_default(logs);
+        let operation = async {
+            ensure!(plan(2));
+            let first = execute_source_rsync_attempt(
+                rsync(&source, &root.join("first"), false),
+                Transfer::begin(Some(0), Source::Rsync, 1),
+            )
+            .await?;
+            let [_, known, _] = counters(&first.stdout)?;
+            let dest = root.join("partial");
+            let mut cmd = tokio::process::Command::new("rsync");
+            cmd.env("LC_ALL", "C")
+                .args(["--inplace", "--bwlimit=64", "--stats", "--"])
+                .arg(&source)
+                .arg(&dest)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            // Drop the transport future only after the receiver has written
+            // part of the second file. The child is kill_on_drop.
+            tokio::select! {
+                result = execute_source_rsync_attempt(cmd, Transfer::begin(Some(1), Source::Rsync, 1)) => {
+                    anyhow::bail!("second transfer finished before interruption: {result:?}");
+                }
+                () = async {
+                    while !fs::metadata(&dest).is_ok_and(|m| m.len() > 0) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => {}
+                () = tokio::time::sleep(Duration::from_secs(10)) => {
+                    anyhow::bail!("no partial transfer observed");
+                }
+            }
+            let written = fs::metadata(dest)?.len();
+            ensure!(written > 0 && written < fs::metadata(source)?.len());
+            synced(1);
+            Ok::<_, anyhow::Error>(known)
+        };
+        let (result, trace) = observe("partial", 1, "a", 9, operation).await;
+        let known = result?;
+        let trace = trace.context("no trace")?;
+        ensure!(known > 0 && !trace.complete());
+        let total = trace.total(Source::Rsync);
+        ensure!(total.status == "lower_bound" && total.bytes == Some(known));
+        trace.finish("unknown");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn private_upload_then_refusal_retains_protocol_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let a = root.join("a");
+        let b = root.join("b");
+        for endpoint in [&a, &b] {
+            for subdir in ["target", "root-0", "root-1"] {
+                fs::create_dir_all(endpoint.join(subdir))?;
+            }
+        }
+        // Refuse to run a supervisor unless this specific binary honors
+        // the private registry override. Release workers ignore it.
+        let invalid = root.join("not-a-directory");
+        fs::write(&invalid, b"private fixture")?;
+        let denied = worker(&a)
+            .env(REGISTRY, invalid)
+            .arg("capabilities")
+            .output()?;
+        let caps: WorkerCapabilities = serde_json::from_slice(&denied.stdout)?;
+        ensure!(
+            caps.probe_warnings
+                .iter()
+                .any(|w| w.contains("disk reservations unavailable"))
+        );
+        let free = probe(&a)?.build_disk_free_gb.context("missing capacity")?;
+        let unit = (free * BuildDiskBudget::GIB as f64) as u64 / 10;
+        let budget = BuildDiskBudget {
+            max_growth_bytes: 6 * unit,
+            min_free_bytes: unit,
+            uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
+            warm_policy: None,
+        };
+        let log = tempfile::NamedTempFile::new()?;
+        let writer = log.reopen()?;
+        let logs = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter("rch::source_upload=debug")
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        let _logs = tracing::subscriber::set_default(logs);
+        let wrapper = uuid::Uuid::new_v4().to_string();
+        let payloads = [wrapper.repeat(100), wrapper.repeat(300)];
+        let digest = blake3::hash(payloads.concat().as_bytes());
+        let mut sent = Vec::new();
+        for (index, (id, endpoint, race)) in [("a", &a, true), ("a", &a, true), ("b", &b, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let ordinal = index + 1;
+            let build = ordinal as u64 + 100;
+            let before = probe(endpoint)?;
+            ensure!(before.build_disk_reservations_v1.is_empty());
+            ensure!(
+                before.build_disk_free_gb.context("capacity")? * BuildDiskBudget::GIB as f64
+                    >= (budget.max_growth_bytes + budget.min_free_bytes) as f64
+            );
+            let started = Instant::now();
+            let operation = async {
+                ensure!(plan(2));
+                let mut total = 0u64;
+                for (i, payload) in payloads.iter().enumerate() {
+                    let src = root.join(format!("src-{i}")).join("input");
+                    fs::create_dir_all(src.parent().unwrap())?;
+                    fs::write(&src, payload)?;
+                    let dest = endpoint.join(format!("root-{i}"));
+                    let key = Transfer::begin(Some(i), Source::Rsync, 1);
+                    let output =
+                        execute_source_rsync_attempt(rsync(&src, &dest, i == 1), key).await?;
+                    let [file, up, down] = counters(&output.stdout)?;
+                    ensure!(file == if index == 1 { 0 } else { payload.len() as u64 });
+                    ensure!(up > 0 && down > 0);
+                    ensure!(fs::read(dest.join("input"))? == payload.as_bytes());
+                    total = total.checked_add(up).context("endpoint total overflow")?;
+                    eprintln!(
+                        "attempt={ordinal} root={i} compressed={} file={file} sent={up} received={down}",
+                        i == 1
+                    );
+                }
+                synced(2);
+                let launched = decide(endpoint, budget, build, race)?;
+                Ok::<_, anyhow::Error>((total, launched))
+            };
+            let (result, trace) = observe(&wrapper, ordinal, id, build, operation).await;
+            let (total, launched) = result?;
+            trace.context("no trace")?.finish(if launched {
+                "completed"
+            } else {
+                "disk_admission_refused"
+            });
+            let mut events: Vec<Value> = fs::read_to_string(log.path())?
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).map(|row| row["fields"].clone()))
+                .collect::<Result<_, _>>()?;
+            events.reverse();
+            events.push(events[0].clone());
+            let replay =
+                |rows: &[Value]| upload_accounting::reconcile(rows, &wrapper, ordinal, id, build);
+            let observed = replay(&events)?;
+            ensure!(observed.exact && observed.measured == Some(total));
+            let missing = events.remove(1);
+            ensure!(missing["event"] == "sample");
+            let partial = replay(&events)?;
+            ensure!(!partial.exact && partial.measured.is_some_and(|n| n < total));
+            eprintln!(
+                "attempt={ordinal} worker={id} started={launched} sent={total} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+            sent.push(total);
+        }
+        ensure!(blake3::hash(&fs::read(b.join("published"))?) == digest);
+        // Keep the final observation and number of attempts fixed. A
+        // repeated transfer can copy zero files and still cost bytes.
+        ensure!(sent[0] > sent[1] && sent[1] > 0);
+        ensure!(sent[0] + sent[2] != sent[1] + sent[2]);
+        ensure!(sent.iter().sum::<u64>() > sent[2]);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

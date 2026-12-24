@@ -26,6 +26,9 @@ use rch_common::patterns::classify_command;
 use rch_common::ssh::{KnownHostsPolicy, SshClient, SshOptions};
 use std::time::{Duration, Instant};
 
+#[path = "upload_accounting.rs"]
+mod upload_accounting;
+
 // =============================================================================
 // Timing Budget Constants
 // =============================================================================
@@ -595,7 +598,12 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             Ok(receipt)
         }
     };
-    for (exit, missing, format) in [
+    // Two control deliveries then one traced delivery under the same options.
+    // Record caller and transfer intervals independently. One such triplet
+    // alone says nothing about a fleet tail percentile.
+    for (trial, (exit, missing, format)) in [
+        (0, false, "--json"),
+        (0, false, "--json"),
         (0, false, "--json"),
         (17, false, "--json"),
         (120, false, "--json"),
@@ -606,7 +614,10 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
         (17, true, "--json"),
         (102, true, "--json"),
         (102, true, "--format=toon"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let directory = format!("report-{nonce}");
         let absent = format!("missing-{nonce}");
@@ -626,6 +637,16 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             "two words",
         ];
         let mut command = Command::new(env!("CARGO_BIN_EXE_rch"));
+        if trial < 3 {
+            let filter = if trial == 2 {
+                "warn,rch::source_upload=debug"
+            } else {
+                "warn"
+            };
+            command
+                .env("RUST_LOG", filter)
+                .env("RCH_LOG_FORMAT", "json");
+        }
         command
             .current_dir(project.path())
             .args([format, "exec", "--worker", &worker, "--require-remote"])
@@ -705,6 +726,31 @@ fn strict_remote_delivery() -> anyhow::Result<()> {
             .as_str()
             .context("missing build")?
             .parse::<u64>()?;
+        if trial < 3 {
+            let events: Vec<_> = stderr
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|row| row["target"] == "rch::source_upload")
+                .map(|row| row["fields"].clone())
+                .collect();
+            if trial == 2 {
+                let sent = upload_accounting::reconcile(&events, &wrapper, 1, &worker, build)?;
+                ensure!(
+                    sent.exact,
+                    "incomplete rsync evidence for {nonce}: {sent:?}"
+                );
+                ensure!(sent.measured == receipt["transfer"]["upload_bytes"].as_u64());
+            } else {
+                ensure!(events.is_empty(), "unexpected control diagnostics");
+            }
+            eprintln!(
+                "trial={trial} caller_us={} sync_ms={} upload_bytes={} download_bytes={}",
+                elapsed.as_micros(),
+                receipt["timing"]["sync_up"],
+                receipt["transfer"]["upload_bytes"],
+                result["bytes"]
+            );
+        }
         let total = receipt["duration_ms"]
             .as_u64()
             .context("missing duration")?;
