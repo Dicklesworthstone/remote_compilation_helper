@@ -974,16 +974,26 @@ const DEFAULT_MAX_QUEUE_DEPTH: usize = 100;
 /// plus the 25% margin of every budget, doubles what the next run may use.
 const STOPPED_GROWTH_FACTOR: f64 = 1.6;
 
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The first ID of a daemon that starts at `epoch_secs`. The second puts it
+/// above every ID of an earlier daemon here, whose remote processes may still
+/// run. The random 23 bits keep it apart from another dispatcher's daemon that
+/// starts in the same second: a worker knows a launch by this ID and refuses
+/// the second one as a repeat (bd-gyzcv).
+fn first_id(epoch_secs: u64) -> u64 {
+    (epoch_secs << 24) | u64::from(rand::random::<u32>() >> 9)
+}
+
 impl BuildHistory {
     /// Create a new build history with the given capacity.
     pub fn new(capacity: usize) -> Self {
-        // Use a timestamp-based epoch for build IDs to prevent collisions
-        // with orphaned remote processes if the daemon crashes and restarts.
-        let epoch_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let initial_id = (epoch_secs << 24) | 1;
+        let initial_id = first_id(epoch_secs());
 
         Self {
             records: RwLock::new(VecDeque::with_capacity(capacity)),
@@ -4053,11 +4063,7 @@ impl BuildHistory {
         }
         debug!("Loaded {} build records from {:?}", records.len(), path);
 
-        let epoch_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let epoch_id = (epoch_secs << 24) | 1;
+        let epoch_id = first_id(epoch_secs());
         let initial_id = std::cmp::max(max_id.saturating_add(1), epoch_id);
         let queue_epoch = QUEUE_ID_NAMESPACE | epoch_id;
         let next_queue_id = next_queue_id.map_or(queue_epoch, |id| id.max(queue_epoch));
@@ -12969,6 +12975,31 @@ mod tests {
             history.cancelled_wrappers.read().unwrap().len(),
             MAX_CANCELLED_WRAPPERS
         );
+    }
+
+    /// bd-gyzcv: a worker takes a build with a known ID for a repeat of the
+    /// first one, also when another dispatcher sent it.
+    #[test]
+    fn daemons_that_start_in_the_same_second_number_their_builds_differently() {
+        let second = 1_798_094_967;
+        let ids = [first_id(second), first_id(second)];
+        assert_ne!(ids[0], ids[1]);
+        for id in ids {
+            assert_eq!(id >> 24, second);
+            // A daemon that starts a second later stays above eight million builds.
+            assert!(id + (1 << 23) < first_id(second + 1));
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("history.jsonl");
+        let daemons = [
+            BuildHistory::new(10),
+            BuildHistory::new(10),
+            BuildHistory::load_from_file(&path, 10).unwrap(),
+            BuildHistory::load_from_file(&path, 10).unwrap(),
+        ];
+        let first: HashSet<u64> = daemons.iter().map(BuildHistory::next_id).collect();
+        assert_eq!(first.len(), daemons.len());
     }
 
     #[test]
