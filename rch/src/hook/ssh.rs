@@ -1898,6 +1898,23 @@ pub(super) async fn acquire_clean_overlay_source_pair(
     Ok(guard)
 }
 
+/// A longer wait for a source folder on a worker looks like a hang (bd-qt900).
+pub(super) const SOURCE_WAIT_NOTICE: Duration = Duration::from_secs(30);
+
+/// Finish `work`. Call `notice` once if that takes longer than `after`.
+pub(super) async fn notice_if_slow<T>(
+    work: impl std::future::Future<Output = T>,
+    after: Duration,
+    notice: impl FnOnce(),
+) -> T {
+    let mut work = std::pin::pin!(work);
+    if let Ok(done) = tokio::time::timeout(after, work.as_mut()).await {
+        return done;
+    }
+    notice();
+    work.await
+}
+
 /// rch-wkr's exact `claim` refusal for a pair whose previous owner never
 /// published `released` (rch-wkr/src/source_pair.rs).
 const SOURCE_PAIR_UNFINISHED_OWNER: &str = "RCH_SOURCE_PAIR_OWNERSHIP_UNCONFIRMED stage=validation: \
@@ -7502,6 +7519,26 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         .expect("a malformed record must refuse the claim");
         assert_eq!(attempts, 1);
         assert!(!crate::transfer::source_authority_busy(&error), "{error:#}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_wait_is_announced_once_and_still_finishes() {
+        for (takes, announced_after) in [(29, None), (31, Some(30_u64)), (4000, Some(30))] {
+            let start = tokio::time::Instant::now();
+            let mut notices = Vec::new();
+            let result = notice_if_slow(
+                async {
+                    tokio::time::sleep(Duration::from_secs(takes)).await;
+                    "acquired"
+                },
+                SOURCE_WAIT_NOTICE,
+                || notices.push(start.elapsed().as_secs()),
+            )
+            .await;
+            assert_eq!(result, "acquired");
+            assert_eq!(start.elapsed().as_secs(), takes);
+            assert_eq!(notices, Vec::from_iter(announced_after));
+        }
     }
 
     #[tokio::test(start_paused = true)]

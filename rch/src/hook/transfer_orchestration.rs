@@ -2674,12 +2674,25 @@ async fn execute_remote_compilation_inner(
     } else {
         None
     };
+    // Two builds take turns with one source folder, and this one keeps its
+    // slots meanwhile. Say so whatever the visibility is (bd-qt900).
+    let source_wait_notice = || {
+        reporter.summary_critical(&format!(
+            "[RCH] still waiting for this project's source folder on {}; another build is probably using it. rch keeps waiting, up to {} minutes in all",
+            worker_config.id,
+            command_timeout.as_secs() / 60
+        ));
+    };
     let mut source_pair_lock = if durable_sources {
         if let Some((root, token)) = planned_pair.as_ref() {
             reporter.verbose("[RCH] waiting for the owned source/target pair; same-pool jobs serialize through retrieval and source retirement");
             Some(
-                acquire_clean_overlay_source_pair(&worker_config, root, token, command_timeout)
-                    .await?,
+                super::ssh::notice_if_slow(
+                    acquire_clean_overlay_source_pair(&worker_config, root, token, command_timeout),
+                    super::ssh::SOURCE_WAIT_NOTICE,
+                    source_wait_notice,
+                )
+                .await?,
             )
         } else {
             None
@@ -2697,12 +2710,16 @@ async fn execute_remote_compilation_inner(
             mutable_source_authority_roots.len(),
             worker_config.id
         ));
-        let guard = source_namespace::acquire_source_authority_with_retry(
-            &worker_config,
-            &mutable_source_authority_roots,
-            source_pair_lock.as_mut(),
-            &recovery_identity,
-            command_timeout,
+        let guard = super::ssh::notice_if_slow(
+            source_namespace::acquire_source_authority_with_retry(
+                &worker_config,
+                &mutable_source_authority_roots,
+                source_pair_lock.as_mut(),
+                &recovery_identity,
+                command_timeout,
+            ),
+            super::ssh::SOURCE_WAIT_NOTICE,
+            source_wait_notice,
         )
         .await?;
         reporter.verbose(&format!(
