@@ -2479,8 +2479,9 @@ rch jobs cancel "$id"                       # stops the build
 ```
 
 - Without `--json`, `attach` shows the whole output from the start, follows it
-  to the end and exits with the build's exit code. It can be repeated, also by
-  several callers at once. When its own time runs out it reports `RCH-E303`
+  to the end and exits with the build's exit code, or with 143 if the build was
+  cancelled, like `rch exec` itself. It can be repeated, also by several
+  callers at once. When its own time runs out it reports `RCH-E303`
   and exits with 1, and the build goes on. A build can also end with 1, so a
   script that must tell them apart uses `--json`, which reports on the job as
   described below.
