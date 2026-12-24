@@ -30,6 +30,347 @@ but those particular links will 404.
 
 Repository: <https://github.com/Dicklesworthstone/remote_compilation_helper>
 
+## 2.1.50 — 2026-12-23
+
+A busy dispatcher can now be restarted into a new release at once: `rch daemon restart --handoff` leaves running builds
+to the new daemon and reports what became of each. Workers no longer reserve disk twice for what running builds have
+already written, first builds get smaller disk budgets, and rchd keeps its build ownership and learned disk sizes
+through a reboot. Builds that asked to wait keep asking a full queue, wait out a daemon restart and sit out a missed
+health probe, and the hook offloads the builds inside shell lists such as `cd x; cargo test 2>&1 | tail`.
+
+- **Disk that a running build has already written is no longer reserved twice** (`bd-xpan4.1`). A worker reserved the
+  whole budget of every live build until it ended, but its free space was already smaller by what the build had
+  written. Those bytes counted twice, and builds were refused beside disks that had room. Each disk supervisor now
+  publishes how much its build's output has grown, and admission subtracts that from the build's budget. A missing,
+  old, torn or foreign count means the full budget, as before. The capability report shows the written part as
+  `written_bytes` and no longer includes it in `reserved_bytes`, and rchd subtracts it from its own sum, never from
+  builds that have not started. In a test on a private 3 GiB disk, a second build that fits only without the double
+  charge ran when both sides were new and was refused in every mix with 2.1.48. In five snapshots of all live builds on
+  the fleet, what builds had written was at most 5.8% to 6.9% of what they reserved, so the gain is small; it falls on
+  workers that are full on paper, for example vmi1152480 would have gone from 0.2 to 8.3 GiB of room. Needs
+  `rch-wkr` 2.1.50 on the worker and rchd 2.1.50 ([`6c8bdeaf`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6c8bdeaf1d96b96facc1302e8d22b1144e437a0c)).
+- **First builds of a project get smaller disk budgets** (`bd-xpan4.3`). Until a project has eight measurements of a
+  command, its budget comes from fixed estimates. They were wrong in both directions, 24 GiB for tests that used at
+  most 10 and 4 GiB for builds that used 63, and on hetzner2 a two-file fixture got a 30 GiB budget, so that
+  `rch diagnose` found none of 12 workers admissible, 10 of them for disk. The estimates are
+  now, in GiB of growth for the whole workspace, other narrow runs and one package: `cargo test`, nextest and bench 16,
+  12 and 10 (were 32, 24 and 10); `cargo build` 12, 8 and 8 (were 16, 8 and 4); `cargo check` and clippy 10, 6 and 6
+  (were 8, 2 and 2). A plain `cargo test` of a new project needs 25 GiB free instead of 40. A command stopped at its
+  budget now gets twice the growth it was stopped at, if that is more than the estimate; before, it got the estimate
+  back. Replayed on the records of three dispatchers (the first eight runs of each project and command, 760 in all; no
+  Mac among them), the mean first budget falls from 14.1 to 12.4 GiB and the share of runs stopped at least once from
+  3.8% to 1.3%. Needs rchd 2.1.50
+  ([`eb67a41a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/eb67a41a58cf94a672f22eac26c51b48e33cc92b),
+  [`fbce2d7b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/fbce2d7b8a08be26ce0acfaec762087dea488fde)).
+- **A cleanup sweep that meets a folder held by a build's claim no longer fails** (`bd-06f7h`). The sweep took a valid
+  claim for unknown ownership, counted a remove error and exited 1, and rchd then dropped what it had freed: on ovh-a a
+  sweep that removed 5 folders and freed 6,088 MB was logged as failed. Such a folder is now kept and counted as
+  `held`, the sweep prints `RCH_CLEANUP_SOURCE_HOLD dir=… claim=…` and exits 0, and a sweep that ends with an error
+  still reports what it removed. A claim that cannot be verified is still an error. The pass that evicts idle build
+  pools runs only after a sweep without error, so it now also runs on workers where one old claimed folder used to
+  switch it off, and some builds there will find a cold target. Needs rchd 2.1.50
+  ([`eb67a41a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/eb67a41a58cf94a672f22eac26c51b48e33cc92b)).
+- **The opt-in mirror sweep also makes room for the next large build** (`bd-7896d`, GH #158). It evicted warm caches
+  only below the placement ratio, while a worker refuses builds well above it once running builds have reserved its
+  free space: on hetzner2 a workspace `cargo check` was refused by every worker while six of them had 48 to 87 GiB
+  free. The sweep now also aims at room for one large build (a 30 GiB budget) beside what running builds have
+  reserved. It first adds up what idle caches could free and evicts nothing for this line when they cannot reach it;
+  the daemon log then says how far they reached. With default settings that line stays at 40 GiB free, although
+  first-build estimates are lower. The sweep is still off by default (`remediation.pooled_target.reaper_enabled`).
+  Needs rchd 2.1.50 ([`c840c000`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c840c000997c63cbf146439e293d1b1f0b5475a6),
+  [`eb67a41a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/eb67a41a58cf94a672f22eac26c51b48e33cc92b)).
+- **One folder with a line break in its name no longer stops all cleanup on its worker** (`bd-zjh6a`, `bd-ym68w`). Both
+  discovery walks, the worker's own and the one in rchd's sweep script, ended on such a path, so every sweep and every
+  `rch gc` there reclaimed nothing until somebody removed the folder. The folders were left by tests. On 2026-12-22
+  mac-studio logged 9 sweeps that failed this way on vmi1264463 and 5 each on hz4 and ovh-b. The path is now left out,
+  its folder is kept, the walk goes on and prints `RCH_GC_DISCOVERY_SKIPPED_PATH`. Other walk errors still end it.
+  Needs `rch-wkr` 2.1.50 on the worker and rchd 2.1.50 ([`1445cd6e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/1445cd6ef5bcbe1cca8087ad987bac81701891ed),
+  [`c840c000`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c840c000997c63cbf146439e293d1b1f0b5475a6)).
+- **A busy dispatcher can be restarted at once and keep its builds** (`bd-xpan4.4`). `rch daemon restart` refused while
+  builds ran or waited, `--drain` waited for all of them and `--wait-idle` for a moment without any, which busy
+  dispatchers do not have for days: hetzner2 still ran rchd 2.1.47 with 2.1.48 on disk. `rch daemon restart --handoff`
+  restarts now. Running builds go on under the new daemon, waiting ones ask it again, and the command reports for each
+  running build its phase, the time to reconnect and the result. Before admission closes it checks that the new program
+  answers `--version`, that the running one can be put back if it differs, and that no build uses an SSH connection of
+  the daemon. If the new daemon does not come up, the old program is put back and started, and the failed one is kept
+  as `rchd.failed-<version>`. In 25 handoffs on a private daemon, with one build in upload, execute, retrieval,
+  finalize or waiting each time, all 25 builds finished with their own status, and admission was closed for 792 ms at
+  the median and 5,559 ms at most. If the old daemon dies during any restart, the command now starts the new one once
+  the old process is proven gone, and the report still names every build. `--force` does not interrupt running builds,
+  although its help said so; unlike `--handoff` it does not check, wait or roll back. `rch update` and the fleet roll do
+  not use the handoff yet, and the systemd and launchd paths are covered by unit tests only. Needs the 2.1.50 `rch`;
+  the daemon it replaces may be older, see below ([`12cc2ef5`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/12cc2ef5c6734b3cb70bdbca5ebd2272ffa90824),
+  [`315232e6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/315232e64d57d735eb2021baf2c29211b945aa3c)).
+- **rchd keeps its state through a reboot** (`bd-xpan4.2`). On Linux rchd keeps its build ownership, history, source
+  fences and learned disk sizes beside its socket in `$XDG_RUNTIME_DIR`, a RAM disk that a reboot empties. The
+  restarted dispatcher then knew nothing of the builds still running on its workers, sent new ones on top of them and
+  sized every disk reservation from the fixed estimates again. This was found on eight dispatchers. The live files stay
+  where they are, and a thread copies changed ones to `<state>/daemon/<socket path>/` every 30 seconds (disk sizes every
+  10 minutes) and once more at a graceful stop. A start puts back every file that is missing beside the socket. A
+  power loss can cost the changes since the last copy. In a test that killed a dispatcher and its clients with builds
+  running on a real worker and emptied the runtime folder, the new daemon knew the builds, and its ordinary cleanup
+  freed their slots 30 and 25 seconds later. Without the copies it showed every slot as free while seven processes of
+  the old build still ran. Not used with `--history-file` or for sockets outside `/run` and `$XDG_RUNTIME_DIR`. An
+  older rchd ignores the copies. Needs rchd 2.1.50 ([`873833fc`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/873833fc9cf3dcbaed0ba4aac1357cedfdd7fdfa)).
+- **After a restart rchd sends a project back to the worker with its warm cache** (`bd-9is9v`). Cache affinity lived
+  in memory only, so after every restart a project's first build could go to a worker that had to compile everything
+  again. rchd now rebuilds it at start from the finished builds in its history (the newest 100, or
+  `--history-capacity`), as far back as pooled target folders are kept. With a private daemon and a mocked worker,
+  2.1.48 answered `success` after a restart and the new daemon `affinity_pinned`; a real restart has not been measured.
+  Needs rchd 2.1.50 ([`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295)).
+- **A build that asked to wait keeps asking a full queue instead of being refused** (`bd-6me0a`). When the daemon's
+  queue was full (`[queue] max_depth`, default 100), such a build was refused at once, however long it could have
+  waited. On the busiest dispatcher that was 77 refusals a minute, most of them the same commands started again. The
+  client now asks again every 10 to 15 seconds with the time it has left, and gives up only when its own wait is used
+  up. In a test with `max_depth = 1`, two builds that found the queue full finished after asking again 3 and 5 times;
+  the 2.1.48 client refused both at once with exit 103. Previews and builds that do not wait still ask once. A build
+  that asks again holds no place in the queue, so a newer one can get a freed place first. Client only; it needs a
+  daemon from 2.1.49 on, which says that the queue is full ([`23a3af9d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/23a3af9dc66a6d1bd6c490a1e180c56a313d6115)).
+- **The hook offloads the builds inside shell lists** (`bd-ix9g6`). It recognized a build only when it was the whole
+  command or the last one of a plain `&&` chain, while agents mostly write lists: `cd x; cargo test 2>&1 | tail`,
+  several lines, `cargo build || echo failed`. Of 734 different commands from 21 days of agent sessions that start a
+  build on one Mac, 2.1.48 marks 6 and this version 182 (94 Cargo, 84 `bun test`); another 180 ask for a local build
+  and stay local. Lists joined by `;`, `&&`, `||`, `&` or line breaks get the marker in front of each build, and all
+  other bytes stay. A line with heredocs, subshells, groups, substitution, loops, conditions or functions, one that
+  replaces `PATH` before the build, and a list that exports a variable that would not reach the worker are left alone.
+  A test runs original and rewritten lines in bash and zsh and compares output, exit status, files and the programs
+  that ran. For single commands: a line with `RCH_SHIM_LOCAL_IDE=1`, or with `RCH_REQUIRE_REMOTE=0` and
+  `RCH_CARGO_WRAPPER_BYPASS=1`, stays local as the Cargo shim promises (up to 2.1.49 the hook sent it to a worker);
+  `rustc +toolchain -V` and `ninja --version` are no builds; `awk`, `cut`, `sed`, `sort`, `tr` and `uniq` may follow a
+  build in a pipe; and a command that began with a blank line no longer runs locally. Not covered yet: `nohup cargo
+  build &`, `! cargo build`, `bash -c "a; b"`. Client only, in `rch-hook` and `rch`
+  ([`0bd2cbed`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/0bd2cbed83d8c3ffd548973b9dcf3c41e20244b3)).
+- **`rch diagnose` and `rch admit` judge a whole shell line as the hook does** (`bd-0uh10`). `rch diagnose 'cargo
+  build && ls'` read the line as one Cargo command and said it would be offloaded, while the hook leaves it local, and
+  `rch exec` handed such a line to the compiler as arguments. Diagnose and admit now use the hook's decision, follow a
+  leading `cd`, check admission for the command that `rch exec` would receive, and show the rewritten line in
+  `hook_runs`. `rch exec` refuses a single argument with an unquoted shell operator (RCH-E301, exit 1) and says how to
+  run it; `cargo test 'a|b'` is accepted. A chain whose earlier, local part sets `RCH_REQUIRE_REMOTE=1` is still shown
+  as offloaded, although the hook denies it. Client only ([`a94f7dd6`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a94f7dd608346fdfb73d335cd8f94841dfee0a69)).
+- **Builds survive a daemon restart and a killed compiler more often** (`bd-xpan4.4`, `bd-99f5u`, `bd-fopx5`). A
+  waiting build whose daemon restarted could ask in the gap of about 0.1 s before the new daemon had its socket, take
+  the missing socket for "no restart", and end with exit 1, "Daemon socket not found", without reaching a worker. A
+  plain `rch daemon restart --force` lost every waiting build this way in a test. The refusal that admission is closed
+  now counts as proof of the restart, so the client keeps waiting. In a test with both clients, 10 of 10 waiting builds
+  of the new one finished and 0 of 2 of the older one.
+  A retry on another worker that met a restart asked every candidate, got the same refusal and ended with exit 120,
+  although no worker had been asked. It now waits for admission to open and asks again, and after that wait it treats
+  workers the new daemon has not heard from as busy. Cargo exits 101 both for a compile error and when the worker's
+  kernel kills a compiler. A compile-only command whose `rustc`, `clippy-driver`, `rustdoc` or build script died of
+  SIGKILL is now retried on another worker, without taking the first one out, and a command that may not be repeated,
+  such as `cargo test`, says that a compiler was killed and Cargo reported no compile error. The kernel journals of 14
+  workers and hetzner2 showed 7 killed compilers in 14 days. Client only ([`561ce5b3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/561ce5b333321f8175f02422c743fef20f5b45ea),
+  [`cb9c82c4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/cb9c82c47f0ab780adc5bd43a0b6e0cd6a952b40),
+  [`d47246f4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d47246f4156d05f1aa3abfc339eb37ce65b6d7ee),
+  [`0502f04b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/0502f04b2f16ce78d449b22f09c5353eaa8dd61d)).
+- **The default time limit of a build is 30 minutes instead of 5** (`bd-6b9j5`). A cold build of a large graph on a
+  shared worker takes longer than five minutes, and a build stopped at its limit returns nothing. `[compilation]
+  build_timeout_sec` now defaults to 1800 seconds, the same as tests. A configured value still wins. Client only
+  ([`6f943022`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6f943022ac82c53137c745dc351875bfc6086b47)).
+- **Waiting builds keep their place through a missed health probe, a short outage or their own project's builds**
+  (`bd-jpfso`, `bd-6h6nr`, `bd-70vsm`). When the last worker a waiting build could use missed one probe, every waiting
+  build was refused at once: in a test with two workers and 64 builds, one probe that ran into its 10-second limit
+  ended 58 of them within ten seconds. A waiting build now keeps its place while a worker it could use has missed a
+  probe but is not declared down. A build that must run remotely, or that asked for a long wait, also sits out an
+  outage of up to 600 seconds (of 136 outages on one dispatcher, the longest took 591 seconds), and it queues, instead
+  of being refused, when only builds of its own project hold the workers that could run it. A build that may run
+  locally still gets its answer at once. No real outage was produced in the tests. Needs rchd 2.1.50; that a build
+  must run remotely comes from the 2.1.50 client ([`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295),
+  [`d7feff90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d7feff903c99bfbb79a3d462e2068cdb749936c2)).
+- **Clean-overlay builds of one target pool no longer queue behind each other on one worker** (`bd-ufkoa`,
+  `bd-tq8on`). Every `--base` build had an identity of its own, so rchd could not tell that two of them share a
+  target. It sent the next build of a pool to the worker where the first one held it, and that build waited there with
+  its slots and disk reserved: on hetzner2 three builds waited the full hour for the pair lock and were then lost. The
+  client now names the pool in the identity, and rchd lets one overlay build per pool run on a worker. The next one
+  goes to another suitable worker or waits in the queue without slots or disk. With three `cargo check` of one pool on
+  two idle workers, the time each held a slot before it could start went from 5.8, 59.4 and 116.5 s to 3.5, 2.4 and
+  3.0 s, and all three were done after 99 s instead of 174 s. rchd also records cache warmth by pool, so an overlay
+  build now returns to the worker that holds its warm target; before, it never did. If only one worker suits and the
+  build ahead runs longer than the queue wait, the waiting build is now refused. rchd sees only its own builds. Needs
+  the client and rchd 2.1.50 ([`d7feff90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d7feff903c99bfbb79a3d462e2068cdb749936c2),
+  [`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295),
+  [`fbce2d7b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/fbce2d7b8a08be26ce0acfaec762087dea488fde)).
+- **The polling around a running build slows down as the build gets older** (`bd-o9wqe`). On trj each running build
+  cost about 40% of a CPU in rch's own polling for its whole life, sampled with watcher scripts from before 2.1.48. The
+  watcher and watchdog start at 0.1 and 0.2 s and pause 0.5 s after 500 passes and 1 s after 1,100; a failed check
+  goes back to the first rate. The output followers go from 0.2 s to 0.5 s and then 1 s while there is nothing to
+  copy, and new output resets them. After a slow walk of the output the disk supervisor may rest up to twenty times as
+  long as the walk took, between 2 and 30 s, but only while free space shows no overrun and the room left in the budget
+  after the last complete walk would last that long at half a gigabyte per second. A build close to its budget, or one
+  whose free space fell by more than its budget, is walked at the first rate again: free space that another program
+  returns can hide a build's own growth from the free-space check. On trj, for a silent job, the watcher shells used
+  9.11% of a CPU at the first rate and 2.29% at the 1-second step, the output followers 6.51% and 1.38%, and the disk
+  supervisor over a tree of 120,000 files used 10.0% instead of 44.1% (measured before the rest was tied to the room
+  left in the budget). Live builds have not been measured yet. Needs the client for the watchers and followers, and
+  `rch-wkr` 2.1.50 for the disk supervisor
+  ([`46ec5eac`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/46ec5eac08cef2c3261dae83112384ff5212617e),
+  [`9ecf54c3`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/9ecf54c3c7acbeee20e3c2b9d925fdb7abcbc007)).
+- **A worker whose Cargo does not print a Cargo version no longer counts as a Rust worker** (`bd-mksu5`, GH #133). With
+  rch-wkr 2.1.48 a coreutils banner still advertised Rust, and inherited shim markers left `cargo --version` blank.
+  The worker's own probe, the dispatcher's SSH probe and the toolchain check before admission now accept only a
+  `cargo <version>` banner, and `rch-wkr info` prints the version or why Cargo is unavailable. Needs `rch-wkr` 2.1.50
+  on the worker and rchd 2.1.50 ([`ff3b8400`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ff3b8400b9f930800db4dda9baa2fd4cc4b1903a)).
+- **`/ready` and `rch check` no longer say ready while reserved disk leaves no room for a build** (`bd-8u95x`). A
+  worker's free slots now count only if its disk has room for the smallest build budget, 2 GiB, beyond the free-space
+  floor and everything that running builds have reserved there, also builds from other machines. A worker that has not
+  reported its disk adds no slots. When slots are free but reserved disk leaves no room, `/ready` answers
+  `disk_reserved`, and `rch check` says so and exits 2. An `rch` older than the daemon shows that reason as unknown
+  readiness. Needs rchd 2.1.50 and the client ([`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295)).
+- **The queue holds a worker that it can drain, and status requests no longer stall selections.** A build that has
+  waited 120 s may hold one worker. rchd now prefers one where other dispatchers leave enough slots, so that its own
+  builds can drain it (`bd-5pl5r`), and no longer holds a small worker that the build may use only when no full-size
+  one exists while a full-size one is merely busy (`bd-j8p0d`). A status request waited for the slowest selection,
+  including SSH checks of a stalled worker, and every later selection waited behind it; it now only reads the restart
+  barrier, and a retry asks for the status up to three times (`bd-wks4t`). On hetzner2 all 397 status answers in seven
+  minutes came within 0.5 s, so this should matter rarely. Finished jobs older than seven days whose worker never
+  confirms the source cancellation are tried once after a start and then once a week instead of every 6 hours; on css
+  they caused 93% of the recovery warnings (`bd-vvlq8`). Needs rchd 2.1.50; the status retry is in the client
+  ([`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295),
+  [`d7feff90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d7feff903c99bfbb79a3d462e2068cdb749936c2)).
+- **A worker that lost its `/Users/<user>/projects` link no longer refuses every Mac build** (`bd-v3n8d`). Creating
+  the link waited for every claim on a project below the tree, and the refusal named one unrelated claim, not the
+  missing path. On vmi1153651 seven claims were held, and one session counted 29 refusals out of 29. The dispatcher's
+  build now adds the missing link and goes on when the other name is a folder. It waits only for a claim on the
+  missing name itself or on a parent of it, or when the link would put two owners on one tree, and every such refusal
+  first prints `RCH_SOURCE_TOPOLOGY_MISSING path=...`. Client only ([`d7feff90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d7feff903c99bfbb79a3d462e2068cdb749936c2),
+  [`4e1c3d6b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/4e1c3d6b39ed7e9867a251dbd9facacd028f72b1)).
+- **`rch exec` names the build settings that it does not send to the worker** (`bd-vtwdr`). `export
+  RUSTFLAGS=-Dwarnings && cargo clippy` was offloaded, and the worker never saw `RUSTFLAGS`. `rch exec` now names
+  `RUSTFLAGS`, `RUSTDOCFLAGS`, `CARGO_BUILD_TARGET`, `RUSTC_BOOTSTRAP` and their variants, and `CC`, `CXX`, `CFLAGS`,
+  `CXXFLAGS`, `CPPFLAGS` and `LDFLAGS`, when they are set and the build would read them. It names variables, never
+  values, and still does not send them, because a value can name a path or a CPU of this host. A variable set on the
+  command line or sent by `[environment] allowlist` is not mentioned. Other exported variables still stay behind
+  without a word. Client only ([`d7feff90`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d7feff903c99bfbb79a3d462e2068cdb749936c2)).
+- **Workers reserved for pinned jobs are reported as such** (`bd-jdqbz`, GH #156). `rch status --workers`,
+  `rch -v queue` and the TUI label them `pinned only`, `rch queue --json` counts them in `workers_pinned_only` within
+  `workers_blocked`, and `rch doctor` warns that such a worker takes only jobs pinned to it. `rch check` lists their IDs
+  in `data.workers.pinned_only`, apart from `data.workers.unhealthy`, and returns 2 when every worker is reserved. An
+  entirely reserved fleet shows `local_only` in `rch status`, while a preview that names one reserved worker can still
+  be `remote_ready`. Client only ([`cf0ab793`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/cf0ab7934de701b2dc9b49e88738e5b499156e30),
+  [`ab387595`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/ab3875956fd3fd5483c2187cad8bc524c8838fb7),
+  [`d36af596`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d36af59631bea34d09225ec3e6f08fd58d56f506),
+  [`c967f7bd`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/c967f7bdf69543c92e29e32c7d1d17f9c709e1ac)).
+- **Clearer reasons when a build waits or is refused.** A worker kept for an older waiting build was reported as
+  `active_project_exclusion`, "worker already has an active build for this project"; it is now
+  `queue.held_for_older_build`, and a build pinned to it hears that it may queue (`bd-zlyrt`, rchd,
+  [`71e4328a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/71e4328ab7a651e6b76443f2f876361eb33d01f4)).
+  Repo convergence, a reliability quarantine and a low success rate are named before a disk or slot wait, so the
+  caller no longer reads that the build only has to wait (`bd-4yu4o`, rchd,
+  [`45413bc4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/45413bc43ba033fd131b37a6aef0aae6f87003c4)).
+  `blocked by` lines name a full lane (`project.lanes_full`) apart from a source fence (`project.source_fenced`),
+  because only the first clears when a build ends (`bd-5xgoa`, GH #134, client and rchd,
+  [`b9e6ea2d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b9e6ea2de5ff4afa5bf864a64570298c578e929f)).
+  A request that does not wait and finds every worker busy now gets the reasons per worker, not only "all workers at
+  capacity"; on a private daemon that meant 86 GiB of disk needed and 83 free (`bd-eh0nw.11`, client,
+  [`db769b84`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/db769b84edaae1ef5f64d6cdaf12c60cd60c5e9f)).
+  `rch diagnose` reads the reason codes that rchd really sends, and when every usable worker is only busy it names
+  `workers_busy` instead of `no_command_capability` (`bd-session-history-remediation-ocv9i.4.3`, client,
+  [`fbce2d7b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/fbce2d7b8a08be26ce0acfaec762087dea488fde),
+  [`2ed9d6a9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2ed9d6a900a02ed15fe747b740fffa9e386d2295)).
+- **`rch daemon logs` says whether the running daemon wrote the lines** (`bd-60n1u`). The command took the first log it
+  found; on 14 of 20 Linux dispatchers that was a file or journal of a daemon that had ended weeks or months before, and
+  nothing said so. It now asks the running daemon for its process id and start time, looks through the log files and
+  the journal (user unit, system unit, process id) and prefers a source with lines from that daemon. Otherwise it warns
+  on stderr with the age of the lines and a command that would show them. JSON gains `newest_line_at`, `daemon_pid`,
+  `daemon_started_at`, `current` and `warning`, and `rch doctor` has a `daemon_log` check. rchd now reports the same
+  start second on every status call. Client only, apart from that last part in rchd
+  ([`87bca553`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/87bca55381f390063b52956c777c26f9770a90b3),
+  [`070197ab`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/070197aba1161465396124d493f17800a136744f)).
+- **Installing and removing the hook keeps the order of the keys in the user's settings** (`bd-eh0nw.33`). In a source
+  install the daemon's automatic hook setup sorted every key of `settings.json`, because `install.sh` builds `rchd`
+  without `rch` and so without serde_json's `preserve_order`; the published programs kept the order. Removing rch's
+  hook moved the user's last event into its place when `PreToolUse` held only that hook and came before the others;
+  the published 2.1.48 did that too. A property test over the settings of Claude Code, Codex (`config.toml` and
+  `hooks.json`) and Gemini found the second case. Needs the client, and rchd for its automatic setup
+  ([`693fd3e5`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/693fd3e59a25c5065c72bcec9a2556a4b5fefab8)).
+- **Commands give agents answers they can act on.** Without a terminal, `rch hook uninstall`, `daemon stop --force`,
+  `daemon restart --force`, `fleet deploy`, `fleet rollback`, `fleet drain` and `workers discover --add` ended with
+  "IO error: not a terminal", and `rch cancel --all` printed "No builds cancelled." and exited 0. They now exit 1,
+  change nothing and name `--yes` (`bd-rj84r`, client,
+  [`df246492`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/df2464920098583122f23325b9dfd42ac7989335)).
+  64 places in messages, the README and the guides named commands or flags that rch does not have, such as
+  `rch workers reset-circuit` or `rch repo sync`. Each now names one that exists, and the advice to run
+  `rm -rf /tmp/rch/*` on a worker is now `rch gc` (`bd-2uap9`, client and rchd,
+  [`01db779b`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/01db779b000b60fc3c3d42de2374d4a5054dcfaa)).
+  When the client cannot resolve the caller's Rust toolchain and refuses before it asks any daemon, the receipt now
+  says `"command_started": false`, so an agent can tell that trying again is safe (`bd-eh0nw.22`, client,
+  [`25c2d798`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/25c2d79809f8c9e8508b6fe7ccfa03dd395da03c)).
+- **The Cargo shim keeps opted-in JSON builds on the worker** (GH #97, `bd-i0v33`, `bd-aekyj`). With
+  `RCH_CARGO_JSON_STDOUT=1` and `RCH_REQUIRE_REMOTE=1`, a build with the formats `json,json-diagnostic-short` went to
+  rch, but the same two in the other order ran local Cargo without a word, and named tests and benches went local too.
+  The shim now honours explicit JSON delivery before its IDE rule, in any order, and keeps ordinary IDE checks and help
+  queries local ([`41ef096d`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/41ef096dbc1c58984300ab835da430c31c3f2826)).
+  Grouped manifest flags such as `-vm` and `-qrm` chose local Cargo even with `RCH_REQUIRE_REMOTE=1`, while `-m` went to
+  rch; they now take the same route
+  ([`8aee557c`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/8aee557c0adac33dc496074866f3d1d56aa7e8a5)).
+  `rch shim status` reports `interception = toolchain` when the rustup proxy comes first on `PATH` and every installed
+  toolchain is wrapped; up to 2.1.49 it said `none`
+  ([`4ea46234`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/4ea46234679b7b9859af2989a344b4fb2f0e9ce2)).
+  Client only.
+- **Smaller fixes.** `rch jobs`, `rch jobs pending` and `rch jobs prune` exited 1 for a partial scan but answered
+  `success: true` without an error; they now return RCH-E336 and keep the valid rows and finished reclamations
+  (`bd-k5z40`, GH #164, client,
+  [`f5839a41`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/f5839a41e9c65d5d6a8ff3cf7d8fcf3fea812356)).
+  Node and Bun preparation on the dispatcher avoids 130 extra `od` calls on failed or deep preparations (`bd-nn2ad`,
+  GH #132, client,
+  [`d2528b5a`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/d2528b5a62dc503d846b8b81f8b1762f08ff1d42)).
+  A source install fetches Git dependencies with the git program: on thinkstation2 `cargo fetch --locked` took 184
+  seconds, where Cargo's own client had shown nothing for more than 16 minutes (`bd-eh0nw.10`,
+  [`7ac4a290`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/7ac4a290ba7dffa77dddb673fa89ccf3c2ca3d4b)).
+- **RABS.** A published output whose file was lost is stored again by the next build; before, the result stayed a
+  cache miss for good (`rabs-root-4pidu.36.6`,
+  [`b497eb06`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/b497eb06614cf35a9c59984c7bd3033d0ad7c72b)).
+  The two compile services now run the thread that scrubs the store, watches its size and collects garbage, as the
+  plain daemon did, and stop with exit 2 on unusable settings (`rabs-root-4pidu.26.23`,
+  [`6df963e9`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/6df963e9b5761a867d869e020ce3f2805e3daadb)).
+  `rabs-replay` no longer takes a version 2 record with an exit from 129 to 192 as the tool's own result, because the
+  shell that runs the tool exits in that range when the tool is killed by a signal; none of 3,811 version 2 records on
+  eight dispatchers is in that range
+  (`rabs-root-4pidu.55`,
+  [`2c0fed88`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/2c0fed884dbc9b6db7f6863c63f7d1c011664163)).
+  A spool line that a crash or a full disk cut short no longer swallows the next record (`rabs-root-4pidu.57`,
+  [`8910c02e`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/8910c02ef791638003bb30fc954137c6abd4b925)).
+
+The live-worker probe also runs shell lists and job rules (`bd-eh0nw.8`,
+[`a43d0de4`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/a43d0de41d7ca0c601e6d8e55046940ccbb49509)),
+and `cargo test -p rch-hook` compares the website's hook demo with the real `rch-hook` on 47 events (`bd-eh0nw.16`,
+[`807d22a5`](https://github.com/Dicklesworthstone/remote_compilation_helper/commit/807d22a55ad8043e65f8590f18528b58752ef232)).
+
+**Upgrade:** upgrade `rch-wkr` on every worker first, then on each dispatcher `rchd` first and then the client, `rch`
+and `rch-hook`. The credit for what running builds have written and the Cargo version check need both the new
+`rch-wkr` and the new rchd; with an older side, builds are charged their full budget as before. The new `rch-wkr` is
+also needed for skipping folders with a line break in the worker's own walk and for the slower disk supervisor. The
+new rchd is needed for the smaller first-build budgets, the state copies that survive a reboot, warm caches after a
+restart, waits through a missed probe or a short outage, the cleanup fixes, `disk_reserved`, the queue holds and the
+reasons that the daemon names. Overlay pools and the waits of builds that must run remotely also need the new client,
+which tells the daemon both. Most other fixes are in the client: shell lists, the full queue, retries around a restart,
+the 30-minute build limit and the messages. Coming from 2.1.47 or older: from its first sweep, the new rchd deletes
+source copies on workers that are more than three days old (`<name>.retained-<identity>`), wherever the pooled-target
+reaper is on. Copy out anything you still need from them first, or put a file named `.sbh-protect` in the folder.
+
+**Restarting a busy rchd:** `rch daemon restart --handoff` is part of the 2.1.50 `rch`. It starts the rchd that the
+service manager names, otherwise the `rchd` beside `rch`, and the daemon it replaces may be older: when a 2.1.46 daemon
+with 2.1.46 clients was handed over in a test, builds in every phase finished. Clients up to 2.1.49 lose a waiting
+build if they find no socket before they learn that admission is closed, so the handoff keeps admission closed until
+the daemon has refused its waiting builds, plus one second. With a positive `[transfer] ssh_control_persist_secs`, a
+daemon older than 2.1.50 cannot say which builds use its SSH connections, and the handoff is refused while builds run;
+use `--drain` there. A plain `--force` restart also keeps running builds, but waiting builds survive it only with 2.1.50
+clients; for older clients give them a drain window first, for example `--drain --drain-timeout 5 --force`, as for the
+roll to 2.1.49. If the daemon dies without answering, a build that was waiting ends with exit 1 and has not started.
+
+**Known issues:** Most of these fixes have not been counted on a live fleet yet; numbers above come from tests and
+replays unless they name a dispatcher. The hook still leaves `nohup cargo build &`, `! cargo build` and `bash -c "a;
+b"` local. Explicit Cargo JSON output is delivered only for named programs; `cargo build -p <library>
+--message-format=json` names worker paths (`bd-bwjhf`). On a Mac, `cargo build` can compile completely on a Linux worker
+before rch refuses the result (RCH-E327, `bd-0586t`). On a dispatcher whose rchd gets too little CPU, a restart through
+an older client can fail with "maintenance identity request timed out"; nothing is stopped then, and the old daemon keeps
+running. Slow SSDs in two of our own workers still stall builds for seconds to minutes (`bd-idh88`). Windows workers
+accept builds, but no build has run on a real one. On Linux workers that rch logs in to without root, GC frees nothing
+until the process reader is installed (#181). Ordinary builds on dual-role workers still go to the canonical mirror
+(`bd-p00ha`). `rch jobs` is slow on a machine with tens of thousands of old failed jobs (`bd-rqyhi`).
+
+Scope window: `v2.1.49..v2.1.50`.
+
 ## 2.1.49 — 2026-12-22
 
 Library builds work with current Rust nightlies again, `cargo test > report` writes the report, and a small build no

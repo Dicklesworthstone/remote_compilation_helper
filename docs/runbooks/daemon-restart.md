@@ -93,13 +93,21 @@ its client is 2.1.50 or older or runs on macOS; it has not started.
 Clients up to 2.1.49 can lose a build that is waiting for a worker when the
 daemon restarts at once: the build ends with "Daemon socket not found" and has
 not started. If builds are waiting, `--handoff` keeps admission closed for a
-second first, so that these clients notice the restart.
+second first, so that these clients notice the restart. On a loaded dispatcher
+a second can be too short, and some of these builds still end this way.
 
 `--handoff` does not save a waiting build that a worker has already refused
-once, if its client is 2.1.50 or older. Such a client takes the closing daemon's
-answer for the end of its retries. The build ends with exit 120 or 1 and has not
+once, if its client is 2.1.49 or older. Such a client takes the closing daemon's
+answer for the end of its retries. The build ends with exit 120 and has not
 started; run it again. On a dispatcher where most waiting builds have been
 refused before, this can be nearly all of them.
+
+Both cases depend on the version of the waiting client, not of the daemon. To
+keep the waiting builds when you upgrade from 2.1.49, update the workers first,
+install 2.1.50 on the dispatcher without a restart
+(`rch update --yes --no-restart`), wait until no build of an older client is
+left in the queue, and restart then. The canary for 2.1.50 ran its client
+against a 2.1.49 daemon.
 
 After any restart the new daemon still sends a project to the worker that holds
 its warm cache. It reads this from the finished builds it keeps in its history
