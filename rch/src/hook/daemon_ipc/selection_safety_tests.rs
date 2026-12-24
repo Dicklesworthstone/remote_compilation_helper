@@ -944,3 +944,107 @@ async fn previews_and_builds_that_do_not_wait_ask_a_full_queue_once() {
         assert_eq!(response.diagnostics, full_queue_refusal().diagnostics);
     }
 }
+
+/// bd-6me0a over a real socket: a build that waits finds the queue full twice
+/// and then gets a worker. Every question is a new connection and offers the
+/// wait that is left. Only the first one reports the classification time.
+#[tokio::test(start_paused = true)]
+async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
+    let _guard = rch_common::test_guard!();
+    let admitted = SelectionResponse {
+        worker: Some(rch_common::SelectedWorker {
+            id: rch_common::WorkerId::new("w1"),
+            host: "w1.invalid".to_string(),
+            user: "u".to_string(),
+            identity_file: "~/.ssh/k".to_string(),
+            remote_base: None,
+            slots_available: 3,
+            reserved_slots: Some(1),
+            selection_us: None,
+            speed_score: 50.0,
+            declared_os: None,
+            project_lane: 0,
+            disk_budget: None,
+        }),
+        reason: SelectionReason::Success,
+        build_id: Some(7),
+        diagnostics: None,
+    };
+    let root = rch_common::testing::short_socket_dir();
+    let path = root.path().join("selection.sock");
+    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let server = async {
+        let mut requests = Vec::new();
+        for reply in [full_queue_refusal(), full_queue_refusal(), admitted] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut request = String::new();
+            BufReader::new(reader)
+                .read_line(&mut request)
+                .await
+                .unwrap();
+            requests.push(request);
+            let reply = serde_json::to_string(&reply).unwrap();
+            writer
+                .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{reply}").as_bytes())
+                .await
+                .unwrap();
+        }
+        requests
+    };
+    let client = query_daemon_with_mode(
+        path.to_str().unwrap(),
+        "owner",
+        1,
+        0,
+        "cargo build",
+        None,
+        RequiredRuntime::None,
+        CommandPriority::Normal,
+        Some(1234),
+        Some(std::process::id()),
+        Some("selection-test-owner"),
+        true,
+        &[],
+        false,
+        &[],
+        SelectionQueryIntent::Admit,
+        None,
+        false,
+    );
+    let (response, requests) = tokio::join!(client, server);
+    let response = response.unwrap();
+    assert_eq!(
+        response.worker.map(|worker| worker.id),
+        Some(rch_common::WorkerId::new("w1"))
+    );
+    assert_eq!(response.build_id, Some(7));
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err(),
+        "a worker ends the questions"
+    );
+
+    let classified: Vec<bool> = requests
+        .iter()
+        .map(|request| request.contains("&classification_us=1234"))
+        .collect();
+    assert_eq!(classified, [true, false, false], "{requests:#?}");
+    let waits: Vec<u64> = requests
+        .iter()
+        .map(|request| {
+            let (_, rest) = request.split_once("&wait_timeout_secs=").unwrap();
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+            digits.parse().unwrap()
+        })
+        .collect();
+    // The whole wait (330 s by default) minus the second the daemon gets to
+    // answer, then 10 to 15 s less after each pause.
+    let budget = daemon_response_timeout(true, false).budget.as_secs();
+    assert_eq!(waits[0], budget - 1, "{requests:#?}");
+    for pair in waits.windows(2) {
+        let shorter = pair[0] - pair[1];
+        assert!((10..=15).contains(&shorter), "{waits:?}");
+    }
+}
