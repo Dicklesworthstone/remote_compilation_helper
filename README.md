@@ -2465,6 +2465,36 @@ rch diagnose --dry-run "cargo mutants --output reports/current"
 Explicit `rch exec --job` and `rch admit --job` keep their explicit
 contracts; they do not inherit a rule's result directories.
 
+### Detached builds
+
+A build normally ends with the `rch exec` that started it. An agent's harness
+that stops its background commands, or a closed SSH session, therefore cancels
+the build. `--detach` starts the build in a session of its own and returns as
+soon as it is a job:
+
+```bash
+id=$(rch exec --detach -- cargo test --workspace)
+rch jobs attach "$id" --timeout-secs 3600   # shows the output, ends with the exit code
+rch jobs cancel "$id"                       # stops the build
+```
+
+- Without `--json`, `attach` shows the whole output from the start, follows it
+  to the end and exits with the build's exit code. It can be repeated, also by
+  several callers at once. When its own time runs out it reports `RCH-E303`
+  and exits with 1, and the build goes on. A build can also end with 1, so a
+  script that must tell them apart uses `--json`, which reports on the job as
+  described below.
+- `--detach` implies `--require-remote`. All other options, limits and waiting
+  times are those of `rch exec`; for a long wait in the queue set
+  `RCH_DAEMON_WAIT_RESPONSE_TIMEOUT_SECS`.
+- A command that is refused before it becomes a job is answered as usual, with
+  the usual exit code. `--json` answers `"outcome": "detached"` with the job's
+  `local_wrapper_id`.
+- Output and exit code are kept in `~/.local/state/rch/detached/<id>` (or under
+  `RCH_STATE_HOME`), readable by this user only. A later `--detach` removes
+  those of builds that ended more than seven days ago.
+- It needs a Unix dispatcher and does not survive a reboot of it.
+
 ### Same-identity job recovery
 
 ```bash
@@ -2654,11 +2684,12 @@ an unexpected acknowledgement. Neither observation authorizes a fresh run.
 #### Reading a terminal job report
 
 The exit status of `rch jobs attach` or `rch jobs recover` tells you whether
-RCH could report the job. The original job has its own `exit_code`. For
-example, a recovery request can succeed and return `status: recovered`,
-`terminal_acknowledged: true` and `exit_code: 102` together. A terminal
-record can describe a failed delivery. Once that attempt has retired,
-requesting the same record again cannot recreate a missing binary.
+RCH could report the job. Only `attach` to a [detached build](#detached-builds)
+without `--json` ends with the build's own status. The original job has its own
+`exit_code`. For example, a recovery request can succeed and return
+`status: recovered`, `terminal_acknowledged: true` and `exit_code: 102`
+together. A terminal record can describe a failed delivery. Once that attempt
+has retired, requesting the same record again cannot recreate a missing binary.
 
 If you lost the original stdout from `rch exec --job`, check `data.job_result`
 in `jobs show` or the terminal `attach` or `recover` report. Version 1

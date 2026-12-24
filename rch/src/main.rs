@@ -828,6 +828,13 @@ USAGE:
         /// transient cause alone never authorizes a retry. See rch --schema exec.
         #[arg(long)]
         require_remote: bool,
+        /// Start the build, print its job ID and return. The build goes on when
+        /// this command's terminal, session or parent process ends.
+        /// `rch jobs attach ID` shows its output and ends with its exit code;
+        /// `rch jobs cancel ID` stops it. Implies --require-remote. A command
+        /// that is refused before it becomes a job is answered as usual.
+        #[arg(long)]
+        detach: bool,
         /// The compilation command to execute remotely
         #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
         command: Vec<String>,
@@ -2982,27 +2989,37 @@ async fn dispatch_command(cli: Cli, ctx: Arc<OutputContext>) -> Result<()> {
                 require_tool,
                 worker,
                 require_remote,
+                detach,
                 command,
-            } => hook::run_exec(
-                base,
-                dependency_base,
-                clean_overlay,
-                overlay_path,
-                no_overlay,
-                source_content_receipt,
-                sync_only,
-                job,
-                result_dir,
-                result_dest,
-                fresh_result_dirs,
-                require_tool,
-                worker,
-                require_remote,
-                command,
-                &ctx,
-            )
-            .await
-            .inspect_err(|_| command_ledger::end_with_error()),
+            } => {
+                #[cfg(unix)]
+                if detach && !commands::detached::enter(&ctx, &command).await? {
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                anyhow::ensure!(!detach, "--detach needs a Unix dispatcher");
+                hook::run_exec(
+                    base,
+                    dependency_base,
+                    clean_overlay,
+                    overlay_path,
+                    no_overlay,
+                    source_content_receipt,
+                    sync_only,
+                    job,
+                    result_dir,
+                    result_dest,
+                    fresh_result_dirs,
+                    require_tool,
+                    worker,
+                    // Nobody watches over a detached build on this machine.
+                    require_remote || detach,
+                    command,
+                    &ctx,
+                )
+                .await
+                .inspect_err(|_| command_ledger::end_with_error())
+            }
             Commands::Hook { action } => handle_hook(action, &ctx).await,
             Commands::Shim { action } => handle_shim(action, &ctx),
             Commands::Agents { action } => handle_agents(action, &ctx).await,
@@ -3448,9 +3465,22 @@ fn exec_response_schema() -> serde_json::Value {
         "required":["command","error"], "properties":{"error":{"type":"object"}},
         "not":{"anyOf":[{"required":["outcome"]},{"required":["refusal"]}]}
     }]);
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut answers = vec![receipt, failure];
+    #[cfg(unix)]
+    answers.push(json!({
+        "type":"object",
+        "description":"--detach: the build has started. Its result comes from rch jobs attach.",
+        "required":["api_version","command","outcome","location","local_wrapper_id"],
+        "properties":{
+            "api_version":{"const":"1.0"}, "command":{"type":"string"},
+            "outcome":{"const":"detached"}, "location":{"const":"remote"},
+            "local_wrapper_id":{"type":"string","pattern":"^rchw-[0-9a-f-]{36}$"}
+        }
+    }));
     json!({
         "$schema":"http://json-schema.org/draft-07/schema#",
-        "title":"rch exec", "oneOf":[receipt, failure]
+        "title":"rch exec", "oneOf":answers
     })
 }
 
@@ -4970,6 +5000,12 @@ Common workflows:
   Repair safely:
     rch doctor --dry-run --json
     rch config validate --json
+
+  Run a build that outlives your command (your tool stops long commands):
+    id=$(rch exec --detach -- cargo test)
+    rch jobs attach "$id"                # whole output, then the build's exit code
+    # RCH-E303 means only that attach waited long enough: attach again.
+    rch jobs cancel "$id"
 
 Remediation workflows (machine-readable list under `remediation_workflows`):
   Admit before proof:
@@ -10871,8 +10907,10 @@ mod tests {
                 require_tool: _,
                 worker: _,
                 require_remote: _,
+                detach,
                 command,
             }) => {
+                assert!(!detach);
                 assert_eq!(base.as_deref(), Some("HEAD"));
                 assert!(clean_overlay);
                 assert_eq!(
@@ -10924,6 +10962,7 @@ mod tests {
                 require_tool: _,
                 worker: _,
                 require_remote: _,
+                detach: _,
                 command,
             }) => {
                 assert_eq!(base.as_deref(), Some("HEAD"));

@@ -34,6 +34,9 @@ pub enum JobsAction {
     /// An acknowledged exit 102 alone leaves the program result and delivery
     /// uncertain. Compare the saved exec receipt and inspect the files. Use
     /// jobs show on the original dispatcher if the wrapper cannot be found.
+    ///
+    /// For a build started with exec --detach this shows its whole output and
+    /// ends with its exit code, as often as you ask, until seven days after its end.
     Attach {
         wrapper_id: String,
         #[arg(long, default_value_t = 300)]
@@ -812,7 +815,7 @@ fn emit(ctx: &OutputContext, command: &str, payload: &Value) -> Result<()> {
     emit_envelope(ctx, &envelope)
 }
 
-fn emit_envelope(ctx: &OutputContext, envelope: &impl serde::Serialize) -> Result<()> {
+pub(super) fn emit_envelope(ctx: &OutputContext, envelope: &impl serde::Serialize) -> Result<()> {
     let result = if ctx.is_json() {
         ctx.json(envelope)
     } else {
@@ -899,7 +902,7 @@ async fn within_job_deadline<T>(
 }
 
 #[cfg(unix)]
-async fn wait_for_job_poll(deadline: Instant) -> Result<()> {
+pub(super) async fn wait_for_job_poll(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         return Err(job_deadline_error(
             "same-id job is still pending; no command replayed (use jobs cancel or recover)"
@@ -1431,6 +1434,29 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
         let listing = read_job_listing(&default_job_lease_directory())?;
         return emit_job_history(ctx, "jobs", &listing);
     };
+    if let JobsAction::Attach {
+        wrapper_id,
+        timeout_secs,
+    } = &action
+        && let Some(run) = super::detached::Run::find(wrapper_id)
+    {
+        let deadline = Instant::now() + Duration::from_secs((*timeout_secs).min(86400));
+        let code = run.follow(!ctx.is_json(), deadline).await?;
+        if let Some(code) = code {
+            if !ctx.is_json() {
+                std::process::exit(code);
+            }
+            // The journal says more, but it is kept for a shorter time.
+            if DurableLeaseWriter::load_snapshot(wrapper_id).is_err() {
+                let report = json!({
+                    "status": "completed",
+                    "identity": {"local_wrapper_id": wrapper_id},
+                    "exit_code": code,
+                });
+                return emit(ctx, "jobs attach", &report);
+            }
+        }
+    }
     let (wrapper_id, recover, cancel, timeout, cargo_json, local_only, pre_admission) = match action
     {
         JobsAction::Pending => {

@@ -3452,7 +3452,11 @@ impl DurableLeaseWriter {
         strict_remote: bool,
         self_healing_enabled: bool,
     ) -> anyhow::Result<Self> {
-        let identity = JobIdentity::new_local();
+        let mut identity = JobIdentity::new_local();
+        // The caller of `--detach` already knows this job by its ID.
+        if let Some(id) = crate::commands::detached::client_id() {
+            identity.local_wrapper_id = id.to_owned();
+        }
         let path =
             absolute_lease_path(directory.join(format!("{}.json", identity.local_wrapper_id)))?;
         let command_fingerprint = lease_command_fingerprint(command);

@@ -15,13 +15,14 @@ use rch_common::process_identity::{ProcessObservation, observe_process};
 use rch_common::{CompilationKind, TransferConfig, WorkerConfig, WorkerId};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -2568,6 +2569,177 @@ fn managed_journal_contention_defers_without_acknowledging_or_weakening_recovery
     assert!(!fixture.cancel_receipt().exists());
     assert_eq!(fs::read(source).unwrap(), b"original source");
     assert_eq!(fs::read(artifact).unwrap(), b"original artifact");
+}
+
+/// A project and a daemon for `rch exec --detach` (bd-883fd). As long as
+/// `restarting` is set, the daemon admits nothing and a client waits. After
+/// that it has no worker, so the client ends with a refusal.
+struct DetachFixture {
+    fixture: Fixture,
+    project: PathBuf,
+    restarting: Arc<AtomicBool>,
+}
+
+impl DetachFixture {
+    fn new(restarting: bool) -> Self {
+        let fixture = Fixture::new(false);
+        let root = fixture.root.path().canonicalize().unwrap();
+        let project = root.join("projects/demo");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(root.join("config/rch")).unwrap();
+        fs::write(
+            root.join("config/rch/config.toml"),
+            format!(
+                "[path_topology]\ncanonical_root = {:?}\nalias_root = {:?}\n",
+                root.join("projects"),
+                root.join("alias")
+            ),
+        )
+        .unwrap();
+        let restarting = Arc::new(AtomicBool::new(restarting));
+        let closed = Arc::clone(&restarting);
+        let listener = UnixListener::bind(&fixture.socket).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                let reply = json!({
+                    "admission_closed": closed.load(Ordering::SeqCst),
+                    "worker": null,
+                    "reason": "no_workers_configured",
+                });
+                let _ = write!(
+                    stream,
+                    "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{reply}\n"
+                );
+            }
+        });
+        Self {
+            fixture,
+            project,
+            restarting,
+        }
+    }
+
+    fn configure<'a>(&self, command: &'a mut Command) -> &'a mut Command {
+        let root = self.fixture.root.path();
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("RCH_STATE_HOME", root.join("state"))
+            .env("RCH_SOCKET_PATH", &self.fixture.socket)
+            .env("RCH_RESTART_ADMISSION_WAIT_SECS", "600")
+            .env("RCH_QUEUE_WHEN_BUSY", "0")
+            .env("RCH_NO_UPDATE_CHECK", "1")
+            .env("RCH_LOG_LEVEL", "error")
+            .env("NO_COLOR", "1")
+            .current_dir(&self.project)
+            .stdin(Stdio::null())
+    }
+
+    fn rch(&self, args: &[&str]) -> Output {
+        self.configure(Command::new(env!("CARGO_BIN_EXE_rch")).args(args))
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_detached_build_survives_its_caller_and_answers_everybody_who_attaches() {
+    let setup = DetachFixture::new(true);
+    let mut caller = Command::new("sh");
+    caller.args([
+        "-c",
+        r#""$@"; echo returned; exec sleep 60"#,
+        "sh",
+        env!("CARGO_BIN_EXE_rch"),
+        "exec",
+        "--detach",
+        "--job",
+        "--",
+        "true",
+    ]);
+    let mut caller = setup
+        .configure(&mut caller)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(caller.stdout.take().unwrap()).lines();
+    let id = lines.next().unwrap().unwrap();
+    assert!(rch_common::job_identity::canonical_wrapper(&id), "{id}");
+    assert_eq!(lines.next().unwrap().unwrap(), "returned");
+    // What stops an agent's background command kills its whole process group.
+    let group = rustix::process::Pid::from_child(&caller);
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL).unwrap();
+    caller.wait().unwrap();
+
+    let early = setup.rch(&["jobs", "attach", &id, "--timeout-secs", "1"]);
+    assert!(!early.status.success());
+    assert!(
+        output_text(&early).contains("still pending"),
+        "{}",
+        output_text(&early)
+    );
+
+    setup.restarting.store(false, Ordering::SeqCst);
+    let attach = || setup.rch(&["jobs", "attach", &id, "--timeout-secs", "120"]);
+    let answers = thread::scope(|scope| {
+        let other = scope.spawn(attach);
+        [attach(), other.join().unwrap()]
+    });
+    for answer in &answers {
+        assert_eq!(answer.status.code(), Some(103), "{}", output_text(answer));
+        assert!(
+            output_text(answer).contains("no workers configured"),
+            "{}",
+            output_text(answer)
+        );
+    }
+
+    let report = || output_json(&setup.rch(&["--json", "jobs", "attach", &id]));
+    assert_eq!(report()["status"], "failed_before_admission");
+    // Job history is removed much earlier than the output of a detached build.
+    let leases = setup.fixture.root.path().join("state/job-leases");
+    fs::rename(
+        leases.join(format!("{id}.json")),
+        setup.fixture.root.path().join("removed-journal"),
+    )
+    .unwrap();
+    assert_eq!(report()["exit_code"], 103);
+    assert_eq!(attach().status.code(), Some(103));
+}
+
+#[test]
+fn detaching_keeps_the_receipts_of_exec() {
+    let setup = DetachFixture::new(false);
+    let schema = setup.rch(&["--schema", "exec"]);
+    let validator =
+        jsonschema::validator_for(&serde_json::from_slice(&schema.stdout).unwrap()).unwrap();
+
+    // Refused before it becomes a job: the answer is the usual one, and
+    // nothing runs here.
+    let refused = ["--", "touch", "sentinel"];
+    let usual = setup.rch(&[&["--json", "exec", "--require-remote"], &refused[..]].concat());
+    let detached = setup.rch(&[&["--json", "exec", "--detach"], &refused[..]].concat());
+    assert_eq!(usual.status.code(), Some(1), "{}", output_text(&usual));
+    assert_eq!(detached.status.code(), Some(1));
+    assert_eq!(output_text(&detached), output_text(&usual));
+    assert!(!setup.project.join("sentinel").exists());
+
+    let started = setup.rch(&["--json", "exec", "--detach", "--job", "--", "true"]);
+    let receipt = output_json(&started);
+    validator.validate(&receipt).unwrap();
+    assert_eq!(receipt["outcome"], "detached");
+    assert_eq!(receipt["command"], "true");
+    let id = receipt["local_wrapper_id"].as_str().unwrap();
+    let ended = setup.rch(&["jobs", "attach", id, "--timeout-secs", "120"]);
+    assert_eq!(ended.status.code(), Some(103), "{}", output_text(&ended));
+    let result: Value = serde_json::from_slice(&ended.stdout).unwrap();
+    validator.validate(&result).unwrap();
+    assert_eq!(result["outcome"], "refused");
 }
 
 #[test]
