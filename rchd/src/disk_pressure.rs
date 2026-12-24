@@ -675,6 +675,10 @@ impl DiskSlotPolicy {
     }
 }
 
+/// Free GiB that a `/tmp` without build trees needs. Admission and bypass
+/// recovery share it: a worker that admission accepts must be able to rejoin.
+pub(crate) const TMP_CRITICAL_FREE_GB: f64 = 2.0;
+
 /// Policy thresholds for pressure classification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiskPressurePolicyConfig {
@@ -724,7 +728,7 @@ impl Default for DiskPressurePolicyConfig {
             warning_free_ratio_cap_gb: selection.disk_warning_ratio_cap_gb,
             critical_free_ratio: selection.disk_critical_free_ratio,
             critical_free_ratio_cap_gb: selection.disk_critical_ratio_cap_gb,
-            tmp_critical_free_gb: 2.0,
+            tmp_critical_free_gb: TMP_CRITICAL_FREE_GB,
             warning_disk_io_util_pct: 85.0,
             critical_disk_io_util_pct: 95.0,
             warning_memory_pressure: 80.0,
