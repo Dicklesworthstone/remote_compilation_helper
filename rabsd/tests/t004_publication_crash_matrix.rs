@@ -467,7 +467,7 @@ fn t004_a_retry_after_a_crash_converges_and_never_double_commits() {
     // a process-local id would pass H015's in-process retry and fail
     // here.
     for phase in [PHASE_UPLOADED, PHASE_COMMITTED] {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = test_util::private_tempdir();
         let state_dir = dir.path().to_path_buf();
 
         crash_at(phase, &state_dir);
@@ -771,7 +771,7 @@ fn t004_worker_process_killed_during_artifact_delivery_and_release_ack_converges
             (child, addr, report_path)
         };
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = test_util::private_tempdir();
     let state_dir = dir.path().to_path_buf();
 
     // 1. Kill worker process MID-DELIVERY (before artifact chunk is transferred).

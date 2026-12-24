@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn absent_members_are_misses_but_nonregular_oversized_and_linked_members_refuse() {
-        let owner = tempfile::tempdir().unwrap();
+        let owner = crate::test_util::private_tempdir();
         let root = owner.path().join("old");
         fs::create_dir_all(root.join("artifacts")).unwrap();
         fs::write(root.join("artifacts/large"), b"AB").unwrap();

@@ -262,7 +262,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let owner = tempfile::tempdir().unwrap();
+        // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+        let owner = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(owner.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let certificates = Certificates::new(&owner.path().join("credentials"));
         Self {

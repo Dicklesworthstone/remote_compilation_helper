@@ -33,7 +33,8 @@ fn boot_once(state_dir: &std::path::Path) -> std::process::Output {
 
 #[test]
 fn daemon_mounts_and_reconciles_cas_on_boot() {
-    let dir = tempfile::tempdir().unwrap();
+    // Short enough for a socket path (SUN_LEN), unlike a worker's TMPDIR.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let out = boot_once(dir.path());
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -60,7 +61,7 @@ fn daemon_mounts_and_reconciles_cas_on_boot() {
 
 #[test]
 fn daemon_recovers_from_a_store_torn_mid_publication() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let cas = dir.path().join("cas");
 
     // Crash a publication mid-flight against the exact store the daemon

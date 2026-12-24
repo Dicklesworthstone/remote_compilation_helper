@@ -1909,6 +1909,7 @@ mod tests {
             crate::edge::server::write_bounded_log_line(
                 &writer,
                 &json!({"kind":"canonical-service-queued","ticket":1}).to_string(),
+                start + crate::edge::server::LOG_LINE_BUDGET,
             )
             .unwrap_err()
             .kind(),

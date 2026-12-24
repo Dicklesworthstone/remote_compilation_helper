@@ -58,6 +58,17 @@ fn stage_minimal_rustc(host_toolchain: &std::path::Path) -> std::sync::Arc<tempf
     staged
 }
 
+/// The worker keeps runtime files only in a folder that group and others cannot
+/// write. A plain tempdir follows the umask, which is 002 on the workers where
+/// rch does not log in as root.
+fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
 fn copy_minimal_rustc(host_toolchain: &std::path::Path) -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let staged = tempfile::Builder::new()
@@ -789,7 +800,7 @@ pub const INCLUDED: &str = include_str!("message.txt");
         };
         let cargo_home = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let spills = tempfile::tempdir().unwrap();
+        let spills = private_tempdir();
         let task = ExecutionTask::spawn_with_artifacts(
             request_id,
             Duration::from_secs(240),
@@ -1322,7 +1333,7 @@ pub const SOURCE: &str = file!();
         };
         let cargo_home = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
-        let spills = tempfile::tempdir().unwrap();
+        let spills = private_tempdir();
         let task = ExecutionTask::spawn_with_artifacts(
             request_id,
             Duration::from_secs(240),
