@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const MAX_INCREMENTAL_ENTRIES: usize = 100_000;
@@ -25,6 +27,12 @@ const MAX_WALKED_CACHE_ENTRIES: usize = 25_000;
 const LATE_SAMPLE_WRITE_RATE: u64 = 8 * 1024 * 1024 * 1024;
 /// Write rate assumed for one build's own output between two walks.
 const BUILD_WRITE_RATE: u64 = 512 * 1024 * 1024;
+/// How long one thread walks before it gets help. Most walks end before that.
+const WALK_ALONE_FOR: Duration = Duration::from_secs(1);
+/// Eight lookups at once were two to three times as fast as one on the Mac
+/// worker's network share, and sixteen were no faster than eight (bd-5hrwy).
+const WALK_HELPERS: usize = 7;
+const LOOK_UP_AT_ONCE: usize = 128;
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -672,14 +680,30 @@ pub(super) struct OutputScan {
     added: Option<u64>,
 }
 
-struct DirectoryScan {
-    file: File,
-    entries: Dir,
-    signature: Signature,
+/// A directory that [`Walker::record`] has counted and nobody has opened yet.
+struct Found {
+    name: OsString,
     relative: Option<Vec<u32>>,
+    identity: Identity,
+    signature: Signature,
     is_output_root: bool,
 }
 
+/// An open directory. Everything still to do below it holds a reference, so
+/// the last one to finish can check whether it changed during the walk.
+struct Directory {
+    file: File,
+    signature: Signature,
+    relative: Option<Vec<u32>>,
+    parent: Option<Arc<Directory>>,
+}
+
+enum Task {
+    Open(Option<Arc<Directory>>, Found),
+    LookUp(Arc<Directory>, Vec<OsString>),
+}
+
+/// What a walk has counted, in whatever order its threads found it.
 struct Walker<'a> {
     total: u64,
     output_complete: bool,
@@ -714,24 +738,20 @@ impl Walker<'_> {
         true
     }
 
-    fn enter(
+    /// Count one entry, and return it if it is a directory seen for the first
+    /// time.
+    fn record(
         &mut self,
-        parent: BorrowedFd<'_>,
-        name: &OsStr,
+        name: OsString,
         relative: Option<Vec<u32>>,
+        info: &Stat,
         is_output_root: bool,
-        observe_directory: &mut impl FnMut(),
-    ) -> Result<Option<DirectoryScan>> {
-        let info = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(info) => info,
-            Err(error) if self.skip_entry_error(error, is_output_root) => return Ok(None),
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        };
-        let identity = identity(&info);
+    ) -> Result<Option<Found>> {
+        let identity = identity(info);
         // An explicit root may also be nested below an earlier root. Its first
         // visit must retain root checks before inode deduplication can skip it.
         let is_output_root = is_output_root || self.output_roots.contains(&identity);
-        let signature = Signature::of(&info)?;
+        let signature = Signature::of(info)?;
         if let (Some(relative), Some(entries)) = (&relative, &mut self.pool_entries) {
             if entries.len() >= self.limit {
                 self.incomplete();
@@ -774,41 +794,208 @@ impl Walker<'_> {
                 records.insert(identity, signature.clone());
             }
         }
-        if FileType::from_raw_mode(info.st_mode) != FileType::Directory {
-            return Ok(None);
-        }
-        let descriptor = match rustix::fs::openat(parent, name, DIRECTORY_FLAGS, Mode::empty()) {
-            Ok(descriptor) => descriptor,
-            Err(error) if self.skip_entry_error(error, is_output_root) => {
-                // Tests may deliberately remove all permissions from their
-                // temporary directories. Keep any blocks already measured,
-                // but never certify a partial tree for pool learning. Output
-                // roots and filesystem capacity probes remain mandatory.
-                return Ok(None);
-            }
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        };
-        let file = File::from(descriptor);
-        let current = os_result(rustix::fs::fstat(&file))?;
-        if self::identity(&current) != identity {
-            return Err(Failure::unavailable("output directory changed during scan"));
-        }
-        if Signature::of(&current)? != signature {
-            self.incomplete();
-        }
-        observe_directory();
-        let entries = match Dir::read_from(&file) {
-            Ok(entries) => entries,
-            Err(error) if self.skip_entry_error(error, is_output_root) => return Ok(None),
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        };
-        Ok(Some(DirectoryScan {
-            file,
-            entries,
-            signature,
+        let is_directory = FileType::from_raw_mode(info.st_mode) == FileType::Directory;
+        Ok(is_directory.then_some(Found {
+            name,
             relative,
+            identity,
+            signature,
             is_output_root,
         }))
+    }
+}
+
+/// One walk, shared by the threads that work on it. They wait for the disk
+/// without holding the lock.
+struct Walk<'a, F> {
+    shared: Mutex<Shared<'a>>,
+    changed: Condvar,
+    looked_up: &'a AtomicU64,
+    observe_directory: Mutex<F>,
+}
+
+struct Shared<'a> {
+    walker: Walker<'a>,
+    /// The newest is taken first, which keeps few directories open.
+    tasks: Vec<Task>,
+    busy: usize,
+    failure: Option<Failure>,
+    over: bool,
+}
+
+impl<'a, F: FnMut() + Send> Walk<'a, F> {
+    fn shared(&self) -> MutexGuard<'_, Shared<'a>> {
+        self.shared.lock().expect("no thread panicked in this walk")
+    }
+
+    /// Pass over an entry that is gone or closed to this user, or fail.
+    fn skip(&self, error: rustix::io::Errno, is_output_root: bool) -> Result<()> {
+        // Tests may deliberately remove all permissions from their temporary
+        // directories. Keep any blocks already measured, but never certify a
+        // partial tree for pool learning. Output roots and filesystem
+        // capacity probes remain mandatory.
+        if self.shared().walker.skip_entry_error(error, is_output_root) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from(error).into())
+        }
+    }
+
+    fn begin(&self, root: PathBuf, relative: Option<Vec<u32>>) -> Result<()> {
+        match rustix::fs::statat(rustix::fs::CWD, &root, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(info) => {
+                let mut shared = self.shared();
+                let root = root.into_os_string();
+                let found = shared.walker.record(root, relative, &info, true)?;
+                (shared.tasks).extend(found.map(|found| Task::Open(None, found)));
+                Ok(())
+            }
+            Err(error) => self.skip(error, true),
+        }
+    }
+
+    fn open(&self, parent: Option<Arc<Directory>>, mut found: Found) -> Result<Vec<Task>> {
+        let at = (parent.as_ref()).map_or(rustix::fs::CWD, |parent| parent.file.as_fd());
+        let file = match rustix::fs::openat(at, &found.name, DIRECTORY_FLAGS, Mode::empty()) {
+            Ok(descriptor) => File::from(descriptor),
+            Err(error) => {
+                self.skip(error, found.is_output_root)?;
+                return Ok(Vec::new());
+            }
+        };
+        let current = os_result(rustix::fs::fstat(&file))?;
+        if identity(&current) != found.identity {
+            if found.is_output_root {
+                return Err(Failure::unavailable("output directory changed during scan"));
+            }
+            // A build may replace its directories at any time, and this one
+            // waited for a free thread. Count what is there now as well.
+            let mut shared = self.shared();
+            shared.walker.incomplete();
+            let replaced = (shared.walker).record(found.name, found.relative, &current, false)?;
+            let Some(replacement) = replaced else {
+                return Ok(Vec::new());
+            };
+            found = replacement;
+        } else if Signature::of(&current)? != found.signature {
+            self.shared().walker.incomplete();
+        }
+        (self.observe_directory.lock().expect("no observer panicked"))();
+        let entries = match Dir::read_from(&file) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.skip(error, found.is_output_root)?;
+                return Ok(Vec::new());
+            }
+        };
+        let directory = Arc::new(Directory {
+            file,
+            signature: found.signature,
+            relative: found.relative,
+            parent,
+        });
+        let mut tasks = Vec::new();
+        let mut names = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) if matches!(entry.file_name().to_bytes(), b"." | b"..") => {}
+                Ok(entry) => {
+                    names.push(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned());
+                    if names.len() == LOOK_UP_AT_ONCE {
+                        let names = std::mem::take(&mut names);
+                        tasks.push(Task::LookUp(Arc::clone(&directory), names));
+                    }
+                }
+                Err(error) => {
+                    self.skip(error, found.is_output_root)?;
+                    break;
+                }
+            }
+        }
+        if !names.is_empty() {
+            tasks.push(Task::LookUp(Arc::clone(&directory), names));
+        }
+        self.finish(directory)?;
+        Ok(tasks)
+    }
+
+    fn look_up(&self, directory: Arc<Directory>, names: Vec<OsString>) -> Result<Vec<Task>> {
+        let mut entries = Vec::with_capacity(names.len());
+        for name in names {
+            match rustix::fs::statat(&directory.file, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(info) => {
+                    let relative = directory.relative.as_ref().map(|parent| {
+                        let mut child = parent.clone();
+                        child.push(u32::from('/'));
+                        child.extend(path_codepoints(name.as_bytes()));
+                        child
+                    });
+                    entries.push((name, relative, info));
+                }
+                Err(error) => self.skip(error, false)?,
+            }
+            self.looked_up.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut tasks = Vec::new();
+        let mut shared = self.shared();
+        for (name, relative, info) in entries {
+            if let Some(found) = shared.walker.record(name, relative, &info, false)? {
+                tasks.push(Task::Open(Some(Arc::clone(&directory)), found));
+            }
+        }
+        drop(shared);
+        self.finish(directory)?;
+        Ok(tasks)
+    }
+
+    /// Let go of a directory. The last to do so checks that it is unchanged,
+    /// and lets go of the one above it.
+    fn finish(&self, directory: Arc<Directory>) -> Result<()> {
+        let mut above = Some(directory);
+        while let Some(finished) = above.and_then(Arc::into_inner) {
+            if Signature::of(&os_result(rustix::fs::fstat(&finished.file))?)? != finished.signature
+            {
+                self.shared().walker.incomplete();
+            }
+            above = finished.parent;
+        }
+        Ok(())
+    }
+
+    /// Do one task, or return false when there will be none. A helper waits
+    /// for the end of the walk, the walk's own thread only until this root is
+    /// done.
+    fn step(&self, helper: bool) -> bool {
+        let mut shared = self.shared();
+        let task = loop {
+            if shared.over || shared.failure.is_some() {
+                return false;
+            }
+            if let Some(task) = shared.tasks.pop() {
+                break task;
+            }
+            if !helper && shared.busy == 0 {
+                return false;
+            }
+            shared = (self.changed.wait(shared)).expect("no thread panicked in this walk");
+        };
+        shared.busy += 1;
+        drop(shared);
+        let result = match task {
+            Task::Open(parent, found) => self.open(parent, found),
+            Task::LookUp(directory, names) => self.look_up(directory, names),
+        };
+        let mut shared = self.shared();
+        shared.busy -= 1;
+        match result {
+            Ok(tasks) => shared.tasks.extend(tasks),
+            Err(failure) => {
+                shared.failure.get_or_insert(failure);
+            }
+        }
+        drop(shared);
+        self.changed.notify_all();
+        true
     }
 }
 
@@ -817,11 +1004,35 @@ fn measure_outputs(
     target: &Path,
     baseline: Option<&Records>,
     limit: usize,
-    mut observe_directory: impl FnMut(),
+    observe_directory: impl FnMut() + Send,
+) -> Result<OutputScan> {
+    walk_outputs(
+        paths,
+        target,
+        baseline,
+        limit,
+        WALK_ALONE_FOR,
+        &AtomicU64::new(0),
+        observe_directory,
+    )
+}
+
+/// A network share answers each lookup after a round trip, which made one
+/// thread too slow for a large output (bd-5hrwy). A walk that is not done
+/// after `alone` therefore gets helpers. `looked_up` counts the entries while
+/// it runs.
+fn walk_outputs(
+    paths: &[PathBuf],
+    target: &Path,
+    baseline: Option<&Records>,
+    limit: usize,
+    alone: Duration,
+    looked_up: &AtomicU64,
+    observe_directory: impl FnMut() + Send,
 ) -> Result<OutputScan> {
     let bindings = output_bindings(paths)?;
     let devices = bindings.values().map(|identity| identity.0).collect();
-    let mut walker = Walker {
+    let walker = Walker {
         total: 0,
         output_complete: true,
         added: baseline.map(|_| 0),
@@ -838,54 +1049,44 @@ fn measure_outputs(
     for path in paths {
         push_unique(&mut ordered, path.clone());
     }
-    for path in ordered {
-        let relative = (path == target).then(|| vec![u32::from('.')]);
-        let first = walker.enter(
-            rustix::fs::CWD,
-            path.as_os_str(),
-            relative,
-            true,
-            &mut observe_directory,
-        )?;
-        let mut pending: Vec<DirectoryScan> = first.into_iter().collect();
-        while let Some(directory) = pending.last_mut() {
-            match directory.entries.next() {
-                Some(Ok(entry)) => {
-                    let name = entry.file_name().to_bytes();
-                    if matches!(name, b"." | b"..") {
-                        continue;
-                    }
-                    let relative = directory.relative.as_ref().map(|parent| {
-                        let mut child = parent.clone();
-                        child.push(u32::from('/'));
-                        child.extend(path_codepoints(name));
-                        child
-                    });
-                    if let Some(child) = walker.enter(
-                        directory.file.as_fd(),
-                        OsStr::from_bytes(name),
-                        relative,
-                        false,
-                        &mut observe_directory,
-                    )? {
-                        pending.push(child);
-                    }
-                }
-                Some(Err(error)) if walker.skip_entry_error(error, directory.is_output_root) => {
-                    pending.pop();
-                }
-                Some(Err(error)) => return Err(std::io::Error::from(error).into()),
-                None => {
-                    let finished = pending.pop().expect("active directory");
-                    if Signature::of(&os_result(rustix::fs::fstat(&finished.file))?)?
-                        != finished.signature
-                    {
-                        walker.incomplete();
+    let walk = Walk {
+        shared: Mutex::new(Shared {
+            walker,
+            tasks: Vec::new(),
+            busy: 0,
+            failure: None,
+            over: false,
+        }),
+        changed: Condvar::new(),
+        looked_up,
+        observe_directory: Mutex::new(observe_directory),
+    };
+    let began = Instant::now();
+    let walked = thread::scope(|scope| {
+        let mut alone = Some(alone);
+        // One root after the other: a file that several of them reach belongs
+        // to the first, and that is the target.
+        let walked = ordered.into_iter().try_for_each(|path| {
+            let relative = (path == target).then(|| vec![u32::from('.')]);
+            walk.begin(path, relative)?;
+            while walk.step(false) {
+                if alone.take_if(|alone| began.elapsed() >= *alone).is_some() {
+                    for _ in 0..WALK_HELPERS {
+                        // Without another thread the walk is only slower.
+                        let _ =
+                            thread::Builder::new().spawn_scoped(scope, || while walk.step(true) {});
                     }
                 }
             }
-        }
-    }
+            walk.shared().failure.take().map_or(Ok(()), Err)
+        });
+        walk.shared().over = true;
+        walk.changed.notify_all();
+        walked
+    });
+    walked?;
+    let shared = walk.shared.into_inner();
+    let walker = shared.expect("no thread panicked in this walk").walker;
     Ok(OutputScan {
         total: walker.total,
         output_complete: walker.output_complete,
@@ -917,12 +1118,14 @@ pub(super) struct Scanner {
 }
 
 impl Scanner {
+    /// The first scan counts its lookups in `looked_up` while it runs.
     pub(super) fn new(
         target: &Path,
         probes: &[PathBuf],
         outputs: &[PathBuf],
         cargo: Option<&Value>,
         boot: &str,
+        looked_up: &AtomicU64,
     ) -> Result<Self> {
         Self::with_limits(
             target,
@@ -933,6 +1136,7 @@ impl Scanner {
             std::env::var_os("RCH_CH_BASE").as_deref(),
             MAX_WALKED_CACHE_ENTRIES,
             MAX_INCREMENTAL_ENTRIES,
+            looked_up,
         )
     }
 
@@ -946,6 +1150,7 @@ impl Scanner {
         cargo_base: Option<&OsStr>,
         cache_limit: usize,
         record_limit: usize,
+        looked_up: &AtomicU64,
     ) -> Result<Self> {
         let (cache_outputs, cargo_aliases) = prepare_cargo_cache_roots(cargo, cargo_base)?;
         let mut selected_outputs = vec![target.to_owned()];
@@ -989,7 +1194,15 @@ impl Scanner {
         (scanner._held_outputs, scanner.initial) = (|| {
             let held = hold_outputs(&scanner.outputs, &scanner.bindings)?;
             scanner.verify_bindings()?;
-            let initial = measure_outputs(&scanner.outputs, target, None, record_limit, || {})?;
+            let initial = walk_outputs(
+                &scanner.outputs,
+                target,
+                None,
+                record_limit,
+                WALK_ALONE_FOR,
+                looked_up,
+                || {},
+            )?;
             scanner.verify_bindings()?;
             Ok((held, initial))
         })()
@@ -1478,7 +1691,16 @@ mod tests {
     }
 
     fn scanner(target: &Path, outputs: &[PathBuf]) -> Scanner {
-        Scanner::new(target, &[target.to_owned()], outputs, None, "test-boot").unwrap()
+        let probes = [target.to_owned()];
+        Scanner::new(
+            target,
+            &probes,
+            outputs,
+            None,
+            "test-boot",
+            &AtomicU64::new(0),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1717,6 +1939,102 @@ mod tests {
         assert_eq!(target_only.records.as_ref().unwrap().len(), 3);
     }
 
+    /// bd-5hrwy: a slow walk gets helpers, and they change nothing but the time.
+    #[test]
+    fn a_walk_with_helpers_counts_what_one_thread_counts() {
+        let (root, target) = tree();
+        let source = root.path().join("source");
+        fs::create_dir(&source).unwrap();
+        // More names than one thread looks up at once.
+        for file in 0..3 * LOOK_UP_AT_ONCE {
+            write_output(&target.join(format!("flat-{file}")), 1024);
+        }
+        for branch in 0..40 {
+            let deep = target.join(format!("branch-{branch}/a/b"));
+            fs::create_dir_all(&deep).unwrap();
+            write_output(&deep.join("artifact"), 16 * 1024);
+            fs::hard_link(deep.join("artifact"), source.join(format!("{branch}"))).unwrap();
+        }
+        let outputs = [source, target.join("branch-0"), target.clone()];
+        let before = scanner(&target, &outputs);
+        let added = write_output(&target.join("branch-7/new"), 64 * 1024);
+
+        let walk = |alone| {
+            let looked_up = AtomicU64::new(0);
+            let mut threads = std::collections::HashSet::new();
+            let scan = walk_outputs(
+                &outputs,
+                &target,
+                before.initial.records.as_deref(),
+                MAX_INCREMENTAL_ENTRIES,
+                alone,
+                &looked_up,
+                || {
+                    threads.insert(thread::current().id());
+                    thread::sleep(Duration::from_millis(1));
+                },
+            )
+            .unwrap();
+            // Every file of the source directory is a link to one counted in
+            // the target, and the two roots are not looked up from a listing.
+            let entries = scan.records.as_ref().unwrap().len() + 40 - 2;
+            assert_eq!(looked_up.into_inner(), entries as u64);
+            (scan, threads.len())
+        };
+        let (single, threads) = walk(Duration::MAX);
+        assert_eq!(threads, 1);
+        let (helped, threads) = walk(Duration::ZERO);
+        assert!(threads > 1);
+        assert!(single.output_complete && helped.output_complete);
+        assert!(single.added.unwrap() >= added);
+        assert_eq!(helped.added, single.added);
+        assert_eq!(helped.total, single.total);
+        assert_eq!(helped.pool_bytes, single.pool_bytes);
+        assert!(single.pool_state.is_some());
+        assert_eq!(helped.pool_state, single.pool_state);
+        // The target, 40 branches of three directories and one file each, the
+        // flat files, the new file and the source directory.
+        let entries = 1 + 40 * 4 + 3 * LOOK_UP_AT_ONCE + 1 + 1;
+        assert_eq!(single.records.as_ref().unwrap().len(), entries);
+        assert_eq!(helped.records, single.records);
+    }
+
+    /// A build replaces directories while they wait for a free thread.
+    #[test]
+    fn a_directory_replaced_during_the_walk_is_counted_and_does_not_end_it() {
+        let (root, target) = tree();
+        let both = ["one", "two"];
+        for name in both {
+            fs::create_dir(target.join(name)).unwrap();
+        }
+        let value = scanner(&target, &[]);
+        let mut opened = 0;
+        let mut added = u64::MAX;
+        let scan = measure_outputs(
+            &value.outputs,
+            &target,
+            value.initial.records.as_deref(),
+            100,
+            || {
+                // The target, then one of the two. The other one still waits.
+                opened += 1;
+                if opened == 2 {
+                    for name in both {
+                        fs::rename(target.join(name), root.path().join(name)).unwrap();
+                        fs::create_dir(target.join(name)).unwrap();
+                        added = added.min(write_output(&target.join(name).join("new"), 64 * 1024));
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(opened, 3);
+        assert!(scan.output_complete);
+        assert!(scan.added.unwrap() >= added);
+        assert!(scan.records.is_none());
+        assert!(scan.pool_state.is_none());
+    }
+
     #[test]
     fn scan_never_follows_arbitrary_symlinks_and_accepts_non_utf8_names() {
         let (root, target) = tree();
@@ -1739,7 +2057,8 @@ mod tests {
         let (root, target) = tree();
         let alias = root.path().join("alias");
         symlink(&target, &alias).unwrap();
-        assert!(Scanner::new(&alias, std::slice::from_ref(&alias), &[], None, "boot").is_err());
+        let probes = std::slice::from_ref(&alias);
+        assert!(Scanner::new(&alias, probes, &[], None, "boot", &AtomicU64::new(0)).is_err());
         let value = scanner(&target, &[]);
         fs::rename(&target, root.path().join("retained-target")).unwrap();
         fs::create_dir(&target).unwrap();
@@ -1961,6 +2280,7 @@ mod tests {
             None,
             25_000,
             1,
+            &AtomicU64::new(0),
         )
         .unwrap();
         let failure = Accounting::new(MIB, 0, &incomplete, None, true)
@@ -2607,6 +2927,7 @@ mod tests {
             Some(base.as_os_str()),
             4,
             100,
+            &AtomicU64::new(0),
         )
         .unwrap();
         assert_eq!(bounded.outputs, std::slice::from_ref(&target));
@@ -2620,6 +2941,7 @@ mod tests {
             Some(base.as_os_str()),
             5,
             100,
+            &AtomicU64::new(0),
         )
         .unwrap();
         assert!(roots.iter().all(|path| walked.outputs.contains(path)));
@@ -2653,6 +2975,7 @@ mod tests {
             Some(base.as_os_str()),
             100,
             100,
+            &AtomicU64::new(0),
         )
         .unwrap();
         assert_eq!(value.outputs.as_slice(), std::slice::from_ref(&target));
@@ -2676,6 +2999,7 @@ mod tests {
                 Some(base.as_os_str()),
                 100,
                 100,
+                &AtomicU64::new(0),
             )
             .is_err(),
             "managed cache roots still require a real filesystem probe"
@@ -2699,6 +3023,7 @@ mod tests {
             Some(base.as_os_str()),
             100,
             100,
+            &AtomicU64::new(0),
         )
         .unwrap();
         let mut too_small = Accounting::new(cache_bytes, 0, &value, None, false).unwrap();
@@ -2727,6 +3052,7 @@ mod tests {
             std::slice::from_ref(&source),
             None,
             "boot",
+            &AtomicU64::new(0),
         )
         .unwrap();
         assert!(value.paths.contains(&source));
