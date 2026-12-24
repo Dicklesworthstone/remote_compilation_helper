@@ -3317,7 +3317,9 @@ pub struct CircuitBreakerConfig {
     pub open_cooldown_max_secs: u64,
     /// Minimum interval between single SSH recovery attempts for an offline
     /// worker. Health checks own these attempts; other background services stay
-    /// quiet. A longer `open_cooldown_secs` also applies to these probes.
+    /// quiet. A longer `open_cooldown_secs` also applies to these probes. One
+    /// probe per outage may come earlier, when a worker that went offline at
+    /// about the same time connects again.
     #[serde(default = "default_recovery_probe_interval_secs")]
     pub recovery_probe_interval_secs: u64,
 }

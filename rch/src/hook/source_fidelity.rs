@@ -1188,7 +1188,10 @@ pub(super) async fn coalesce_source_content_plan(
                 pipeline = pipeline.with_owned_source_materialization();
             }
             if entry.mode == SyncClosureMode::WorkspaceMetadata {
-                pipeline = pipeline.with_sync_include_patterns(workspace_metadata_sync_patterns());
+                // Without the other files of that folder: the enclosing root
+                // uploads them, or its own exclusions leave them out on purpose.
+                pipeline =
+                    pipeline.with_workspace_metadata_selection(workspace_metadata_sync_patterns());
             }
             captures.insert(
                 index,
