@@ -19585,6 +19585,16 @@ printf 'cargo 1.99.0\n'
             w_x.release_slots(4).await;
         }
 
+        /// How long this thread has been ready to run without a CPU to run on.
+        /// Other work on a busy worker causes that, not the code a test times.
+        /// Sleeping and waiting for a lock are not part of it. Zero off Linux.
+        fn waited_for_cpu() -> Duration {
+            std::fs::read_to_string("/proc/thread-self/schedstat")
+                .ok()
+                .and_then(|stat| stat.split_whitespace().nth(1)?.parse().ok())
+                .map_or(Duration::ZERO, Duration::from_nanos)
+        }
+
         #[tokio::test]
         async fn test_convergence_selection_latency_stays_within_10ms_budget() {
             let pool = WorkerPool::new();
@@ -19638,6 +19648,7 @@ printf 'cargo 1.99.0\n'
             };
             let request = make_selection_request("app");
 
+            let waited_before = waited_for_cpu();
             let start = Instant::now();
             for _ in 0..50 {
                 let res = selector
@@ -19645,10 +19656,12 @@ printf 'cargo 1.99.0\n'
                     .await;
                 assert!(res.worker.is_some());
             }
-            let mean_ms = start.elapsed().as_secs_f64() * 1000.0 / 50.0;
+            let elapsed = start.elapsed();
+            let waited = waited_for_cpu().saturating_sub(waited_before);
+            let mean_ms = elapsed.saturating_sub(waited).as_secs_f64() * 1000.0 / 50.0;
             assert!(
                 mean_ms < 10.0,
-                "closure-scoped selection must stay well within 10ms budget (observed mean {mean_ms:.3}ms)"
+                "closure-scoped selection must stay well within 10ms budget (observed mean {mean_ms:.3}ms, and {waited:?} of {elapsed:?} waiting for a CPU)"
             );
         }
     }

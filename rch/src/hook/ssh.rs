@@ -3860,8 +3860,7 @@ mod tests {
                         "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
                         shell_escape::escape(reached_wait.to_string_lossy()),
                     );
-                    fs::write(&worker, script).unwrap();
-                    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+                    rch_common::testing::write_program(&worker, script, 0o700);
                 }
                 let output = fixture.run("source", None, &worker);
                 assert_eq!(
@@ -4468,15 +4467,13 @@ exec sleep 30
             return;
         }
 
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
         let root = dir.path().join("root with ' quotes; $cash `echo nope`");
         std::fs::create_dir(&root).unwrap();
-        let ssh = bin.join("ssh");
-        std::fs::write(
-            &ssh,
+        rch_common::testing::write_program(
+            &bin.join("ssh"),
             r#"#!/bin/sh
 set -eu
 LC_ALL=C
@@ -4528,9 +4525,8 @@ RCH_TEST_SUDO
 cat "$RCH_OWNERSHIP_TEST_DIR/payload"
 } | /bin/sh -c "$remote"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let old_path = std::env::var_os("PATH").unwrap_or_default();
         let paths = std::iter::once(bin).chain(std::env::split_paths(&old_path));
         let path = std::env::join_paths(paths).unwrap();
@@ -4777,7 +4773,6 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     #[cfg(unix)]
     #[test]
     fn remote_execution_probe_keeps_flock_failures_distinct_from_contention() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
         let directory = tempfile::tempdir().unwrap();
@@ -4793,13 +4788,11 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
             directory.path().join("receipt").to_str().unwrap(),
         )
         .unwrap();
-        let flock = bin.join("flock");
-        std::fs::write(
-            &flock,
+        rch_common::testing::write_program(
+            &bin.join("flock"),
             "#!/bin/sh\n[ \"$1\" = -n ] && [ \"$2\" = -E ] && [ \"$3\" = 75 ] || exit 99\nexit \"$RCH_TEST_FLOCK_STATUS\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&flock, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         for status in [1, 2, 66, 69, 75, 127] {
             let output = Command::new("/bin/sh")
                 .args(["-c", &script])
@@ -5390,8 +5383,6 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     #[cfg(unix)]
     #[test]
     fn source_upload_requires_matching_native_worker_before_receiver() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         for probe in [
             None,
             Some("exit 2"),
@@ -5410,8 +5401,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
                     "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
                     shell_escape::escape(reached.to_string_lossy()),
                 );
-                std::fs::write(&worker, script).unwrap();
-                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+                rch_common::testing::write_program(&worker, script, 0o700);
             }
             let prefix = source_authority_upload_prefix_at(
                 directory.path().join("registry").to_str().unwrap(),
@@ -5437,8 +5427,6 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
     #[cfg(unix)]
     #[test]
     fn terminal_cancellation_requires_matching_native_settlement_worker() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         for probe in [
             None,
             Some("exit 2"),
@@ -5457,8 +5445,7 @@ cat "$RCH_OWNERSHIP_TEST_DIR/payload"
                     "#!/bin/sh\nif [ \"$2\" = probe ]; then {probe}; exit $?; fi\nprintf called > {}; exit 98\n",
                     shell_escape::escape(reached.to_string_lossy()),
                 );
-                std::fs::write(&worker, script).unwrap();
-                std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+                rch_common::testing::write_program(&worker, script, 0o700);
             }
             let command = source_cancellation_settlement_command(
                 directory.path().join("current").to_str().unwrap(),
@@ -6464,13 +6451,13 @@ printf 'legacy identity escaped its fence\n' > "$marker"
             // Utility sync must never be invoked: uutils may flush the whole
             // machine even with a file operand. The wrapper otherwise delegates
             // to the native worker's fsync, injecting only the named failure.
-            std::fs::write(
-                bin.join("sync"),
+            rch_common::testing::write_program(
+                &bin.join("sync"),
                 "#!/bin/sh\necho unexpected-global-sync >&2\nexit 97\n",
-            )
-            .unwrap();
-            std::fs::write(
-                bin.join("rch-wkr"),
+                0o755,
+            );
+            rch_common::testing::write_program(
+                &bin.join("rch-wkr"),
                 r#"#!/bin/sh
 if [ "$1" = file-sync ] && [ "$2" != probe ]; then
     for path do
@@ -6481,12 +6468,8 @@ if [ "$1" = file-sync ] && [ "$2" != probe ]; then
 fi
 exec "$RCH_TEST_REAL_WKR" "$@"
 "#,
-            )
-            .unwrap();
-            for name in ["sync", "rch-wkr"] {
-                std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
-            }
+                0o755,
+            );
             let roots = vec![source.display().to_string()];
             let command =
                 source_intent_command(registry.to_str().unwrap(), &roots, "ba01", "acquire")
@@ -6523,7 +6506,6 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[cfg(unix)]
     #[test]
     fn source_registry_setup_flushes_plainly_only_where_the_worker_cannot_confirm() {
-        use std::os::unix::fs::PermissionsExt;
         let root = private_tempdir();
         let root = std::fs::canonicalize(root.path()).unwrap();
         let real = shell_escape::escape(
@@ -6540,7 +6522,7 @@ exec "$RCH_TEST_REAL_WKR" "$@"
         ] {
             let registry = root.join(case);
             let worker = root.join(format!("{case}-worker"));
-            std::fs::write(
+            rch_common::testing::write_program(
                 &worker,
                 format!(
                     "#!/bin/sh\n\
@@ -6551,9 +6533,8 @@ exec "$RCH_TEST_REAL_WKR" "$@"
                      exec {real} \"$@\"\n",
                     log.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+                0o700,
+            );
             for round in 0..2 {
                 std::fs::write(&log, "").unwrap();
                 let output = std::process::Command::new("sh")
@@ -8648,15 +8629,12 @@ exec "$RCH_TEST_REAL_WKR" "$@"
     #[test]
     #[cfg(unix)]
     fn preflight_reader_chooses_once_before_consuming_stdin() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let _guard = test_guard!();
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path();
         let install = |name: &str, body: &str| {
-            let path = bin.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = format!("#!/bin/sh\n{body}\n");
+            rch_common::testing::write_program(&bin.join(name), script, 0o755);
         };
         // Run the real dispatch conditional, intercepting only its final
         // reader. Simulate a probe that consumed stdin and refused the job.
@@ -9387,8 +9365,6 @@ exec /bin/ln \"$@\"\n",
         // exits 1, the probe MUST report CheckUnavailable (never Healthy).
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-
             let scratch = tempfile::tempdir().expect("temp dir");
             let fake_bin = scratch.path().join("bin");
             let mirror = scratch.path().join("mirror");
@@ -9397,8 +9373,7 @@ exec /bin/ln \"$@\"\n",
             std::fs::write(mirror.join("marker"), b"x").unwrap();
 
             let fake_sudo = fake_bin.join("sudo");
-            std::fs::write(&fake_sudo, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&fake_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            rch_common::testing::write_program(&fake_sudo, "#!/bin/sh\nexit 1\n", 0o755);
 
             let missing_wkr = scratch.path().join("no-such-rch-wkr");
             let output = std::process::Command::new("sh")
