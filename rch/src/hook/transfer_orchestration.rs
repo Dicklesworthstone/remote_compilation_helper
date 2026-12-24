@@ -3064,8 +3064,16 @@ async fn execute_remote_compilation_inner(
             }
         }
         if entry.mode == SyncClosureMode::WorkspaceMetadata {
-            root_pipeline =
-                root_pipeline.with_sync_include_patterns(workspace_metadata_sync_patterns());
+            let patterns = workspace_metadata_sync_patterns();
+            root_pipeline = if root_overlay.is_some() {
+                // The base commit already has the other files of this folder, and
+                // the overlay's receipt binds its exclusions to its deletions.
+                root_pipeline.with_sync_include_patterns(patterns)
+            } else {
+                root_pipeline
+                    .with_workspace_metadata_selection(patterns)
+                    .with_workspace_root_files()
+            };
             root_pipeline = root_pipeline.with_env_allowlist(effective_env_allowlist.clone());
         }
         if entry.is_primary {

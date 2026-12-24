@@ -410,7 +410,19 @@ struct WorkerTransportState {
     connected: bool,
     positive_evidence: Option<TransportProbeDeadline>,
     next_probe: Option<TransportProbeDeadline>,
+    /// First failure of the current run of failed connections.
+    failing_since: Option<tokio::time::Instant>,
+    /// `failing_since` of the outage that the last connection ended, until
+    /// [`EndpointTransports::grant_early_probes`] has used it.
+    recovered_from: Option<tokio::time::Instant>,
+    /// This outage has already had its one early probe.
+    early_probe_granted: bool,
 }
+
+/// Endpoints whose failures began this close together count as one outage.
+/// Health checks reach every worker once per interval (30 s by default) and a
+/// probe can take 10 s to fail, so a lost network shows up within 40 s.
+const SHARED_OUTAGE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct RecoveryTransportPolicy {
@@ -553,7 +565,13 @@ impl EndpointTransport {
         if connected {
             state.failures = 0;
             state.down = false;
+            state.recovered_from = state.failing_since.take();
+            state.early_probe_granted = false;
         } else {
+            state
+                .failing_since
+                .get_or_insert_with(tokio::time::Instant::now);
+            state.recovered_from = None;
             state.failures = state.failures.saturating_add(1);
             state.down |= state.failures >= circuit.failure_threshold.max(1);
         }
@@ -626,6 +644,42 @@ impl EndpointTransports {
             .entry(identity)
             .or_insert_with(|| Arc::new(EndpointTransport::new()))
             .clone()
+    }
+
+    /// Endpoints that failed together most likely lost this dispatcher's own
+    /// network and not their hosts. When one of them connects again, each of
+    /// the others gets one probe now instead of at the end of its recovery
+    /// interval (bd-n3tdr). A host that is really offline costs one extra
+    /// attempt per outage. Returns the number of endpoints that are now due.
+    async fn grant_early_probes(&self, recovered: &EndpointTransport) -> usize {
+        let Some(lost_at) = recovered.state.lock().await.recovered_from.take() else {
+            return 0;
+        };
+        let endpoints: Vec<_> = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let mut granted = 0;
+        for endpoint in endpoints {
+            // A running probe owns its next deadline. Its endpoint can still
+            // get the early probe from the next one that connects.
+            let Ok(_idle) = endpoint.probe.try_lock() else {
+                continue;
+            };
+            let mut state = endpoint.state.lock().await;
+            let lost_together = state.failing_since.is_some_and(|since| {
+                since.max(lost_at).duration_since(since.min(lost_at)) <= SHARED_OUTAGE_WINDOW
+            });
+            if state.down && lost_together && !state.early_probe_granted {
+                state.early_probe_granted = true;
+                state.next_probe = None;
+                granted += 1;
+            }
+        }
+        granted
     }
 }
 
@@ -1757,6 +1811,17 @@ impl WorkerState {
             )
             .await,
         )
+    }
+
+    /// Call after a successful health probe was published, without any lock of
+    /// this worker. The caller wakes the monitors if endpoints became due.
+    pub(crate) async fn grant_early_probes_after_recovery(
+        &self,
+        permit: &HealthProbePermit,
+    ) -> usize {
+        self.endpoint_transports
+            .grant_early_probes(&permit.transport)
+            .await
     }
 
     async fn record_transport_result_for(
@@ -8014,6 +8079,159 @@ mod tests {
             Some(7)
         );
         assert_eq!(worker.used_slots(), 3);
+    }
+
+    const OUTAGE_HEARTBEAT: Duration = Duration::from_secs(30);
+
+    fn outage_circuit() -> CircuitBreakerConfig {
+        CircuitBreakerConfig {
+            failure_threshold: 1,
+            ..Default::default()
+        }
+    }
+
+    async fn outage_pool<const N: usize>(names: [&str; N]) -> [Arc<WorkerState>; N] {
+        let pool = WorkerPool::new();
+        for name in names {
+            pool.add_worker(recovered_worker_config(name, 4)).await;
+        }
+        let mut workers = Vec::new();
+        for name in names {
+            workers.push(pool.get(&WorkerId::new(name)).await.unwrap());
+        }
+        workers.try_into().unwrap()
+    }
+
+    /// Publish a health probe that is due, as the monitor does. Returns how
+    /// many other endpoints it made due.
+    async fn publish_due_probe(worker: &WorkerState, connected: bool) -> usize {
+        let permit = start_due_probe(worker).await;
+        publish_probe(worker, &permit, connected).await
+    }
+
+    async fn start_due_probe(worker: &WorkerState) -> HealthProbePermit {
+        worker
+            .health_probe_permit(OUTAGE_HEARTBEAT, &outage_circuit())
+            .await
+            .expect("the probe must be due")
+    }
+
+    async fn publish_probe(
+        worker: &WorkerState,
+        permit: &HealthProbePermit,
+        connected: bool,
+    ) -> usize {
+        worker
+            .record_health_transport_result(permit, connected, OUTAGE_HEARTBEAT, &outage_circuit())
+            .await
+            .unwrap();
+        worker.grant_early_probes_after_recovery(permit).await
+    }
+
+    async fn make_probe_due(worker: &WorkerState) {
+        worker.transport().state.lock().await.next_probe = None;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_probe_is_granted_once_and_only_to_endpoints_lost_together() {
+        let interval = outage_circuit().recovery_probe_interval();
+        let [earlier, first, second, third, later] =
+            outage_pool(["earlier", "first", "second", "third", "later"]).await;
+
+        assert_eq!(publish_due_probe(&earlier, false).await, 0);
+        tokio::time::advance(SHARED_OUTAGE_WINDOW + Duration::from_secs(1)).await;
+        assert_eq!(publish_due_probe(&first, false).await, 0);
+        assert_eq!(publish_due_probe(&second, false).await, 0);
+        tokio::time::advance(SHARED_OUTAGE_WINDOW).await;
+        assert_eq!(publish_due_probe(&third, false).await, 0);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(publish_due_probe(&later, false).await, 0);
+        tokio::time::advance(Duration::from_secs(8)).await;
+
+        make_probe_due(&first).await;
+        assert_eq!(publish_due_probe(&first, true).await, 2);
+        assert_eq!(second.next_health_probe_in().await, Some(Duration::ZERO));
+        assert_eq!(third.next_health_probe_in().await, Some(Duration::ZERO));
+        // Lost one second more than the window before and after `first`.
+        assert_eq!(
+            earlier.next_health_probe_in().await,
+            Some(interval - Duration::from_secs(130))
+        );
+        assert_eq!(
+            later.next_health_probe_in().await,
+            Some(interval - Duration::from_secs(8))
+        );
+
+        // A host that is really offline goes back to the full interval, also
+        // when another endpoint of the same outage connects after that.
+        assert_eq!(publish_due_probe(&second, false).await, 0);
+        assert_eq!(second.next_health_probe_in().await, Some(interval));
+        assert_eq!(
+            publish_due_probe(&third, true).await,
+            1,
+            "only `later` was lost within the window of `third` and had no early probe"
+        );
+        assert_eq!(second.next_health_probe_in().await, Some(interval));
+        assert_eq!(later.next_health_probe_in().await, Some(Duration::ZERO));
+
+        // An ordinary heartbeat is not a recovery.
+        tokio::time::advance(OUTAGE_HEARTBEAT).await;
+        assert_eq!(publish_due_probe(&first, true).await, 0);
+        assert_eq!(
+            second.next_health_probe_in().await,
+            Some(interval - OUTAGE_HEARTBEAT)
+        );
+
+        // The next outage gets its own early probe.
+        make_probe_due(&second).await;
+        assert_eq!(publish_due_probe(&second, true).await, 0);
+        tokio::time::advance(OUTAGE_HEARTBEAT).await;
+        assert_eq!(publish_due_probe(&second, false).await, 0);
+        assert_eq!(publish_due_probe(&first, false).await, 0);
+        make_probe_due(&first).await;
+        assert_eq!(publish_due_probe(&first, true).await, 1);
+        assert_eq!(second.next_health_probe_in().await, Some(Duration::ZERO));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_recoveries_grant_one_early_probe_and_spare_a_running_one() {
+        let circuit = outage_circuit();
+        let [left, right, waiting, probing] =
+            outage_pool(["left", "right", "waiting", "probing"]).await;
+        for worker in [&left, &right, &waiting, &probing] {
+            assert_eq!(publish_due_probe(worker, false).await, 0);
+        }
+        tokio::time::advance(Duration::from_secs(120)).await;
+        make_probe_due(&probing).await;
+        let running = start_due_probe(&probing).await;
+
+        // Both probes run at the same time, so neither endpoint is idle when
+        // the other one connects.
+        make_probe_due(&left).await;
+        make_probe_due(&right).await;
+        let left_probe = start_due_probe(&left).await;
+        let right_probe = start_due_probe(&right).await;
+        let (from_left, from_right) = tokio::join!(
+            publish_probe(&left, &left_probe, true),
+            publish_probe(&right, &right_probe, true)
+        );
+        drop((left_probe, right_probe));
+        assert_eq!(from_left + from_right, 1, "only `waiting` was available");
+        assert_eq!(waiting.next_health_probe_in().await, Some(Duration::ZERO));
+
+        // The probe that was running fails and sets its own next deadline. It
+        // had no early probe yet, so the next recovery still gives it one.
+        probing
+            .record_health_transport_result(&running, false, OUTAGE_HEARTBEAT, &circuit)
+            .await
+            .unwrap();
+        drop(running);
+        assert_eq!(
+            probing.next_health_probe_in().await,
+            Some(circuit.recovery_probe_interval())
+        );
+        assert_eq!(publish_due_probe(&waiting, true).await, 1);
+        assert_eq!(probing.next_health_probe_in().await, Some(Duration::ZERO));
     }
 
     #[tokio::test(start_paused = true)]

@@ -446,6 +446,11 @@ fi; "#
     // A configured future build directory may not exist yet. Measure its
     // closest existing ancestor, preserving the requested root in the fact,
     // so disk recovery can require evidence for every configured location.
+    // That entry may also be a plain file (a copied `rch` binary at
+    // `/tmp/rch`). No build can use it as a directory, but its filesystem is
+    // measurable, and without a measurement a worker that failed for disk could
+    // never rejoin. A dangling link stays unmeasured: its volume may be
+    // unmounted.
     let shift = DF_COUNT_SHIFT;
     for root in &spec.disk_roots {
         let q = shq(root);
@@ -455,7 +460,7 @@ fi; "#
                parent=$(dirname -- \"$rp\") || break; \
                [ \"$parent\" != \"$rp\" ] || break; rp=$parent; \
              done; \
-             if [ -d \"$rp\" ]; then \
+             if [ -d \"$rp\" ] || [ -f \"$rp\" ]; then \
                b=$(df -Pk \"$rp\" 2>/dev/null | awk 'NR==2{{{shift} \
                  print $(2+s)\";\"$(4+s)}}'); \
                i=$(df -Pi \"$rp\" 2>/dev/null | awk 'NR==1{{for(c=1;c<=NF;c++){{h=tolower($c); \
@@ -1742,13 +1747,22 @@ esac
         let parent = root.path().join("worker's build volume");
         std::fs::create_dir(&parent).unwrap();
         let future = parent.join("not-created/cargo-target");
+        // A copied binary where the build root should be, as on a worker whose
+        // `/tmp/rch` was an old `rch`: the root and a path below it.
         let not_directory = root.path().join("file");
         std::fs::write(&not_directory, b"not a build root").unwrap();
+        let below_file = not_directory.join("pool");
+        // A link into a volume that is not mounted proves nothing about it.
+        let unmounted = root.path().join("unmounted");
+        std::os::unix::fs::symlink(root.path().join("no-such-volume/rch"), &unmounted).unwrap();
         let mut spec = ProbeSpec::new("probe", "/not-installed/rch-wkr");
         spec.disk_roots = vec![
             parent.to_str().unwrap().to_owned(),
             future.to_str().unwrap().to_owned(),
             not_directory.to_str().unwrap().to_owned(),
+            below_file.to_str().unwrap().to_owned(),
+            unmounted.to_str().unwrap().to_owned(),
+            unmounted.join("pool").to_str().unwrap().to_owned(),
         ];
         let output = std::process::Command::new("sh")
             .arg("-c")
@@ -1761,14 +1775,12 @@ esac
             String::from_utf8_lossy(&output.stderr)
         );
         let facts = parse_capability_probe(std::str::from_utf8(&output.stdout).unwrap());
-        assert_eq!(facts.disk_roots.len(), 2, "{:?}", facts.disk_roots);
-        assert_eq!(facts.disk_roots[0].path, spec.disk_roots[0]);
-        assert_eq!(facts.disk_roots[1].path, spec.disk_roots[1]);
+        let measured: Vec<_> = facts.disk_roots.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(measured, spec.disk_roots[..4]);
         assert!(facts.disk_roots[0].total_bytes > 0);
-        assert_eq!(
-            facts.disk_roots[0].total_bytes,
-            facts.disk_roots[1].total_bytes
-        );
+        for other in &facts.disk_roots[1..] {
+            assert_eq!(facts.disk_roots[0].total_bytes, other.total_bytes);
+        }
         // A working `df -Pi` prints a numeric second column (0 on btrfs), so
         // the live line carries the fifth field.
         assert!(

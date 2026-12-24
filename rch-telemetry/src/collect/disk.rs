@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -353,8 +353,29 @@ pub struct DiskTelemetry {
         skip_serializing_if = "Option::is_none"
     )]
     pub io_psi_full_avg60: Option<f64>,
+    /// Missing when the worker cannot name the drives below its build folders
+    /// (older workers, ZFS, Btrfs). Optional extension like the one above.
+    #[serde(
+        default,
+        rename = "drive_utilization_v1",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drive_utilization: Option<DriveUtilization>,
     /// File descriptor statistics.
     pub fd_stats: Option<FileDescriptorStats>,
+}
+
+/// Utilization of the physical drives, split by whether builds use them.
+///
+/// Volumes such as LVM are left out. Their own figure also counts the time in
+/// which requests wait above the drive: the volume of ts1 was at 95% or more in
+/// 16 of 150 samples, the drive below it in none.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DriveUtilization {
+    /// Busiest drive below the build folders, in percent.
+    pub build_pct: f64,
+    /// Busiest other drive, in percent. Zero without another drive.
+    pub other_pct: f64,
 }
 
 impl DiskTelemetry {
@@ -375,6 +396,7 @@ impl DiskTelemetry {
             total_write_throughput_mbps,
             max_io_utilization_pct,
             io_psi_full_avg60: None,
+            drive_utilization: None,
             fd_stats,
         };
 
@@ -406,6 +428,29 @@ impl DiskTelemetry {
         }
 
         telemetry
+    }
+
+    /// Split the drives of this snapshot into those that builds use and other
+    /// physical ones. A build drive that the snapshot lacks is unknown, not
+    /// idle, so the result is then `None`.
+    pub fn split_drives(
+        &self,
+        build_drives: &BTreeSet<String>,
+        is_physical: impl Fn(&str) -> bool,
+    ) -> Option<DriveUtilization> {
+        let busiest = |build: bool| {
+            self.devices
+                .iter()
+                .filter(|d| build_drives.contains(&d.device) == build)
+                .filter(|d| build || is_physical(&d.device))
+                .map(|d| d.io_utilization_pct)
+                .fold(0.0_f64, f64::max)
+        };
+        let measured = |drive: &String| self.devices.iter().any(|d| d.device == *drive);
+        (!build_drives.is_empty() && build_drives.iter().all(measured)).then(|| DriveUtilization {
+            build_pct: busiest(true),
+            other_pct: busiest(false),
+        })
     }
 }
 
@@ -878,6 +923,47 @@ mod tests {
         }
         let idle = format!("{some}\nfull avg10=77 avg60=0 avg300=10 total=7");
         assert_eq!(io_full_avg60(&idle), Some(0.0));
+    }
+
+    #[test]
+    fn drive_utilization_leaves_volumes_out_and_needs_every_build_drive() {
+        let device = |name: &str, io_utilization_pct| DiskMetrics {
+            device: name.to_string(),
+            io_utilization_pct,
+            ..DiskMetrics::default()
+        };
+        let mut disk = DiskTelemetry::from_metrics(
+            vec![
+                device("dm-0", 100.0),
+                device("nvme0n1", 25.0),
+                device("sdb", 24.0),
+                device("sdc", 60.0),
+            ],
+            None,
+        );
+        let split = |build: &[&str]| {
+            let build = build.iter().map(ToString::to_string).collect();
+            disk.split_drives(&build, |drive| !drive.starts_with("dm-"))
+                .map(|drives| (drives.build_pct, drives.other_pct))
+        };
+        assert_eq!(split(&["nvme0n1"]), Some((25.0, 60.0)));
+        assert_eq!(split(&["sdb", "sdc"]), Some((60.0, 25.0)));
+        assert_eq!(split(&["nvme0n1", "sdb", "sdc"]), Some((60.0, 0.0)));
+        assert_eq!(split(&["nvme0n1", "sdz"]), None);
+        assert_eq!(split(&[]), None);
+
+        let older = serde_json::to_value(&disk).unwrap();
+        assert!(older.get("drive_utilization_v1").is_none());
+        let older: DiskTelemetry = serde_json::from_value(older).unwrap();
+        assert_eq!(older.drive_utilization, None);
+        disk.drive_utilization = Some(DriveUtilization {
+            build_pct: 25.0,
+            other_pct: 60.0,
+        });
+        let wire = serde_json::to_value(&disk).unwrap();
+        assert_eq!(wire["drive_utilization_v1"]["build_pct"], 25.0);
+        let received: DiskTelemetry = serde_json::from_value(wire).unwrap();
+        assert_eq!(received.drive_utilization, disk.drive_utilization);
     }
 
     #[cfg(target_os = "linux")]

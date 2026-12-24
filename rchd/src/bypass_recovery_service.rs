@@ -58,6 +58,7 @@ use rch_telemetry::remediation::{
     self, BypassTransition, RemediationAttributes, SelfHealingAction, SelfHealingOutcome,
 };
 
+use crate::disk_pressure::TMP_CRITICAL_FREE_GB;
 use crate::history::{BuildHistory, PendingDiskFault};
 use crate::telemetry::TelemetryStore;
 use crate::workers::{
@@ -484,7 +485,7 @@ pub struct BypassRecoveryConfig {
     /// SSH/probe timeout for a single capability probe or canary command.
     pub probe_timeout: Duration,
     /// Minimum free disk (GB) a worker must report on every probed root to pass
-    /// the disk dimension.
+    /// the disk dimension. See `assess_probe_facts` for `/tmp`.
     pub min_disk_free_gb: f64,
     /// Minimum free inodes a worker must report on every probed root that has
     /// a fixed inode pool. Filesystems without one (btrfs) are not checked.
@@ -823,8 +824,9 @@ impl SshRecoveryProber {
 ///
 /// `worker_binary_ok` requires the exact-path `rch-wkr` to have reported a
 /// version; `toolchain_ok` requires cargo plus every configured target/toolchain;
-/// `disk_ok` requires every probed root to clear the byte floor, and the inode
-/// floor when the root has a fixed inode pool.
+/// `disk_ok` requires every probed root to clear the byte floor (a `/tmp` beside
+/// the build disk has admission's lower one), and the inode floor when the root
+/// has a fixed inode pool.
 /// A reachable worker with a dimension we could not measure (no probed disk
 /// roots, no load fact) is not trapped on that dimension. A fully empty parse is
 /// unreachable — every dimension fails.
@@ -868,21 +870,25 @@ fn assess_probe_facts(
                 .iter()
                 .any(|have| have.starts_with(t.as_str()))
         });
-    let min_bytes = (config.min_disk_free_gb * BYTES_PER_GB) as u64;
     // A filesystem without a fixed inode pool reports zero free inodes without
     // being exhausted: btrfs reports 0 for every inode count, and Git Bash
     // reports `-` on NTFS. Such a root only needs free bytes
     // (`meets_inode_floor`); a fixed pool must also clear the inode floor.
     // Windows keeps its OS-level exemption from the Unix inode floor.
     let requires_inodes = facts.os.as_deref() != Some("windows");
-    let disk_ok = if facts.disk_roots.is_empty() {
-        true
-    } else {
-        facts.disk_roots.iter().all(|r| {
-            r.available_bytes >= min_bytes
-                && (!requires_inodes || r.meets_inode_floor(config.min_disk_inodes))
-        })
-    };
+    // `/tmp` is often a small tmpfs beside the build disk. Once a root outside
+    // it was measured, `/tmp` needs only what admission asks for. A higher
+    // floor would keep out a worker that admission accepts.
+    let builds_outside_tmp = facts.disk_roots.iter().any(|r| !is_under_tmp(&r.path));
+    let disk_ok = facts.disk_roots.iter().all(|r| {
+        let floor_gb = if builds_outside_tmp && is_under_tmp(&r.path) {
+            config.min_disk_free_gb.min(TMP_CRITICAL_FREE_GB)
+        } else {
+            config.min_disk_free_gb
+        };
+        has_free_gb(r, floor_gb)
+            && (!requires_inodes || r.meets_inode_floor(config.min_disk_inodes))
+    });
     let load_ok = load_per_core.is_none_or(|lpc| lpc <= config.max_load_per_core);
 
     RecoveryProbe {
@@ -898,6 +904,23 @@ fn assess_probe_facts(
         process_observation_ok: true,
         runtime_execution_ok: true,
     }
+}
+
+fn is_under_tmp(path: &str) -> bool {
+    std::path::Path::new(path).starts_with("/tmp")
+}
+
+fn has_free_gb(root: &rch_common::DiskRootFacts, floor_gb: f64) -> bool {
+    root.available_bytes >= (floor_gb * BYTES_PER_GB) as u64
+}
+
+/// A disk failure that named `/tmp`, or no root at all, may have filled `/tmp`.
+/// Such a worker needs the full byte floor there too before it rejoins. The
+/// named roots count even after a later incident changed the failure class.
+fn tmp_may_have_been_full(record: &BypassRecord) -> bool {
+    record.disk_roots.iter().any(|root| is_under_tmp(root))
+        || (record.failure_class == BypassFailureClass::DiskInodePressure
+            && record.disk_roots.is_empty())
 }
 
 /// A disk-failure quarantine needs affirmative measurements of every
@@ -944,6 +967,12 @@ fn assess_recovery_probe_facts(
     let mut probe = assess_probe_facts(facts, load_per_core, telemetry_ok, &config);
     if record.failure_class == BypassFailureClass::DiskInodePressure {
         probe.disk_ok &= has_complete_disk_evidence(facts, &config);
+    }
+    if tmp_may_have_been_full(record) {
+        probe.disk_ok &= facts
+            .disk_roots
+            .iter()
+            .all(|root| has_free_gb(root, config.min_disk_free_gb));
     }
     probe.process_observation_ok = !process_observation_required(record);
     probe.runtime_execution_ok = !runtime_execution_required(record);
@@ -6614,6 +6643,53 @@ mod tests {
             )
             .disk_ok
         );
+    }
+
+    /// Two workers had a tmpfs `/tmp` that admission accepted and recovery did
+    /// not, so a cancelled build kept them out of the pool for good.
+    #[test]
+    fn a_small_tmp_beside_the_build_disk_needs_only_admissions_floor() {
+        let config = BypassRecoveryConfig::default();
+        let mut facts = facts_all_good();
+        let mut set = |tmp_kb: u64, build_kb: u64| {
+            facts.disk_roots = parse_capability_probe(&format!(
+                "RCH_FACT os=linux\n\
+                 RCH_FACT disk=/tmp;16039144;{tmp_kb};744821;1048576\n\
+                 RCH_FACT disk=/tmp/rch;16039144;{tmp_kb};744821;1048576\n\
+                 RCH_FACT disk=/data/tmp/rch;629735424;{build_kb};21846647;39438480\n"
+            ))
+            .disk_roots;
+            facts.clone()
+        };
+        const GIB_KB: u64 = 1024 * 1024;
+        let measured = set(4_976_344, 49_900_096);
+        let too_small = set(2 * GIB_KB - 1, 49_900_096);
+        let build_disk_full = set(4_976_344, 5 * GIB_KB - 1);
+
+        let ok = |facts: &ProbedFacts| assess_probe_facts(facts, Some(0.1), true, &config).disk_ok;
+        assert!(ok(&measured));
+        assert!(!ok(&too_small), "admission's own /tmp floor still applies");
+        assert!(!ok(&build_disk_full), "the build disk keeps its full floor");
+
+        // Without a root outside /tmp, the builds may be in /tmp.
+        let mut only_tmp = measured.clone();
+        only_tmp.disk_roots.truncate(2);
+        assert!(!ok(&only_tmp));
+
+        let rejoins = |class, named_roots: &[&str]| {
+            let mut record = BypassRecord::new("w", "h", "u", class, T0);
+            record.disk_roots = named_roots.iter().map(|root| root.to_string()).collect();
+            assess_recovery_probe_facts(&measured, Some(0.1), true, &config, &record).disk_ok
+        };
+        assert!(rejoins(BypassFailureClass::ProcessObservation, &[]));
+        assert!(rejoins(
+            BypassFailureClass::DiskInodePressure,
+            &["/data/tmp/rch"]
+        ));
+        // A build ran out of space in /tmp, or did not say where.
+        assert!(!rejoins(BypassFailureClass::DiskInodePressure, &["/tmp"]));
+        assert!(!rejoins(BypassFailureClass::DiskInodePressure, &[]));
+        assert!(!rejoins(BypassFailureClass::Ssh, &["/tmp/build"]));
     }
 
     #[test]

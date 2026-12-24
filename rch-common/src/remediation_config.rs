@@ -240,7 +240,9 @@ pub struct AutoRejoinConfig {
     pub check_interval_secs: u64,
     /// SSH/probe timeout for a single capability probe or canary (seconds).
     pub probe_timeout_secs: u64,
-    /// Minimum free disk (GB) a worker must report on every probed root.
+    /// Minimum free disk (GB) a worker must report on every probed root. A
+    /// `/tmp` beside the build disk needs at most 2 GB, as for new builds,
+    /// unless a full `/tmp` may have caused the bypass.
     pub min_disk_free_gb: f64,
     /// Minimum free inodes a worker must report on every probed root that has
     /// a fixed inode pool. Filesystems without one (btrfs) are not checked.

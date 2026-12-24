@@ -16321,6 +16321,7 @@ fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
         helper.join("src"),
         unrelated.join("src"),
         owner_only.join("src"),
+        workspace.join("owner"),
         cargo_home.clone(),
     ] {
         fs::create_dir_all(directory).unwrap();
@@ -16336,17 +16337,24 @@ fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
         ),
         (
             workspace.join("Cargo.toml"),
-            "[package]\nname='owner_root'\nversion='0.1.0'\nedition='2021'\nbuild='owner-build.rs'\n[lib]\npath='owner-lib.rs'\n[dependencies]\nowner-only={path='../owner-only'}\n[workspace]\nresolver='2'\nmembers=['crates/needed','crates/unrelated']\ndefault-members=['crates/unrelated']\n[workspace.package]\nversion='0.1.0'\nedition='2021'\n[workspace.dependencies]\nhelper={path='crates/helper'}\nunused={package='unrelated',path='crates/unrelated'}\n",
+            "[package]\nname='owner_root'\nversion='0.1.0'\nedition='2021'\nbuild='owner/owner-build.rs'\n[lib]\npath='owner/owner-lib.rs'\n[dependencies]\nowner-only={path='../owner-only'}\n[workspace]\nresolver='2'\nmembers=['crates/needed','crates/unrelated']\ndefault-members=['crates/unrelated']\n[workspace.package]\nversion='0.1.0'\nedition='2021'\n[workspace.dependencies]\nhelper={path='crates/helper'}\nunused={package='unrelated',path='crates/unrelated'}\n",
         ),
-        (workspace.join("owner-build.rs"), "fn main() {}\n"),
-        (workspace.join("owner-lib.rs"), "pub fn owner() {}\n"),
+        (workspace.join("owner/owner-build.rs"), "fn main() {}\n"),
+        (workspace.join("owner/owner-lib.rs"), "pub fn owner() {}\n"),
+        // Like frankensim's constellation.lock: the member's build script and
+        // its source both read it from the workspace root (bd-rt7fw).
+        (workspace.join("pins.lock"), "pinned\n"),
+        (
+            member.join("build.rs"),
+            "fn main() {\n    let pins = std::path::Path::new(&std::env::var(\"CARGO_MANIFEST_DIR\").unwrap()).join(\"../../pins.lock\");\n    println!(\"cargo:rerun-if-changed={}\", pins.display());\n    println!(\"cargo:rustc-env=PINS={}\", std::fs::read_to_string(&pins).expect(\"pins.lock at the workspace root\").trim());\n}\n",
+        ),
         (
             member.join("Cargo.toml"),
             "[package]\nname='needed'\nversion.workspace=true\nedition.workspace=true\n[dependencies]\nhelper={workspace=true,path='ignored-member-path'}\n",
         ),
         (
             member.join("src/lib.rs"),
-            "pub fn answer() -> u32 { helper::answer() }\n",
+            "pub fn answer() -> u32 {\n    assert_eq!(env!(\"PINS\"), include_str!(\"../../../pins.lock\").trim());\n    helper::answer()\n}\n",
         ),
         (
             helper.join("Cargo.toml"),
@@ -16424,11 +16432,21 @@ fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
         let mut rsync = Command::new("rsync");
         rsync.arg("-a");
         if entry.mode == SyncClosureMode::WorkspaceMetadata {
-            // Exercise real rsync selection with the production include list.
-            // No fixture path matches a priority or runtime exclusion; full
+            // Exercise real rsync selection with the production filters. Full
             // roots contain only these source files and Cargo's lockfile.
+            let selection = TransferPipeline::new(
+                entry.local_root.clone(),
+                "foreign-owner".into(),
+                entry.root_hash.clone(),
+                rch_common::TransferConfig::default(),
+            )
+            .with_workspace_metadata_selection(workspace_metadata_sync_patterns())
+            .with_workspace_root_files();
+            for pattern in selection.source_content_priority_excludes() {
+                rsync.arg("--exclude").arg(pattern);
+            }
             rsync.arg("--prune-empty-dirs");
-            for pattern in workspace_metadata_sync_patterns() {
+            for pattern in selection.source_content_filter_policy().0.unwrap() {
                 rsync.arg("--include").arg(pattern);
             }
             rsync.args(["--exclude", "*"]);
@@ -16449,11 +16467,7 @@ fn test_foreign_workspace_metadata_survives_rsync_and_cargo_execution() {
             .join("crates/unrelated")
             .exists()
     );
-    assert!(
-        !Path::new(&owner.remote_root)
-            .join("owner-build.rs")
-            .exists()
-    );
+    assert!(!Path::new(&owner.remote_root).join("owner").exists());
     let mut inventory = BTreeMap::new();
     collect_inventory(
         Path::new(&layout.source_root),

@@ -1092,7 +1092,14 @@ async fn run_worker(cli: Cli) -> Result<()> {
         } => {
             use rch_telemetry::collect::{collect_telemetry, resolve_worker_id};
             let worker_id = resolve_worker_id(worker_id);
-            let telemetry = collect_telemetry(sample_ms, !no_disk, !no_network, worker_id)?;
+            let mut telemetry = collect_telemetry(sample_ms, !no_disk, !no_network, worker_id)?;
+            if let Some(disk) = telemetry.disk.as_mut() {
+                disk.drive_utilization = build_drives().and_then(|drives| {
+                    disk.split_drives(&drives, |drive| {
+                        is_physical_drive(&std::path::Path::new("/sys/block").join(drive))
+                    })
+                });
+            }
 
             let output = match format {
                 OutputFormat::Json => telemetry.to_json()?,
@@ -4383,6 +4390,70 @@ fn probe_staging_disk(root: &str) -> (rch_common::types::StagingDiskProbe, Optio
     (probe, None)
 }
 
+/// Physical drives that hold the project roots and the default staging folder,
+/// as `/proc/diskstats` names them. `None` when a folder cannot be traced to
+/// its drives, as on ZFS and Btrfs: the daemon then judges the whole host.
+#[cfg(target_os = "linux")]
+fn build_drives() -> Option<std::collections::BTreeSet<String>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (canonical, alias) = resolved_topology_roots();
+    let mut folders: Vec<_> = [canonical, alias]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .collect();
+    if folders.is_empty() {
+        return None;
+    }
+    let staging = rch_common::types::default_remote_base();
+    folders.push(staging_probe_directory(std::path::Path::new(&staging))?);
+
+    let mut drives = std::collections::BTreeSet::new();
+    for folder in folders {
+        let device = std::fs::metadata(folder).ok()?.dev();
+        let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+        let device = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+        add_drives_below(&device, &mut drives)?;
+    }
+    Some(drives)
+}
+
+// The other collectors report no drives at all.
+#[cfg(not(target_os = "linux"))]
+fn build_drives() -> Option<std::collections::BTreeSet<String>> {
+    None
+}
+
+/// Whether a sysfs block device is hardware, not a volume, zram or loop device.
+fn is_physical_drive(device: &std::path::Path) -> bool {
+    device.join("device").exists()
+}
+
+/// Add the physical drives that a sysfs block device is built on: the disk of
+/// a partition, and the disks below LVM, RAID and encrypted volumes.
+#[cfg(target_os = "linux")]
+fn add_drives_below(
+    device: &std::path::Path,
+    drives: &mut std::collections::BTreeSet<String>,
+) -> Option<()> {
+    let drive = if device.join("partition").exists() {
+        device.parent()?
+    } else {
+        device
+    };
+    if is_physical_drive(drive) {
+        drives.insert(drive.file_name()?.to_str()?.to_owned());
+        return Some(());
+    }
+    let mut members = std::fs::read_dir(drive.join("slaves")).ok()?.peekable();
+    members.peek()?;
+    for member in members {
+        let member = std::fs::canonicalize(member.ok()?.path()).ok()?;
+        add_drives_below(&member, drives)?;
+    }
+    Some(())
+}
+
 fn parse_rustc_version_stdout(stdout: &str) -> Option<String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
@@ -5184,6 +5255,68 @@ mod tests {
         let tmp = mounts.tmp.unwrap();
         let resolved = std::path::Path::new("/tmp").canonicalize().unwrap();
         assert!(resolved.starts_with(&tmp.mount_point));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_drives_are_the_physical_drives_below_a_volume() {
+        use std::collections::BTreeSet;
+
+        // The layout of ts1 (LVM on a partition), plus a RAID with LVM on top.
+        let sysfs = tempfile::tempdir().unwrap();
+        let root = sysfs.path().canonicalize().unwrap();
+        let drive = |name: &str, partition: Option<&str>| {
+            std::fs::create_dir_all(root.join(name).join("slaves")).unwrap();
+            std::fs::create_dir(root.join(name).join("device")).unwrap();
+            if let Some(partition) = partition {
+                let partition = root.join(name).join(partition);
+                std::fs::create_dir(&partition).unwrap();
+                std::fs::write(partition.join("partition"), "3\n").unwrap();
+            }
+        };
+        let volume = |name: &str, members: &[&str]| {
+            let slaves = root.join(name).join("slaves");
+            std::fs::create_dir_all(&slaves).unwrap();
+            for member in members {
+                let link = slaves.join(member.rsplit('/').next().unwrap());
+                std::os::unix::fs::symlink(root.join(member), link).unwrap();
+            }
+        };
+        drive("nvme0n1", Some("nvme0n1p3"));
+        volume("dm-0", &["nvme0n1/nvme0n1p3"]);
+        drive("sda", Some("sda1"));
+        drive("sdb", None);
+        volume("md0", &["sda/sda1", "sdb"]);
+        volume("dm-1", &["md0"]);
+        volume("dm-2", &["sdb", "gone"]);
+        volume("zram0", &[]);
+
+        let below = |device: &str| {
+            let mut drives = BTreeSet::new();
+            add_drives_below(&root.join(device), &mut drives)
+                .map(|()| drives.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        assert_eq!(below("dm-0").as_deref(), Some("nvme0n1"));
+        assert_eq!(below("nvme0n1/nvme0n1p3").as_deref(), Some("nvme0n1"));
+        assert_eq!(below("dm-1").as_deref(), Some("sda sdb"));
+        assert_eq!(below("sdb").as_deref(), Some("sdb"));
+        assert_eq!(below("dm-2"), None, "a member that cannot be read");
+        assert_eq!(below("zram0"), None, "neither hardware nor members");
+        assert_eq!(below("0:47"), None, "no block device, as on ZFS");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn telemetry_reports_the_drives_below_the_real_build_folders() {
+        // Hosts on ZFS, Btrfs or without project roots have nothing to name.
+        let Some(drives) = build_drives() else {
+            return;
+        };
+        assert!(!drives.is_empty());
+        let telemetry =
+            rch_telemetry::collect::collect_telemetry(0, true, false, "test".into()).unwrap();
+        let split = telemetry.disk.unwrap().split_drives(&drives, |_| true);
+        assert!(split.is_some(), "{drives:?} are not all in /proc/diskstats");
     }
 
     fn make_temp_topology_paths(
