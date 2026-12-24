@@ -945,14 +945,14 @@ async fn previews_and_builds_that_do_not_wait_ask_a_full_queue_once() {
     }
 }
 
-/// bd-6me0a over a real socket: a build that waits finds the queue full and
-/// then gets a worker. Every question is a new connection and offers the wait
-/// that is left. Only the first one reports the classification time.
+/// bd-6me0a over a real socket: a build that waits finds the queue full twice
+/// and then gets a worker. Every question is a new connection and offers the
+/// wait that is left. Only the first one reports the classification time.
 ///
 /// Real time, not a paused clock: with socket I/O in flight, a paused runtime
 /// that goes idle jumps to the client's 330 s response timeout at once, and
-/// the server then waits for a question that never comes. The pause between
-/// the questions (10 to 15 s) is the price.
+/// the server then waits for a question that never comes. The two pauses
+/// between the questions (10 to 15 s each) are the price.
 #[tokio::test]
 async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
     let _guard = rch_common::test_guard!();
@@ -980,7 +980,7 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let server = async {
         let mut requests = Vec::new();
-        for reply in [full_queue_refusal(), admitted] {
+        for reply in [full_queue_refusal(), full_queue_refusal(), admitted] {
             let (stream, _) = listener.accept().await.unwrap();
             let (reader, mut writer) = stream.into_split();
             let mut request = String::new();
@@ -1019,11 +1019,11 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
     );
     // A client that stops asking early must fail the test, not leave the
     // server waiting for a connection.
-    let (response, requests) = timeout(Duration::from_secs(60), async {
+    let (response, requests) = timeout(Duration::from_secs(90), async {
         tokio::join!(client, server)
     })
     .await
-    .expect("the questions must end within one pause");
+    .expect("the questions must end within two pauses");
     let response = response.unwrap();
     assert_eq!(
         response.worker.map(|worker| worker.id),
@@ -1041,7 +1041,7 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
         .iter()
         .map(|request| request.contains("&classification_us=1234"))
         .collect();
-    assert_eq!(classified, [true, false], "{requests:#?}");
+    assert_eq!(classified, [true, false, false], "{requests:#?}");
     let waits: Vec<u64> = requests
         .iter()
         .map(|request| {
@@ -1051,10 +1051,12 @@ async fn a_build_that_found_the_queue_full_gets_the_worker_of_a_later_answer() {
         })
         .collect();
     // The whole wait (330 s by default) minus the second the daemon gets to
-    // answer, then at least the 10 to 15 s pause less. A loaded machine can
-    // add a few seconds to the first answer.
+    // answer, then each question at least the 10 to 15 s pause less. A loaded
+    // machine can add a few seconds to an answer.
     let budget = daemon_response_timeout(true, false).budget.as_secs();
     assert_eq!(waits[0], budget - 1, "{requests:#?}");
-    let shorter = waits[0] - waits[1];
-    assert!((10..=20).contains(&shorter), "{waits:?}");
+    for pair in waits.windows(2) {
+        let shorter = pair[0] - pair[1];
+        assert!((10..=20).contains(&shorter), "{waits:?}");
+    }
 }
