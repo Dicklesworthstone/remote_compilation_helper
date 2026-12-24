@@ -9,6 +9,7 @@ use crate::telemetry::TelemetryStore;
 use crate::workers::{WorkerPool, WorkerState};
 use anyhow::Context;
 use rch_common::WorkerCapabilities;
+use rch_telemetry::collect::disk::DiskTelemetry;
 use rch_telemetry::protocol::ReceivedTelemetry;
 use serde::Serialize;
 use std::collections::HashSet;
@@ -1182,16 +1183,53 @@ pub fn evaluate_pressure_policy(
     config: &DiskPressurePolicyConfig,
 ) -> PressureAssessment {
     let memory_pressure = latest.map(|entry| entry.telemetry.memory.admission_pressure());
-    let disk = latest.and_then(|entry| entry.telemetry.disk.as_ref());
+    let (disk_io_util_pct, io_psi_full_avg60) = latest
+        .and_then(|entry| entry.telemetry.disk.as_ref())
+        .map_or((None, None), |disk| {
+            build_io_evidence(capabilities, disk, config)
+        });
     evaluate_pressure_with_metrics(
         capabilities,
         latest.map(|entry| entry.received_at.timestamp_millis()),
         true,
-        disk.map(|sample| sample.max_io_utilization_pct),
-        disk.and_then(|sample| sample.io_psi_full_avg60)
-            .filter(|pct| (0.0..=100.0).contains(pct)),
+        disk_io_util_pct,
+        io_psi_full_avg60,
         memory_pressure,
         config,
+    )
+}
+
+/// The drive utilization and the I/O stall that count for builds. Utilization
+/// is that of the drives below the build folders if the worker names them,
+/// else that of the busiest drive. The kernel measures a stall for the whole
+/// host, so leave it out when a drive that no build uses explains it.
+fn build_io_evidence(
+    capabilities: &WorkerCapabilities,
+    disk: &DiskTelemetry,
+    config: &DiskPressurePolicyConfig,
+) -> (Option<f64>, Option<f64>) {
+    let is_pct = |pct: &f64| (0.0..=100.0).contains(pct);
+    let stall = disk.io_psi_full_avg60.filter(is_pct);
+    // The worker looks at its default staging folder. Another one that this
+    // daemon has configured can lie on a drive the worker did not look at.
+    let covers_staging = capabilities
+        .staging_disk
+        .as_ref()
+        .is_none_or(|staging| staging.root == rch_common::types::default_remote_base());
+    let Some(drives) = disk
+        .drive_utilization
+        .filter(|drives| covers_staging && is_pct(&drives.build_pct) && is_pct(&drives.other_pct))
+    else {
+        return (Some(disk.max_io_utilization_pct), stall);
+    };
+    // Utilization covers a fraction of a second, the stall a whole minute. A
+    // stalling build drive can look idle for that moment, so an idle one alone
+    // proves nothing: another drive has to be saturated at the same time.
+    let another_drive_stalls = drives.build_pct < CRITICAL_IO_PSI_FULL_AVG60
+        && drives.other_pct >= config.critical_disk_io_util_pct;
+    (
+        Some(drives.build_pct),
+        stall.filter(|_| !another_drive_stalls),
     )
 }
 
@@ -1746,7 +1784,7 @@ mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
     use rch_telemetry::collect::cpu::{CpuTelemetry, LoadAverage};
-    use rch_telemetry::collect::disk::{DiskMetrics, DiskTelemetry};
+    use rch_telemetry::collect::disk::{DiskMetrics, DriveUtilization};
     use rch_telemetry::collect::memory::{MemoryInfo, MemoryPressureStall, MemoryTelemetry};
     use rch_telemetry::protocol::{TelemetrySource, WorkerTelemetry};
 
@@ -3474,6 +3512,86 @@ mod tests {
             refresh_pressure_policy(&low_disk, &stale, &policy).state,
             PressureState::Critical
         );
+    }
+
+    #[test]
+    fn a_drive_that_no_build_uses_does_not_cost_the_worker() {
+        let policy = DiskPressurePolicyConfig::default();
+        let roomy = test_capabilities(500.0, 1000.0);
+        // Below the free-space warning, where a saturated drive is critical.
+        let tight = test_capabilities(20.0, 100.0);
+        // The busiest device of the host is always at 100 %, as a volume can be
+        // while the drive below it is not.
+        let judge = |caps: &WorkerCapabilities, drives: Option<(f64, f64)>, stall| {
+            let mut sample = test_received_telemetry(100.0, 40.0, 0);
+            let disk = sample.telemetry.disk.as_mut().unwrap();
+            disk.drive_utilization = drives.map(|(build_pct, other_pct)| DriveUtilization {
+                build_pct,
+                other_pct,
+            });
+            disk.io_psi_full_avg60 = stall;
+            evaluate_pressure_policy(caps, Some(&sample), &policy)
+        };
+
+        // ts1 on 2026-12-24: the USB drive hangs, the build drive is 9 % busy.
+        for stall in [52.97, 54.66] {
+            let worker = judge(&roomy, Some((9.0, 100.0)), Some(stall));
+            assert_eq!(worker.reason_code, "pressure_healthy");
+            assert_eq!(worker.disk_io_util_pct, Some(9.0));
+            let refreshed = refresh_pressure_policy(&roomy, &worker, &policy);
+            assert_eq!(refreshed.reason_code, "pressure_healthy");
+        }
+        let worker = judge(&tight, Some((9.0, 100.0)), Some(52.97));
+        assert_eq!(worker.reason_code, "disk_free_below_warning_gb");
+
+        for drives in [
+            // The build drive stalls itself, alone or together with another.
+            Some((100.0, 0.0)),
+            Some((100.0, 100.0)),
+            Some((50.0, 100.0)),
+            // One drive, idle in the moment of the sample (hz3 and hz4), also
+            // when the volume on it is at 100 %.
+            Some((0.0, 0.0)),
+            // No other drive explains the stall. It may be a network mount.
+            Some((9.0, 94.9)),
+            // Older workers, ZFS, Btrfs, and figures that cannot be true.
+            None,
+            Some((f64::NAN, 100.0)),
+            Some((-1.0, 100.0)),
+            Some((9.0, 101.0)),
+        ] {
+            let worker = judge(&roomy, drives, Some(52.97));
+            assert_eq!(worker.reason_code, "io_stall_critical", "{drives:?}");
+        }
+        // Without a stall, a missing figure leaves the busiest device to judge.
+        for (caps, build, reason) in [
+            (&roomy, None, "disk_io_high"),
+            (&roomy, Some(96.0), "disk_io_high"),
+            (&roomy, Some(25.0), "pressure_healthy"),
+            (&tight, None, "disk_io_saturated_with_low_headroom"),
+            (&tight, Some(96.0), "disk_io_saturated_with_low_headroom"),
+            (&tight, Some(25.0), "disk_free_below_warning_gb"),
+        ] {
+            let worker = judge(caps, build.map(|pct| (pct, 0.0)), None);
+            assert_eq!(worker.reason_code, reason, "{build:?}");
+        }
+
+        // The worker does not look at a staging folder that only the daemon knows.
+        for (root, reason) in [
+            ("/data/tmp/rch", "pressure_healthy"),
+            ("/mnt/usb/rch", "io_stall_critical"),
+        ] {
+            let mut caps = roomy.clone();
+            caps.build_disk_free_gb = caps.disk_free_gb;
+            caps.build_disk_total_gb = caps.disk_total_gb;
+            caps.staging_disk = Some(rch_common::types::StagingDiskProbe {
+                root: root.into(),
+                free_gb: caps.disk_free_gb,
+                total_gb: caps.disk_total_gb,
+            });
+            let worker = judge(&caps, Some((9.0, 100.0)), Some(52.97));
+            assert_eq!(worker.reason_code, reason, "{root}");
+        }
     }
 
     #[tokio::test]
