@@ -1,4 +1,4 @@
-//! One explicit, read-only lookup against an acknowledged job. No discovery,
+//! Bounded, read-only lookups against one acknowledged job. No discovery,
 //! recovery, or trust in files left behind by a different invocation.
 use super::*;
 use crate::hook::{
@@ -11,6 +11,101 @@ use rch_common::job_identity::{
     journal::{JournalDocumentError, lease_bytes_fully_modeled},
 };
 use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fstat, open, openat, statat};
+
+/// No recovery paths, destination state or unselected members cross this
+/// boundary. A publisher's historical statement grants no retry authority.
+#[derive(Debug, Serialize)]
+pub(in crate::hook) struct Digests {
+    version: u8,
+    wrapper_id: String,
+    remote_build_id: String,
+    worker_id: String,
+    command_fingerprint: String,
+    payload_exit_code: i32,
+    wrapper_exit_code: i32,
+    delivery: &'static str,
+    files: Vec<SelectedFile>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct SelectedFile {
+    relative_path: PathBuf,
+    result_dir: Option<PathBuf>,
+    #[serde(flatten)]
+    outcome: Membership,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "historical", rename_all = "snake_case")]
+enum Membership {
+    Published { blake3: String },
+    Absent,
+    Unavailable { reason: Unavailable },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+#[error("{self:?}")]
+pub(in crate::hook) enum Unavailable {
+    InvalidRequest,
+    HistoryBusy,
+    HistoryMissing,
+    HistoryLimit,
+    UnboundHistory,
+    Unacknowledged,
+    InvalidHistory,
+    UndeclaredPath,
+    DeliveryFailed,
+    IncompletePhase,
+    NoJournal,
+}
+
+impl Unavailable {
+    fn from_error(error: anyhow::Error) -> Self {
+        if let Some(reason) = error.downcast_ref::<Self>() {
+            *reason
+        } else if error.is::<JobJournalBusy>() {
+            Self::HistoryBusy
+        } else if missing(&error) {
+            Self::HistoryMissing
+        } else if over_limit(&error) {
+            Self::HistoryLimit
+        } else {
+            Self::InvalidHistory
+        }
+    }
+}
+
+const MAX_PATHS: usize = 64;
+const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_DIGEST_BYTES: usize = 96 * 1024;
+
+fn valid_path(relative: &Path) -> bool {
+    relative.as_os_str().len() <= 4096
+        && (2..=64).contains(&relative.components().count())
+        && normalize_repository_relative_path("--verify-result", relative)
+            .is_ok_and(|normalized| normalized.as_os_str() == relative.as_os_str())
+        && !crate::transfer::is_internal_transfer_data(relative)
+}
+
+fn selected_paths<'a>(paths: &[&'a Path]) -> Result<std::collections::BTreeSet<&'a Path>> {
+    ensure!(
+        (1..=MAX_PATHS).contains(&paths.len()),
+        Unavailable::InvalidRequest
+    );
+    let mut remaining = MAX_REQUEST_BYTES;
+    let mut selected = std::collections::BTreeSet::new();
+    for &path in paths {
+        remaining = remaining
+            .checked_sub(path.as_os_str().len())
+            .ok_or(Unavailable::InvalidRequest)?;
+        ensure!(
+            valid_path(path) && selected.insert(path),
+            Unavailable::InvalidRequest
+        );
+    }
+    Ok(selected)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,11 +177,7 @@ pub(crate) fn inspect_result(wrapper: &str, relative: &Path) -> ResultInspection
 }
 
 pub(super) fn inspect_at(lease_path: &Path, wrapper: &str, relative: &Path) -> ResultInspection {
-    let path_ok = relative.as_os_str().len() <= 4096
-        && (2..=64).contains(&relative.components().count())
-        && normalize_repository_relative_path("--verify-result", relative)
-            .is_ok_and(|normalized| normalized.as_os_str() == relative.as_os_str())
-        && !crate::transfer::is_internal_transfer_data(relative);
+    let path_ok = valid_path(relative);
     let mut report = ResultInspection {
         version: 1,
         wrapper_id: canonical_wrapper(wrapper).then(|| wrapper.to_owned()),
@@ -102,28 +193,97 @@ pub(super) fn inspect_at(lease_path: &Path, wrapper: &str, relative: &Path) -> R
     if report.wrapper_id.is_none() || !path_ok {
         return report;
     }
-    match lookup(lease_path, wrapper, relative, &mut report) {
-        Ok(Some(target)) => observe_current(&mut report, target, relative),
-        Ok(None) => {}
-        Err(error) if error.is::<JobJournalBusy>() => report.refuse(
+    // Drop the retained-history gate before observing the current file.
+    let selected = absolute_lease_path(lease_path.to_owned())
+        .and_then(|path| recovery_owner::acquire_inspection(&path))
+        .map_err(Unavailable::from_error)
+        .and_then(|owner| project(&owner, wrapper, None, &[relative]));
+    let reason = match selected {
+        Err(reason) => reason,
+        Ok(Selection {
+            mut digests,
+            target,
+        }) => {
+            let file = digests.files.pop().expect("one selected result");
+            report.attempt = file.result_dir.map(|result_dir| Attempt {
+                remote_build_id: digests.remote_build_id,
+                worker_id: digests.worker_id,
+                command_fingerprint: digests.command_fingerprint,
+                result_dir,
+                payload_exit_code: digests.payload_exit_code,
+                wrapper_exit_code: digests.wrapper_exit_code,
+                delivery: digests.delivery,
+            });
+            match file.outcome {
+                Membership::Published { blake3 } => {
+                    report.historical = Historical::Published;
+                    report.blake3 = Some(blake3);
+                    observe_current(&mut report, target, relative);
+                    return report;
+                }
+                Membership::Absent => {
+                    report.refuse(
+                        Historical::Absent,
+                        "not_published",
+                        "This phase did not publish the requested file. Ignore any local leftover.",
+                    );
+                    return report;
+                }
+                Membership::Unavailable { reason } => reason,
+            }
+        }
+    };
+    match reason {
+        Unavailable::InvalidRequest => {}
+        Unavailable::HistoryBusy => report.refuse(
             Historical::Unavailable,
             "history_busy",
             "Retry this check when the original wrapper releases its journal.",
         ),
-        Err(error) if missing(&error) => report.refuse(
+        Unavailable::HistoryMissing => report.refuse(
             Historical::Unavailable,
             "history_missing",
             "Check the original dispatcher and saved receipt. Missing history leaves publication unknown.",
         ),
-        Err(error) if over_limit(&error) => report.refuse(
+        Unavailable::HistoryLimit => report.refuse(
             Historical::Unavailable,
             "history_limit",
             "History exceeds the inspection budget. Consult the saved receipt.",
         ),
-        Err(_) => report.refuse(
+        Unavailable::InvalidHistory => report.refuse(
             Historical::Invalid,
             "invalid_history",
             "Preserve the journal and check the original dispatcher's version, ownership and delivery evidence.",
+        ),
+        Unavailable::UnboundHistory => report.refuse(
+            Historical::Unavailable,
+            "unbound_history",
+            "Use the original receipt. This lease lacks bound job evidence.",
+        ),
+        Unavailable::Unacknowledged => report.refuse(
+            Historical::Pending,
+            "unacknowledged",
+            "Observe the same wrapper with jobs show or attach before verifying delivery.",
+        ),
+        Unavailable::UndeclaredPath => report.refuse(
+            Historical::Unavailable,
+            "undeclared_path",
+            "Choose a file under a result directory declared by this job.",
+        ),
+        Unavailable::DeliveryFailed => report.refuse(
+            Historical::Unavailable,
+            "delivery_failed",
+            "The requested directory was unavailable. Check the original delivery receipt.",
+        ),
+        Unavailable::IncompletePhase => report.refuse(
+            Historical::Pending,
+            "incomplete_phase",
+            "Inspect the original job's delivery status. Its file set is incomplete.",
+        ),
+        Unavailable::NoJournal => report.refuse(
+            Historical::Unavailable,
+            "no_journal",
+            "Use the saved receipt. Inline progress cannot prove file publication.",
         ),
     }
     report
@@ -142,38 +302,44 @@ struct Target {
     mapped: Option<JobResultDestination>,
 }
 
-/// The lock protects only the retained evidence. Release it before reading
-/// the caller's file, whose current state is a separate observation.
-fn lookup(
-    lease_path: &Path,
+/// Only the single-file inspector can use the private target. The original
+/// caller can serialize the selected answers without exposing a destination.
+pub(in crate::hook) struct Selection {
+    pub(in crate::hook) digests: Digests,
+    target: Target,
+}
+
+/// Read under the caller's existing gate. A live caller supplies its exact
+/// committed snapshot. Only detached inspection by wrapper has no prior lease.
+pub(in crate::hook) fn project(
+    owner: &recovery_owner::RecoveryOwnership,
     wrapper: &str,
-    relative: &Path,
-    report: &mut ResultInspection,
-) -> Result<Option<Target>> {
-    let owner = recovery_owner::acquire_inspection(&absolute_lease_path(lease_path.to_owned())?)?;
+    expected: Option<&DurableJobLease>,
+    paths: &[&Path],
+) -> Result<Selection, Unavailable> {
+    lookup(owner, wrapper, expected, paths).map_err(Unavailable::from_error)
+}
+
+fn lookup(
+    owner: &recovery_owner::RecoveryOwnership,
+    wrapper: &str,
+    expected: Option<&DurableJobLease>,
+    paths: &[&Path],
+) -> Result<Selection> {
+    ensure!(canonical_wrapper(wrapper), Unavailable::InvalidRequest);
+    let paths = selected_paths(paths)?;
     let (file, bytes) = owner.inspection_snapshot()?;
     let original = fstat(&file)?;
     let lease = DurableLeaseWriter::decode_journal(&bytes, wrapper)?;
     ensure!(
-        lease_bytes_fully_modeled(&bytes, &lease),
-        "unmodeled lease evidence"
+        lease_bytes_fully_modeled(&bytes, &lease) && expected.is_none_or(|prior| prior == &lease),
+        "unmodeled or changed lease evidence"
     );
-    if lease.schema_version != DURABLE_JOB_LEASE_SCHEMA_VERSION || lease.recovery.is_none() {
-        report.refuse(
-            Historical::Unavailable,
-            "unbound_history",
-            "Use the original receipt. This lease lacks bound job evidence.",
-        );
-        return Ok(None);
-    }
-    if !lease.terminal_acknowledged {
-        report.refuse(
-            Historical::Pending,
-            "unacknowledged",
-            "Observe the same wrapper with jobs show or attach before verifying delivery.",
-        );
-        return Ok(None);
-    }
+    ensure!(
+        lease.schema_version == DURABLE_JOB_LEASE_SCHEMA_VERSION && lease.recovery.is_some(),
+        Unavailable::UnboundHistory
+    );
+    ensure!(lease.terminal_acknowledged, Unavailable::Unacknowledged);
     ensure!(
         lease.state == JobLifecycleState::Finished && lease.phase == "finished",
         "contradictory terminal lease"
@@ -185,7 +351,9 @@ fn lookup(
         .recovery
         .as_ref()
         .context("missing recovery evidence")?;
-    let recipe = publication_state::decode_for_inspection(value.clone(), &owner)?;
+    // One versioned replay, with one shared 16 MiB budget for all 64
+    // phases. No per-selector replay, file reads or content hashing.
+    let recipe = publication_state::decode_for_inspection(value.clone(), owner)?;
     ensure!(
         recipe.storage_value()? == *value,
         "uncommitted or unknown recovery evidence"
@@ -265,28 +433,16 @@ fn lookup(
         "lease changed"
     );
     owner.verify()?;
-    let Some(phase) = recipe.phases.iter().find(|p| {
-        p.result_dir
-            .as_ref()
-            .is_some_and(|d| relative.starts_with(d) && relative != d)
-    }) else {
-        report.refuse(
-            Historical::Unavailable,
-            "undeclared_path",
-            "Choose a file under a result directory declared by this job.",
-        );
-        return Ok(None);
-    };
-    let scope = phase
-        .result_dir
-        .as_deref()
-        .context("missing result scope")?;
-    validate_result_member(scope, relative)?;
-    report.attempt = Some(Attempt {
+    let files = paths
+        .into_iter()
+        .map(|path| membership(&recipe.phases, path))
+        .collect::<Result<_>>()?;
+    let digests = Digests {
+        version: 1,
+        wrapper_id: wrapper.to_owned(),
         remote_build_id: recipe.build_id.to_string(),
         worker_id: worker.to_owned(),
         command_fingerprint: lease.command_fingerprint,
-        result_dir: scope.to_owned(),
         payload_exit_code: payload,
         wrapper_exit_code: returned,
         delivery: if complete {
@@ -294,47 +450,58 @@ fn lookup(
         } else {
             "collection_error"
         },
-    });
-    Ok(membership(phase, relative, report).then(|| Target {
-        root: phase.local.clone(),
+        files,
+    };
+    ensure!(
+        serde_json::to_vec(&digests)?.len() <= MAX_DIGEST_BYTES,
+        Unavailable::HistoryLimit
+    );
+    // validate_job_result_phases binds every local root to this same
+    // destination. Never inspect it as part of the historical projection.
+    let target = Target {
+        root: recipe.result_destination.as_ref().map_or_else(
+            || recipe.project_root.clone(),
+            |mapped| mapped.root().to_owned(),
+        ),
         mapped: recipe.result_destination,
-    }))
+    };
+    Ok(Selection { digests, target })
 }
 
 /// Only a sealed, complete set can prove either membership or absence.
-fn membership(phase: &RecoveryPhase, relative: &Path, report: &mut ResultInspection) -> bool {
-    if phase.missing_result.is_some() {
-        report.refuse(
-            Historical::Unavailable,
-            "delivery_failed",
-            "The requested directory was unavailable. Check the original delivery receipt.",
-        );
-    } else if let Some(journal) = &phase.publication_journal {
-        if !phase.complete || phase.pending.is_some() || !journal.is_sealed() {
-            report.refuse(
-                Historical::Pending,
-                "incomplete_phase",
-                "Inspect the original job's delivery status. Its file set is incomplete.",
-            );
-        } else if let Some(hash) = phase.published.get(relative) {
-            report.historical = Historical::Published;
-            report.blake3 = Some(hash.clone());
-            return true;
-        } else {
-            report.refuse(
-                Historical::Absent,
-                "not_published",
-                "This phase did not publish the requested file. Ignore any local leftover.",
-            );
-        }
-    } else {
-        report.refuse(
-            Historical::Unavailable,
-            "no_journal",
-            "Use the saved receipt. Inline progress cannot prove file publication.",
-        );
+fn membership(phases: &[RecoveryPhase], relative: &Path) -> Result<SelectedFile> {
+    let phase = phases.iter().find(|phase| {
+        phase
+            .result_dir
+            .as_deref()
+            .is_some_and(|scope| relative.starts_with(scope) && relative != scope)
+    });
+    let result_dir = phase.and_then(|p| p.result_dir.clone());
+    if let Some(scope) = &result_dir {
+        validate_result_member(scope, relative)?;
     }
-    false
+    let unavailable = |reason| Membership::Unavailable { reason };
+    let outcome = match phase {
+        None => unavailable(Unavailable::UndeclaredPath),
+        Some(p) if p.missing_result.is_some() => unavailable(Unavailable::DeliveryFailed),
+        Some(p) => match &p.publication_journal {
+            None => unavailable(Unavailable::NoJournal),
+            Some(journal) if !p.complete || p.pending.is_some() || !journal.is_sealed() => {
+                unavailable(Unavailable::IncompletePhase)
+            }
+            Some(_) => match p.published.get(relative) {
+                Some(hash) => Membership::Published {
+                    blake3: hash.clone(),
+                },
+                None => Membership::Absent,
+            },
+        },
+    };
+    Ok(SelectedFile {
+        relative_path: relative.to_owned(),
+        result_dir,
+        outcome,
+    })
 }
 
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -481,6 +648,7 @@ fn current_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::{Value, json};
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -539,6 +707,179 @@ mod tests {
         let result = inspect_at(lease, wrapper, Path::new(relative));
         assert_eq!(snapshot(dir), before);
         serde_json::to_value(result).unwrap()
+    }
+
+    fn subset(job: &RecoverySession, paths: &[&Path]) -> Result<Digests, Unavailable> {
+        let expected = job.writer.snapshot();
+        project(
+            job.writer.recovery_ownership.as_deref().unwrap(),
+            &expected.identity.local_wrapper_id,
+            Some(&expected),
+            paths,
+        )
+        .map(|selection| selection.digests)
+    }
+
+    #[test]
+    fn result_inspection_limits_selectors_before_replay() {
+        assert!(selected_paths(&[]).is_err());
+        let path = Path::new("reports/file");
+        assert!(selected_paths(&[path, path]).is_err());
+        for invalid in [
+            "reports",
+            "/reports/file",
+            "reports/file/",
+            "reports//file",
+            "reports/../outside",
+            "reports/./file",
+            "reports/bad\nname",
+        ] {
+            assert!(
+                selected_paths(&[Path::new(invalid)]).is_err(),
+                "{invalid:?}"
+            );
+        }
+        let names: Vec<_> = (0..=MAX_PATHS)
+            .map(|i| PathBuf::from(format!("reports/{i}")))
+            .collect();
+        let paths: Vec<_> = names.iter().map(PathBuf::as_path).collect();
+        assert!(selected_paths(&paths[..MAX_PATHS]).is_ok());
+        assert!(selected_paths(&paths).is_err());
+        let long: Vec<_> = (0..4)
+            .map(|i| PathBuf::from(format!("{i}/{}", "\"".repeat(4094))))
+            .collect();
+        let mut paths: Vec<_> = long.iter().map(PathBuf::as_path).collect();
+        assert!(selected_paths(&paths).is_ok());
+        paths.push(path);
+        assert!(selected_paths(&paths).is_err());
+        let oversized = format!("a/{}", "x".repeat(4095));
+        assert!(selected_paths(&[Path::new(&oversized)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn result_inspection_projects_only_the_owned_terminal_snapshot() {
+        let mut job = owned_job();
+        let dir = job.stage(0).join("reports");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("chosen"), b"original").unwrap();
+        fs::write(dir.join("not-selected"), b"private").unwrap();
+        job.publish("result:reports").await.unwrap();
+        let paths = [Path::new("reports/chosen"), Path::new("reports/absent")];
+        assert_eq!(
+            subset(&job, &paths).unwrap_err(),
+            Unavailable::Unacknowledged
+        );
+        finish(&mut job, false);
+        let lease = job.writer.snapshot();
+        let wrapper = &lease.identity.local_wrapper_id;
+        let journal = job.writer.path.parent().unwrap();
+        let before = snapshot(journal);
+        let selected = serde_json::to_value(subset(&job, &paths).unwrap()).unwrap();
+        assert_eq!(selected["wrapper_id"], *wrapper);
+        assert_eq!(selected["remote_build_id"], "41");
+        assert_eq!(selected["worker_id"], lease.worker_id.as_deref().unwrap());
+        assert_eq!(selected["command_fingerprint"], lease.command_fingerprint);
+        assert_eq!(selected["delivery"], "delivered");
+        assert_eq!(
+            selected["files"],
+            json!([
+                {"relative_path":"reports/absent","result_dir":"reports","historical":"absent"},
+                {"relative_path":"reports/chosen","result_dir":"reports","historical":"published",
+                    "blake3":blake3::hash(b"original").to_hex().to_string()}
+            ])
+        );
+        let encoded = selected.to_string();
+        for private in [
+            "not-selected",
+            "recovery",
+            "publication_journal",
+            "fixture --job",
+        ] {
+            assert!(!encoded.contains(private));
+        }
+        let output = &job.recipe.phases[0].local;
+        fs::write(output.join(paths[0]), b"replacement").unwrap();
+        fs::write(output.join(paths[1]), b"leftover").unwrap();
+        assert_eq!(
+            serde_json::to_value(subset(&job, &paths).unwrap()).unwrap(),
+            selected
+        );
+        for change in ["build", "worker", "command", "ack", "version"] {
+            let mut other = lease.clone();
+            match change {
+                "build" => other.identity.remote_build_id = Some(42),
+                "worker" => other.worker_id = Some("different".into()),
+                "command" => other.command_fingerprint = format!("blake3:{}", "0".repeat(64)),
+                "ack" => other.terminal_acknowledged = false,
+                "version" => other.schema_version = 1,
+                _ => unreachable!(),
+            }
+            let owner = job.writer.recovery_ownership.as_deref().unwrap();
+            assert!(
+                project(owner, wrapper, Some(&other), &paths).is_err(),
+                "{change}"
+            );
+        }
+        assert_eq!(snapshot(journal), before);
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn result_inspection_projection_restricts_replay_without_reordering(
+            payloads in prop::collection::btree_map(
+                (any::<bool>(), 0_u8..12), prop::collection::vec(0_u8..4, 0..8), 0..12,
+            ),
+            requested in prop::collection::btree_set((any::<bool>(), 0_u8..12), 1..12),
+        ) {
+            let mut job = owned_job();
+            let mut sibling = job.recipe.phases[0].clone();
+            sibling.name = "result:other".into();
+            sibling.result_dir = Some("other".into());
+            job.recipe.phases.push(sibling);
+            let name = |(other, i): (bool, u8)| {
+                PathBuf::from(format!("{}/file-{i}", if other { "other" } else { "reports" }))
+            };
+            let mut truth = BTreeMap::new();
+            for (key, bytes) in payloads {
+                let path = name(key);
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                job.recipe.phases[usize::from(key.0)].published.insert(path.clone(), hash);
+                truth.insert(path, bytes);
+            }
+            for index in 0..2 {
+                job.ensure_publication_journal(index).unwrap();
+                job.seal_publication(index).unwrap();
+                job.recipe.phases[index].complete = true;
+            }
+            finish(&mut job, false);
+            let replay = publication_state::decode_recipe_value(
+                job.writer.snapshot().recovery.unwrap(), job.writer.recovery_ownership.as_deref(),
+            ).unwrap();
+            let names: Vec<_> = requested.into_iter().map(name).collect();
+            let mut paths: Vec<_> = names.iter().map(PathBuf::as_path).collect();
+            let first = subset(&job, &paths).unwrap();
+            prop_assert_eq!(first.files.len(), paths.len());
+            paths.reverse();
+            let second = subset(&job, &paths).unwrap();
+            prop_assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+            paths.push(Path::new("reports/extra"));
+            let more = subset(&job, &paths).unwrap();
+            prop_assert_eq!(more.files.len(), first.files.len() + 1);
+            for row in first.files {
+                let path = &row.relative_path;
+                prop_assert!(names.contains(path));
+                prop_assert!(more.files.contains(&row));
+                let phase = &replay.phases[usize::from(path.starts_with("other"))];
+                let expected = truth.get(path).map(|bytes| blake3::hash(bytes).to_hex().to_string());
+                prop_assert_eq!(phase.published.get(path), expected.as_ref());
+                prop_assert_eq!(row.outcome, match expected {
+                    Some(blake3) => Membership::Published { blake3 },
+                    None => Membership::Absent,
+                });
+            }
+        }
     }
 
     #[tokio::test]
@@ -606,6 +947,22 @@ mod tests {
         job.seal_publication(0).unwrap();
         job.recipe.phases[0].complete = true;
         finish(&mut job, true);
+        let subset = subset(&job, &[Path::new(relative), Path::new("other/test")]).unwrap();
+        assert_eq!(subset.delivery, "collection_error");
+        assert_eq!(
+            (subset.payload_exit_code, subset.wrapper_exit_code),
+            (17, 102)
+        );
+        assert_eq!(
+            subset.files[0].outcome,
+            Membership::Unavailable {
+                reason: Unavailable::DeliveryFailed,
+            }
+        );
+        assert!(matches!(
+            subset.files[1].outcome,
+            Membership::Published { .. }
+        ));
         let lease = job.writer.path.clone();
         drop(job);
         let result = query(&lease, relative);

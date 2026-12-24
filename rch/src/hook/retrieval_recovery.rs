@@ -47,7 +47,7 @@ pub(in crate::hook) use recovery_custody::completed_custody_release;
 pub(in crate::hook) mod recovery_owner;
 #[cfg(unix)]
 #[path = "result_inspection.rs"]
-mod result_inspection;
+pub(in crate::hook) mod result_inspection;
 #[cfg(unix)]
 pub(crate) use result_inspection::inspect_result;
 #[path = "result_recovery.rs"]
