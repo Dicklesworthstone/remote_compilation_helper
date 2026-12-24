@@ -74,6 +74,10 @@ const TOOLCHAIN_PREFLIGHT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// only candidate (the reactive SIGILL quarantine handles actual faults).
 const PRE_V3_MICROARCH_PENALTY: f64 = 0.5;
 const TOOLCHAIN_PREFLIGHT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a request waits for the disk sample of the worker that has its
+/// project's cache, before it takes a colder worker (bd-q4qsw). The probe after
+/// a build took 0.2 to 2.4 s on a busy dispatcher (bd-yeb9u).
+const WARM_WORKER_SAMPLE_WAIT: Duration = Duration::from_secs(3);
 /// How long after a worker's last good health probe a waiting build still
 /// counts on it (bd-6h6nr). Of 136 outages on one dispatcher, half were over
 /// within 85 s and the longest took 591 s.
@@ -2996,6 +3000,84 @@ impl WorkerSelector {
         join_in_order(probes.collect()).await.contains(&true)
     }
 
+    /// The worker with this project's warmest cache, if only its stale disk
+    /// sample keeps it out and every worker the request could take instead is
+    /// colder. None for a queue poll, which finds the new sample next time, and
+    /// for a strategy that would not choose by cache.
+    async fn warmer_stale_worker<'a>(
+        &self,
+        request: &SelectionRequest,
+        stale: &'a [Arc<WorkerState>],
+        alternatives: impl Iterator<Item = &'a (Arc<WorkerState>, CircuitState)>,
+    ) -> Option<&'a Arc<WorkerState>> {
+        let chooses_by_cache = match self.config.strategy {
+            SelectionStrategy::Priority | SelectionStrategy::Balanced => true,
+            SelectionStrategy::CacheAffinity => request.command_priority != CommandPriority::High,
+            SelectionStrategy::Fastest | SelectionStrategy::FairFastest => false,
+        };
+        if stale.is_empty() || !chooses_by_cache || self.ssh_pool.is_none() || self.wait.queued {
+            return None;
+        }
+        // The strategy `priority` looks at the cache only among equal priorities.
+        let by_priority = self.config.strategy == SelectionStrategy::Priority;
+        let cache_use = cache_use_for_request(request);
+        let cache = self.cache_tracker.read().await;
+        let mut best_alternative: Option<f64> = None;
+        let mut needed_priority = 0;
+        for (worker, _) in alternatives {
+            let config = worker.config.read().await;
+            if by_priority {
+                needed_priority = config.priority.max(needed_priority);
+            }
+            let warmth = cache.estimate_warmth(config.id.as_str(), &request.project, cache_use);
+            best_alternative = Some(best_alternative.map_or(warmth, |best| best.max(warmth)));
+        }
+        let mut warmest = best_alternative?;
+        let mut found = None;
+        for worker in stale {
+            let (id, priority) = {
+                let config = worker.config.read().await;
+                (config.id.clone(), config.priority)
+            };
+            let warmth = cache.estimate_warmth(id.as_str(), &request.project, cache_use);
+            if priority >= needed_priority && warmth > warmest && worker.available_slots().await > 0
+            {
+                warmest = warmth;
+                found = Some(worker);
+            }
+        }
+        found
+    }
+
+    /// Wait up to [`WARM_WORKER_SAMPLE_WAIT`] for a new disk sample of `worker`.
+    /// The build that ended there has already started the probe, as a rule.
+    async fn await_new_disk_sample(
+        &self,
+        request: &SelectionRequest,
+        worker: &Arc<WorkerState>,
+    ) -> bool {
+        if worker.try_capability_probe().is_some() {
+            crate::health::spawn_background_disk_capacity_refresh(
+                Arc::clone(worker),
+                self.ssh_pool.clone(),
+            );
+        }
+        let worker_id = worker.config.read().await.id.clone();
+        let deadline = tokio::time::Instant::now() + scale_duration(WARM_WORKER_SAMPLE_WAIT);
+        while self
+            .disk_headroom_failure(worker, worker_id.as_str(), request)
+            .await
+            == Some(DiskHeadroomRejection::Stale)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                debug!("Worker {worker_id} has this project's cache, but its disk probe is slow");
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
     async fn get_eligible_workers_with_refresh(
         &self,
         pool: &WorkerPool,
@@ -3889,6 +3971,32 @@ impl WorkerSelector {
                 false,
             ))
             .await;
+        }
+
+        // A build that directly follows another of its project meets that same
+        // gap on the worker that has everything compiled. The probe takes a
+        // moment, a cold build elsewhere can take minutes (bd-q4qsw).
+        if allow_capability_refresh {
+            let small = capacity_degraded.iter().filter(|_| can_degrade_capacity);
+            let alternatives = eligible
+                .iter()
+                .chain(&preferred)
+                .chain(&eligible_without_health)
+                .chain(&preferred_without_health)
+                .chain(small);
+            if let Some(warm) = self
+                .warmer_stale_worker(request, &stale_disk_excluded, alternatives)
+                .await
+                && self.await_new_disk_sample(request, warm).await
+            {
+                return Box::pin(self.get_eligible_workers_with_refresh(
+                    pool,
+                    request,
+                    excluded_worker_ids,
+                    false,
+                ))
+                .await;
+            }
         }
 
         // If selection already has another eligible worker (so we skipped the
@@ -11989,6 +12097,133 @@ printf 'cargo 1.99.0\n'
                 "background refresh triggered during selection must clear stale peer"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// bd-q4qsw: the next build of a project goes back to the worker that has
+    /// everything compiled, although the disk probe that follows the previous
+    /// build still runs there. A probe that hangs holds it up only for a while.
+    #[tokio::test]
+    async fn the_next_build_waits_a_moment_for_the_disk_probe_of_its_warm_worker() {
+        struct MockProbeGuard;
+        impl Drop for MockProbeGuard {
+            fn drop(&mut self) {
+                rch_common::mock::clear_thread_mock_override();
+            }
+        }
+        rch_common::mock::set_thread_mock_override(Some(true));
+        let _mock = MockProbeGuard;
+
+        for (probe_answers, expected) in [(true, "free-small"), (false, "active-project")] {
+            let (pool, mut selector, mut request) = active_project_capacity_fixture().await;
+            request.estimated_cores = 1;
+            request.project = "next-build".into();
+            selector.record_success("free-small", "next-build").await;
+            let history = Arc::new(crate::history::BuildHistory::new(10));
+            selector.set_build_history(Arc::clone(&history));
+            selector.set_ssh_pool(Some(Arc::new(rch_common::SshPool::new(
+                rch_common::SshOptions::default(),
+            ))));
+            let warm = pool.get(&WorkerId::new("free-small")).await.unwrap();
+            let previous = history
+                .try_start_active_build_with_waiter(
+                    "next-build".into(),
+                    "free-small".into(),
+                    "cargo build".into(),
+                    0,
+                    Some("previous-build".into()),
+                    1,
+                    rch_common::BuildLocation::Remote,
+                    None,
+                    DiskHeadroomAdmission {
+                        requested_gib: 4,
+                        floor_gib: 10,
+                        capacity: warm.disk_capacity_observation().await,
+                        warm_policy: None,
+                    },
+                    Some(warm.endpoint_snapshot().await),
+                )
+                .unwrap()
+                .unwrap();
+            history
+                .complete_durable(
+                    previous.id,
+                    "free-small",
+                    Some("previous-build"),
+                    crate::history::BuildCompletion {
+                        exit_code: 0,
+                        duration_ms: None,
+                        bytes_transferred: None,
+                        disk_peak_output_bytes: None,
+                        disk_peak_growth_bytes: None,
+                        disk_observation: None,
+                        timing: None,
+                        cancellation: None,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+
+            let context = warm.capability_probe_context().await;
+            let (held, running) = tokio::sync::oneshot::channel();
+            let (finish, finishing) = tokio::sync::oneshot::channel::<()>();
+            let prober = tokio::spawn(async move {
+                let _probe = warm.try_capability_probe().unwrap();
+                held.send(()).unwrap();
+                if finishing.await.is_ok() {
+                    let mut sample = warm.capabilities().await;
+                    sample.build_disk_free_gb = Some(150.0);
+                    assert!(warm.publish_capabilities(context, sample).await);
+                }
+            });
+            running.await.unwrap();
+
+            let excluded = HashSet::new();
+            let (poll, _) = tokio::time::timeout(
+                Duration::from_secs(1),
+                selector.select_with_queue_candidates(&pool, &request, &excluded, true),
+            )
+            .await
+            .expect("a queue poll must not wait for the probe");
+            let polled = poll.worker.expect("the other worker is free");
+            assert_eq!(polled.config.read().await.id.as_str(), "active-project");
+
+            // With the strategy `priority` the colder worker would win anyway.
+            let other = pool.get(&WorkerId::new("active-project")).await.unwrap();
+            let strategy = selector.config.strategy;
+            selector.config.strategy = SelectionStrategy::Priority;
+            other.config.write().await.priority += 1;
+            let preferred = tokio::time::timeout(
+                Duration::from_secs(1),
+                selector.select_with_waiter(&pool, &request, &excluded, false),
+            )
+            .await
+            .expect("no wait for a worker that would not be chosen")
+            .worker
+            .expect("the preferred worker is free");
+            assert_eq!(preferred.config.read().await.id.as_str(), "active-project");
+            other.config.write().await.priority -= 1;
+            selector.config.strategy = strategy;
+
+            let next = selector.select_with_waiter(&pool, &request, &excluded, false);
+            tokio::pin!(next);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut next)
+                    .await
+                    .is_err(),
+                "the next build must wait for its warm worker's probe"
+            );
+            let mut finish = Some(finish);
+            if probe_answers {
+                finish.take().unwrap().send(()).unwrap();
+            }
+            let result = tokio::time::timeout(WARM_WORKER_SAMPLE_WAIT * 2, next)
+                .await
+                .expect("a probe that hangs must not hold the build up");
+            let selected = result.worker.expect("a worker is free");
+            assert_eq!(selected.config.read().await.id.as_str(), expected);
+            drop(finish);
+            prober.await.unwrap();
         }
     }
 
