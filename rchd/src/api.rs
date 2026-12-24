@@ -21577,6 +21577,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_build_avoids_the_worker_where_its_pool_is_already_building() {
+        // bd-qt900: the second job would wait there for the first one's source.
+        let pool = WorkerPool::new();
+        let mut first = make_test_worker("worker1", 8);
+        first.priority = 200;
+        pool.add_worker(first).await;
+        pool.add_worker(make_test_worker("worker2", 8)).await;
+        let ctx = make_test_context(pool.clone());
+        let mut selector = WorkerSelector::with_config(
+            rch_common::SelectionConfig {
+                strategy: rch_common::SelectionStrategy::Priority,
+                ..Default::default()
+            },
+            rch_common::CircuitBreakerConfig::default(),
+        );
+        selector.set_build_history(ctx.history.clone());
+        let topology = rch_common::SourceTopology {
+            canonical_root: "/fallback/staging".into(),
+            alias_root: "/fallback/staging".into(),
+        };
+        let topology = urlencoding_encode(&serde_json::to_string(&topology).unwrap());
+        // Of an identity's 16 digits, the first eight are its pool.
+        let same_pool = "app::clean-overlay::01234567aaaaaaaa";
+        for (running, on, may_use, expected) in [
+            ("", "", None, "worker1"),
+            (same_pool, "worker1", None, "worker2"),
+            // Started from another folder of the repository.
+            (
+                "sub::clean-overlay::01234567bbbbbbbb",
+                "worker1",
+                None,
+                "worker2",
+            ),
+            // Another pool of the project has a pair of its own.
+            (
+                "app::clean-overlay::76543210aaaaaaaa",
+                "worker1",
+                None,
+                "worker1",
+            ),
+            // An ordinary build of the project uses its mirror.
+            ("app", "worker1", None, "worker1"),
+            (same_pool, "worker2", None, "worker1"),
+            // It is only a preference.
+            (same_pool, "worker1", Some("worker1"), "worker1"),
+        ] {
+            let build = (!running.is_empty()).then(|| {
+                ctx.history.start_active_build(
+                    running.into(),
+                    on.into(),
+                    "cargo test".into(),
+                    12345,
+                    1,
+                    rch_common::BuildLocation::Remote,
+                )
+            });
+            let query = format!(
+                "GET /select-worker?project=app::clean-overlay::01234567cccccccc&cores=2&runtime=none&isolated_source=true&source_topology={topology}"
+            );
+            let ApiRequest::SelectWorker { mut request, .. } = parse_request(&query).unwrap()
+            else {
+                panic!("selection expected");
+            };
+            request.preferred_workers = may_use.into_iter().map(WorkerId::new).collect();
+            let result = selector
+                .select_with_exclusions(&pool, &request, &std::collections::HashSet::new())
+                .await;
+            let worker = result.worker.expect("both workers can take the build");
+            assert_eq!(
+                worker.config.read().await.id.as_str(),
+                expected,
+                "{running} on {on}"
+            );
+            if let Some(build) = build {
+                ctx.history
+                    .finish_active_build(build.id, 0, None, None, None)
+                    .expect("the build was active");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn project_lanes_keep_a_worker_eligible_until_every_lane_is_busy() {
         // bd-sgvod
         let pool = WorkerPool::new();
