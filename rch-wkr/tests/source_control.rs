@@ -287,6 +287,23 @@ fn all_exact_reply_contracts_and_native_probe() {
     }
 }
 
+/// On macOS a guardian could exit 73 before its own SIGKILL landed. On the Mac
+/// worker 68 of 300 runs were refused that way, so one run proves nothing.
+#[test]
+fn a_successful_program_is_accepted_on_every_run() {
+    for run in 0..50 {
+        let mut running = Running::new("RCH_TOPOLOGY_OK");
+        running.upload(b"echo RCH_TOPOLOGY_OK\n", true);
+        assert_eq!(
+            running.finish(20),
+            0,
+            "run {run}: {}",
+            String::from_utf8_lossy(&running.err)
+        );
+        assert_eq!(running.out, b"RCH_TOPOLOGY_OK\n", "run {run}");
+    }
+}
+
 #[test]
 fn validates_protocol_contract_and_scale_before_program_launch() {
     let directory = root();
