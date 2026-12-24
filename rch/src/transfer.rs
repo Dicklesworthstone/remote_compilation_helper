@@ -1261,6 +1261,12 @@ const SOURCE_EPHEMERAL_EXCLUDE_PATTERNS: &[&str] = &[
     "node_modules/",
 ];
 
+/// Largest file at a dependency's workspace root that goes to the worker with
+/// the workspace's Cargo files. Over 129 workspaces on one Mac (2026-12-24) the
+/// files at the root summed to 2.4 MB in the median and to 246 MB at most, and
+/// the large ones were databases and compiled test programs.
+const WORKSPACE_ROOT_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
 /// Age floors (minutes) for worker-side runtime state reaped at transfer
 /// start (bd-wfumv). TMPDIR scratch under `.rch-tmp/` goes stale within a
 /// day; durable per-worker Cargo caches (issue #42) keep their top-level
@@ -5652,6 +5658,57 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
     /// Restrict sync-to-remote uploads to a small include-only set.
     pub fn with_sync_include_patterns(mut self, patterns: Vec<String>) -> Self {
         self.sync_include_patterns = Some(patterns);
+        self
+    }
+
+    /// Restrict the upload to `patterns`, the Cargo files of a dependency's
+    /// workspace root. An include-only selection does not apply the exclusions
+    /// of a full upload, and `.cargo/**` also matches a credentials file, so
+    /// they come first here (bd-rt7fw).
+    pub(crate) fn with_workspace_metadata_selection(mut self, patterns: Vec<String>) -> Self {
+        for pattern in self.get_effective_excludes() {
+            // A bare ! would clear the rules before it.
+            let pattern = if pattern == "!" {
+                "- !".to_owned()
+            } else {
+                pattern
+            };
+            if !self.sync_priority_exclude_patterns.contains(&pattern) {
+                self.sync_priority_exclude_patterns.push(pattern);
+            }
+        }
+        self.with_sync_include_patterns(patterns)
+    }
+
+    /// Add the files directly in the uploaded folder to a workspace metadata
+    /// selection. Build scripts and `include_str!` of a member read them, for
+    /// example a lock file of the project's own (bd-rt7fw). Folders and links
+    /// stay behind, and so does a file over [`WORKSPACE_ROOT_FILE_MAX_BYTES`]:
+    /// those are old databases and test programs, not build inputs.
+    pub(crate) fn with_workspace_root_files(mut self) -> Self {
+        let root = self.upload_root().to_path_buf();
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(error) => {
+                debug!("Cannot list the files in {}: {error}", root.display());
+                return self;
+            }
+        };
+        let mut files: Vec<String> = entries
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                // DirEntry::metadata does not follow links.
+                let metadata = entry.metadata().ok()?;
+                (metadata.is_file() && metadata.len() <= WORKSPACE_ROOT_FILE_MAX_BYTES)
+                    .then(|| entry.file_name().into_string().ok())
+                    .flatten()
+            })
+            .map(|name| format!("/{}", escape_rsync_filter_literal_component(&name)))
+            .collect();
+        files.sort();
+        self.sync_include_patterns
+            .get_or_insert_default()
+            .extend(files);
         self
     }
 
@@ -32994,6 +33051,86 @@ exec /usr/bin/rsync "$@" -e "sh -c 'if [ \"\$1\" = -l ]; then shift 2; fi; shift
                 .to_string(),
             "source-content receipts require the rsync transport"
         );
+    }
+
+    /// bd-rt7fw: a member can read any file at its workspace root, but only
+    /// what a full upload of that folder would send may leave the machine.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_root_files_go_with_the_metadata_and_secrets_never_do() {
+        let _guard = test_guard!();
+        let root = tempfile::tempdir().expect("source fixture");
+        for (path, body) in [
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("Cargo.lock", "version = 4\n"),
+            (".cargo/config.toml", "[net]\n"),
+            ("constellation.lock", "pins\n"),
+            ("odd[1].txt", "a name with a glob in it\n"),
+            // Each of these stays behind.
+            (".cargo/credentials.toml", "[registry]\ntoken = \"t\"\n"),
+            (".env", "SECRET=1\n"),
+            ("server.key", "private\n"),
+            ("odd1.txt", "matches odd[1].txt as a glob\n"),
+            ("notes.private", "excluded by the project\n"),
+            (".rchignore", "*.private\nodd1.txt\n"),
+            ("crates/unrelated/Cargo.toml", "[package]\n"),
+            ("crates/constellation.lock", "not at the root\n"),
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        for (name, bytes) in [
+            ("at-the-limit.bin", WORKSPACE_ROOT_FILE_MAX_BYTES),
+            ("old.sqlite3", WORKSPACE_ROOT_FILE_MAX_BYTES + 1),
+        ] {
+            let file = std::fs::File::create(root.path().join(name)).unwrap();
+            file.set_len(bytes).unwrap();
+        }
+        std::os::unix::fs::symlink(".env", root.path().join("link.txt")).unwrap();
+
+        let cargo_files = || {
+            ["Cargo.toml", "Cargo.lock", ".cargo/", ".cargo/**"]
+                .map(str::to_owned)
+                .to_vec()
+        };
+        let pipeline = || {
+            TransferPipeline::new(
+                root.path().to_path_buf(),
+                "fixture".to_string(),
+                "hash".to_string(),
+                TransferConfig::default(),
+            )
+            .with_workspace_metadata_selection(cargo_files())
+        };
+        for (pipeline, expected) in [
+            (
+                pipeline(),
+                vec![".cargo/config.toml", "Cargo.lock", "Cargo.toml"],
+            ),
+            (
+                pipeline().with_workspace_root_files(),
+                vec![
+                    ".cargo/config.toml",
+                    ".rchignore",
+                    "Cargo.lock",
+                    "Cargo.toml",
+                    "at-the-limit.bin",
+                    "constellation.lock",
+                    "odd[1].txt",
+                ],
+            ),
+        ] {
+            let mut selected: Vec<String> = pipeline
+                .enumerate_source_upload_files()
+                .await
+                .expect("rsync selection")
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            selected.sort();
+            assert_eq!(selected, expected);
+        }
     }
 
     #[cfg(unix)]
