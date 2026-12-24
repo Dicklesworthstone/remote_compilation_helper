@@ -95,6 +95,12 @@ daemon restarts at once: the build ends with "Daemon socket not found" and has
 not started. If builds are waiting, `--handoff` keeps admission closed for a
 second first, so that these clients notice the restart.
 
+`--handoff` does not save a waiting build that a worker has already refused
+once, if its client is 2.1.50 or older. Such a client takes the closing daemon's
+answer for the end of its retries. The build ends with exit 120 or 1 and has not
+started; run it again. On a dispatcher where most waiting builds have been
+refused before, this can be nearly all of them.
+
 After any restart the new daemon still sends a project to the worker that holds
 its warm cache. It reads this from the finished builds it keeps in its history
 (the newest 100, or `--history-capacity`), as far back as pooled target
