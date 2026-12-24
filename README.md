@@ -2532,7 +2532,9 @@ If the queue is empty but admission still refuses your project, run
 command in place of `cargo test`. A `project.source_fenced` diagnostic names
 the lease that still holds the checkout and gives its recovery command.
 `project.lanes_full` identifies an active build on that worker. Inspect it
-before retrying. A busy lane alone is no reason to recover a job. A live
+before retrying. A busy lane alone is no reason to recover a job. If the
+reason says that the build was started from another machine, this dispatcher has
+no record of it to inspect; your build can start there once that one ends. A live
 `rch admit` preview reports the same project details on refusal.
 
 When you already have the wrapper ID, `rch jobs show` reads that dispatcher's
@@ -3851,6 +3853,9 @@ seconds. This wait ends at admission. Source sync and compilation follow.
 After two minutes, the oldest build with such a wait, or the oldest `--job`,
 can hold one worker that is only short of free slots or disk space. Newer
 builds are kept off that worker until it fits.
+A build first waits for a worker with all the slots it asks for. After two
+minutes in the queue it also takes a free smaller worker and runs there with
+fewer slots, unless `RCH_WORKER` names the worker.
 Asking again after a `queue_timeout` refusal starts at the back of the queue, so
 prefer one long wait to many short ones.
 A valid `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` overrides the wait-specific

@@ -108,8 +108,8 @@ mod unix {
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -135,6 +135,8 @@ mod unix {
     const SCAN_INTERVAL: Duration = Duration::from_secs(2);
     const MAX_SCAN_INTERVAL: Duration = Duration::from_secs(30);
     const WALK_REST_FACTOR: u32 = 20;
+    /// So many entries looked up allow the first scan another period of 30 s.
+    const SCAN_PERIOD_ENTRIES: u64 = 30_000;
     /// How often held room is checked for a build that has taken it over.
     const HOLD_POLL: Duration = Duration::from_secs(2);
 
@@ -165,6 +167,8 @@ mod unix {
         hold_only: bool,
         /// The room held for this build until now.
         hold: Option<ledger::Hold>,
+        /// The target pool whose source folder the build uses. Only reported.
+        overlay_pool: Option<String>,
         command: Vec<OsString>,
     }
 
@@ -205,6 +209,17 @@ mod unix {
                 bootstrap: duration(40),
                 hold_silence: scale.duration(rch_common::BuildDiskBudget::HOLD_SILENCE),
             })
+        }
+
+        /// The scan before the build may run on while it gets on with a large
+        /// output, or a project could never build again on a network share
+        /// (bd-5hrwy). On a stalled disk it soon ends, and the build can go to
+        /// another worker.
+        fn first_scan_allowance(&self, looked_up: u64) -> Duration {
+            let periods = u32::try_from(looked_up / SCAN_PERIOD_ENTRIES).unwrap_or(u32::MAX);
+            self.scan
+                .saturating_mul(periods.saturating_add(1))
+                .min(self.late_scan)
         }
 
         /// A started build cannot be replayed, so a saturated disk must not end
@@ -387,6 +402,13 @@ mod unix {
                 script_descriptor,
                 hold_only,
                 hold,
+                // Only a hint for daemons. One that this version cannot read is
+                // no reason to refuse a build.
+                overlay_pool: plan
+                    .get("overlay_pool")
+                    .and_then(Value::as_str)
+                    .filter(|pool| rch_common::pooled_target_key::is_overlay_pool(pool))
+                    .map(str::to_owned),
                 command: if script_descriptor {
                     vec![
                         "sh".into(),
@@ -521,6 +543,7 @@ mod unix {
                 .map(ledger::CpuReservation::for_worker)
                 .transpose()?,
             takes_over: None,
+            overlay_pool: invocation.overlay_pool.clone(),
         };
         let registry = ledger::Registry::open(timing.reservation_lock)?;
         registry.admit(
@@ -672,13 +695,10 @@ mod unix {
         drop(owner_read);
         let _lifetime = owner_write;
         let mut progress = File::from(progress_read);
-        let mut last_heartbeat = Instant::now();
-        let mut started = false;
-        let mut completed = false;
-        let mut bytes = [0; 4096];
-        let stop = |reason: &str, started: bool, detail: Value| -> ! {
-            let mut value = json!({"reason": reason, "started": started});
-            if let (Some(value), Some(detail)) = (value.as_object_mut(), detail.as_object()) {
+        watch(&mut child, &mut progress, parent, &timing, &signals).or_else(|revoked| {
+            let mut value = json!({"reason": revoked.reason, "started": revoked.started});
+            if let (Some(value), Some(detail)) = (value.as_object_mut(), revoked.detail.as_object())
+            {
                 value.extend(detail.clone());
             }
             if let Ok(receipt) = diagnostic_receipt(&[(
@@ -688,6 +708,35 @@ mod unix {
                 diagnostic(&receipt);
             }
             kill_group(group)
+        })
+    }
+
+    /// Why the guardian ends a build together with its supervisor.
+    #[derive(Debug)]
+    struct Revoked {
+        reason: &'static str,
+        started: bool,
+        detail: Value,
+    }
+
+    /// Wait for the supervisor's exit status while it shows that it is well.
+    fn watch(
+        child: &mut Child,
+        progress: &mut File,
+        parent: Option<Pid>,
+        timing: &Timing,
+        signals: &SignalState,
+    ) -> std::result::Result<i32, Revoked> {
+        let mut last_heartbeat = Instant::now();
+        let mut started = false;
+        let mut completed = false;
+        let mut bytes = [0; 4096];
+        let stop = |reason, started, detail| {
+            Err(Revoked {
+                reason,
+                started,
+                detail,
+            })
         };
         loop {
             match progress.read(&mut bytes) {
@@ -702,15 +751,15 @@ mod unix {
                         error.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) => {}
-                Err(_) => stop("supervisor_exit_unconfirmed", started, json!({})),
+                Err(_) => return stop("supervisor_exit_unconfirmed", started, json!({})),
             }
             let status = match child.try_wait() {
                 Ok(status) => status,
-                Err(_) => stop("supervisor_exit_unconfirmed", started, json!({})),
+                Err(_) => return stop("supervisor_exit_unconfirmed", started, json!({})),
             };
             if let Some(status) = status {
                 if status.code().is_none() {
-                    stop(
+                    return stop(
                         "supervisor_exit_unconfirmed",
                         started,
                         json!({"wait_status": status.into_raw()}),
@@ -721,7 +770,7 @@ mod unix {
                 let deadline = Instant::now() + timing.heartbeat;
                 while !completed && Instant::now() < deadline {
                     if signals.check().is_err() || rustix::process::getppid() != parent {
-                        stop("cancelled", started, json!({}));
+                        return stop("cancelled", started, json!({}));
                     }
                     match progress.read(&mut bytes) {
                         Ok(0) => break,
@@ -731,16 +780,16 @@ mod unix {
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(_) => stop("supervisor_exit_unconfirmed", started, json!({})),
+                        Err(_) => return stop("supervisor_exit_unconfirmed", started, json!({})),
                     }
                 }
                 if signals.check().is_err() || rustix::process::getppid() != parent {
-                    stop("cancelled", started, json!({}));
+                    return stop("cancelled", started, json!({}));
                 }
                 if completed && Instant::now() < deadline {
                     return Ok(status.code().expect("normal supervisor exit"));
                 }
-                stop(
+                return stop(
                     "supervisor_exit_unconfirmed",
                     started,
                     json!({"wait_status": status.into_raw()}),
@@ -752,7 +801,13 @@ mod unix {
             } else if rustix::process::getppid() != parent {
                 Some("parent_lost")
             } else if age
-                > if started {
+                > if completed {
+                    // The writers have stopped and the receipt is stored, so
+                    // only the exit is missing. It cannot happen while one of
+                    // the supervisor's threads waits for a stalled disk
+                    // (bd-4sytm).
+                    timing.receipt
+                } else if started {
                     timing.heartbeat
                 } else {
                     timing.bootstrap
@@ -763,7 +818,7 @@ mod unix {
                 None
             };
             if let Some(reason) = reason {
-                stop(
+                return stop(
                     reason,
                     started,
                     json!({"heartbeat_age_seconds": age.as_secs_f64()}),
@@ -1022,9 +1077,20 @@ mod unix {
         }
 
         fn wait(self, heartbeat: &Heartbeat, signals: &SignalState) -> Result<T> {
+            let allowance = self.deadline.saturating_duration_since(self.started);
+            self.wait_while_allowed(heartbeat, signals, || allowance)
+        }
+
+        fn wait_while_allowed(
+            mut self,
+            heartbeat: &Heartbeat,
+            signals: &SignalState,
+            allowance: impl Fn() -> Duration,
+        ) -> Result<T> {
             loop {
                 heartbeat.progress(b'H')?;
                 signals.check()?;
+                self.allow(allowance());
                 if let Some(result) = self.ready()? {
                     return Ok(result);
                 }
@@ -1137,6 +1203,7 @@ mod unix {
     fn initialize(
         invocation: Invocation,
         heartbeat: Heartbeat,
+        looked_up: &AtomicU64,
     ) -> Result<(Arc<scan::Scanner>, Owner)> {
         let boot = ledger::boot_identity()?;
         let snapshot = ledger::process_snapshot(&mut || heartbeat.progress(b'H'))?;
@@ -1159,6 +1226,7 @@ mod unix {
             &invocation.outputs,
             invocation.cargo.as_ref(),
             &boot,
+            looked_up,
         )?;
         Ok((
             Arc::new(scanner),
@@ -1464,12 +1532,16 @@ mod unix {
             scan::validate_cargo_cache_plan(invocation.cargo.as_ref(), invocation.cargo_required)?;
             let initial_invocation = invocation.clone();
             let initial_heartbeat = heartbeat.clone();
+            let looked_up = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&looked_up);
             let (scanner, owner) = Pending::spawn(
                 timing.scan,
                 rch_common::BuildDiskBudget::PROBE_DEADLINE,
-                move || initialize(initial_invocation, initial_heartbeat),
+                move || initialize(initial_invocation, initial_heartbeat, &counter),
             )?
-            .wait(heartbeat, signals)?;
+            .wait_while_allowed(heartbeat, signals, || {
+                timing.first_scan_allowance(looked_up.load(Ordering::Relaxed))
+            })?;
             initial_peak = Some(scanner.baseline_output_bytes());
             accounting = Some(scan::Accounting::new(
                 invocation.budget,
@@ -1487,6 +1559,7 @@ mod unix {
                 floor: invocation.floor,
                 cpu: None,
                 takes_over: invocation.hold.clone(),
+                overlay_pool: invocation.overlay_pool.clone(),
             };
             let (cpu_slots, source_upload) = (invocation.cpu_slots, invocation.source_upload);
             let admitted_scanner = Arc::clone(&scanner);
@@ -1741,6 +1814,11 @@ mod unix {
             json!({"probe": ["/outputs"], "output": ["/outputs"], "receipt": null})
         }
 
+        fn scanner_of(target: &Path) -> scan::Scanner {
+            let probes = [target.to_owned()];
+            scan::Scanner::new(target, &probes, &[], None, "boot", &AtomicU64::new(0)).unwrap()
+        }
+
         /// bd-xehux.3: a client whose machine or network died sends nothing,
         /// not even the end of its session.
         #[test]
@@ -1807,6 +1885,50 @@ mod unix {
                 "outgrew; no larger budget: monitor_unavailable: disk ledger answer deadline"
             );
             drop(hold);
+        }
+
+        /// bd-5hrwy: the first scan of a large output runs on while it gets on,
+        /// and ends early where nothing answers.
+        #[test]
+        fn the_first_scan_may_take_longer_only_while_it_gets_on() {
+            let timing = Timing {
+                scan: Duration::from_millis(300),
+                late_scan: Duration::from_millis(3_000),
+                ..Timing::from_environment().unwrap()
+            };
+            let (reader, writer) = crate::pipe_cloexec(true).unwrap();
+            let _guardian_end = File::from(reader);
+            let heartbeat = Heartbeat {
+                writer: Arc::new(File::from(writer)),
+                guardian: rustix::process::getppid().unwrap().as_raw_nonzero().get() as u32,
+                group: own_group().unwrap(),
+            };
+            let signals = SignalState::new().unwrap();
+            // Entries looked up every 50 ms, in a scan that needs 1 s.
+            let scan = |entries: u64| {
+                let looked_up = Arc::new(AtomicU64::new(0));
+                let counter = Arc::clone(&looked_up);
+                Pending::spawn(timing.scan, "too slow", move || {
+                    for _ in 0..20 {
+                        thread::sleep(Duration::from_millis(50));
+                        counter.fetch_add(entries, Ordering::Relaxed);
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .wait_while_allowed(&heartbeat, &signals, || {
+                    timing.first_scan_allowance(looked_up.load(Ordering::Relaxed))
+                })
+            };
+            assert_eq!(
+                scan(SCAN_PERIOD_ENTRIES).map_err(|late| late.detail),
+                Ok(())
+            );
+            let began = Instant::now();
+            assert_eq!(scan(10).unwrap_err().detail, "too slow");
+            assert!(began.elapsed() < Duration::from_millis(900));
+            assert_eq!(timing.first_scan_allowance(0), timing.scan);
+            assert_eq!(timing.first_scan_allowance(u64::MAX), timing.late_scan);
         }
 
         /// bd-o9wqe: a slow walk rests longer, but never past the time that the
@@ -1940,6 +2062,27 @@ mod unix {
                 Invocation::parse(&arguments(cpu)).unwrap().cpu_slots,
                 Some(u32::MAX)
             );
+        }
+
+        /// bd-ljbuy: the pool is only passed on, so one that this version does
+        /// not understand costs the hint, not the build.
+        #[test]
+        fn an_unreadable_overlay_pool_is_left_out_and_never_refuses_a_build() {
+            for (value, reported) in [
+                (json!("0123abcd"), Some("0123abcd")),
+                (Value::Null, None),
+                (json!(1_234_567), None),
+                (json!(""), None),
+                (json!("0123ABCD"), None),
+                (json!("0123abcd0"), None),
+            ] {
+                let mut candidate = plan();
+                candidate["overlay_pool"] = value;
+                let parsed = Invocation::parse(&arguments(candidate.clone())).unwrap();
+                assert_eq!(parsed.overlay_pool.as_deref(), reported, "{candidate}");
+            }
+            let parsed = Invocation::parse(&arguments(plan())).unwrap();
+            assert_eq!(parsed.overlay_pool, None);
         }
 
         #[test]
@@ -2096,9 +2239,7 @@ mod unix {
         fn monitor_failure_receipt_uses_capacity_sample_without_replacing_measured_refusals() {
             let fixture = tempfile::tempdir().unwrap();
             let target = fixture.path().canonicalize().unwrap();
-            let scanner =
-                scan::Scanner::new(&target, std::slice::from_ref(&target), &[], None, "boot")
-                    .unwrap();
+            let scanner = scanner_of(&target);
             let mut accounting = scan::Accounting::new(1 << 20, 0, &scanner, None, false).unwrap();
             let invocation = Invocation::parse(&arguments(plan())).unwrap();
             let unknown = Failure::unavailable("output scan failed");
@@ -2125,9 +2266,7 @@ mod unix {
             let fixture = tempfile::tempdir().unwrap();
             let target = fixture.path().canonicalize().unwrap();
             std::fs::write(target.join("retained"), vec![0x5a; 80 * 1024]).unwrap();
-            let scanner =
-                scan::Scanner::new(&target, std::slice::from_ref(&target), &[], None, "boot")
-                    .unwrap();
+            let scanner = scanner_of(&target);
             let mut accounting = scan::Accounting::new(1 << 20, 0, &scanner, None, false).unwrap();
             let output = target.join("new-output");
             std::fs::write(&output, vec![0x6b; 16 * 1024]).unwrap();
@@ -2323,6 +2462,42 @@ mod unix {
             assert_eq!(failure.detail, "disk receipt deadline reached");
         }
 
+        /// bd-4sytm: a supervisor that has reported the end of its work may
+        /// take long to exit. Without that report its silence still counts.
+        #[test]
+        fn a_slow_exit_after_the_end_of_the_work_keeps_the_result() {
+            let timing = |receipt| Timing {
+                heartbeat: Duration::from_millis(200),
+                receipt,
+                ..Timing::from_environment().unwrap()
+            };
+            let watched = |reported: &[u8], timing: Timing| {
+                let (reader, writer) = crate::pipe_cloexec(true).unwrap();
+                rustix::io::write(&writer, reported).unwrap();
+                let mut supervisor = Command::new("/bin/sh")
+                    .args(["-c", "sleep 1; exit 7"])
+                    .spawn()
+                    .unwrap();
+                let result = watch(
+                    &mut supervisor,
+                    &mut File::from(reader),
+                    rustix::process::getppid(),
+                    &timing,
+                    &SignalState::new().unwrap(),
+                );
+                supervisor.wait().unwrap();
+                result
+            };
+            let long = Duration::from_secs(60);
+            assert_eq!(watched(b"HSHC", timing(long)).unwrap(), 7);
+            for (reported, allowed) in [(&b"HSH"[..], long), (b"HSHC", Duration::from_millis(400))]
+            {
+                let revoked = watched(reported, timing(allowed)).unwrap_err();
+                assert_eq!(revoked.reason, "heartbeat_timeout");
+                assert!(revoked.started);
+            }
+        }
+
         #[test]
         fn sampler_deadline_bounds_completion_without_expiring_queued_evidence() {
             let deadline = Instant::now();
@@ -2353,9 +2528,7 @@ mod unix {
             let timing = Timing::from_environment().unwrap();
             let root = tempfile::tempdir().unwrap();
             let target = std::fs::canonicalize(root.path()).unwrap();
-            let scanner =
-                scan::Scanner::new(&target, std::slice::from_ref(&target), &[], None, "boot")
-                    .unwrap();
+            let scanner = scanner_of(&target);
             let device = *scanner.devices.first().unwrap();
             let now = Instant::now();
             // 32 GiB budget, 10 GiB floor; free space at admission and now.

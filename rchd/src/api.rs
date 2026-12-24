@@ -3464,7 +3464,8 @@ async fn handle_select_worker_dry_run_with_options(
     // project would not be handed a second build of it. Diagnostic previews
     // may additionally pass client-discovered exclusions (e.g., live-checkout
     // refusal probes in `rch diagnose`, `bd-1tash`).
-    let exclusions = preview_project_exclusions(ctx, &request.project, extra_excluded_workers);
+    let mut exclusions = preview_project_exclusions(ctx, &request.project, extra_excluded_workers);
+    exclude_pools_used_elsewhere(ctx, &request.project, &mut exclusions).await;
     let excluded_worker_ids: std::collections::HashSet<String> =
         exclusions.keys().cloned().collect();
     // A preview is what `rch diagnose` shows, so it reports every worker's
@@ -3910,7 +3911,7 @@ async fn handle_select_worker_request_inner(
             let mut reservation_attempts = 0;
             const MAX_ATTEMPTS: u32 = 3;
             let mut classify_disk_refusal_only = false;
-            let mut project_holds = project_exclusions(ctx, &request.project);
+            let mut project_holds = all_project_exclusions(ctx, &request.project).await;
             let mut excluded_worker_ids: std::collections::HashSet<String> =
                 project_holds.keys().cloned().collect();
             // bd-decdd: a worker held for an older starving waiter is busy for
@@ -3926,7 +3927,10 @@ async fn handle_select_worker_request_inner(
                 let rules = crate::selection::WaitRules {
                     queued: waiter.is_some(),
                     patient,
-                    own_builds: project_holds
+                    accepts_fewer_slots: waiter
+                        .and_then(|claim| ctx.history.queued_since(claim))
+                        .is_some_and(|since| since.elapsed() >= LONG_QUEUE_WAIT),
+                    full_lanes: project_holds
                         .iter()
                         .filter(|(_, cause)| matches!(cause, ProjectExclusion::LanesFull(_)))
                         .map(|(worker, _)| worker.clone())
@@ -4155,7 +4159,7 @@ async fn handle_select_worker_request_inner(
                                 // retired its source. Reconcile outside history
                                 // locks before deciding whether to exclude it,
                                 // preserving unrelated reservation/queue refusals.
-                                project_holds = project_exclusions(ctx, &request.project);
+                                project_holds = all_project_exclusions(ctx, &request.project).await;
                                 excluded_worker_ids.extend(project_holds.keys().cloned());
                             } else {
                                 if matches!(refusal, ActiveBuildAdmission::HeldForOlderWaiter) {
@@ -4165,7 +4169,8 @@ async fn handle_select_worker_request_inner(
                                     // lane since this request read the holds. Read them
                                     // again, or the request is refused instead of
                                     // waiting for that build (bd-ufkoa).
-                                    project_holds = project_exclusions(ctx, &request.project);
+                                    project_holds =
+                                        all_project_exclusions(ctx, &request.project).await;
                                     excluded_worker_ids.extend(project_holds.keys().cloned());
                                 }
                                 excluded_worker_ids.insert(id.as_str().to_string());
@@ -4648,7 +4653,7 @@ async fn handle_select_worker_request_inner(
         }
 
         if wait.may_hold_worker(request.job_mode)
-            && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER
+            && queued.queued_at_mono.elapsed() >= LONG_QUEUE_WAIT
         {
             let current = ctx.history.queue_hold_of(queued.id);
             let mut held_elsewhere = std::collections::HashMap::new();
@@ -4780,8 +4785,10 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
         .filter(|secs| *secs > 0)
         .map_or(daemon_secs, |secs| secs.min(cap))
 }
-/// How long a build waits before it may hold CPU or disk capacity (bd-decdd).
-const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
+/// How long a build waits before it may hold CPU or disk capacity (bd-decdd),
+/// and before it takes a free worker with fewer slots than it asked for
+/// although a full-size one is only busy (bd-5d3er).
+const LONG_QUEUE_WAIT: Duration = Duration::from_secs(120);
 
 struct QueueWaitEnd<'a> {
     history: &'a BuildHistory,
@@ -6288,8 +6295,9 @@ fn project_excluded_workers(
 /// set; `rch diagnose` names the cause (GH #125).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProjectExclusion {
-    /// Every project lane on the worker holds an active build of it.
-    LanesFull(crate::history::ProjectLaneOccupancy),
+    /// Every project lane on the worker holds an active build of it. `None`: a
+    /// build that another dispatcher started, which this daemon cannot name.
+    LanesFull(Option<crate::history::ProjectLaneOccupancy>),
     /// A failed build's client lease still owns the project's source there.
     SourceFenced(String),
     /// The worker's live checkout of the project refused a source sync.
@@ -6314,7 +6322,11 @@ impl ProjectExclusion {
 
     fn reason(&self) -> String {
         match self {
-            Self::LanesFull(owner) => {
+            Self::LanesFull(None) => {
+                "a build started from another machine uses this project's source folder on this worker"
+                    .into()
+            }
+            Self::LanesFull(Some(owner)) => {
                 let mut reason = format!(
                     "every project lane on this worker holds an active build (including #{})",
                     owner.build_id
@@ -6350,7 +6362,7 @@ fn project_exclusions(
         .project_lane_occupancy(project)
         .into_iter()
         .filter(|(worker, lanes)| lanes.count >= limit(worker) as usize)
-        .map(|(worker, lanes)| (worker, ProjectExclusion::LanesFull(lanes)))
+        .map(|(worker, lanes)| (worker, ProjectExclusion::LanesFull(Some(lanes))))
         .collect();
     let owners = ctx.history.source_fence_owners(project, |wrapper| {
         crate::cancellation::client_lease_owns_source(&ctx.client_lease_dir, wrapper)
@@ -6375,6 +6387,37 @@ fn project_exclusions(
             excluded.entry(worker).or_insert_with(|| cause.clone());
         }
     }
+    excluded
+}
+
+/// Add the workers where a build of another dispatcher uses the same target
+/// pool. They run one build of a pool at a time, whoever started it (bd-ljbuy).
+/// Any cause that this daemon knows itself comes first.
+pub(crate) async fn exclude_pools_used_elsewhere(
+    ctx: &DaemonContext,
+    project: &str,
+    excluded: &mut std::collections::HashMap<String, ProjectExclusion>,
+) {
+    let Some(pool) = rch_common::pooled_target_key::overlay_build_pool(project) else {
+        return;
+    };
+    for worker in ctx.pool.all_workers().await {
+        if worker.overlay_pool_used_elsewhere(pool).await {
+            let id = worker.config.read().await.id.to_string();
+            excluded
+                .entry(id)
+                .or_insert(ProjectExclusion::LanesFull(None));
+        }
+    }
+}
+
+/// All causes that keep `project` off a worker right now.
+async fn all_project_exclusions(
+    ctx: &DaemonContext,
+    project: &str,
+) -> std::collections::HashMap<String, ProjectExclusion> {
+    let mut excluded = project_exclusions(ctx, project);
+    exclude_pools_used_elsewhere(ctx, project, &mut excluded).await;
     excluded
 }
 
@@ -13576,6 +13619,137 @@ mod tests {
                 .await
                 .admission_closed
         );
+    }
+
+    /// bd-ljbuy: the other build of the pool can come from another machine. This
+    /// daemon learns of it only from the worker's report.
+    #[tokio::test]
+    async fn an_overlay_build_is_not_sent_behind_one_of_another_dispatcher() {
+        use rch_common::pooled_target_key::{overlay_build_identity, overlay_pool_digits};
+        let pool = WorkerPool::new();
+        for id in ["first", "second"] {
+            pool.add_worker(make_test_worker(id, 8)).await;
+        }
+        let ctx = make_test_context(pool.clone());
+        pool.set_build_history(Arc::clone(&ctx.history));
+        let report = async |id: &str, pools: &[&str]| {
+            let worker = pool.get(&WorkerId::new(id)).await.unwrap();
+            let capabilities = rch_common::WorkerCapabilities {
+                build_disk_free_gb: Some(200.0),
+                build_disk_total_gb: Some(400.0),
+                build_overlay_pools_v1: pools.iter().copied().map(overlay_pool_digits).collect(),
+                ..Default::default()
+            };
+            worker.set_capabilities(capabilities).await;
+        };
+        let overlay = |target_pool: Option<&str>, invocation: &str| {
+            let invocation = blake3::hash(invocation.as_bytes());
+            overlay_build_identity("crowded", target_pool, &invocation)
+        };
+        let request = |project: String, only: &[&str]| -> SelectionRequest {
+            serde_json::from_value(serde_json::json!({
+                "project": project,
+                "estimated_cores": 2,
+                "preferred_workers": only,
+            }))
+            .unwrap()
+        };
+        let place = async |request: SelectionRequest| {
+            let placed = handle_select_worker(&ctx, request, false, None)
+                .await
+                .unwrap();
+            let id = placed.worker.expect("a worker is free").id;
+            (id.as_str().to_string(), placed.build_id.unwrap())
+        };
+        // As the client reports it, so the slots are free again too.
+        let end = async |worker: &str, build| {
+            let release = ReleaseRequest {
+                local_wrapper_id: None,
+                worker_id: WorkerId::new(worker),
+                slots: 2,
+                ..disk_contention_release(build)
+            };
+            handle_release_worker(&ctx, release).await.unwrap();
+            assert!(ctx.history.active_build(build).is_none());
+        };
+
+        // Whichever worker the other machine uses, the build takes the other.
+        for (used, free) in [("first", "second"), ("second", "first")] {
+            report(used, &["dev"]).await;
+            report(free, &["release"]).await;
+            let (worker, build) = place(request(overlay(Some("dev"), used), &[])).await;
+            assert_eq!(worker, free);
+            end(free, build).await;
+        }
+        // "second" runs "dev" for another machine. Nothing else is held back.
+        for other in [
+            overlay(Some("test"), "1"),
+            overlay(None, "2"),
+            "crowded".to_string(),
+        ] {
+            let (_, build) = place(request(other, &["second"])).await;
+            end("second", build).await;
+        }
+
+        // Without a free worker it says why, and may wait: it holds nothing
+        // in the queue and starts once a report no longer names the pool.
+        report("first", &["dev"]).await;
+        let third = request(overlay(Some("dev"), "3"), &[]);
+        let preview = handle_select_worker_dry_run(&ctx, &third).await;
+        assert!(preview.worker.is_none());
+        for worker in &preview.diagnostics.unwrap().workers {
+            assert!(
+                (worker.reason_codes.iter()).any(|code| code == "project.lanes_full"),
+                "{worker:?}"
+            );
+            assert!(
+                worker.final_reason.contains("another machine"),
+                "{worker:?}"
+            );
+        }
+        let ends = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.history.queue_depth() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the request must queue");
+            tokio::time::sleep(Duration::from_millis(1300)).await;
+            assert_eq!(ctx.history.queue_depth(), 1);
+            for worker in pool.all_workers().await {
+                assert_eq!(worker.used_slots(), 0);
+            }
+            report("first", &[]).await;
+        };
+        let waiting = handle_select_worker_request_with_convergence(
+            &ctx,
+            third,
+            false,
+            true,
+            QueueWait::Standard(Some(30)),
+            true,
+            None,
+            false,
+            None,
+        );
+        let (response, ()) = tokio::join!(waiting, ends);
+        let response = response.unwrap();
+        assert_eq!(response.worker.expect("placed").id.as_str(), "first");
+
+        // A report cannot say whose build it names. This one is our own, so its
+        // warm target is free again the moment it ends.
+        report("first", &["dev"]).await;
+        end("first", response.build_id.unwrap()).await;
+        let next = || request(overlay(Some("dev"), "4"), &["first"]);
+        let (_, build) = place(next()).await;
+        end("first", build).await;
+        // Still named after that: now it is somebody else's.
+        report("first", &["dev"]).await;
+        let refused = handle_select_worker(&ctx, next(), false, None)
+            .await
+            .unwrap();
+        assert!(refused.worker.is_none(), "{:?}", refused.reason);
     }
 
     /// Two builds of one pool ask at the same time. The one that finds the lane
@@ -25003,6 +25177,77 @@ mod tests {
         assert_eq!(worker.used_slots(), 3);
         let build_id = response.build_id.unwrap();
         assert_eq!(ctx.history.active_build(build_id).unwrap().slots, 2);
+    }
+
+    /// bd-5d3er: a build may time out waiting for a busy full-size worker only
+    /// while its wait is short. After two minutes it takes the free smaller one.
+    #[tokio::test]
+    async fn a_build_that_waited_long_starts_on_a_free_smaller_worker() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("full-size", 4)).await;
+        pool.add_worker(make_test_worker("small", 2)).await;
+        for id in ["full-size", "small"] {
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
+        let full_size = pool.get(&WorkerId::new("full-size")).await.unwrap();
+        let small = pool.get(&WorkerId::new("small")).await.unwrap();
+        assert!(full_size.reserve_slots(1).await);
+        let ctx = make_test_context(pool);
+        let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            disk_growth_version: 0,
+            job_mode: false,
+            project: "patient".to_string(),
+            command: Some("cargo test".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 4,
+            disk_headroom_gib: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: RequiredRuntime::None,
+            classification_duration_us: None,
+            required_tools: Vec::new(),
+            hook_pid: Some(crate::history::observable_test_process_id()),
+        };
+        let timed_out = SelectionReason::SelectionError("queue_timeout".to_string());
+        for (waited_secs, slots, reason) in [
+            (0, None, timed_out),
+            (121, Some(2), SelectionReason::Success),
+        ] {
+            let (response, _) = handle_select_worker_request_inner(
+                &ctx,
+                request.clone(),
+                false,
+                true,
+                QueueWait::Standard(Some(2)),
+                false,
+                Some(format!("rchw-{}", Uuid::new_v4())),
+                QueueEntry {
+                    resume: false,
+                    waited: Duration::from_secs(waited_secs),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.reason, reason, "waited {waited_secs} s");
+            assert_eq!(
+                response.worker.as_ref().map(|worker| worker.id.as_str()),
+                slots.map(|_| "small"),
+                "waited {waited_secs} s"
+            );
+            assert_eq!(
+                response.worker.and_then(|worker| worker.reserved_slots),
+                slots
+            );
+            assert_eq!(small.used_slots(), slots.unwrap_or(0));
+            assert_eq!(ctx.history.queue_depth(), 0);
+        }
+        assert_eq!(full_size.used_slots(), 1);
     }
 
     #[tokio::test]

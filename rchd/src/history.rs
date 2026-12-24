@@ -2042,6 +2042,20 @@ impl BuildHistory {
             .fold(0, |slots, state| slots.saturating_add(state.slots))
     }
 
+    /// Target pools of this daemon's clean-overlay builds on `worker_id`, in
+    /// whatever phase: each has the pool's source folder, or waits for it.
+    pub(crate) fn overlay_pools(&self, worker_id: &str) -> HashSet<String> {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .filter(|state| state.worker_id == worker_id)
+            .filter_map(|state| {
+                rch_common::pooled_target_key::overlay_build_pool(&state.project_id)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Advisory selection uses the same budget and completion boundary checked
     /// again by authoritative admission under the same ownership lock.
     #[cfg(test)]
@@ -3278,20 +3292,22 @@ impl BuildHistory {
         hold
     }
 
+    /// When this waiter's row entered the queue, restarts of the daemon
+    /// included. `None` once the row has left it.
+    pub fn queued_since(&self, claim: &QueuedWaiterClaim) -> Option<Instant> {
+        self.queued
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|row| row.id == claim.queue_id)
+            .map(|row| row.queued_at_mono)
+    }
+
     /// The worker a live hold reserves against this caller: a fresh request
     /// (no waiter) or a waiter younger than the holder. `None` for the holder
     /// itself, for older waiters, and when no hold is live.
     pub fn queue_hold_against(&self, waiter: Option<&QueuedWaiterClaim>) -> Option<String> {
-        let caller = waiter.map(|claim| {
-            let since = self
-                .queued
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .find(|row| row.id == claim.queue_id)
-                .map(|row| row.queued_at_mono);
-            (claim.queue_id, since)
-        });
+        let caller = waiter.map(|claim| (claim.queue_id, self.queued_since(claim)));
         let hold = self.live_queue_hold();
         let hold = hold.as_ref()?;
         match caller {

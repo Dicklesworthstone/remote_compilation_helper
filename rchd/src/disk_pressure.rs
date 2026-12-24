@@ -11,6 +11,7 @@ use anyhow::Context;
 use rch_common::WorkerCapabilities;
 use rch_telemetry::protocol::ReceivedTelemetry;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -218,6 +219,9 @@ pub struct DiskCapacityObservation {
     /// Slots of this daemon's builds that ran there when the probe started.
     /// The report does not say whose builds it counts; the rest are others'.
     own_slots: u32,
+    /// Target pools from the same report that no build of this daemon used
+    /// there during the probe, so builds of other dispatchers do.
+    pools_elsewhere: Vec<String>,
 }
 
 /// What a worker's ledger leaves of its CPUs (see
@@ -260,13 +264,23 @@ impl DiskCapacityObservation {
                 .build_cpu_reservation_v1
                 .filter(|cpu| cpu.capacity_slots > 0),
             own_slots: 0,
+            pools_elsewhere: capabilities.build_overlay_pools_v1.clone(),
         })
     }
 
-    /// Record the slots of this daemon's builds that the report counts.
-    pub(crate) fn beside_own_slots(mut self, own_slots: u32) -> Self {
+    /// Record what this daemon's own builds have in the report: their slots,
+    /// and the target pools they used at any time during the probe.
+    pub(crate) fn beside_own_builds(mut self, own_slots: u32, own_pools: &HashSet<String>) -> Self {
         self.own_slots = own_slots;
+        self.pools_elsewhere
+            .retain(|pool| !own_pools.contains(pool));
         self
+    }
+
+    /// Whether a build of another dispatcher uses this target pool's source
+    /// folder on the worker, as far as its current report says (bd-ljbuy).
+    pub(crate) fn pool_used_elsewhere(&self, worker_id: &str, pool: &str) -> bool {
+        self.is_current(worker_id) && self.pools_elsewhere.iter().any(|used| used == pool)
     }
 
     /// The worker's CPU limit, only while this sample is its current,

@@ -704,6 +704,9 @@ mod tests {
                                     reserved_slots,
                                 },
                             ),
+                            build_overlay_pools_v1: (cpu.iter())
+                                .map(|(slots, _)| format!("{slots:08x}"))
+                                .collect(),
                             build_disk_growth_version,
                             staging_disk: None,
                             tmp_disk_free_gb: None,
@@ -825,6 +828,7 @@ mod tests {
                 let decoded = assert_json_roundtrip_no_eq(&caps)?;
                 prop_assert_eq!(decoded.build_disk_reservations_v1, caps.build_disk_reservations_v1);
                 prop_assert_eq!(decoded.build_cpu_reservation_v1, caps.build_cpu_reservation_v1);
+                prop_assert_eq!(decoded.build_overlay_pools_v1, caps.build_overlay_pools_v1);
             }
 
             /// WorkerConfig JSON roundtrip.

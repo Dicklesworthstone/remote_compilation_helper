@@ -2003,6 +2003,12 @@ pub struct WorkerCapabilities {
     /// Older workers and unavailable snapshots omit this advisory constraint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_cpu_reservation_v1: Option<BuildCpuReservation>,
+    /// Target pools that live clean-overlay builds use, for all dispatchers, as
+    /// [`crate::pooled_target_key::overlay_pool_digits`]. The worker has one
+    /// source folder per pool, so another build of it can only wait there.
+    /// Builds of older clients are missing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_overlay_pools_v1: Vec<String>,
     /// Version of the running-build budget increase that this worker supports
     /// ([`BuildDiskBudget::GROWTH_VERSION`]). Zero: it stops a build at its
     /// first budget.
@@ -6287,6 +6293,11 @@ retry_max = 2
                 reserved_slots: 12,
             })
         );
+        assert!(current.build_overlay_pools_v1.is_empty());
+        assert_eq!(serde_json::to_value(&current).unwrap(), wire);
+        wire["build_overlay_pools_v1"] = serde_json::json!(["0123abcd"]);
+        let current: WorkerCapabilities = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(current.build_overlay_pools_v1, ["0123abcd"]);
         assert_eq!(serde_json::to_value(&current).unwrap(), wire);
     }
 

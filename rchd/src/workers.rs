@@ -17,7 +17,7 @@ use rch_common::{
     WorkerConfig, WorkerId, WorkerStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -1108,6 +1108,8 @@ pub(crate) struct CapabilityProbeContext {
     started_at: Instant,
     /// Slots of this daemon's builds that ran there when the probe started.
     running_slots: u32,
+    /// Target pools of this daemon's builds there when the probe started.
+    own_pools: HashSet<String>,
     generation: u64,
     network_revision: u64,
     transport_generation: u64,
@@ -2797,6 +2799,7 @@ impl WorkerState {
             Some(history) => history.running_slots(self.id.as_str()),
             None => self.used_slots.load(Ordering::Acquire),
         };
+        let own_pools = self.own_overlay_pools();
         let config = self.config.read().await;
         let transport = self.transport();
         let preflight_epoch = Arc::clone(&self.toolchain_preflight.read().await.epoch);
@@ -2804,6 +2807,7 @@ impl WorkerState {
             config: config.clone(),
             started_at,
             running_slots,
+            own_pools,
             generation: self.disk_capacity_generation.load(Ordering::Acquire),
             network_revision: *self.network_changes.borrow(),
             transport_generation: transport.disk_capacity_generation.load(Ordering::Acquire),
@@ -2812,6 +2816,25 @@ impl WorkerState {
             deadline: None,
             toolchain_verdicts: ToolchainVerdictRevocation::Always,
         }
+    }
+
+    fn own_overlay_pools(&self) -> HashSet<String> {
+        self.build_history
+            .get()
+            .map_or_else(HashSet::new, |history| {
+                history.overlay_pools(self.id.as_str())
+            })
+    }
+
+    /// Whether another dispatcher's build uses this target pool's source folder
+    /// here. A build sent after it can only wait, with its slots and its disk
+    /// reserved (bd-ljbuy).
+    pub(crate) async fn overlay_pool_used_elsewhere(&self, pool: &str) -> bool {
+        self.disk_capacity_observation
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|sample| sample.pool_used_elsewhere(self.id.as_str(), pool))
     }
 
     /// Publish a probe only for the endpoint/generation that launched it. No
@@ -2830,6 +2853,10 @@ impl WorkerState {
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return false;
         }
+        // A build of this daemon's that began during the probe may be in the
+        // report too. Its pool must not look like somebody else's when it ends.
+        let mut own_pools = context.own_pools.clone();
+        own_pools.extend(self.own_overlay_pools());
         let publication = async {
             let config = self.config.read().await;
             let _publication = self.network_transition.lock().await;
@@ -2868,7 +2895,7 @@ impl WorkerState {
                 context.current_transport_generation,
                 context.started_at,
             )
-            .map(|sample| sample.beside_own_slots(context.running_slots));
+            .map(|sample| sample.beside_own_builds(context.running_slots, &own_pools));
             if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 return false;
             }
@@ -9832,6 +9859,74 @@ mod tests {
                 .await
         );
         assert_eq!(slots().await, (8, 8));
+    }
+
+    /// bd-ljbuy: a report names the pools of all builds, not whose they are,
+    /// and it is a moment old when it arrives.
+    #[tokio::test]
+    async fn a_reported_target_pool_is_somebody_elses_unless_this_daemon_built_in_it() {
+        use rch_common::pooled_target_key::{overlay_build_identity, overlay_pool_digits};
+        let pool = WorkerPool::new();
+        pool.add_worker(recovered_worker_config("shared", 8)).await;
+        let worker = pool.get(&WorkerId::new("shared")).await.unwrap();
+        let history = Arc::new(crate::history::BuildHistory::new(10));
+        pool.set_build_history(Arc::clone(&history));
+        let dev = overlay_pool_digits("dev");
+        let report = || WorkerCapabilities {
+            build_disk_free_gb: Some(200.0),
+            build_disk_total_gb: Some(400.0),
+            build_overlay_pools_v1: vec![dev.clone()],
+            ..Default::default()
+        };
+        let elsewhere = async || worker.overlay_pool_used_elsewhere(&dev).await;
+        let publish = async |context| assert!(worker.publish_capabilities(context, report()).await);
+        let start = |on: &str| {
+            let identity = overlay_build_identity("app", Some("dev"), &blake3::hash(b"job"));
+            let build = history.start_active_build(
+                identity,
+                on.into(),
+                "cargo test".into(),
+                1,
+                2,
+                rch_common::BuildLocation::Remote,
+            );
+            build.id
+        };
+        let end = |build| {
+            history
+                .finish_active_build(build, 0, Some(5), None, None)
+                .expect("the build was active");
+        };
+
+        assert!(!elsewhere().await, "no report yet");
+        publish(worker.capability_probe_context().await).await;
+        assert!(elsewhere().await);
+        let other = overlay_pool_digits("release");
+        assert!(!worker.overlay_pool_used_elsewhere(&other).await);
+
+        // Our build ran when the probe started, and is over when it arrives.
+        let build = start("shared");
+        let context = worker.capability_probe_context().await;
+        end(build);
+        publish(context).await;
+        assert!(!elsewhere().await);
+        // Our build began after the probe did.
+        let context = worker.capability_probe_context().await;
+        let build = start("shared");
+        publish(context).await;
+        end(build);
+        assert!(!elsewhere().await);
+        // Our build of the pool on another worker explains nothing here.
+        let build = start("another");
+        publish(worker.capability_probe_context().await).await;
+        assert!(elsewhere().await);
+        end(build);
+
+        // An old report says nothing about now.
+        let mut expired = worker.capability_probe_context().await;
+        expired.started_at = Instant::now() - Duration::from_secs(91);
+        publish(expired).await;
+        assert!(!elsewhere().await);
     }
 
     /// bd-zuqsa: orders of refusals and reports that the selection test in

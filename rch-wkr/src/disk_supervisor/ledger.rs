@@ -65,6 +65,8 @@ pub(super) struct Reservation {
     pub cpu: Option<CpuReservation>,
     /// The room held for this build during its upload, which becomes its own.
     pub takes_over: Option<Hold>,
+    /// The target pool whose source folder this build uses (bd-ljbuy).
+    pub overlay_pool: Option<String>,
 }
 
 /// Names the entry of a process that holds room for a build while the source
@@ -271,6 +273,8 @@ struct Entry {
     cpu_slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_capacity: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlay_pool: Option<String>,
     /// From the build's own file, never from the shared ledger.
     #[serde(skip)]
     written: Option<Written>,
@@ -316,6 +320,7 @@ impl From<&Reservation> for Entry {
             floor: reservation.floor,
             cpu_slots: reservation.cpu.map(|cpu| cpu.slots),
             cpu_capacity: reservation.cpu.map(|cpu| cpu.capacity),
+            overlay_pool: reservation.overlay_pool.clone(),
             written: None,
             extra: BTreeMap::new(),
         }
@@ -896,6 +901,8 @@ pub(crate) struct BuildReservations {
     pub disk: Vec<BuildDiskReservation>,
     /// Absent only when this worker cannot read its own CPU count.
     pub cpu: Option<BuildCpuReservation>,
+    /// The target pools that clean-overlay builds use, each once.
+    pub overlay_pools: Vec<String>,
 }
 
 /// Advisory only. Never create a registry, contend with an admission lock,
@@ -926,8 +933,8 @@ fn probe_at(
         })
     };
     let idle = || BuildReservations {
-        disk: Vec::new(),
         cpu: cpu(&[]),
+        ..Default::default()
     };
     let Some(registry) = Registry::existing(root, Duration::ZERO)? else {
         return Ok(idle());
@@ -954,6 +961,11 @@ fn probe_at(
     Ok(BuildReservations {
         cpu: cpu(&entries),
         disk: reservation_rows(&entries, free),
+        overlay_pools: (entries.into_iter())
+            .filter_map(|entry| entry.overlay_pool)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -1661,6 +1673,7 @@ mod tests {
             floor,
             cpu: None,
             takes_over: None,
+            overlay_pool: None,
         }
     }
 

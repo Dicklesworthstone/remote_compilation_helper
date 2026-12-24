@@ -240,13 +240,14 @@ async fn observe(
     // caller leaves, so cancelled reads cannot evade the concurrency budget.
     let preview_ctx = ctx.clone();
     let project = request.project.clone();
-    let (causes, _permit) = tokio::task::spawn_blocking(move || {
+    let (mut causes, _permit) = tokio::task::spawn_blocking(move || {
         let causes =
             crate::api::preview_project_exclusions(&preview_ctx, &project, &excluded_workers);
         (causes, permit)
     })
     .await
     .map_err(|_| "admission-preview could not inspect source ownership")?;
+    crate::api::exclude_pools_used_elsewhere(ctx, &request.project, &mut causes).await;
     let mut excluded = causes.keys().cloned().collect();
 
     // A starving queued job's hold also prevents a real, non-owning newcomer

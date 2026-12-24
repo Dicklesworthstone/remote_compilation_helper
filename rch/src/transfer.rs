@@ -4131,6 +4131,9 @@ pub struct TransferPipeline {
     /// The worker's name for the room it holds for this build during the
     /// upload. Its supervisor takes that room over.
     room_hold: Option<serde_json::Value>,
+    /// The target pool of a clean-overlay build, for the worker's report to
+    /// every other daemon (bd-ljbuy).
+    overlay_pool: Option<String>,
     /// Exact scheduler grant for default test-runner concurrency. Unlike
     /// `cpu_slots`, this also applies to jobs without disk supervision.
     test_thread_slots: Option<u32>,
@@ -4358,6 +4361,7 @@ impl TransferPipeline {
             disk_budget: None,
             cpu_slots: None,
             room_hold: None,
+            overlay_pool: None,
             test_thread_slots: None,
             disk_source_root: None,
             cargo_disk_cache: None,
@@ -5519,6 +5523,11 @@ exec env RCH_TIMING_SCALE={scale} "$RCH_WKR" disk-supervise {budget} {floor} {ma
 
     pub(crate) fn with_room_hold(mut self, hold: Option<serde_json::Value>) -> Self {
         self.room_hold = hold;
+        self
+    }
+
+    pub(crate) fn with_overlay_pool(mut self, pool: Option<String>) -> Self {
+        self.overlay_pool = pool;
         self
     }
 
@@ -7570,6 +7579,10 @@ printf '%s%s%s\\n' {warning_head} \"$((rch_free / 1048576))\" {warning_tail} >&2
         if let Some(hold) = &self.room_hold {
             plan["hold"] = hold.clone();
         }
+        // Workers that do not know this key do not report the pool.
+        if let Some(pool) = &self.overlay_pool {
+            plan["overlay_pool"] = serde_json::json!(pool);
+        }
         // Workers that do not know this key stop the build at its budget.
         if let Some(limit) = budget.growth_limit_bytes {
             plan["growth_limit_bytes"] = serde_json::json!(limit);
@@ -7726,7 +7739,10 @@ exit \"$__rch_disk_status\"; }}"
         };
         let target = self.remote_cargo_target_dir();
         let roots = [target.as_str(), &self.remote_path()];
-        let plan = serde_json::json!({"probe": roots, "output": roots, "cpu_slots": slots});
+        let mut plan = serde_json::json!({"probe": roots, "output": roots, "cpu_slots": slots});
+        if let Some(pool) = &self.overlay_pool {
+            plan["overlay_pool"] = serde_json::json!(pool);
+        }
         Some(format!(
             "{timing}{locate}\nrch_wkr_locate || exit 127\n\
              exec \"$RCH_WKR\" disk-supervise {bytes} {floor} {marker} {target} {plan} hold",
@@ -17426,6 +17442,7 @@ Number of files transferred: 42
         let argv = disk_supervisor_argv_for_test(&pipeline, "cargo check");
         let plan: serde_json::Value = serde_json::from_str(&argv[6]).unwrap();
         assert_eq!(plan["cpu_slots"], 3);
+        assert!(plan.get("overlay_pool").is_none(), "an ordinary build");
         assert_eq!(argv[7], "tracked");
         let wrapped = pipeline.wrap_with_disk_budget("cargo check", &[], 20);
         assert!(wrapped.contains("disk-supervise probe-cpu"));
@@ -18978,7 +18995,19 @@ Number of files transferred: 42
             ask_for_room(&root, &program, registry.path(), &pipeline).await
         };
         let all = u32::try_from(std::thread::available_parallelism().unwrap().get()).unwrap();
-        let build = || disk_budget_test_pipeline(&root, None, 20).with_cpu_slots(Some(all));
+        let build = || {
+            disk_budget_test_pipeline(&root, None, 20)
+                .with_cpu_slots(Some(all))
+                .with_overlay_pool(Some("0123abcd".into()))
+        };
+        // The group and the target pool of each build in the worker's ledger.
+        let recorded = || {
+            let ledger = std::fs::read(registry.path().join("ledger.json")).unwrap();
+            let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+            (ledger["entries"].as_array().unwrap().iter())
+                .map(|entry| (entry["group"].clone(), entry["overlay_pool"].clone()))
+                .collect::<Vec<_>>()
+        };
 
         let mut too_large = build().disk_budget.unwrap();
         too_large.min_free_bytes = 1 << 62;
@@ -18992,6 +19021,9 @@ Number of files transferred: 42
 
         let hold = ask(build()).await.unwrap().expect("an idle worker");
         assert!(hold.held().load(Ordering::Relaxed));
+        // Other daemons see the pool as soon as the upload begins (bd-ljbuy).
+        let group = hold.name()["group"].clone();
+        assert_eq!(recorded(), [(group.clone(), "0123abcd".into())]);
         let refused = ask(build()).await.err().expect("every slot is held");
         let refused = refused.downcast::<RemoteBuildCpuBudgetExceeded>().unwrap();
         assert_eq!(refused.reason, "capacity_busy");
@@ -19009,6 +19041,11 @@ Number of files transferred: 42
         let own = run(build().with_room_hold(Some(hold.name())), "own").await;
         assert_eq!(own.status.code(), Some(0), "{own:?}");
         assert!(root.join("own").exists());
+        // The ledger keeps an ended build until the next one is admitted.
+        let after = recorded();
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_ne!(after[0].0, group, "the build has an entry of its own");
+        assert_eq!(after[0].1, "0123abcd");
         tokio::time::timeout(Duration::from_secs(20), async {
             while hold.held().load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(20)).await;

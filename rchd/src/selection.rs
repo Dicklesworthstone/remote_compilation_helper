@@ -677,8 +677,13 @@ pub(crate) struct WaitRules {
     /// once queued, a short outage. A build that may run locally does that
     /// instead.
     pub(crate) patient: bool,
-    /// The excluded workers whose lanes this project's own builds fill.
-    pub(crate) own_builds: HashSet<String>,
+    /// It has waited so long that it takes a free smaller worker although a
+    /// full-size one is only busy (bd-5d3er). A free full-size worker still
+    /// comes first, and a pin still allows no smaller one.
+    pub(crate) accepts_fewer_slots: bool,
+    /// The excluded workers whose lanes builds of this project fill, whichever
+    /// daemon started them.
+    pub(crate) full_lanes: HashSet<String>,
 }
 
 /// Context for strategy-based worker selection.
@@ -2810,33 +2815,33 @@ impl WorkerSelector {
         if let Err(reason) = &verdict
             && self.wait.patient
             && self
-                .only_own_builds_block(pool, request, excluded_worker_ids)
+                .only_full_lanes_block(pool, request, excluded_worker_ids)
                 .await
         {
-            debug!("Not refusing yet ({reason}): this project's own builds hold the lanes");
+            debug!("Not refusing yet ({reason}): other builds of this project hold the lanes");
             return Err(SelectionReason::AllWorkersBusy);
         }
         verdict
     }
 
-    /// Whether the request could be placed, or wait for a worker, once this
-    /// project's own builds give their lanes back (bd-70vsm). Eligibility
+    /// Whether the request could be placed, or wait for a worker, once other
+    /// builds of this project give their lanes back (bd-70vsm). Eligibility
     /// skips such a worker before it looks at tools, target and OS, so this
     /// repeats it as if the lanes were free. The other exclusions can last
     /// until an operator acts, and stay in force. Every poll of a waiting
     /// build can come here, so this refreshes no capability, writes no audit
     /// entry and moves no worker towards recovery.
-    async fn only_own_builds_block(
+    async fn only_full_lanes_block(
         &self,
         pool: &WorkerPool,
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> bool {
-        if self.wait.own_builds.is_empty() {
+        if self.wait.full_lanes.is_empty() {
             return false;
         }
         let lasting: HashSet<String> = excluded_worker_ids
-            .difference(&self.wait.own_builds)
+            .difference(&self.wait.full_lanes)
             .cloned()
             .collect();
         let mut round = self.preview_round_with_convergence(self.convergence_scope.as_ref());
@@ -3577,7 +3582,7 @@ impl WorkerSelector {
             if let Some(ref agg) = self.reliability {
                 let reliability_start = Instant::now();
                 // Evaluating a quarantined worker counts towards its recovery.
-                // `only_own_builds_block` (the only preview for a queued
+                // `only_full_lanes_block` (the only preview for a queued
                 // request) repeats every second, so it reads the last verdict.
                 let known = if self.preview && self.wait.queued {
                     agg.get_assessment(worker_id.as_str()).await
@@ -3842,7 +3847,8 @@ impl WorkerSelector {
         // While a full-size worker is busy, the request waits for that one and
         // takes no smaller worker, so it must not hold a smaller one either
         // (bd-j8p0d). That includes a busy worker it cannot hold itself, such
-        // as one with a high load.
+        // as one with a high load. After a long wait it takes a smaller worker
+        // that is free, but still holds the full-size one.
         let awaits_full_size = filtered_by_slots > 0 || filtered_by_disk_contention > 0;
         if !awaits_full_size {
             self.queue_candidates
@@ -3850,13 +3856,16 @@ impl WorkerSelector {
                 .unwrap_or_else(|error| error.into_inner())
                 .extend(undersized_candidates);
         }
-        let can_degrade_capacity =
-            !has_preferred && !awaits_full_size && !capacity_degraded.is_empty();
+        let can_degrade_capacity = !has_preferred
+            && (!awaits_full_size || self.wait.accepts_fewer_slots)
+            && !capacity_degraded.is_empty();
 
         // A peer's busy slots or active project must not hide a free worker
         // whose disk observation was invalidated by a completed build. Probe
         // stale capacity ONCE before deciding the fleet must queue or refuse,
         // but use already-admissible candidates without an extra round trip.
+        // A request that stops waiting for a full-size worker probes first,
+        // since the unmeasured worker may be one that is free.
         // Refreshes remain generation-fenced and every admission gate runs
         // again; unknown/insufficient capacity never triggers a probe here.
         if allow_capability_refresh
@@ -3865,7 +3874,7 @@ impl WorkerSelector {
             && preferred.is_empty()
             && eligible_without_health.is_empty()
             && preferred_without_health.is_empty()
-            && !can_degrade_capacity
+            && (!can_degrade_capacity || awaits_full_size)
             && (self
                 .await_running_disk_probes(request, &stale_disk_excluded)
                 .await
@@ -3965,9 +3974,11 @@ impl WorkerSelector {
         //     allow-set, and "this exact worker is too small" must stay
         //     terminal rather than quietly running somewhere the caller did
         //     not ask for.
-        //   * `filtered_by_slots == 0` — if any worker is merely BUSY it can
-        //     still satisfy the request once it drains, so the pool is
-        //     queueable and waiting beats degrading.
+        //   * `!awaits_full_size` — if any worker is merely BUSY it can still
+        //     satisfy the request once it drains, so the pool is queueable and
+        //     waiting beats degrading. Only for a while: a build that waited
+        //     long takes fewer slots, or it could time out beside a free
+        //     smaller worker (bd-5d3er).
         //
         // Active-project exclusions apply to individual workers, not the
         // whole fleet: those workers were skipped before collecting degraded
@@ -12207,6 +12218,81 @@ printf 'cargo 1.99.0\n'
         }
     }
 
+    /// bd-5d3er: builds waited an hour for a busy full-size worker and timed
+    /// out, while a smaller one stood free.
+    #[tokio::test]
+    async fn after_a_long_wait_a_free_smaller_worker_will_do() {
+        let (pool, selector, request) = active_project_capacity_fixture().await;
+        let full_size = make_worker("full-size", request.estimated_cores, 80.0);
+        prepare_fixture_worker(
+            &full_size,
+            Some("1.97.0-nightly"),
+            PressureState::Healthy,
+            "healthy",
+        )
+        .await;
+        let mut capabilities = full_size.capabilities().await;
+        capabilities.build_disk_free_gb = Some(100.0);
+        capabilities.build_disk_total_gb = Some(200.0);
+        full_size.set_capabilities(capabilities).await;
+        pool.add_worker_state(full_size).await;
+        let full_size = pool.get(&WorkerId::new("full-size")).await.unwrap();
+        let small = pool.get(&WorkerId::new("free-small")).await.unwrap();
+        let other_small = pool.get(&WorkerId::new("active-project")).await.unwrap();
+        assert!(full_size.reserve_slots(1).await);
+        assert!(other_small.reserve_slots(3).await);
+
+        let select = async |request: &SelectionRequest, accepts_fewer_slots| {
+            let wait = WaitRules {
+                queued: true,
+                accepts_fewer_slots,
+                ..WaitRules::default()
+            };
+            let (result, held) = selector
+                .select_with_queue_candidates_and_convergence(
+                    &pool,
+                    request,
+                    &HashSet::new(),
+                    wait,
+                    None,
+                )
+                .await;
+            let id = match result.worker {
+                Some(worker) => Some(worker.config.read().await.id.to_string()),
+                None => None,
+            };
+            (id, result.reason, held)
+        };
+        let busy = || {
+            (
+                None,
+                SelectionReason::AllWorkersBusy,
+                HashSet::from(["full-size".to_string()]),
+            )
+        };
+        assert_eq!(select(&request, false).await, busy());
+        let (id, ..) = select(&request, true).await;
+        assert_eq!(id.as_deref(), Some("free-small"));
+
+        // A pin names the workers it wants, also after a long wait.
+        for (pin, waits) in [("full-size", true), ("free-small", false)] {
+            let mut pinned = request.clone();
+            pinned.preferred_workers = vec![WorkerId::new(pin)];
+            let (id, reason, _) = select(&pinned, true).await;
+            assert_eq!(id, None, "{pin}");
+            assert_eq!(reason == SelectionReason::AllWorkersBusy, waits, "{pin}");
+        }
+
+        // With every smaller worker full, the full-size one is still the one
+        // to hold, and once it is free it comes first.
+        assert!(small.reserve_slots(3).await);
+        assert_eq!(select(&request, true).await, busy());
+        small.release_slots(3).await;
+        full_size.release_slots(1).await;
+        let (id, ..) = select(&request, true).await;
+        assert_eq!(id.as_deref(), Some("full-size"));
+    }
+
     #[tokio::test]
     async fn capacity_degraded_full_pool_rechecks_gates_before_queueing() {
         for job_mode in [false, true] {
@@ -15464,7 +15550,7 @@ printf 'cargo 1.99.0\n'
                     let wait = WaitRules {
                         queued,
                         patient,
-                        own_builds: HashSet::new(),
+                        ..WaitRules::default()
                     };
                     let (result, _) = selector
                         .select_with_queue_candidates_and_convergence(
@@ -15569,7 +15655,7 @@ printf 'cargo 1.99.0\n'
                     let wait = WaitRules {
                         queued,
                         patient,
-                        own_builds: HashSet::new(),
+                        ..WaitRules::default()
                     };
                     let (result, held) = selector
                         .select_with_queue_candidates_and_convergence(
@@ -15684,9 +15770,8 @@ printf 'cargo 1.99.0\n'
             }))
             .unwrap();
             let wait = WaitRules {
-                queued: false,
                 patient: true,
-                own_builds: HashSet::new(),
+                ..WaitRules::default()
             };
             let (result, _) = selector
                 .select_with_queue_candidates_and_convergence(
