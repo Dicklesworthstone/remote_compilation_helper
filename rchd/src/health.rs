@@ -745,6 +745,17 @@ impl HealthMonitor {
         drop(endpoint_guard);
         drop(publication_guard);
 
+        // This worker's network is back, so ask the workers that were lost
+        // together with it now. They still pass the recovery probe limit.
+        let due = worker.grant_early_probes_after_recovery(&permit).await;
+        if due > 0 {
+            info!(
+                "Worker {} connects again: probing {} more worker(s) lost in the same outage",
+                worker_id, due
+            );
+            self.pool.notify_endpoint_change();
+        }
+
         // Mirror the same outcome into the diagnostic WorkerHealth so
         // get_health()/all_health_states()/the status panel keep
         // reporting a circuit consistent with the authoritative one.
@@ -2082,6 +2093,114 @@ mod tests {
         assert_eq!(worker.circuit_state().await, Some(CircuitState::Closed));
         assert!(worker.reserve_slots(1).await);
         worker.release_slots(1).await;
+        monitor.stop().await;
+        handle.await.unwrap();
+    }
+
+    /// A short loss of the dispatcher's own network takes every worker down
+    /// at once. The first worker that connects again ends the wait of all.
+    #[tokio::test(start_paused = true)]
+    async fn workers_lost_together_are_probed_as_soon_as_one_connects_again() {
+        let _lock = test_lock().lock().await;
+        let _overrides = MockOverrideGuard::set_failure();
+        let pool = WorkerPool::new().with_connection_monitoring();
+        let monitor = HealthMonitor::new(
+            pool.clone(),
+            HealthConfig {
+                circuit: CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let add = async |name: String| {
+            let id = WorkerId::new(name);
+            pool.add_worker(WorkerConfig {
+                id: id.clone(),
+                total_slots: 4,
+                ..Default::default()
+            })
+            .await;
+            let worker = pool.get(&id).await.unwrap();
+            (id, worker)
+        };
+        let attempts = |id: &WorkerId| {
+            mock::global_ssh_invocations_snapshot()
+                .iter()
+                .filter(|call| call.worker_id == *id && call.phase == mock::Phase::Connect)
+                .count()
+        };
+
+        // This one has been offline for two minutes when the network drops.
+        let (offline_id, offline) = add("offline-before-the-outage".into()).await;
+        let handle = monitor.start();
+        yield_health_probe_tasks().await;
+        assert!(offline.transport_is_down().await);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let mut lost = Vec::new();
+        for n in 0..16 {
+            lost.push(add(format!("lost-together-{n}")).await);
+        }
+        pool.notify_endpoint_change();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            for (_, worker) in &lost {
+                while !worker.transport_is_down().await {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // The network is back after a minute, but nobody asks before the
+        // interval of five minutes is over.
+        set_mock_ssh_config_override(Some(MockConfig::success().with_stdout("health_check")));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        yield_health_probe_tasks().await;
+        assert!(lost.iter().all(|(id, _)| attempts(id) == 1));
+
+        // A finished build on the first worker asks for its health.
+        let ((_, first), others) = lost.split_first().unwrap();
+        assert!(
+            first
+                .request_probe_after_settlement(
+                    &first.endpoint_snapshot().await,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    || false,
+                )
+                .await
+        );
+        pool.notify_endpoint_change();
+        let mut most_running = 0;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let mut healthy = 0;
+                for (_, worker) in others {
+                    healthy += usize::from(worker.status().await == WorkerStatus::Healthy);
+                }
+                let started: usize = others.iter().map(|(id, _)| attempts(id) - 1).sum();
+                most_running = most_running.max(started - healthy);
+                if healthy == others.len() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the others must not sit out the recovery interval");
+        assert_eq!(first.status().await, WorkerStatus::Healthy);
+        assert!(lost.iter().all(|(id, _)| attempts(id) == 2));
+        assert!(
+            (1..=12).contains(&most_running),
+            "the limit for recovery probes must hold, but {most_running} ran at once"
+        );
+        assert_eq!(
+            attempts(&offline_id),
+            1,
+            "a worker from another outage keeps its interval"
+        );
+        assert!(offline.transport_is_down().await);
         monitor.stop().await;
         handle.await.unwrap();
     }
