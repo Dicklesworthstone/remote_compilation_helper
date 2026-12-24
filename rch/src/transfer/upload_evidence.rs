@@ -418,8 +418,8 @@ mod private_delivery {
         command
     }
 
-    // Discard the response stream. Recover the decision only from the
-    // attempt-specific durable receipt, without starting a second payload.
+    // Withhold the response stream from recovery. Keep stderr for failure
+    // diagnostics and check the status only after reading the durable receipt.
     fn receipt_decision(
         root: &Path,
         budget: BuildDiskBudget,
@@ -435,17 +435,15 @@ mod private_delivery {
         .with_build_id(Some(build))
         .with_disk_budget(Some(budget));
         let receipt = root.join(format!("receipt-{build}"));
-        let status = supervisor(
+        let output = supervisor(
             root,
             budget,
             &format!("{}_DISK_BUDGET:", pipeline.deadline_marker),
             &receipt,
             body,
         )
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-        let text = fs::read_to_string(receipt)?;
+        .output()?;
+        let text = fs::read_to_string(receipt).with_context(|| format!("{output:?}"))?;
         let mut decisions = text.split_inclusive('\n').filter_map(|line| {
             if let Some(failure) = pipeline.parse_disk_budget_marker(line) {
                 failure.is_prelaunch_admission_refusal().then_some(false)
@@ -456,11 +454,13 @@ mod private_delivery {
                     .map(|_| true)
             }
         });
-        let started = decisions.next().context("missing typed decision")?;
+        let started = decisions
+            .next()
+            .with_context(|| format!("missing typed decision: {text} {output:?}"))?;
         ensure!(decisions.next().is_none(), "multiple decisions");
         ensure!(
-            status.code() == Some(if started { 0 } else { 120 }),
-            "{text}"
+            output.status.code() == Some(if started { 0 } else { 120 }),
+            "{text} {output:?}"
         );
         Ok(started)
     }
@@ -620,6 +620,34 @@ mod private_delivery {
         Ok(())
     }
 
+    fn private_budget(root: &Path) -> Result<BuildDiskBudget> {
+        // Refuse to run a supervisor unless this specific binary honors
+        // the private registry override. Release workers ignore it.
+        let invalid = root.join("not-a-directory");
+        fs::write(&invalid, b"private fixture")?;
+        let denied = worker(root)
+            .env(REGISTRY, invalid)
+            .arg("capabilities")
+            .output()?;
+        let caps: WorkerCapabilities = serde_json::from_slice(&denied.stdout)?;
+        ensure!(
+            caps.probe_warnings
+                .iter()
+                .any(|w| w.contains("disk reservations unavailable"))
+        );
+        let free = probe(root)?
+            .build_disk_free_gb
+            .context("missing capacity")?;
+        let unit = (free * BuildDiskBudget::GIB as f64) as u64 / 10;
+        Ok(BuildDiskBudget {
+            max_growth_bytes: 6 * unit,
+            min_free_bytes: unit,
+            uncapped_growth_bytes: None,
+            growth_limit_bytes: None,
+            warm_policy: None,
+        })
+    }
+
     #[tokio::test]
     async fn private_upload_then_refusal_retains_protocol_bytes() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -632,29 +660,7 @@ mod private_delivery {
                 fs::create_dir_all(endpoint.join(subdir))?;
             }
         }
-        // Refuse to run a supervisor unless this specific binary honors
-        // the private registry override. Release workers ignore it.
-        let invalid = root.join("not-a-directory");
-        fs::write(&invalid, b"private fixture")?;
-        let denied = worker(&a)
-            .env(REGISTRY, invalid)
-            .arg("capabilities")
-            .output()?;
-        let caps: WorkerCapabilities = serde_json::from_slice(&denied.stdout)?;
-        ensure!(
-            caps.probe_warnings
-                .iter()
-                .any(|w| w.contains("disk reservations unavailable"))
-        );
-        let free = probe(&a)?.build_disk_free_gb.context("missing capacity")?;
-        let unit = (free * BuildDiskBudget::GIB as f64) as u64 / 10;
-        let budget = BuildDiskBudget {
-            max_growth_bytes: 6 * unit,
-            min_free_bytes: unit,
-            uncapped_growth_bytes: None,
-            growth_limit_bytes: None,
-            warm_policy: None,
-        };
+        let budget = private_budget(&a)?;
         // Establish a successful publication with the same files, options
         // and budget before inducing any contention.
         let wrapper = uuid::Uuid::new_v4().to_string();
@@ -787,6 +793,113 @@ mod private_delivery {
         ensure!(blake3::hash(&fs::read(b.join("published"))?) == digest);
         // The second transfer copied zero files but still cost bytes.
         ensure!(sent[0] > sent[1] && sent[1] > 0);
+        Ok(())
+    }
+
+    // Private caller time includes rsync, the actual supervisor, receipt
+    // recovery and reading the publication. It excludes SSH and the daemon.
+    // Keep this out of ordinary unit runs: it launches 306 worker processes.
+    #[tokio::test]
+    #[ignore = "explicit paired source upload timing on an isolated local ledger"]
+    async fn private_upload_diagnostics_tails() -> Result<()> {
+        const ORDERS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let budget = private_budget(&root)?;
+        let source = root.join("source");
+        let payload = uuid::Uuid::new_v4().to_string().repeat(100);
+        fs::write(&source, &payload)?;
+        let digest = blake3::hash(payload.as_bytes());
+        let log = tempfile::NamedTempFile::new()?;
+        let subscribers = ["rch::source_upload=warn", "rch::source_upload=debug"].map(|filter| {
+            let writer = log.as_file().try_clone().unwrap();
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .json()
+                    .with_env_filter(filter)
+                    .with_writer(move || writer.try_clone().unwrap())
+                    .finish(),
+            )
+        });
+        let mut transfer = Vec::new();
+        let mut caller = Vec::new();
+        for round in 0..102 {
+            let mut sync_us = [0; 3];
+            let mut caller_us = [0; 3];
+            for arm in ORDERS[round % ORDERS.len()] {
+                let enabled = arm == 2;
+                let _guard = tracing::dispatcher::set_default(&subscribers[usize::from(enabled)]);
+                let before = log.as_file().metadata()?.len();
+                let build = (3 * round + arm + 1) as u64;
+                let wrapper = uuid::Uuid::new_v4().to_string();
+                let endpoint = root.join(format!("trial-{build:03}"));
+                fs::create_dir_all(endpoint.join("target"))?;
+                let dest = endpoint.join("input");
+                let started = Instant::now();
+                let operation = async {
+                    let key = Transfer::begin(plan(1).then_some(0), Source::Rsync, 1);
+                    let output =
+                        execute_source_rsync_attempt(rsync(&source, &dest, false), key).await?;
+                    synced(1);
+                    sync_us[arm] = started.elapsed().as_micros() as i128;
+                    ensure!(receipt_decision(
+                        &endpoint,
+                        budget,
+                        build,
+                        "echo start >>../starts; cat ../input >../published",
+                    )?);
+                    Ok::<_, anyhow::Error>(output)
+                };
+                let (result, trace) = observe(&wrapper, 1, "local", build, operation).await;
+                let output = result?;
+                if let Some(trace) = &trace {
+                    trace.finish("completed");
+                }
+                let published = fs::read(endpoint.join("published"))?;
+                caller_us[arm] = started.elapsed().as_micros() as i128;
+                ensure!(blake3::hash(&published) == digest);
+                ensure!(fs::read(endpoint.join("starts"))? == b"start\n");
+                let [file, sent, received] = counters(&output.stdout)?;
+                ensure!(file == payload.len() as u64 && sent > 0 && received > 0);
+                ensure!(trace.is_some() == enabled);
+                ensure!((log.as_file().metadata()?.len() > before) == enabled);
+                if let Some(trace) = trace {
+                    let total = trace.total(Source::Rsync);
+                    ensure!(total.status == "exact" && total.bytes == Some(sent));
+                }
+            }
+            transfer.push(sync_us);
+            caller.push(caller_us);
+        }
+        for (stage, samples) in [("transfer", transfer), ("private_caller", caller)] {
+            for (index, label) in ["off", "repeat", "on", "repeat-off", "on-off"]
+                .iter()
+                .enumerate()
+            {
+                let mut values: Vec<_> = samples
+                    .iter()
+                    .map(|row| match index {
+                        3 => row[1] - row[0],
+                        4 => row[2] - row[0],
+                        _ => row[index],
+                    })
+                    .collect();
+                values.sort_unstable();
+                let [p50, p95, p99] =
+                    [50usize, 95, 99].map(|p| values[(p * values.len()).div_ceil(100) - 1]);
+                eprintln!(
+                    "{stage} arm={label} n={} us p50={p50} p95={p95} p99={p99}",
+                    values.len()
+                );
+            }
+        }
         Ok(())
     }
 }
