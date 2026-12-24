@@ -2107,6 +2107,13 @@ async fn execute_remote_compilation_inner(
                 legacy
             }
         });
+    // The daemon knows this pool by the same digits, see
+    // `selection_project_for_execution`. The worker reports them to every other
+    // daemon, which cannot see this build (bd-ljbuy).
+    let overlay_pool = clean_overlay
+        .filter(|_| source_pair_pool.is_some())
+        .and_then(|spec| super::clean_overlay_pool(spec, toolchain, command, true))
+        .map(|pool| rch_common::pooled_target_key::overlay_pool_digits(&pool));
     let project_hash = if let Some(pool) = source_pair_pool.as_ref() {
         format!("paired-{}", &blake3::hash(pool.as_bytes()).to_hex()[..32])
     } else if let Some(spec) = clean_overlay {
@@ -2771,6 +2778,7 @@ async fn execute_remote_compilation_inner(
             .with_remote_cargo_target_dir_override(target)
             .with_disk_budget(execution_disk_budget)
             .with_cpu_slots(execution_cpu_slots)
+            .with_overlay_pool(overlay_pool.clone())
         });
     // Ownership repair changes source-tree metadata too. It must wait for the
     // complete grant, including ancestor/descendant exclusion, just like sync.
@@ -3064,6 +3072,7 @@ async fn execute_remote_compilation_inner(
                 .with_disk_budget(execution_disk_budget)
                 .with_cpu_slots(execution_cpu_slots)
                 .with_room_hold(room_hold.as_ref().map(super::ssh::RoomHold::name))
+                .with_overlay_pool(overlay_pool.clone())
                 .with_test_thread_slots(worker.reserved_slots);
             // The primary root's pipeline runs the command, so the Layer 0
             // pack belongs here. Until bd-hoxgn it rode only on

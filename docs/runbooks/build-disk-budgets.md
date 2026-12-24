@@ -448,6 +448,17 @@ until a later probe; the worker's own check at launch still refuses what does
 not fit. A report older than 90 seconds, or from before a reconnect, is not
 used.
 
+Clean-overlay builds of one target pool share a source folder on a worker and
+run there one at a time, whichever dispatcher started them. The snapshot lists
+the pools of live builds as `build_overlay_pools_v1`, eight hexadecimal digits
+each. The daemon leaves out the pools of its own builds that were there during
+the probe. It sends a build of any other listed pool to another worker, or keeps
+it in the queue with the reason `project.lanes_full`. Such a build used to be
+sent anyway and waited for the folder with its slots reserved. This needs the
+feature in `rch-wkr`, in this daemon and in the `rch` that started the other
+build. Two dispatchers that choose a worker between two reports can still meet
+there; the second build then waits for the folder as before.
+
 The daemon also enforces its own reservations and any refusal hold independently.
 Older running jobs and the hold can overlap the ledger, which has no dispatcher
 identifiers. The probe cannot guarantee a slot during a concurrent launch.

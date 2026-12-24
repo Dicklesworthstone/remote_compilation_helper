@@ -677,8 +677,9 @@ pub(crate) struct WaitRules {
     /// once queued, a short outage. A build that may run locally does that
     /// instead.
     pub(crate) patient: bool,
-    /// The excluded workers whose lanes this project's own builds fill.
-    pub(crate) own_builds: HashSet<String>,
+    /// The excluded workers whose lanes builds of this project fill, whichever
+    /// daemon started them.
+    pub(crate) full_lanes: HashSet<String>,
 }
 
 /// Context for strategy-based worker selection.
@@ -2810,33 +2811,33 @@ impl WorkerSelector {
         if let Err(reason) = &verdict
             && self.wait.patient
             && self
-                .only_own_builds_block(pool, request, excluded_worker_ids)
+                .only_full_lanes_block(pool, request, excluded_worker_ids)
                 .await
         {
-            debug!("Not refusing yet ({reason}): this project's own builds hold the lanes");
+            debug!("Not refusing yet ({reason}): other builds of this project hold the lanes");
             return Err(SelectionReason::AllWorkersBusy);
         }
         verdict
     }
 
-    /// Whether the request could be placed, or wait for a worker, once this
-    /// project's own builds give their lanes back (bd-70vsm). Eligibility
+    /// Whether the request could be placed, or wait for a worker, once other
+    /// builds of this project give their lanes back (bd-70vsm). Eligibility
     /// skips such a worker before it looks at tools, target and OS, so this
     /// repeats it as if the lanes were free. The other exclusions can last
     /// until an operator acts, and stay in force. Every poll of a waiting
     /// build can come here, so this refreshes no capability, writes no audit
     /// entry and moves no worker towards recovery.
-    async fn only_own_builds_block(
+    async fn only_full_lanes_block(
         &self,
         pool: &WorkerPool,
         request: &SelectionRequest,
         excluded_worker_ids: &HashSet<String>,
     ) -> bool {
-        if self.wait.own_builds.is_empty() {
+        if self.wait.full_lanes.is_empty() {
             return false;
         }
         let lasting: HashSet<String> = excluded_worker_ids
-            .difference(&self.wait.own_builds)
+            .difference(&self.wait.full_lanes)
             .cloned()
             .collect();
         let mut round = self.preview_round_with_convergence(self.convergence_scope.as_ref());
@@ -3577,7 +3578,7 @@ impl WorkerSelector {
             if let Some(ref agg) = self.reliability {
                 let reliability_start = Instant::now();
                 // Evaluating a quarantined worker counts towards its recovery.
-                // `only_own_builds_block` (the only preview for a queued
+                // `only_full_lanes_block` (the only preview for a queued
                 // request) repeats every second, so it reads the last verdict.
                 let known = if self.preview && self.wait.queued {
                     agg.get_assessment(worker_id.as_str()).await
@@ -15464,7 +15465,7 @@ printf 'cargo 1.99.0\n'
                     let wait = WaitRules {
                         queued,
                         patient,
-                        own_builds: HashSet::new(),
+                        full_lanes: HashSet::new(),
                     };
                     let (result, _) = selector
                         .select_with_queue_candidates_and_convergence(
@@ -15569,7 +15570,7 @@ printf 'cargo 1.99.0\n'
                     let wait = WaitRules {
                         queued,
                         patient,
-                        own_builds: HashSet::new(),
+                        full_lanes: HashSet::new(),
                     };
                     let (result, held) = selector
                         .select_with_queue_candidates_and_convergence(
@@ -15686,7 +15687,7 @@ printf 'cargo 1.99.0\n'
             let wait = WaitRules {
                 queued: false,
                 patient: true,
-                own_builds: HashSet::new(),
+                full_lanes: HashSet::new(),
             };
             let (result, _) = selector
                 .select_with_queue_candidates_and_convergence(

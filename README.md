@@ -2532,7 +2532,9 @@ If the queue is empty but admission still refuses your project, run
 command in place of `cargo test`. A `project.source_fenced` diagnostic names
 the lease that still holds the checkout and gives its recovery command.
 `project.lanes_full` identifies an active build on that worker. Inspect it
-before retrying. A busy lane alone is no reason to recover a job. A live
+before retrying. A busy lane alone is no reason to recover a job. If the
+reason says that the build was started from another machine, this dispatcher has
+no record of it to inspect; your build can start there once that one ends. A live
 `rch admit` preview reports the same project details on refusal.
 
 When you already have the wrapper ID, `rch jobs show` reads that dispatcher's

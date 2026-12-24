@@ -188,26 +188,40 @@ pub fn overlay_build_identity(
             &own[..OVERLAY_BUILD_DIGITS]
         );
     };
-    let mut hasher = Hasher::new();
-    absorb(&mut hasher, "overlay-pool", pool);
-    let pool = hasher.finalize().to_hex();
     format!(
         "{project}{OVERLAY_BUILD_MARKER}{}{}",
-        &pool[..OVERLAY_POOL_DIGITS],
+        overlay_pool_digits(pool),
         &own[..OVERLAY_BUILD_DIGITS - OVERLAY_POOL_DIGITS]
     )
+}
+
+/// The digits that stand for `pool` in an [`overlay_build_identity`]. A client
+/// gives them to the worker too, whose report then tells every other daemon
+/// that the pool is in use there (bd-ljbuy).
+#[must_use]
+pub fn overlay_pool_digits(pool: &str) -> String {
+    let mut hasher = Hasher::new();
+    absorb(&mut hasher, "overlay-pool", pool);
+    hasher.finalize().to_hex()[..OVERLAY_POOL_DIGITS].to_string()
+}
+
+/// Whether `text` can be the digits of a pool.
+#[must_use]
+pub fn is_overlay_pool(text: &str) -> bool {
+    text.len() == OVERLAY_POOL_DIGITS && lowercase_hex(text)
+}
+
+fn lowercase_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// The project behind an identity from [`overlay_build_identity`].
 #[must_use]
 pub fn overlay_build_project(identity: &str) -> Option<&str> {
     let (project, digits) = identity.rsplit_once(OVERLAY_BUILD_MARKER)?;
-    (!project.is_empty()
-        && digits.len() == OVERLAY_BUILD_DIGITS
-        && digits
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then_some(project)
+    (!project.is_empty() && digits.len() == OVERLAY_BUILD_DIGITS && lowercase_hex(digits))
+        .then_some(project)
 }
 
 /// The digits that the identities of all overlay builds of one target pool have
@@ -232,6 +246,13 @@ mod tests {
         let second = id("app", Some("dev"), "2");
         assert_ne!(first, second);
         assert_eq!(overlay_build_pool(&first), overlay_build_pool(&second));
+        // What the client tells the worker is what the daemon looks for.
+        let digits = overlay_pool_digits("dev");
+        assert_eq!(overlay_build_pool(&first), Some(digits.as_str()));
+        assert!(is_overlay_pool(&digits));
+        for other in ["", "0123456", "012345678", "0123456F", "0123456g"] {
+            assert!(!is_overlay_pool(other), "{other}");
+        }
         // Started from a folder of the same repository.
         let from_folder = id("app-core", Some("dev"), "3");
         assert_eq!(overlay_build_pool(&first), overlay_build_pool(&from_folder));

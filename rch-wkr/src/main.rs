@@ -1858,6 +1858,7 @@ async fn probe_capabilities(
             Ok(held) => {
                 capabilities.build_disk_reservations_v1 = held.disk;
                 capabilities.build_cpu_reservation_v1 = held.cpu;
+                capabilities.build_overlay_pools_v1 = held.overlay_pools;
             }
             Err(error) => capabilities
                 .probe_warnings

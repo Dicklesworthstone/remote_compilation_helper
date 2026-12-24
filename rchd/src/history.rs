@@ -2042,6 +2042,20 @@ impl BuildHistory {
             .fold(0, |slots, state| slots.saturating_add(state.slots))
     }
 
+    /// Target pools of this daemon's clean-overlay builds on `worker_id`, in
+    /// whatever phase: each has the pool's source folder, or waits for it.
+    pub(crate) fn overlay_pools(&self, worker_id: &str) -> HashSet<String> {
+        let active = self.active.read().unwrap_or_else(|e| e.into_inner());
+        active
+            .values()
+            .filter(|state| state.worker_id == worker_id)
+            .filter_map(|state| {
+                rch_common::pooled_target_key::overlay_build_pool(&state.project_id)
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Advisory selection uses the same budget and completion boundary checked
     /// again by authoritative admission under the same ownership lock.
     #[cfg(test)]

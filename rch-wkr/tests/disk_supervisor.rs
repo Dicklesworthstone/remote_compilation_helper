@@ -1459,11 +1459,17 @@ struct Holder {
 #[cfg(debug_assertions)]
 impl Holder {
     fn start(fixture: &Fixture, floor: u64, slots: usize) -> Self {
+        Self::start_with(fixture, floor, json!({ "cpu_slots": slots }))
+    }
+
+    fn start_with(fixture: &Fixture, floor: u64, extra: Value) -> Self {
         use std::io::BufRead as _;
         let (_, mut plan, mut command) = fixture.invocation(8 * MIB, floor);
         // Before a project's first upload its folders do not exist.
         plan["probe"] = json!([fixture.target.join("project/target")]);
-        plan["cpu_slots"] = json!(slots);
+        for (key, value) in extra.as_object().unwrap() {
+            plan[key] = value.clone();
+        }
         let mut child = command
             .arg(plan.to_string())
             .arg("hold")
@@ -1587,6 +1593,80 @@ fn held_room_is_refused_like_a_build_and_ends_with_its_client() {
     Holder::start(&fixture, 0, all).answered("_HOLD:");
 }
 
+/// The worker's report, with the fixture's folder as its home.
+#[cfg(debug_assertions)]
+fn capabilities(fixture: &Fixture) -> rch_common::WorkerCapabilities {
+    let output = Command::new(WORKER)
+        .arg("capabilities")
+        .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
+        .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
+        .env(REGISTRY_ENV, &fixture.registry)
+        // Out of reach of rustup, which would fill this empty home.
+        .env("HOME", &fixture.root)
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(&fixture.root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// bd-ljbuy: every daemon learns which target pools are in use, from the
+/// moment the worker holds room for the upload until the build has ended.
+#[cfg(debug_assertions)]
+#[test]
+fn the_report_names_the_target_pools_of_live_builds() {
+    let fixture = Fixture::new();
+    let pools = || capabilities(&fixture).build_overlay_pools_v1;
+    let none: [&str; 0] = [];
+    assert_eq!(pools(), none);
+
+    let pool = json!({ "overlay_pool": "bbbbbbbb" });
+    let mut holder = Holder::start_with(&fixture, 0, pool.clone());
+    let hold = holder.answered("_HOLD:");
+    assert_eq!(pools(), ["bbbbbbbb"], "during the upload");
+
+    let build = |name: &str, extra: Value| {
+        let (_, mut plan, mut command) = fixture.invocation(8 * MIB, 0);
+        for (key, value) in extra.as_object().unwrap() {
+            plan[key] = value.clone();
+        }
+        command.arg(plan.to_string()).args([
+            "tracked",
+            "/bin/sh",
+            "-c",
+            "echo ready >\"ready-$0\"; while [ ! -f \"done-$0\" ]; do sleep 0.1; done",
+            name,
+        ]);
+        let build = OwnedGroup::spawn(command, None);
+        build.ready(&fixture.target.join(format!("ready-{name}")));
+        build
+    };
+    let end = |name: &str, build: OwnedGroup| {
+        fs::write(fixture.target.join(format!("done-{name}")), b"done").unwrap();
+        assert_eq!(build.finish().status.code(), Some(0), "{name}");
+    };
+    let mut own = pool.clone();
+    own["hold"] = hold;
+    let first = build("first", own);
+    assert_eq!(holder.exit_code(), Some(0), "the build has the room now");
+    assert_eq!(pools(), ["bbbbbbbb"], "while it runs");
+
+    // A build of an older client has no name to report. Two of one pool, which
+    // the source lock normally prevents, are still one pool.
+    let old = build("old", json!({}));
+    let same = build("same", pool);
+    let other = build("other", json!({ "overlay_pool": "aaaaaaaa" }));
+    assert_eq!(pools(), ["aaaaaaaa", "bbbbbbbb"]);
+    end("first", first);
+    assert_eq!(pools(), ["aaaaaaaa", "bbbbbbbb"]);
+    end("same", same);
+    assert_eq!(pools(), ["aaaaaaaa"]);
+    end("other", other);
+    assert_eq!(pools(), none);
+    end("old", old);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn the_owner_of_a_worker_limits_the_slots_it_lends() {
@@ -1595,19 +1675,7 @@ fn the_owner_of_a_worker_limits_the_slots_it_lends() {
     fs::create_dir_all(&config).unwrap();
     let file = config.join("worker.toml");
     let report = || {
-        let output = Command::new(WORKER)
-            .arg("capabilities")
-            .env("RCH_WKR_CANONICAL_ROOT", &fixture.root)
-            .env("RCH_WKR_ALIAS_ROOT", &fixture.root)
-            .env(REGISTRY_ENV, &fixture.registry)
-            // Out of reach of rustup, which would fill this empty home.
-            .env("HOME", &fixture.root)
-            .env("PATH", "/usr/bin:/bin")
-            .current_dir(&fixture.root)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let caps: rch_common::WorkerCapabilities = serde_json::from_slice(&output.stdout).unwrap();
+        let caps = capabilities(&fixture);
         let cpu = caps.build_cpu_reservation_v1.expect("CPU report");
         let warned = (caps.probe_warnings.iter()).any(|w| w.contains(file.to_str().unwrap()));
         (cpu.capacity_slots, warned)
