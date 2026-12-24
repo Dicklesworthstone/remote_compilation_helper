@@ -3927,6 +3927,9 @@ async fn handle_select_worker_request_inner(
                 let rules = crate::selection::WaitRules {
                     queued: waiter.is_some(),
                     patient,
+                    accepts_fewer_slots: waiter
+                        .and_then(|claim| ctx.history.queued_since(claim))
+                        .is_some_and(|since| since.elapsed() >= LONG_QUEUE_WAIT),
                     full_lanes: project_holds
                         .iter()
                         .filter(|(_, cause)| matches!(cause, ProjectExclusion::LanesFull(_)))
@@ -4650,7 +4653,7 @@ async fn handle_select_worker_request_inner(
         }
 
         if wait.may_hold_worker(request.job_mode)
-            && queued.queued_at_mono.elapsed() >= QUEUE_HOLD_AFTER
+            && queued.queued_at_mono.elapsed() >= LONG_QUEUE_WAIT
         {
             let current = ctx.history.queue_hold_of(queued.id);
             let mut held_elsewhere = std::collections::HashMap::new();
@@ -4782,8 +4785,10 @@ fn queue_wait_secs(job_mode: bool, wait: impl Into<QueueWait>, daemon_secs: u64)
         .filter(|secs| *secs > 0)
         .map_or(daemon_secs, |secs| secs.min(cap))
 }
-/// How long a build waits before it may hold CPU or disk capacity (bd-decdd).
-const QUEUE_HOLD_AFTER: Duration = Duration::from_secs(120);
+/// How long a build waits before it may hold CPU or disk capacity (bd-decdd),
+/// and before it takes a free worker with fewer slots than it asked for
+/// although a full-size one is only busy (bd-5d3er).
+const LONG_QUEUE_WAIT: Duration = Duration::from_secs(120);
 
 struct QueueWaitEnd<'a> {
     history: &'a BuildHistory,
@@ -25172,6 +25177,77 @@ mod tests {
         assert_eq!(worker.used_slots(), 3);
         let build_id = response.build_id.unwrap();
         assert_eq!(ctx.history.active_build(build_id).unwrap().slots, 2);
+    }
+
+    /// bd-5d3er: a build may time out waiting for a busy full-size worker only
+    /// while its wait is short. After two minutes it takes the free smaller one.
+    #[tokio::test]
+    async fn a_build_that_waited_long_starts_on_a_free_smaller_worker() {
+        let _guard = test_guard!();
+        let pool = WorkerPool::new();
+        pool.add_worker(make_test_worker("full-size", 4)).await;
+        pool.add_worker(make_test_worker("small", 2)).await;
+        for id in ["full-size", "small"] {
+            set_test_build_disk(&pool, id, 100.0).await;
+        }
+        let full_size = pool.get(&WorkerId::new("full-size")).await.unwrap();
+        let small = pool.get(&WorkerId::new("small")).await.unwrap();
+        assert!(full_size.reserve_slots(1).await);
+        let ctx = make_test_context(pool);
+        let request = SelectionRequest {
+            source_topology: None,
+            isolated_source: false,
+            disk_observation_version: 0,
+            disk_growth_version: 0,
+            job_mode: false,
+            project: "patient".to_string(),
+            command: Some("cargo test".to_string()),
+            command_priority: CommandPriority::Normal,
+            estimated_cores: 4,
+            disk_headroom_gib: 0,
+            preferred_workers: vec![],
+            toolchain: None,
+            required_runtime: RequiredRuntime::None,
+            classification_duration_us: None,
+            required_tools: Vec::new(),
+            hook_pid: Some(crate::history::observable_test_process_id()),
+        };
+        let timed_out = SelectionReason::SelectionError("queue_timeout".to_string());
+        for (waited_secs, slots, reason) in [
+            (0, None, timed_out),
+            (121, Some(2), SelectionReason::Success),
+        ] {
+            let (response, _) = handle_select_worker_request_inner(
+                &ctx,
+                request.clone(),
+                false,
+                true,
+                QueueWait::Standard(Some(2)),
+                false,
+                Some(format!("rchw-{}", Uuid::new_v4())),
+                QueueEntry {
+                    resume: false,
+                    waited: Duration::from_secs(waited_secs),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.reason, reason, "waited {waited_secs} s");
+            assert_eq!(
+                response.worker.as_ref().map(|worker| worker.id.as_str()),
+                slots.map(|_| "small"),
+                "waited {waited_secs} s"
+            );
+            assert_eq!(
+                response.worker.and_then(|worker| worker.reserved_slots),
+                slots
+            );
+            assert_eq!(small.used_slots(), slots.unwrap_or(0));
+            assert_eq!(ctx.history.queue_depth(), 0);
+        }
+        assert_eq!(full_size.used_slots(), 1);
     }
 
     #[tokio::test]

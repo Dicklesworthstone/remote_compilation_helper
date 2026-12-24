@@ -3853,6 +3853,9 @@ seconds. This wait ends at admission. Source sync and compilation follow.
 After two minutes, the oldest build with such a wait, or the oldest `--job`,
 can hold one worker that is only short of free slots or disk space. Newer
 builds are kept off that worker until it fits.
+A build first waits for a worker with all the slots it asks for. After two
+minutes in the queue it also takes a free smaller worker and runs there with
+fewer slots, unless `RCH_WORKER` names the worker.
 Asking again after a `queue_timeout` refusal starts at the back of the queue, so
 prefer one long wait to many short ones.
 A valid `RCH_DAEMON_RESPONSE_TIMEOUT_SECS` overrides the wait-specific
