@@ -1808,11 +1808,14 @@ fn jobs_pending_requires_both_terminal_state_and_acknowledgement_to_hide_a_lease
     let daemon = observing_peer(&fixture.socket, json!({"status": "not_found"}));
     fixture.lease.recovery = Some(json!({"private": "retained-stage-path"}));
     write_lease(&fixture.lease_path, &fixture.lease);
-    // `jobs show` adds the delivery decision; pending rows carry only the
+    // `jobs show` adds the delivery decision and rchd's recorded exit with
+    // what it means for a 120 (bd-f2wt5); pending rows carry only the
     // recorded observation and point back to show for it (47b90e96).
     let observation = |mut row: Value| {
-        let job_result = row.as_object_mut().unwrap().remove("job_result");
-        assert!(job_result.is_some(), "jobs show lacks job_result: {row}");
+        for key in ["job_result", "daemon_exit_code", "cancelled"] {
+            let shown = row.as_object_mut().unwrap().remove(key);
+            assert!(shown.is_some(), "jobs show lacks {key}: {row}");
+        }
         row
     };
     let mut expected = vec![observation(output_json(
