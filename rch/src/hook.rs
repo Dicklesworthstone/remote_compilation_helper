@@ -618,6 +618,22 @@ impl ResourceRefusal {
     }
 }
 
+/// The exit rchd recorded for a recovered build. The journal keeps it apart
+/// from the exit this client observed (see recovery_completion.rs).
+pub(crate) fn recorded_daemon_exit(lease: &DurableJobLease) -> Option<i64> {
+    lease.recovery.as_ref()?.get("daemon_exit_code")?.as_i64()
+}
+
+/// The worker's supervisor ends a cancelled build with 120, the code that
+/// otherwise means a resource refusal; rchd records 130 for it (bd-f2wt5).
+/// A refusal reported by the worker, or a retained job result, rules it out.
+pub(crate) fn cancelled_build(lease: &DurableJobLease) -> bool {
+    lease.exit_code == Some(EXIT_RESOURCE_REFUSED)
+        && recorded_daemon_exit(lease) == Some(130)
+        && ResourceRefusal::from_phase(&lease.phase).is_none()
+        && retained_job_result(lease).is_none()
+}
+
 /// Diagnostic context only. A supervisor report can outlive a failure to
 /// retire its source locks. It must never become a retry or release grant.
 #[derive(Debug, thiserror::Error)]
@@ -3290,6 +3306,12 @@ impl DurableLeaseWriter {
             if let Some(code) = refusal.error_code() {
                 report["error_code"] = code.into();
             }
+        }
+        if let Some(daemon_exit) = recorded_daemon_exit(&lease) {
+            report["daemon_exit_code"] = daemon_exit.into();
+        }
+        if cancelled_build(&lease) {
+            report["status"] = "cancelled".into();
         }
         #[cfg(unix)]
         if let Some(ownership) = &self.recovery_ownership {
@@ -10129,6 +10151,52 @@ mod source_cancellation_retirement_tests {
         writer.ensure_released_for_retry().unwrap();
         assert!(writer.snapshot().terminal_acknowledged);
         assert_eq!(writer.snapshot().recovery.as_ref(), Some(&settled));
+    }
+
+    /// bd-f2wt5: the worker ends a cancelled build with 120, the code of a
+    /// resource refusal. Only rchd's own exit, 130, tells the two apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_build_is_reported_as_cancelled_and_keeps_its_exit_code() {
+        let directory = tempfile::Builder::new()
+            .disable_cleanup(true)
+            .tempdir()
+            .unwrap();
+        for (n, (exit, daemon, phase, status)) in [
+            (120, Some(130), None, "cancelled"),
+            (120, Some(120), None, "completed"),
+            (120, None, None, "completed"),
+            (130, Some(130), None, "completed"),
+            (0, Some(0), None, "completed"),
+            (120, Some(130), Some("disk_admission_refused"), "refused"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut recipe = settled_recipe();
+            recipe["returned"] = exit.into();
+            if let Some(daemon) = daemon {
+                recipe["daemon_exit_code"] = daemon.into();
+            }
+            let mut lease = lease(recipe);
+            lease.exit_code = Some(exit);
+            lease.acknowledge_terminal(2);
+            if let Some(phase) = phase {
+                lease.phase = phase.into();
+            }
+            let writer = DurableLeaseWriter {
+                path: directory.path().join(format!("lease-{n}.json")),
+                recovery_ownership: None,
+                lease: Arc::new(Mutex::new(lease)),
+            };
+            let report = writer
+                .terminal_job_report(&writer.wrapper_id(), "completed", None)
+                .unwrap();
+            assert_eq!(report["status"], status, "case {n}");
+            assert_eq!(report["exit_code"], exit, "case {n}");
+            assert_eq!(report["daemon_exit_code"], serde_json::json!(daemon));
+            assert_eq!(cancelled_build(&writer.snapshot()), status == "cancelled");
+        }
     }
 }
 

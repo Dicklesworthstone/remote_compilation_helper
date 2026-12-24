@@ -811,6 +811,19 @@ impl From<std::io::Error> for JobOutputFailure {
 }
 
 fn emit(ctx: &OutputContext, command: &str, payload: &Value) -> Result<()> {
+    if payload["status"] == "cancelled" || payload["cancelled"] == true {
+        // A terminal report carries the id as a number, `jobs show` as text.
+        let build = match &payload["identity"]["remote_build_id"] {
+            Value::Null => &payload["remote_build_id"],
+            id => id,
+        };
+        ctx.info(&format!(
+            "Build {} was cancelled: rchd recorded exit {}. Its exit code {} is the worker's stop code, not a resource refusal.",
+            build.as_str().map_or_else(|| build.to_string(), str::to_owned),
+            payload["daemon_exit_code"],
+            payload["exit_code"],
+        ));
+    }
     let envelope = rch_common::ApiResponse::ok(command, payload);
     emit_envelope(ctx, &envelope)
 }
@@ -1492,6 +1505,8 @@ async fn run_unix(action: Option<JobsAction>, ctx: &OutputContext) -> Result<()>
             // Only attach/recover can supply a reconciled terminal report.
             let mut report = job_observation(&lease);
             report["job_result"] = json!(crate::hook::retained_job_result(&lease));
+            report["daemon_exit_code"] = json!(crate::hook::recorded_daemon_exit(&lease));
+            report["cancelled"] = crate::hook::cancelled_build(&lease).into();
             return emit(ctx, "jobs show", &report);
         }
         JobsAction::Forget { job_id } => return forget_build(&job_id, ctx).await,

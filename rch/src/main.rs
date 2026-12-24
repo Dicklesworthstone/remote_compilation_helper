@@ -3668,7 +3668,12 @@ fn envelope_schema(path: &str, command: Option<&Commands>) -> Result<serde_json:
                     "delivery":{"enum":["not_requested","pending","collection_error","delivered"]},
                     "daemon_exit_code":{"type":["integer","null"]}
                  }}
-            ]}}
+            ]},
+            // rchd's own exit for a recovered build. With exit_code 120 and 130
+            // here, the build was cancelled, not refused (bd-f2wt5): `jobs show`
+            // says `cancelled: true`, attach and recover `status: "cancelled"`.
+            "daemon_exit_code":{"type":["integer","null"]},
+            "cancelled":{"type":"boolean"}}
         });
     }
     if path == "jobs show" {

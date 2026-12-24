@@ -2919,6 +2919,12 @@ publication checkpoints and recollects unfinished outputs without replaying
 the build. Terminal acknowledgment still requires verified delivery and
 source release. See the [relocation checks and retry instructions](docs/recovery-artifact-selection.md#relocating-an-unfinished-collection-without-changing-its-artifact-policy).
 
+The worker ends a cancelled build with exit 120, the same code as a resource
+refusal. If rchd recorded 130 for that build, `rch jobs show` reports
+`cancelled: true`, and `attach` and `recover` report `status: "cancelled"`.
+Both also report rchd's `daemon_exit_code`. A real refusal still reports
+`status: "refused"`, and a build that finished keeps its own exit code.
+
 `rch --json jobs` reports valid leases alongside `journal_errors`. An unreadable
 or malformed journal, or an entry observed as nonregular, makes `complete` false
 and the command exits 1, while valid jobs remain visible in the same JSON document.
