@@ -1611,6 +1611,341 @@ fn capabilities(fixture: &Fixture) -> rch_common::WorkerCapabilities {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// bd-xehux.2. Each letter advances that dispatcher by one barrier: probe,
+/// upload, launch. These are possible orderings, not a frequency estimate.
+/// Release binaries ignore the private registry override.
+#[cfg(debug_assertions)]
+mod two_dispatchers {
+    use super::*;
+    use rch_common::types::BuildDiskReservation;
+    use std::os::unix::fs::MetadataExt as _;
+
+    const GIB: u64 = 1 << 30;
+    const BUDGET: [u64; 2] = [22, 25];
+    const FLOOR: [u64; 2] = [8, 5];
+
+    fn schedules() -> impl Iterator<Item = [usize; 6]> {
+        (0u8..64)
+            .filter(|bits| bits.count_ones() == 3)
+            .map(|bits| std::array::from_fn(|i| usize::from((bits >> i) & 1)))
+    }
+
+    fn fits(free: u64, floor: u64, held: u64, request: u64) -> bool {
+        free.checked_sub(floor)
+            .and_then(|room| room.checked_sub(held))
+            .is_some_and(|room| room >= request)
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Decisions {
+        upload: [bool; 2],
+        launch: [bool; 2],
+    }
+
+    // At most one other request can be outstanding. Spend the free bytes
+    // directly, independently of the worker's ledger and its admission code.
+    fn model(order: [usize; 6], free: u64, charge_at_probe: bool) -> Decisions {
+        let mut result = Decisions::default();
+        let mut phase = [0; 2];
+        let mut room = free;
+        let mut floor = 0;
+        let charge_phase = if charge_at_probe { 0 } else { 2 };
+        for i in order {
+            let required_floor = floor.max(FLOOR[i] * GIB);
+            let budget = BUDGET[i] * GIB;
+            let enough = fits(room, required_floor, 0, budget);
+            if phase[i] == 0 {
+                result.upload[i] = enough;
+            }
+            if phase[i] == charge_phase && result.upload[i] && enough {
+                result.launch[i] = true;
+                room = room.checked_sub(budget).unwrap();
+                floor = required_floor;
+            }
+            phase[i] += 1;
+        }
+        result
+    }
+
+    #[test]
+    fn all_probe_upload_launch_orders() {
+        assert_eq!(schedules().count(), 20);
+        for free in [54 * GIB, 55 * GIB - 1, 55 * GIB, 55 * GIB + 1] {
+            let mut late = 0;
+            let mut changed = 0;
+            for order in schedules() {
+                let observed = model(order, free, false);
+                let provisional = model(order, free, true);
+                assert_eq!(provisional.upload, provisional.launch);
+                if free >= 55 * GIB {
+                    assert_eq!(observed.launch, [true; 2]);
+                    assert_eq!(observed, provisional);
+                } else {
+                    let serial = order[..3] == [order[0]; 3];
+                    assert_eq!(observed.launch, [order[5] == 1, order[5] == 0]);
+                    assert_eq!(provisional.launch, [order[0] == 0, order[0] == 1]);
+                    assert_eq!(observed.upload != observed.launch, !serial);
+                }
+                late += usize::from(observed.upload != observed.launch);
+                changed += usize::from(observed.launch != provisional.launch);
+            }
+            let expected = if free < 55 * GIB { (18, 8) } else { (0, 0) };
+            assert_eq!((late, changed), expected);
+            eprintln!("model free={free} orders=20 late={late} changed_winners={changed}");
+        }
+        assert!(!fits(u64::MAX, 1, u64::MAX, 1));
+    }
+
+    #[test]
+    fn stalled_upload_costs_the_waiter_even_when_half_staged() {
+        // Virtual seconds only. A hypothetical expiry is not a worker TTL.
+        // Staged bytes lower free space and the outstanding charge together.
+        // They still occupy disk after cancellation.
+        let wake = |arrival: u64, release: u64, staged: u64, same_user: bool| {
+            (arrival..=20).find(|&now| {
+                let held = same_user && now < release && now < 15;
+                let remaining = if held { 22 * GIB - staged } else { 0 };
+                let floor = if held { 8 * GIB } else { 5 * GIB };
+                fits(54 * GIB - staged, floor, remaining, 25 * GIB)
+            })
+        };
+        for staged in [0, 11 * GIB] {
+            assert_eq!(wake(1, 20, staged, true).unwrap() - 1, 14);
+            assert_eq!(wake(1, 6, staged, true), Some(6));
+            assert_eq!(wake(16, 20, staged, true), Some(16));
+            // Different worker UIDs have independent ledgers. Their early
+            // grants cannot be counted as safe shared-device admission.
+            assert_eq!(wake(1, 20, staged, false), Some(1));
+        }
+    }
+
+    fn probe(dispatcher: &Fixture) -> BuildDiskReservation {
+        let caps = capabilities(dispatcher);
+        assert!(caps.build_cpu_reservation_v1.is_some(), "{caps:?}");
+        assert!(
+            !caps
+                .probe_warnings
+                .iter()
+                .any(|w| w.contains("disk reservations unavailable")),
+            "{caps:?}"
+        );
+        let free = caps.build_disk_free_gb.unwrap();
+        assert!(free.is_finite() && free > 0.0);
+        match caps.build_disk_reservations_v1.as_slice() {
+            [] => BuildDiskReservation {
+                free_bytes: (free * GIB as f64) as u64,
+                floor_bytes: 0,
+                reserved_bytes: 0,
+                written_bytes: 0,
+            },
+            [row] => *row,
+            rows => panic!("expected one device, got {rows:?}"),
+        }
+    }
+
+    // The local copy measures source bytes only. Transport statistics and
+    // retries belong to the separate strict_remote_delivery experiment.
+    fn upload(dispatcher: &Fixture, name: &str) -> u64 {
+        let src = dispatcher.root.join("source");
+        fs::write(&src, name).unwrap();
+        let bytes = fs::copy(src, dispatcher.target.join("input")).unwrap();
+        assert_eq!(bytes, name.len() as u64);
+        bytes
+    }
+
+    // Only the payload can publish the launch barrier. A rejected supervisor
+    // must supply an admission receipt and leave the barrier untouched.
+    fn launch(dispatcher: &Fixture, budget: u64, floor: u64) -> Result<OwnedGroup, u64> {
+        let (path, child) = dispatcher.shell(
+            budget,
+            floor,
+            "cat input >>../started || exit 1; while [ ! -f ../release ]; do sleep 0.05; done",
+        );
+        let marker = dispatcher.root.join("started");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !fs::metadata(&marker).is_ok_and(|info| info.len() > 0) {
+            if child.exited() {
+                let output = child.finish();
+                assert_eq!(output.status.code(), Some(120), "{output:?}");
+                let refusal = receipt(&path, MARKER);
+                assert_eq!(refusal["reason"], "admission");
+                assert_eq!(refusal["started"], false);
+                assert!(!marker.exists());
+                return Err(refusal["free_bytes"].as_u64().unwrap());
+            }
+            assert!(Instant::now() < deadline, "no refusal or launch marker");
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(child)
+    }
+
+    fn release(dispatcher: &Fixture, child: OwnedGroup) {
+        fs::write(dispatcher.root.join("release"), b"go").unwrap();
+        let result = child.finish();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    fn check_progress(
+        expected: &Decisions,
+        observed: &Decisions,
+        completed: [bool; 2],
+    ) -> Result<(), &'static str> {
+        if observed.launch == [true; 2] && expected.launch != observed.launch {
+            return Err("overgrant");
+        }
+        if observed != expected {
+            return Err("unexpected probe or admission");
+        }
+        if completed != [true; 2] {
+            return Err("waiter did not progress");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_overgrant_and_stranded_waiter() {
+        let order = [0, 1, 0, 1, 0, 1];
+        let observed = model(order, 54 * GIB, false);
+        let overgrant = model(order, 55 * GIB, false);
+        assert_eq!(
+            check_progress(&observed, &overgrant, [true; 2]),
+            Err("overgrant")
+        );
+        assert_eq!(
+            check_progress(&observed, &observed, [true, false]),
+            Err("waiter did not progress")
+        );
+    }
+
+    fn run_order(order: [usize; 6], tight: bool) {
+        let schedule: String = order.map(|i| ['A', 'B'][i]).into_iter().collect();
+        let mut clients = [Fixture::new(), Fixture::new()];
+        clients[1].registry = clients[0].registry.clone();
+        let devices = clients
+            .each_ref()
+            .map(|c| fs::metadata(&c.target).unwrap().dev());
+        assert_eq!(devices[0], devices[1]);
+        let names = ["dispatcher-A", "dispatcher-B"];
+        let started = Instant::now();
+        let initial = probe(&clients[0]);
+        assert_eq!(initial.reserved_bytes, 0);
+        // Keep a wide margin on either side of the 55-unit boundary so
+        // unrelated writes do not decide the experiment. No space is filled.
+        let unit = initial.free_bytes / if tight { 44 } else { 70 };
+        assert!(unit > 0);
+        let budgets = BUDGET.map(|n| n * unit);
+        let floors = FLOOR.map(|n| n * unit);
+        let expected = model(order, if tight { 54 * GIB } else { 55 * GIB }, false);
+        let mut actual = Decisions::default();
+        let mut phase = [0; 2];
+        let mut bytes = [0; 2];
+        let mut snapshots = [initial; 2];
+        let mut refused_at = [None; 2];
+        let mut running = [None, None];
+        let mut waiting = None;
+        for i in order {
+            let client = &clients[i];
+            match phase[i] {
+                0 => {
+                    let row = probe(client);
+                    snapshots[i] = row;
+                    actual.upload[i] = fits(
+                        row.free_bytes,
+                        row.floor_bytes.max(floors[i]),
+                        row.reserved_bytes,
+                        budgets[i],
+                    );
+                    if !actual.upload[i] {
+                        waiting = Some(Instant::now());
+                    }
+                }
+                1 if actual.upload[i] => bytes[i] = upload(client, names[i]),
+                2 if actual.upload[i] => match launch(client, budgets[i], floors[i]) {
+                    Ok(child) => {
+                        actual.launch[i] = true;
+                        running[i] = Some(child);
+                    }
+                    Err(free) => {
+                        refused_at[i] = Some(free);
+                        waiting = Some(Instant::now());
+                    }
+                },
+                _ => {}
+            }
+            phase[i] += 1;
+        }
+        let live = probe(&clients[0]);
+        let held: u64 = (0..2)
+            .filter(|&i| actual.launch[i])
+            .map(|i| budgets[i])
+            .sum();
+        let floor = (0..2)
+            .filter(|&i| actual.launch[i])
+            .map(|i| floors[i])
+            .max()
+            .unwrap_or(0);
+        assert_eq!(live.reserved_bytes + live.written_bytes, held);
+        assert_eq!(live.floor_bytes, floor);
+        eprintln!(
+            "{}",
+            json!({"schedule":schedule, "tight":tight, "device":devices[0],
+                "initial_free":initial.free_bytes, "budgets":budgets, "floors":floors,
+                "probes":snapshots, "upload_bytes":bytes, "launch":actual.launch,
+                "admission_refused_free":refused_at, "live":live})
+        );
+        assert_eq!(actual, expected, "{schedule} live={live:?}");
+        for (i, child) in running.into_iter().enumerate() {
+            if let Some(child) = child {
+                release(&clients[i], child);
+            }
+        }
+        let released = probe(&clients[0]);
+        assert_eq!(released.reserved_bytes + released.written_bytes, 0);
+        let mut retry_bytes = 0;
+        let mut wait_ms = None;
+        for (i, client) in clients.iter().enumerate() {
+            if !actual.launch[i] {
+                let row = probe(client);
+                assert!(fits(
+                    row.free_bytes,
+                    floors[i],
+                    row.reserved_bytes,
+                    budgets[i]
+                ));
+                if !actual.upload[i] {
+                    retry_bytes = upload(client, names[i]);
+                }
+                let child = launch(client, budgets[i], floors[i]).expect("waiter admission");
+                wait_ms = Some(waiting.unwrap().elapsed().as_millis());
+                release(client, child);
+            }
+        }
+        let completed = [0, 1].map(|i| {
+            fs::read_to_string(clients[i].root.join("started")).is_ok_and(|s| s == names[i])
+        });
+        eprintln!(
+            "{}",
+            json!({"schedule":schedule, "tight":tight, "release":released, "completed":completed,
+                "retry_bytes":retry_bytes, "wait_ms":wait_ms, "elapsed_ms":started.elapsed().as_millis()})
+        );
+        check_progress(&expected, &actual, completed).unwrap();
+    }
+
+    #[test]
+    fn real_probes_locked_admission_and_waiter_progress() {
+        let mut worker = blake3::Hasher::new();
+        worker
+            .update_reader(fs::File::open(WORKER).unwrap())
+            .unwrap();
+        eprintln!("probe and supervisor rch-wkr blake3={}", worker.finalize());
+        for tight in [true, false] {
+            for order in schedules() {
+                run_order(order, tight);
+            }
+        }
+    }
+}
+
 /// bd-ljbuy: every daemon learns which target pools are in use, from the
 /// moment the worker holds room for the upload until the build has ended.
 #[cfg(debug_assertions)]

@@ -11998,8 +11998,32 @@ printf 'cargo 1.99.0\n'
             assert_eq!(worker.used_slots(), 0);
             assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
 
-            // The next published sample admits the waiter.
+            // bd-xehux.2: a reply can arrive while pinned and queued but
+            // already be too old. Publishing it must neither fund admission
+            // nor evict the waiter, even though its capacity would suffice.
             let sample = worker.capabilities().await;
+            let expiry =
+                crate::disk_pressure::DiskPressurePolicyConfig::default().telemetry_stale_after;
+            let delayed = worker
+                .capability_probe_context()
+                .await
+                .with_age(expiry + Duration::from_secs(1));
+            assert!(worker.publish_capabilities(delayed, sample.clone()).await);
+            let (still_queued, candidates) = selector
+                .select_with_queue_candidates(&pool, &request, &excluded, true)
+                .await;
+            assert!(still_queued.worker.is_none());
+            assert_eq!(still_queued.reason, SelectionReason::AllWorkersBusy);
+            assert!(candidates.contains("free-small"));
+            assert!(
+                reason_codes(&still_queued).contains(&"disk_headroom_awaiting_probe".to_string()),
+                "job_mode={job_mode}: {:?}",
+                still_queued.diagnostics
+            );
+            assert_eq!(worker.used_slots(), 0);
+            assert_eq!(history.reserved_disk_headroom_gib("free-small"), 0);
+
+            // Only a fresh publication lets the waiter through.
             worker.set_capabilities(sample).await;
             let admitted = selector
                 .select_with_waiter(&pool, &request, &excluded, true)

@@ -1120,6 +1120,12 @@ pub(crate) struct CapabilityProbeContext {
 }
 
 impl CapabilityProbeContext {
+    #[cfg(test)]
+    pub(crate) fn with_age(mut self, age: Duration) -> Self {
+        self.started_at = Instant::now() - age;
+        self
+    }
+
     pub(crate) fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
         self.deadline = Some(deadline);
         self

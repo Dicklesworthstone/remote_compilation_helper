@@ -2550,6 +2550,93 @@ mod tests {
         assert_eq!(fixture.bytes(), before);
     }
 
+    /// bd-xehux.2: isolate byte boundaries from real free-space drift. Use
+    /// the locked admission path twice, in both possible launch orders.
+    #[test]
+    fn two_dispatchers_share_one_floor_and_recheck_after_external_growth() {
+        let boundary = 55 * GIB;
+        for reverse in [false, true] {
+            for free in [boundary - 1, boundary, boundary + 1] {
+                let fixture = Fixture::new();
+                let mut a = request(22 * GIB, 8 * GIB, &[1]);
+                a.group = 600;
+                let b = request(25 * GIB, 5 * GIB, &[1]);
+                let (first, last) = if reverse { (b, a) } else { (a, b) };
+                let admit = |owner: &Reservation, available| {
+                    fixture.registry.admit_with(
+                        owner,
+                        &mut || Ok((Samples::from([(1, available)]), Instant::now())),
+                        &mut || Ok(()),
+                        |_| Ok(census(&[500, 600])),
+                    )
+                };
+                admit(&first, boundary).unwrap();
+                let before = fixture.bytes();
+                let second = admit(&last, free);
+                if free < boundary {
+                    let failure = second.err().unwrap();
+                    assert_eq!(failure.reason, "admission");
+                    assert_eq!(failure.free, free);
+                    assert_eq!(fixture.bytes(), before);
+                    // The byte taken between observation and launch is back.
+                    admit(&last, boundary).unwrap();
+                } else {
+                    assert_eq!(second.unwrap().floors[&1], 8 * GIB);
+                }
+                let (entries, _) = fixture.registry.read().unwrap();
+                assert_eq!(entries.len(), 2);
+                let rows = reservation_rows(&entries, Samples::from([(1, free.max(boundary))]));
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].reserved_bytes, 47 * GIB);
+                assert_eq!(rows[0].floor_bytes, 8 * GIB);
+            }
+        }
+    }
+
+    #[test]
+    fn two_dispatchers_wait_for_cpu_across_devices_and_reclaim_on_reboot() {
+        let fixture = Fixture::new();
+        let mut a = cpu_request(4, 4, &[1]);
+        a.group = 600;
+        a.budget = 22 * GIB;
+        a.floor = 8 * GIB;
+        let mut b = cpu_request(1, 4, &[2]);
+        b.budget = 25 * GIB;
+        b.floor = 5 * GIB;
+        let admit = |owner: &Reservation, free: Samples| {
+            fixture.registry.admit_with(
+                owner,
+                &mut || Ok((free.clone(), Instant::now())),
+                &mut || Ok(()),
+                |_| Ok(census(&[600])),
+            )
+        };
+        admit(&a, Samples::from([(1, 54 * GIB)])).unwrap();
+        let before = fixture.bytes();
+        let separate = Samples::from([(2, 30 * GIB)]);
+        let failure = admit(&b, separate.clone()).err().unwrap();
+        assert_eq!(failure.reason, "capacity_busy");
+        assert_eq!(failure.cpu.unwrap().reserved_slots, 4);
+        assert_eq!(fixture.bytes(), before);
+
+        // A's disk floor does not follow it to device 2. A build spanning
+        // both devices must still fit on the shared one, even with CPU room.
+        b.cpu = None;
+        b.devices.insert(1);
+        let both = Samples::from([(1, 54 * GIB), (2, 30 * GIB)]);
+        let failure = admit(&b, both.clone()).err().unwrap();
+        assert_eq!(failure.reason, "admission");
+        assert_eq!(failure.free, 54 * GIB);
+        assert_eq!(fixture.bytes(), before);
+
+        // The same process group number on another boot is not the owner.
+        b.boot = OTHER_BOOT.into();
+        b.cpu = cpu_request(1, 4, &[1, 2]).cpu;
+        let admitted = admit(&b, both).unwrap();
+        assert_eq!(admitted.floors, Samples::from([(1, 5 * GIB), (2, 5 * GIB)]));
+        assert_eq!(fixture.registry.read().unwrap().0.len(), 1);
+    }
+
     #[test]
     fn two_builds_never_get_the_same_free_space() {
         use std::sync::{Arc, Barrier};
