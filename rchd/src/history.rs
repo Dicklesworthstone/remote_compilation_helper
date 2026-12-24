@@ -1665,7 +1665,9 @@ impl BuildHistory {
     /// Whether a worker recently stopped this command, or its package set, for
     /// outgrowing its disk budget. The stop counts even if a larger run is on
     /// record: a build that starts on half its estimate is stopped far below
-    /// that run, and would be again (bd-xpan4.6).
+    /// that run, and would be again (bd-xpan4.6). For the package set it ends
+    /// after some finished builds, for the stopped command after 30 days
+    /// (`FootprintBook::record_finished_in_set`).
     pub(crate) fn stopped_for_disk_growth(&self, project_id: &str, command: &str) -> bool {
         let now = Utc::now().timestamp();
         let book = self.footprints.read().unwrap_or_else(|e| e.into_inner());
@@ -2006,11 +2008,12 @@ impl BuildHistory {
                 package_family_footprint_key(&state.project_id, &state.command)
             {
                 // A stop stays marked here: it sends the package set back to
-                // the project-wide family until a larger unstopped sample.
+                // the project-wide family until a larger build or several
+                // smaller ones have finished.
                 changed |= if budget_stopped {
                     book.record_budget_stop(&package_key, growth, now)
                 } else {
-                    book.record(&package_key, growth, now, false)
+                    book.record_finished_in_set(&package_key, growth, now)
                 };
             }
             debug!(
@@ -6977,6 +6980,82 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// On 2026-12-24 one stopped test run of two packages kept a test with two
+    /// name filters on a 31 GiB budget, although the next seven runs of these
+    /// packages had written at most 6.9 GiB (bd-xpan4.11).
+    #[tokio::test]
+    async fn one_stopped_command_does_not_hold_up_its_package_set_for_long() {
+        const GIB: u64 = rch_common::BuildDiskBudget::GIB;
+        let project = "p";
+        let heavy = "cargo test -p core";
+        let filtered = "cargo test -p core --lib -- a_filter";
+        let endpoint = warm_test_endpoint().await;
+        let history = Arc::new(BuildHistory::new(20));
+        let selector = crate::daemon_worker_selector(
+            &rch_common::RchConfig::default(),
+            Arc::clone(&history),
+            None,
+        );
+        let run = |command: &str, owner: &str, growth: DiskGrowth, exit_code: i32| {
+            let request = warm_test_request(project, command);
+            let budget = selector
+                .build_disk_budget_for_endpoint(&request, &endpoint)
+                .unwrap();
+            let active =
+                warm_test_admit(&history, &endpoint, &request, budget, owner, 400.0).unwrap();
+            record_test_execution(&history, &active);
+            history
+                .complete_durable(
+                    active.id,
+                    &active.worker_id,
+                    active.local_wrapper_id.as_deref(),
+                    BuildCompletion {
+                        disk_peak_output_bytes: Some(growth.bytes()),
+                        disk_peak_growth_bytes: Some(growth),
+                        ..disk_budget_completion(exit_code)
+                    },
+                )
+                .unwrap()
+                .unwrap();
+        };
+        let learned = |command: &str| {
+            (
+                history.learned_footprint_gib(project, command),
+                history.stopped_for_disk_growth(project, command),
+            )
+        };
+        let raised = (Some(14.0 * STOPPED_GROWTH_FACTOR), true);
+
+        // The budget is the 10 GiB prior and its margin, 13 GiB.
+        run(heavy, "stopped", DiskGrowth::Stopped(14 * GIB), 137);
+        assert_eq!(learned(heavy), raised);
+        assert_eq!(learned(filtered), raised);
+        for later in 1..=5 {
+            let sibling = format!("cargo test -p core --lib -- filter_{later}");
+            let growth = DiskGrowth::Reached(later * GIB);
+            run(&sibling, &format!("finished-{later}"), growth, 0);
+            assert_eq!(learned(filtered), raised, "after {later}");
+        }
+        run(filtered, "finished-6", DiskGrowth::Reached(2 * GIB), 0);
+        // The prior again: the set's largest run wrote 5 GiB. The stopped
+        // command itself keeps its budget.
+        assert_eq!(learned(filtered), (Some(10.0), false));
+        assert_eq!(
+            learned("cargo test -p core --test other"),
+            (Some(10.0), false)
+        );
+        assert_eq!(learned(heavy), raised);
+
+        // A new stop raises the whole set again.
+        run(
+            filtered,
+            "stopped-again",
+            DiskGrowth::Stopped(14 * GIB),
+            137,
+        );
+        assert_eq!(learned("cargo test -p core --test other"), raised);
     }
 
     #[test]

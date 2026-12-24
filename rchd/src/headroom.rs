@@ -415,6 +415,10 @@ impl HeadroomEstimator {
 
 /// Samples retained per project and command, including its high-water marks.
 const FOOTPRINT_SAMPLES: usize = 8;
+/// Finished builds of a package set after which an older stop of one of its
+/// commands no longer speaks for the whole set. The window has room for them
+/// beside two stops.
+const RUNS_THAT_END_A_SET_STOP: usize = 6;
 /// Bound both the retained lane proofs and their independent high-water books.
 const FOOTPRINT_POOLS: usize = 8;
 /// A footprint older than this no longer describes the project.
@@ -1254,6 +1258,38 @@ impl FootprintBook {
         }
         record_footprint_sample(self.entries.entry(key.to_string()).or_default(), sample);
         true
+    }
+
+    /// Record a finished build of a package set, and end the set's older stops
+    /// once `RUNS_THAT_END_A_SET_STOP` builds have finished after them.
+    ///
+    /// A stop in this row speaks for every command of the set, although only
+    /// one of them was stopped, and that one keeps the stop in its own row.
+    /// Without an end, a single stop kept the whole set on a raised budget for
+    /// 30 days, however little its other builds wrote (bd-xpan4.11).
+    pub(crate) fn record_finished_in_set(
+        &mut self,
+        key: &str,
+        growth_gib: f64,
+        now_unix: i64,
+    ) -> bool {
+        let changed = self.record(key, growth_gib, now_unix, false);
+        let Some(samples) = self.entries.get_mut(key) else {
+            return changed;
+        };
+        let finished = samples.iter().enumerate().rev();
+        let Some((ended_before, _)) = finished
+            .filter(|(_, sample)| !sample.budget_stopped)
+            .nth(RUNS_THAT_END_A_SET_STOP - 1)
+        else {
+            return changed;
+        };
+        let mut index = 0;
+        samples.retain(|sample| {
+            index += 1;
+            !sample.budget_stopped || index > ended_before
+        });
+        changed
     }
 
     /// Preserve a successful pool snapshot, and learn incremental growth only
@@ -2308,6 +2344,43 @@ mod tests {
         assert!(expired.record_budget_stop("old", 30.0, now - FOOTPRINT_MAX_AGE_SECS - 1));
         assert!(expired.high_water_budget_stopped("old", now - FOOTPRINT_MAX_AGE_SECS));
         assert!(!expired.high_water_budget_stopped("old", now));
+    }
+
+    #[test]
+    fn a_stop_in_a_package_set_ends_after_six_finished_builds() {
+        let now = 1_800_000_000;
+        let mut book = FootprintBook::default();
+        let stops = |book: &FootprintBook| {
+            let stopped = book.entries["set"].iter().filter(|s| s.budget_stopped);
+            stopped.map(|s| s.growth_gib).collect::<Vec<_>>()
+        };
+        book.record_budget_stop("set", 15.0, now);
+        for run in 1..=3 {
+            assert!(book.record_finished_in_set("set", 2.0, now + run));
+        }
+        book.record_budget_stop("set", 9.0, now + 4);
+        for run in 5..=6 {
+            book.record_finished_in_set("set", 2.0, now + run);
+        }
+        assert_eq!(stops(&book), [15.0, 9.0], "five finished after the first");
+        book.record_finished_in_set("set", 2.0, now + 7);
+        assert_eq!(stops(&book), [9.0], "each stop has a count of its own");
+        assert_eq!(book.estimate_gib("set", now + 7), Some(9.0));
+        for run in 8..=9 {
+            book.record_finished_in_set("set", 2.0, now + run);
+        }
+        assert_eq!(stops(&book), [9.0]);
+        book.record_finished_in_set("set", 2.0, now + 10);
+        assert!(!book.has_budget_stop("set", now + 10));
+        assert_eq!(book.estimate_gib("set", now + 10), Some(2.0));
+
+        // Stops do not end one another, and an unusable measurement ends none.
+        for run in 1..=FOOTPRINT_SAMPLES as i64 {
+            book.record_budget_stop("set", 5.0, now + 10 + run);
+        }
+        assert!(!book.record_finished_in_set("set", f64::NAN, now + 30));
+        assert_eq!(stops(&book).len(), FOOTPRINT_SAMPLES);
+        assert!(!book.record_finished_in_set("absent", f64::NAN, now));
     }
 
     #[test]

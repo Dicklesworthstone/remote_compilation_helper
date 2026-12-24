@@ -124,7 +124,8 @@ The default stops applying once the project has eight unexpired measurements of
 the same command kind and scope. If the largest of them is below the default,
 the estimate is that largest growth, or the command's own if that is larger.
 A command that hits its budget gets the default back for its next run, or twice
-the growth it was stopped at if that is more. So does its package set.
+the growth it was stopped at if that is more. So do the other commands with the
+same packages, until six later runs with these packages have finished.
 
 Command-family evidence is grouped by project, command kind, and scope (narrow
 or broad). A narrow Cargo command that names its packages literally with `-p`
@@ -181,8 +182,8 @@ Because a build can get more, it starts on half its cold estimate. Most builds
 write far less than their estimate, and the unused rest kept other builds off
 the worker. These builds still start on the whole estimate:
 
-- a command that a worker stopped for its growth in the last 30 days, until
-  later runs of it have replaced that measurement
+- a command that a worker stopped for its growth in the last 30 days, and the
+  other commands with the same packages until six of their runs have finished
 - Bun and Node builds, because installing their packages cannot ask for more
 - builds with an older client or worker
 
