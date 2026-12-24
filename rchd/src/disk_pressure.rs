@@ -1219,15 +1219,20 @@ fn build_io_evidence(
 ) -> (Option<f64>, Option<f64>) {
     let is_pct = |pct: &f64| (0.0..=100.0).contains(pct);
     let stall = disk.io_psi_full_avg60.filter(is_pct);
-    // The worker looks at its default staging folder. Another one that this
-    // daemon has configured can lie on a drive the worker did not look at.
-    let covers_staging = capabilities
+    // The worker looks at its default project roots and staging folder. Others
+    // that this daemon has configured can lie on a drive it did not look at.
+    let default_roots = rch_common::SourceTopology::from_policy(&Default::default());
+    let covers_builds = capabilities
         .staging_disk
         .as_ref()
-        .is_none_or(|staging| staging.root == rch_common::types::default_remote_base());
+        .is_none_or(|staging| staging.root == rch_common::types::default_remote_base())
+        && capabilities
+            .projects_root_topology
+            .as_ref()
+            .is_none_or(|roots| *roots == default_roots);
     let Some(drives) = disk
         .drive_utilization
-        .filter(|drives| covers_staging && is_pct(&drives.build_pct) && is_pct(&drives.other_pct))
+        .filter(|drives| covers_builds && is_pct(&drives.build_pct) && is_pct(&drives.other_pct))
     else {
         return (Some(disk.max_io_utilization_pct), stall);
     };
@@ -3597,6 +3602,19 @@ mod tests {
                 root: root.into(),
                 free_gb: caps.disk_free_gb,
                 total_gb: caps.disk_total_gb,
+            });
+            let worker = judge(&caps, Some((9.0, 100.0)), Some(52.97));
+            assert_eq!(worker.reason_code, reason, "{root}");
+        }
+        // The same goes for project roots.
+        for (root, reason) in [
+            ("/data/projects", "pressure_healthy"),
+            ("/mnt/fast/code", "io_stall_critical"),
+        ] {
+            let mut caps = roomy.clone();
+            caps.projects_root_topology = Some(rch_common::SourceTopology {
+                canonical_root: root.into(),
+                alias_root: "/dp".into(),
             });
             let worker = judge(&caps, Some((9.0, 100.0)), Some(52.97));
             assert_eq!(worker.reason_code, reason, "{root}");
