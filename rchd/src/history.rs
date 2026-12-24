@@ -4036,6 +4036,14 @@ impl BuildHistory {
                     state.estimated_start = None;
                     state.recovered = true;
                 }
+                // Receipts that the file no longer holds went to the back, after
+                // builds that ended later. Put every record back in the order the
+                // builds ended, so the oldest are dropped first and `recent` lists
+                // the builds that ended last; a handoff looks there for a build
+                // that ended while the daemons changed.
+                records
+                    .make_contiguous()
+                    .sort_by_key(|record| DateTime::parse_from_rfc3339(&record.completed_at).ok());
                 while records.len() > capacity {
                     records.pop_front();
                 }
@@ -10753,6 +10761,55 @@ mod tests {
                     .all(|state| { state.recovered && state.local_wrapper_id.is_none() })
             );
             assert!(recovered.has_terminal_build(original.id - 1));
+        }
+    }
+
+    /// bd-si7xb: a receipt that only the ownership snapshot still holds ended
+    /// before the builds in the file. After a restart it must not take their
+    /// places as the newest builds, nor push them out of a full history.
+    #[test]
+    fn restored_receipts_keep_the_order_in_which_builds_ended() {
+        let ended = |minutes_ago| (Utc::now() - ChronoDuration::minutes(minutes_ago)).to_rfc3339();
+        for capacity in [10, 3] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("history.jsonl");
+            let (mut snapshot, original) = recovery_validation_fixture(&path, 2);
+            let (receipt, filed) = (
+                original.id - 4,
+                [original.id - 3, original.id - 2, original.id - 1],
+            );
+            let lines: String = filed
+                .iter()
+                .zip([30, 20, 10])
+                .map(|(&id, minutes_ago)| {
+                    let mut record = make_build_record(id);
+                    record.completed_at = ended(minutes_ago);
+                    serde_json::to_string(&record).unwrap() + "\n"
+                })
+                .collect();
+            std::fs::write(&path, lines).unwrap();
+            let mut old = recovery_validation_receipt(receipt, Some("earlier-owner"));
+            old["record"]["completed_at"] = serde_json::json!(ended(40));
+            snapshot["completed"] = serde_json::json!([old]);
+            std::fs::write(
+                path.with_extension("ownership.json"),
+                serde_json::to_vec(&snapshot).unwrap(),
+            )
+            .unwrap();
+
+            let recovered = BuildHistory::load_from_file(&path, capacity).unwrap();
+            let newest_first: Vec<u64> = recovered
+                .recent(10)
+                .iter()
+                .map(|record| record.id)
+                .collect();
+            let expected: Vec<u64> = if capacity > 3 {
+                vec![filed[2], filed[1], filed[0], receipt]
+            } else {
+                filed.iter().rev().copied().collect()
+            };
+            assert_eq!(newest_first, expected, "capacity {capacity}");
+            assert!(recovered.terminal_build(receipt, "earlier-owner").is_some());
         }
     }
 
