@@ -767,6 +767,12 @@ fn log_reap_audit(worker_id: &WorkerId, stdout: &str) {
     {
         info!(worker = %worker_id, "Room for another build: {room}");
     }
+    for unmeasured in stdout
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("RCH_REAP_UNMEASURED "))
+    {
+        warn!(worker = %worker_id, "Size limit not applied to all caches, not measured in time: {unmeasured}");
+    }
     for event in stale_target_reap::parse_reap_events(stdout) {
         info!(
             worker = %worker_id,
