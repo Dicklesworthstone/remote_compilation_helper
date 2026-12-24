@@ -1797,8 +1797,14 @@ against the original arguments, including `--help-json`, `--capabilities`
 and a value containing a space. It checks exits 0, 17 and 120 and attaches
 to each original wrapper to confirm the same build and terminal status.
 Exit 120 here comes from the program itself. A prelaunch refusal with the
-same number would have no matching output. This exercise checks delivery
-and status handling. Only the first command is intended to succeed.
+same number would have no matching output.
+
+The first three jobs expect successful delivery. Two run with upload
+diagnostics off. The third enables `rch::source_upload` debug events and
+checks the rsync sender byte count against the final receipt. Use a
+dedicated Linux worker with rsync for this pilot. The test prints caller
+time and source sync time separately. One set of three observations cannot
+establish tail latency. The remaining jobs exercise failure and recovery.
 
 The test treats stdout as one complete JSON document. A start marker on
 that stream would break a script piping the receipt into `jq`. It counts
