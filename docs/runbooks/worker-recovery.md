@@ -322,6 +322,12 @@ byte floor and the inode floor (`min_disk_inodes`). An older daemon refuses
 `disk` recovery on btrfs or Windows despite plenty of free bytes; the fix for
 that is a daemon upgrade, not disk cleanup.
 
+The byte floor is `min_disk_free_gb` (5 GB). A `/tmp` beside the build disk needs
+only 2 GB, the same as for new builds, unless the worker was bypassed because
+`/tmp` may have been full. Daemons up to 2.1.51 ask for 5 GB in `/tmp` as well and
+keep a worker with a small tmpfs out until space is freed there or you run
+`rch workers enable <worker-id>`.
+
 The recovery inventory also queries every installed Rust toolchain. A manual
 worker probe can succeed while the daemon's shorter recovery probe times out.
 If logs show that timeout, measure the complete inventory and give it enough

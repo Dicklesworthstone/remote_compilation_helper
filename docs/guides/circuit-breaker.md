@@ -75,6 +75,10 @@ Connection failure and operator disablement have separate lifecycles. After
 offline and cannot receive builds. The health monitor owns recovery. After each
 failed recovery probe it waits at least `max(recovery_probe_interval_secs,
 open_cooldown_secs)` seconds before starting another bounded health probe.
+There is one exception per outage: when a worker that went offline within about
+a minute of this one connects again, the cause was probably the dispatcher's own
+network, so this worker is probed once at that moment. If that probe fails, the
+full interval applies again.
 Telemetry and maintenance do not independently
 reconnect while the worker is offline. Concurrent health requests share the same
 per-worker probe admission. A failed VPN or powered-off host therefore remains
